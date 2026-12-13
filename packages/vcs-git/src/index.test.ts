@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
 import {
@@ -8,11 +8,13 @@ import {
   createWorktree,
   getGitDiff,
   getGitStatus,
+  isMarkedProductWorktree,
   listGitBranches,
   listWorktrees,
   removeWorktree,
   restoreHiddenCheckpoint,
   revertHunkChanges,
+  stageFiles,
   stageHunkChanges,
   unstageHunkChanges,
 } from './index.ts';
@@ -110,6 +112,268 @@ describe('vcs-git', () => {
       await expect(
         getGitDiff(dir, undefined, 'head', { baseRef: 'main..HEAD', targetRef: 'feat/compare' }),
       ).rejects.toThrow(/Invalid git baseRef/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('checkpoint restore removes post-checkpoint tracked/staged files, preserves user staged index, and supports reversible safety checkpoint', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-cp-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'base.txt'), 'line1\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+
+      // Stage a user change in index BEFORE checkpoint
+      writeFileSync(join(dir, 'base.txt'), 'line1\nstaged-by-user\n', 'utf8');
+      await stageFiles(dir, ['base.txt']);
+
+      // Take checkpoint
+      const cp = await createHiddenCheckpoint({ cwd: dir, sessionId: 'sess-cp', turnNumber: 1 });
+
+      // After checkpoint: add a tracked/committed file, a newly staged file, an untracked file, and a protected .env
+      mkdirSync(join(dir, 'sub'), { recursive: true });
+      writeFileSync(join(dir, 'sub', 'tracked-after.txt'), 'added after cp\n', 'utf8');
+      await runContained(['git', 'add', 'sub/tracked-after.txt'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'post-cp commit'], { cwd: dir, workspaceRoot: dir });
+
+      // Stage a new user edit on base.txt that we expect the restore NOT to clobber in .git/index
+      writeFileSync(join(dir, 'base.txt'), 'line1\nuser-index-preserved\n', 'utf8');
+      await stageFiles(dir, ['base.txt']);
+      const stagedDiffBefore = await getGitDiff(dir, 'base.txt', 'staged');
+      expect(stagedDiffBefore).toContain('+user-index-preserved');
+
+      writeFileSync(join(dir, 'staged-after.txt'), 'newly staged after cp\n', 'utf8');
+      await stageFiles(dir, ['staged-after.txt']);
+      writeFileSync(join(dir, 'untracked-after.txt'), 'temp\n', 'utf8');
+      writeFileSync(join(dir, '.env'), 'LOCAL=1\n', 'utf8');
+
+      // Restore checkpoint
+      const res = await restoreHiddenCheckpoint({ cwd: dir, checkpoint: cp });
+      expect(res.safetyCheckpoint).toBeDefined();
+      expect(res.removedFiles).toContain('sub/tracked-after.txt');
+      expect(res.removedFiles).toContain('staged-after.txt');
+      expect(res.removedFiles).toContain('untracked-after.txt');
+
+      // Tracked, staged, and untracked post-checkpoint files are all gone from working tree; .env is preserved
+      expect(existsSync(join(dir, 'sub', 'tracked-after.txt'))).toBe(false);
+      expect(existsSync(join(dir, 'staged-after.txt'))).toBe(false);
+      expect(existsSync(join(dir, 'untracked-after.txt'))).toBe(false);
+      expect(existsSync(join(dir, '.env'))).toBe(true);
+      expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('line1\nstaged-by-user\n');
+
+      // User's staged git index for base.txt was NOT clobbered!
+      const stagedDiffAfter = await getGitDiff(dir, 'base.txt', 'staged');
+      expect(stagedDiffAfter).toContain('+user-index-preserved');
+
+      // Reversible rewind ("restore-the-restore") using the pre-restore safety checkpoint
+      await restoreHiddenCheckpoint({
+        cwd: dir,
+        checkpoint: res.safetyCheckpoint!,
+        skipSafetyCheckpoint: true,
+      });
+      expect(existsSync(join(dir, 'sub', 'tracked-after.txt'))).toBe(true);
+      expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('line1\nuser-index-preserved\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('createHiddenCheckpoint succeeds without git user.name/user.email configured', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-noid-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'hello.txt'), 'world\n', 'utf8');
+      // Explicitly pass empty global config via HOME isolation (already sandboxed) and no local user.name/email
+      const cp = await createHiddenCheckpoint({ cwd: dir, sessionId: 'no-id', turnNumber: 1 });
+      expect(cp.commitSha).toMatch(/^[0-9a-f]{40}$/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('getGitStatus reports staged numstat, spaces in paths, renames; worktree markers & validation; getGitDiff surfaces errors', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-status-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'old name.txt'), 'alpha\nbeta\n', 'utf8');
+      writeFileSync(join(dir, 'staged only.txt'), 'one\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+
+      // Stage changes in `staged only.txt` (2 additions) and rename `old name.txt` -> `new name.txt`
+      writeFileSync(join(dir, 'staged only.txt'), 'one\ntwo\nthree\n', 'utf8');
+      await stageFiles(dir, ['staged only.txt']);
+      await runContained(['git', 'mv', 'old name.txt', 'new name.txt'], { cwd: dir, workspaceRoot: dir });
+
+      const st = await getGitStatus(dir);
+      const stagedFile = st.files.find((f) => f.path === 'staged only.txt');
+      expect(stagedFile).toBeDefined();
+      expect(stagedFile?.additions).toBe(2);
+      expect(stagedFile?.deletions).toBe(0);
+      const renamed = st.files.find((f) => f.path === 'new name.txt');
+      expect(renamed).toBeDefined();
+      expect(renamed?.oldPath).toBe('old name.txt');
+      expect(st.totalAdditions).toBe(2);
+
+      // Worktree marker + unsafe baseRef / worktreePath rejection
+      const wtPath = join(dir, '.wt-marked');
+      const wt = await createWorktree({ repoRoot: dir, branchName: 'feat/marked', worktreePath: wtPath, baseRef: 'main' });
+      expect(wt.markedByProduct).toBe(true);
+      expect(isMarkedProductWorktree(wtPath)).toBe(true);
+      await expect(
+        createWorktree({ repoRoot: dir, branchName: 'feat/bad', worktreePath: join(dir, '.wt-bad'), baseRef: 'main..HEAD' }),
+      ).rejects.toThrow(/Invalid git baseRef/i);
+      await expect(
+        createWorktree({ repoRoot: dir, branchName: 'feat/bad2', worktreePath: '/etc/evil-wt' }),
+      ).rejects.toThrow(/Refused to use system root/i);
+      await removeWorktree(dir, wtPath, true);
+
+      // getGitDiff throws on invalid ref instead of silently returning ""
+      await expect(getGitDiff(dir, undefined, 'head', { baseRef: 'nonexistent-ref-xyz' })).rejects.toThrow(/git diff failed/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('round-3 guards: assertSafeWorkspaceDir on git/checkpoints, case-insensitive .git patch guard, dangling symlink cleanup (#5, #10)', async () => {
+    // #5: Refuse system root and GoodVibes product home as git cwd
+    await expect(getGitStatus('/etc')).rejects.toThrow(/Refused to use system root/i);
+    const gvHome = join(homedir(), '.goodvibes', 'next');
+    await expect(createHiddenCheckpoint({ cwd: gvHome, sessionId: 's-bad', turnNumber: 1 })).rejects.toThrow(
+      /Refused access to GoodVibes product home/i,
+    );
+    await expect(
+      restoreHiddenCheckpoint({
+        cwd: '/etc',
+        checkpoint: {
+          id: 'cp_bad',
+          sessionId: 's-bad',
+          refName: 'refs/goodvibes/checkpoints/s-bad/cp_bad',
+          commitSha: 'a'.repeat(40),
+          label: 'bad',
+          createdAt: Date.now(),
+        },
+        skipSafetyCheckpoint: true,
+      }),
+    ).rejects.toThrow(/Refused to use system root/i);
+
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-r3-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'base.txt'), 'v1\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+
+      // #5: Case-insensitive `.GIT` / `.Git` hunk patch path must be refused
+      const upperGitPatch = [
+        '--- a/.GIT/config',
+        '+++ b/.GIT/config',
+        '@@ -1 +1 @@',
+        '-a',
+        '+b',
+      ].join('\n');
+      await expect(stageHunkChanges(dir, upperGitPatch)).rejects.toThrow(/Unsafe hunk patch target path/i);
+
+      // #10d: restoreHiddenCheckpoint removes post-checkpoint dangling symlinks via lstatSync
+      const cp = await createHiddenCheckpoint({ cwd: dir, sessionId: 's-dangling', turnNumber: 1 });
+      const danglingPath = join(dir, 'dangling-after.link');
+      symlinkSync(join(dir, 'does-not-exist-target'), danglingPath);
+      expect(lstatSync(danglingPath).isSymbolicLink()).toBe(true);
+
+      const res = await restoreHiddenCheckpoint({
+        cwd: dir,
+        checkpoint: cp,
+        skipSafetyCheckpoint: true,
+      });
+      expect(res.removedFiles).toContain('dangling-after.link');
+      expect(() => lstatSync(danglingPath)).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('round-4 P3 #9: restoreHiddenCheckpoint skips intermediate symlink directories and handles directory replacement without EISDIR', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-r4-'));
+    const outside = mkdtempSync(join(tmpdir(), 'gv-git-r4-out-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'base.txt'), 'v1\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+
+      const cp = await createHiddenCheckpoint({ cwd: dir, sessionId: 's-r4', turnNumber: 1 });
+
+      // 1. Tracked post-checkpoint path whose parent directory is later replaced with a symlink escaping the repo
+      mkdirSync(join(dir, 'swapdir'), { recursive: true });
+      writeFileSync(join(dir, 'swapdir', 'victim.txt'), 'tracked-post-cp\n', 'utf8');
+      await stageFiles(dir, ['swapdir/victim.txt']);
+      rmSync(join(dir, 'swapdir'), { recursive: true, force: true });
+
+      writeFileSync(join(outside, 'victim.txt'), 'outside-must-survive\n', 'utf8');
+      symlinkSync(outside, join(dir, 'swapdir'));
+
+      // 2. Tracked post-checkpoint file replaced on disk by a directory (previously threw EISDIR on rmSync without recursive)
+      writeFileSync(join(dir, 'became-dir'), 'was-a-file\n', 'utf8');
+      await stageFiles(dir, ['became-dir']);
+      rmSync(join(dir, 'became-dir'));
+      mkdirSync(join(dir, 'became-dir', 'nested'), { recursive: true });
+      writeFileSync(join(dir, 'became-dir', 'nested', 'child.txt'), 'nested\n', 'utf8');
+
+      const res = await restoreHiddenCheckpoint({
+        cwd: dir,
+        checkpoint: cp,
+        skipSafetyCheckpoint: true,
+      });
+
+      // Outside target through intermediate symlink dir MUST NOT be deleted
+      expect(existsSync(join(outside, 'victim.txt'))).toBe(true);
+      expect(readFileSync(join(outside, 'victim.txt'), 'utf8')).toBe('outside-must-survive\n');
+      expect(res.removedFiles).not.toContain('swapdir/victim.txt');
+
+      // Directory replacement must be cleaned cleanly without EISDIR
+      expect(res.removedFiles).toContain('became-dir');
+      expect(existsSync(join(dir, 'became-dir'))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('round-6 P3-3: checkpoint create and restore use private temp dirs and leave zero gv-git-idx temp dirs behind', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-r6-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'file.txt'), 'state-1\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+
+      const beforeEntries = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith('gv-git-idx-') || n.startsWith('gv-index-') || n.startsWith('gv-restore-index-')));
+
+      const cp = await createHiddenCheckpoint({ cwd: dir, sessionId: 's-r6-idx', turnNumber: 1 });
+      writeFileSync(join(dir, 'file.txt'), 'state-2\n', 'utf8');
+      writeFileSync(join(dir, 'extra.txt'), 'added-later\n', 'utf8');
+
+      const restored = await restoreHiddenCheckpoint({ cwd: dir, checkpoint: cp, skipSafetyCheckpoint: true });
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('state-1\n');
+      expect(existsSync(join(dir, 'extra.txt'))).toBe(false);
+      expect(restored.removedFiles).toContain('extra.txt');
+
+      const afterEntries = readdirSync(tmpdir()).filter(
+        (n) => (n.startsWith('gv-git-idx-') || n.startsWith('gv-index-') || n.startsWith('gv-restore-index-')) && !beforeEntries.has(n),
+      );
+      expect(afterEntries).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

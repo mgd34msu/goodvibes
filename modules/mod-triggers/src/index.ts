@@ -2,16 +2,23 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
-  compileSafeTriggerRegex,
   extractValue,
+  looksLikeJsonPayload,
   matchesCondition,
+  MAX_TRIGGER_PAYLOAD_CHARS,
+  numericOf,
+  observationHash,
+  redactPayloadForExtraction,
+  stableText,
   storedObservation,
   toObservation,
+  validateExtractorSpec,
   type ExtractorSpec,
   type TriggerObservation,
   type TriggerRuleOperator,
+  type TriggerValue,
 } from './extract.ts';
 import {
   createActionGrant,
@@ -60,7 +67,7 @@ export interface TriggerFiringRecord {
   readonly observationHash: string;
   readonly observationSample: string;
   readonly grantId?: string | undefined;
-  readonly status: 'fired' | 'grant_executed' | 'grant_refused' | 'grant_failed';
+  readonly status: 'pending' | 'fired' | 'grant_executed' | 'grant_refused' | 'grant_failed';
   readonly detail?: string | undefined;
   readonly firedAt: number;
 }
@@ -141,9 +148,20 @@ function safeParseJson<T>(raw: string | null): T | undefined {
   }
 }
 
+const EMPTY_STREAM_STATS: StreamProcessorStats = Object.freeze({
+  linesSeen: 0,
+  matched: 0,
+  emitted: 0,
+  deduped: 0,
+  droppedTotal: 0,
+  truncatedTotal: 0,
+  queued: 0,
+});
+
 export class TriggerEngine {
   private readonly streamWatchers = new Map<string, StreamLineProcessor>();
   private readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+  private disposed = false;
 
   constructor(
     private readonly db: Database,
@@ -221,11 +239,19 @@ export class TriggerEngine {
         this.db.exec(`ALTER TABLE mod_triggers ADD COLUMN ${col} ${def}`);
       }
     }
+
+    // Recover orphaned pending firings from a prior crashed/restarted process
+    this.db.query(`
+      UPDATE mod_trigger_firings
+      SET status = 'grant_failed', detail = COALESCE(detail, 'Daemon restarted while action grant was pending')
+      WHERE status = 'pending'
+    `).run();
   }
 
   // ---- Action Grants ----
 
   registerGrant(input: RegisterGrantInput): TriggerActionGrant {
+    if (this.disposed) throw new Error('TriggerEngine is disposed');
     const previous = this.getGrant(input.id.trim());
     const grant = createActionGrant(input, previous);
     this.db.query(`
@@ -248,6 +274,7 @@ export class TriggerEngine {
   }
 
   getGrant(id: string): TriggerActionGrant | undefined {
+    if (this.disposed) return undefined;
     const r = this.db.query<GrantDbRow, [string]>(
       'SELECT * FROM mod_trigger_grants WHERE id = ?',
     ).get(id);
@@ -270,8 +297,9 @@ export class TriggerEngine {
   }
 
   listGrants(): TriggerActionGrant[] {
+    if (this.disposed) return [];
     const rows = this.db.query<GrantDbRow, []>(
-      'SELECT * FROM mod_trigger_grants ORDER BY confirmed_at DESC',
+      'SELECT * FROM mod_trigger_grants ORDER BY confirmed_at DESC, rowid DESC',
     ).all();
     const result: TriggerActionGrant[] = [];
     for (const r of rows) {
@@ -282,6 +310,7 @@ export class TriggerEngine {
   }
 
   revokeGrant(id: string): boolean {
+    if (this.disposed) throw new Error('TriggerEngine is disposed');
     return this.db.query('DELETE FROM mod_trigger_grants WHERE id = ?').run(id).changes > 0;
   }
 
@@ -291,6 +320,16 @@ export class TriggerEngine {
     timeoutMs?: number,
     pinnedAction?: TriggerApprovedAction,
   ): Promise<GrantExecutionResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        refused: true,
+        exitCode: -1,
+        stdout: '',
+        stderr: 'TriggerEngine is disposed',
+        error: 'TriggerEngine is disposed',
+      };
+    }
     const grant = this.getGrant(grantId);
     return executeActionGrant(grant, pinnedDigest, {
       pinnedAction,
@@ -315,6 +354,7 @@ export class TriggerEngine {
     readonly cooldownMs?: number | undefined;
     readonly maxPerHour?: number | undefined;
   }): TriggerRule {
+    if (this.disposed) throw new Error('TriggerEngine is disposed');
     const name = redactLocalText(input.name.trim());
     const eventType = input.eventType.trim();
     const actionPrompt = redactLocalText(input.actionPrompt.trim());
@@ -325,8 +365,8 @@ export class TriggerEngine {
     if (!name || !eventType || !actionPrompt) {
       throw new Error('Trigger name, eventType, and actionPrompt cannot be empty');
     }
-    if (input.extractor?.kind === 'regex') {
-      compileSafeTriggerRegex(input.extractor.pattern, 'Trigger extractor regex');
+    if (input.extractor) {
+      validateExtractorSpec(input.extractor);
     }
 
     let grantId: string | undefined;
@@ -386,6 +426,7 @@ export class TriggerEngine {
   }
 
   list(): TriggerRule[] {
+    if (this.disposed) return [];
     return this.db.query<TriggerDbRow, []>(
       'SELECT * FROM mod_triggers ORDER BY rowid DESC',
     ).all().map((r) => {
@@ -415,17 +456,19 @@ export class TriggerEngine {
   }
 
   delete(id: string): boolean {
+    if (this.disposed) throw new Error('TriggerEngine is disposed');
     return this.db.query('DELETE FROM mod_triggers WHERE id = ?').run(id).changes > 0;
   }
 
   listFirings(triggerId?: string, limit = 50): TriggerFiringRecord[] {
+    if (this.disposed) return [];
     const cap = Math.max(1, Math.min(limit, 500));
     const rows = triggerId
       ? this.db.query<FiringDbRow, [string, number]>(
-          'SELECT * FROM mod_trigger_firings WHERE trigger_id = ? ORDER BY fired_at DESC LIMIT ?',
+          'SELECT * FROM mod_trigger_firings WHERE trigger_id = ? ORDER BY fired_at DESC, rowid DESC LIMIT ?',
         ).all(triggerId, cap)
       : this.db.query<FiringDbRow, [number]>(
-          'SELECT * FROM mod_trigger_firings ORDER BY fired_at DESC LIMIT ?',
+          'SELECT * FROM mod_trigger_firings ORDER BY fired_at DESC, rowid DESC LIMIT ?',
         ).all(cap);
     return rows.map((r) => ({
       id: r.id,
@@ -447,6 +490,21 @@ export class TriggerEngine {
     return row?.cnt ?? 0;
   }
 
+  private redactObservationForStorage(obs: TriggerObservation): TriggerObservation {
+    const redactedValue = redactValue(obs.value, 'local') as TriggerObservation['value'];
+    const rawStable = stableText(redactedValue);
+    const redactedText = redactLocalText(rawStable);
+    const safeValue: TriggerObservation['value'] = redactedText !== rawStable ? redactedText : redactedValue;
+    return storedObservation({
+      at: obs.at,
+      value: safeValue,
+      text: redactedText,
+      numeric: numericOf(safeValue),
+      hash: observationHash(obs),
+      ...(obs.truncated !== undefined ? { truncated: obs.truncated } : {}),
+    });
+  }
+
   private recordFiring(
     triggerId: string,
     eventType: string,
@@ -457,71 +515,139 @@ export class TriggerEngine {
     detail?: string,
   ): string {
     const id = `fire_${randomUUID().slice(0, 10)}`;
-    const stored = storedObservation(obs);
+    const stored = this.redactObservationForStorage(obs);
+    const safeDetail = detail !== undefined ? redactLocalText(detail) : null;
     this.db.query(`
       INSERT INTO mod_trigger_firings
       (id, trigger_id, event_type, observation_hash, observation_sample, grant_id, status, detail, fired_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, triggerId, eventType, stored.hash, stored.text, grantId ?? null, status, detail ?? null, now);
-    // Keep firings table bounded (latest 2000 rows)
+    `).run(id, triggerId, eventType, stored.hash, stored.text, grantId ?? null, status, safeDetail, now);
+    // Keep firings table bounded (latest 2000 rows), preserving all firings inside the active 1-hour rate-limit window
     this.db.query(`
       DELETE FROM mod_trigger_firings
-      WHERE id NOT IN (SELECT id FROM mod_trigger_firings ORDER BY fired_at DESC LIMIT 2000)
-    `).run();
+      WHERE fired_at < ?
+        AND id NOT IN (SELECT id FROM mod_trigger_firings ORDER BY fired_at DESC, rowid DESC LIMIT 2000)
+    `).run(now - 3_600_000);
     return id;
   }
 
-  private evaluateInternal(eventType: string, payloadText: string, now = Date.now()): Array<{
+  private updateFiringStatus(
+    firingId: string,
+    status: TriggerFiringRecord['status'],
+    detail?: string,
+  ): void {
+    if (this.disposed) return;
+    const safeDetail = detail !== undefined ? redactLocalText(detail) : null;
+    try {
+      this.db.query('UPDATE mod_trigger_firings SET status = ?, detail = ? WHERE id = ?').run(
+        status,
+        safeDetail,
+        firingId,
+      );
+    } catch (err) {
+      if (this.disposed || (err instanceof Error && /closed/i.test(err.message))) return;
+      throw err;
+    }
+  }
+
+  private evaluateInternal(
+    eventType: string,
+    payloadText: string,
+    now: number,
+    reservePendingForGrants: boolean,
+  ): Array<{
     readonly rule: TriggerRule;
     readonly observation: TriggerObservation;
+    readonly firingId: string;
   }> {
-    const matches: Array<{ readonly rule: TriggerRule; readonly observation: TriggerObservation }> = [];
-    for (const rule of this.list()) {
-      if (!rule.enabled) continue;
-      if (rule.eventType !== '*' && rule.eventType !== eventType) continue;
+    if (this.disposed) return [];
+    const runAtomic = this.db.transaction(() => {
+      const matches: Array<{
+        readonly rule: TriggerRule;
+        readonly observation: TriggerObservation;
+        readonly firingId: string;
+      }> = [];
+      let cachedSafePayload: string | undefined;
+      const getSafePayload = (): string => {
+        if (cachedSafePayload === undefined) {
+          cachedSafePayload = redactPayloadForExtraction(payloadText);
+        }
+        return cachedSafePayload;
+      };
+      const evalPayload = payloadText.length > MAX_TRIGGER_PAYLOAD_CHARS
+        ? (looksLikeJsonPayload(payloadText)
+          ? '[OVERSIZED_JSON_REDACTED]'
+          : payloadText.slice(0, MAX_TRIGGER_PAYLOAD_CHARS))
+        : payloadText;
+      for (const rule of this.list()) {
+        if (!rule.enabled) continue;
+        if (rule.eventType !== '*' && rule.eventType !== eventType) continue;
 
-      let extracted;
-      try {
-        extracted = extractValue(payloadText, rule.extractor);
-      } catch {
-        continue;
+        let extracted: TriggerValue;
+        try {
+          extracted = extractValue(evalPayload, rule.extractor);
+        } catch {
+          continue;
+        }
+        const obs = toObservation(extracted, now);
+        let safeExtracted: TriggerValue;
+        try {
+          safeExtracted = extractValue(getSafePayload(), rule.extractor);
+        } catch {
+          safeExtracted = null;
+        }
+        const safeObs = toObservation(safeExtracted, now);
+        const safeCompact = this.redactObservationForStorage({
+          ...safeObs,
+          hash: observationHash(obs),
+        });
+
+        const matched = matchesCondition({
+          operator: rule.operator,
+          current: obs,
+          previous: rule.lastObservation,
+          targetValue: rule.targetValue ?? rule.contains,
+          fromValue: rule.fromValue,
+        });
+
+        // Always persist the redacted latest observation so `changed` and `transition` have accurate prior state
+        this.db.query('UPDATE mod_triggers SET last_observation_json = ? WHERE id = ?').run(
+          JSON.stringify(safeCompact),
+          rule.id,
+        );
+
+        if (!matched) continue;
+        if (rule.lastFiredAt !== undefined && now - rule.lastFiredAt < rule.cooldownMs) continue;
+        if (rule.maxPerHour !== undefined && this.countFiringsInLastHour(rule.id, now) >= rule.maxPerHour) continue;
+
+        this.db.query('UPDATE mod_triggers SET last_fired_at = ? WHERE id = ?').run(now, rule.id);
+        const initialStatus: TriggerFiringRecord['status'] =
+          reservePendingForGrants && rule.grantId ? 'pending' : 'fired';
+        const firingId = this.recordFiring(
+          rule.id,
+          eventType,
+          safeCompact,
+          initialStatus,
+          now,
+          rule.grantId,
+        );
+        matches.push({
+          rule: { ...rule, lastFiredAt: now, lastObservation: safeCompact },
+          observation: safeCompact,
+          firingId,
+        });
       }
-      const obs = toObservation(extracted, now);
-      const compact = storedObservation(obs);
+      return matches;
+    });
+    return runAtomic.immediate();
+  }
 
-      const matched = matchesCondition({
-        operator: rule.operator,
-        current: obs,
-        previous: rule.lastObservation,
-        targetValue: rule.targetValue ?? rule.contains,
-        fromValue: rule.fromValue,
-      });
-
-      // Always persist the latest observation so `changed` and `transition` have accurate prior state
-      this.db.query('UPDATE mod_triggers SET last_observation_json = ? WHERE id = ?').run(
-        JSON.stringify(compact),
-        rule.id,
-      );
-
-      if (!matched) continue;
-      if (rule.lastFiredAt !== undefined && now - rule.lastFiredAt < rule.cooldownMs) continue;
-      if (rule.maxPerHour !== undefined && this.countFiringsInLastHour(rule.id, now) >= rule.maxPerHour) continue;
-
-      this.db.query('UPDATE mod_triggers SET last_fired_at = ? WHERE id = ?').run(now, rule.id);
-      matches.push({
-        rule: { ...rule, lastFiredAt: now, lastObservation: compact },
-        observation: compact,
-      });
-    }
-    return matches;
+  evaluateDetailed(eventType: string, payloadText: string, now = Date.now()): TriggerEvaluationOutcome[] {
+    return this.evaluateInternal(eventType, payloadText, now, false);
   }
 
   evaluate(eventType: string, payloadText: string, now = Date.now()): TriggerRule[] {
-    const matched = this.evaluateInternal(eventType, payloadText, now);
-    for (const m of matched) {
-      this.recordFiring(m.rule.id, eventType, m.observation, 'fired', now, m.rule.grantId);
-    }
-    return matched.map((m) => m.rule);
+    return this.evaluateDetailed(eventType, payloadText, now).map((m) => m.rule);
   }
 
   async evaluateAndExecute(
@@ -529,29 +655,44 @@ export class TriggerEngine {
     payloadText: string,
     now = Date.now(),
   ): Promise<TriggerEvaluationOutcome[]> {
-    const matched = this.evaluateInternal(eventType, payloadText, now);
+    if (this.disposed) return [];
+    const matched = this.evaluateInternal(eventType, payloadText, now, true);
     const outcomes: TriggerEvaluationOutcome[] = [];
     for (const m of matched) {
+      if (this.disposed) break;
       if (m.rule.grantId) {
-        const res = await this.executeGrant(m.rule.grantId, m.rule.grantDigest ?? '', undefined, m.rule.grantApprovedAction);
-        const status: TriggerFiringRecord['status'] = res.ok
-          ? 'grant_executed'
-          : res.refused
-            ? 'grant_refused'
-            : 'grant_failed';
-        const firingId = this.recordFiring(
-          m.rule.id,
-          eventType,
-          m.observation,
-          status,
-          now,
-          m.rule.grantId,
-          res.error ?? (res.ok ? `exit=${res.exitCode}` : `exit=${res.exitCode}: ${res.stderr.slice(0, 200)}`),
-        );
-        outcomes.push({ rule: m.rule, observation: m.observation, firingId, grantResult: res });
+        try {
+          const res = await this.executeGrant(m.rule.grantId, m.rule.grantDigest ?? '', undefined, m.rule.grantApprovedAction);
+          if (this.disposed) break;
+          const status: TriggerFiringRecord['status'] = res.ok
+            ? 'grant_executed'
+            : res.refused
+              ? 'grant_refused'
+              : 'grant_failed';
+          const safeStderr = redactLocalText(res.stderr).slice(0, 200);
+          const detail = res.error ?? (res.ok ? `exit=${res.exitCode}` : `exit=${res.exitCode}: ${safeStderr}`);
+          this.updateFiringStatus(m.firingId, status, detail);
+          outcomes.push({ rule: m.rule, observation: m.observation, firingId: m.firingId, grantResult: res });
+        } catch (err) {
+          if (this.disposed) break;
+          const errMsg = redactLocalText(err instanceof Error ? err.message : String(err));
+          this.updateFiringStatus(m.firingId, 'grant_failed', errMsg.slice(0, 240));
+          outcomes.push({
+            rule: m.rule,
+            observation: m.observation,
+            firingId: m.firingId,
+            grantResult: {
+              ok: false,
+              refused: false,
+              exitCode: -1,
+              stdout: '',
+              stderr: errMsg,
+              error: errMsg,
+            },
+          });
+        }
       } else {
-        const firingId = this.recordFiring(m.rule.id, eventType, m.observation, 'fired', now);
-        outcomes.push({ rule: m.rule, observation: m.observation, firingId });
+        outcomes.push({ rule: m.rule, observation: m.observation, firingId: m.firingId });
       }
     }
     return outcomes;
@@ -563,6 +704,7 @@ export class TriggerEngine {
     readonly id: string;
     readonly eventType: string;
   } {
+    if (this.disposed) throw new Error('TriggerEngine is disposed');
     const id = config.id?.trim() || `stream_${randomUUID().slice(0, 10)}`;
     if (!this.streamWatchers.has(id) && this.streamWatchers.size >= 64) {
       throw new Error('Maximum stream watcher limit (64) reached');
@@ -575,16 +717,20 @@ export class TriggerEngine {
   pushStreamChunk(id: string, chunk: string, now = Date.now()): {
     readonly events: readonly StreamLineEvent[];
     readonly fired: readonly TriggerRule[];
+    readonly outcomes: readonly TriggerEvaluationOutcome[];
     readonly stats: StreamProcessorStats;
   } {
+    if (this.disposed) {
+      return { events: [], fired: [], outcomes: [], stats: EMPTY_STREAM_STATS };
+    }
     const proc = this.streamWatchers.get(id);
     if (!proc) throw new Error(`Stream watcher not found: ${id}`);
     const events = proc.push(chunk, now);
-    const fired: TriggerRule[] = [];
+    const outcomes: TriggerEvaluationOutcome[] = [];
     for (const ev of events) {
-      fired.push(...this.evaluate(ev.eventType, ev.line, ev.at));
+      outcomes.push(...this.evaluateDetailed(ev.eventType, ev.line, ev.at));
     }
-    return { events, fired, stats: proc.stats() };
+    return { events, fired: outcomes.map((o) => o.rule), outcomes, stats: proc.stats() };
   }
 
   async pushStreamChunkAndExecute(id: string, chunk: string, now = Date.now()): Promise<{
@@ -593,11 +739,15 @@ export class TriggerEngine {
     readonly outcomes: readonly TriggerEvaluationOutcome[];
     readonly stats: StreamProcessorStats;
   }> {
+    if (this.disposed) {
+      return { events: [], fired: [], outcomes: [], stats: EMPTY_STREAM_STATS };
+    }
     const proc = this.streamWatchers.get(id);
     if (!proc) throw new Error(`Stream watcher not found: ${id}`);
     const events = proc.push(chunk, now);
     const outcomes: TriggerEvaluationOutcome[] = [];
     for (const ev of events) {
+      if (this.disposed) break;
       outcomes.push(...(await this.evaluateAndExecute(ev.eventType, ev.line, ev.at)));
     }
     return { events, fired: outcomes.map((o) => o.rule), outcomes, stats: proc.stats() };
@@ -606,16 +756,20 @@ export class TriggerEngine {
   flushStreamWatcher(id: string, finish = false, now = Date.now()): {
     readonly events: readonly StreamLineEvent[];
     readonly fired: readonly TriggerRule[];
+    readonly outcomes: readonly TriggerEvaluationOutcome[];
     readonly stats: StreamProcessorStats;
   } {
+    if (this.disposed) {
+      return { events: [], fired: [], outcomes: [], stats: EMPTY_STREAM_STATS };
+    }
     const proc = this.streamWatchers.get(id);
     if (!proc) throw new Error(`Stream watcher not found: ${id}`);
     const events = finish ? proc.finish(now) : proc.flush();
-    const fired: TriggerRule[] = [];
+    const outcomes: TriggerEvaluationOutcome[] = [];
     for (const ev of events) {
-      fired.push(...this.evaluate(ev.eventType, ev.line, ev.at));
+      outcomes.push(...this.evaluateDetailed(ev.eventType, ev.line, ev.at));
     }
-    return { events, fired, stats: proc.stats() };
+    return { events, fired: outcomes.map((o) => o.rule), outcomes, stats: proc.stats() };
   }
 
   async flushStreamWatcherAndExecute(id: string, finish = false, now = Date.now()): Promise<{
@@ -624,21 +778,27 @@ export class TriggerEngine {
     readonly outcomes: readonly TriggerEvaluationOutcome[];
     readonly stats: StreamProcessorStats;
   }> {
+    if (this.disposed) {
+      return { events: [], fired: [], outcomes: [], stats: EMPTY_STREAM_STATS };
+    }
     const proc = this.streamWatchers.get(id);
     if (!proc) throw new Error(`Stream watcher not found: ${id}`);
     const events = finish ? proc.finish(now) : proc.flush();
     const outcomes: TriggerEvaluationOutcome[] = [];
     for (const ev of events) {
+      if (this.disposed) break;
       outcomes.push(...(await this.evaluateAndExecute(ev.eventType, ev.line, ev.at)));
     }
     return { events, fired: outcomes.map((o) => o.rule), outcomes, stats: proc.stats() };
   }
 
   removeStreamWatcher(id: string): boolean {
+    if (this.disposed) return false;
     return this.streamWatchers.delete(id);
   }
 
   listStreamWatchers(): Array<{ readonly id: string; readonly eventType: string; readonly stats: StreamProcessorStats }> {
+    if (this.disposed) return [];
     return [...this.streamWatchers.values()].map((p) => ({
       id: p.id,
       eventType: p.eventType,
@@ -648,6 +808,11 @@ export class TriggerEngine {
 
   clearStreamWatchers(): void {
     this.streamWatchers.clear();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.clearStreamWatchers();
   }
 }
 
@@ -663,12 +828,22 @@ export function createTriggersModule(
   onEngineReady?: (engine: TriggerEngine | null) => void,
   options?: {
     readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+    readonly onPromptTrigger?: ((outcome: TriggerEvaluationOutcome) => Promise<void> | void) | undefined;
   },
 ): GoodVibesModule {
   let engine: TriggerEngine | null = null;
-  const getEngine = (): TriggerEngine => {
-    if (!engine) engine = new TriggerEngine(db, options);
-    return engine;
+  let disposed = false;
+  let generation = 0;
+  const dispatchPromptOutcomes = async (
+    outcomes: readonly TriggerEvaluationOutcome[],
+    gen: number,
+  ): Promise<void> => {
+    if (!options?.onPromptTrigger) return;
+    for (const outcome of outcomes) {
+      if (disposed || gen !== generation) return;
+      if (outcome.rule.grantId) continue;
+      await Promise.resolve(options.onPromptTrigger(outcome)).catch(() => {});
+    }
   };
   return defineModule({
     manifest: {
@@ -693,7 +868,19 @@ export function createTriggersModule(
       ],
     },
     setup(ctx) {
-      onEngineReady?.(getEngine());
+      disposed = false;
+      generation += 1;
+      const gen = generation;
+      engine?.dispose();
+      engine = new TriggerEngine(db, options);
+      const activeEngine = engine;
+      const assertActive = (): TriggerEngine => {
+        if (disposed || gen !== generation || !engine) {
+          throw new Error('Triggers module disposed');
+        }
+        return activeEngine;
+      };
+      onEngineReady?.(activeEngine);
       ctx.registerRpc({
         method: 'triggers.create',
         riskClass: 'admin',
@@ -712,30 +899,34 @@ export function createTriggersModule(
           cooldownMs: z.number().int().nonnegative().optional(),
           maxPerHour: z.number().int().min(1).max(10_000).optional(),
         }),
-        handler: async (p) => getEngine().create(p),
+        handler: async (p) => assertActive().create(p),
       });
       ctx.registerRpc({
         method: 'triggers.list',
         riskClass: 'read',
         description: 'List trigger rules',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ triggers: getEngine().list() }),
+        handler: async () => ({ triggers: assertActive().list() }),
       });
       ctx.registerRpc({
         method: 'triggers.evaluate',
-        riskClass: 'write',
+        riskClass: 'exec',
         description: 'Evaluate an event against active trigger rules and optionally execute pinned action grants',
         inputSchema: z.object({
           eventType: z.string().min(1),
-          payloadText: z.string(),
+          payloadText: z.string().max(MAX_TRIGGER_PAYLOAD_CHARS),
           executeGrants: z.boolean().optional(),
         }),
         handler: async (p) => {
+          const eng = assertActive();
           if (p.executeGrants) {
-            const outcomes = await getEngine().evaluateAndExecute(p.eventType, p.payloadText);
+            const outcomes = await eng.evaluateAndExecute(p.eventType, p.payloadText);
+            await dispatchPromptOutcomes(outcomes, gen);
             return { fired: outcomes.map((o) => o.rule), outcomes };
           }
-          return { fired: getEngine().evaluate(p.eventType, p.payloadText) };
+          const outcomes = eng.evaluateDetailed(p.eventType, p.payloadText);
+          await dispatchPromptOutcomes(outcomes, gen);
+          return { fired: outcomes.map((o) => o.rule), outcomes };
         },
       });
       ctx.registerRpc({
@@ -743,7 +934,7 @@ export function createTriggersModule(
         riskClass: 'admin',
         description: 'Delete a trigger rule',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ deleted: getEngine().delete(p.id) }),
+        handler: async (p) => ({ deleted: assertActive().delete(p.id) }),
       });
       ctx.registerRpc({
         method: 'triggers.firings',
@@ -753,7 +944,7 @@ export function createTriggersModule(
           triggerId: z.string().min(1).optional(),
           limit: z.number().int().min(1).max(500).optional(),
         }).optional(),
-        handler: async (p) => ({ firings: getEngine().listFirings(p?.triggerId, p?.limit) }),
+        handler: async (p) => ({ firings: assertActive().listFirings(p?.triggerId, p?.limit) }),
       });
       ctx.registerRpc({
         method: 'triggers.grants.register',
@@ -767,21 +958,21 @@ export function createTriggersModule(
           cwd: z.string().min(1).optional(),
           confirmedBy: z.string().trim().min(1).max(128),
         }),
-        handler: async (p) => getEngine().registerGrant(p),
+        handler: async (p) => assertActive().registerGrant(p),
       });
       ctx.registerRpc({
         method: 'triggers.grants.list',
         riskClass: 'read',
         description: 'List registered trigger action grants',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ grants: getEngine().listGrants() }),
+        handler: async () => ({ grants: assertActive().listGrants() }),
       });
       ctx.registerRpc({
         method: 'triggers.grants.revoke',
         riskClass: 'admin',
         description: 'Revoke a trigger action grant',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ revoked: getEngine().revokeGrant(p.id) }),
+        handler: async (p) => ({ revoked: assertActive().revokeGrant(p.id) }),
       });
       ctx.registerRpc({
         method: 'triggers.stream.create',
@@ -795,46 +986,62 @@ export function createTriggersModule(
           dedupTtlMs: z.number().int().min(0).max(86_400_000).optional(),
           maxQueue: z.number().int().min(1).max(10_000).optional(),
         }),
-        handler: async (p) => getEngine().createStreamWatcher(p),
+        handler: async (p) => assertActive().createStreamWatcher(p),
       });
       ctx.registerRpc({
         method: 'triggers.stream.push',
-        riskClass: 'write',
+        riskClass: 'exec',
         description: 'Push a text chunk into a stream watcher and evaluate matching triggers',
         inputSchema: z.object({
           id: z.string().min(1),
           chunk: z.string().max(1_048_576),
           executeGrants: z.boolean().optional(),
         }),
-        handler: async (p) =>
-          p.executeGrants
-            ? getEngine().pushStreamChunkAndExecute(p.id, p.chunk)
-            : getEngine().pushStreamChunk(p.id, p.chunk),
+        handler: async (p) => {
+          const eng = assertActive();
+          if (p.executeGrants) {
+            const res = await eng.pushStreamChunkAndExecute(p.id, p.chunk);
+            await dispatchPromptOutcomes(res.outcomes, gen);
+            return res;
+          }
+          const res = eng.pushStreamChunk(p.id, p.chunk);
+          await dispatchPromptOutcomes(res.outcomes, gen);
+          return res;
+        },
       });
       ctx.registerRpc({
         method: 'triggers.stream.flush',
-        riskClass: 'write',
+        riskClass: 'exec',
         description: 'Flush buffered lines from a stream watcher',
         inputSchema: z.object({
           id: z.string().min(1),
           finish: z.boolean().optional(),
           executeGrants: z.boolean().optional(),
         }),
-        handler: async (p) =>
-          p.executeGrants
-            ? getEngine().flushStreamWatcherAndExecute(p.id, p.finish ?? false)
-            : getEngine().flushStreamWatcher(p.id, p.finish ?? false),
+        handler: async (p) => {
+          const eng = assertActive();
+          if (p.executeGrants) {
+            const res = await eng.flushStreamWatcherAndExecute(p.id, p.finish ?? false);
+            await dispatchPromptOutcomes(res.outcomes, gen);
+            return res;
+          }
+          const res = eng.flushStreamWatcher(p.id, p.finish ?? false);
+          await dispatchPromptOutcomes(res.outcomes, gen);
+          return res;
+        },
       });
       ctx.registerRpc({
         method: 'triggers.stream.remove',
         riskClass: 'admin',
         description: 'Remove a stream watcher',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ removed: getEngine().removeStreamWatcher(p.id) }),
+        handler: async (p) => ({ removed: assertActive().removeStreamWatcher(p.id) }),
       });
     },
     dispose() {
-      engine?.clearStreamWatchers();
+      disposed = true;
+      generation += 1;
+      engine?.dispose();
       engine = null;
       onEngineReady?.(null);
     },

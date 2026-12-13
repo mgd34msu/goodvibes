@@ -108,12 +108,33 @@ export async function askEach<Items extends BatteryItems, const Item extends key
       }
     }
     const subject = subjects[indexes[0]!]!;
-    const askedState = !single
+    const isPlainObj = (v: unknown): v is Record<string, unknown> =>
+      v !== null && typeof v === 'object' && !Array.isArray(v);
+    const hasSharedState = isPlainObj(state)
+      ? Object.keys(state).length > 0
+      : Array.isArray(state)
+        ? state.length > 0
+        : typeof state === 'string'
+          ? state.length > 0
+          : state !== null && state !== undefined;
+    const askedState: EntryType = !single
       ? state
-      : subjectKey === 'subject'
+      : !hasSharedState && subjectKey === 'subject'
         ? subject
-        : (toJson({ ...(state as Record<string, unknown>), [subjectKey]: subject }) as EntryType);
-    const result = await askAs(port, battery, 'battery', askedState, questions, call);
+        : isPlainObj(state)
+          ? (toJson({ ...state, [subjectKey]: subject }) as EntryType)
+          : (toJson({ ...(hasSharedState ? { state } : {}), [subjectKey]: subject }) as EntryType);
+    const askedHeader = !single && battery.withoutContext && battery.withoutContext.length > 0
+      ? {
+          ...battery,
+          withoutContext: indexes.flatMap((index) =>
+            battery.withoutContext!
+              .filter((item) => items.includes(item as Item))
+              .map((item) => keyOf(item, index)),
+          ),
+        }
+      : battery;
+    const result = await askAs(port, askedHeader, 'battery', askedState, questions, call);
     answeredBy?.(result as JudgmentResult<Questions>);
 
     const read: Record<string, YesNoReading> = {};

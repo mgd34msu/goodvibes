@@ -1,10 +1,58 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, RefreshCw, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { computeLineDiff } from '../lib/line-diff.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+
+export const DEFAULT_VISIBLE_DIFF_ROWS = 800;
+
+/**
+ * Walk full ancestor + descendant lineage for a session so multi-level forks (`A -> B -> C`)
+ * and cousins all appear together in the branch switcher & BranchCompareDrawer.
+ */
+export function collectBranchLineage(
+  activeSession: SessionRecord | undefined,
+  allSessions: readonly SessionRecord[],
+): SessionRecord[] {
+  if (!activeSession) return [];
+  const byId = new Map<string, SessionRecord>();
+  for (const s of allSessions) byId.set(s.id, s);
+
+  // Walk upward to root ancestor (cycle-safe)
+  let root = activeSession;
+  const visitedAncestors = new Set<string>([root.id]);
+  while (root.parentSessionId && !visitedAncestors.has(root.parentSessionId)) {
+    const parent = byId.get(root.parentSessionId);
+    if (!parent) break;
+    visitedAncestors.add(parent.id);
+    root = parent;
+  }
+
+  // BFS downward from root to collect full family tree
+  const childrenByParent = new Map<string, SessionRecord[]>();
+  for (const s of allSessions) {
+    if (!s.parentSessionId) continue;
+    const list = childrenByParent.get(s.parentSessionId) ?? [];
+    list.push(s);
+    childrenByParent.set(s.parentSessionId, list);
+  }
+
+  const family: SessionRecord[] = [];
+  const seen = new Set<string>();
+  const queue: SessionRecord[] = [root];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (seen.has(current.id)) continue;
+    seen.add(current.id);
+    family.push(current);
+    for (const child of childrenByParent.get(current.id) ?? []) {
+      if (!seen.has(child.id)) queue.push(child);
+    }
+  }
+  return family.length > 1 ? family : [];
+}
 
 export function BranchCompareDrawer(props: {
   readonly open: boolean;
@@ -34,6 +82,7 @@ export function BranchCompareDrawer(props: {
   const [mode, setMode] = useState<'chat' | 'git'>(initialMode);
   const [targetSessionId, setTargetSessionId] = useState<string>('');
   const [targetMessages, setTargetMessages] = useState<MessageRecord[]>([]);
+  const [showAllDiffRows, setShowAllDiffRows] = useState(false);
 
   const [gitBranches, setGitBranches] = useState<string[]>([]);
   const [currentGitBranch, setCurrentGitBranch] = useState('');
@@ -42,14 +91,25 @@ export function BranchCompareDrawer(props: {
   const [gitDiffText, setGitDiffText] = useState('');
   const [loadingGit, setLoadingGit] = useState(false);
 
+  const gitBranchesGenRef = useRef(0);
+
+  const otherSiblings = useMemo(
+    () => branchSiblings.filter((b) => b.id !== activeSession?.id),
+    [branchSiblings, activeSession?.id],
+  );
+
   useEffect(() => {
     if (!open) return;
     setMode(initialMode);
-    if (branchSiblings.length > 1) {
-      const other = branchSiblings.find((b) => b.id !== activeSession?.id) ?? branchSiblings[0];
-      if (other) setTargetSessionId(other.id);
+    setShowAllDiffRows(false);
+    if (otherSiblings.length > 0) {
+      setTargetSessionId((prev) =>
+        prev && otherSiblings.some((b) => b.id === prev) ? prev : otherSiblings[0]!.id,
+      );
+    } else {
+      setTargetSessionId('');
     }
-  }, [open, initialMode, branchSiblings, activeSession?.id]);
+  }, [open, initialMode, otherSiblings]);
 
   useEffect(() => {
     if (!open) return;
@@ -67,9 +127,10 @@ export function BranchCompareDrawer(props: {
   useEffect(() => {
     if (!open || mode !== 'chat' || !client || !targetSessionId) {
       setTargetMessages([]);
-      return;
+      return undefined;
     }
     let cancelled = false;
+    setShowAllDiffRows(false);
     void client
       .call<{ messages: MessageRecord[] }>('session.detail', { sessionId: targetSessionId })
       .then((res) => {
@@ -78,27 +139,35 @@ export function BranchCompareDrawer(props: {
       .catch(() => {
         if (!cancelled) setTargetMessages([]);
       });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, [open, mode, client, targetSessionId]);
 
-  const loadGitBranches = async (): Promise<void> => {
+  const loadGitBranches = useCallback(async (): Promise<void> => {
     if (!client || !activeCwd) return;
+    const gen = ++gitBranchesGenRef.current;
     setLoadingGit(true);
     try {
       const res = await client.call<{ current: string; branches: string[] }>('git.branches', { cwd: activeCwd });
+      if (gitBranchesGenRef.current !== gen) return;
       const list = res.branches ?? [];
       setGitBranches(list);
-      setCurrentGitBranch(res.current || list[0] || 'HEAD');
       const current = res.current || list[0] || 'HEAD';
+      setCurrentGitBranch(current);
       const fallbackBase = list.find((b) => b !== current) ?? current;
-      setBaseRef((prev) => prev || fallbackBase);
-      setTargetRef((prev) => prev || current);
+      setBaseRef((prev) => (prev && list.includes(prev) ? prev : fallbackBase));
+      setTargetRef((prev) => (prev && list.includes(prev) ? prev : current));
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (gitBranchesGenRef.current === gen) {
+        onNotify(errMsg(err), 'error');
+      }
     } finally {
-      setLoadingGit(false);
+      if (gitBranchesGenRef.current === gen) {
+        setLoadingGit(false);
+      }
     }
-  };
+  }, [client, activeCwd, onNotify]);
 
   useEffect(() => {
     setBaseRef('');
@@ -107,10 +176,13 @@ export function BranchCompareDrawer(props: {
     if (open && mode === 'git') {
       void loadGitBranches();
     }
-  }, [open, mode, activeCwd]);
+    return () => {
+      gitBranchesGenRef.current += 1;
+    };
+  }, [open, mode, activeCwd, loadGitBranches]);
 
   useEffect(() => {
-    if (!open || mode !== 'git' || !client || !activeCwd || !baseRef || !targetRef) return;
+    if (!open || mode !== 'git' || !client || !activeCwd || !baseRef || !targetRef) return undefined;
     let cancelled = false;
     setLoadingGit(true);
     void client
@@ -127,14 +199,25 @@ export function BranchCompareDrawer(props: {
       .finally(() => {
         if (!cancelled) setLoadingGit(false);
       });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, [open, mode, client, activeCwd, baseRef, targetRef, onNotify]);
 
   const chatDiff = useMemo(() => {
+    if (otherSiblings.length === 0 || !targetSessionId) {
+      return { rows: [], additions: 0, deletions: 0, truncated: false };
+    }
     const format = (msgs: readonly MessageRecord[]): string =>
       msgs.map((m) => `[${m.role.toUpperCase()}] ${m.content}`).join('\n\n');
     return computeLineDiff(format(activeMessages), format(targetMessages));
-  }, [activeMessages, targetMessages]);
+  }, [activeMessages, targetMessages, otherSiblings.length, targetSessionId]);
+
+  const visibleChatRows = useMemo(
+    () => (showAllDiffRows ? chatDiff.rows : chatDiff.rows.slice(0, DEFAULT_VISIBLE_DIFF_ROWS)),
+    [chatDiff.rows, showAllDiffRows],
+  );
+  const hiddenRowCount = Math.max(0, chatDiff.rows.length - visibleChatRows.length);
 
   const parsedGitFiles = useMemo(() => parseUnifiedDiff(gitDiffText), [gitDiffText]);
 
@@ -146,7 +229,7 @@ export function BranchCompareDrawer(props: {
         <div className="gv-row-between">
           <h3><GitBranch size={16} /> Compare Branches</h3>
           <div className="gv-row">
-            {branchSiblings.length > 1 && (
+            {otherSiblings.length > 0 && (
               <button
                 type="button"
                 className={`gv-btn ${mode === 'chat' ? 'gv-btn-accent' : ''}`}
@@ -169,50 +252,69 @@ export function BranchCompareDrawer(props: {
         </div>
 
         {mode === 'chat' ? (
-          <>
-            <div className="gv-row-between">
-              <span className="gv-muted" style={{ fontSize: 12 }}>
-                Current: <strong>{activeSession?.title ?? 'Session'}</strong> vs
-              </span>
-              <div className="gv-row">
-                <select
-                  className="gv-select"
-                  value={targetSessionId}
-                  onChange={(e) => setTargetSessionId(e.target.value)}
-                >
-                  {branchSiblings
-                    .filter((b) => b.id !== activeSession?.id)
-                    .map((b) => <option key={b.id} value={b.id}>{b.title}</option>)}
-                </select>
-                {targetSessionId && onSelectSession && (
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => { onSelectSession(targetSessionId); onClose(); }}
+          otherSiblings.length === 0 ? (
+            <div className="gv-muted" style={{ padding: 16 }}>
+              No sibling conversation branches found for this session. Fork from any message to compare chat branches, or switch to <strong>Git Branches</strong> above.
+            </div>
+          ) : (
+            <>
+              <div className="gv-row-between">
+                <span className="gv-muted" style={{ fontSize: 12 }}>
+                  Current: <strong>{activeSession?.title ?? 'Session'}</strong> vs
+                </span>
+                <div className="gv-row">
+                  <select
+                    aria-label="Comparison branch session"
+                    className="gv-select"
+                    value={targetSessionId}
+                    onChange={(e) => setTargetSessionId(e.target.value)}
                   >
-                    Switch To Branch
-                  </button>
+                    {otherSiblings.map((b) => (
+                      <option key={b.id} value={b.id}>{b.title}</option>
+                    ))}
+                  </select>
+                  {targetSessionId && onSelectSession && (
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={() => { onSelectSession(targetSessionId); onClose(); }}
+                    >
+                      Switch To Branch
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="gv-row" style={{ fontSize: 12 }}>
+                <span className="gv-text-success">+{chatDiff.additions} lines</span>
+                <span className="gv-text-danger">-{chatDiff.deletions} lines</span>
+                {chatDiff.truncated && <span className="gv-pill gv-pill-warn">simplified diff (large transcript)</span>}
+              </div>
+              <div className="gv-branch-diff-scroll">
+                {chatDiff.rows.length === 0 ? (
+                  <div className="gv-muted" style={{ padding: 12 }}>Transcripts are identical.</div>
+                ) : (
+                  <>
+                    {visibleChatRows.map((row, idx) => (
+                      <div key={idx} className={`gv-diff-line ${row.kind === 'add' ? 'add' : row.kind === 'del' ? 'del' : ''}`}>
+                        {row.kind === 'add' ? '+ ' : row.kind === 'del' ? '- ' : '  '}
+                        {row.text || ' '}
+                      </div>
+                    ))}
+                    {hiddenRowCount > 0 && (
+                      <div className="gv-row-between" style={{ padding: 10, borderTop: '1px solid var(--border)' }}>
+                        <span className="gv-muted">
+                          Showing first {visibleChatRows.length.toLocaleString()} of {chatDiff.rows.length.toLocaleString()} diff lines.
+                        </span>
+                        <button type="button" className="gv-btn" onClick={() => setShowAllDiffRows(true)}>
+                          Show remaining {hiddenRowCount.toLocaleString()} lines
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
-            </div>
-            <div className="gv-row" style={{ fontSize: 12 }}>
-              <span className="gv-text-success">+{chatDiff.additions} lines</span>
-              <span className="gv-text-danger">-{chatDiff.deletions} lines</span>
-              {chatDiff.truncated && <span className="gv-pill gv-pill-warn">simplified diff (large transcript)</span>}
-            </div>
-            <div className="gv-branch-diff-scroll">
-              {chatDiff.rows.length === 0 ? (
-                <div className="gv-muted" style={{ padding: 12 }}>Transcripts are identical.</div>
-              ) : (
-                chatDiff.rows.map((row, idx) => (
-                  <div key={idx} className={`gv-diff-line ${row.kind === 'add' ? 'add' : row.kind === 'del' ? 'del' : ''}`}>
-                    {row.kind === 'add' ? '+ ' : row.kind === 'del' ? '- ' : '  '}
-                    {row.text || ' '}
-                  </div>
-                ))
-              )}
-            </div>
-          </>
+            </>
+          )
         ) : (
           <>
             <div className="gv-row-wrap">

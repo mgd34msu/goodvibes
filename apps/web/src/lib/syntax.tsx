@@ -1,18 +1,29 @@
 import type { ReactNode } from 'react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, WrapText } from 'lucide-react';
 import { highlightCodeLines } from './highlight.ts';
 
 export function HighlightedCodeBlock(props: {
   readonly code: string;
   readonly language?: string | undefined;
+  readonly autoDetect?: boolean | undefined;
 }): ReactNode {
   const [copied, setCopied] = useState(false);
   const [wrap, setWrap] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const highlighted = useMemo(
-    () => highlightCodeLines(props.code, props.language),
-    [props.code, props.language],
+    () => highlightCodeLines(props.code, props.language, { autoDetect: props.autoDetect }),
+    [props.code, props.language, props.autoDetect],
   );
 
   const displayLang = (props.language ?? '').trim().toLowerCase().replace(/^language-/, '') || highlighted.language;
@@ -21,7 +32,11 @@ export function HighlightedCodeBlock(props: {
     try {
       await navigator.clipboard.writeText(props.code);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     } catch {
       // ignore clipboard errors in restricted contexts
     }

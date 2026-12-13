@@ -51,6 +51,7 @@ export function parseSpecialUseMailboxes(listLines: readonly string[]): SpecialU
     const m = /^\*\s+LIST\s+\(([^)]*)\)\s+(?:"[^"]*"|NIL)\s+(.+)$/i.exec(line.trim());
     if (!m) continue;
     const attrs = m[1]!.toLowerCase().split(/\s+/).filter(Boolean);
+    if (attrs.includes('\\noselect') || attrs.includes('\\nonexistent')) continue;
     const rawName = m[2]!.trim();
     const mailbox = rawName.startsWith('"') && rawName.endsWith('"')
       ? rawName.slice(1, -1).replace(/\\(["\\])/g, '$1')
@@ -99,6 +100,30 @@ export function parseImapFlags(fetchLine: string): string[] {
   return m[1]!.trim().split(/\s+/).filter(Boolean);
 }
 
+export function parseImapBodyStructure(fetchLine: string): string | undefined {
+  const bsIdx = fetchLine.toUpperCase().indexOf('BODYSTRUCTURE ');
+  if (bsIdx === -1) return undefined;
+  const start = fetchLine.indexOf('(', bsIdx);
+  if (start === -1) return undefined;
+  let depth = 0;
+  let inQuote = false;
+  for (let i = start; i < fetchLine.length; i++) {
+    const ch = fetchLine[i]!;
+    if (ch === '\\' && inQuote) { i += 1; continue; }
+    if (ch === '"') { inQuote = !inQuote; continue; }
+    if (!inQuote) {
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          return fetchLine.slice(start, i + 1);
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
  * Parse a `UID FETCH` response block extracting UID, FLAGS, and raw BODYSTRUCTURE slice.
  */
@@ -107,30 +132,7 @@ export function parseImapUidFetchLine(line: string): ImapUidFetchMetadata | null
   if (!uidMatch) return null;
   const uid = Number.parseInt(uidMatch[1]!, 10);
   const flags = parseImapFlags(line);
-  let bodyStructure: string | undefined;
-  const bsIdx = line.toUpperCase().indexOf('BODYSTRUCTURE ');
-  if (bsIdx !== -1) {
-    const start = line.indexOf('(', bsIdx);
-    if (start !== -1) {
-      let depth = 0;
-      let inQuote = false;
-      for (let i = start; i < line.length; i++) {
-        const ch = line[i]!;
-        if (ch === '\\' && inQuote) { i += 1; continue; }
-        if (ch === '"') { inQuote = !inQuote; continue; }
-        if (!inQuote) {
-          if (ch === '(') depth += 1;
-          else if (ch === ')') {
-            depth -= 1;
-            if (depth === 0) {
-              bodyStructure = line.slice(start, i + 1);
-              break;
-            }
-          }
-        }
-      }
-    }
-  }
+  const bodyStructure = parseImapBodyStructure(line);
   return {
     uid,
     flags,

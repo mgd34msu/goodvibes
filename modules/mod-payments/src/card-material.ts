@@ -41,7 +41,6 @@ interface StoredCardBlob {
   readonly expMonth: number;
   readonly expYear: number;
   readonly postalCode?: string | undefined;
-  readonly securityCode?: string | undefined;
 }
 
 function normalizeDigits(raw: string): string {
@@ -96,8 +95,8 @@ export class CardMaterialStore {
       throw new Error('Card expiration year is invalid');
     }
     const securityCode = input.securityCode?.trim();
-    if (securityCode !== undefined && securityCode !== '' && !isValidSecurityCode(securityCode)) {
-      throw new Error('Card security code format is invalid');
+    if (securityCode !== undefined && securityCode !== '') {
+      throw new Error('Security codes (CVV/CVC) must never be persisted at rest; supply them ephemerally per checkout via setEphemeralSecurityCode().');
     }
     const blob: StoredCardBlob = {
       number,
@@ -105,7 +104,6 @@ export class CardMaterialStore {
       expMonth: input.expMonth,
       expYear: input.expYear,
       ...(input.postalCode?.trim() ? { postalCode: input.postalCode.trim() } : {}),
-      ...(securityCode ? { securityCode } : {}),
     };
     this.secretStore.set(`payments.card.${safeId}`, JSON.stringify(blob));
     return {
@@ -122,18 +120,20 @@ export class CardMaterialStore {
    * Hold a one-time owner-supplied security code purely in memory for a checkout window.
    */
   setEphemeralSecurityCode(sessionId: string, profileId: string, rawCode: string, ttlMs = 10 * 60_000): void {
+    const safeId = this.validateProfileId(profileId);
     const code = rawCode.trim();
     if (!isValidSecurityCode(code)) {
       throw new Error('Security code format is invalid');
     }
-    this.ephemeralCvv.set(this.ephemeralKey(sessionId, profileId), {
+    this.ephemeralCvv.set(this.ephemeralKey(sessionId, safeId), {
       code,
       expiresAt: Date.now() + Math.max(5_000, Math.min(ttlMs, 30 * 60_000)),
     });
   }
 
   clearEphemeralSecurityCode(sessionId: string, profileId: string): void {
-    this.ephemeralCvv.delete(this.ephemeralKey(sessionId, profileId));
+    const safeId = this.validateProfileId(profileId);
+    this.ephemeralCvv.delete(this.ephemeralKey(sessionId, safeId));
   }
 
   clearSessionSecurityCodes(sessionId: string): void {
@@ -141,6 +141,10 @@ export class CardMaterialStore {
     for (const k of [...this.ephemeralCvv.keys()]) {
       if (k.startsWith(prefix)) this.ephemeralCvv.delete(k);
     }
+  }
+
+  clearAllEphemeralSecurityCodes(): void {
+    this.ephemeralCvv.clear();
   }
 
   /**
@@ -161,7 +165,8 @@ export class CardMaterialStore {
     if (!parsed || typeof parsed.number !== 'string' || !isValidPanDigits(parsed.number)) {
       return null;
     }
-    let securityCode = parsed.securityCode;
+    // Security codes are strictly ephemeral in memory (never read back from persisted vault blobs)
+    let securityCode: string | undefined;
     if (sessionId) {
       const ek = this.ephemeralKey(sessionId, safeId);
       const entry = this.ephemeralCvv.get(ek);
@@ -197,6 +202,31 @@ export class CardMaterialStore {
       expMonth: mat.expMonth,
       expYear: mat.expYear,
     };
+  }
+
+  /**
+   * Collect all stored PAN values (raw + spaced + dashed variants) for daemon-wide redaction
+   * across known payment profile IDs. Never returns short CVVs or mutates state.
+   */
+  collectRedactionValues(profileIds: readonly string[]): string[] {
+    if (!this.secretStore) return [];
+    const out = new Set<string>();
+    for (const profileId of profileIds) {
+      let mat: CardMaterialRecord | null = null;
+      try {
+        mat = this.readForFill(profileId);
+      } catch {
+        continue;
+      }
+      if (!mat) continue;
+      const digits = mat.number.replace(/[\s-]/g, '');
+      if (digits.length >= 12 && /^\d+$/.test(digits)) {
+        out.add(digits);
+        out.add(digits.replace(/(.{4})(?=.)/g, '$1 '));
+        out.add(digits.replace(/(.{4})(?=.)/g, '$1-'));
+      }
+    }
+    return [...out];
   }
 
   deleteCardMaterial(profileId: string): boolean {

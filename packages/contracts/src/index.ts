@@ -356,6 +356,13 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('session.created'), session: SessionRecordSchema }),
   z.object({ type: z.literal('session.updated'), session: SessionRecordSchema }),
   z.object({ type: z.literal('session.deleted'), sessionId: z.string() }),
+  z.object({
+    type: z.literal('session.rewound'),
+    sessionId: z.string(),
+    upToMessageId: z.string().optional(),
+    clearAll: z.boolean().optional(),
+    removedCount: z.number().int().nonnegative(),
+  }),
   z.object({ type: z.literal('message.upserted'), message: MessageRecordSchema }),
   z.object({ type: z.literal('queue.enqueued'), item: QueuedMessageRecordSchema }),
   z.object({ type: z.literal('queue.edited'), sessionId: z.string(), itemId: z.string(), content: z.string() }),
@@ -518,6 +525,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'session.created':
     case 'session.updated':
     case 'session.deleted':
+    case 'session.rewound':
     case 'message.upserted':
       return 'session';
     case 'queue.enqueued':

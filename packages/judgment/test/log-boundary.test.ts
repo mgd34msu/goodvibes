@@ -31,4 +31,13 @@ describe('recording port trust boundary', () => {
     expect(log.query({ status: 'failed' })).toHaveLength(1);
     expect(JSON.stringify(log.query())).not.toContain(SECRET);
   });
+
+  test('SqliteDecisionLog exposes idempotent close() alias for Symbol.dispose', () => {
+    const log = new SqliteDecisionLog(':memory:');
+    expect(typeof log.close).toBe('function');
+    log.close();
+    // Second close / dispose must be a safe no-op
+    expect(() => log.close()).not.toThrow();
+    expect(() => log[Symbol.dispose]()).not.toThrow();
+  });
 });

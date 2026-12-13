@@ -11,12 +11,14 @@ export {
   buildCodexHarnessEnv,
   buildConciseHarnessAppendPrompt,
   buildMuseHarnessEnv,
+  buildOpenCodeAcpHarnessEnv,
   buildOpenCodeHarnessEnv,
   CLAUDE_SUBSCRIPTION_STRIP_KEYS,
   isRateLimitOrQuotaError,
   MAX_HARNESS_APPEND_PROMPT_CHARS,
   NESTED_HOST_SESSION_ENV_KEYS,
   resolveHarnessSandboxBinds,
+  resolveSafeProbeCwd,
   sanitizeSubscriptionCliEnv,
 } from './env.ts';
 export {
@@ -25,6 +27,7 @@ export {
   getKnownBinarySearchDirs,
   isAntigravityBinaryPath,
   isHarnessPaused,
+  isPausedAntigravityCommand,
   KNOWN_ACP_CANDIDATES,
   resolveHarnessBinary,
   type DiscoveredHarness,
@@ -33,11 +36,13 @@ export {
   createHarnessApprovalRouter,
   detectUnverifiableCommand,
   evaluateHostedHarnessPolicyDeny,
+  extractHarnessApprovalTargets,
   type CreateHarnessApprovalRouterOptions,
   type HarnessApprovalDecision,
   type HarnessApprovalInput,
   type HarnessApprovalKind,
   type HarnessApprovalMode,
+  type HarnessApprovalTargets,
 } from './approval-router.ts';
 export {
   HARNESS_MODELS_CACHE_TTL_MS,
@@ -56,11 +61,15 @@ export interface DriverApprovalRequest {
   readonly acpKind?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly unverifiableReason?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface DriverApprovalOutcome {
   readonly approved: boolean;
   readonly scope?: 'once' | 'session' | 'workspace' | 'always' | undefined;
+  readonly reason?: string | undefined;
+  readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
+  readonly additionalContext?: string | undefined;
 }
 
 export interface DriverTurnUsage {
@@ -74,14 +83,21 @@ export interface DriverTurnCallbacks {
   readonly onDelta: (delta: string) => void;
   readonly onThinkingDelta?: ((delta: string) => void) | undefined;
   readonly onToolCall: (tool: ToolActivitySummary) => void;
-  readonly onToolResult: (
-    callId: string,
-    status: 'done' | 'error' | 'cancelled',
-    detail?: string,
-    error?: string,
-  ) => void;
-  readonly onApproval: (req: DriverApprovalRequest) => Promise<boolean>;
-  readonly onApprovalDetailed?: ((req: DriverApprovalRequest) => Promise<DriverApprovalOutcome>) | undefined;
+  readonly onToolResult:
+    | ((
+        callId: string,
+        status: 'done' | 'error' | 'cancelled',
+        detail?: string,
+        error?: string,
+      ) => void)
+    | ((
+        callId: string,
+        status: 'done' | 'error' | 'cancelled',
+        detail?: string,
+        error?: string,
+      ) => string | undefined | Promise<string | undefined | void>);
+  readonly onApproval: (req: DriverApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
+  readonly onApprovalDetailed?: ((req: DriverApprovalRequest, signal?: AbortSignal) => Promise<DriverApprovalOutcome>) | undefined;
   readonly onUsage?: ((usage: DriverTurnUsage) => void) | undefined;
   readonly onUsageLimitsUpdate?: ((limits: DriverUsageLimits) => void) | undefined;
   readonly attachments?: readonly AttachmentRecord[] | undefined;
@@ -130,6 +146,7 @@ export interface DriverSession {
   steer?(prompt: string): Promise<void>;
   interrupt(): Promise<void>;
   setModel?(model: string): Promise<void>;
+  readonly setReasoningEffort?: ((effort: ReasoningEffort | undefined) => Promise<void> | void) | undefined;
   rollback?(turns: number): Promise<boolean>;
   stop(): Promise<void>;
 }
@@ -204,16 +221,138 @@ export interface AgentDriver {
 /**
  * Provider-family compatibility matrix to protect user subscriptions from bans
  * (never route a Claude model through Codex, or a Gemini model through Claude Code).
+ *
+ * When a model carries an explicit `<prefix>/...` provider prefix, ONLY direct vendor
+ * prefixes (`anthropic`, `openai`, `openai-codex`, `google`, `gemini`, `meta`) map to a
+ * vendor family; every cloud/router/local/custom prefix (`amazon-bedrock/`, `anthropic-vertex/`,
+ * `openrouter/`, `lm-studio/`, `litellm/`, `zenmux-anthropic/`, `my-proxy/`, etc.) returns
+ * `undefined` so it stays on GoodVibes Native instead of being hijacked into a vendor CLI harness.
  */
+const DIRECT_VENDOR_PREFIX_FAMILY: Readonly<Record<string, string>> = {
+  anthropic: 'anthropic',
+  openai: 'openai',
+  'openai-codex': 'openai',
+  google: 'google',
+  gemini: 'google',
+  meta: 'meta',
+};
+
+const COLON_PROVIDER_PREFIX_RE = /^([a-z0-9][a-z0-9._-]{1,31}):(.+)$/;
+const BEDROCK_MODEL_RE =
+  /^(?:(?:global|us-gov|us|eu|apac|ap|jp|au|ca)\.)?(?:anthropic|meta|amazon|cohere|mistral|ai21|stability|deepseek|openai|google|qwen|writer|luma|twelvelabs)\./;
+
+const COLON_NON_DIRECT_PROVIDERS: ReadonlySet<string> = new Set([
+  'ollama',
+  'ollama-cloud',
+  'lm-studio',
+  'lmstudio',
+  'llama-cpp',
+  'vllm',
+  'sglang',
+  'amazon-bedrock',
+  'amazon-bedrock-mantle',
+  'bedrock',
+  'anthropic-vertex',
+  'vertex',
+  'openrouter',
+  'litellm',
+  'github-copilot',
+  'copilot',
+  'copilot-proxy',
+  'opencode',
+  'opencode-zen',
+  'opencode-go',
+  'vercel-ai-gateway',
+  'cloudflare-ai-gateway',
+  'zenmux',
+  'zenmux-anthropic',
+  'groq',
+  'together',
+  'fireworks',
+  'deepinfra',
+  'venice',
+  'huggingface',
+  'nvidia',
+  'microsoft-foundry',
+  'azure',
+  'azure-openai',
+  'aihubmix',
+  'synthetic',
+  'llm7',
+  'xai',
+  'deepseek',
+  'mistral',
+  'cohere',
+  'perplexity',
+  'cerebras',
+  'sambanova',
+  'moonshot',
+  'kimi-code',
+  'zhipu',
+  'zai',
+  'zai-coding',
+  'qwen',
+  'qwen-token-plan',
+  'minimax',
+  'stepfun',
+  'qianfan',
+  'inceptionlabs',
+  'xiaomi',
+  'xiaomi-token-plan',
+  'novita',
+  'nebius',
+  'baseten',
+  'chutes',
+  'hyperbolic',
+  'featherless',
+  'siliconflow',
+  'dashscope',
+  'volcengine',
+]);
+
+const MODEL_FAMILY_TOKEN_RE = /(?:claude|gpt-|gemini|llama|muse|codex)|^o[134](?:$|[-.])/;
+const BARE_MODEL_TAG_SUFFIX_RE =
+  /^(?:latest|free|beta|extended|online|nitro|floor|exacto|thinking|preview|instruct|chat|base|code|vision|text|cloud|\d+(?:\.\d+)?[bm](?:-[a-z0-9._-]+)?|q\d[a-z0-9._-]*|fp\d+|bf\d+|f(?:16|32)|int\d+|v\d+(?:\.\d+)*|\d+)$/i;
+
 export function inferProviderFamily(model?: string): string | undefined {
   if (!model) return undefined;
-  const m = model.toLowerCase();
-  if (m.startsWith('anthropic/') || m.includes('claude')) return 'anthropic';
-  if (m.startsWith('openai/') || m.startsWith('gpt-') || m.startsWith('o1') || m.startsWith('o3') || m.startsWith('o4') || m.includes('codex')) {
+  const m = model.trim().toLowerCase();
+  if (!m) return undefined;
+  const slashIdx = m.indexOf('/');
+  if (slashIdx > 0) {
+    const prefix = m.slice(0, slashIdx);
+    return Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, prefix)
+      ? DIRECT_VENDOR_PREFIX_FAMILY[prefix]
+      : undefined;
+  }
+  const colonMatch = COLON_PROVIDER_PREFIX_RE.exec(m);
+  if (colonMatch) {
+    const prefix = colonMatch[1]!;
+    const suffix = colonMatch[2]!;
+    if (prefix === 'hf') return undefined;
+    // Treat `<provider>:<model>` as an explicit provider prefix unless the suffix is a bare model tag (`:latest`, `:1.5b`, `:q4_k_m`, `:0`)
+    if (Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, prefix) && !BARE_MODEL_TAG_SUFFIX_RE.test(suffix)) {
+      return DIRECT_VENDOR_PREFIX_FAMILY[prefix];
+    }
+    if (
+      !BEDROCK_MODEL_RE.test(m)
+      && (
+        (COLON_NON_DIRECT_PROVIDERS.has(prefix) && !BARE_MODEL_TAG_SUFFIX_RE.test(suffix))
+        || suffix.includes('/')
+        || MODEL_FAMILY_TOKEN_RE.test(suffix)
+        || !BARE_MODEL_TAG_SUFFIX_RE.test(suffix)
+      )
+    ) {
+      return undefined;
+    }
+  }
+  if (BEDROCK_MODEL_RE.test(m)) return undefined;
+  if (m.includes('claude')) return 'anthropic';
+  if (m.startsWith('gpt-') || /^o[134](?:$|[-.])/.test(m) || m.includes('codex')) {
     return 'openai';
   }
-  if (m.startsWith('google/') || m.includes('gemini')) return 'google';
-  if (m.startsWith('meta/') || m.includes('llama') || m.includes('muse')) return 'meta';
+  if (m.includes('gemini')) return 'google';
+  if (m.includes('llama') || m.includes('muse')) return 'meta';
   return undefined;
 }
 
@@ -225,7 +364,9 @@ const DRIVER_ALLOWED_FAMILIES: Readonly<Partial<Record<DriverId, readonly string
 };
 
 export function assertDriverModelCompatible(driverId: DriverId, model?: string): void {
-  const allowed = DRIVER_ALLOWED_FAMILIES[driverId];
+  const allowed = Object.hasOwn(DRIVER_ALLOWED_FAMILIES, driverId)
+    ? DRIVER_ALLOWED_FAMILIES[driverId]
+    : undefined;
   if (!allowed || !model) return;
   const family = inferProviderFamily(model);
   if (!family || !allowed.includes(family)) {
@@ -233,6 +374,47 @@ export function assertDriverModelCompatible(driverId: DriverId, model?: string):
       `Refused to route "${model}" (${family ?? 'unknown'}) through driver "${driverId}" (allowed: ${allowed.join(', ')}). Use GoodVibes Native or the matching CLI harness.`,
     );
   }
+}
+
+const UNSAFE_PROVIDER_KEYS: ReadonlySet<string> = new Set(['__proto__', 'prototype', 'constructor']);
+const VALID_PROVIDER_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const PROVIDER_KEY_ALIASES: Readonly<Record<string, string>> = {
+  'openai-codex': 'openai',
+};
+
+/**
+ * Validate and canonicalize a provider key against a target `DriverId`, blocking unsafe
+ * prototype keys, malformed provider names, and single-vendor driver mismatches.
+ * Returns the canonical normalized provider key.
+ */
+export function assertProviderDriverCompatible(provider: string, driverId: DriverId): string {
+  const normalized = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+  if (!normalized) {
+    throw new Error('Provider name must be a non-empty string.');
+  }
+  if (UNSAFE_PROVIDER_KEYS.has(normalized)) {
+    throw new Error(`Refused unsafe provider key "${normalized}".`);
+  }
+  if (!VALID_PROVIDER_KEY_RE.test(normalized)) {
+    throw new Error(`Invalid provider name "${provider}": must match [a-z0-9][a-z0-9._-]{0,63}.`);
+  }
+  const canonical = Object.hasOwn(PROVIDER_KEY_ALIASES, normalized)
+    ? PROVIDER_KEY_ALIASES[normalized]!
+    : normalized;
+  const allowed = Object.hasOwn(DRIVER_ALLOWED_FAMILIES, driverId)
+    ? DRIVER_ALLOWED_FAMILIES[driverId]
+    : undefined;
+  if (allowed) {
+    const family = Object.hasOwn(DIRECT_VENDOR_PREFIX_FAMILY, canonical)
+      ? DIRECT_VENDOR_PREFIX_FAMILY[canonical]
+      : undefined;
+    if (!family || !allowed.includes(family)) {
+      throw new Error(
+        `Refused to map provider "${canonical}" to driver "${driverId}" (allowed: ${allowed.join(', ')}). Use GoodVibes Native or the matching CLI harness.`,
+      );
+    }
+  }
+  return canonical;
 }
 
 export class DriverRegistry {
@@ -267,11 +449,12 @@ export class DriverRegistry {
   }): AgentDriver {
     const family = inferProviderFamily(input.model);
     const hasExplicitOverride = input.sessionDriverId !== undefined && input.sessionDriverId !== 'native';
+    const mappedDriver = family && input.providerDrivers && Object.hasOwn(input.providerDrivers, family)
+      ? input.providerDrivers[family]
+      : undefined;
     let chosenId: DriverId = hasExplicitOverride
       ? input.sessionDriverId!
-      : (family && input.providerDrivers?.[family])
-        ? input.providerDrivers[family]!
-        : (input.sessionDriverId ?? input.defaultDriver ?? 'native');
+      : mappedDriver ?? (input.sessionDriverId ?? input.defaultDriver ?? 'native');
     assertDriverModelCompatible(chosenId, input.model);
     const driver = this.drivers.get(chosenId) ?? this.drivers.get('native');
     if (!driver) {
@@ -298,14 +481,20 @@ export class NdjsonLineBuffer {
 
   push(chunk: string): string[] {
     this.buf += chunk;
-    if (this.buf.length > this.maxLineBytes && !this.buf.includes('\n')) {
-      this.buf = '';
-      throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
-    }
     const lines: string[] = [];
     while (true) {
       const idx = this.buf.indexOf('\n');
-      if (idx === -1) break;
+      if (idx === -1) {
+        if (this.buf.length > this.maxLineBytes) {
+          this.buf = '';
+          throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
+        }
+        break;
+      }
+      if (idx > this.maxLineBytes) {
+        this.buf = '';
+        throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
+      }
       const line = this.buf.slice(0, idx).replace(/\r$/, '');
       this.buf = this.buf.slice(idx + 1);
       if (line.length > 0) lines.push(line);
@@ -314,6 +503,10 @@ export class NdjsonLineBuffer {
   }
 
   flush(): string[] {
+    if (this.buf.length > this.maxLineBytes) {
+      this.buf = '';
+      throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
+    }
     const rem = this.buf.trim();
     this.buf = '';
     return rem.length > 0 ? [rem] : [];

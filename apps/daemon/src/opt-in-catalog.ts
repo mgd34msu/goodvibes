@@ -1,12 +1,12 @@
 import type { Database } from 'bun:sqlite';
 import type { PermissionMode } from '@goodvibes/contracts';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
-import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
+import { classifyCredentialScope, type ExposureTracker, type UntrustedContentLedger } from '@goodvibes/policy';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import { createForgejoModule, ForgejoService } from '@goodvibes/forge-forgejo';
 import { createGitLabForgeModule, GitLabForgeService } from '@goodvibes/forge-gitlab';
 import { createBookmarksModule } from '@goodvibes/mod-bookmarks';
-import { BrowserController, createBrowserModule } from '@goodvibes/mod-browser';
+import { BrowserController, createBrowserModule, isAllowedBrowserSecretKey } from '@goodvibes/mod-browser';
 import { createCalendarModule } from '@goodvibes/mod-calendar';
 import { ChannelManager, createChannelsModule } from '@goodvibes/mod-channels';
 import { createCheckinsModule } from '@goodvibes/mod-checkins';
@@ -40,6 +40,77 @@ import { createJiraTrackerModule, JiraTrackerService } from '@goodvibes/tracker-
 import { createLinearTrackerModule, LinearTrackerService } from '@goodvibes/tracker-linear';
 import type { OptInModuleEntry } from './server.ts';
 
+const BROWSER_SECRET_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+function stripSecretUriPrefixes(raw: string): string {
+  let cur = raw.trim();
+  for (let i = 0; i < 6; i += 1) {
+    const lower = cur.toLowerCase();
+    if (lower.startsWith('goodvibes://secrets/goodvibes/')) {
+      cur = cur.slice('goodvibes://secrets/goodvibes/'.length).trim();
+    } else if (lower.startsWith('goodvibes://secrets/')) {
+      cur = cur.slice('goodvibes://secrets/'.length).trim();
+    } else if (lower.startsWith('secret://')) {
+      cur = cur.slice('secret://'.length).trim();
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
+/**
+ * Vault-only secret resolver for `mod-browser`:
+ * - Strictly reads from `secretPort.get(canonical)` (NEVER falls back to `process.env`).
+ * - Enforces valid vault key format, prototype-key guard, `isAllowedBrowserSecretKey`,
+ *   internal prefix denylist, and case-insensitive `daemon-needed` scope rejection.
+ */
+export function createBrowserSecretResolver(
+  secretPort: { readonly get: (key: string) => string | undefined },
+): (key: string) => string | undefined {
+  return (key: string): string | undefined => {
+    const trimmed = key.trim();
+    const canonical = stripSecretUriPrefixes(trimmed);
+    if (
+      !BROWSER_SECRET_KEY_RE.test(canonical)
+      || canonical === '__proto__'
+      || canonical === 'constructor'
+      || canonical === 'prototype'
+      || !isAllowedBrowserSecretKey(trimmed)
+    ) {
+      return undefined;
+    }
+    const normalized = canonical.toLowerCase();
+    if (
+      normalized.startsWith('payments.')
+      || normalized.startsWith('email.')
+      || normalized.startsWith('calendar.')
+      || normalized.startsWith('channels.')
+      || normalized.startsWith('hooks.')
+      || normalized.startsWith('mcp.')
+      || normalized.startsWith('goodvibes_')
+      || normalized.startsWith('otel_')
+      || normalized.startsWith('home_assistant_')
+      || normalized.startsWith('homeassistant_')
+      || normalized.startsWith('ha_')
+      || normalized.startsWith('gh_')
+      || normalized.startsWith('hf_')
+      || normalized.startsWith('smtp_')
+      || normalized.startsWith('imap_')
+      || normalized.startsWith('caldav_')
+      || normalized.startsWith('gmail_')
+      || normalized.startsWith('ntfy_')
+      || normalized.startsWith('copilot_')
+      || normalized.startsWith('searxng_')
+      || classifyCredentialScope(canonical)?.scope === 'daemon-needed'
+      || classifyCredentialScope(canonical.toUpperCase())?.scope === 'daemon-needed'
+    ) {
+      return undefined;
+    }
+    return secretPort.get(canonical);
+  };
+}
+
 function createSecretBackedEnv(secretResolver?: (key: string) => string | undefined): Readonly<Record<string, string | undefined>> {
   if (!secretResolver) return process.env;
   return new Proxy<Record<string, string | undefined>>(process.env, {
@@ -71,6 +142,8 @@ export function createDefaultOptInCatalog(deps: {
     delete(key: string): boolean;
   } | undefined;
   readonly onPaymentsReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
+  readonly onBrowserReady?: ((ctrl: BrowserController | null) => void) | undefined;
+  readonly sharedCardRedactor?: CardMaterialRedactor | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly onScheduleDue?: ((schedule: ScheduleRecord) => Promise<void> | void) | undefined;
@@ -89,102 +162,195 @@ export function createDefaultOptInCatalog(deps: {
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
   readonly onPeerLinksReady?: ((store: PeerLinkStore | null) => void) | undefined;
   readonly onDeviceRevoked?: ((deviceId: string) => void) | undefined;
+  readonly getCallerPrincipal?: (() => import('@goodvibes/mod-remote-access').RemoteAccessCallerPrincipal | undefined) | undefined;
   readonly onTriggersReady?: ((engine: TriggerEngine | null) => void) | undefined;
   readonly onCiWatchReady?: ((svc: CiWatchService | null) => void) | undefined;
   readonly decisionLog?: (() => DecisionLog | undefined) | undefined;
   readonly onOwnerProfileReady?: ((store: OwnerProfileStore | null) => void) | undefined;
   readonly onPowerReady?: ((mgr: PowerManager | null) => void) | undefined;
-  readonly onCiFailure?: ((target: CiWatchTarget) => Promise<void> | void) | undefined;
+  readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly import('@goodvibes/forge-github').GitHubCheckRun[]) => Promise<void> | void) | undefined;
+  readonly onVolumeAlert?: ((alert: import('@goodvibes/mod-observe').JudgmentVolumeAlert) => void) | undefined;
+  readonly onPromptTrigger?: ((outcome: import('@goodvibes/mod-triggers').TriggerEvaluationOutcome) => Promise<void> | void) | undefined;
+  readonly onConsolidationReceipt?: ((receipt: import('@goodvibes/mod-memory').MemoryConsolidationReceipt, formatted: string) => void) | undefined;
+  readonly resolveEntryTransport?: (() => import('@goodvibes/mod-payments').PaymentEntryTransport) | undefined;
+  readonly onHomeAssistantTurn?: ((req: { readonly text: string; readonly conversationId?: string | undefined; readonly deviceId?: string | undefined }) => Promise<string>) | undefined;
+  readonly isHomeAssistantDevicePaired?: ((deviceId: string) => boolean) | undefined;
   readonly onChannelInbound?: ((msg: { readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined }) => Promise<void> | void) | undefined;
   readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
+  readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+  readonly hasAnyNonOwnerSession?: (() => boolean) | undefined;
+  readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
+  readonly emailPollIntervalMs?: number | undefined;
+  readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
+  readonly occasionsTickerIntervalMs?: number | undefined;
+  readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
 }): OptInModuleEntry[] {
   const secretEnv = createSecretBackedEnv(deps.secretResolver);
-  const sharedCardRedactor = new CardMaterialRedactor();
+  const vaultSecretResolver = deps.secretPort
+    ? (key: string): string | undefined => deps.secretPort!.get(key)
+    : deps.secretResolver;
+  const sharedCardRedactor = deps.sharedCardRedactor ?? new CardMaterialRedactor();
   let activeBrowser: BrowserController | null = null;
   let activePayments: PaymentsRuntimeHandle | null = null;
   let activeOwnerProfile: OwnerProfileStore | null = null;
   let activeChannels: ChannelManager | null = null;
-  // Block internal vault prefixes (including `secret://` URI refs) from generic browser.secretFill
-  const browserSecretResolver = deps.secretResolver
-    ? (key: string): string | undefined => {
-        const trimmed = key.trim();
-        const normalized = trimmed.replace(/^(?:secret:\/\/\s*)+/i, '').trim().toLowerCase();
-        if (
-          normalized.startsWith('payments.card.')
-          || normalized.startsWith('email.account.')
-          || normalized.startsWith('calendar.account.')
-        ) {
-          return undefined;
-        }
-        return deps.secretResolver!(trimmed);
-      }
+  const browserSecretResolver = deps.secretPort
+    ? createBrowserSecretResolver(deps.secretPort)
     : undefined;
+  const effectiveExposure: ExposureTracker = new Proxy(deps.exposure, {
+    get(target, prop) {
+      if (prop === 'isExposed') {
+        return (sessionId: string): boolean =>
+          target.isExposed(sessionId) || Boolean(deps.isNonOwnerSession?.(sessionId));
+      }
+      if (prop === 'hasAnyExposed') {
+        return (): boolean =>
+          target.hasAnyExposed() || Boolean(deps.hasAnyNonOwnerSession?.());
+      }
+      const value: unknown = Reflect.get(target, prop, target);
+      if (typeof value === 'function') {
+        return (...args: unknown[]): unknown =>
+          Reflect.apply(value as (...fnArgs: unknown[]) => unknown, target, args);
+      }
+      return value;
+    },
+  });
+  const recordUntrustedModuleRead = (info: { readonly sessionId: string; readonly origin: string; readonly content: string }): void => {
+    effectiveExposure.record(info.sessionId, 'mcp', info.origin);
+    deps.taintLedger?.recordRead(info.sessionId, 'mcp', info.origin, info.content);
+  };
   const factories = [
     // Milestone 2 — Intelligence, Browser & Automation
     () => createMemoryModule(deps.db, {
       judgmentPort: deps.judgmentPort,
       isIdle: deps.isIdle,
+      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+      isNonOwnerSession: deps.isNonOwnerSession,
+      getSessionProjectId: deps.getSessionProjectId,
+      getCallerPrincipal: deps.getCallerPrincipal,
+      onUntrustedRead: recordUntrustedModuleRead,
       onReady: deps.onMemoryReady,
+      ...(deps.onConsolidationReceipt ? { onConsolidationReceipt: deps.onConsolidationReceipt } : {}),
     }),
     () => createKnowledgeModule(deps.db, {
       judgmentPort: deps.judgmentPort,
+      isNonOwnerSession: deps.isNonOwnerSession,
+      getSessionProjectId: deps.getSessionProjectId,
+      getCallerPrincipal: deps.getCallerPrincipal,
+      onUntrustedRead: recordUntrustedModuleRead,
       onReady: deps.onKnowledgeReady,
     }),
-    () => createSchedulesModule(deps.db, { onDue: deps.onScheduleDue, getTimeZone: deps.getTimeZone }),
+    () => createSchedulesModule(deps.db, {
+      onDue: deps.onScheduleDue,
+      getTimeZone: deps.getTimeZone,
+      isNonOwnerSession: deps.isNonOwnerSession,
+    }),
     () => createWatchersModule(deps.db, { onChanges: deps.onWatcherChanges, onReady: deps.onWatchersReady, pollIntervalMs: 10_000 }),
-    () => createTriggersModule(deps.db, deps.onTriggersReady, { isNeverRun: deps.isNeverRun }),
+    () => createTriggersModule(deps.db, deps.onTriggersReady, {
+      isNeverRun: deps.isNeverRun,
+      ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
+    }),
     () => createCiWatchModule(
       () => new CiWatchService(new GitHubForgeService({ secretResolver: deps.secretResolver }), deps.db),
       { pollIntervalMs: 60_000, onFailure: deps.onCiFailure, onReady: deps.onCiWatchReady },
     ),
-    () => createWorkflowsModule(deps.db, deps.workflowStepRunner),
-    () => createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
+    () => createWorkflowsModule(deps.db, deps.workflowStepRunner, { isNonOwnerSession: deps.isNonOwnerSession }),
+    () => createBrowserModule(() => new BrowserController(effectiveExposure, fetch, {
       secretResolver: browserSecretResolver,
       secretValuesProvider: deps.getExtraSecrets,
       taintLedger: deps.taintLedger,
       judgmentPort: deps.judgmentPort,
       cardFieldGuard: sharedCardRedactor,
-    }), { onReady: (b) => { activeBrowser = b; } }),
-    () => createSkillsModule(deps.db, { secretResolver: deps.secretResolver }),
-    () => createTemplatesModule(deps.db),
-    () => createHooksModule(deps.db, deps.onHooksReady, { isNeverRun: deps.isNeverRun, judgmentPort: deps.judgmentPort }),
-    // Milestone 3 — Personal Ops & Channels
-    () => createEmailModule(deps.db, deps.exposure, undefined, {
+    }), {
+      isNonOwnerSession: deps.isNonOwnerSession,
+      onReady: (b) => {
+        activeBrowser = b;
+        deps.onBrowserReady?.(b);
+      },
+    }),
+    () => createSkillsModule(deps.db, {
       secretResolver: deps.secretResolver,
+      getExtraSecrets: deps.getExtraSecrets,
+      isNonOwnerSession: deps.isNonOwnerSession,
+    }),
+    () => createTemplatesModule(deps.db),
+    () => createHooksModule(deps.db, deps.onHooksReady, {
+      isNeverRun: deps.isNeverRun,
+      judgmentPort: deps.judgmentPort,
+      getExtraSecrets: deps.getExtraSecrets,
       secretStore: deps.secretPort,
-      env: secretEnv,
+    }),
+    // Milestone 3 — Personal Ops & Channels
+    () => createEmailModule(deps.db, effectiveExposure, undefined, {
+      secretResolver: vaultSecretResolver,
+      secretStore: deps.secretPort,
+      getExtraSecrets: deps.getExtraSecrets,
+      env: process.env,
       taintLedger: deps.taintLedger,
       judgmentPort: deps.judgmentPort,
+      isNonOwnerSession: deps.isNonOwnerSession,
+      pollIntervalMs: deps.emailPollIntervalMs ?? 60_000,
+      ...(deps.onEmailTriageNotice ? {
+        onTriageNotice: (notice) => {
+          void Promise.resolve(deps.onEmailTriageNotice?.(notice)).catch(() => {});
+        },
+      } : {}),
     }),
     () => createCalendarModule(deps.db, {
-      secretResolver: deps.secretResolver,
+      secretResolver: vaultSecretResolver,
       secretStore: deps.secretPort,
-      exposure: deps.exposure,
+      getExtraSecrets: deps.getExtraSecrets,
+      exposure: effectiveExposure,
       taintLedger: deps.taintLedger,
+      isNonOwnerSession: deps.isNonOwnerSession,
     }),
-    () => createVoiceModule(new VoiceService(fetch, secretEnv, deps.getExtraSecrets)),
+    () => createVoiceModule(
+      () => new VoiceService(fetch, process.env, deps.getExtraSecrets, undefined, undefined, vaultSecretResolver),
+    ),
     () => createPaymentsModule(deps.db, {
-      isSessionExposed: (sid) => deps.exposure.isExposed(sid),
-      hasAnyExposedSession: () => deps.exposure.hasAnyExposed(),
+      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+      hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+      isNonOwnerSession: deps.isNonOwnerSession,
+      taintLedger: deps.taintLedger,
       judgmentPort: deps.judgmentPort,
       cardSecrets: deps.secretPort,
       redactor: sharedCardRedactor,
       browserEngine: () => activeBrowser ?? undefined,
-      resolveEntryTransport: () => 'local-cli',
+      resolveEntryTransport: deps.resolveEntryTransport ?? (() => 'remote-unpaired'),
+      getExtraSecrets: deps.getExtraSecrets,
       onReady: (handle) => {
         activePayments = handle;
         deps.onPaymentsReady?.(handle);
       },
     }),
-    () => createHomeAssistantModule(new HomeAssistantClient(fetch, secretEnv)),
+    () => createHomeAssistantModule(
+      () => new HomeAssistantClient(fetch, process.env, undefined, {
+        exposure: effectiveExposure,
+        taintLedger: deps.taintLedger,
+        getExtraSecrets: deps.getExtraSecrets,
+        secretStore: deps.secretPort,
+        db: deps.db,
+      }),
+      { isNonOwnerSession: deps.isNonOwnerSession },
+    ),
     () => createBookmarksModule(deps.db),
     () => createCheckinsModule(deps.db),
     () => createOccasionsModule(deps.db, {
       getOwnerNames: () => activeOwnerProfile?.ownerNames() ?? [],
+      exposure: effectiveExposure,
+      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+      isNonOwnerSession: deps.isNonOwnerSession,
       judgmentPort: deps.judgmentPort,
+      getExtraSecrets: deps.getExtraSecrets,
+      ...(deps.onOccasionDue ? {
+        tickerIntervalMs: deps.occasionsTickerIntervalMs ?? 3_600_000,
+        onDue: deps.onOccasionDue,
+      } : {}),
     }),
-    () => createChannelsModule(deps.db, deps.exposure, undefined, {
-      secretResolver: deps.secretResolver,
+    () => createChannelsModule(deps.db, effectiveExposure, undefined, {
+      secretResolver: vaultSecretResolver,
+      secretStore: deps.secretPort,
+      getExtraSecrets: deps.getExtraSecrets,
       onInboundMessage: deps.onChannelInbound,
       onPaymentReplyOffer: async (replyText) => {
         if (!activePayments) return { handled: false };
@@ -196,7 +362,11 @@ export function createDefaultOptInCatalog(deps: {
         await activeChannels.send(alert.notifyChannelId, alert.message, { skipDlq: true }).catch(() => {});
       },
       onReady: (mgr) => { activeChannels = mgr; },
+      ...(deps.onHomeAssistantTurn ? { onHomeAssistantTurn: deps.onHomeAssistantTurn } : {}),
+      ...(deps.isHomeAssistantDevicePaired ? { isHomeAssistantDevicePaired: deps.isHomeAssistantDevicePaired } : {}),
+      ...(deps.getCallerPrincipal ? { getCallerPrincipal: deps.getCallerPrincipal } : {}),
       taintLedger: deps.taintLedger,
+      isNonOwnerSession: deps.isNonOwnerSession,
     }),
     () => createOwnerProfileModule(
       deps.db,
@@ -204,7 +374,13 @@ export function createDefaultOptInCatalog(deps: {
         activeOwnerProfile = store;
         deps.onOwnerProfileReady?.(store);
       },
-      { exposure: deps.exposure, judgmentPort: deps.judgmentPort },
+      {
+        exposure: effectiveExposure,
+        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        isNonOwnerSession: deps.isNonOwnerSession,
+        judgmentPort: deps.judgmentPort,
+        getExtraSecrets: deps.getExtraSecrets,
+      },
     ),
     // Milestone 4 — Multi-Environment, Remote, Cluster & Extra Forges/Trackers
     () => createTailscaleModule(),
@@ -212,7 +388,7 @@ export function createDefaultOptInCatalog(deps: {
     () => createSshModule(deps.db),
     () => createPeerLinksModule(deps.db, deps.getHostCeiling, deps.onPeerLinksReady, deps.onDeviceRevoked),
     () => createClusterModule(deps.db),
-    () => createRemoteAccessModule(deps.db, undefined, deps.onRemoteAccessReady, deps.onDeviceRevoked),
+    () => createRemoteAccessModule(deps.db, undefined, deps.onRemoteAccessReady, deps.onDeviceRevoked, deps.getCallerPrincipal),
     () => createGitLabForgeModule(new GitLabForgeService(fetch, secretEnv)),
     () => createForgejoModule(new ForgejoService(fetch, secretEnv)),
     () => createLinearTrackerModule(new LinearTrackerService(fetch, secretEnv)),
@@ -223,6 +399,8 @@ export function createDefaultOptInCatalog(deps: {
       launchAttempt: deps.launchContractAttempt,
       judgmentPort: deps.judgmentPort,
       hasDecisionId: deps.hasDecisionId,
+      isNonOwnerSession: deps.isNonOwnerSession,
+      getSessionProjectId: deps.getSessionProjectId,
       onReady: deps.onContractsReady,
     }),
     () => createPowerModule(undefined, deps.onPowerReady),
@@ -232,6 +410,7 @@ export function createDefaultOptInCatalog(deps: {
         getExtraSecrets: deps.getExtraSecrets,
         decisionLog: deps.decisionLog,
         getOtlpAuthHeader: () => deps.secretResolver?.('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
+        ...(deps.onVolumeAlert ? { onVolumeAlert: deps.onVolumeAlert } : {}),
       },
       deps.onObserveReady,
     ),

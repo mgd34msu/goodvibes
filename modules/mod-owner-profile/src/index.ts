@@ -32,14 +32,17 @@ export interface OwnerProfileNote {
   readonly createdAt: number;
 }
 
-const POSTAL_ADDRESS_RE = /\b\d{1,6}\s+[A-Za-z0-9.\s]+(?:st|street|ave|avenue|rd|road|blvd|boulevard|ln|lane|dr|drive|ct|court|way|terrace|pl|place)\b/i;
+const POSTAL_ADDRESS_RE = /\b\d{1,6}\s+[A-Za-z0-9.\s]+?\s+(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|way|pl|place|pkwy|parkway|cir|circle|hwy|highway|terrace)\b/i;
 
 export class OwnerProfileStore {
   constructor(
     private readonly db: Database,
     private readonly options?: {
       readonly exposure?: ExposureTracker | undefined;
+      readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+      readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     },
   ) {
     this.db.exec(`
@@ -56,7 +59,7 @@ export class OwnerProfileStore {
         id TEXT PRIMARY KEY,
         section TEXT NOT NULL,
         text TEXT NOT NULL,
-        disclosure TEXT NOT NULL DEFAULT 'open',
+        disclosure TEXT NOT NULL DEFAULT 'closed',
         provenance TEXT,
         deleted_at INTEGER,
         created_at INTEGER NOT NULL
@@ -65,13 +68,25 @@ export class OwnerProfileStore {
     `);
   }
 
+  private isExposedSession(sessionId: string): boolean {
+    return Boolean(
+      this.options?.exposure?.isExposed(sessionId)
+      || this.options?.isSessionExposed?.(sessionId)
+      || this.options?.isNonOwnerSession?.(sessionId),
+    );
+  }
+
   private assertNotExposed(sessionId?: string): void {
-    if (sessionId && this.options?.exposure?.isExposed(sessionId)) {
+    if (sessionId && this.isExposedSession(sessionId)) {
       throw new Error(`Refused owner profile write from externally exposed session "${sessionId}" (prompt-injection protection).`);
     }
     if (!sessionId && this.options?.exposure?.hasAnyExposed()) {
       throw new Error('Refused owner profile write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
     }
+  }
+
+  private extraSecrets(): readonly string[] | undefined {
+    return this.options?.getExtraSecrets?.();
   }
 
   update(input: {
@@ -83,12 +98,13 @@ export class OwnerProfileStore {
     readonly sessionId?: string | undefined;
   }): OwnerProfile {
     this.assertNotExposed(input.sessionId);
-    const displayName = redactLocalText(input.displayName.trim());
+    const extra = this.extraSecrets();
+    const displayName = redactLocalText(input.displayName.trim(), extra);
     if (!displayName) throw new Error('displayName cannot be empty');
-    const email = input.email?.trim() ? redactLocalText(input.email.trim()) : undefined;
-    const phone = input.phone?.trim() ? redactLocalText(input.phone.trim()) : undefined;
-    const timezone = input.timezone?.trim() ? redactLocalText(input.timezone.trim()) : undefined;
-    const aliases = [...new Set((input.aliases ?? []).map((a) => redactLocalText(a.trim())).filter(Boolean))];
+    const email = input.email?.trim() ? redactLocalText(input.email.trim(), extra) : undefined;
+    const phone = input.phone?.trim() ? redactLocalText(input.phone.trim(), extra) : undefined;
+    const timezone = input.timezone?.trim() ? redactLocalText(input.timezone.trim(), extra) : undefined;
+    const aliases = [...new Set((input.aliases ?? []).map((a) => redactLocalText(a.trim(), extra)).filter(Boolean))];
     const updatedAt = Date.now();
     this.db.query(`
       INSERT INTO mod_owner_profile (id, display_name, email, phone, timezone, aliases_json, updated_at)
@@ -141,12 +157,16 @@ export class OwnerProfileStore {
     readonly sessionId?: string | undefined;
   }): OwnerProfileNote {
     this.assertNotExposed(input.sessionId);
+    const extra = this.extraSecrets();
     const id = `onote_${randomUUID().slice(0, 10)}`;
-    const text = redactLocalText(input.text.trim());
+    const text = redactLocalText(input.text.trim(), extra);
     if (!text) throw new Error('Owner note text cannot be empty');
     const isAddress = input.section === 'addresses' || POSTAL_ADDRESS_RE.test(text);
-    const disclosure: OwnerDisclosurePolicy = input.disclosure ?? (isAddress ? 'closed' : 'open');
-    const provenance = input.provenance ? redactLocalText(input.provenance.trim()) : undefined;
+    const defaultDisclosure: OwnerDisclosurePolicy = input.section === 'preferences' ? 'open' : 'closed';
+    // Postal addresses and `addresses` section notes are ALWAYS forced to `closed` disclosure (cannot be overridden to `open`).
+    // All non-preference sections (`relationships`, `routines`, `work`, `general`, `addresses`) default to `closed`.
+    const disclosure: OwnerDisclosurePolicy = isAddress ? 'closed' : (input.disclosure ?? defaultDisclosure);
+    const provenance = input.provenance ? redactLocalText(input.provenance.trim(), extra) : undefined;
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_owner_profile_notes (id, section, text, disclosure, provenance, created_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -189,17 +209,28 @@ export class OwnerProfileStore {
 
   /**
    * Build a prompt context block respecting `open` vs `closed` disclosure:
-   * - `closed` (external/untrusted/group turns): omits postal addresses, phone, email, and closed-disclosure notes!
-   * - `open` (trusted direct owner turns): includes profile + open notes (and explicitly flagged closed notes only when requested).
+   * - By default (including bulk system prompt injection on clean owner turns), emits ONLY
+   *   open-tier fields (`timezone` and `open` preference notes) — NEVER bulk-injecting closed-tier
+   *   contact PII (`displayName`, `email`, `phone`) or closed notes so a mid-turn untrusted tool read
+   *   cannot exfiltrate owner PII from the system prompt.
+   * - Explicit `includeIdentity: true` / `includeClosedNotes: true` are honored ONLY when
+   *   `disclosure === 'open'` (never on exposed/closed sessions) for direct admin inspection.
    */
-  buildOwnerContextBlock(options?: { readonly disclosure?: OwnerDisclosurePolicy | undefined; readonly includeClosedNotes?: boolean | undefined }): string {
+  buildOwnerContextBlock(options?: {
+    readonly disclosure?: OwnerDisclosurePolicy | undefined;
+    readonly includeClosedNotes?: boolean | undefined;
+    readonly includeIdentity?: boolean | undefined;
+  }): string {
     const policy = options?.disclosure ?? 'open';
+    const includeIdentity = policy === 'open' && Boolean(options?.includeIdentity);
     const profile = this.get();
     const lines: string[] = [];
     if (profile) {
-      lines.push(`Owner: ${profile.displayName}`);
+      if (includeIdentity) {
+        lines.push(`Owner: ${profile.displayName}`);
+      }
       if (profile.timezone) lines.push(`Timezone: ${profile.timezone}`);
-      if (policy === 'open') {
+      if (includeIdentity) {
         if (profile.email) lines.push(`Email: ${profile.email}`);
         if (profile.phone) lines.push(`Phone: ${profile.phone}`);
       }
@@ -214,16 +245,70 @@ export class OwnerProfileStore {
     return lines.join('\n');
   }
 
+  /**
+   * Session-aware owner context block that dynamically downgrades to `closed` disclosure
+   * whenever `sessionId` is externally exposed (preventing stale mid-session prompt leaks).
+   */
+  buildContextBlockForSession(
+    sessionId?: string,
+    options?: {
+      readonly disclosure?: OwnerDisclosurePolicy | undefined;
+      readonly includeClosedNotes?: boolean | undefined;
+      readonly includeIdentity?: boolean | undefined;
+    },
+  ): string {
+    if (sessionId && this.options?.isNonOwnerSession?.(sessionId)) {
+      return '';
+    }
+    const exposed = sessionId
+      ? this.isExposedSession(sessionId)
+      : Boolean(this.options?.exposure?.hasAnyExposed());
+    return this.buildOwnerContextBlock({
+      disclosure: exposed ? 'closed' : (options?.disclosure ?? 'open'),
+      includeClosedNotes: exposed ? false : options?.includeClosedNotes,
+      includeIdentity: exposed ? false : options?.includeIdentity,
+    });
+  }
+
+  /**
+   * Classify a candidate note with System One batteries (when configured) and add it,
+   * forcing `closed` disclosure if either regex or `postalAddressBattery` detects a postal address.
+   */
+  async addNoteClassified(input: {
+    readonly section: OwnerNoteSection;
+    readonly text: string;
+    readonly disclosure?: OwnerDisclosurePolicy | undefined;
+    readonly provenance?: string | undefined;
+    readonly sessionId?: string | undefined;
+  }): Promise<OwnerProfileNote & { readonly classification?: { readonly isProfileFact: boolean; readonly isPostalAddress: boolean } | undefined }> {
+    this.assertNotExposed(input.sessionId);
+    const classification = this.options?.judgmentPort?.()
+      ? await this.classifyNoteCandidate(input.text)
+      : undefined;
+    const effectiveDisclosure: OwnerDisclosurePolicy | undefined = classification?.isPostalAddress
+      ? 'closed'
+      : input.disclosure;
+    const note = this.addNote({
+      ...input,
+      ...(effectiveDisclosure !== undefined ? { disclosure: effectiveDisclosure } : {}),
+    });
+    return {
+      ...note,
+      ...(classification ? { classification } : {}),
+    };
+  }
+
   async classifyNoteCandidate(text: string): Promise<{ readonly isProfileFact: boolean; readonly isPostalAddress: boolean }> {
-    let isPostalAddress = POSTAL_ADDRESS_RE.test(text);
-    let isProfileFact = text.trim().length >= 8;
+    const safeText = redactLocalText(text, this.extraSecrets());
+    let isPostalAddress = POSTAL_ADDRESS_RE.test(safeText);
+    let isProfileFact = safeText.trim().length >= 8;
     const port = this.options?.judgmentPort?.();
     if (port) {
       try {
-        const p = await profilePersonLineBattery.run(port, { line: text }, { site: 'mod-owner-profile.person-line' });
+        const p = await profilePersonLineBattery.run(port, { line: safeText }, { site: 'mod-owner-profile.person-line' });
         if (p.readings.is_profile_fact.outcome === 'act') isProfileFact = p.readings.is_profile_fact.verdict === 'yes';
-        const a = await postalAddressBattery.run(port, { text }, { site: 'mod-owner-profile.postal-address' });
-        if (a.readings.is_postal_address.outcome === 'act') isPostalAddress = a.readings.is_postal_address.verdict === 'yes';
+        const a = await postalAddressBattery.run(port, { text: safeText }, { site: 'mod-owner-profile.postal-address' });
+        if (a.readings.is_postal_address.outcome === 'act') isPostalAddress = isPostalAddress || a.readings.is_postal_address.verdict === 'yes';
       } catch { /* fallback */ }
     }
     return { isProfileFact, isPostalAddress };
@@ -232,17 +317,24 @@ export class OwnerProfileStore {
   exportMaskValues(): string[] {
     const p = this.get();
     const base = p ? [p.displayName, ...(p.email ? [p.email] : []), ...(p.phone ? [p.phone] : []), ...p.aliases] : [];
-    const closedNotes = this.listNotes().filter((n) => n.disclosure === 'closed').map((n) => n.text);
+    const closedNotes = this.db
+      .query<{ text: string }, []>(
+        "SELECT text FROM mod_owner_profile_notes WHERE deleted_at IS NULL AND disclosure = 'closed'",
+      )
+      .all()
+      .map((r) => r.text);
     return [...new Set([...base, ...closedNotes])].filter((v) => v.length >= 2);
   }
 
   anonymizeForExport(text: string): string {
     let osUser: string | undefined;
     try { osUser = userInfo().username; } catch { /* ignore */ }
+    const extra = this.extraSecrets();
     return redactExportText(text, {
       homeDirectory: homedir(),
       ...(osUser ? { userName: osUser } : {}),
       profileValues: this.exportMaskValues(),
+      ...(extra ? { secretValues: extra } : {}),
     });
   }
 }
@@ -252,7 +344,10 @@ export function createOwnerProfileModule(
   onStoreReady?: (store: OwnerProfileStore | null) => void,
   options?: {
     readonly exposure?: ExposureTracker | undefined;
+    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+    readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   },
 ): GoodVibesModule {
   let store: OwnerProfileStore | null = null;
@@ -267,20 +362,20 @@ export function createOwnerProfileModule(
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
       description: 'Store operator identity, sectioned notes with undo & open/closed disclosure, untrusted-turn write guard, and export masking',
-      capabilities: ['owner.get', 'owner.update', 'owner.notes.add', 'owner.notes.list', 'owner.undo', 'owner.contextBlock', 'owner.anonymize'],
+      capabilities: ['owner.get', 'owner.update', 'owner.notes.add', 'owner.notes.list', 'owner.notes.classify', 'owner.undo', 'owner.contextBlock', 'owner.anonymize'],
     },
     setup(ctx) {
       onStoreReady?.(getStore());
       ctx.registerRpc({
         method: 'owner.get',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'Read owner profile',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ profile: getStore().get() }),
       });
       ctx.registerRpc({
         method: 'owner.update',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Update owner profile (refuses writes from externally exposed sessions)',
         inputSchema: z.object({
           displayName: z.string().trim().min(1),
@@ -294,7 +389,7 @@ export function createOwnerProfileModule(
       });
       ctx.registerRpc({
         method: 'owner.notes.add',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Add a sectioned owner profile note (postal addresses auto-classified as closed disclosure)',
         inputSchema: z.object({
           section: z.enum(['preferences', 'relationships', 'routines', 'work', 'addresses', 'general']).default('general'),
@@ -303,11 +398,18 @@ export function createOwnerProfileModule(
           provenance: z.string().optional(),
           sessionId: z.string().optional(),
         }),
-        handler: async (p) => getStore().addNote({ ...p, section: p.section ?? 'general' }),
+        handler: async (p) => getStore().addNoteClassified({ ...p, section: p.section ?? 'general' }),
+      });
+      ctx.registerRpc({
+        method: 'owner.notes.classify',
+        riskClass: 'admin',
+        description: 'Classify a candidate note using profilePersonLineBattery and postalAddressBattery',
+        inputSchema: z.object({ text: z.string().min(1) }),
+        handler: async (p) => getStore().classifyNoteCandidate(p.text),
       });
       ctx.registerRpc({
         method: 'owner.notes.list',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'List active sectioned owner profile notes',
         inputSchema: z.object({
           section: z.enum(['preferences', 'relationships', 'routines', 'work', 'addresses', 'general']).optional(),
@@ -317,24 +419,32 @@ export function createOwnerProfileModule(
       });
       ctx.registerRpc({
         method: 'owner.undo',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Undo (soft-delete) the most recent owner profile note or a specific note by ID',
         inputSchema: z.object({ noteId: z.string().optional(), sessionId: z.string().optional() }).optional(),
         handler: async (p) => getStore().undoNote(p?.noteId, p?.sessionId),
       });
       ctx.registerRpc({
         method: 'owner.contextBlock',
-        riskClass: 'read',
-        description: 'Build an owner prompt context block respecting open/closed disclosure',
+        riskClass: 'admin',
+        description: 'Build an owner prompt context block respecting open/closed disclosure and live session exposure',
         inputSchema: z.object({
           disclosure: z.enum(['open', 'closed']).optional(),
           includeClosedNotes: z.boolean().optional(),
+          includeIdentity: z.boolean().optional(),
+          sessionId: z.string().optional(),
         }).optional(),
-        handler: async (p) => ({ block: getStore().buildOwnerContextBlock(p) }),
+        handler: async (p) => ({
+          block: getStore().buildContextBlockForSession(p?.sessionId, {
+            disclosure: p?.disclosure,
+            includeClosedNotes: p?.includeClosedNotes,
+            includeIdentity: p?.includeIdentity,
+          }),
+        }),
       });
       ctx.registerRpc({
         method: 'owner.anonymize',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'Anonymize text using export-tier owner profile masking',
         inputSchema: z.object({ text: z.string() }),
         handler: async (p) => ({ anonymized: getStore().anonymizeForExport(p.text) }),

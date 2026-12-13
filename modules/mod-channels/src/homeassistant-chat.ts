@@ -50,6 +50,7 @@ export class HomeAssistantChatRuntime {
     private readonly options?: {
       readonly sessionTtlMs?: number | undefined;
       readonly dedupTtlMs?: number | undefined;
+      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly onTurn?: ((ctx: {
         readonly conversationId: string;
         readonly deviceId: string;
@@ -93,15 +94,15 @@ export class HomeAssistantChatRuntime {
     const existing = input.conversationId ? this.sessions.get(input.conversationId) : undefined;
     const conversationId = existing?.conversationId ?? (input.conversationId?.trim() || `ha_${randomUUID().slice(0, 10)}`);
 
-    if (input.messageId) {
-      const dedupKey = `${input.deviceId}:${input.messageId}`;
+    const dedupKey = input.messageId ? `${input.deviceId}:${input.messageId}` : undefined;
+    if (dedupKey) {
       if (this.seenMessages.has(dedupKey)) {
         return { conversationId, authority, deduplicated: true, reply: '' };
       }
       this.seenMessages.set(dedupKey, nowMs);
     }
 
-    const safeText = redactLocalText(input.text.trim());
+    const safeText = redactLocalText(input.text.trim(), this.options?.getExtraSecrets?.());
     this.sessions.set(conversationId, {
       conversationId,
       deviceId: input.deviceId,
@@ -110,21 +111,27 @@ export class HomeAssistantChatRuntime {
       turnCount: (existing?.turnCount ?? 0) + 1,
     });
 
-    const reply = this.options?.onTurn
-      ? await this.options.onTurn({
-          conversationId,
-          deviceId: input.deviceId,
-          ...(input.area ? { area: input.area } : {}),
-          text: safeText,
-          authority,
-        })
-      : `Received (${authority}): ${safeText}`;
+    let reply: string;
+    try {
+      reply = this.options?.onTurn
+        ? await this.options.onTurn({
+            conversationId,
+            deviceId: input.deviceId,
+            ...(input.area ? { area: input.area } : {}),
+            text: safeText,
+            authority,
+          })
+        : `Received (${authority}): ${safeText}`;
+    } catch (err) {
+      if (dedupKey) this.seenMessages.delete(dedupKey);
+      throw err;
+    }
 
     return {
       conversationId,
       authority,
       deduplicated: false,
-      reply: redactLocalText(reply),
+      reply: redactLocalText(reply, this.options?.getExtraSecrets?.()),
     };
   }
 

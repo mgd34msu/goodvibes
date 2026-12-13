@@ -129,7 +129,9 @@ export function parseRetryAfterMs(rawHeader: string | null | undefined, now = Da
 
 export function extractErrorCodeFromBody(body: string): string | undefined {
   try {
-    const parsed = JSON.parse(body) as { error?: { code?: unknown; type?: unknown }; code?: unknown };
+    const raw: unknown = JSON.parse(body);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const parsed = raw as { error?: { code?: unknown; type?: unknown }; code?: unknown };
     if (typeof parsed.error?.code === 'string') return parsed.error.code;
     if (typeof parsed.error?.type === 'string') return parsed.error.type;
     if (typeof parsed.code === 'string') return parsed.code;
@@ -147,14 +149,27 @@ export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure
         ? (err as { statusCode: number }).statusCode
         : undefined);
   const retryAfterMs = err instanceof ProviderHttpError ? err.retryAfterMs : undefined;
-  if (statusCode === undefined && err instanceof Error && (err.name === 'AbortError' || /^request aborted$/i.test(message.trim()))) {
+  const fullBody = err instanceof ProviderHttpError ? (err.body ?? '') : '';
+  const errorCode = err instanceof ProviderHttpError ? (err.errorCode ?? '') : '';
+  if (
+    statusCode === undefined
+    && err instanceof Error
+    && (err.name === 'AbortError' || /^request aborted$/i.test(message.trim()) || err.message === 'The operation was aborted.')
+  ) {
     return { category: 'cancelled', retryable: false, message };
   }
 
   if (isContextSizeExceededError(err)) {
     return { category: 'context_exceeded', statusCode, retryable: false, message };
   }
-  if (statusCode === 402 || /insufficient_quota|billing|payment required|credit balance is too low/i.test(message)) {
+  if (statusCode === 402) {
+    return { category: 'billing', statusCode, retryable: false, message };
+  }
+  const billingHaystack = `${message}\n${errorCode}\n${fullBody}`;
+  if (
+    (statusCode === undefined || statusCode === 400 || statusCode === 429)
+    && /insufficient_quota|billing[_ -]?(?:hard[_ -]?limit|limit|error|disabled|not active|issue|details)|exceeded your current quota|payment required|credit balance is too low|out of credits|insufficient (?:funds|credits)/i.test(billingHaystack)
+  ) {
     return { category: 'billing', statusCode, retryable: false, message };
   }
   if (statusCode === 401) {
@@ -335,6 +350,11 @@ export interface ProviderHealthEntry {
 export const TRANSIENT_HOLD_MS = 60_000;
 export const RECHECK_HOLD_MS = 10 * 60_000;
 
+export function normalizeHealthProviderKey(provider: string): string {
+  const normalized = provider.trim().toLowerCase();
+  return normalized === 'gemini' ? 'google' : normalized;
+}
+
 export class ProviderHealthTracker {
   private readonly entries = new Map<string, ProviderHealthEntry>();
   private readonly waiters = new Set<() => void>();
@@ -347,7 +367,7 @@ export class ProviderHealthTracker {
   }
 
   recordCallOutcome(provider: string, error?: unknown, now = Date.now()): void {
-    const key = provider.toLowerCase();
+    const key = normalizeHealthProviderKey(provider);
     if (error === undefined) {
       if (this.entries.delete(key)) this.notifyWaiters();
       return;
@@ -373,7 +393,7 @@ export class ProviderHealthTracker {
   }
 
   recordUnreachable(provider: string, reason: string, now = Date.now()): void {
-    const key = provider.toLowerCase();
+    const key = normalizeHealthProviderKey(provider);
     const existing = this.entries.get(key);
     if (existing && existing.until > now) return;
     this.entries.set(key, {
@@ -387,7 +407,7 @@ export class ProviderHealthTracker {
   }
 
   readHealth(now = Date.now()): Record<string, ProviderHealthEntry> {
-    const out: Record<string, ProviderHealthEntry> = {};
+    const out = Object.create(null) as Record<string, ProviderHealthEntry>;
     for (const [key, entry] of this.entries.entries()) {
       if (entry.until <= now) {
         this.entries.delete(key);
@@ -399,7 +419,7 @@ export class ProviderHealthTracker {
   }
 
   getProviderStatus(provider: string, now = Date.now()): ProviderHealthEntry | undefined {
-    const key = provider.toLowerCase();
+    const key = normalizeHealthProviderKey(provider);
     const entry = this.entries.get(key);
     if (!entry) return undefined;
     if (entry.until <= now) {
@@ -409,17 +429,39 @@ export class ProviderHealthTracker {
     return entry;
   }
 
+  clearProvider(provider: string): void {
+    const key = normalizeHealthProviderKey(provider);
+    if (this.entries.delete(key)) {
+      this.notifyWaiters();
+    }
+  }
+
+  clearAll(): void {
+    if (this.entries.size > 0) {
+      this.entries.clear();
+      this.notifyWaiters();
+    }
+  }
+
   nextChange(signal?: AbortSignal, now = Date.now()): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       if (signal?.aborted) {
         reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
         return;
       }
+      let expiredAny = false;
       let earliestExpiry: number | undefined;
-      for (const entry of this.entries.values()) {
-        if (entry.until > now && (earliestExpiry === undefined || entry.until < earliestExpiry)) {
+      for (const [key, entry] of this.entries.entries()) {
+        if (entry.until <= now) {
+          this.entries.delete(key);
+          expiredAny = true;
+        } else if (earliestExpiry === undefined || entry.until < earliestExpiry) {
           earliestExpiry = entry.until;
         }
+      }
+      if (expiredAny) {
+        resolve();
+        return;
       }
       let timer: ReturnType<typeof setTimeout> | null = null;
       const cleanup = (): void => {

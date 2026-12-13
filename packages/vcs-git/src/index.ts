@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type CheckpointRecord, type GoodVibesModule } from '@goodvibes/contracts';
-import { runContained } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
 
 export interface GitFileStatus {
   readonly path: string;
+  readonly oldPath?: string | undefined;
   readonly indexStatus: string;
   readonly worktreeStatus: string;
   readonly additions: number;
@@ -28,47 +29,137 @@ export interface GitWorktreeInfo {
   readonly branch: string;
   readonly headSha: string;
   readonly isMain: boolean;
+  readonly markedByProduct?: boolean | undefined;
 }
 
 export interface RollbackSyncResult {
   readonly checkpointId: string;
   readonly restoredCommitSha: string;
   readonly driverRolledBack: boolean;
+  readonly safetyCheckpointId?: string | undefined;
+  readonly safetyCheckpoint?: CheckpointRecord | undefined;
+  readonly restoredFiles?: readonly string[] | undefined;
+  readonly removedFiles?: readonly string[] | undefined;
 }
 
-async function git(cwd: string, args: readonly string[]): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
-  const res = await runContained(['git', ...args], { cwd, workspaceRoot: cwd, timeoutMs: 30_000 });
+const PRODUCT_WORKTREE_MARKER_FILE = 'goodvibes-created';
+
+function worktreeAdminDir(worktreePath: string): string | null {
+  try {
+    const dotGit = join(worktreePath, '.git');
+    if (!lstatSync(dotGit).isFile()) return null;
+    const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'));
+    return match?.[1] ? resolve(worktreePath, match[1].trim()) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Record durable product-ownership marker inside the worktree's git administrative directory. */
+export function markProductWorktree(worktreePath: string): boolean {
+  const adminDir = worktreeAdminDir(worktreePath);
+  if (!adminDir) return false;
+  try {
+    writeFileSync(join(adminDir, PRODUCT_WORKTREE_MARKER_FILE), '1\n', { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True when `worktreePath` carries GoodVibes's durable worktree ownership marker. */
+export function isMarkedProductWorktree(worktreePath: string): boolean {
+  const adminDir = worktreeAdminDir(worktreePath);
+  if (!adminDir) return false;
+  try {
+    return lstatSync(join(adminDir, PRODUCT_WORKTREE_MARKER_FILE)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function git(
+  cwd: string,
+  args: readonly string[],
+  env?: Record<string, string | undefined>,
+): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
+  const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
+  const res = await runContained(['git', ...args], {
+    cwd: safeCwd,
+    workspaceRoot: safeCwd,
+    timeoutMs: 30_000,
+    ...(env ? { env } : {}),
+  });
   return { ok: res.exitCode === 0, stdout: res.stdout, stderr: res.stderr, exitCode: res.exitCode };
 }
 
-export async function getGitStatus(cwd: string): Promise<GitStatusSummary> {
-  const [branchRes, headRes, porcelainRes, numstatRes] = await Promise.all([
-    git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']),
-    git(cwd, ['rev-parse', 'HEAD']),
-    git(cwd, ['status', '--porcelain']),
-    git(cwd, ['diff', '--numstat']),
-  ]);
-  const statMap = new Map<string, { add: number; del: number }>();
-  for (const line of numstatRes.stdout.split('\n')) {
-    const parts = line.split('\t');
-    if (parts.length >= 3) {
-      const add = Number.parseInt(parts[0]!, 10) || 0;
-      const del = Number.parseInt(parts[1]!, 10) || 0;
-      statMap.set(parts[2]!, { add, del });
+function parseNumstatZ(stdout: string, statMap: Map<string, { add: number; del: number }>): void {
+  const tokens = stdout.split('\0');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    const parts = tok.split('\t');
+    if (parts.length < 3) continue;
+    const add = Number.parseInt(parts[0]!, 10) || 0;
+    const del = Number.parseInt(parts[1]!, 10) || 0;
+    let filePath = parts.slice(2).join('\t');
+    if (filePath === '' && i + 2 < tokens.length) {
+      // Rename/copy entry in `-z`: `ADD\tDEL\t\0OLD\0NEW\0`
+      filePath = tokens[i + 2]!;
+      i += 2;
+    }
+    if (!filePath) continue;
+    const prev = statMap.get(filePath);
+    if (prev) {
+      prev.add += add;
+      prev.del += del;
+    } else {
+      statMap.set(filePath, { add, del });
     }
   }
+}
+
+export async function getGitStatus(cwd: string): Promise<GitStatusSummary> {
+  const [branchRes, headRes, porcelainRes, unstagedNumstatRes, stagedNumstatRes] = await Promise.all([
+    git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    git(cwd, ['rev-parse', 'HEAD']),
+    git(cwd, ['-c', 'core.quotepath=false', 'status', '--porcelain', '-z']),
+    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--numstat', '-z']),
+    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--cached', '--numstat', '-z']),
+  ]);
+  const statMap = new Map<string, { add: number; del: number }>();
+  if (unstagedNumstatRes.ok) parseNumstatZ(unstagedNumstatRes.stdout, statMap);
+  if (stagedNumstatRes.ok) parseNumstatZ(stagedNumstatRes.stdout, statMap);
+
   const files: GitFileStatus[] = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
-  for (const line of porcelainRes.stdout.split('\n')) {
-    if (line.length < 4) continue;
-    const indexStatus = line[0] ?? ' ';
-    const worktreeStatus = line[1] ?? ' ';
-    const path = line.slice(3).trim();
+  const entries = porcelainRes.stdout.split('\0');
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (!entry || entry.length < 4) continue;
+    const indexStatus = entry[0] ?? ' ';
+    const worktreeStatus = entry[1] ?? ' ';
+    const path = entry.slice(3);
+    let oldPath: string | undefined;
+    if (indexStatus === 'R' || indexStatus === 'C' || worktreeStatus === 'R' || worktreeStatus === 'C') {
+      const next = entries[i + 1];
+      if (next !== undefined) {
+        oldPath = next;
+        i += 1;
+      }
+    }
     const counts = statMap.get(path) ?? { add: 0, del: 0 };
     totalAdditions += counts.add;
     totalDeletions += counts.del;
-    files.push({ path, indexStatus, worktreeStatus, additions: counts.add, deletions: counts.del });
+    files.push({
+      path,
+      ...(oldPath ? { oldPath } : {}),
+      indexStatus,
+      worktreeStatus,
+      additions: counts.add,
+      deletions: counts.del,
+    });
   }
   return {
     branch: branchRes.ok ? branchRes.stdout.trim() : 'detached',
@@ -122,6 +213,9 @@ export async function getGitDiff(
   }
   if (filePath) args.push('--', filePath);
   const res = await git(cwd, args);
+  if (!res.ok) {
+    throw new Error(`git diff failed (exit ${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`);
+  }
   return res.stdout;
 }
 
@@ -132,11 +226,13 @@ export async function listWorktrees(cwd: string): Promise<GitWorktreeInfo[]> {
   let current: { path?: string; head?: string; branch?: string } = {};
   const flush = (): void => {
     if (current.path) {
+      const isMain = entries.length === 0;
       entries.push({
         path: current.path,
         headSha: current.head ?? '',
         branch: current.branch ?? 'detached',
-        isMain: entries.length === 0,
+        isMain,
+        markedByProduct: isMain ? false : isMarkedProductWorktree(current.path),
       });
     }
     current = {};
@@ -168,32 +264,66 @@ export async function createWorktree(input: {
   readonly worktreePath: string;
   readonly baseRef?: string | undefined;
 }): Promise<GitWorktreeInfo> {
-  const branchName = assertSafeGitArg(input.branchName, 'branchName');
-  const target = resolve(input.worktreePath);
+  const safeRepoRoot = assertSafeWorkspaceDir(input.repoRoot, 'repoRoot');
+  const branchName = assertSafeGitRef(input.branchName, 'branchName');
+  const target = assertSafeWorkspaceDir(input.worktreePath, 'worktreePath');
+  if (target === safeRepoRoot) {
+    throw new Error('worktreePath cannot be the same directory as repoRoot');
+  }
   if (target.startsWith('-')) throw new Error(`Invalid worktreePath: "${input.worktreePath}"`);
   mkdirSync(dirname(target), { recursive: true });
   const args = ['worktree', 'add', '-b', branchName, '--', target];
-  if (input.baseRef) args.push(assertSafeGitArg(input.baseRef, 'baseRef'));
-  const res = await git(input.repoRoot, args);
+  if (input.baseRef) args.push(assertSafeGitRef(input.baseRef, 'baseRef'));
+  const res = await git(safeRepoRoot, args);
   if (!res.ok) {
     throw new Error(`git worktree add failed: ${res.stderr || res.stdout}`);
   }
+  const markedByProduct = markProductWorktree(target);
   const head = await git(target, ['rev-parse', 'HEAD']);
   return {
     path: target,
     branch: branchName,
     headSha: head.stdout.trim(),
     isMain: false,
+    markedByProduct,
   };
 }
 
 export async function removeWorktree(repoRoot: string, worktreePath: string, force = false): Promise<void> {
+  const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
+  const target = assertSafeWorkspaceDir(worktreePath, 'worktreePath');
+  if (target === safeRepoRoot) {
+    throw new Error('Refused to remove main repository root as a worktree');
+  }
   const args = ['worktree', 'remove'];
   if (force) args.push('--force');
-  args.push('--', resolve(worktreePath));
-  const res = await git(repoRoot, args);
+  args.push('--', target);
+  const res = await git(safeRepoRoot, args);
   if (!res.ok) {
     throw new Error(`git worktree remove failed: ${res.stderr || res.stdout}`);
+  }
+}
+
+function isProtectedEnvFile(relPath: string): boolean {
+  const base = relPath.split('/').at(-1) ?? relPath;
+  return base === '.env' || base.startsWith('.env.');
+}
+
+function removeEmptyParentDirs(workspaceRoot: string, relFilePath: string): void {
+  const absRoot = resolve(workspaceRoot);
+  let cur = dirname(resolve(absRoot, relFilePath));
+  while (cur !== absRoot) {
+    const rel = relative(absRoot, cur);
+    const relLower = rel.toLowerCase();
+    if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel) || relLower === '.git' || relLower.startsWith('.git/')) break;
+    try {
+      const entries = readdirSync(cur);
+      if (entries.length > 0) break;
+      rmdirSync(cur);
+    } catch {
+      break;
+    }
+    cur = dirname(cur);
   }
 }
 
@@ -208,36 +338,51 @@ export async function createHiddenCheckpoint(input: {
   readonly turnId?: string | undefined;
   readonly label?: string | undefined;
 }): Promise<CheckpointRecord> {
+  const safeCwd = assertSafeWorkspaceDir(input.cwd, 'git working directory');
   const id = `cp_${randomUUID().slice(0, 12)}`;
   const safeSession = input.sessionId.replace(/[^a-zA-Z0-9._-]/g, '_');
   const refName = `refs/goodvibes/checkpoints/${safeSession}/${id}`;
-  const headRes = await git(input.cwd, ['rev-parse', 'HEAD']);
+  const headRes = await git(safeCwd, ['rev-parse', 'HEAD']);
   const parentSha = headRes.ok ? headRes.stdout.trim() : '';
 
-  const tmpIndex = join(tmpdir(), `gv-index-${id}`);
-  const env = { GIT_INDEX_FILE: tmpIndex };
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gv-git-idx-'));
+  chmodSync(tmpDir, 0o700);
+  const tmpIndex = join(tmpDir, 'index');
+  const indexEnv = { GIT_INDEX_FILE: tmpIndex };
+  const commitIdentityEnv: Record<string, string> = {
+    GIT_AUTHOR_NAME: process.env['GIT_AUTHOR_NAME'] || 'GoodVibes Checkpoint',
+    GIT_AUTHOR_EMAIL: process.env['GIT_AUTHOR_EMAIL'] || 'checkpoint@goodvibes.local',
+    GIT_COMMITTER_NAME: process.env['GIT_COMMITTER_NAME'] || 'GoodVibes Checkpoint',
+    GIT_COMMITTER_EMAIL: process.env['GIT_COMMITTER_EMAIL'] || 'checkpoint@goodvibes.local',
+  };
   try {
     if (parentSha) {
-      await runContained(['git', 'read-tree', parentSha], { cwd: input.cwd, workspaceRoot: input.cwd, env });
+      const readTreeRes = await runContained(['git', 'read-tree', parentSha], { cwd: safeCwd, workspaceRoot: safeCwd, env: indexEnv });
+      if (readTreeRes.exitCode !== 0) {
+        throw new Error(`Checkpoint read-tree failed: ${readTreeRes.stderr || readTreeRes.stdout}`);
+      }
     }
-    await runContained(['git', 'add', '-A'], { cwd: input.cwd, workspaceRoot: input.cwd, env });
-    const treeRes = await runContained(['git', 'write-tree'], { cwd: input.cwd, workspaceRoot: input.cwd, env });
+    const addRes = await runContained(['git', 'add', '-A'], { cwd: safeCwd, workspaceRoot: safeCwd, env: indexEnv });
+    if (addRes.exitCode !== 0) {
+      throw new Error(`Checkpoint add failed: ${addRes.stderr || addRes.stdout}`);
+    }
+    const treeRes = await runContained(['git', 'write-tree'], { cwd: safeCwd, workspaceRoot: safeCwd, env: indexEnv });
     if (treeRes.exitCode !== 0) {
-      throw new Error(`Checkpoint write-tree failed: ${treeRes.stderr}`);
+      throw new Error(`Checkpoint write-tree failed: ${treeRes.stderr || treeRes.stdout}`);
     }
     const treeSha = treeRes.stdout.trim();
     const commitArgs = ['commit-tree', treeSha, '-m', input.label ?? `GoodVibes checkpoint turn ${input.turnNumber}`];
     if (parentSha) commitArgs.push('-p', parentSha);
-    const commitRes = await git(input.cwd, commitArgs);
+    const commitRes = await git(safeCwd, commitArgs, commitIdentityEnv);
     if (!commitRes.ok) {
-      throw new Error(`Checkpoint commit-tree failed: ${commitRes.stderr}`);
+      throw new Error(`Checkpoint commit-tree failed: ${commitRes.stderr || commitRes.stdout}`);
     }
     const commitSha = commitRes.stdout.trim();
-    const upd = await git(input.cwd, ['update-ref', refName, commitSha]);
+    const upd = await git(safeCwd, ['update-ref', refName, commitSha]);
     if (!upd.ok) {
-      throw new Error(`Checkpoint update-ref failed: ${upd.stderr}`);
+      throw new Error(`Checkpoint update-ref failed: ${upd.stderr || upd.stdout}`);
     }
-    const statRes = parentSha ? await git(input.cwd, ['diff', '--stat', parentSha, commitSha]) : { stdout: '' };
+    const statRes = parentSha ? await git(safeCwd, ['diff', '--stat', parentSha, commitSha]) : { stdout: '' };
     const filesChanged = statRes.stdout.split('\n').filter((l) => l.includes('|')).length;
     return {
       id,
@@ -249,16 +394,15 @@ export async function createHiddenCheckpoint(input: {
       createdAt: Date.now(),
     };
   } finally {
-    if (existsSync(tmpIndex)) {
-      rmSync(tmpIndex, { force: true });
-    }
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
 /**
  * Restore a hidden checkpoint synchronized with the driver conversation rollback.
- * Refuses to roll back filesystem state if the driver cannot roll back unless
- * `forceFilesystemOnly` is explicitly set.
+ * Takes a pre-restore safety checkpoint (reversible rewind), restores the target tree
+ * through an isolated temporary index so the user's real `.git/index` is NEVER clobbered,
+ * and removes both tracked/staged and untracked files added after the checkpoint.
  */
 const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 
@@ -268,7 +412,9 @@ export async function restoreHiddenCheckpoint(input: {
   readonly rollbackDriver?: (() => Promise<boolean>) | undefined;
   readonly forceFilesystemOnly?: boolean | undefined;
   readonly cleanUntracked?: boolean | undefined;
+  readonly skipSafetyCheckpoint?: boolean | undefined;
 }): Promise<RollbackSyncResult> {
+  const safeCwd = assertSafeWorkspaceDir(input.cwd, 'git working directory');
   if (!COMMIT_SHA_RE.test(input.checkpoint.commitSha)) {
     throw new Error(`Invalid checkpoint commitSha: "${input.checkpoint.commitSha}"`);
   }
@@ -279,19 +425,120 @@ export async function restoreHiddenCheckpoint(input: {
       throw new Error('Driver refused conversation rollback; pass forceFilesystemOnly to revert files alone.');
     }
   }
-  // Remove only files tracked in the working tree that aren't in the checkpoint, then checkout the checkpoint tree
-  const checkoutRes = await git(input.cwd, ['checkout', input.checkpoint.commitSha, '--', '.']);
-  if (!checkoutRes.ok) {
-    throw new Error(`Checkpoint restore failed: ${checkoutRes.stderr}`);
+
+  // 1. Capture pre-restore safety checkpoint so every rewind is reversible ("restore-the-restore")
+  const safetyCheckpoint = input.skipSafetyCheckpoint
+    ? undefined
+    : await createHiddenCheckpoint({
+        cwd: safeCwd,
+        sessionId: input.checkpoint.sessionId,
+        turnNumber: 0,
+        label: `Pre-restore safety checkpoint before ${input.checkpoint.id}`,
+      });
+
+  // 2. Enumerate target files and current worktree files (tracked + staged + optionally untracked)
+  const targetTreeRes = await git(safeCwd, ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', '-z', input.checkpoint.commitSha]);
+  if (!targetTreeRes.ok) {
+    throw new Error(`Checkpoint restore failed: ${targetTreeRes.stderr || targetTreeRes.stdout}`);
   }
+  const targetFiles = targetTreeRes.stdout.split('\0').filter(Boolean);
+  const targetFileSet = new Set(targetFiles);
+
+  const trackedRes = await git(safeCwd, ['-c', 'core.quotepath=false', 'ls-files', '-z']);
+  if (!trackedRes.ok) {
+    throw new Error(`Checkpoint restore ls-files failed: ${trackedRes.stderr || trackedRes.stdout}`);
+  }
+  const trackedBefore = trackedRes.stdout.split('\0').filter(Boolean);
+
+  let untrackedBefore: string[] = [];
   if (input.cleanUntracked !== false) {
-    // Preserve sensitive/untracked env files (.env*) while removing newly created untracked artifacts
-    await git(input.cwd, ['clean', '-fd', '-e', '.env', '-e', '.env.*']);
+    const untrackedRes = await git(safeCwd, ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z']);
+    if (!untrackedRes.ok) {
+      throw new Error(`Checkpoint restore untracked scan failed: ${untrackedRes.stderr || untrackedRes.stdout}`);
+    }
+    // Preserve sensitive untracked .env / .env.* files
+    untrackedBefore = untrackedRes.stdout.split('\0').filter((p) => Boolean(p) && !isProtectedEnvFile(p));
   }
+
+  const beforeFiles = [...new Set([...trackedBefore, ...untrackedBefore])];
+
+  // 3. Checkout target tree into working directory using an isolated temporary GIT_INDEX_FILE
+  //    so the user's real `.git/index` (staged hunks/files) is NEVER clobbered!
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gv-git-idx-'));
+  chmodSync(tmpDir, 0o700);
+  const tmpIndex = join(tmpDir, 'index');
+  const indexEnv = { GIT_INDEX_FILE: tmpIndex };
+  try {
+    const readTreeRes = await runContained(['git', 'read-tree', input.checkpoint.commitSha], {
+      cwd: safeCwd,
+      workspaceRoot: safeCwd,
+      env: indexEnv,
+    });
+    if (readTreeRes.exitCode !== 0) {
+      throw new Error(`Checkpoint restore read-tree failed: ${readTreeRes.stderr || readTreeRes.stdout}`);
+    }
+    const checkoutIdxRes = await runContained(['git', 'checkout-index', '-a', '-f'], {
+      cwd: safeCwd,
+      workspaceRoot: safeCwd,
+      env: indexEnv,
+    });
+    if (checkoutIdxRes.exitCode !== 0) {
+      throw new Error(`Checkpoint restore checkout-index failed: ${checkoutIdxRes.stderr || checkoutIdxRes.stdout}`);
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 4. Remove every file added after the checkpoint (tracked, staged, or untracked) that isn't in targetFiles
+  const absRoot = resolve(safeCwd);
+  const removedFiles: string[] = [];
+  for (const relPath of beforeFiles) {
+    if (targetFileSet.has(relPath)) continue;
+    const full = resolve(absRoot, relPath);
+    const relCheck = relative(absRoot, full);
+    const relCheckLower = relCheck.toLowerCase();
+    if (!relCheck || relCheck === '..' || relCheck.startsWith('../') || isAbsolute(relCheck) || relCheckLower === '.git' || relCheckLower.startsWith('.git/')) {
+      continue;
+    }
+    // Walk intermediate ancestor segments with lstatSync: never follow an intermediate symlink directory!
+    const parts = relCheck.split('/').filter(Boolean);
+    let cur = absRoot;
+    let blockedByAncestor = false;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      cur = join(cur, parts[i]!);
+      try {
+        const ancStat = lstatSync(cur);
+        if (ancStat.isSymbolicLink() || !ancStat.isDirectory()) {
+          blockedByAncestor = true;
+          break;
+        }
+      } catch {
+        blockedByAncestor = true;
+        break;
+      }
+    }
+    if (blockedByAncestor) continue;
+
+    let leafStat: ReturnType<typeof lstatSync> | undefined;
+    try {
+      leafStat = lstatSync(full);
+    } catch {
+      leafStat = undefined;
+    }
+    if (leafStat) {
+      rmSync(full, { recursive: leafStat.isDirectory(), force: true });
+      removedFiles.push(relPath);
+      removeEmptyParentDirs(safeCwd, relPath);
+    }
+  }
+
   return {
     checkpointId: input.checkpoint.id,
     restoredCommitSha: input.checkpoint.commitSha,
     driverRolledBack,
+    ...(safetyCheckpoint ? { safetyCheckpointId: safetyCheckpoint.id, safetyCheckpoint } : {}),
+    restoredFiles: targetFiles,
+    removedFiles,
   };
 }
 
@@ -345,7 +592,7 @@ function assertSafeRelativePatchPath(rawPath: string): string {
   }
   const segments = clean.split('/');
   for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..' || seg === '.git') {
+    if (!seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git') {
       throw new Error(`Unsafe hunk patch target path: "${clean}"`);
     }
   }

@@ -148,11 +148,11 @@ export function packSelectionCandidates(
     if (omittedFiles.length > 0) omittedByAttempt[att.id] = omittedFiles;
 
     const payload: Record<string, JsonValue> = {
-      label: att.label,
-      driverId: att.driverId,
+      label: redactLocalText(att.label),
+      driverId: redactLocalText(att.driverId),
       verificationStatus: att.verificationStatus,
       summary: answerPacked.text,
-      ...(att.model ? { model: att.model } : {}),
+      ...(att.model ? { model: redactLocalText(att.model) } : {}),
       ...(att.diffStat ? { diffStat: headAndTail(redactLocalText(att.diffStat), 400).text } : {}),
       ...(diffPacked ? { diff: diffPacked } : {}),
       ...(omittedFiles.length > 0 ? { omittedDiffFiles: omittedFiles } : {}),
@@ -178,18 +178,28 @@ export interface WorkspaceArtifactProof {
 }
 
 const MAX_PROOF_FILE_BYTES = 10 * 1024 * 1024;
+const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+const O_NONBLOCK_FLAG = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
 
 /**
  * Host-side execution proof artifact verifier:
  * - Confines every claimed file strictly inside `workspaceRoot` (`assertSafeWorkspaceDir` + `assertWithinWorkspace`).
- * - Opens with `O_NOFOLLOW` to block symlink races, verifies regular file via `fstatSync` + `lstatSync` inode match.
- * - Computes SHA-256 and checks post-read `lstatSync` to detect TOCTOU modifications during hashing.
+ * - Opens with `O_NOFOLLOW | O_NONBLOCK` to block symlink races and FIFO hangs, re-verifies containment
+ *   after `openSync` and after hashing, and verifies regular file identity via `bigint` `fstatSync` + `lstatSync`.
  */
 export function verifyWorkspaceArtifacts(
   workspaceRoot: string,
   relPaths: readonly string[],
   expectedDigests?: Readonly<Record<string, string>>,
 ): WorkspaceArtifactProof {
+  if (relPaths.length === 0) {
+    return {
+      verified: false,
+      artifacts: [],
+      failureCode: 'empty-touched-paths',
+      reason: 'At least one touched artifact path is required for execution proof',
+    };
+  }
   let root: string;
   try {
     root = assertSafeWorkspaceDir(resolve(workspaceRoot), 'Contract proof workspace');
@@ -203,7 +213,9 @@ export function verifyWorkspaceArtifacts(
   }
 
   const artifacts: AttestedArtifact[] = [];
+  const maxProofBytesBigInt = BigInt(MAX_PROOF_FILE_BYTES);
   for (const rawPath of relPaths) {
+    const lexicalPath = resolve(root, rawPath);
     let absPath: string;
     try {
       absPath = assertWithinWorkspace(root, rawPath);
@@ -218,7 +230,7 @@ export function verifyWorkspaceArtifacts(
 
     let preStat;
     try {
-      preStat = lstatSync(absPath);
+      preStat = lstatSync(lexicalPath, { bigint: true });
     } catch {
       return {
         verified: false,
@@ -227,7 +239,7 @@ export function verifyWorkspaceArtifacts(
         reason: `Expected artifact does not exist: ${rawPath}`,
       };
     }
-    if (preStat.isSymbolicLink() || !preStat.isFile()) {
+    if (preStat.isSymbolicLink() || !preStat.isFile() || lexicalPath !== absPath) {
       return {
         verified: false,
         artifacts,
@@ -235,7 +247,7 @@ export function verifyWorkspaceArtifacts(
         reason: `Artifact must be a regular non-symlink file: ${rawPath}`,
       };
     }
-    if (preStat.size > MAX_PROOF_FILE_BYTES) {
+    if (preStat.size > maxProofBytesBigInt) {
       return {
         verified: false,
         artifacts,
@@ -244,17 +256,43 @@ export function verifyWorkspaceArtifacts(
       };
     }
 
-    const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
     let fd = -1;
     try {
-      fd = openSync(absPath, fsConstants.O_RDONLY | noFollowFlag);
-      const fdStat = fstatSync(fd);
+      fd = openSync(lexicalPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+      const fdStat = fstatSync(fd, { bigint: true });
       if (!fdStat.isFile() || fdStat.ino !== preStat.ino || fdStat.dev !== preStat.dev) {
         return {
           verified: false,
           artifacts,
           failureCode: 'toctou-inode-mismatch',
           reason: `File identity changed during open: ${rawPath}`,
+        };
+      }
+      if (fdStat.size > maxProofBytesBigInt) {
+        return {
+          verified: false,
+          artifacts,
+          failureCode: 'artifact-too-large',
+          reason: `Artifact exceeds ${MAX_PROOF_FILE_BYTES} bytes: ${rawPath}`,
+        };
+      }
+      let postOpenAbsPath: string;
+      try {
+        postOpenAbsPath = assertWithinWorkspace(root, rawPath);
+      } catch (err) {
+        return {
+          verified: false,
+          artifacts,
+          failureCode: 'path-escape',
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+      if (postOpenAbsPath !== lexicalPath) {
+        return {
+          verified: false,
+          artifacts,
+          failureCode: 'toctou-inode-mismatch',
+          reason: `Artifact path resolution changed during open: ${rawPath}`,
         };
       }
       const hasher = createHash('sha256');
@@ -274,8 +312,42 @@ export function verifyWorkspaceArtifacts(
         }
         hasher.update(buf.subarray(0, n));
       }
-      const postStat = lstatSync(absPath);
-      if (postStat.ino !== fdStat.ino || postStat.mtimeMs !== fdStat.mtimeMs || postStat.size !== totalRead) {
+      let postReadAbsPath: string;
+      try {
+        postReadAbsPath = assertWithinWorkspace(root, rawPath);
+      } catch (err) {
+        return {
+          verified: false,
+          artifacts,
+          failureCode: 'path-escape',
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
+      if (postReadAbsPath !== lexicalPath) {
+        return {
+          verified: false,
+          artifacts,
+          failureCode: 'toctou-modified-during-proof',
+          reason: `Artifact path resolution changed during proof verification: ${rawPath}`,
+        };
+      }
+      const afterFdStat = fstatSync(fd, { bigint: true });
+      const postStat = lstatSync(lexicalPath, { bigint: true });
+      const totalReadBigInt = BigInt(totalRead);
+      if (
+        !postStat.isFile()
+        || postStat.isSymbolicLink()
+        || postStat.dev !== fdStat.dev
+        || postStat.ino !== fdStat.ino
+        || afterFdStat.dev !== fdStat.dev
+        || afterFdStat.ino !== fdStat.ino
+        || afterFdStat.size !== totalReadBigInt
+        || postStat.size !== totalReadBigInt
+        || afterFdStat.mtimeNs !== fdStat.mtimeNs
+        || afterFdStat.ctimeNs !== fdStat.ctimeNs
+        || postStat.mtimeNs !== fdStat.mtimeNs
+        || postStat.ctimeNs !== fdStat.ctimeNs
+      ) {
         return {
           verified: false,
           artifacts,
@@ -284,16 +356,19 @@ export function verifyWorkspaceArtifacts(
         };
       }
       const sha256 = hasher.digest('hex');
-      const expected = expectedDigests?.[rawPath];
-      if (expected && expected.toLowerCase() !== sha256.toLowerCase()) {
-        return {
-          verified: false,
-          artifacts,
-          failureCode: 'digest-mismatch',
-          reason: `Digest mismatch for ${rawPath}: expected ${expected}, got ${sha256}`,
-        };
+      const hasExpected = expectedDigests !== undefined && Object.prototype.hasOwnProperty.call(expectedDigests, rawPath);
+      if (hasExpected) {
+        const expected = expectedDigests[rawPath];
+        if (typeof expected !== 'string' || expected.toLowerCase() !== sha256.toLowerCase()) {
+          return {
+            verified: false,
+            artifacts,
+            failureCode: 'digest-mismatch',
+            reason: `Digest mismatch for ${rawPath}: expected ${String(expected)}, got ${sha256}`,
+          };
+        }
       }
-      artifacts.push({ path: rawPath, sha256, sizeBytes: totalRead, mtimeMs: fdStat.mtimeMs });
+      artifacts.push({ path: rawPath, sha256, sizeBytes: totalRead, mtimeMs: Number(fdStat.mtimeMs) });
     } catch (err) {
       return {
         verified: false,

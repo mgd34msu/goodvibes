@@ -387,4 +387,100 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       rmSync(wsDir, { recursive: true, force: true });
     }
   });
+
+  test('A-R6 #3, G-R4 #1/#5 & D-R5 #9: cookie-bound ws-tickets revoke on logout, Bearer-only logout checks Origin, CSP allows https images, and conflicting session overrides fail', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'gv-daemon-ar6-'));
+    const daemon = await startDaemon({
+      port: 0,
+      dataDir,
+      writeDiscoveryFile: false,
+    });
+    try {
+      // 1. CSP allows https: click-to-load images and blocks object-src
+      const sessRes = await fetch(`${daemon.url}/api/browser-session`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, Origin: daemon.url },
+      });
+      expect(sessRes.status).toBe(200);
+      const csp = sessRes.headers.get('content-security-policy') ?? '';
+      expect(csp).toContain("object-src 'none'");
+      expect(csp).toContain("img-src 'self' data: blob: https:");
+      const cookie1 = (sessRes.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+
+      // 2. Pre-upgrade revocation: cookie-minted ws-ticket cannot be redeemed after POST /api/logout
+      const t1Res = await fetch(`${daemon.url}/api/ws-ticket`, {
+        method: 'POST',
+        headers: { Cookie: cookie1, Origin: daemon.url },
+      });
+      const t1Body = await t1Res.json() as { ticket: string };
+      const logout1 = await fetch(`${daemon.url}/api/logout`, {
+        method: 'POST',
+        headers: { Cookie: cookie1, Origin: daemon.url },
+      });
+      expect(logout1.status).toBe(200);
+      const lateUpgrade = await fetch(`${daemon.url}/ws`, {
+        headers: {
+          Origin: daemon.url,
+          'Sec-WebSocket-Protocol': `goodvibes-v4, gv-ticket.${t1Body.ticket}`,
+        },
+      });
+      expect(lateUpgrade.status).toBe(401);
+
+      // 3. Post-upgrade revocation: live WS upgraded via cookie-minted ticket closes on POST /api/logout
+      const sess2Res = await fetch(`${daemon.url}/api/browser-session`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, Origin: daemon.url },
+      });
+      const cookie2 = (sess2Res.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+      const t2Res = await fetch(`${daemon.url}/api/ws-ticket`, {
+        method: 'POST',
+        headers: { Cookie: cookie2, Origin: daemon.url },
+      });
+      const t2Body = await t2Res.json() as { ticket: string };
+      const ws2 = new (WebSocket as unknown as new (url: string, opts?: { protocols?: string[]; headers?: Record<string, string> }) => WebSocket)(
+        daemon.wsUrl,
+        {
+          protocols: ['goodvibes-v4', `gv-ticket.${t2Body.ticket}`],
+          headers: { Origin: daemon.url },
+        },
+      );
+      await new Promise<void>((resolve, reject) => {
+        ws2.addEventListener('open', () => resolve(), { once: true });
+        ws2.addEventListener('error', () => reject(new Error('WS ticket open failed')), { once: true });
+      });
+      const ws2Closed = new Promise<void>((resolve) => {
+        ws2.addEventListener('close', () => resolve(), { once: true });
+      });
+      const logout2 = await fetch(`${daemon.url}/api/logout`, {
+        method: 'POST',
+        headers: { Cookie: cookie2, Origin: daemon.url },
+      });
+      expect(logout2.status).toBe(200);
+      await ws2Closed;
+
+      // 4. Bearer-only POST /api/logout rejects disallowed Origin with 403
+      const badLogout = await fetch(`${daemon.url}/api/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, Origin: 'https://evil.example' },
+      });
+      expect(badLogout.status).toBe(403);
+
+      // 5. D-R5 #9: session.setOverrides rejects conflicting (permissionMode, autonomyLevel) pair
+      const proj = daemon.engine.upsertProject({ name: 'ov-check', path: dataDir });
+      const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Override Check' });
+      const conflictRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({
+          method: 'session.setOverrides',
+          params: { sessionId: sess.id, permissionMode: 'plan', autonomyLevel: 'yolo' },
+        }),
+      });
+      const conflictBody = await conflictRes.json() as { ok: boolean; error?: string | { message?: string }; message?: string };
+      expect(conflictBody.ok).toBe(false);
+    } finally {
+      await daemon.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

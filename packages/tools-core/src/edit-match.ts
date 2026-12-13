@@ -1,5 +1,6 @@
 import { extname } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 import { editTargetBattery } from './batteries.ts';
 
 /**
@@ -226,72 +227,434 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
   return spans;
 }
 
+const TS_TYPE_CONTINUATION_KEYWORDS = new Set([
+  'readonly',
+  'typeof',
+  'keyof',
+  'infer',
+  'unique',
+  'asserts',
+  'is',
+  'extends',
+  'new',
+  'abstract',
+]);
+
+const CONTROL_FLOW_KEYWORDS = new Set([
+  'if',
+  'for',
+  'while',
+  'switch',
+  'catch',
+  'with',
+  'return',
+  'throw',
+  'await',
+  'typeof',
+  'new',
+  'delete',
+  'void',
+  'case',
+  'else',
+]);
+
+function skipStringOrComment(content: string, pos: number): number {
+  const ch = content[pos];
+  const next = content[pos + 1];
+  if (ch === '/' && next === '/') {
+    const nl = content.indexOf('\n', pos + 2);
+    return nl === -1 ? content.length : nl + 1;
+  }
+  if (ch === '/' && next === '*') {
+    const close = content.indexOf('*/', pos + 2);
+    return close === -1 ? content.length : close + 2;
+  }
+  if (ch === "'" || ch === '"') {
+    let i = pos + 1;
+    while (i < content.length) {
+      if (content[i] === '\\') { i += 2; continue; }
+      if (content[i] === ch) return i + 1;
+      i += 1;
+    }
+    return content.length;
+  }
+  if (ch === '`') {
+    let i = pos + 1;
+    while (i < content.length) {
+      if (content[i] === '\\') { i += 2; continue; }
+      if (content[i] === '$' && content[i + 1] === '{') {
+        const endExpr = skipBalancedDelimiter(content, i + 1, '{', '}');
+        if (endExpr < 0) return content.length;
+        i = endExpr;
+        continue;
+      }
+      if (content[i] === '`') return i + 1;
+      i += 1;
+    }
+    return content.length;
+  }
+  return pos;
+}
+
+function skipWsAndComments(content: string, pos: number): number {
+  let i = pos;
+  while (i < content.length) {
+    const ch = content[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && (content[i + 1] === '/' || content[i + 1] === '*')) {
+      i = skipStringOrComment(content, i);
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function skipBalancedDelimiter(content: string, pos: number, openCh: string, closeCh: string): number {
+  if (content[pos] !== openCh) return -1;
+  let depth = 0;
+  let i = pos;
+  while (i < content.length) {
+    const ch = content[i]!;
+    const next = content[i + 1];
+    if (ch === '/' && (next === '/' || next === '*')) {
+      i = skipStringOrComment(content, i);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipStringOrComment(content, i);
+      continue;
+    }
+    // Inside generic `<...>` skip `=>` so arrow types don't prematurely close `<`
+    if (openCh === '<' && ch === '=' && next === '>') {
+      i += 2;
+      continue;
+    }
+    if (ch === openCh) {
+      depth += 1;
+    } else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Advance past a TypeScript type annotation starting right after `:`,
+ * handling nested `{}` object types, `<...>` generics, `(...)` function/grouped types,
+ * `[...]` tuples/arrays, unions/intersections, and type predicates.
+ * Returns the index of the stop token (`{`, `=>`, or `=`), or `-1` if no matching stop token.
+ */
+function skipTsTypeAnnotation(content: string, startPos: number, stopAt: '{' | '=>' | '='): number {
+  let pos = startPos;
+  let expectingType = true;
+  while (pos < content.length) {
+    pos = skipWsAndComments(content, pos);
+    if (pos >= content.length) return -1;
+    const ch = content[pos]!;
+    const next = content[pos + 1];
+
+    if (!expectingType) {
+      if (stopAt === '{' && ch === '{') return pos;
+      if (stopAt === '=>' && ch === '=' && next === '>') return pos;
+      if (stopAt === '=' && ch === '=' && next !== '>' && next !== '=') return pos;
+    }
+
+    if (ch === ';') return -1;
+    if (ch === '=' && next === '>') {
+      pos += 2;
+      expectingType = true;
+      continue;
+    }
+    if (ch === '=') return -1;
+
+    if (ch === '|' || ch === '&' || ch === '?' || ch === ':' || ch === '.') {
+      pos += 1;
+      expectingType = true;
+      continue;
+    }
+    if (ch === '(') {
+      const end = skipBalancedDelimiter(content, pos, '(', ')');
+      if (end < 0) return -1;
+      pos = end;
+      expectingType = false;
+      continue;
+    }
+    if (ch === '[') {
+      const end = skipBalancedDelimiter(content, pos, '[', ']');
+      if (end < 0) return -1;
+      pos = end;
+      expectingType = false;
+      continue;
+    }
+    if (ch === '<') {
+      const end = skipBalancedDelimiter(content, pos, '<', '>');
+      if (end < 0) return -1;
+      pos = end;
+      expectingType = false;
+      continue;
+    }
+    if (ch === '{') {
+      const end = skipBalancedDelimiter(content, pos, '{', '}');
+      if (end < 0) return -1;
+      pos = end;
+      expectingType = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      pos = skipStringOrComment(content, pos);
+      expectingType = false;
+      continue;
+    }
+    if (/[A-Za-z0-9_$-]/.test(ch)) {
+      const tokStart = pos;
+      pos += 1;
+      while (pos < content.length && /[A-Za-z0-9_$]/.test(content[pos]!)) pos += 1;
+      const tok = content.slice(tokStart, pos);
+      expectingType = TS_TYPE_CONTINUATION_KEYWORDS.has(tok);
+      continue;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+function findBalancedBraceEnd(content: string, braceStart: number): number {
+  const end = skipBalancedDelimiter(content, braceStart, '{', '}');
+  return end >= 0 ? end : content.length;
+}
+
+function findExpressionArrowEnd(content: string, exprStart: number): number {
+  let i = exprStart;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  while (i < content.length) {
+    const ch = content[i]!;
+    const next = content[i + 1];
+    if (ch === '/' && (next === '/' || next === '*')) {
+      i = skipStringOrComment(content, i);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipStringOrComment(content, i);
+      continue;
+    }
+    if (ch === '(') { parenDepth += 1; i += 1; continue; }
+    if (ch === ')') {
+      if (parenDepth === 0) return i;
+      parenDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '[') { bracketDepth += 1; i += 1; continue; }
+    if (ch === ']') {
+      if (bracketDepth === 0) return i;
+      bracketDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '{') { braceDepth += 1; i += 1; continue; }
+    if (ch === '}') {
+      if (braceDepth === 0) return i;
+      braceDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      if (ch === ';') return i + 1;
+      if (ch === ',') return i;
+      if (ch === '\n') {
+        const afterNl = skipWsAndComments(content, i + 1);
+        const peek = content.slice(afterNl, afterNl + 2);
+        const continuesExpr =
+          peek.startsWith('?')
+          || peek.startsWith(':')
+          || peek.startsWith('.')
+          || peek.startsWith('+')
+          || peek.startsWith('-')
+          || peek.startsWith('*')
+          || peek.startsWith('/')
+          || peek === '&&'
+          || peek === '||'
+          || peek === '??';
+        if (!continuesExpr) return i;
+      }
+    }
+    i += 1;
+  }
+  return content.length;
+}
+
+function findPythonDefEnd(content: string, anchorIdx: number, colonPos: number): number {
+  const lineStart = content.lastIndexOf('\n', anchorIdx) + 1;
+  const baseIndent = (content.slice(lineStart, anchorIdx).match(/^[ \t]*/)?.[0] ?? '').length;
+  const lineEnd = content.indexOf('\n', colonPos);
+  if (lineEnd === -1) return content.length;
+  let cursor = lineEnd + 1;
+  let end = content.length;
+  while (cursor < content.length) {
+    const nextNl = content.indexOf('\n', cursor);
+    const rawLine = content.slice(cursor, nextNl === -1 ? content.length : nextNl);
+    if (rawLine.trim().length > 0) {
+      const indent = (rawLine.match(/^[ \t]*/)?.[0] ?? '').length;
+      if (indent <= baseIndent) {
+        end = cursor;
+        break;
+      }
+    }
+    if (nextNl === -1) break;
+    cursor = nextNl + 1;
+  }
+  return end;
+}
+
+function findFunctionBodyEndAfterSignature(content: string, afterNamePos: number): number {
+  let pos = skipWsAndComments(content, afterNamePos);
+  if (content[pos] === '<') {
+    pos = skipBalancedDelimiter(content, pos, '<', '>');
+    if (pos < 0) return -1;
+    pos = skipWsAndComments(content, pos);
+  }
+  if (content[pos] !== '(') return -1;
+  pos = skipBalancedDelimiter(content, pos, '(', ')');
+  if (pos < 0) return -1;
+  pos = skipWsAndComments(content, pos);
+  if (content[pos] === ':') {
+    pos = skipTsTypeAnnotation(content, pos + 1, '{');
+    if (pos < 0) return -1;
+  }
+  if (content[pos] !== '{') return -1;
+  return findBalancedBraceEnd(content, pos);
+}
+
+function findFunctionScopeRanges(
+  content: string,
+  rawFnName: string,
+): Array<{ readonly start: number; readonly end: number }> {
+  const fnName = escapeRegExp(rawFnName);
+  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
+  const seen = new Set<string>();
+  const pushRange = (start: number, end: number): void => {
+    const key = `${start}:${end}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      ranges.push({ start, end });
+    }
+  };
+
+  // 1. `function foo(...)` declarations (including async / generator / export)
+  const fnDeclRe = new RegExp(`\\bfunction\\s*\\*?\\s*${fnName}\\b`, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = fnDeclRe.exec(content)) !== null) {
+    const end = findFunctionBodyEndAfterSignature(content, m.index + m[0].length);
+    if (end >= 0) pushRange(m.index, end);
+  }
+
+  // 2. `const|let|var foo = (...) => ...` or `const foo = function(...) { ... }`
+  const varFnRe = new RegExp(`\\b(?:const|let|var)\\s+${fnName}\\b`, 'g');
+  while ((m = varFnRe.exec(content)) !== null) {
+    let pos = skipWsAndComments(content, m.index + m[0].length);
+    if (content[pos] === ':') {
+      pos = skipTsTypeAnnotation(content, pos + 1, '=');
+      if (pos < 0) continue;
+    }
+    if (content[pos] !== '=' || content[pos + 1] === '=') continue;
+    pos = skipWsAndComments(content, pos + 1);
+    if (content.startsWith('async', pos) && !/[A-Za-z0-9_$]/.test(content[pos + 5] ?? '')) {
+      pos = skipWsAndComments(content, pos + 5);
+    }
+    if (content.startsWith('function', pos) && !/[A-Za-z0-9_$]/.test(content[pos + 8] ?? '')) {
+      pos = skipWsAndComments(content, pos + 8);
+      if (content[pos] === '*') pos = skipWsAndComments(content, pos + 1);
+      if (/[A-Za-z_$]/.test(content[pos] ?? '')) {
+        while (pos < content.length && /[A-Za-z0-9_$]/.test(content[pos]!)) pos += 1;
+      }
+      const end = findFunctionBodyEndAfterSignature(content, pos);
+      if (end >= 0) pushRange(m.index, end);
+      continue;
+    }
+    // Arrow function: optional `<T>`, then `(...)` or single param identifier, optional `: ReturnType`, then `=>`
+    if (content[pos] === '<') {
+      pos = skipBalancedDelimiter(content, pos, '<', '>');
+      if (pos < 0) continue;
+      pos = skipWsAndComments(content, pos);
+    }
+    if (content[pos] === '(') {
+      pos = skipBalancedDelimiter(content, pos, '(', ')');
+      if (pos < 0) continue;
+    } else if (/[A-Za-z_$]/.test(content[pos] ?? '')) {
+      while (pos < content.length && /[A-Za-z0-9_$]/.test(content[pos]!)) pos += 1;
+    } else {
+      continue;
+    }
+    pos = skipWsAndComments(content, pos);
+    if (content[pos] === ':') {
+      pos = skipTsTypeAnnotation(content, pos + 1, '=>');
+      if (pos < 0) continue;
+    }
+    if (content[pos] !== '=' || content[pos + 1] !== '>') continue;
+    pos = skipWsAndComments(content, pos + 2);
+    if (content[pos] === '{') {
+      pushRange(m.index, findBalancedBraceEnd(content, pos));
+    } else {
+      // Expression-bodied arrow function: bound strictly to its own expression so we never swallow a subsequent block
+      const end = findExpressionArrowEnd(content, pos);
+      if (end > pos) pushRange(m.index, end);
+    }
+  }
+
+  // 3. Python `def foo(...):`
+  const pyDefRe = new RegExp(`\\bdef\\s+${fnName}\\s*\\(`, 'g');
+  while ((m = pyDefRe.exec(content)) !== null) {
+    const openParen = m.index + m[0].length - 1;
+    let pos = skipBalancedDelimiter(content, openParen, '(', ')');
+    if (pos < 0) continue;
+    // Skip optional Python `-> ReturnType` up to `:` on header
+    while (pos < content.length && content[pos] !== ':' && content[pos] !== '\n') {
+      if (content[pos] === '[' || content[pos] === '(' || content[pos] === '{') {
+        const close = content[pos] === '[' ? ']' : content[pos] === '(' ? ')' : '}';
+        const nextPos = skipBalancedDelimiter(content, pos, content[pos]!, close);
+        if (nextPos < 0) break;
+        pos = nextPos;
+        continue;
+      }
+      pos += 1;
+    }
+    if (content[pos] === ':') {
+      pushRange(m.index, findPythonDefEnd(content, m.index, pos));
+    }
+  }
+
+  // 4. Class/object method declarations `foo(...): ReturnType { ... }`
+  if (!CONTROL_FLOW_KEYWORDS.has(rawFnName)) {
+    const methodRe = new RegExp(
+      `(?:^|[\\n;{])([ \\t]*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\\s+)*\\*?\\s*${fnName})(?=[ \\t]*[<(])`,
+      'g',
+    );
+    while ((m = methodRe.exec(content)) !== null) {
+      const start = m.index + (m[0].length - m[1]!.length);
+      const afterName = m.index + m[0].length;
+      const end = findFunctionBodyEndAfterSignature(content, afterName);
+      if (end >= 0) pushRange(start, end);
+    }
+  }
+
+  return ranges;
+}
+
 function findBraceScopeRange(content: string, anchorRegex: RegExp): Array<{ readonly start: number; readonly end: number }> {
   const ranges: Array<{ readonly start: number; readonly end: number }> = [];
   let m: RegExpExecArray | null;
   while ((m = anchorRegex.exec(content)) !== null) {
-    const lineEnd = content.indexOf('\n', m.index);
-    const headerSlice = content.slice(m.index, lineEnd === -1 ? content.length : lineEnd);
-    const braceInHeader = headerSlice.indexOf('{');
-    // Indentation-scoped Python/YAML blocks (`def foo():` without `{` on header line)
-    if (braceInHeader === -1 && /:\s*(?:#.*)?$/.test(headerSlice)) {
-      const lineStart = content.lastIndexOf('\n', m.index) + 1;
-      const baseIndent = (content.slice(lineStart, m.index).match(/^[ \t]*/)?.[0] ?? '').length;
-      let cursor = lineEnd === -1 ? content.length : lineEnd + 1;
-      let end = content.length;
-      while (cursor < content.length) {
-        const nextNl = content.indexOf('\n', cursor);
-        const rawLine = content.slice(cursor, nextNl === -1 ? content.length : nextNl);
-        if (rawLine.trim().length > 0) {
-          const indent = (rawLine.match(/^[ \t]*/)?.[0] ?? '').length;
-          if (indent <= baseIndent) {
-            end = cursor;
-            break;
-          }
-        }
-        if (nextNl === -1) break;
-        cursor = nextNl + 1;
-      }
-      ranges.push({ start: m.index, end });
-      continue;
-    }
-
     const braceStart = content.indexOf('{', m.index + m[0].length - 1);
     if (braceStart < 0) continue;
-    let depth = 0;
-    let end = content.length;
-    let inQuote: string | null = null;
-    let inLineComment = false;
-    let inBlockComment = false;
-    for (let i = braceStart; i < content.length; i += 1) {
-      const ch = content[i]!;
-      const next = content[i + 1];
-      if (inLineComment) {
-        if (ch === '\n') inLineComment = false;
-        continue;
-      }
-      if (inBlockComment) {
-        if (ch === '*' && next === '/') { inBlockComment = false; i += 1; }
-        continue;
-      }
-      if (inQuote) {
-        if (ch === '\\') { i += 1; continue; }
-        if (ch === inQuote) inQuote = null;
-        continue;
-      }
-      if (ch === '/' && next === '/') { inLineComment = true; i += 1; continue; }
-      if (ch === '/' && next === '*') { inBlockComment = true; i += 1; continue; }
-      if (ch === "'" || ch === '"' || ch === '`') { inQuote = ch; continue; }
-      if (ch === '{') depth += 1;
-      else if (ch === '}') {
-        depth -= 1;
-        if (depth === 0) {
-          end = i + 1;
-          break;
-        }
-      }
-    }
-    ranges.push({ start: m.index, end });
+    ranges.push({ start: m.index, end: findBalancedBraceEnd(content, braceStart) });
   }
   return ranges;
 }
@@ -320,12 +683,7 @@ export function applyEditHints(
     filtered = filtered.filter((s) => s.end <= idx);
   }
   if (hints.in_function) {
-    const fnName = escapeRegExp(hints.in_function);
-    const fnRe = new RegExp(
-      `(?:\\bfunction\\s+${fnName}\\b|\\b(?:const|let|var)\\s+${fnName}\\s*=\\s*(?:async\\s*)?(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*=>|\\b(?:async\\s+)?${fnName}\\s*\\([^)]*\\)\\s*(?::[^{=]+)?\\{|\\bdef\\s+${fnName}\\s*\\()`,
-      'g',
-    );
-    const ranges = findBraceScopeRange(content, fnRe);
+    const ranges = findFunctionScopeRanges(content, hints.in_function);
     if (ranges.length === 0) return [];
     filtered = filtered.filter((s) => ranges.some((r) => s.start >= r.start && s.end <= r.end));
   }
@@ -494,7 +852,7 @@ function substituteAstGrepTemplate(content: string, node: AstGrepNodeLike, repla
   });
 }
 
-function substituteRegexCaptures(match: RegExpExecArray, replaceTemplate: string): string {
+function substituteRegexCaptures(match: readonly (string | undefined)[], replaceTemplate: string): string {
   return replaceTemplate.replace(/\$(\$|\d+)/g, (_m, token: string) => {
     if (token === '$') return '$';
     const idx = Number.parseInt(token, 10);
@@ -621,28 +979,41 @@ export async function computeSingleEdit(
     warnings.push('No AST symbol matched; falling back to exact match.');
   }
 
-  // 3. Regex mode with numeric `$1`/`$2` capture substitution
+  // 3. Regex mode with numeric `$1`/`$2` capture substitution (linear-time Thompson NFA via SafeRegex)
   if (mode === 'regex') {
-    let re: RegExp;
+    const maxInputChars = Math.max(content.length + 1, 50_000);
+    const regexOpts = {
+      ignoreCase: !caseSensitive,
+      multiline,
+      dotAll: multiline,
+      maxInputChars,
+      label: 'edit regex pattern',
+    };
+    let re: SafeRegex;
     try {
-      const flags = `${caseSensitive ? 'g' : 'gi'}${multiline ? 'sm' : ''}`;
-      re = new RegExp(find, flags);
+      re = compileSafeRegex(find, regexOpts);
     } catch (err) {
-      return { status: 'failed', replacements: 0, warnings, error: `Invalid regex pattern: ${err instanceof Error ? err.message : String(err)}` };
+      return { status: 'failed', replacements: 0, warnings, error: `Invalid or unsafe regex pattern: ${err instanceof Error ? err.message : String(err)}` };
     }
     const spans: EditMatchSpan[] = [];
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(content)) !== null) {
-      if (m[0].length === 0) {
-        re.lastIndex += 1;
+    let offset = 0;
+    while (offset <= content.length) {
+      const m = re.execWithIndex(content, offset);
+      if (!m) break;
+      const matchStart = m.index;
+      const matchEnd = m.endIndex;
+      if (matchEnd <= matchStart) {
+        offset = matchStart + 1;
         continue;
       }
+      const captures: (string | undefined)[] = [m.match, ...m.groups];
       spans.push({
-        start: m.index,
-        end: m.index + m[0].length,
-        text: m[0],
-        replacement: substituteRegexCaptures(m, replace),
+        start: matchStart,
+        end: matchEnd,
+        text: m.match,
+        replacement: substituteRegexCaptures(captures, replace),
       });
+      offset = matchEnd;
     }
     const hinted = applyEditHints(content, spans, spec.hints);
     if (spans.length > 0 && hinted.length === 0) {
@@ -710,12 +1081,20 @@ export async function computeSingleEdit(
   // 6. Nearest line-bigram windows + System One `editTargetBattery` tie-breaker in `fuzzy` mode
   const windows = nearestWindows(content, find, 5);
   if (mode === 'fuzzy' && options?.judgmentPort && windows.length > 0) {
-    // Filter candidate windows through location hints BEFORE selecting best candidate
-    const candidateWindows = spec.hints
-      ? windows.filter((w) =>
-          applyEditHints(content, [{ start: w.startOffset, end: w.endOffset, text: content.slice(w.startOffset, w.endOffset) }], spec.hints).length === 1,
-        )
-      : windows;
+    // Filter candidate windows through location hints in one batch so `hints.near_line` can disambiguate ties
+    let candidateWindows: readonly NearWindowCandidate[];
+    if (spec.hints) {
+      const windowSpans: EditMatchSpan[] = windows.map((w) => ({
+        start: w.startOffset,
+        end: w.endOffset,
+        text: content.slice(w.startOffset, w.endOffset),
+      }));
+      const hintedSpans = applyEditHints(content, windowSpans, spec.hints);
+      const allowedKeys = new Set(hintedSpans.map((s) => `${s.start}:${s.end}`));
+      candidateWindows = windows.filter((w) => allowedKeys.has(`${w.startOffset}:${w.endOffset}`));
+    } else {
+      candidateWindows = windows;
+    }
     if (candidateWindows.length > 0) {
       const best = candidateWindows[0]!;
       const second = candidateWindows[1];

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir, userInfo } from 'node:os';
+import { homedir, networkInterfaces, userInfo } from 'node:os';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
@@ -25,16 +25,21 @@ import {
   type EventDomain,
   type EventEnvelope,
   type GoodVibesModule,
+  type MessageRecord,
   type ModuleManifest,
   type PermissionMode,
   type ReasoningEffort,
   type RiskClass,
+  type RpcMethodRegistration,
+  type SessionEvent,
+  type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import { AcpAgentDriver } from '@goodvibes/driver-acp';
 import { AntigravityAgentDriver, ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver } from '@goodvibes/driver-codex';
 import {
+  assertProviderDriverCompatible,
   detectUnverifiableCommand,
   DriverRegistry,
   HarnessProviderService,
@@ -44,7 +49,16 @@ import {
   type DriverTurnUsage,
 } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
-import { BUILTIN_PROVIDERS, NativeAgentDriver, pollDeviceCodeOAuth, startDeviceCodeOAuth } from '@goodvibes/driver-native';
+import {
+  BUILTIN_PROVIDERS,
+  compactConversationHistory,
+  estimateConversationTokens,
+  NativeAgentDriver,
+  pollCopilotDeviceAuth,
+  pollDeviceCodeOAuth,
+  startCopilotDeviceAuth,
+  startDeviceCodeOAuth,
+} from '@goodvibes/driver-native';
 import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
 import { createFleetModule, FleetCoordinator } from '@goodvibes/fleet';
 import { createForgeGitHubModule, GitHubForgeService } from '@goodvibes/forge-github';
@@ -55,6 +69,7 @@ import {
   endpointKind,
   HOSTED_BASE_URL,
   SqliteDecisionLog,
+  truthOf,
   withDecisionLog,
   type JudgmentAdapterKind,
   type JudgmentConfig,
@@ -71,7 +86,8 @@ import {
   WebSocketOutbox,
   type HeldHomeLock,
 } from '@goodvibes/kernel';
-import type { CiWatchService } from '@goodvibes/mod-ci-watch';
+import type { BrowserController } from '@goodvibes/mod-browser';
+import { formatFailingCheckSummary, type CiWatchService } from '@goodvibes/mod-ci-watch';
 import type { ContractEngine } from '@goodvibes/mod-contracts';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
 import {
@@ -82,7 +98,7 @@ import {
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
 import type { ObserveService } from '@goodvibes/mod-observe';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
-import type { PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
+import { CardMaterialRedactor, type PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
 import { intersectModeCeiling, type PeerLinkStore } from '@goodvibes/mod-peer-links';
 import type { PowerManager } from '@goodvibes/mod-power';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
@@ -100,7 +116,20 @@ import {
 import { createPreviewModule, PreviewRegistry } from '@goodvibes/preview';
 import { createPtyModule, PtyManager } from '@goodvibes/pty';
 import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, assertSafeWorkspaceDir, assertWithinWorkspace, discoverLocalOpenAiRuntimes, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import {
+  assertSafePublicHttpsUrlResolved,
+  assertSafeServiceBaseUrl,
+  assertSafeServiceBaseUrlResolved,
+  assertSafeWorkspaceDir,
+  assertWithinWorkspace,
+  chmodPrivateFile,
+  discoverLocalOpenAiRuntimes,
+  ensurePrivateDir,
+  isPublicSuffix,
+  resolvePathThroughSymlinks,
+  verifyHomeCustody,
+  writeFileAtomic,
+} from '@goodvibes/sandbox';
 import { createSecretsModule, EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   CodeIndexReindexScheduler,
@@ -124,7 +153,15 @@ import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import { BootRollbackCoordinator, BootRollbackTriggeredError, type RollbackTargetFile } from './boot-rollback.ts';
 import { DaemonAutoUpdater, type DaemonAutoUpdaterOptions } from './auto-updater.ts';
 
-const DAEMON_VERSION = '4.0.0-alpha.1';
+const DAEMON_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(import.meta.dir, '../package.json'), 'utf8')) as { version?: unknown };
+    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+  } catch {
+    // fallback if bundled standalone
+  }
+  return '4.0.0-alpha.1';
+})();
 
 function resolveDefaultRollbackTargets(options: DaemonOptions): readonly RollbackTargetFile[] | undefined {
   if (options.rollbackTargets !== undefined) return options.rollbackTargets;
@@ -152,51 +189,154 @@ function validateWorkspacePath(rawPath: string): string {
   return resolved;
 }
 
-function normalizeHostWithDefaultPort(rawHost: string, protocol: string): string {
-  const first = rawHost.split(',')[0]?.trim().toLowerCase() ?? '';
-  if (protocol === 'https:' && first.endsWith(':443')) return first.slice(0, -4);
-  if (protocol === 'http:' && first.endsWith(':80')) return first.slice(0, -3);
-  return first;
+const SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES: ReadonlySet<string> = new Set([
+  'amazonaws.com',
+  'railway.app',
+  'ngrok.io',
+  'ngrok-free.app',
+  'ngrok.app',
+  'trycloudflare.com',
+  'nip.io',
+  'sslip.io',
+  'xip.io',
+  'koyeb.app',
+  'glitch.me',
+  'replit.dev',
+  'replit.app',
+  'azurestaticapps.net',
+  'duckdns.org',
+]);
+
+export function isValidWildcardOriginPattern(entry: string): boolean {
+  const clean = entry.trim().toLowerCase().replace(/\/+$/, '');
+  if (!clean.includes('*')) return true; // not a wildcard
+  // Wildcards MUST use https://*.<domain> (never http://*.foo or bare multi-wildcard)
+  const suffix = clean.startsWith('https://*.')
+    ? clean.slice('https://*.'.length)
+    : clean.startsWith('*.')
+      ? clean.slice(2)
+      : '';
+  if (!suffix || suffix.includes('*') || suffix.includes(':') || suffix.includes('/')) return false;
+  if (isPublicSuffix(suffix) || SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES.has(suffix)) return false;
+  const labels = suffix.split('.').filter(Boolean);
+  // Require at least 2 domain labels after `*.` (e.g. `*.example.com`, `*.tailnet.ts.net`), blocking `*.com` & public suffixes
+  return labels.length >= 2 && labels.every((l) => /^[a-z0-9-]+$/.test(l));
+}
+
+export function ownBrowserOrigins(
+  boundPort: number,
+  boundHost?: string,
+  interfacesProvider: () => ReturnType<typeof networkInterfaces> = networkInterfaces,
+): ReadonlySet<string> {
+  const set = new Set<string>([
+    'http://tauri.localhost',
+    'https://tauri.localhost',
+    'tauri://localhost',
+  ]);
+  const addNormalized = (raw: string): void => {
+    try {
+      set.add(new URL(raw).origin.toLowerCase());
+    } catch {
+      // ignore invalid host format
+    }
+  };
+  const addHostOrigins = (rawHost: string): void => {
+    const bare = rawHost.trim().replace(/^\[|\]$/g, '').replace(/%.*$/, '');
+    if (!bare) return;
+    const formatted = bare.includes(':') ? `[${bare}]` : bare;
+    addNormalized(`http://${formatted}:${boundPort}`);
+    addNormalized(`https://${formatted}:${boundPort}`);
+  };
+  addNormalized(`http://127.0.0.1:${boundPort}`);
+  addNormalized(`http://localhost:${boundPort}`);
+  addNormalized(`http://[::1]:${boundPort}`);
+  const bareBoundHost = boundHost?.trim().replace(/^\[|\]$/g, '') ?? '';
+  if (bareBoundHost === '0.0.0.0' || bareBoundHost === '::') {
+    try {
+      for (const addrs of Object.values(interfacesProvider())) {
+        if (!addrs) continue;
+        for (const iface of addrs) {
+          if (!iface?.address) continue;
+          addHostOrigins(iface.address);
+        }
+      }
+    } catch {
+      // ignore networkInterfaces() errors in restricted sandboxes
+    }
+  } else if (
+    bareBoundHost
+    && bareBoundHost !== '127.0.0.1'
+    && bareBoundHost !== 'localhost'
+    && bareBoundHost !== '::1'
+  ) {
+    addHostOrigins(bareBoundHost);
+  }
+  return set;
 }
 
 function isAllowedWsOrigin(
   origin: string | null,
   options?: {
-    readonly trustProxy?: boolean | undefined;
-    readonly forwardedHost?: string | null | undefined;
+    readonly boundPort?: number | undefined;
+    readonly boundHost?: string | undefined;
     readonly allowedRemoteOrigins?: readonly string[] | undefined;
+    /** Require a non-null allowed Origin (mandatory for cookie-authenticated browser requests). */
+    readonly requireOrigin?: boolean | undefined;
   },
 ): boolean {
-  if (!origin) return true; // Non-browser CLI/Tauri/native WS clients
+  if (!origin) return !options?.requireOrigin;
+  const trimmed = origin.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return false;
+  // Strictly allow ONLY exact serialized `tauri://localhost` (note: WHATWG URL returns `origin === "null"` for non-special `tauri:` scheme!)
+  if (trimmed.toLowerCase() === 'tauri://localhost') return true;
   try {
-    const parsed = new URL(origin);
-    if (parsed.protocol === 'tauri:' || parsed.protocol === 'goodvibes:') return true;
-    const h = parsed.hostname.toLowerCase();
-    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h === 'tauri.localhost') {
-      return true;
-    }
-    // Only trust same-origin HTTPS reverse-proxy hosts when operator explicitly enables `remote.trustProxy`
-    // (preventing DNS-rebinding attacks against the default local-only daemon).
-    if (options?.trustProxy && parsed.protocol === 'https:' && options.forwardedHost) {
-      const fwdHost = normalizeHostWithDefaultPort(options.forwardedHost, 'https:');
-      if (fwdHost && parsed.host.toLowerCase() === fwdHost) {
-        return true;
-      }
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    // RFC 6454 serialized Origin headers never include credentials, non-empty paths, trailing slashes, queries, or fragments
+    if (
+      parsed.username
+      || parsed.password
+      || parsed.pathname !== '/'
+      || parsed.search
+      || parsed.hash
+      || trimmed.endsWith('/')
+    ) {
+      return false;
     }
     const normalizedOrigin = parsed.origin.toLowerCase();
+    // Strictly allow ONLY `http(s)://tauri.localhost` (never arbitrary `tauri://*` or `goodvibes://*`)
+    if (
+      normalizedOrigin === 'http://tauri.localhost'
+      || normalizedOrigin === 'https://tauri.localhost'
+    ) {
+      return true;
+    }
+    if (options?.boundPort !== undefined && ownBrowserOrigins(options.boundPort, options.boundHost).has(normalizedOrigin)) {
+      return true;
+    }
+    // Never trust spoofable request Host / X-Forwarded-Host headers; remote origins must be explicitly allowlisted
+    const h = parsed.hostname.toLowerCase();
     for (const allowed of options?.allowedRemoteOrigins ?? []) {
       const clean = allowed.trim().toLowerCase().replace(/\/+$/, '');
       if (!clean) continue;
       if (clean === normalizedOrigin) return true;
-      // Wildcard domain allowlist entries (e.g. `https://*.tailnet.ts.net` or `*.tailnet.ts.net`) require HTTPS
-      if (parsed.protocol === 'https:') {
+      if (
+        parsed.protocol === 'https:'
+        && (parsed.port === '' || parsed.port === '443')
+        && clean.includes('*')
+        && isValidWildcardOriginPattern(clean)
+      ) {
         const suffix = clean.startsWith('https://*.')
           ? clean.slice('https://*'.length)
           : clean.startsWith('*.')
             ? clean.slice(1)
             : '';
+        // Single-label subdomain match only (`sub.example.com`, NOT `a.b.example.com`)
         if (suffix && h.endsWith(suffix) && h.length > suffix.length) {
-          return true;
+          const subLabel = h.slice(0, h.length - suffix.length);
+          if (subLabel.length > 0 && !subLabel.includes('.')) {
+            return true;
+          }
         }
       }
     }
@@ -212,7 +352,7 @@ function securityHeaders(): Record<string, string> {
     'x-frame-options': 'SAMEORIGIN',
     'referrer-policy': 'no-referrer',
     'content-security-policy':
-      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; frame-src 'self' http://127.0.0.1:* http://localhost:*;",
+      "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:* http://[::1]:*; media-src 'self' data: blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* ws://[::1]:* http://127.0.0.1:* http://localhost:* http://[::1]:*; frame-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*;",
   };
 }
 
@@ -237,6 +377,12 @@ export interface DaemonOptions {
   readonly autoUpdate?: Partial<DaemonAutoUpdaterOptions> | undefined;
   readonly customDrivers?: readonly AgentDriver[] | undefined;
   readonly optInCatalog?: readonly OptInModuleEntry[] | undefined;
+  /** Optional browser cookie session TTL override in ms (defaults to 12 hours). */
+  readonly browserSessionTtlMs?: number | undefined;
+  /** Optional periodic expired-cookie / WS-ticket sweep interval in ms (defaults to 60s). */
+  readonly browserSessionSweepIntervalMs?: number | undefined;
+  /** Optional clock source in epoch ms for browser session / WS ticket expiry (defaults to `Date.now`). */
+  readonly now?: (() => number) | undefined;
 }
 
 export interface RunningDaemon {
@@ -256,6 +402,7 @@ export interface RunningDaemon {
   readonly preview: PreviewRegistry;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
+  readonly cardRedactor: CardMaterialRedactor;
   stop(): Promise<void>;
 }
 
@@ -263,16 +410,71 @@ type AuthPrincipal =
   | { readonly kind: 'owner' }
   | { readonly kind: 'device'; readonly deviceId: string; readonly scopes: readonly string[]; readonly peerCeiling?: PermissionMode | undefined };
 
+type RequestTransportKind = 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired';
+
+const FORWARDING_HEADERS = [
+  'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-real-ip',
+  'cf-connecting-ip',
+  'true-client-ip',
+  'via',
+] as const;
+
+function parseHostHeaderHostname(hostHeader: string): string {
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    return end > 0 ? trimmed.slice(1, end) : '';
+  }
+  const colon = trimmed.indexOf(':');
+  return colon >= 0 && trimmed.indexOf(':', colon + 1) < 0 ? trimmed.slice(0, colon) : trimmed;
+}
+
+function isLoopbackAddress(addr: string): boolean {
+  const norm = addr.trim().toLowerCase();
+  return norm === '127.0.0.1' || norm === '::1' || norm === '::ffff:127.0.0.1';
+}
+
+function isLoopbackHostName(hostname: string): boolean {
+  const norm = hostname.trim().toLowerCase();
+  return norm === '127.0.0.1' || norm === 'localhost' || norm === '::1' || norm === '[::1]';
+}
+
 const requestPrincipalStorage = new AsyncLocalStorage<AuthPrincipal>();
+const requestTransportStorage = new AsyncLocalStorage<RequestTransportKind>();
 
 interface WsData {
   principal?: AuthPrincipal | undefined;
+  rawToken?: string | undefined;
+  cookieId?: string | undefined;
+  cookieCloser?: (() => void) | undefined;
+  transport?: RequestTransportKind | undefined;
   outbox?: WebSocketOutbox | undefined;
+  closeSocket?: ((code: number, reason: string) => void) | undefined;
   handlers?: {
     readonly onMessage: (raw: string) => Promise<void>;
     readonly onClose: () => void;
   };
 }
+
+const PEER_ALLOWED_READ_METHODS = new Set([
+  'shell.snapshot',
+  'session.detail',
+  'session.search',
+  'session.export',
+  'tools.list',
+  'drivers.status',
+  'drivers.models',
+  'providers.list',
+  'fleet.list',
+  'contracts.list',
+  'contracts.detail',
+  'autonomy.get',
+]);
 
 const PEER_ALLOWED_WRITE_METHODS = new Set([
   'session.create',
@@ -289,11 +491,57 @@ const PEER_ALLOWED_WRITE_METHODS = new Set([
   'contracts.run',
 ]);
 
+const PEER_DENIED_EVENT_DOMAINS = new Set<EventDomain>(['pty', 'preview', 'settings']);
+
+function isPeerPrincipal(principal: AuthPrincipal | undefined): boolean {
+  return principal?.kind === 'device' && principal.peerCeiling !== undefined;
+}
+
+function sanitizeSnapshotForPrincipal(
+  snap: ReturnType<EventSink['getShellSnapshot']>,
+  principal: AuthPrincipal | undefined,
+): ReturnType<EventSink['getShellSnapshot']> {
+  if (!isPeerPrincipal(principal)) return snap;
+  return {
+    ...snap,
+    previews: [],
+  };
+}
+
+const ADMIN_ONLY_RPC_METHODS = new Set([
+  'git.checkpoint.restore',
+  'git.worktree.create',
+  'git.worktree.remove',
+  'browser.launch',
+  'browser.shutdown',
+  'browser.evaluate',
+]);
+
+function withKeyedLock<T>(
+  locks: Map<string, Promise<void>>,
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = locks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolveLock) => {
+    release = resolveLock;
+  });
+  const tail = prev.then(() => current);
+  locks.set(key, tail);
+  return prev.then(fn).finally(() => {
+    release();
+    if (locks.get(key) === tail) {
+      locks.delete(key);
+    }
+  });
+}
+
 function authorizePrincipalRpc(principal: AuthPrincipal, method: string, riskClass: RiskClass): string | null {
   if (principal.kind === 'owner') return null;
   const scopes = new Set(principal.scopes);
   if (scopes.has('admin')) return null;
-  if (riskClass === 'admin') {
+  if (riskClass === 'admin' || ADMIN_ONLY_RPC_METHODS.has(method)) {
     return `Paired device "${principal.deviceId}" lacks "admin" scope required for "${method}"`;
   }
   if (riskClass === 'exec') {
@@ -305,6 +553,9 @@ function authorizePrincipalRpc(principal: AuthPrincipal, method: string, riskCla
     return `Paired device "${principal.deviceId}" lacks "network" scope required for "${method}"`;
   }
   if (riskClass === 'read') {
+    if (principal.peerCeiling !== undefined && !PEER_ALLOWED_READ_METHODS.has(method)) {
+      return `Peer link "${principal.deviceId}" is restricted to non-PII session/runtime read RPCs (denied "${method}")`;
+    }
     if (scopes.has('session:read') || scopes.has('*')) return null;
     return `Paired device "${principal.deviceId}" lacks "session:read" scope for "${method}"`;
   }
@@ -322,8 +573,13 @@ export function resolveGoodVibesNextHome(): string {
 export async function startDaemon(options: DaemonOptions = {}): Promise<RunningDaemon> {
   const host = options.host ?? '127.0.0.1';
   const requestedPort = options.port ?? 4878;
+  const clockNow = options.now ?? Date.now;
   const dataDir = options.dataDir ?? resolveGoodVibesNextHome();
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const custodyRefusal = verifyHomeCustody(dataDir);
+  if (custodyRefusal) {
+    throw new Error(custodyRefusal);
+  }
+  ensurePrivateDir(dataDir);
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   const token = options.token ?? randomBytes(24).toString('hex');
@@ -342,7 +598,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   let registryCleanupRef: ModuleRegistry | null = null;
   let unsubRuntimeCleanupRef: (() => void) | null = null;
   let autoUpdaterCleanupRef: DaemonAutoUpdater | null = null;
+  let browserSessionSweepCleanupRef: ReturnType<typeof setInterval> | null = null;
   let serverCleanupRef: ReturnType<typeof Bun.serve<WsData>> | null = null;
+  let mcpClientsCleanupRef: Map<string, { readonly client: McpStdioPluginClient | McpHttpClient; readonly toolNames: string[] }> | null = null;
+  let universalHttpMcpCleanupRef: ReturnType<typeof createUniversalHttpMcpHandler> | null = null;
+  let driversCleanupRef: DriverRegistry | null = null;
+  let nativeDriverCleanupRef: NativeAgentDriver | undefined;
+  let claudeDriverCleanupRef: ClaudeCodeAgentDriver | undefined;
+  const daemonShutdownAbort = new AbortController();
+  // Hoisted shutdown flag set as the first statement of `stopDaemon()` so concurrent turns, MCP connects, and HTTP/WS handlers reject cleanly
+  let daemonStopped = false;
 
   try {
   const bootRollback = new BootRollbackCoordinator({
@@ -357,23 +622,31 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
   }
 
+  const secrets = new EncryptedSecretsStore(dataDir);
   const sink = new EventSink(dbPath);
   sinkCleanupRef = sink;
-  // Recover any sessions/outbox rows left stuck from an unclean prior crash
-  sink.recoverInterruptedWork();
-
-  const secrets = new EncryptedSecretsStore(dataDir);
+  // Recover any sessions/outbox rows left stuck from an unclean prior crash (scrubbing split-chunk secrets)
+  sink.recoverInterruptedWork(secrets.allSecretValuesForRedaction());
+  const sharedCardRedactor = new CardMaterialRedactor();
+  let activeBrowserHandle: BrowserController | null = null;
   let activePaymentsHandle: PaymentsRuntimeHandle | null = null;
   const secretValuesProvider = (): readonly string[] => [
     ...secrets.allSecretValuesForRedaction(),
-    ...(activePaymentsHandle?.redactor.allLiveSecretValues() ?? []),
+    ...sharedCardRedactor.allLiveSecretValues(),
+    ...(activePaymentsHandle && activePaymentsHandle.redactor !== sharedCardRedactor
+      ? activePaymentsHandle.redactor.allLiveSecretValues()
+      : []),
   ];
   const exposure = new ExposureTracker({
     loadAll: () => sink.listExposures(),
     save: (sessionId, entry) => sink.saveExposure(sessionId, entry),
     deleteSession: (sessionId) => sink.clearSessionExposure(sessionId),
   });
-  const decisionLog = new SqliteDecisionLog(join(dataDir, 'decisions.db'));
+  const decisionsDbPath = join(dataDir, 'decisions.db');
+  const decisionLog = new SqliteDecisionLog(decisionsDbPath);
+  chmodPrivateFile(decisionsDbPath);
+  chmodPrivateFile(`${decisionsDbPath}-wal`);
+  chmodPrivateFile(`${decisionsDbPath}-shm`);
   decisionLogCleanupRef = decisionLog;
 
   let currentJudgmentPort: JudgmentPort | undefined;
@@ -395,12 +668,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ? savedDecisionUrl.trim()
       : (envBaseUrl || '');
     const apiKey = (
-      secrets.get('GOODVIBES_DECISION_API_KEY')
-      ?? secrets.get('TYPESAFE_API_KEY')
-      ?? process.env['GOODVIBES_DECISION_API_KEY']
-      ?? process.env['TYPESAFE_API_KEY']
-      ?? ''
-    ).trim();
+      secrets.get('GOODVIBES_DECISION_API_KEY')?.trim()
+      || secrets.get('TYPESAFE_API_KEY')?.trim()
+      || process.env['GOODVIBES_DECISION_API_KEY']?.trim()
+      || process.env['TYPESAFE_API_KEY']?.trim()
+      || ''
+    );
     const effectiveBaseUrl = rawBaseUrl || (apiKey ? HOSTED_BASE_URL : '');
     if (!effectiveBaseUrl) return undefined;
 
@@ -535,6 +808,61 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   engineRef = engine;
   engine.setSecretValuesProvider(secretValuesProvider);
   engine.setJudgmentPortProvider(() => currentJudgmentPort);
+  const computeDecisionDrift = (limit = 100): {
+    readonly total: number;
+    readonly answered: number;
+    readonly failed: number;
+    readonly ownerApproved: number;
+    readonly ownerDenied: number;
+    readonly ownerOverrides: number;
+    readonly driftTightened: boolean;
+  } => {
+    try {
+      const entries = decisionLog.query({ limit });
+      let answered = 0;
+      let failed = 0;
+      let ownerApproved = 0;
+      let ownerDenied = 0;
+      let ownerLabeled = 0;
+      let ownerOverrides = 0;
+      for (const entry of entries) {
+        if (entry.status !== 'answered') {
+          failed += 1;
+          continue;
+        }
+        answered += 1;
+        const actions = entry.notes
+          .filter((n): n is Extract<typeof n, { kind: 'action' }> => n.kind === 'action')
+          .map((n) => n.action);
+        const lastOwner = [...actions].reverse().find((a) => a === 'owner:approved' || a === 'owner:denied');
+        const firstGate = actions.find((a) => a !== 'owner:approved' && a !== 'owner:denied');
+        if (lastOwner === 'owner:approved') ownerApproved += 1;
+        else if (lastOwner === 'owner:denied') ownerDenied += 1;
+        const isActionOverride = Boolean(
+          lastOwner && (
+            (lastOwner === 'owner:denied' && (firstGate === 'allow' || firstGate === 'autonomy:act'))
+            || (lastOwner === 'owner:approved' && (firstGate === 'deny' || firstGate?.startsWith('deny:') || firstGate?.startsWith('autonomy:revise')))
+          ),
+        );
+        const truth = truthOf(entry);
+        const hasTruthChecks = Boolean(truth && truth.checks.length > 0);
+        const isTruthDisagreement = Boolean(hasTruthChecks && truth!.checks.some((c) => !c.correct));
+        if (lastOwner || hasTruthChecks) {
+          ownerLabeled += 1;
+          if (isActionOverride || isTruthDisagreement) {
+            ownerOverrides += 1;
+          }
+        }
+      }
+      const driftTightened =
+        (entries.length >= 10 && failed / entries.length > 0.25)
+        || (ownerLabeled >= 5 && ownerOverrides / ownerLabeled > 0.2);
+      return { total: entries.length, answered, failed, ownerApproved, ownerDenied, ownerOverrides, driftTightened };
+    } catch {
+      return { total: 0, answered: 0, failed: 0, ownerApproved: 0, ownerDenied: 0, ownerOverrides: 0, driftTightened: false };
+    }
+  };
+  engine.setDriftTightenedProvider(() => computeDecisionDrift(100).driftTightened);
   engine.setApprovalTruthCallback(({ decisionId, approved }) => {
     if (!decisionId) return;
     decisionLog.attach(decisionId, {
@@ -581,9 +909,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         cwd: hctx.cwd,
         sessionId: hctx.sessionId,
         summary: hctx.prompt.slice(0, 200),
+        input: { prompt: hctx.prompt },
         eventPath: 'pre:turn:start',
       });
-      return { allow: res.allowed, ...(res.reason ? { reason: res.reason } : {}) };
+      return {
+        allow: res.allowed,
+        ...(res.decision ? { decision: res.decision } : {}),
+        ...(res.reason ? { reason: res.reason } : {}),
+        ...(res.updatedInput ? { updatedInput: res.updatedInput } : {}),
+        ...(res.additionalContext && res.additionalContext.length > 0 ? { additionalContext: res.additionalContext.join('\n') } : {}),
+      };
     },
     onPostTurn: async (hctx) => {
       await hooksEngine?.dispatchAsync('post-turn', hctx.status, {
@@ -591,7 +926,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         sessionId: hctx.sessionId,
         summary: hctx.content.slice(0, 200),
         eventPath: `post:turn:${hctx.status}`,
-      });
+      }).catch(() => {});
+      if (hctx.status === 'failed' && hooksEngine) {
+        await hooksEngine.dispatchAsync('on-error', 'turn', {
+          cwd: resolveSessionCwd(hctx.sessionId),
+          sessionId: hctx.sessionId,
+          summary: hctx.content.slice(0, 300),
+          eventPath: 'error:turn:failed',
+        }).catch(() => {});
+      }
       if (memoryHandle) {
         if (hctx.status === 'completed') {
           void memoryHandle.usageTracker.onTurnCompleted(hctx.turnId, hctx.content).catch(() => {});
@@ -607,6 +950,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           verificationStatus: hctx.status === 'completed' ? 'pending' : 'failed',
         });
       }
+      if (ciWatchService) {
+        ciWatchService.completeContinuationBySession(
+          hctx.sessionId,
+          hctx.status === 'completed' ? 'completed' : 'failed',
+        );
+      }
     },
     onPreTool: async (hctx) => {
       if (!hooksEngine) return { allow: true };
@@ -616,48 +965,73 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         sessionId: hctx.sessionId,
         summary: hctx.summary,
         ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
+        ...(hctx.rawInput ? { input: hctx.rawInput } : {}),
         eventPath: `pre:tool:${hctx.toolName}`,
       });
-      return { allow: res.allowed, ...(res.reason ? { reason: res.reason } : {}) };
+      return {
+        allow: res.allowed,
+        ...(res.decision ? { decision: res.decision } : {}),
+        ...(res.reason ? { reason: res.reason } : {}),
+        ...(res.updatedInput ? { updatedInput: res.updatedInput } : {}),
+        ...(res.additionalContext && res.additionalContext.length > 0 ? { additionalContext: res.additionalContext.join('\n') } : {}),
+      };
     },
     onPostTool: async (hctx) => {
+      const toolEndMs = Date.now();
       const cwd = resolveSessionCwd(hctx.sessionId);
       const effectiveDetail = hctx.callDetail ?? hctx.detail;
       const toolDef = tools.get(hctx.toolName);
-      await hooksEngine?.dispatchAsync('post-tool', hctx.toolName, {
+      const writePath = hctx.toolName === 'undo_edit'
+        ? (hctx.detail ?? hctx.callDetail)
+        : (hctx.callDetail ?? hctx.detail);
+      if (
+        hctx.status === 'done'
+        && cwd
+        && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit' || hctx.toolName === 'undo_edit')
+        && writePath
+      ) {
+        codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: writePath });
+        watchersRegistry?.noteOwnWrite(resolve(cwd, writePath));
+      }
+      const postHookRes = await hooksEngine?.dispatchAsync('post-tool', hctx.toolName, {
         cwd,
         sessionId: hctx.sessionId,
         summary: effectiveDetail,
         ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
         eventPath: `post:tool:${hctx.toolName}`,
       });
-      if (
-        hctx.status === 'done'
-        && cwd
-        && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit' || hctx.toolName === 'undo_edit')
-        && effectiveDetail
-      ) {
-        codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: effectiveDetail });
-        watchersRegistry?.noteOwnWrite(resolve(cwd, effectiveDetail));
+      if (hctx.status === 'error' && hooksEngine) {
+        await hooksEngine.dispatchAsync('on-error', hctx.toolName, {
+          cwd,
+          sessionId: hctx.sessionId,
+          summary: (effectiveDetail ?? 'Tool execution error').slice(0, 300),
+          ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
+          eventPath: `error:tool:${hctx.toolName}`,
+        }).catch(() => {});
       }
-      if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && hctx.callDetail && ciWatchService) {
-        void ciWatchService.autoMintFromCommand(hctx.callDetail, cwd).catch(() => {});
+      const ciCmd = hctx.rawCommand ?? hctx.callDetail;
+      if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && ciCmd && ciWatchService) {
+        const ciCwd = hctx.toolCwd ? resolve(cwd, hctx.toolCwd) : cwd;
+        void ciWatchService.autoMintFromCommand(ciCmd, ciCwd).catch(() => {});
       }
       if (observeService) {
-        const now = Date.now();
         observeService.recordSpan({
           name: `tool.${hctx.toolName}`,
           kind: 'tool',
-          startTimeMs: hctx.startedAt ?? now,
-          endTimeMs: now,
+          startTimeMs: hctx.startedAt ?? toolEndMs,
+          endTimeMs: toolEndMs,
           status: hctx.status === 'done' ? 'ok' : 'error',
           attributes: {
             'session.id': hctx.sessionId,
             'tool.name': hctx.toolName,
-            'duration.ms': Math.max(0, now - (hctx.startedAt ?? now)),
+            'duration.ms': Math.max(0, toolEndMs - (hctx.startedAt ?? toolEndMs)),
           },
         });
       }
+      if (postHookRes?.additionalContext && postHookRes.additionalContext.length > 0) {
+        return { additionalContext: postHookRes.additionalContext.join('\n') };
+      }
+      return undefined;
     },
   });
 
@@ -682,11 +1056,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   if (!mcpCols.has('boundary')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN boundary TEXT');
   if (!mcpCols.has('isolate_network')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
   const mcpClients = new Map<string, { readonly client: McpStdioPluginClient | McpHttpClient; readonly toolNames: string[] }>();
+  mcpClientsCleanupRef = mcpClients;
+  let mcpConfigGeneration = 0;
   const mcpPinStore = dbPath !== ':memory:' ? new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json')) : undefined;
   const mcpElicitationHandler = createMcpAutonomousElicitationHandler({
     getPermissionMode: () => sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
   });
 
+  const mcpServerLocks = new Map<string, Promise<void>>();
   const connectAndPersistMcpServer = async (cfg: {
     readonly id: string;
     readonly transport?: 'stdio' | 'http' | 'sse' | undefined;
@@ -700,11 +1077,37 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     readonly isolateNetwork?: boolean | undefined;
     readonly expectedToolsDigest?: string | undefined;
     readonly persist?: boolean | undefined;
-  }): Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }> => {
-    if (mcpClients.has(cfg.id)) throw new Error(`MCP server already connected: ${cfg.id}`);
+    readonly replace?: boolean | undefined;
+  }): Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }> =>
+    withKeyedLock(mcpServerLocks, cfg.id, async () => {
+    if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+      throw new Error('Daemon shutting down');
+    }
+    const prevEntry = mcpClients.get(cfg.id);
+    if (prevEntry && !cfg.replace) throw new Error(`MCP server already connected: ${cfg.id}`);
+    if (cfg.persist !== false && !cfg.replace) {
+      const persistedConflict = sink.db.query<{ id: string }, [string]>('SELECT id FROM mcp_servers WHERE id = ?').get(cfg.id);
+      if (persistedConflict) throw new Error(`MCP server already configured: ${cfg.id}`);
+    }
     const safeCwd = cfg.cwd ? validateWorkspacePath(cfg.cwd) : process.cwd();
     const transport: 'stdio' | 'http' | 'sse' =
       cfg.transport === 'sse' ? 'sse' : cfg.url || cfg.transport === 'http' ? 'http' : 'stdio';
+    const hasExistingConfig = Boolean(prevEntry)
+      || Boolean(cfg.replace && sink.db.query<{ id: string }, [string]>('SELECT id FROM mcp_servers WHERE id = ?').get(cfg.id));
+    let effectiveHeaders = cfg.headers;
+    if (effectiveHeaders === undefined && hasExistingConfig) {
+      const savedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
+      if (savedHeaders) {
+        try { effectiveHeaders = JSON.parse(savedHeaders) as Record<string, string>; } catch { /* ignore */ }
+      }
+    }
+    let effectiveEnv = cfg.env;
+    if (effectiveEnv === undefined && hasExistingConfig) {
+      const savedEnv = secrets.get(`mcp.${cfg.id}.env`);
+      if (savedEnv) {
+        try { effectiveEnv = JSON.parse(savedEnv) as Record<string, string>; } catch { /* ignore */ }
+      }
+    }
     const oauthKeySuffix = mcpOAuthSecretKey(cfg.id).slice('GOODVIBES_MCP_OAUTH_'.length);
     const savedOAuthRaw = secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
     let savedOAuthToken: McpOAuthTokenRecord | undefined;
@@ -720,7 +1123,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           id: cfg.id,
           transport,
           url: cfg.url,
-          headers: cfg.headers,
+          headers: effectiveHeaders,
           cwd: safeCwd,
           expectedToolsDigest: cfg.expectedToolsDigest,
           pinStore: mcpPinStore,
@@ -729,13 +1132,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           onOAuthTokenRefreshed: (refreshed) => {
             secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(refreshed), 'daemon-needed');
           },
-          oauthOptions: dbPath !== ':memory:' ? { lockDir: join(dataDir, 'locks') } : undefined,
+          oauthOptions: {
+            ...(dbPath !== ':memory:' ? { lockDir: join(dataDir, 'locks') } : {}),
+            loadLatestToken: () => {
+              const raw = secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+              if (!raw) return undefined;
+              try {
+                return JSON.parse(raw) as McpOAuthTokenRecord;
+              } catch {
+                return undefined;
+              }
+            },
+          },
         })
       : new McpStdioPluginClient({
           id: cfg.id,
           transport: 'stdio',
           command: cfg.command,
-          env: cfg.env,
+          env: effectiveEnv,
           cwd: safeCwd,
           useBubblewrap: cfg.useBubblewrap ?? true,
           boundary: cfg.boundary,
@@ -746,51 +1160,103 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         });
     try {
       await client.start();
+      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
       const discovered = await client.listTools();
+      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
+      // Check live AND persisted conflicts BEFORE mutating SQLite or encrypted secrets (no awaits until mcpClients.set, so commit is atomic).
+      const livePrevEntry = mcpClients.get(cfg.id);
+      if (livePrevEntry && !cfg.replace) {
+        throw new Error(`MCP server already connected: ${cfg.id}`);
+      }
+      if (cfg.persist !== false && !cfg.replace) {
+        const persistedConflict = sink.db.query<{ id: string }, [string]>('SELECT id FROM mcp_servers WHERE id = ?').get(cfg.id);
+        if (persistedConflict) {
+          throw new Error(`MCP server already configured: ${cfg.id}`);
+        }
+      }
+      if (cfg.persist !== false) {
+        // Persist encrypted secrets & SQLite metadata BEFORE mutating live tools / mcpClients or stopping prevEntry
+        // so persistence failures or shutdown races leave any prior live server and registered tools intact.
+        const prevSavedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
+        const prevSavedEnv = secrets.get(`mcp.${cfg.id}.env`);
+        let headersTouched = false;
+        let envTouched = false;
+        try {
+          if (effectiveHeaders && Object.keys(effectiveHeaders).length > 0) {
+            secrets.set(`mcp.${cfg.id}.headers`, JSON.stringify(effectiveHeaders), 'daemon-needed');
+            headersTouched = true;
+          } else if (cfg.headers !== undefined || !hasExistingConfig) {
+            headersTouched = secrets.delete(`mcp.${cfg.id}.headers`);
+          }
+          if (effectiveEnv && Object.keys(effectiveEnv).length > 0) {
+            secrets.set(`mcp.${cfg.id}.env`, JSON.stringify(effectiveEnv), 'daemon-needed');
+            envTouched = true;
+          } else if (cfg.env !== undefined || !hasExistingConfig) {
+            envTouched = secrets.delete(`mcp.${cfg.id}.env`);
+          }
+          sink.db.query(`
+            INSERT OR REPLACE INTO mcp_servers (id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            cfg.id,
+            transport,
+            cfg.command ? JSON.stringify(cfg.command) : null,
+            cfg.url ?? null,
+            safeCwd,
+            cfg.useBubblewrap === false ? 0 : 1,
+            cfg.boundary ?? null,
+            cfg.isolateNetwork ? 1 : 0,
+            client.getToolsDigest() ?? cfg.expectedToolsDigest ?? null,
+            Date.now(),
+          );
+        } catch (persistErr) {
+          if (headersTouched) {
+            try {
+              if (prevSavedHeaders !== undefined) secrets.set(`mcp.${cfg.id}.headers`, prevSavedHeaders, 'daemon-needed');
+              else secrets.delete(`mcp.${cfg.id}.headers`);
+            } catch { /* ignore rollback error */ }
+          }
+          if (envTouched) {
+            try {
+              if (prevSavedEnv !== undefined) secrets.set(`mcp.${cfg.id}.env`, prevSavedEnv, 'daemon-needed');
+              else secrets.delete(`mcp.${cfg.id}.env`);
+            } catch { /* ignore rollback error */ }
+          }
+          throw persistErr;
+        }
+      }
+      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
+      if (livePrevEntry) {
+        for (const oldName of livePrevEntry.toolNames) tools.unregister(oldName);
+      }
       const toolNames: string[] = [];
       for (const tool of discovered) {
         tools.register(tool);
         toolNames.push(tool.name);
       }
       mcpClients.set(cfg.id, { client, toolNames });
-      if (cfg.persist !== false) {
-        // Store sensitive MCP headers & env in AES-256-GCM EncryptedSecretsStore (never plaintext SQLite)
-        if (cfg.headers && Object.keys(cfg.headers).length > 0) {
-          secrets.set(`mcp.${cfg.id}.headers`, JSON.stringify(cfg.headers), 'daemon-needed');
-        } else {
-          secrets.delete(`mcp.${cfg.id}.headers`);
-        }
-        if (cfg.env && Object.keys(cfg.env).length > 0) {
-          secrets.set(`mcp.${cfg.id}.env`, JSON.stringify(cfg.env), 'daemon-needed');
-        } else {
-          secrets.delete(`mcp.${cfg.id}.env`);
-        }
-        sink.db.query(`
-          INSERT OR REPLACE INTO mcp_servers (id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          cfg.id,
-          transport,
-          cfg.command ? JSON.stringify(cfg.command) : null,
-          cfg.url ?? null,
-          safeCwd,
-          cfg.useBubblewrap === false ? 0 : 1,
-          cfg.boundary ?? null,
-          cfg.isolateNetwork ? 1 : 0,
-          client.getToolsDigest() ?? cfg.expectedToolsDigest ?? null,
-          Date.now(),
-        );
+      await evictExternalDriverSessionsForMcpChange();
+      if (livePrevEntry) {
+        await livePrevEntry.client.stop().catch(() => {});
       }
       return { id: cfg.id, toolNames, digest: client.getToolsDigest() };
     } catch (err) {
       await client.stop().catch(() => {});
       throw err;
     }
-  };
+  });
 
   let nativeDriver: NativeAgentDriver | undefined;
   let claudeDriver: ClaudeCodeAgentDriver | undefined;
   const drivers = new DriverRegistry();
+  driversCleanupRef = drivers;
+  const harnessProviderService = new HarnessProviderService((id) => drivers.get(id));
   if (options.customDrivers && options.customDrivers.length > 0) {
     for (const d of options.customDrivers) drivers.register(d);
   } else {
@@ -800,7 +1266,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       taintLedger: policy.taintLedger,
       judgmentPort: () => currentJudgmentPort,
       secretResolver: (k) => secrets.resolveRef(k),
-      secretWriter: (k, v) => secrets.set(k, v),
+      secretWriter: (k, v) => secrets.set(k, v, 'daemon-needed'),
       secretValuesProvider,
       customProvidersPath: join(dataDir, 'providers.json'),
       compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
@@ -809,8 +1275,40 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const raw = sink.getSetting<unknown>('model.fallbackChain', []);
         return Array.isArray(raw) ? raw.filter((m): m is string => typeof m === 'string' && m.trim().length > 0) : [];
       },
+      onPreCompact: async (hctx) => {
+        if (!hooksEngine) return { allow: true };
+        const res = await hooksEngine.dispatchAsync('pre-compact', hctx.strategy, {
+          cwd: resolveSessionCwd(hctx.sessionId),
+          sessionId: hctx.sessionId,
+          summary: `Compacting ${hctx.messageCount} messages (${hctx.trigger})`,
+          input: { strategy: hctx.strategy, trigger: hctx.trigger, messageCount: hctx.messageCount },
+          eventPath: `pre:compact:${hctx.strategy}`,
+        });
+        return { allow: res.allowed, ...(res.reason ? { reason: res.reason } : {}) };
+      },
+      onPostCompact: async (hctx) => {
+        if (!hooksEngine) return;
+        await hooksEngine.dispatchAsync('post-compact', hctx.strategy, {
+          cwd: resolveSessionCwd(hctx.sessionId),
+          sessionId: hctx.sessionId,
+          summary: `Compacted ${hctx.messagesBefore} -> ${hctx.messagesAfter} messages (${hctx.trigger})`,
+          input: {
+            strategy: hctx.strategy,
+            trigger: hctx.trigger,
+            messagesBefore: hctx.messagesBefore,
+            messagesAfter: hctx.messagesAfter,
+            ...(hctx.snapshotId ? { snapshotId: hctx.snapshotId } : {}),
+          },
+          eventPath: `post:compact:${hctx.strategy}`,
+        }).catch(() => {});
+      },
     });
-    claudeDriver = new ClaudeCodeAgentDriver({ stateDir: dataDir });
+    nativeDriverCleanupRef = nativeDriver;
+    claudeDriver = new ClaudeCodeAgentDriver({
+      stateDir: dataDir,
+      onAuthChanged: (profileId) => harnessProviderService.invalidate('claude-code', profileId),
+    });
+    claudeDriverCleanupRef = claudeDriver;
     drivers.register(nativeDriver);
     drivers.register(claudeDriver);
     drivers.register(new CodexAgentDriver());
@@ -819,8 +1317,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     drivers.register(new AcpAgentDriver());
     drivers.register(new AntigravityAgentDriver({ baseHome: dataDir }));
   }
-
-  const harnessProviderService = new HarnessProviderService((id) => drivers.get(id));
 
   // Probe driver availability cleanly (never spawns live Antigravity!)
   sink.setDriverStatuses(await drivers.probeAll());
@@ -832,26 +1328,87 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
   const github = new GitHubForgeService({ secretResolver: (k) => secrets.resolveRef(k) });
 
-  // Track active driver sessions, delegation recursion depth, and delegated/trigger child sessions
-  const activeDriverSessions = new Map<string, { session: DriverSession; model?: string | undefined }>();
+  // Track active driver sessions (including exposure/cwd/reasoning/permissionMode/isNonOwner/mcpGeneration snapshot so changes refresh or evict cleanly), delegation depth, and child sessions
+  const activeDriverSessions = new Map<string, {
+    session: DriverSession;
+    model?: string | undefined;
+    cwd: string;
+    reasoningEffort?: ReasoningEffort | undefined;
+    exposed: boolean;
+    permissionMode: PermissionMode;
+    isNonOwner: boolean;
+    mcpGeneration: number;
+  }>();
+  const evictExternalDriverSessionsForMcpChange = async (): Promise<void> => {
+    mcpConfigGeneration += 1;
+    const toStop: DriverSession[] = [];
+    for (const [sid, active] of [...activeDriverSessions.entries()]) {
+      if (active.session.driverId !== 'native') {
+        if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+        toStop.push(active.session);
+      }
+    }
+    for (const sess of toStop) {
+      await sess.stop().catch(() => {});
+    }
+  };
   const delegatedChildSessions = new Set<string>();
   const delegationDepth = new Map<string, number>();
   const triggerOriginSessions = new Set<string>();
   const MAX_DELEGATE_DEPTH = 3;
   const MAX_CONCURRENT_SUBAGENTS = 8;
+  sink.db.exec(`
+    CREATE TABLE IF NOT EXISTS daemon_peer_sessions (
+      session_id TEXT PRIMARY KEY,
+      marked_at INTEGER NOT NULL
+    );
+  `);
+  const peerExposedSessions = new Set<string>(
+    sink.db.query<{ session_id: string }, []>('SELECT session_id FROM daemon_peer_sessions').all().map((r) => r.session_id),
+  );
+  const markPeerExposed = (sessionId: string): void => {
+    if (peerExposedSessions.has(sessionId)) return;
+    peerExposedSessions.add(sessionId);
+    if (!daemonStopped && !sink.isClosed()) {
+      try {
+        sink.db.query('INSERT OR IGNORE INTO daemon_peer_sessions (session_id, marked_at) VALUES (?, ?)').run(sessionId, Date.now());
+      } catch { /* ignore if sink closed */ }
+    }
+  };
+  const clearPeerExposed = (sessionId: string): void => {
+    peerExposedSessions.delete(sessionId);
+    if (!daemonStopped && !sink.isClosed()) {
+      try {
+        sink.db.query('DELETE FROM daemon_peer_sessions WHERE session_id = ?').run(sessionId);
+      } catch { /* ignore if sink closed */ }
+    }
+  };
+  const isPeerExposed = (sid: string): boolean =>
+    peerExposedSessions.has(sid)
+    || exposure.get(sid).some((e) => e.surface === 'peer')
+    || exposure.isIncomplete(sid);
 
   const narrowSessionCeiling = (
     sessionId: string,
     sourceSessionId?: string,
     extraOverrides?: {
       readonly permissionMode?: PermissionMode | undefined;
+      readonly autonomyLevel?: AutonomyLevel | undefined;
       readonly turnInputParty?: { readonly party: 'owner' | 'other'; readonly who?: string | undefined } | undefined;
       readonly reasoningEffort?: ReasoningEffort | undefined;
       readonly systemPrompt?: string | undefined;
     },
   ): void => {
+    if (!sink.getSession(sessionId)) return;
     const caller = requestPrincipalStorage.getStore();
     const peerCeiling = caller?.kind === 'device' ? caller.peerCeiling : undefined;
+    if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+      markPeerExposed(sessionId);
+      exposure.record(sessionId, 'peer', caller.deviceId);
+    }
+    if (sourceSessionId && isPeerExposed(sourceSessionId)) {
+      markPeerExposed(sessionId);
+    }
     const existing = engine.getSessionOverrides(sessionId);
     const sourceOverride = sourceSessionId ? engine.getSessionOverrides(sourceSessionId) : undefined;
     const hostMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
@@ -866,6 +1423,32 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       if (peerCeiling) narrowedPermission = intersectModeCeiling(narrowedPermission, peerCeiling);
       if (extraOverrides?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, extraOverrides.permissionMode);
     }
+    const autonomyCandidates = [
+      existing?.autonomyLevel,
+      sourceOverride?.autonomyLevel,
+      extraOverrides?.autonomyLevel,
+    ].filter((lvl): lvl is AutonomyLevel => lvl !== undefined);
+    if (hasCeiling || autonomyCandidates.length > 0) {
+      autonomyCandidates.push(sink.getAutonomyLevel());
+    }
+    if (peerCeiling) {
+      autonomyCandidates.push(permissionModeToAutonomyLevel(peerCeiling));
+    }
+    let narrowedAutonomy: AutonomyLevel | undefined;
+    if (autonomyCandidates.length > 0) {
+      narrowedAutonomy = autonomyCandidates.reduce((tightest, cur) =>
+        getAutonomyLevelSpec(cur).index < getAutonomyLevelSpec(tightest).index ? cur : tightest,
+      );
+      if (
+        narrowedPermission !== undefined
+        && autonomyLevelToPermissionMode(narrowedAutonomy) !== narrowedPermission
+      ) {
+        const modeAutonomy = permissionModeToAutonomyLevel(narrowedPermission);
+        if (getAutonomyLevelSpec(modeAutonomy).index < getAutonomyLevelSpec(narrowedAutonomy).index) {
+          narrowedAutonomy = modeAutonomy;
+        }
+      }
+    }
     const mergedParty =
       existing?.turnInputParty?.party === 'other'
         ? existing.turnInputParty
@@ -876,12 +1459,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const mergedPrompt = extraOverrides?.systemPrompt ?? existing?.systemPrompt ?? sourceOverride?.systemPrompt;
     if (
       narrowedPermission !== undefined
+      || narrowedAutonomy !== undefined
       || mergedParty !== undefined
       || mergedReasoning !== undefined
       || mergedPrompt !== undefined
     ) {
       engine.setSessionOverrides(sessionId, {
         ...(narrowedPermission !== undefined ? { permissionMode: narrowedPermission } : {}),
+        ...(narrowedAutonomy !== undefined ? { autonomyLevel: narrowedAutonomy } : {}),
         ...(mergedParty !== undefined ? { turnInputParty: mergedParty } : {}),
         ...(mergedReasoning !== undefined ? { reasoningEffort: mergedReasoning } : {}),
         ...(mergedPrompt !== undefined ? { systemPrompt: mergedPrompt } : {}),
@@ -908,6 +1493,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const parent = req.parentSessionId ? sink.getSession(req.parentSessionId) : undefined;
     const projectId = req.projectId ?? parent?.projectId ?? sink.listProjects()[0]?.id;
     if (!projectId) throw new Error('No project available for subagent delegation');
+    const project = sink.listProjects().find((pr) => pr.id === projectId);
+    if (!project) {
+      throw new Error(`Project not found: ${projectId}`);
+    }
     const parsedDriver = req.driverId ? DriverIdSchema.safeParse(req.driverId) : undefined;
     if (parsedDriver && !parsedDriver.success) {
       throw new Error(`Invalid driverId for delegate: "${req.driverId}"`);
@@ -925,6 +1514,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     if (req.parentSessionId) {
       exposure.inherit(req.parentSessionId, child.id);
       policy.taintLedger.inherit(req.parentSessionId, child.id);
+      if (isPeerExposed(req.parentSessionId)) {
+        markPeerExposed(child.id);
+      }
       if (triggerOriginSessions.has(req.parentSessionId)) {
         triggerOriginSessions.add(child.id);
       }
@@ -951,6 +1543,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     secretResolver: (k) => secrets.resolveRef(k),
     onDelegate: async (req) => spawnDelegatedSession(req),
     onDelegateWait: async (req) => {
+      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        return { sessionId: req.childSessionId, status: 'cancelled', content: '' };
+      }
       const child = sink.getSession(req.childSessionId);
       if (!child) throw new Error(`Unknown child session: ${req.childSessionId}`);
       // Security invariant: only allow waiting on sessions descended from the calling parent session
@@ -973,23 +1568,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         return `${head}\n\n... [${raw.length - 30 * 1024} chars omitted] ...\n\n${tail}`;
       };
       const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
-        exposure.inherit(child.id, req.parentSessionId);
-        policy.taintLedger.inherit(child.id, req.parentSessionId);
-        const msgs = sink.listMessages(req.childSessionId);
-        const last = msgs.findLast((m) => m.role === 'assistant');
-        const status: 'completed' | 'failed' | 'cancelled' =
-          last?.deliveryState === 'failed'
-            ? 'failed'
-            : last?.deliveryState === 'cancelled'
-              ? 'cancelled'
-              : 'completed';
-        return { content: capDelegateOutput(last?.content ?? ''), status };
+        if (daemonStopped || sink.isClosed()) {
+          return { content: '', status: 'cancelled' };
+        }
+        try {
+          exposure.inherit(child.id, req.parentSessionId);
+          policy.taintLedger.inherit(child.id, req.parentSessionId);
+          if (isPeerExposed(child.id)) {
+            markPeerExposed(req.parentSessionId);
+          }
+          const msgs = sink.listMessages(req.childSessionId);
+          const last = msgs.findLast((m) => m.role === 'assistant');
+          const status: 'completed' | 'failed' | 'cancelled' =
+            last?.deliveryState === 'failed'
+              ? 'failed'
+              : last?.deliveryState === 'cancelled'
+                ? 'cancelled'
+                : 'completed';
+          return { content: capDelegateOutput(last?.content ?? ''), status };
+        } catch {
+          return { content: '', status: 'cancelled' };
+        }
       };
       if (child.status === 'idle' && !child.activeTurnId) {
         const last = readLastAssistant();
         return { sessionId: child.id, status: last.status, content: last.content };
       }
-      if (req.signal?.aborted) {
+      if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || daemonStopped) {
         return { sessionId: child.id, status: 'cancelled', content: readLastAssistant().content };
       }
       const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
@@ -1001,8 +1606,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           clearTimeout(timer);
           unsub();
           req.signal?.removeEventListener('abort', onAbort);
-          exposure.inherit(child.id, req.parentSessionId);
-          policy.taintLedger.inherit(child.id, req.parentSessionId);
+          daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
+          if (!daemonStopped && !sink.isClosed()) {
+            try {
+              exposure.inherit(child.id, req.parentSessionId);
+              policy.taintLedger.inherit(child.id, req.parentSessionId);
+              if (isPeerExposed(child.id)) {
+                markPeerExposed(req.parentSessionId);
+              }
+            } catch { /* ignore if sink closed during shutdown */ }
+          }
           resolveWait({ ...res, content: capDelegateOutput(res.content) });
         };
         const onAbort = (): void => {
@@ -1013,16 +1626,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }, timeoutMs);
         (timer as unknown as { unref?: () => void }).unref?.();
         const unsub = sink.subscribe((env) => {
-          if (env.sessionId !== child.id) return;
+          if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;
           if (env.event.type === 'turn.completed') {
             finish({ sessionId: child.id, status: 'completed', content: env.event.content });
           } else if (env.event.type === 'turn.failed') {
             finish({ sessionId: child.id, status: 'failed', content: env.event.error });
           } else if (env.event.type === 'turn.cancelled') {
             finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
+          } else if (env.event.type === 'session.deleted') {
+            finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
           }
         });
         req.signal?.addEventListener('abort', onAbort, { once: true });
+        daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
+        if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || daemonStopped) {
+          onAbort();
+        }
       });
     },
   }));
@@ -1068,21 +1687,72 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
           rawInput: parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined,
           goodvibesHomes: [dataDir],
-          autonomous: triggerOriginSessions.has(ctx.sessionId),
+          autonomous: triggerOriginSessions.has(ctx.sessionId) || delegatedChildSessions.has(ctx.sessionId),
           signal: ctx.signal,
         });
         if (!gate.allowed) {
           throw new Error(`Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
         }
-        const out = await tool.execute(parsed, ctx);
+        const effectiveArgs = gate.updatedInput
+          ? tool.inputSchema.parse(gate.updatedInput)
+          : parsed;
+        const subToolStartedAt = Date.now();
+        const out = await tool.execute(effectiveArgs, ctx);
+        const toolEndMs = Date.now();
+        if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit')) {
+          const reindexInput = tool.name === 'undo_edit' && out.summary ? { path: out.summary } : effectiveArgs;
+          codeIndexSchedulers.get(resolve(ctx.workspaceRoot))?.notifyToolWrite(reindexInput);
+          const argPath = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
+            && typeof (effectiveArgs as Record<string, unknown>)['path'] === 'string'
+            ? (effectiveArgs as Record<string, unknown>)['path'] as string
+            : undefined;
+          const writtenRel = tool.name === 'undo_edit' ? (out.summary ?? argPath) : (argPath ?? out.summary);
+          if (writtenRel) watchersRegistry?.noteOwnWrite(resolve(ctx.workspaceRoot, writtenRel));
+        }
         const extraSecrets = ctx.secretValuesProvider?.();
+        const postRes = await hooksEngine?.dispatchAsync('post-tool', tool.name, {
+          cwd: ctx.workspaceRoot,
+          sessionId: ctx.sessionId,
+          summary: out.summary ?? desc.detail ?? desc.label,
+          effectClass: tool.riskClass,
+          eventPath: `post:tool:${tool.name}`,
+        }).catch(() => undefined);
+        if (observeService) {
+          observeService.recordSpan({
+            name: `tool.${tool.name}`,
+            kind: 'tool',
+            startTimeMs: subToolStartedAt,
+            endTimeMs: toolEndMs,
+            status: out.ok ? 'ok' : 'error',
+            attributes: {
+              'session.id': ctx.sessionId,
+              'tool.name': tool.name,
+              'duration.ms': Math.max(0, toolEndMs - subToolStartedAt),
+            },
+          });
+        }
         if (!out.ok) {
           throw new Error(redactLocalText(out.error || out.output || `Tool "${tool.name}" failed`, extraSecrets));
         }
-        if (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit') {
-          codeIndexSchedulers.get(resolve(ctx.workspaceRoot))?.notifyToolWrite(parsed);
+        if (tool.name === 'exec' && ciWatchService) {
+          const effObj = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
+            ? (effectiveArgs as Record<string, unknown>)
+            : undefined;
+          const rawCmd = typeof effObj?.['command'] === 'string' ? effObj['command'] : desc.command;
+          const rawCwd = typeof effObj?.['cwd'] === 'string' && effObj['cwd'].trim() ? effObj['cwd'].trim() : undefined;
+          if (rawCmd) {
+            void ciWatchService.autoMintFromCommand(rawCmd, rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot).catch(() => {});
+          }
         }
-        return redactLocalText(out.output, extraSecrets);
+        const safeOut = redactLocalText(out.output, extraSecrets);
+        const contextParts: string[] = [];
+        if (gate.additionalContext) contextParts.push(redactLocalText(gate.additionalContext, extraSecrets));
+        if (postRes?.additionalContext && postRes.additionalContext.length > 0) {
+          contextParts.push(redactLocalText(postRes.additionalContext.join('\n'), extraSecrets));
+        }
+        return contextParts.length > 0
+          ? `${safeOut}\n\n[Hook context]\n${contextParts.join('\n')}`
+          : safeOut;
       },
     }),
   );
@@ -1105,16 +1775,27 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks.',
       ].join('\n'),
     ];
-    if (ownerProfileStore) {
-      const disclosure = sessionId && exposure.isExposed(sessionId) ? 'closed' : 'open';
-      const ownerBlock = ownerProfileStore.buildOwnerContextBlock({ disclosure });
+    const isNonOwner = Boolean(
+      sessionId && (engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other' || isPeerExposed(sessionId)),
+    );
+    const isExposed = Boolean(sessionId && (exposure.isExposed(sessionId) || isNonOwner));
+    if (ownerProfileStore && !isNonOwner) {
+      const disclosure = isExposed ? 'closed' : 'open';
+      // Never bulk-inject closed-tier identity/contact PII (displayName, email, phone) into turn system prompts.
+      const ownerBlock = ownerProfileStore.buildOwnerContextBlock({
+        disclosure,
+        includeIdentity: false,
+        includeClosedNotes: false,
+      });
       if (ownerBlock.trim()) {
         parts.push(ownerBlock.trim());
       }
     }
-    const profileMd = sink.getSetting<string | null>('owner.profileMarkdown', null);
-    if (profileMd && profileMd.trim()) {
-      parts.push(profileMd.trim().slice(0, 2000));
+    if (!isExposed) {
+      const profileMd = sink.getSetting<string | null>('owner.profileMarkdown', null);
+      if (profileMd && profileMd.trim()) {
+        parts.push(profileMd.trim().slice(0, 2000));
+      }
     }
     return parts.join('\n\n');
   };
@@ -1131,11 +1812,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   }): Promise<string> => {
     if (turnCtx.queryHint.trim().length < 3 || (!memoryHandle && !knowledgeStore)) return '';
     try {
+      const isNonOwner = engine.getSessionOverrides(turnCtx.sessionId)?.turnInputParty?.party === 'other';
       const injected = await buildTurnKnowledgeInjection({
         sessionId: turnCtx.sessionId,
         turnId: turnCtx.turnId,
         query: turnCtx.queryHint,
         projectId: turnCtx.projectId,
+        ownerPrivateAllowed: !isNonOwner && !isPeerExposed(turnCtx.sessionId),
         searchMemories: memoryHandle
           ? async (q, opts) => {
               const hits = await memoryHandle!.store.hybridSearch(q, {
@@ -1155,7 +1838,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
       for (const origin of injected.record.untrustedOrigins) {
         exposure.record(turnCtx.sessionId, 'mcp', origin);
-        policy.taintLedger.recordRead(turnCtx.sessionId, 'mcp', origin, injected.promptBlock.slice(0, 500));
+        // Pass full recalled text so UntrustedContentLedger tracks 40KB truncation & `incomplete` accurately
+        policy.taintLedger.recordRead(turnCtx.sessionId, 'mcp', origin, injected.promptBlock);
       }
       return injected.promptBlock;
     } catch {
@@ -1169,12 +1853,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const c = entry.client.config;
       const cleanEnv: Record<string, string> = {};
       for (const [k, v] of Object.entries(c.env ?? {})) {
-        if (v !== undefined) cleanEnv[k] = v;
+        if (typeof v === 'string') cleanEnv[k] = v;
+      }
+      const cleanHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(c.headers ?? {})) {
+        if (typeof v === 'string') cleanHeaders[k] = v;
       }
       out.push({
         id,
         ...(c.command ? { command: c.command } : {}),
         ...(c.url ? { url: c.url } : {}),
+        ...(Object.keys(cleanHeaders).length > 0 ? { headers: cleanHeaders } : {}),
         ...(Object.keys(cleanEnv).length > 0 ? { env: cleanEnv } : {}),
       });
     }
@@ -1189,9 +1878,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
     let resolvedDriverId: DriverId = ctx.session.driverId;
     let latestUsage: DriverTurnUsage | undefined;
+    const turnStartedAt = Date.now();
+    let turnSpanStatus: 'ok' | 'error' = 'error';
     try {
+      if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+        throw new Error(`Daemon stopped or turn aborted before start: ${ctx.session.id}`);
+      }
       const project = sink.listProjects().find((p) => p.id === ctx.session.projectId);
-      const cwd = ctx.session.worktreePath ?? project?.path ?? process.cwd();
+      const cwd = ctx.session.worktreePath ?? project?.path;
+      if (!cwd) {
+        throw new Error(`Cannot execute turn: session "${ctx.session.id}" references unregistered project "${ctx.session.projectId}"`);
+      }
       const providerDrivers = sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
       const defaultDriver = sink.getSetting<DriverId>('drivers.default', 'native');
       const driver = drivers.resolveForTurn({
@@ -1224,40 +1921,218 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
       }
 
-      const sessionOv = engine.getSessionOverrides(ctx.session.id);
-      const reasoningEffort = (sessionOv?.reasoningEffort as ReasoningEffort | undefined)
-        ?? sink.getSetting<ReasoningEffort | undefined>('model.reasoningEffort', undefined);
+      // Run turn recall BEFORE evaluating overrides/exposure or starting the driver session so
+      // untrusted recalled items record taint & concurrent override narrowing is observed cleanly.
+      const turnRecallBlock = await buildTurnRecallBlock({
+        sessionId: ctx.session.id,
+        turnId: ctx.turnId,
+        projectId: ctx.session.projectId,
+        queryHint: ctx.prompt,
+      });
+      if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+        throw new Error(`Daemon stopped or turn aborted before driver start: ${ctx.session.id}`);
+      }
+      const readLiveSessionSecurity = () => {
+        const ov = engine.getSessionOverrides(ctx.session.id);
+        const effPermMode = ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+        const nonOwner = ov?.turnInputParty?.party === 'other' || isPeerExposed(ctx.session.id);
+        const exposed = exposure.isExposed(ctx.session.id) || nonOwner;
+        const reasoning = (ov?.reasoningEffort as ReasoningEffort | undefined)
+          ?? sink.getSetting<ReasoningEffort | undefined>('model.reasoningEffort', undefined);
+        return { ov, effPermMode, nonOwner, exposed, reasoning };
+      };
+      let liveSec = readLiveSessionSecurity();
       let cached = activeDriverSessions.get(ctx.session.id);
-      if (!cached || cached.session.driverId !== driver.id) {
-        if (cached) await cached.session.stop().catch(() => {});
-        // Carry prior conversation history on driver switch or daemon restart, excluding the current turn's messages
+      const canReuseCached = (
+        entry: typeof cached,
+        sec: ReturnType<typeof readLiveSessionSecurity>,
+      ): boolean => {
+        if (!entry) return false;
+        const needsReasoningRecreate = entry.reasoningEffort !== sec.reasoning && !entry.session.setReasoningEffort;
+        const needsModelRecreate = entry.model !== ctx.session.model && (!ctx.session.model || !entry.session.setModel);
+        return (
+          entry.session.driverId === driver.id
+          && (driver.id === 'native' || entry.mcpGeneration === mcpConfigGeneration)
+          && entry.cwd === cwd
+          && !(!entry.exposed && sec.exposed)
+          && entry.permissionMode === sec.effPermMode
+          && !(!entry.isNonOwner && sec.nonOwner)
+          && !needsReasoningRecreate
+          && !needsModelRecreate
+        );
+      };
+      let reusedCached = false;
+      if (cached && canReuseCached(cached, liveSec)) {
+        const candidate = cached;
+        let awaitedUpdate = false;
+        let updateFailedWhileEvicted = false;
+        if (ctx.session.model && ctx.session.model !== candidate.model) {
+          awaitedUpdate = true;
+          try {
+            await candidate.session.setModel?.(ctx.session.model);
+            candidate.model = ctx.session.model;
+          } catch (err) {
+            if (activeDriverSessions.get(ctx.session.id) === candidate) {
+              throw err;
+            }
+            updateFailedWhileEvicted = true;
+          }
+        }
+        if (awaitedUpdate) {
+          if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+            throw new Error(`Daemon stopped or turn aborted during driver update: ${ctx.session.id}`);
+          }
+          if (!sink.getSession(ctx.session.id)) {
+            throw new Error(`Session deleted during driver update: ${ctx.session.id}`);
+          }
+          liveSec = readLiveSessionSecurity();
+        }
+        const stillValidAfterModel =
+          !updateFailedWhileEvicted
+          && activeDriverSessions.get(ctx.session.id) === candidate
+          && canReuseCached(candidate, liveSec);
+        if (stillValidAfterModel) {
+          let awaitedReasoning = false;
+          if (candidate.reasoningEffort !== liveSec.reasoning && candidate.session.setReasoningEffort) {
+            awaitedReasoning = true;
+            try {
+              await candidate.session.setReasoningEffort(liveSec.reasoning);
+              candidate.reasoningEffort = liveSec.reasoning;
+            } catch (err) {
+              if (activeDriverSessions.get(ctx.session.id) === candidate) {
+                throw err;
+              }
+              updateFailedWhileEvicted = true;
+            }
+          }
+          if (awaitedReasoning) {
+            if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+              throw new Error(`Daemon stopped or turn aborted during driver update: ${ctx.session.id}`);
+            }
+            if (!sink.getSession(ctx.session.id)) {
+              throw new Error(`Session deleted during driver update: ${ctx.session.id}`);
+            }
+            liveSec = readLiveSessionSecurity();
+          }
+          if (
+            !updateFailedWhileEvicted
+            && activeDriverSessions.get(ctx.session.id) === candidate
+            && canReuseCached(candidate, liveSec)
+            && candidate.reasoningEffort === liveSec.reasoning
+            && (!ctx.session.model || candidate.model === ctx.session.model)
+          ) {
+            reusedCached = true;
+          }
+        }
+        if (!reusedCached) {
+          if (activeDriverSessions.get(ctx.session.id) === candidate) {
+            activeDriverSessions.delete(ctx.session.id);
+            await candidate.session.stop().catch(() => {});
+          }
+          cached = activeDriverSessions.get(ctx.session.id);
+        }
+      }
+      if (!reusedCached) {
+        if (cached) {
+          activeDriverSessions.delete(ctx.session.id);
+          await cached.session.stop().catch(() => {});
+        }
+        // Carry prior conversation history on driver switch, cwd/worktree switch, permission/party narrowing, model/reasoning recreate, exposure downgrade, or daemon restart
         const priorMessages = sink
           .listMessages(ctx.session.id)
           .filter((m) => m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim().length > 0)
           .slice(-40)
           .map((m) => ({ role: m.role, content: m.content }));
-        const baseSystemPrompt = buildSystemPromptForSession(cwd, ctx.session.id);
-        const systemPrompt = [baseSystemPrompt, sessionOv?.systemPrompt].filter((s): s is string => Boolean(s && s.trim())).join('\n\n') || undefined;
-        const effectivePermMode = sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-        const mcpServers = collectDriverMcpSpecs();
-        const started = await driver.startSession({
-          sessionId: ctx.session.id,
-          cwd,
+        const MAX_STARTUP_SECURITY_RETRIES = 2;
+        let startedSession: DriverSession | undefined;
+        let startedMcpGeneration = mcpConfigGeneration;
+        for (let attempt = 0; attempt <= MAX_STARTUP_SECURITY_RETRIES; attempt += 1) {
+          if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+            throw new Error(`Daemon stopped or turn aborted before driver start: ${ctx.session.id}`);
+          }
+          const attemptMcpGen = mcpConfigGeneration;
+          const mcpServers = collectDriverMcpSpecs();
+          liveSec = readLiveSessionSecurity();
+          const {
+            ov: attemptOv,
+            effPermMode: attemptPermMode,
+            nonOwner: attemptNonOwner,
+            exposed: attemptExposed,
+            reasoning: attemptReasoning,
+          } = liveSec;
+          const baseSystemPrompt = buildSystemPromptForSession(cwd, ctx.session.id);
+          const systemPrompt = [baseSystemPrompt, attemptOv?.systemPrompt]
+            .filter((s): s is string => Boolean(s && s.trim()))
+            .join('\n\n') || undefined;
+          const started = await driver.startSession({
+            sessionId: ctx.session.id,
+            cwd,
+            model: ctx.session.model,
+            permissionMode: attemptPermMode,
+            ...(attemptOv?.turnInputParty ? { turnInputParty: attemptOv.turnInputParty } : {}),
+            ...(attemptReasoning ? { reasoningEffort: attemptReasoning } : {}),
+            ...(systemPrompt ? { systemPrompt } : {}),
+            ...(mcpServers.length > 0 ? { mcpServers } : {}),
+            ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
+          });
+          let keepStarted = false;
+          try {
+            if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+              throw new Error(`Daemon stopped or turn aborted during driver startup: ${ctx.session.id}`);
+            }
+            if (!sink.getSession(ctx.session.id)) {
+              throw new Error(`Session deleted during driver startup: ${ctx.session.id}`);
+            }
+            const latest = readLiveSessionSecurity();
+            const boundaryChanged =
+              latest.effPermMode !== attemptPermMode
+              || (!attemptNonOwner && latest.nonOwner)
+              || (!attemptExposed && latest.exposed)
+              || (driver.id !== 'native' && mcpConfigGeneration !== attemptMcpGen);
+            if (boundaryChanged) {
+              if (attempt >= MAX_STARTUP_SECURITY_RETRIES) {
+                throw new Error(`Session security boundary changed repeatedly during driver startup: ${ctx.session.id}`);
+              }
+              await started.stop().catch(() => {});
+              continue;
+            }
+            keepStarted = true;
+            startedSession = started;
+            startedMcpGeneration = attemptMcpGen;
+            liveSec = {
+              ov: attemptOv,
+              effPermMode: attemptPermMode,
+              nonOwner: attemptNonOwner,
+              exposed: attemptExposed,
+              reasoning: attemptReasoning,
+            };
+          } catch (err) {
+            if (!keepStarted) {
+              await started.stop().catch(() => {});
+            }
+            throw err;
+          }
+          break;
+        }
+        if (!startedSession) {
+          throw new Error(`Failed to start driver session for ${ctx.session.id}`);
+        }
+        cached = {
+          session: startedSession,
           model: ctx.session.model,
-          permissionMode: effectivePermMode,
-          ...(sessionOv?.turnInputParty ? { turnInputParty: sessionOv.turnInputParty } : {}),
-          ...(reasoningEffort ? { reasoningEffort } : {}),
-          ...(systemPrompt ? { systemPrompt } : {}),
-          ...(mcpServers.length > 0 ? { mcpServers } : {}),
-          ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
-        });
-        cached = { session: started, model: ctx.session.model };
+          cwd,
+          reasoningEffort: liveSec.reasoning,
+          exposed: liveSec.exposed,
+          permissionMode: liveSec.effPermMode,
+          isNonOwner: liveSec.nonOwner,
+          mcpGeneration: startedMcpGeneration,
+        };
         activeDriverSessions.set(ctx.session.id, cached);
-      } else if (ctx.session.model && ctx.session.model !== cached.model) {
-        await cached.session.setModel?.(ctx.session.model);
-        cached.model = ctx.session.model;
       }
-      const dSession = cached.session;
+      if (daemonStopped || sink.isClosed() || ctx.signal.aborted) {
+        throw new Error(`Daemon stopped or turn aborted before sendTurn: ${ctx.session.id}`);
+      }
+      const dSession = cached!.session;
 
       // Show external harness as active in Fleet while running (keyed per turn so next queued turn is never overwritten)
       const fleetNodeId = `turn_${ctx.turnId}`;
@@ -1274,6 +2149,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
 
       const emitUsageIfChanged = (u: DriverTurnUsage): void => {
+        if (daemonStopped || sink.isClosed()) return;
         if (
           latestUsage
           && latestUsage.inputTokens === u.inputTokens
@@ -1295,7 +2171,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
       try {
         const isAutonomousSession = delegatedChildSessions.has(ctx.session.id) || triggerOriginSessions.has(ctx.session.id);
-        const evaluateTurnApproval = async (req: Parameters<NonNullable<Parameters<DriverSession['sendTurn']>[1]['onApprovalDetailed']>>[0]) => {
+        const evaluateTurnApproval = async (
+          req: Parameters<NonNullable<Parameters<DriverSession['sendTurn']>[1]['onApprovalDetailed']>>[0],
+          reqSignal?: AbortSignal,
+        ) => {
+          const signals = [ctx.signal, req.signal, reqSignal].filter((s): s is AbortSignal => Boolean(s));
+          const uniqueSignals = [...new Set(signals)];
+          const effectiveSignal = uniqueSignals.length <= 1 ? uniqueSignals[0] : AbortSignal.any(uniqueSignals);
+          if (daemonStopped || sink.isClosed() || effectiveSignal?.aborted) {
+            return { approved: false, scope: 'once' as const };
+          }
           const unverifiable = req.unverifiableReason ?? detectUnverifiableCommand(req);
           const decision = await engine.gateToolAction({
             sessionId: ctx.session.id,
@@ -1311,16 +2196,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             rawCommandUnverifiable: unverifiable,
             goodvibesHomes: [dataDir],
             autonomous: isAutonomousSession,
-            signal: ctx.signal,
+            signal: effectiveSignal,
           });
-          return { approved: decision.allowed, scope: decision.scope };
+          if (daemonStopped || sink.isClosed() || effectiveSignal?.aborted) {
+            return { approved: false, scope: 'once' as const };
+          }
+          return {
+            approved: decision.allowed,
+            scope: decision.scope,
+            ...(decision.reason ? { reason: decision.reason } : {}),
+            ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
+            ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
+          };
         };
-        const turnRecallBlock = await buildTurnRecallBlock({
-          sessionId: ctx.session.id,
-          turnId: ctx.turnId,
-          projectId: ctx.session.projectId,
-          queryHint: ctx.prompt,
-        });
         const turnPrompt = turnRecallBlock
           ? `[Turn Recall — Memory & Knowledge]\n${turnRecallBlock}\n\n[User Request]\n${ctx.prompt}`
           : ctx.prompt;
@@ -1328,38 +2216,79 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           turnPrompt,
           {
             ...(ctx.attachments && ctx.attachments.length > 0 ? { attachments: ctx.attachments } : {}),
-            onDelta: (delta) => engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta),
-            onThinkingDelta: (delta) => engine.emitThinkingDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta),
+            onDelta: (delta) => {
+              if (daemonStopped || sink.isClosed()) return;
+              engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta);
+            },
+            onThinkingDelta: (delta) => {
+              if (daemonStopped || sink.isClosed()) return;
+              engine.emitThinkingDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta);
+            },
             onUsage: (u) => {
               emitUsageIfChanged(u);
             },
             onUsageLimitsUpdate: (limits) => {
+              if (daemonStopped || sink.isClosed()) return;
               harnessProviderService.ingestLiveUsage(driver.id, limits);
             },
-            onToolCall: (tool) => engine.emitToolCall(ctx.session.id, ctx.turnId, tool),
-            onToolResult: (callId, status, detail, error) =>
-              engine.emitToolResult(ctx.session.id, ctx.turnId, callId, status, detail, error),
-            onApproval: async (req) => (await evaluateTurnApproval(req)).approved,
+            onToolCall: (tool) => {
+              if (daemonStopped || sink.isClosed()) return;
+              engine.emitToolCall(ctx.session.id, ctx.turnId, tool);
+            },
+            onToolResult: (callId, status, detail, error) => {
+              if (daemonStopped || sink.isClosed()) return;
+              engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error);
+            },
+            onApproval: async (req, sig) => (await evaluateTurnApproval(req, sig)).approved,
             onApprovalDetailed: evaluateTurnApproval,
           },
           ctx.signal,
         );
-        if (result.usage) {
-          emitUsageIfChanged(result.usage);
+        if (!daemonStopped && !sink.isClosed()) {
+          if (result.usage) {
+            emitUsageIfChanged(result.usage);
+          }
+          if (driver.id !== 'native') fleet.finishNode(fleetNodeId);
+          if (result.cancelled || ctx.signal.aborted) {
+            engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
+          } else {
+            engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
+          }
         }
-        if (driver.id !== 'native') fleet.finishNode(fleetNodeId);
-        if (result.cancelled || ctx.signal.aborted) {
-          engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
-        } else {
-          engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
-        }
+        turnSpanStatus = 'ok';
       } catch (err) {
-        if (driver.id !== 'native') fleet.finishNode(fleetNodeId);
-        const message = err instanceof Error ? err.message : String(err);
-        engine.settleTurnFailed(ctx.session.id, ctx.turnId, ctx.assistantMessageId, message);
+        turnSpanStatus = 'error';
+        if (!daemonStopped && !sink.isClosed() && driver.id !== 'native') {
+          try { fleet.finishNode(fleetNodeId); } catch { /* ignore */ }
+        }
+        throw err;
       }
     } finally {
-      if (latestUsage && (latestUsage.inputTokens > 0 || latestUsage.outputTokens > 0)) {
+      if (observeService && !daemonStopped && !sink.isClosed()) {
+        try {
+          const turnEndMs = Date.now();
+          observeService.recordSpan({
+            kind: 'turn',
+            name: `turn:${resolvedDriverId}`,
+            startTimeMs: turnStartedAt,
+            endTimeMs: turnEndMs,
+            status: turnSpanStatus,
+            attributes: {
+              'session.id': ctx.session.id,
+              'turn.id': ctx.turnId,
+              'driver.id': resolvedDriverId,
+              model: ctx.session.model ?? resolvedDriverId,
+              'duration.ms': Math.max(0, turnEndMs - turnStartedAt),
+              ...(latestUsage ? {
+                'input.tokens': latestUsage.inputTokens,
+                'output.tokens': latestUsage.outputTokens,
+                ...(latestUsage.costUsd !== undefined ? { 'cost.usd': latestUsage.costUsd } : {}),
+              } : {}),
+            },
+          });
+        } catch { /* ignore span write failure */ }
+      }
+      if (!daemonStopped && !sink.isClosed() && latestUsage && (latestUsage.inputTokens > 0 || latestUsage.outputTokens > 0)) {
         try {
           observeService?.recordUsage({
             sessionId: ctx.session.id,
@@ -1377,8 +2306,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         try { powerManager.release('daemon:turns'); } catch { /* ignore */ }
       }
       if (delegatedChildSessions.has(ctx.session.id)) {
-        fleet.finishNode(`sub_${ctx.session.id}`);
-        delegatedChildSessions.delete(ctx.session.id);
+        const liveSess = !daemonStopped && !sink.isClosed() ? sink.getSession(ctx.session.id) : undefined;
+        if (daemonStopped || sink.isClosed() || !liveSess || liveSess.activeTurnId !== ctx.turnId) {
+          if (!daemonStopped && !sink.isClosed()) {
+            try { fleet.finishNode(`sub_${ctx.session.id}`); } catch { /* ignore */ }
+          }
+          delegatedChildSessions.delete(ctx.session.id);
+        }
       }
     }
   });
@@ -1387,9 +2321,23 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const unsubRuntimeEvents = sink.subscribe((env) => {
     const ev = env.event;
     if (ev.type === 'session.deleted') {
+      if (hooksEngine) {
+        void hooksEngine.dispatchAsync('post-session', 'session', {
+          cwd: resolveSessionCwd(ev.sessionId),
+          sessionId: ev.sessionId,
+          summary: `Session ${ev.sessionId} deleted`,
+          eventPath: 'post:session:delete',
+        }).catch(() => {});
+      }
+      clearPeerExposed(ev.sessionId);
       triggerOriginSessions.delete(ev.sessionId);
       delegationDepth.delete(ev.sessionId);
       turnInjectionHistory.deleteSession(ev.sessionId);
+      activePaymentsHandle?.windows.cancelSessionWindows(ev.sessionId);
+      activePaymentsHandle?.cardStore.clearSessionSecurityCodes(ev.sessionId);
+      activePaymentsHandle?.redactor.disarmSession(ev.sessionId);
+      sharedCardRedactor.disarmSession(ev.sessionId);
+      activeBrowserHandle?.closePagesForSession(ev.sessionId);
       if (delegatedChildSessions.has(ev.sessionId)) {
         fleet.finishNode(`sub_${ev.sessionId}`);
         delegatedChildSessions.delete(ev.sessionId);
@@ -1408,20 +2356,41 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         void remoteAccessService.dispatchPushToAll({
           title: `Approval needed: ${ev.approval.toolName}`,
           body: ev.approval.summary,
+          data: {
+            kind: 'approval',
+            approvalId: ev.approval.id,
+            sessionId: ev.approval.sessionId,
+            toolName: ev.approval.toolName,
+            riskClass: ev.approval.riskClass,
+          },
         }).catch(() => {});
       } else if (ev.type === 'turn.completed') {
         void remoteAccessService.dispatchPushToAll({
           title: 'GoodVibes turn completed',
           body: ev.content.slice(0, 140) || 'Completed',
+          data: {
+            kind: 'completion',
+            sessionId: ev.sessionId,
+            turnId: ev.turnId,
+          },
         }).catch(() => {});
       }
     }
-    if (triggersEngine && env.sessionId && !triggerOriginSessions.has(env.sessionId)) {
+    const isUntrustedTriggerSource = Boolean(
+      env.sessionId
+      && (
+        triggerOriginSessions.has(env.sessionId)
+        || engine.getSessionOverrides(env.sessionId)?.turnInputParty?.party === 'other'
+        || isPeerExposed(env.sessionId)
+        || exposure.isExposed(env.sessionId)
+      ),
+    );
+    if (triggersEngine && env.sessionId && !isUntrustedTriggerSource) {
       if (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'approval.requested' || ev.type === 'checkpoint.created') {
         const payloadText = JSON.stringify(ev);
         const project = sink.listProjects()[0];
         void triggersEngine.evaluateAndExecute(ev.type, payloadText).then((outcomes) => {
-          if (!project || outcomes.length === 0) return;
+          if (daemonStopped || sink.isClosed() || !project || outcomes.length === 0) return;
           for (const outcome of outcomes) {
             if (outcome.rule.grantId) continue; // Already executed via pinned action grant
             const sess = engine.createSession({ projectId: project.id, title: `Trigger: ${outcome.rule.name}` });
@@ -1432,6 +2401,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
     }
   });
+  unsubRuntimeCleanupRef = unsubRuntimeEvents;
 
   // Real daemon session step runner for `mod-workflows`
   const runWorkflowStepInDaemon = async (
@@ -1439,11 +2409,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     priorOutputs: Readonly<Record<string, string>>,
     signal?: AbortSignal,
   ): Promise<string> => {
-    if (signal?.aborted) {
-      throw new Error('Workflow step cancelled');
+    if (signal?.aborted || daemonShutdownAbort.signal.aborted || daemonStopped || sink.isClosed()) {
+      throw new Error(daemonShutdownAbort.signal.aborted || daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled');
     }
     const project = sink.listProjects()[0];
-    if (!project) return `Completed: ${step.name}`;
+    if (!project) {
+      throw new Error(`Cannot run workflow step "${step.name}": no project workspace is registered`);
+    }
     const priorSummary = Object.entries(priorOutputs)
       .map(([k, v]) => `[${k}]: ${v.slice(0, 800)}`)
       .join('\n');
@@ -1457,25 +2429,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         clearTimeout(timer);
         unsub();
         signal?.removeEventListener('abort', onAbort);
+        daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
+      };
+      const safeCancelTurn = (): void => {
+        if (!daemonStopped && !sink.isClosed()) {
+          try { engine.cancelTurn(sess.id); } catch { /* ignore if sink closed */ }
+        }
       };
       const onAbort = (): void => {
         if (settled) return;
         settled = true;
         cleanup();
-        engine.cancelTurn(sess.id);
-        rejectStep(new Error('Workflow step cancelled'));
+        safeCancelTurn();
+        rejectStep(new Error(daemonShutdownAbort.signal.aborted || daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled'));
       };
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         cleanup();
-        engine.cancelTurn(sess.id);
+        safeCancelTurn();
         rejectStep(new Error(`Workflow step "${step.name}" timed out`));
       }, 120_000);
       (timer as unknown as { unref?: () => void }).unref?.();
       signal?.addEventListener('abort', onAbort, { once: true });
+      daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
       const unsub = sink.subscribe((envelope) => {
-        if (envelope.sessionId !== sess.id || settled) return;
+        if (settled) return;
+        if (envelope.sessionId !== sess.id && !(envelope.event.type === 'session.deleted' && envelope.event.sessionId === sess.id)) return;
         if (envelope.event.type === 'turn.completed') {
           settled = true;
           cleanup();
@@ -1488,15 +2468,104 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           settled = true;
           cleanup();
           rejectStep(new Error('Workflow step cancelled'));
+        } else if (envelope.event.type === 'session.deleted') {
+          settled = true;
+          cleanup();
+          rejectStep(new Error(`Workflow step "${step.name}" session deleted`));
         }
       });
-      engine.sendMessage(sess.id, fullPrompt, { explicitOwnerTurn: false });
+      if (signal?.aborted || daemonShutdownAbort.signal.aborted || daemonStopped) {
+        onAbort();
+        return;
+      }
+      try {
+        engine.sendMessage(sess.id, fullPrompt, { explicitOwnerTurn: false });
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          rejectStep(err);
+        }
+      }
     });
   };
 
   let hubRef: KernelWsHub | null = null;
-  const activeSseClients = new Set<{ readonly deviceId?: string | undefined; readonly close: () => void }>();
+  const activeSseClients = new Set<{ readonly deviceId?: string | undefined; readonly cookieId?: string | undefined; readonly close: () => void }>();
+  const activeCookieWsClosers = new Map<string, Set<() => void>>();
+  // Short-lived single-use WS upgrade tickets (15s TTL) for cross-origin Tauri Desktop & allowlisted WebUI
+  const toPrincipalKey = (principal: AuthPrincipal): string =>
+    principal.kind === 'owner' ? 'owner' : `device:${principal.deviceId}`;
+  const makeRoomForSessionEntry = <V extends { readonly expiresAt: number; readonly principalKey: string }>(
+    map: Map<string, V>,
+    principalKey: string,
+    maxTotal: number,
+    maxPerDevice: number,
+    nowMs: number,
+    onEvict?: (key: string) => void,
+  ): boolean => {
+    const removeKey = (key: string): void => {
+      map.delete(key);
+      onEvict?.(key);
+    };
+    for (const [k, v] of [...map.entries()]) {
+      if (v.expiresAt <= nowMs) {
+        removeKey(k);
+      }
+    }
+    const isOwner = principalKey === 'owner';
+    if (!isOwner) {
+      const ownKeys: string[] = [];
+      for (const [k, v] of map.entries()) {
+        if (v.principalKey === principalKey) ownKeys.push(k);
+      }
+      let ownCount = ownKeys.length;
+      let idx = 0;
+      while (ownCount >= maxPerDevice && idx < ownKeys.length) {
+        const oldestOwn = ownKeys[idx]!;
+        idx += 1;
+        if (map.has(oldestOwn)) {
+          removeKey(oldestOwn);
+          ownCount -= 1;
+        }
+      }
+    }
+    while (map.size >= maxTotal) {
+      if (isOwner) {
+        let victimKey: string | undefined;
+        for (const [k, v] of map.entries()) {
+          if (v.principalKey !== 'owner') {
+            victimKey = k;
+            break;
+          }
+        }
+        if (victimKey === undefined) {
+          victimKey = map.keys().next().value;
+        }
+        if (victimKey === undefined) break;
+        removeKey(victimKey);
+      } else {
+        let ownOldestKey: string | undefined;
+        for (const [k, v] of map.entries()) {
+          if (v.principalKey === principalKey) {
+            ownOldestKey = k;
+            break;
+          }
+        }
+        if (ownOldestKey === undefined) {
+          return false;
+        }
+        removeKey(ownOldestKey);
+      }
+    }
+    return true;
+  };
+  const wsTickets = new Map<string, { readonly rawToken: string; readonly origin: string | null; readonly expiresAt: number; readonly principalKey: string; readonly cookieId?: string | undefined }>();
+  const MAX_WS_TICKETS = 512;
+  const MAX_WS_TICKETS_PER_DEVICE = 32;
+  const WS_TICKET_TTL_MS = 15_000;
   const activeWsOutboxes = new Set<WebSocketOutbox>();
+  let wsEventsDropped = 0;
   const disconnectSseDevice = (deviceId?: string): void => {
     for (const client of [...activeSseClients]) {
       if (!client.deviceId) continue;
@@ -1506,21 +2575,85 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
     }
   };
+  const revokeCookieConnections = (cookieId: string): void => {
+    for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
+      if (ticketVal.cookieId === cookieId) {
+        wsTickets.delete(ticketKey);
+      }
+    }
+    for (const client of [...activeSseClients]) {
+      if (client.cookieId === cookieId) {
+        activeSseClients.delete(client);
+        try { client.close(); } catch { /* already closed */ }
+      }
+    }
+    const wsSet = activeCookieWsClosers.get(cookieId);
+    if (wsSet) {
+      activeCookieWsClosers.delete(cookieId);
+      for (const closeFn of [...wsSet]) {
+        try { closeFn(); } catch { /* already closed */ }
+      }
+    }
+  };
+  // HttpOnly browser session cookies bound to the live underlying credential so revocation,
+  // module disablement, and live peer-ceiling changes take effect immediately on EVERY request.
+  const browserSessions = new Map<string, { readonly rawToken: string; readonly principalKey: string; readonly deviceId?: string | undefined; readonly expiresAt: number }>();
+  const MAX_BROWSER_SESSIONS = 256;
+  const MAX_BROWSER_SESSIONS_PER_DEVICE = 16;
+  const BROWSER_SESSION_TTL_MS = options.browserSessionTtlMs ?? (12 * 60 * 60 * 1000);
+  const isCookieSessionAlive = (cookieId: string | undefined): boolean => {
+    if (!cookieId) return true;
+    const entry = browserSessions.get(cookieId);
+    if (!entry || clockNow() > entry.expiresAt) {
+      if (entry) browserSessions.delete(cookieId);
+      revokeCookieConnections(cookieId);
+      return false;
+    }
+    return true;
+  };
+  const revokeBrowserSessions = (deviceId?: string): void => {
+    for (const [cookieId, entry] of [...browserSessions.entries()]) {
+      if (!entry.deviceId) continue;
+      if (deviceId === undefined || entry.deviceId === deviceId) {
+        browserSessions.delete(cookieId);
+        revokeCookieConnections(cookieId);
+      }
+    }
+    const targetKey = deviceId === undefined ? undefined : `device:${deviceId}`;
+    for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
+      if (ticketVal.principalKey === 'owner') continue;
+      if (targetKey === undefined || ticketVal.principalKey === targetKey) {
+        wsTickets.delete(ticketKey);
+      }
+    }
+  };
+  const isDaemonIdle = (): boolean => {
+    if (daemonStopped || sink.isClosed()) return false;
+    if (activeTurnCount > 0 || engine.getOutboxWorkerStats().activeEffects > 0) return false;
+    if (sink.getNextOutboxDelayMs() !== null) return false;
+    return !sink.listSessions().some((s) => s.status === 'running' || s.status === 'waiting_approval');
+  };
   let stopDaemonRef: (() => Promise<void>) | undefined;
+  const defaultUpdaterBinaryPath = options.autoUpdate?.binaryPath ?? resolveDefaultRollbackTargets(options)?.[0]?.path;
   const autoUpdater = new DaemonAutoUpdater({
     currentVersion: DAEMON_VERSION,
+    ...(defaultUpdaterBinaryPath ? { binaryPath: defaultUpdaterBinaryPath } : {}),
     ...(options.autoUpdate ?? {}),
     releasesUrlNow: options.autoUpdate?.releasesUrlNow ?? (() => {
       const saved = sink.getSetting<unknown>('update.releasesUrl', null);
       return typeof saved === 'string' && saved.trim() ? saved.trim() : options.autoUpdate?.releasesLatestUrl;
     }),
-    isIdle: options.autoUpdate?.isIdle ?? (() => activeTurnCount === 0 && engine.getOutboxWorkerStats().activeEffects === 0),
+    isIdle: options.autoUpdate?.isIdle ?? isDaemonIdle,
     describeActiveWork: options.autoUpdate?.describeActiveWork ?? (() => {
+      if (daemonStopped || sink.isClosed()) return ['daemon:stopping'];
       const active: string[] = [];
       for (const s of sink.listSessions()) {
         if (s.status === 'running' || s.status === 'waiting_approval') {
           active.push(`session:${s.id}`);
         }
+      }
+      if (active.length === 0 && sink.getNextOutboxDelayMs() !== null) {
+        active.push('outbox:pending');
       }
       return active;
     }),
@@ -1542,6 +2675,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
     exposure,
+    isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other' || isPeerExposed(sid),
+    hasAnyNonOwnerSession: () => peerExposedSessions.size > 0 || sink.listSessions().some((s) => engine.getSessionOverrides(s.id)?.turnInputParty?.party === 'other'),
+    getSessionProjectId: (sid) => sink.getSession(sid)?.projectId,
     taintLedger: policy.taintLedger,
     judgmentPort: () => currentJudgmentPort,
     secretResolver: (k) => secrets.resolveRef(k),
@@ -1554,21 +2690,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const parsed = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
       return parsed.success ? parsed.data : 'ask';
     },
-    getExtraSecrets: () => [
-      ...secrets.allSecretValuesForRedaction(),
-      ...(activePaymentsHandle?.redactor.allLiveSecretValues() ?? []),
-      ...(ownerProfileStore?.exportMaskValues() ?? []),
-    ],
+    getExtraSecrets: () => secretValuesProvider(),
+    sharedCardRedactor,
+    onBrowserReady: (ctrl) => { activeBrowserHandle = ctrl; },
     onPaymentsReady: (handle) => { activePaymentsHandle = handle; },
     onScheduleDue: (sched) => {
+      if (daemonStopped || sink.isClosed()) return;
       const projects = sink.listProjects();
       const project = projects[0];
-      if (!project) return;
+      if (!project) {
+        throw new Error(`Cannot dispatch schedule "${sched.name}": no project workspace is registered`);
+      }
       const session = engine.createSession({ projectId: project.id, title: `Schedule: ${sched.name}` });
+      triggerOriginSessions.add(session.id);
       engine.sendMessage(session.id, sched.prompt, { explicitOwnerTurn: false });
     },
     getTimeZone: () => ownerProfileStore?.get()?.timezone,
     onWatcherChanges: (changes) => {
+      if (daemonStopped || sink.isClosed()) return;
       if (!triggersEngine) return;
       const project = sink.listProjects()[0];
       for (const ch of changes) {
@@ -1581,17 +2720,20 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           currentHash: ch.currentHash,
         });
         void triggersEngine.evaluateAndExecute('watcher.changed', payload).then((outcomes) => {
-          if (!project || outcomes.length === 0) return;
+          if (daemonStopped || sink.isClosed() || !project || outcomes.length === 0) return;
           for (const outcome of outcomes) {
             if (outcome.rule.grantId) continue; // Executed via pinned Action Grant
             const s = engine.createSession({ projectId: project.id, title: `Watcher: ${outcome.rule.name}` });
             triggerOriginSessions.add(s.id);
-            engine.sendMessage(s.id, outcome.rule.actionPrompt.replace(/\{\{path\}\}/g, ch.path), { explicitOwnerTurn: false });
+            engine.sendMessage(s.id, outcome.rule.actionPrompt.replace(/\{\{path\}\}/g, () => ch.path), { explicitOwnerTurn: false });
           }
         }).catch(() => {});
       }
     },
     launchContractAttempt: async (req) => {
+      if (daemonStopped || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
       const spawned = spawnDelegatedSession(req);
       return { sessionId: spawned.sessionId };
     },
@@ -1602,11 +2744,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     onHooksReady: (eng) => { hooksEngine = eng; },
     onMemoryReady: (h) => { memoryHandle = h; },
     onKnowledgeReady: (st) => { knowledgeStore = st; },
-    isIdle: () => activeTurnCount === 0,
+    isIdle: isDaemonIdle,
     onObserveReady: (svc) => { observeService = svc; },
     onRemoteAccessReady: (svc) => {
       remoteAccessService = svc;
       if (!svc) {
+        revokeBrowserSessions();
         hubRef?.disconnectDevice();
         disconnectSseDevice();
       }
@@ -1614,13 +2757,20 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     onPeerLinksReady: (st) => {
       peerLinksStore = st;
       if (!st) {
+        revokeBrowserSessions();
         hubRef?.disconnectDevice();
         disconnectSseDevice();
       }
     },
     onDeviceRevoked: (deviceId) => {
+      revokeBrowserSessions(deviceId);
       hubRef?.disconnectDevice(deviceId);
       disconnectSseDevice(deviceId);
+    },
+    getCallerPrincipal: () => {
+      const p = requestPrincipalStorage.getStore();
+      if (!p) return undefined;
+      return p.kind === 'owner' ? { kind: 'owner' } : { kind: 'device', deviceId: p.deviceId };
     },
     onTriggersReady: (eng) => { triggersEngine = eng; },
     onCiWatchReady: (svc) => { ciWatchService = svc; },
@@ -1632,9 +2782,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         try { mgr.acquire('GoodVibes active turns', 'daemon:turns'); } catch { /* ignore */ }
       }
     },
-    onCiFailure: (target) => {
+    onCiFailure: (target, checks) => {
+      if (daemonStopped || sink.isClosed()) return;
       const project = sink.listProjects()[0];
-      const summary = target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed';
+      const checkDetails = checks && checks.length > 0 ? formatFailingCheckSummary(checks) : '';
+      const summary = checkDetails || (target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed');
       if (remoteAccessService) {
         void remoteAccessService.dispatchPushToAll({
           title: `CI failed: ${target.owner}/${target.repo}@${target.ref}`,
@@ -1643,6 +2795,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
       if (project) {
         const contractDetail = target.contractId ? contractsEngine?.getContractDetail(target.contractId) : undefined;
+        if (contractDetail?.contract.status === 'cancelled') {
+          return;
+        }
         const contRes = ciWatchService?.beginContinuation({
           watchId: target.id,
           failingChecks: target.failingChecks,
@@ -1653,19 +2808,210 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (contRes && !contRes.allowed) {
           return;
         }
-        const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
-        triggerOriginSessions.add(s.id);
-        if (contRes?.continuation && ciWatchService) {
-          ciWatchService.completeContinuation(contRes.continuation.id, 'running', s.id);
+        try {
+          const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
+          triggerOriginSessions.add(s.id);
+          if (contRes?.continuation && ciWatchService) {
+            ciWatchService.completeContinuation(contRes.continuation.id, 'running', s.id);
+          }
+          exposure.record(s.id, 'ci', `${target.owner}/${target.repo}`);
+          policy.taintLedger.recordRead(s.id, 'ci', `${target.owner}/${target.repo}`, summary);
+          const prompt = contRes?.repairPrompt
+            ?? `CI watch detected a failing check on ${target.owner}/${target.repo} (${target.ref}):\n${summary}\n\nInspect the failure and summarize root cause and recommended fix.`;
+          engine.sendMessage(s.id, prompt, { explicitOwnerTurn: false });
+        } catch {
+          if (contRes?.continuation && ciWatchService) {
+            ciWatchService.completeContinuation(contRes.continuation.id, 'failed');
+          }
         }
-        exposure.record(s.id, 'ci', `${target.owner}/${target.repo}`);
-        policy.taintLedger.recordRead(s.id, 'ci', `${target.owner}/${target.repo}`, summary);
-        const prompt = contRes?.repairPrompt
-          ?? `CI watch detected a failing check on ${target.owner}/${target.repo} (${target.ref}):\n${summary}\n\nInspect the failure and summarize root cause and recommended fix.`;
-        engine.sendMessage(s.id, prompt, { explicitOwnerTurn: false });
       }
     },
-    onChannelInbound: (msg) => {
+    onPromptTrigger: (outcome) => {
+      if (daemonStopped || sink.isClosed()) return;
+      const project = sink.listProjects()[0];
+      if (!project) return;
+      const sess = engine.createSession({ projectId: project.id, title: `Trigger: ${outcome.rule.name}` });
+      triggerOriginSessions.add(sess.id);
+      engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
+    },
+    onConsolidationReceipt: (receipt, formatted) => {
+      if (daemonStopped || sink.isClosed()) return;
+      if (remoteAccessService) {
+        void remoteAccessService.dispatchPushToAll({
+          title: 'Memory consolidation completed',
+          body: (formatted || `Merged ${receipt.merged}, archived ${receipt.archived}, proposed ${receipt.proposalsCreated}`).slice(0, 180),
+        }).catch(() => {});
+      }
+    },
+    onEmailTriageNotice: (notice) => {
+      if (daemonStopped || sink.isClosed()) return;
+      if (remoteAccessService) {
+        void remoteAccessService.dispatchPushToAll({
+          title: `Expected email arrived: ${notice.subject.slice(0, 100)}`,
+          body: `From ${notice.fromAddr} (${notice.matchedExpectationIds.length} expectation${notice.matchedExpectationIds.length === 1 ? '' : 's'} matched)`.slice(0, 180),
+          data: {
+            kind: 'email-triage',
+            emailId: notice.emailId,
+            accountId: notice.accountId,
+          },
+        }).catch(() => {});
+      }
+    },
+    onOccasionDue: (due) => {
+      if (daemonStopped || sink.isClosed() || due.length === 0) return;
+      if (remoteAccessService) {
+        const first = due[0]!;
+        const title = due.length === 1
+          ? `Upcoming occasion: ${first.title}`
+          : `${due.length} upcoming occasions (${first.title} + ${due.length - 1} more)`;
+        const body = due
+          .slice(0, 3)
+          .map((o) => `${o.title} (${o.month}/${o.day}, ${o.daysUntil === 0 ? 'today' : `in ${o.daysUntil}d`}, ${o.cadenceStage})`)
+          .join('; ')
+          .slice(0, 180);
+        void remoteAccessService.dispatchPushToAll({
+          title: title.slice(0, 120),
+          body,
+          data: {
+            kind: 'occasion-due',
+            occasionIds: due.map((o) => o.id),
+          },
+        }).catch(() => {});
+      }
+    },
+    resolveEntryTransport: () => {
+      const currentTransport = requestTransportStorage.getStore();
+      if (currentTransport) return currentTransport;
+      const principal = requestPrincipalStorage.getStore();
+      if (principal?.kind === 'device') return 'paired-channel';
+      return 'remote-unpaired';
+    },
+    isHomeAssistantDevicePaired: (deviceId) => {
+      const principal = requestPrincipalStorage.getStore();
+      if (!principal || !remoteAccessService) return false;
+      const activePaired = remoteAccessService.listDevices(200).some((d) => d.id === deviceId && !d.revokedAt);
+      if (!activePaired) return false;
+      if (principal.kind === 'owner') return true;
+      return principal.kind === 'device' && principal.deviceId === deviceId;
+    },
+    onHomeAssistantTurn: async (req) => {
+      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
+      const project = sink.listProjects()[0];
+      if (!project) {
+        throw new Error('Cannot handle Home Assistant turn: no project workspace is registered');
+      }
+      const sess = engine.createSession({ projectId: project.id, title: `Home Assistant: ${req.conversationId ?? 'assist'}` });
+      triggerOriginSessions.add(sess.id);
+      narrowSessionCeiling(sess.id, undefined, {
+        permissionMode: 'plan',
+        turnInputParty: { party: 'other', who: `homeassistant:${req.deviceId ?? 'assist'}` },
+      });
+      exposure.record(sess.id, 'channel', 'homeassistant');
+      policy.taintLedger.recordRead(sess.id, 'channel', 'homeassistant', req.text);
+      const cachedHa = activeDriverSessions.get(sess.id);
+      if (cachedHa) {
+        activeDriverSessions.delete(sess.id);
+        await cachedHa.session.stop().catch(() => {});
+      }
+      if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
+      return new Promise<string>((resolveReply, rejectReply) => {
+        let settled = false;
+        const cleanup = (): void => {
+          clearTimeout(timer);
+          unsub();
+          daemonShutdownAbort.signal.removeEventListener('abort', onShutdown);
+        };
+        const safeCancelTurn = (): void => {
+          if (!daemonStopped && !sink.isClosed()) {
+            try { engine.cancelTurn(sess.id); } catch { /* ignore if sink closed */ }
+          }
+        };
+        const onShutdown = (): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          safeCancelTurn();
+          rejectReply(new Error('Daemon shutting down'));
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          safeCancelTurn();
+          rejectReply(new Error('Home Assistant turn timed out'));
+        }, 60_000);
+        (timer as unknown as { unref?: () => void }).unref?.();
+        daemonShutdownAbort.signal.addEventListener('abort', onShutdown, { once: true });
+        const unsub = sink.subscribe((envelope) => {
+          if (settled) return;
+          if (envelope.sessionId !== sess.id && !(envelope.event.type === 'session.deleted' && envelope.event.sessionId === sess.id)) return;
+          if (envelope.event.type === 'turn.completed') {
+            settled = true;
+            cleanup();
+            resolveReply(envelope.event.content);
+          } else if (envelope.event.type === 'turn.failed') {
+            settled = true;
+            cleanup();
+            rejectReply(new Error(envelope.event.error));
+          } else if (envelope.event.type === 'turn.cancelled') {
+            settled = true;
+            cleanup();
+            rejectReply(new Error('Home Assistant turn cancelled'));
+          } else if (envelope.event.type === 'session.deleted') {
+            settled = true;
+            cleanup();
+            rejectReply(new Error('Home Assistant turn session deleted'));
+          }
+        });
+        if (daemonShutdownAbort.signal.aborted || daemonStopped) {
+          onShutdown();
+          return;
+        }
+        try {
+          engine.sendMessage(sess.id, req.text, { explicitOwnerTurn: false });
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            rejectReply(err);
+          }
+        }
+      });
+    },
+    onVolumeAlert: (alert) => {
+      if (daemonStopped || sink.isClosed()) return;
+      if (!remoteAccessService) return;
+      if (alert.kind === 'budget-exceeded') {
+        const detail = alert.breaches
+          .map((b) => `${b.budget} (${b.kind}) ${b.actual}/${b.maximum}`)
+          .join('; ');
+        void remoteAccessService.dispatchPushToAll({
+          title: `Judgment volume budget exceeded (${alert.breaches.length})`,
+          body: (detail || 'Judgment volume budget exceeded').slice(0, 180),
+        }).catch(() => {});
+      } else if (alert.kind === 'incomplete-window') {
+        void remoteAccessService.dispatchPushToAll({
+          title: 'Judgment volume window truncated',
+          body: `Decision log query hit limit (${alert.limit}); volume counts may be incomplete.`,
+        }).catch(() => {});
+      } else if (alert.kind === 'unavailable') {
+        void remoteAccessService.dispatchPushToAll({
+          title: 'Judgment volume monitor unavailable',
+          body: alert.reason.slice(0, 180),
+        }).catch(() => {});
+      } else {
+        void remoteAccessService.dispatchPushToAll({
+          title: 'Judgment volume monitor recovered',
+          body: 'Judgment call volume returned within configured budgets.',
+        }).catch(() => {});
+      }
+    },
+    onChannelInbound: async (msg) => {
+      if (daemonStopped || sink.isClosed()) return;
       const targetSessionId = msg.sessionId && sink.getSession(msg.sessionId)
         ? msg.sessionId
         : (() => {
@@ -1675,8 +3021,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             return created.id;
           })();
       if (targetSessionId) {
+        triggerOriginSessions.add(targetSessionId);
+        narrowSessionCeiling(targetSessionId, undefined, {
+          permissionMode: 'plan',
+          turnInputParty: { party: 'other', who: msg.sender },
+        });
         exposure.record(targetSessionId, 'channel', msg.channelId);
         policy.taintLedger.recordRead(targetSessionId, 'channel', msg.channelId, msg.content);
+        const cached = activeDriverSessions.get(targetSessionId);
+        if (cached) {
+          activeDriverSessions.delete(targetSessionId);
+          await cached.session.stop().catch(() => {});
+        }
+        if (daemonStopped || sink.isClosed()) return;
         engine.sendMessage(targetSessionId, `[Channel ${msg.channelId} from ${msg.sender}]: ${msg.content}`, { explicitOwnerTurn: false });
       }
     },
@@ -1688,10 +3045,149 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     optInMap.set(entry.manifest.id, entry);
   }
 
+  const moduleLifecycleLocks = new Map<string, Promise<void>>();
   const getEnabledModules = (): string[] => {
     const raw = sink.getSetting<unknown>('modules.enabled', []);
     return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : [];
   };
+
+  const assertContainedInRegisteredProject = (rawPath: string, label = 'workspace'): string => {
+    const root = validateWorkspacePath(rawPath);
+    const caller = requestPrincipalStorage.getStore();
+    if (caller?.kind === 'device' && !caller.scopes.includes('admin')) {
+      for (const proj of sink.listProjects()) {
+        try {
+          return assertWithinWorkspace(proj.path, root);
+        } catch {
+          // Try next registered project
+        }
+      }
+      throw new Error(`Forbidden: ${label} path must be contained within a registered project workspace`);
+    }
+    return root;
+  };
+
+  const WORKSPACE_ROOT_PARAM_KEYS = ['cwd', 'workspaceRoot', 'repoRoot', 'worktreePath', 'root', 'dir', 'directory'] as const;
+  const SUBPATH_STRING_PARAM_KEYS = ['filePath', 'targetPath', 'outputPath', 'sourcePath', 'inputPath'] as const;
+  const SUBPATH_ARRAY_PARAM_KEYS = ['paths', 'touchedPaths'] as const;
+
+  const assertNonAdminSubpathContained = (
+    method: string,
+    fieldLabel: string,
+    rawTarget: string,
+    baseWorkspaceRoot: string | undefined,
+  ): void => {
+    if (rawTarget.includes('\0')) {
+      throw new Error(`Forbidden: ${method} ${fieldLabel} contains invalid NUL byte`);
+    }
+    const trimmed = rawTarget.trim();
+    if (method.startsWith('git.') && (trimmed.startsWith(':') || trimmed.startsWith('-'))) {
+      throw new Error(`Forbidden: ${method} ${fieldLabel} git pathspec magic or flag is not permitted for non-admin devices`);
+    }
+    if (baseWorkspaceRoot !== undefined) {
+      try {
+        assertWithinWorkspace(baseWorkspaceRoot, rawTarget);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`Forbidden: ${method} ${fieldLabel} path must stay within workspace root: ${msg}`);
+      }
+      return;
+    }
+    assertContainedInRegisteredProject(rawTarget, `${method} ${fieldLabel}`);
+  };
+
+  const wrapModuleWithWorkspaceContainment = (
+    mod: GoodVibesModule,
+    shouldGuard: (method: string) => boolean,
+  ): GoodVibesModule => ({
+    manifest: mod.manifest,
+    ...(mod.dispose ? { dispose: () => mod.dispose!() } : {}),
+    setup: (ctx) =>
+      mod.setup({
+        ...ctx,
+        registerRpc: <TInput, TOutput>(reg: RpcMethodRegistration<TInput, TOutput>) => {
+          if (!shouldGuard(reg.method)) {
+            ctx.registerRpc(reg);
+            return;
+          }
+          ctx.registerRpc({
+            ...reg,
+            handler: async (input: TInput): Promise<TOutput> => {
+              if (input && typeof input === 'object' && !Array.isArray(input)) {
+                const rec = { ...(input as Record<string, unknown>) };
+                let changed = false;
+                let baseWorkspaceRoot: string | undefined;
+                for (const key of WORKSPACE_ROOT_PARAM_KEYS) {
+                  const val = rec[key];
+                  if (typeof val === 'string') {
+                    const contained = assertContainedInRegisteredProject(val, `${reg.method} ${key}`);
+                    rec[key] = contained;
+                    changed = true;
+                    if (baseWorkspaceRoot === undefined) baseWorkspaceRoot = contained;
+                  }
+                }
+                const caller = requestPrincipalStorage.getStore();
+                const isNonAdminDevice = caller?.kind === 'device' && !caller.scopes.includes('admin');
+                if (isNonAdminDevice) {
+                  if (typeof rec['rootDir'] === 'string') {
+                    const contained = assertContainedInRegisteredProject(rec['rootDir'], `${reg.method} rootDir`);
+                    rec['rootDir'] = contained;
+                    changed = true;
+                    if (baseWorkspaceRoot === undefined) baseWorkspaceRoot = contained;
+                  }
+                  if (Array.isArray(rec['roots'])) {
+                    const checkedRoots: unknown[] = [];
+                    let rootsChanged = false;
+                    for (let i = 0; i < rec['roots'].length; i += 1) {
+                      const item: unknown = rec['roots'][i];
+                      if (item && typeof item === 'object' && !Array.isArray(item)) {
+                        const itemRec = item as Record<string, unknown>;
+                        if (typeof itemRec['dir'] === 'string') {
+                          const containedDir = assertContainedInRegisteredProject(itemRec['dir'], `${reg.method} roots[${i}].dir`);
+                          checkedRoots.push({ ...itemRec, dir: containedDir });
+                          rootsChanged = true;
+                          continue;
+                        }
+                      }
+                      checkedRoots.push(item);
+                    }
+                    if (rootsChanged) {
+                      rec['roots'] = checkedRoots;
+                      changed = true;
+                    }
+                  }
+                  for (const key of SUBPATH_STRING_PARAM_KEYS) {
+                    const val = rec[key];
+                    if (typeof val === 'string') {
+                      assertNonAdminSubpathContained(reg.method, key, val, baseWorkspaceRoot);
+                    }
+                  }
+                  if (typeof rec['path'] === 'string' && (baseWorkspaceRoot !== undefined || reg.method !== 'tailscale.serveEnable')) {
+                    assertNonAdminSubpathContained(reg.method, 'path', rec['path'], baseWorkspaceRoot);
+                  }
+                  for (const key of SUBPATH_ARRAY_PARAM_KEYS) {
+                    const val = rec[key];
+                    if (Array.isArray(val)) {
+                      for (let i = 0; i < val.length; i += 1) {
+                        const entry: unknown = val[i];
+                        if (typeof entry === 'string') {
+                          assertNonAdminSubpathContained(reg.method, `${key}[${i}]`, entry, baseWorkspaceRoot);
+                        }
+                      }
+                    }
+                  }
+                }
+                return reg.handler((changed ? rec : input) as TInput);
+              }
+              return reg.handler(input);
+            },
+          });
+        },
+      }),
+  });
+
+  const createContainedOptInModule = (entry: OptInModuleEntry): GoodVibesModule =>
+    wrapModuleWithWorkspaceContainment(entry.create(), () => true);
 
   // Core kernel RPC module
   const coreModule = defineModule({
@@ -1709,11 +3205,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         riskClass: 'read',
         description: 'Fetch full materialized shell snapshot',
         inputSchema: z.object({}).optional(),
-        handler: async () => sink.getShellSnapshot(),
+        handler: async () => sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), requestPrincipalStorage.getStore()),
       });
       ctx.registerRpc({
         method: 'project.upsert',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Add or update a workspace project',
         inputSchema: z.object({
           id: z.string().optional(),
@@ -1728,6 +3224,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
         }),
       });
+      const resolveSessionWorktreePath = (projectId: string, rawWorktreePath: string): string => {
+        const caller = requestPrincipalStorage.getStore();
+        if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+          throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+        }
+        if (
+          caller?.kind === 'device'
+          && !caller.scopes.includes('admin')
+        ) {
+          const proj = sink.listProjects().find((pr) => pr.id === projectId);
+          if (!proj) {
+            throw new Error(`Project not found: ${projectId}`);
+          }
+          const contained = assertWithinWorkspace(proj.path, rawWorktreePath.trim());
+          return validateWorkspacePath(contained);
+        }
+        return validateWorkspacePath(rawWorktreePath);
+      };
       ctx.registerRpc({
         method: 'session.create',
         riskClass: 'write',
@@ -1749,8 +3263,45 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           systemPrompt: z.string().optional(),
         }),
         handler: async (p) => {
+          const caller = requestPrincipalStorage.getStore();
+          if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+            if (p.worktreePath !== undefined) {
+              throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+            }
+            if (p.systemPrompt !== undefined) {
+              throw new Error('Forbidden: peer links cannot set a custom systemPrompt');
+            }
+            if (p.turnInputParty !== undefined) {
+              throw new Error('Forbidden: peer links cannot override turnInputParty');
+            }
+          }
           if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
             throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          }
+          const project = sink.listProjects().find((pr) => pr.id === p.projectId);
+          if (!project) {
+            throw new Error(`Project not found: ${p.projectId}`);
+          }
+          const safeWorktreePath = p.worktreePath !== undefined
+            ? resolveSessionWorktreePath(p.projectId, p.worktreePath)
+            : undefined;
+          if (hooksEngine) {
+            const preSessionRes = await hooksEngine.dispatchAsync('pre-session', p.driverId ?? 'session', {
+              cwd: safeWorktreePath ?? project.path,
+              summary: (p.title ?? 'New session').slice(0, 200),
+              input: {
+                projectId: p.projectId,
+                ...(p.title !== undefined ? { title: p.title } : {}),
+                ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
+                ...(p.model !== undefined ? { model: p.model } : {}),
+              },
+              eventPath: 'pre:session:create',
+            });
+            if (!preSessionRes.allowed) {
+              throw new Error(
+                `Session creation denied by hook${preSessionRes.deniedBy ? ` "${preSessionRes.deniedBy}"` : ''}: ${preSessionRes.reason ?? 'blocked by pre-session hook'}`,
+              );
+            }
           }
           const created = engine.createSession({
             projectId: p.projectId,
@@ -1758,11 +3309,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             ...(p.title !== undefined ? { title: p.title } : {}),
             ...(p.driverId !== undefined ? { driverId: p.driverId } : {}),
             ...(p.model !== undefined ? { model: p.model } : {}),
-            ...(p.worktreePath !== undefined ? { worktreePath: validateWorkspacePath(p.worktreePath) } : {}),
+            ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
             ...(p.branchName !== undefined ? { branchName: p.branchName } : {}),
           });
           if (p.parentSessionId !== undefined) {
             exposure.inherit(p.parentSessionId, created.id);
+            policy.taintLedger.inherit(p.parentSessionId, created.id);
+            if (isPeerExposed(p.parentSessionId)) {
+              markPeerExposed(created.id);
+            }
+            if (triggerOriginSessions.has(p.parentSessionId)) {
+              triggerOriginSessions.add(created.id);
+            }
           }
           narrowSessionCeiling(created.id, p.parentSessionId, {
             ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
@@ -1803,35 +3361,57 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ctx.registerRpc({
         method: 'session.setOverrides',
         riskClass: 'admin',
-        description: 'Set owner-only per-session permissionMode, reasoningEffort, or systemPrompt overrides (never mutating global daemon settings)',
+        description: 'Set owner-only per-session permissionMode, autonomyLevel, reasoningEffort, or systemPrompt overrides (never mutating global daemon settings)',
         inputSchema: z.object({
           sessionId: z.string().min(1),
           permissionMode: PermissionModeSchema.optional(),
+          autonomyLevel: AutonomyLevelSchema.optional(),
           reasoningEffort: ReasoningEffortSchema.optional(),
           systemPrompt: z.string().optional(),
           replace: z.boolean().optional(),
           clear: z.boolean().optional(),
         }),
         handler: async (p) => {
+          if (
+            !p.clear
+            && p.permissionMode !== undefined
+            && p.autonomyLevel !== undefined
+            && autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode
+          ) {
+            throw new Error(
+              `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
+            );
+          }
           const previous = engine.getSessionOverrides(p.sessionId);
+          if (p.clear) {
+            engine.setSessionOverrides(p.sessionId, undefined);
+          } else {
+            const base = p.replace ? {} : (previous ?? {});
+            const effectiveMode = p.permissionMode !== undefined
+              ? p.permissionMode
+              : p.autonomyLevel !== undefined
+                ? autonomyLevelToPermissionMode(p.autonomyLevel)
+                : undefined;
+            const effectiveAutonomy = p.autonomyLevel !== undefined
+              ? p.autonomyLevel
+              : p.permissionMode !== undefined
+                ? permissionModeToAutonomyLevel(p.permissionMode)
+                : undefined;
+            const next = {
+              ...base,
+              ...(effectiveMode !== undefined ? { permissionMode: effectiveMode } : {}),
+              ...(effectiveAutonomy !== undefined ? { autonomyLevel: effectiveAutonomy } : {}),
+              ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+              ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
+            };
+            engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
+          }
           // Evict any cached DriverSession so override changes take effect immediately AND never leak past clear/restore
           const active = activeDriverSessions.get(p.sessionId);
           if (active) {
             activeDriverSessions.delete(p.sessionId);
             await active.session.stop().catch(() => {});
           }
-          if (p.clear) {
-            engine.setSessionOverrides(p.sessionId, undefined);
-            return { ok: true, previous: previous ?? null };
-          }
-          const base = p.replace ? {} : (previous ?? {});
-          const next = {
-            ...base,
-            ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
-            ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
-            ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
-          };
-          engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
           return { ok: true, previous: previous ?? null };
         },
       });
@@ -1848,13 +3428,34 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           branchName: z.string().optional(),
         }),
         handler: async (p) => {
+          const caller = requestPrincipalStorage.getStore();
+          if (p.worktreePath !== undefined && caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+            throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+          }
           if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
             throw new Error(ANTIGRAVITY_TESTING_NOTE);
           }
-          return engine.updateSession(p.sessionId, {
+          let safeWorktreePath: string | undefined;
+          if (p.worktreePath !== undefined) {
+            const existing = sink.getSession(p.sessionId);
+            if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+            safeWorktreePath = resolveSessionWorktreePath(existing.projectId, p.worktreePath);
+          }
+          const updated = engine.updateSession(p.sessionId, {
             ...p,
-            ...(p.worktreePath !== undefined ? { worktreePath: validateWorkspacePath(p.worktreePath) } : {}),
+            ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
           });
+          if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+            narrowSessionCeiling(p.sessionId);
+          }
+          if (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null) {
+            const active = activeDriverSessions.get(p.sessionId);
+            if (active) {
+              activeDriverSessions.delete(p.sessionId);
+              await active.session.stop().catch(() => {});
+            }
+          }
+          return updated;
         },
       });
       ctx.registerRpc({
@@ -1876,6 +3477,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         handler: async (p) => {
           const forked = engine.forkSession(p.sessionId, { title: p.title, upToMessageId: p.upToMessageId });
           exposure.inherit(p.sessionId, forked.id);
+          policy.taintLedger.inherit(p.sessionId, forked.id);
+          if (isPeerExposed(p.sessionId)) {
+            markPeerExposed(forked.id);
+          }
+          if (triggerOriginSessions.has(p.sessionId)) {
+            triggerOriginSessions.add(forked.id);
+          }
           narrowSessionCeiling(forked.id, p.sessionId);
           return forked;
         },
@@ -1883,24 +3491,54 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ctx.registerRpc({
         method: 'session.rewind',
         riskClass: 'write',
-        description: 'Rewind conversation messages back to a chosen message anchor (optionally restoring its workspace checkpoint)',
+        description: 'Rewind conversation messages back to a chosen message anchor or clear all messages (optionally restoring its workspace checkpoint)',
         inputSchema: z.object({
           sessionId: z.string().min(1),
-          upToMessageId: z.string().min(1),
+          upToMessageId: z.string().min(1).optional(),
+          clearAll: z.boolean().optional(),
           restoreWorkspace: z.boolean().optional(),
-        }),
+        }).refine(
+          (val) => Boolean(val.upToMessageId) !== Boolean(val.clearAll === true),
+          { message: 'Provide exactly one of upToMessageId or clearAll: true' },
+        ),
         handler: async (p) => {
+          const caller = requestPrincipalStorage.getStore();
+          if (
+            p.restoreWorkspace === true
+            && caller?.kind === 'device'
+            && (caller.peerCeiling !== undefined || !caller.scopes.includes('admin'))
+          ) {
+            throw new Error('Forbidden: restoring workspace checkpoints via session.rewind requires owner or admin authorization');
+          }
+          const targetSession = sink.getSession(p.sessionId);
+          if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
+          if (targetSession.status !== 'idle') {
+            throw new Error(`Cannot rewind session while status is "${targetSession.status}"`);
+          }
           const priorMsgs = sink.listMessages(p.sessionId);
-          const anchorIdx = priorMsgs.findIndex((m) => m.id === p.upToMessageId);
-          // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
-          const firstRemovedTurnId = anchorIdx >= 0
-            ? priorMsgs.slice(anchorIdx + 1).find((m) => m.turnId)?.turnId
-            : undefined;
-          const removed = sink.rewindSessionMessages(p.sessionId, p.upToMessageId);
+          let firstRemovedTurnId: string | undefined;
+          if (p.clearAll === true) {
+            firstRemovedTurnId = priorMsgs.find((m) => m.turnId)?.turnId;
+          } else {
+            const anchorIdx = priorMsgs.findIndex((m) => m.id === p.upToMessageId);
+            if (anchorIdx < 0) {
+              throw new Error(`Message not found in session ${p.sessionId}: ${p.upToMessageId}`);
+            }
+            // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
+            firstRemovedTurnId = priorMsgs.slice(anchorIdx + 1).find((m) => m.turnId)?.turnId;
+          }
+          if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+            narrowSessionCeiling(p.sessionId);
+          }
+          const removed = sink.rewindSessionMessages(
+            p.sessionId,
+            p.clearAll === true ? null : p.upToMessageId!,
+            secretValuesProvider(),
+          );
           const ds = activeDriverSessions.get(p.sessionId);
           if (ds) {
-            await ds.session.stop().catch(() => {});
             activeDriverSessions.delete(p.sessionId);
+            await ds.session.stop().catch(() => {});
           }
           let workspaceRestored = false;
           if (p.restoreWorkspace && removed > 0 && firstRemovedTurnId) {
@@ -1928,7 +3566,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         handler: async (p) => {
           const detail = sink.getSessionDetail(p.sessionId);
           if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
-          const secretVals = secrets.allSecretValuesForRedaction();
+          const principal = requestPrincipalStorage.getStore();
+          const forceExportRedaction = principal?.kind === 'device' || p.redactForExport !== false;
+          const secretVals = secretValuesProvider();
           let currentUser: string | undefined;
           try { currentUser = userInfo().username; } catch { /* ignore */ }
           const exportCtx = {
@@ -1938,19 +3578,29 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             ...(currentUser ? { userName: currentUser } : {}),
           };
           if ((p.format ?? 'markdown') === 'json') {
-            const payload = p.redactForExport !== false
+            const payload = forceExportRedaction
               ? redactValue(detail, 'export', exportCtx)
-              : detail;
+              : redactValue(detail, 'local', { secretValues: secretVals });
             return {
               format: 'json',
               content: JSON.stringify(payload, null, 2),
             };
           }
           const sanitize = (text: string): string =>
-            p.redactForExport !== false ? redactExportText(text, exportCtx) : text;
+            forceExportRedaction ? redactExportText(text, exportCtx) : redactLocalText(text, secretVals);
           const lines = [`# ${sanitize(detail.session.title)}`, ''];
           for (const m of detail.messages) {
-            lines.push(`## ${m.role.toUpperCase()}`, '', sanitize(m.content), '');
+            lines.push(`## ${m.role.toUpperCase()}`, '');
+            if (m.thinking) {
+              lines.push('<details><summary>Thinking</summary>', '', sanitize(m.thinking), '', '</details>', '');
+            }
+            lines.push(sanitize(m.content), '');
+            if (m.tools && m.tools.length > 0) {
+              for (const t of m.tools) {
+                lines.push(`- **${sanitize(t.toolName)}** (${t.status}): ${sanitize(t.label)}`);
+              }
+              lines.push('');
+            }
           }
           return { format: 'markdown', content: lines.join('\n') };
         },
@@ -1961,12 +3611,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'Delete a session',
         inputSchema: z.object({ sessionId: z.string().min(1) }),
         handler: async (p) => {
+          engine.deleteSession(p.sessionId);
+          clearPeerExposed(p.sessionId);
+          delegatedChildSessions.delete(p.sessionId);
+          delegationDepth.delete(p.sessionId);
+          triggerOriginSessions.delete(p.sessionId);
           const ds = activeDriverSessions.get(p.sessionId);
           if (ds) {
-            await ds.session.stop().catch(() => {});
             activeDriverSessions.delete(p.sessionId);
+            await ds.session.stop().catch(() => {});
           }
-          engine.deleteSession(p.sessionId);
           return { ok: true };
         },
       });
@@ -1991,23 +3645,32 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           attachments: z.array(AttachmentRecordSchema).max(16).optional(),
         }),
         handler: async (p) => {
+          const targetSession = sink.getSession(p.sessionId);
+          if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
+          if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+          if (!p.content.trim()) throw new Error('Message content cannot be empty');
           const caller = requestPrincipalStorage.getStore();
-          if (caller?.kind === 'device' && caller.peerCeiling) {
+          const isPeerCaller = caller?.kind === 'device' && caller.peerCeiling !== undefined;
+          if (isPeerCaller) {
             narrowSessionCeiling(p.sessionId);
           }
-          // Expand @path workspace file mentions canonically on the daemon so WebUI, Desktop, CLI, and headless `run` behave identically
+          // Expand @path workspace file mentions canonically on the daemon so WebUI, Desktop, CLI, and headless `run` behave identically,
+          // EXCEPT skip expansion for peer links, non-owner sessions, and peer-exposed sessions so @file never bypasses PolicyGate.
           let effectiveContent = p.content;
-          if (/@[A-Za-z0-9_./-]/.test(p.content) && !p.content.includes('<file path="')) {
-            const sess = sink.getSession(p.sessionId);
-            const proj = sess ? sink.listProjects().find((pr) => pr.id === sess.projectId) : undefined;
-            const sessionCwd = sess?.worktreePath ?? proj?.path;
+          const skipAtFileExpansion =
+            isPeerCaller
+            || engine.getSessionOverrides(p.sessionId)?.turnInputParty?.party === 'other'
+            || isPeerExposed(p.sessionId);
+          if (!skipAtFileExpansion && /@[A-Za-z0-9_./-]/.test(p.content) && !p.content.includes('<file path="')) {
+            const proj = sink.listProjects().find((pr) => pr.id === targetSession.projectId);
+            const sessionCwd = targetSession.worktreePath ?? proj?.path;
             if (sessionCwd && existsSync(sessionCwd)) {
               effectiveContent = expandWorkspaceAtFileMentions(p.content, sessionCwd, secretValuesProvider()).expanded;
             }
           }
           return engine.sendMessage(p.sessionId, effectiveContent, {
             attachments: p.attachments,
-            ...(caller?.kind === 'device' && caller.peerCeiling ? { explicitOwnerTurn: false } : {}),
+            ...(isPeerCaller ? { explicitOwnerTurn: false } : {}),
           });
         },
       });
@@ -2017,29 +3680,60 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'Cancel the active turn in a session',
         inputSchema: z.object({ sessionId: z.string().min(1) }),
         handler: async (p) => {
-          engine.cancelTurn(p.sessionId);
+          const cancelled = engine.cancelTurn(p.sessionId);
           const ds = activeDriverSessions.get(p.sessionId);
           if (ds) await ds.session.interrupt().catch(() => {});
-          return { ok: true };
+          return { ok: true, cancelled };
         },
       });
       ctx.registerRpc({
         method: 'turn.steer',
         riskClass: 'write',
-        description: 'Interrupt/steer the active turn with a new prompt',
-        inputSchema: z.object({ sessionId: z.string().min(1), content: z.string().min(1) }),
+        description: 'Interrupt/steer the active turn with a new prompt and optional attachments',
+        inputSchema: z.object({
+          sessionId: z.string().min(1),
+          content: z.string().min(1),
+          attachments: z.array(AttachmentRecordSchema).max(16).optional(),
+        }),
         handler: async (p) => {
+          const session = sink.getSession(p.sessionId);
+          if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+          if (session.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+          if (!p.content.trim()) throw new Error('Steer content cannot be empty');
           const caller = requestPrincipalStorage.getStore();
-          if (caller?.kind === 'device' && caller.peerCeiling) {
+          if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
             narrowSessionCeiling(p.sessionId);
           }
-          const session = sink.getSession(p.sessionId);
           const ds = activeDriverSessions.get(p.sessionId);
-          if (session?.status === 'running' && ds?.session.steer) {
+          const sessionOv = engine.getSessionOverrides(p.sessionId);
+          const effectivePermMode = sessionOv?.permissionMode
+            ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+          const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || isPeerExposed(p.sessionId);
+          const nowExposed = exposure.isExposed(p.sessionId) || nowNonOwner;
+          if (
+            ds
+            && (
+              ds.permissionMode !== effectivePermMode
+              || (!ds.isNonOwner && nowNonOwner)
+              || (!ds.exposed && nowExposed)
+            )
+          ) {
+            activeDriverSessions.delete(p.sessionId);
+            let res: ReturnType<SessionEngine['steerMessage']>;
+            try {
+              res = engine.steerMessage(p.sessionId, p.content, p.attachments);
+            } catch (err) {
+              await ds.session.stop().catch(() => {});
+              throw err;
+            }
+            await ds.session.stop().catch(() => {});
+            return { steeredInPlace: false, ...res };
+          }
+          if (session?.status === 'running' && ds?.session.steer && (!p.attachments || p.attachments.length === 0)) {
             await ds.session.steer(p.content);
             return { steeredInPlace: true };
           }
-          const res = engine.steerMessage(p.sessionId, p.content);
+          const res = engine.steerMessage(p.sessionId, p.content, p.attachments);
           return { steeredInPlace: false, ...res };
         },
       });
@@ -2049,8 +3743,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'Edit a queued follow-up prompt',
         inputSchema: z.object({ sessionId: z.string().min(1), itemId: z.string().min(1), content: z.string().min(1) }),
         handler: async (p) => {
+          const targetSession = sink.getSession(p.sessionId);
+          if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
+          if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
+          if (!p.content.trim()) throw new Error('Queued message content cannot be empty');
+          const queuedExists = sink.listQueued(p.sessionId).some((q) => q.id === p.itemId);
+          if (!queuedExists) throw new Error(`Queued message not found: ${p.itemId}`);
           const caller = requestPrincipalStorage.getStore();
-          if (caller?.kind === 'device' && caller.peerCeiling) {
+          if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
             narrowSessionCeiling(p.sessionId);
           }
           engine.editQueuedMessage(p.sessionId, p.itemId, p.content);
@@ -2063,8 +3763,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'Remove a queued follow-up prompt',
         inputSchema: z.object({ sessionId: z.string().min(1), itemId: z.string().min(1) }),
         handler: async (p) => {
-          engine.deleteQueuedMessage(p.sessionId, p.itemId);
-          return { ok: true };
+          const deleted = engine.deleteQueuedMessage(p.sessionId, p.itemId);
+          return { ok: true, deleted };
         },
       });
       ctx.registerRpc({
@@ -2094,9 +3794,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           sink.setSetting('autonomy.level', permissionModeToAutonomyLevel(p.mode));
           const mode = engine.setPermissionMode(p.mode);
           // Evict cached external driver sessions so CLI permission flags (e.g. --permission-mode plan) never stay stale
-          for (const [sid, active] of activeDriverSessions.entries()) {
+          for (const [sid, active] of [...activeDriverSessions.entries()]) {
             if (active.session.driverId !== 'native') {
-              activeDriverSessions.delete(sid);
+              if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
               await active.session.stop().catch(() => {});
             }
           }
@@ -2221,31 +3921,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         riskClass: 'read',
         description: 'Summarize recent System One decision log entries and owner override rates',
         inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
-        handler: async (p) => {
-          const entries = decisionLog.query({ limit: p?.limit ?? 100 });
-          let answered = 0;
-          let failed = 0;
-          let ownerApproved = 0;
-          let ownerDenied = 0;
-          for (const entry of entries) {
-            if (entry.status === 'failed') {
-              failed += 1;
-              continue;
-            }
-            answered += 1;
-            for (const note of entry.notes) {
-              if (note.kind === 'action' && note.action === 'owner:approved') ownerApproved += 1;
-              if (note.kind === 'action' && note.action === 'owner:denied') ownerDenied += 1;
-            }
-          }
-          return {
-            total: entries.length,
-            answered,
-            failed,
-            ownerApproved,
-            ownerDenied,
-          };
-        },
+        handler: async (p) => computeDecisionDrift(p?.limit ?? 100),
       });
       ctx.registerRpc({
         method: 'providers.list',
@@ -2400,7 +4076,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           limit: z.number().int().min(1).max(400).optional(),
         }),
         handler: async (p) => {
-          const root = validateWorkspacePath(p.cwd);
+          const root = assertContainedInRegisteredProject(p.cwd, 'workspace.files');
           const maxFiles = p.limit ?? 120;
           const q = (p.query ?? '').trim().toLowerCase();
           const ignore = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', 'build']);
@@ -2439,13 +4115,27 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'List connected out-of-process MCP servers and their pinned tool digests',
         inputSchema: z.object({}).optional(),
         handler: async () => ({
-          servers: [...mcpClients.entries()].map(([id, entry]) => ({
-            id,
-            transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
-            toolCount: entry.toolNames.length,
-            tools: entry.toolNames,
-            digest: entry.client.getToolsDigest(),
-          })),
+          servers: [...mcpClients.entries()].map(([id, entry]) => {
+            let target = '';
+            if (entry.client.config.url) {
+              try {
+                const u = new URL(entry.client.config.url);
+                target = `${u.origin}${u.pathname}`;
+              } catch {
+                target = redactLocalText(entry.client.config.url);
+              }
+            } else if (entry.client.config.command && entry.client.config.command.length > 0) {
+              target = redactLocalText(entry.client.config.command.join(' '));
+            }
+            return {
+              id,
+              transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
+              target,
+              toolCount: entry.toolNames.length,
+              tools: entry.toolNames,
+              digest: entry.client.getToolsDigest(),
+            };
+          }),
         }),
       });
       ctx.registerRpc({
@@ -2454,7 +4144,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'Connect an out-of-process stdio or HTTP MCP server, persist config, and register its tools',
         inputSchema: z.object({
           id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
-          transport: z.enum(['stdio', 'http']).optional(),
+          transport: z.enum(['stdio', 'http', 'sse']).optional(),
           command: z.array(z.string().min(1)).optional(),
           url: z.string().url().optional(),
           headers: z.record(z.string(), z.string()).optional(),
@@ -2464,6 +4154,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           boundary: z.enum(['host-allowed', 'required']).optional(),
           isolateNetwork: z.boolean().optional(),
           expectedToolsDigest: z.string().optional(),
+          replace: z.boolean().optional(),
         }),
         handler: async (p) => connectAndPersistMcpServer(p),
       });
@@ -2525,18 +4216,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         method: 'mcp.servers.remove',
         riskClass: 'admin',
         description: 'Disconnect an MCP server, remove persisted config & secrets, and unregister its tools',
-        inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => {
-          sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(p.id);
-          secrets.delete(`mcp.${p.id}.headers`);
-          secrets.delete(`mcp.${p.id}.env`);
+        inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/) }),
+        handler: async (p) => withKeyedLock(mcpServerLocks, p.id, async () => {
+          if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+            throw new Error('Daemon shutting down');
+          }
+          const dbDeleted = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(p.id).changes > 0;
+          const headersDeleted = secrets.delete(`mcp.${p.id}.headers`);
+          const envDeleted = secrets.delete(`mcp.${p.id}.env`);
+          const oauthDeleted = secrets.delete(mcpOAuthSecretKey(p.id));
+          const secretsDeleted = headersDeleted || envDeleted || oauthDeleted;
           const entry = mcpClients.get(p.id);
-          if (!entry) return { removed: false };
-          for (const name of entry.toolNames) tools.unregister(name);
-          await entry.client.stop().catch(() => {});
+          if (!entry) return { removed: dbDeleted || secretsDeleted };
           mcpClients.delete(p.id);
+          for (const name of entry.toolNames) tools.unregister(name);
+          await evictExternalDriverSessionsForMcpChange();
+          await entry.client.stop().catch(() => {});
           return { removed: true };
-        },
+        }),
       });
       ctx.registerRpc({
         method: 'delegate.spawn',
@@ -2579,6 +4276,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           })).max(24).optional(),
         }).optional(),
         handler: async (p) => {
+          if (Array.isArray(p?.extraEndpoints) && p.extraEndpoints.length > 0) {
+            const caller = requestPrincipalStorage.getStore();
+            if (
+              caller?.kind === 'device'
+              && !caller.scopes.includes('admin')
+              && !caller.scopes.includes('network')
+            ) {
+              throw new Error('Forbidden: providers.discoverLocal with extraEndpoints requires owner, admin, or network scope');
+            }
+          }
           // Also include any custom endpoints saved in daemon settings (`providers.localEndpoints`) or `decision.baseUrl`
           const savedExtras = sink.getSetting<unknown>('providers.localEndpoints', []);
           const extraEndpoints: Array<{ readonly id?: string | undefined; readonly displayName?: string | undefined; readonly baseUrl: string }> = [
@@ -2644,9 +4351,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (!parsed) throw new Error('autonomy.set level must be one of off, low, medium, high, max, yolo');
           const spec = getAutonomyLevelSpec(parsed);
           engine.setPermissionMode(spec.permissionMode, parsed);
-          for (const [sid, active] of activeDriverSessions.entries()) {
+          for (const [sid, active] of [...activeDriverSessions.entries()]) {
             if (active.session.driverId !== 'native') {
-              activeDriverSessions.delete(sid);
+              if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
               await active.session.stop().catch(() => {});
             }
           }
@@ -2656,10 +4363,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ctx.registerRpc({
         method: 'auth.deviceFlow.start',
         riskClass: 'admin',
-        description: 'Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub Copilot / OpenAI)',
+        description: 'Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub Copilot / GitHub Enterprise / OpenAI)',
         inputSchema: z.union([
           z.object({
             provider: z.enum(['github-copilot']),
+            domain: z.string().min(1).optional(),
             scope: z.string().optional(),
           }),
           z.object({
@@ -2670,11 +4378,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         ]),
         handler: async (p) => {
           if ('provider' in p && p.provider === 'github-copilot') {
-            return startDeviceCodeOAuth({
-              deviceAuthUrl: 'https://github.com/login/device/code',
-              clientId: 'Iv1.b507a08c87ecfe98',
-              scope: p.scope ?? 'read:user',
-            });
+            return startCopilotDeviceAuth({ domain: p.domain });
           }
           return startDeviceCodeOAuth(p as { deviceAuthUrl: string; clientId: string; scope?: string });
         },
@@ -2686,6 +4390,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         inputSchema: z.union([
           z.object({
             provider: z.enum(['github-copilot']),
+            domain: z.string().min(1).optional(),
             deviceCode: z.string().min(1),
           }),
           z.object({
@@ -2696,16 +4401,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           }),
         ]),
         handler: async (p) => {
-          const res = 'provider' in p && p.provider === 'github-copilot'
-            ? await pollDeviceCodeOAuth({
-                tokenUrl: 'https://github.com/login/oauth/access_token',
-                clientId: 'Iv1.b507a08c87ecfe98',
-                deviceCode: p.deviceCode,
-              })
-            : await pollDeviceCodeOAuth(p as { tokenUrl: string; clientId: string; deviceCode: string });
+          if ('provider' in p) {
+            const res = await pollCopilotDeviceAuth({ domain: p.domain, deviceCode: p.deviceCode });
+            if (res.status === 'authorized') {
+              const targetKey = 'GITHUB_COPILOT_TOKEN';
+              const valueToStore = res.domain !== 'github.com'
+                ? JSON.stringify({ token: res.accessToken, domain: res.domain })
+                : res.accessToken;
+              secrets.set(targetKey, valueToStore, 'daemon-needed');
+              nativeDriver?.providerHealth.clearProvider('github-copilot');
+              return { status: 'authorized' as const, storedKey: targetKey, domain: res.domain };
+            }
+            return res;
+          }
+          const res = await pollDeviceCodeOAuth(p);
           if (res.status === 'authorized') {
-            const targetKey = 'provider' in p ? 'GITHUB_COPILOT_TOKEN' : (p.secretKey ?? 'GITHUB_COPILOT_TOKEN');
-            secrets.set(targetKey, res.accessToken);
+            const targetKey = p.secretKey ?? 'GITHUB_COPILOT_TOKEN';
+            secrets.set(targetKey, res.accessToken, 'daemon-needed');
+            nativeDriver?.providerHealth.clearAll();
             return { status: 'authorized' as const, storedKey: targetKey };
           }
           return res;
@@ -2739,7 +4452,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         inputSchema: z.object({ provider: z.string().min(1), driverId: DriverIdSchema }),
         handler: async (p) => {
           if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
-          return { providerDrivers: engine.setProviderDriver(p.provider, p.driverId) };
+          const canonical = assertProviderDriverCompatible(p.provider, p.driverId);
+          return { providerDrivers: engine.setProviderDriver(canonical, p.driverId) };
         },
       });
       ctx.registerRpc({
@@ -2762,7 +4476,26 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (p.key === 'permissions.neverRun') {
             throw new Error('Use permissions.neverRun.remove to modify never-run patterns');
           }
+          if (p.key.startsWith('session.overrides.')) {
+            throw new Error('session.overrides.* must be updated via session.setOverrides');
+          }
           const deleted = sink.deleteSetting(p.key);
+          if (p.key === 'permissions.mode') {
+            sink.deleteSetting('autonomy.level');
+          } else if (p.key === 'autonomy.level') {
+            sink.deleteSetting('permissions.mode');
+          }
+          if (p.key === 'permissions.mode' || p.key === 'autonomy.level') {
+            for (const [sid, active] of [...activeDriverSessions.entries()]) {
+              if (active.session.driverId !== 'native') {
+                if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+                await active.session.stop().catch(() => {});
+              }
+            }
+          }
+          if (p.key === 'update.releasesUrl' && !autoUpdater.isEnabled()) {
+            autoUpdater.pause();
+          }
           if (p.key.startsWith('decision.')) {
             policy.setJevEvaluator(buildJevEvaluator());
             policy.setTaintPort(currentJudgmentPort);
@@ -2771,6 +4504,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             event: {
               type: 'settings.updated',
               permissionMode: sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+              autonomyLevel: sink.getAutonomyLevel(),
               defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
               providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
             },
@@ -2791,9 +4525,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             const parsed = typeof p.value === 'string' ? parseAutonomyLevel(p.value) : undefined;
             if (!parsed) throw new Error('autonomy.level must be one of off, low, medium, high, max, yolo');
             engine.setPermissionMode(autonomyLevelToPermissionMode(parsed), parsed);
-            for (const [sid, active] of activeDriverSessions.entries()) {
+            for (const [sid, active] of [...activeDriverSessions.entries()]) {
               if (active.session.driverId !== 'native') {
-                activeDriverSessions.delete(sid);
+                if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
                 await active.session.stop().catch(() => {});
               }
             }
@@ -2804,9 +4538,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             if (!parsed.success) throw new Error('permissions.mode must be one of ask, jev-decides, plan, just-vibes, yolo');
             sink.setSetting('autonomy.level', permissionModeToAutonomyLevel(parsed.data));
             engine.setPermissionMode(parsed.data);
-            for (const [sid, active] of activeDriverSessions.entries()) {
+            for (const [sid, active] of [...activeDriverSessions.entries()]) {
               if (active.session.driverId !== 'native') {
-                activeDriverSessions.delete(sid);
+                if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
                 await active.session.stop().catch(() => {});
               }
             }
@@ -2821,18 +4555,23 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             engine.setDefaultDriver(parsed.data);
             return { ok: true };
           }
+          let valueToStore: unknown = p.value;
           if (p.key === 'drivers.providers') {
             if (!p.value || typeof p.value !== 'object' || Array.isArray(p.value)) {
               throw new Error('drivers.providers must be a map of provider -> driverId');
             }
             const allowStubAgy = Boolean(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'));
+            const canonicalMap: Record<string, DriverId> = {};
             for (const [prov, val] of Object.entries(p.value as Record<string, unknown>)) {
               const parsed = DriverIdSchema.safeParse(val);
               if (!parsed.success) throw new Error(`Invalid driverId for provider "${prov}"`);
               if (parsed.data === 'antigravity' && !allowStubAgy) {
                 throw new Error(ANTIGRAVITY_TESTING_NOTE);
               }
+              const canonical = assertProviderDriverCompatible(prov, parsed.data);
+              canonicalMap[canonical] = parsed.data;
             }
+            valueToStore = canonicalMap;
           }
           if (p.key === 'permissions.neverRun') {
             throw new Error('Use permissions.neverRun.add / permissions.neverRun.remove to modify never-run patterns');
@@ -2863,20 +4602,37 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               await assertSafeServiceBaseUrlResolved(((entry as Record<string, unknown>)['baseUrl'] as string).trim(), 'decision.fallbacks[].baseUrl');
             }
           }
-          if (p.key === 'remote.allowedOrigins' && (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string'))) {
-            throw new Error('remote.allowedOrigins must be an array of origin strings');
+          if (p.key.startsWith('session.overrides.')) {
+            throw new Error('session.overrides.* must be updated via session.setOverrides');
+          }
+          if (p.key === 'remote.trustProxy' && typeof p.value !== 'boolean') {
+            throw new Error('remote.trustProxy must be a boolean');
+          }
+          if (p.key === 'remote.allowedOrigins') {
+            if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
+              throw new Error('remote.allowedOrigins must be an array of origin strings');
+            }
+            for (const entry of p.value) {
+              if (!isValidWildcardOriginPattern(entry)) {
+                throw new Error(`Overbroad wildcard origin refused: "${entry}"`);
+              }
+            }
           }
           if (p.key === 'update.releasesUrl') {
             if (p.value !== null && typeof p.value !== 'string') {
               throw new Error('update.releasesUrl must be a string or null');
             }
             if (typeof p.value === 'string' && p.value.trim()) {
-              await assertSafeServiceBaseUrlResolved(p.value.trim(), 'update.releasesUrl', { allowQuery: false });
+              await assertSafePublicHttpsUrlResolved(p.value.trim());
             }
           }
-          sink.setSetting(p.key, p.value);
-          if (p.key === 'update.releasesUrl' && autoUpdater.isEnabled()) {
-            autoUpdater.start();
+          sink.setSetting(p.key, valueToStore);
+          if (p.key === 'update.releasesUrl') {
+            if (typeof p.value === 'string' && p.value.trim() && autoUpdater.isEnabled()) {
+              autoUpdater.start();
+            } else {
+              autoUpdater.pause();
+            }
           }
           if (p.key.startsWith('decision.')) {
             policy.setJevEvaluator(buildJevEvaluator());
@@ -2886,6 +4642,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             event: {
               type: 'settings.updated',
               permissionMode: sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+              autonomyLevel: sink.getAutonomyLevel(),
               defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
               providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
             },
@@ -2914,16 +4671,30 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         handler: async (p) => {
           const entry = optInMap.get(p.moduleId);
           if (!entry) throw new Error(`Unknown opt-in module: ${p.moduleId}`);
-          const enabledSet = new Set(getEnabledModules());
-          if (p.enabled) {
-            await registry.ensureRegistered(p.moduleId, entry.create);
-            enabledSet.add(p.moduleId);
-          } else {
-            await registry.unregister(p.moduleId);
-            enabledSet.delete(p.moduleId);
-          }
-          sink.setSetting('modules.enabled', [...enabledSet]);
-          return { ok: true, moduleId: p.moduleId, enabled: p.enabled };
+          return withKeyedLock(moduleLifecycleLocks, p.moduleId, async () => {
+            if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+              throw new Error('Daemon is shutting down');
+            }
+            if (p.enabled) {
+              await registry.ensureRegistered(p.moduleId, () => createContainedOptInModule(entry));
+              if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+                await registry.unregister(p.moduleId).catch(() => {});
+                throw new Error('Daemon is shutting down');
+              }
+              const enabledSet = new Set(getEnabledModules());
+              enabledSet.add(p.moduleId);
+              sink.setSetting('modules.enabled', [...enabledSet]);
+            } else {
+              await registry.unregister(p.moduleId);
+              if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+                throw new Error('Daemon is shutting down');
+              }
+              const enabledSet = new Set(getEnabledModules());
+              enabledSet.delete(p.moduleId);
+              sink.setSetting('modules.enabled', [...enabledSet]);
+            }
+            return { ok: true, moduleId: p.moduleId, enabled: p.enabled };
+          });
         },
       });
       ctx.registerRpc({
@@ -2932,8 +4703,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'Run explicit one-way read-only import from GoodVibes v3 (~/.goodvibes)',
         inputSchema: z.object({ sourceDir: z.string().optional() }).optional(),
         handler: async (p) => {
+          const prevMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
           const report = importFromV3({ sourceDir: p?.sourceDir, sink });
           policy.reloadRules();
+          const nextMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+          if (nextMode !== prevMode) {
+            const nextAutonomy = permissionModeToAutonomyLevel(nextMode);
+            sink.setSetting('autonomy.level', nextAutonomy);
+            const toStop: Array<{ readonly session: DriverSession }> = [];
+            for (const [sid, active] of [...activeDriverSessions.entries()]) {
+              if (active.session.driverId !== 'native') {
+                if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+                toStop.push(active);
+              }
+            }
+            sink.commit([{
+              event: {
+                type: 'settings.updated',
+                permissionMode: nextMode,
+                autonomyLevel: nextAutonomy,
+                defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
+                providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+              },
+            }]);
+            for (const active of toStop) {
+              await active.session.stop().catch(() => {});
+            }
+          }
           return report;
         },
       });
@@ -2994,6 +4790,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           },
           sseClients: activeSseClients.size,
           wsOutboxes: activeWsOutboxes.size,
+          wsEventsDropped,
           outboxWorker: engine.getOutboxWorkerStats(),
         }),
       });
@@ -3023,6 +4820,127 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (!nativeDriver) throw new Error('Native driver is not active');
           nativeDriver.contextWindows.setOverride(p.model, p.tokens);
           return { ok: true, resolved: nativeDriver.contextWindows.resolve(p.model) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'session.compact',
+        riskClass: 'write',
+        description: 'Manually compact an idle session transcript and save a pre-compaction snapshot',
+        inputSchema: z.object({
+          sessionId: z.string().min(1),
+          maxChars: z.number().int().min(200).max(500_000).optional(),
+        }),
+        handler: async (p) => {
+          const sess = sink.getSession(p.sessionId);
+          if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+          if (sess.status !== 'idle') {
+            throw new Error(`Cannot compact session "${p.sessionId}" while status is ${sess.status}`);
+          }
+          sink.flushStreamingDeltas();
+          const stored = sink.listMessages(p.sessionId);
+          const cwd = resolveSessionCwd(p.sessionId);
+          if (hooksEngine) {
+            const preRes = await hooksEngine.dispatchAsync('pre-compact', 'manual', {
+              cwd,
+              sessionId: p.sessionId,
+              summary: `Manual compaction requested (${stored.length} messages)`,
+              input: { strategy: 'manual', trigger: 'manual', messageCount: stored.length },
+              eventPath: 'pre:compact:manual',
+            });
+            if (!preRes.allowed) {
+              throw new Error(
+                `Compaction denied by hook${preRes.deniedBy ? ` "${preRes.deniedBy}"` : ''}: ${preRes.reason ?? 'blocked by pre-compact hook'}`,
+              );
+            }
+          }
+          const sourceMsgs = stored.map((m) => ({
+            role: m.role as 'user' | 'assistant' | 'system',
+            content: m.content,
+          }));
+          const maxChars = p.maxChars ?? 16_000;
+          const compacted = compactConversationHistory(sourceMsgs, maxChars);
+          const now = Date.now();
+          let snapshotId: string | undefined;
+          if (compacted.length < sourceMsgs.length) {
+            if (nativeDriver) {
+              const snap = nativeDriver.compactionSnapshots.save({
+                sessionId: p.sessionId,
+                timestamp: now,
+                trigger: 'manual',
+                strategy: 'autocompact',
+                messagesBefore: sourceMsgs.length,
+                messagesAfter: compacted.length,
+                tokensBeforeEstimate: estimateConversationTokens(sourceMsgs),
+                tokensAfterEstimate: estimateConversationTokens(compacted),
+                before: sourceMsgs,
+                lineage: {
+                  originalTask: sourceMsgs.find((m) => m.role === 'user')?.content.slice(0, 200) ?? null,
+                  entries: [],
+                },
+              });
+              snapshotId = snap.snapshotId;
+            }
+            const secretVals = secretValuesProvider();
+            const compactedRecords: MessageRecord[] = compacted.map((m, idx) => ({
+              id: `cmp_${now}_${idx}`,
+              sessionId: p.sessionId,
+              role: m.role === 'assistant' ? 'assistant' : 'user',
+              content: redactLocalText(m.content, secretVals),
+              deliveryState: 'sent',
+              createdAt: now + idx,
+              updatedAt: now + idx,
+            }));
+            const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
+              {
+                sessionId: p.sessionId,
+                event: {
+                  type: 'session.rewound',
+                  sessionId: p.sessionId,
+                  clearAll: true,
+                  removedCount: stored.length,
+                },
+              },
+              ...compactedRecords.map((message) => ({
+                sessionId: p.sessionId,
+                event: { type: 'message.upserted' as const, message },
+              })),
+              {
+                sessionId: p.sessionId,
+                event: {
+                  type: 'session.updated',
+                  session: { ...sess, updatedAt: now },
+                },
+              },
+            ];
+            sink.commit(batch);
+            const active = activeDriverSessions.get(p.sessionId);
+            if (active) {
+              activeDriverSessions.delete(p.sessionId);
+              await active.session.stop().catch(() => {});
+            }
+          }
+          if (hooksEngine) {
+            await hooksEngine.dispatchAsync('post-compact', 'manual', {
+              cwd,
+              sessionId: p.sessionId,
+              summary: `Manual compaction finished (${sourceMsgs.length} -> ${compacted.length} messages)`,
+              input: {
+                strategy: 'manual',
+                trigger: 'manual',
+                messagesBefore: sourceMsgs.length,
+                messagesAfter: compacted.length,
+                ...(snapshotId ? { snapshotId } : {}),
+              },
+              eventPath: 'post:compact:manual',
+            }).catch(() => {});
+          }
+          return {
+            ok: true,
+            messagesBefore: sourceMsgs.length,
+            messagesAfter: compacted.length,
+            compacted: compacted.length < sourceMsgs.length,
+            ...(snapshotId ? { snapshotId } : {}),
+          };
         },
       });
       ctx.registerRpc({
@@ -3059,51 +4977,79 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           }
           const snap = nativeDriver.compactionSnapshots.get(p.snapshotRef, p.sessionId);
           if (!snap) throw new Error(`Compaction snapshot not found: ${p.snapshotRef}`);
-          const active = activeDriverSessions.get(p.sessionId);
-          if (active) {
-            activeDriverSessions.delete(p.sessionId);
-            await active.session.stop().catch(() => {});
-          }
+          sink.flushStreamingDeltas();
+          const prevCount = sink.listMessages(p.sessionId).length;
+          const secretVals = secretValuesProvider();
           const now = Date.now();
           let restoredCount = 0;
-          // Index tool results by toolCallId so assistant toolCalls reconstruct tools_json faithfully (never forging role:'user' rows)
+          // Index tool results by toolCallId so assistant toolCalls reconstruct tools faithfully (never forging role:'user' rows)
           const toolResultsByCallId = new Map<string, string>();
           for (const m of snap.before) {
             if (m.role === 'tool' && m.toolCallId) {
               toolResultsByCallId.set(m.toolCallId, m.content);
             }
           }
-          sink.db.transaction(() => {
-            sink.db.query('DELETE FROM messages WHERE session_id = ?').run(p.sessionId);
-            const insertMsg = sink.db.query(`
-              INSERT INTO messages (id, session_id, turn_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, created_at, updated_at)
-              VALUES (?, ?, NULL, ?, ?, NULL, NULL, 'sent', ?, NULL, ?, ?)
-            `);
-            for (const m of snap.before) {
-              if (m.role === 'system' || m.role === 'tool') continue;
-              const ts = now + restoredCount;
-              const toolsJson = m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0
-                ? JSON.stringify(m.toolCalls.map((tc) => {
-                    const out = toolResultsByCallId.get(tc.id);
-                    return {
-                      callId: tc.id,
-                      toolName: tc.name,
-                      status: 'done' as const,
-                      label: tc.name,
-                      ...(out ? { detail: out.slice(0, 240) } : {}),
-                      startedAt: ts,
-                      finishedAt: ts,
-                    };
-                  }))
-                : null;
-              insertMsg.run(`restored_${snap.snapshotId}_${restoredCount}`, p.sessionId, m.role, m.content, toolsJson, ts, ts);
-              restoredCount += 1;
-            }
-            sink.db.query('UPDATE sessions SET updated_at = ? WHERE id = ?').run(now, p.sessionId);
-          })();
-          const updatedSession = sink.getSession(p.sessionId);
-          if (updatedSession) {
-            sink.commit([{ event: { type: 'session.updated', session: updatedSession } }]);
+          const restoredMessages: MessageRecord[] = [];
+          for (const m of snap.before) {
+            if (m.role === 'system' || m.role === 'tool') continue;
+            const ts = now + restoredCount;
+            const toolsList: ToolActivitySummary[] | undefined = m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0
+              ? m.toolCalls.map((tc) => {
+                  const out = toolResultsByCallId.get(tc.id);
+                  const safeDetail = out !== undefined ? redactLocalText(out, secretVals).slice(0, 240) : undefined;
+                  return {
+                    callId: tc.id,
+                    toolName: tc.name,
+                    status: 'done' as const,
+                    label: redactLocalText(tc.name, secretVals),
+                    ...(safeDetail ? { detail: safeDetail } : {}),
+                    startedAt: ts,
+                    finishedAt: ts,
+                  };
+                })
+              : undefined;
+            restoredMessages.push({
+              id: `restored_${snap.snapshotId}_${restoredCount}`,
+              sessionId: p.sessionId,
+              role: m.role,
+              content: redactLocalText(m.content, secretVals),
+              deliveryState: 'sent',
+              ...(toolsList ? { tools: toolsList } : {}),
+              createdAt: ts,
+              updatedAt: ts,
+            });
+            restoredCount += 1;
+          }
+          const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
+            {
+              sessionId: p.sessionId,
+              event: {
+                type: 'session.rewound',
+                sessionId: p.sessionId,
+                clearAll: true,
+                removedCount: prevCount,
+              },
+            },
+            ...restoredMessages.map((message) => ({
+              sessionId: p.sessionId,
+              event: {
+                type: 'message.upserted' as const,
+                message,
+              },
+            })),
+            {
+              sessionId: p.sessionId,
+              event: {
+                type: 'session.updated',
+                session: { ...sess, updatedAt: now },
+              },
+            },
+          ];
+          sink.commit(batch);
+          const active = activeDriverSessions.get(p.sessionId);
+          if (active) {
+            activeDriverSessions.delete(p.sessionId);
+            await active.session.stop().catch(() => {});
           }
           return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredCount };
         },
@@ -3132,25 +5078,41 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     onChange: () => {
       policy.setJevEvaluator(buildJevEvaluator());
       policy.setTaintPort(currentJudgmentPort);
+      nativeDriver?.providerHealth.clearAll();
     },
   }));
-  await registry.register(createVcsGitModule({
-    rollbackDriverForSession: async (sessionId, turns) => {
-      const ds = activeDriverSessions.get(sessionId);
-      if (!ds?.session.rollback) return false;
-      return ds.session.rollback(turns);
-    },
-  }));
-  await registry.register(createForgeGitHubModule(github));
-  await registry.register(createPtyModule(pty));
+  await registry.register(
+    wrapModuleWithWorkspaceContainment(
+      createVcsGitModule({
+        rollbackDriverForSession: async (sessionId, turns) => {
+          const ds = activeDriverSessions.get(sessionId);
+          if (!ds?.session.rollback) return false;
+          return ds.session.rollback(turns);
+        },
+      }),
+      (method) => method.startsWith('git.'),
+    ),
+  );
+  await registry.register(
+    wrapModuleWithWorkspaceContainment(
+      createForgeGitHubModule(github),
+      (method) => method === 'github.commit' || method === 'github.push',
+    ),
+  );
+  await registry.register(
+    wrapModuleWithWorkspaceContainment(
+      createPtyModule(pty),
+      () => true,
+    ),
+  );
   await registry.register(createPreviewModule(preview));
   await registry.register(createFleetModule(fleet));
 
-  // Auto-load previously enabled opt-in modules
+  // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices)
   for (const modId of getEnabledModules()) {
     const entry = optInMap.get(modId);
     if (entry && !registry.has(modId)) {
-      await registry.register(entry.create());
+      await registry.register(createContainedOptInModule(entry));
     }
   }
 
@@ -3177,7 +5139,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         row.boundary === 'required' || row.boundary === 'host-allowed' ? row.boundary : undefined;
       await connectAndPersistMcpServer({
         id: row.id,
-        transport: row.transport === 'http' ? 'http' : 'stdio',
+        transport: row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio',
         command: row.command_json ? (JSON.parse(row.command_json) as string[]) : undefined,
         url: row.url ?? undefined,
         headers: encHeaders ? (JSON.parse(encHeaders) as Record<string, string>) : undefined,
@@ -3197,7 +5159,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const hub = new KernelWsHub(sink, registry);
   hubRef = hub;
   hubCleanupRef = hub;
-  unsubRuntimeCleanupRef = unsubRuntimeEvents;
 
   const tokenBuf = Buffer.from(token, 'utf8');
   const resolveTokenPrincipal = (candidate: string | null): AuthPrincipal | null => {
@@ -3225,18 +5186,72 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     return null;
   };
 
-  const resolveRequestPrincipal = (req: Request, allowQueryToken: boolean): AuthPrincipal | null => {
-    const auth = req.headers.get('authorization');
-    if (auth?.startsWith('Bearer ')) {
-      const p = resolveTokenPrincipal(auth.slice(7));
-      if (p) return p;
+  const sweepExpiredBrowserSessions = (): void => {
+    if (daemonStopped) return;
+    const now = clockNow();
+    for (const [cookieId, entry] of [...browserSessions.entries()]) {
+      if (now > entry.expiresAt || !resolveTokenPrincipal(entry.rawToken)) {
+        browserSessions.delete(cookieId);
+        revokeCookieConnections(cookieId);
+      }
     }
-    if (allowQueryToken) {
-      const url = new URL(req.url);
-      return resolveTokenPrincipal(url.searchParams.get('token'));
+    for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
+      if (now > ticketVal.expiresAt) {
+        wsTickets.delete(ticketKey);
+      }
+    }
+  };
+  const browserSessionSweepIntervalMs = options.browserSessionSweepIntervalMs ?? 60_000;
+  const browserSessionSweepTimer = setInterval(sweepExpiredBrowserSessions, browserSessionSweepIntervalMs);
+  (browserSessionSweepTimer as unknown as { unref?: () => void }).unref?.();
+  browserSessionSweepCleanupRef = browserSessionSweepTimer;
+
+  const readCookieValue = (req: Request, name: string): string | null => {
+    const raw = req.headers.get('cookie');
+    if (!raw) return null;
+    for (const part of raw.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      if (part.slice(0, idx).trim() === name) {
+        return part.slice(idx + 1).trim();
+      }
     }
     return null;
   };
+
+  const resolveRequestAuth = (
+    req: Request,
+  ): { readonly principal: AuthPrincipal; readonly viaCookie: boolean; readonly rawToken: string; readonly cookieId?: string | undefined } | null => {
+    const auth = req.headers.get('authorization');
+    if (auth?.startsWith('Bearer ')) {
+      const rawToken = auth.slice(7);
+      const p = resolveTokenPrincipal(rawToken);
+      if (p) return { principal: p, viaCookie: false, rawToken };
+    }
+    const cookieId = readCookieValue(req, 'gv_session');
+    if (cookieId) {
+      const entry = browserSessions.get(cookieId);
+      if (entry) {
+        if (clockNow() > entry.expiresAt) {
+          browserSessions.delete(cookieId);
+          revokeCookieConnections(cookieId);
+          return null;
+        }
+        // Re-validate the underlying credential LIVE so revoked devices & disabled modules lose access immediately
+        const livePrincipal = resolveTokenPrincipal(entry.rawToken);
+        if (!livePrincipal) {
+          browserSessions.delete(cookieId);
+          revokeCookieConnections(cookieId);
+          return null;
+        }
+        return { principal: livePrincipal, viaCookie: true, rawToken: entry.rawToken, cookieId };
+      }
+    }
+    return null;
+  };
+
+  const resolveRequestPrincipal = (req: Request, _allowQueryToken = false): AuthPrincipal | null =>
+    resolveRequestAuth(req)?.principal ?? null;
 
   // Universal HTTP MCP endpoint (Streamable HTTP `/mcp`, `/api/mcp` + Legacy HTTP+SSE `/mcp/sse`, `/mcp/messages`)
   // Strictly owner-only: paired devices and peer links must use scoped `/api/rpc` & `/ws` subject to `peerCeiling`.
@@ -3245,6 +5260,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     tools,
     workspaceRoot: process.cwd(),
     secretValuesProvider,
+    exposure,
+    taintLedger: policy.taintLedger,
+    get judgmentPort(): JudgmentPort | undefined {
+      return currentJudgmentPort;
+    },
     resolveOwnerKey: (req) => {
       const principal = resolveRequestPrincipal(req, false);
       if (!principal || principal.kind !== 'owner') return undefined;
@@ -3263,9 +5283,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const v = argsRec[k];
         if (typeof v === 'string' && v.trim()) targetPaths.push(v);
       }
+      const sid = req.sessionId ?? 'daemon-http-mcp';
       const mode = sink.getSetting<PermissionMode>('permissions.mode', 'ask');
       const dec = await policy.evaluate({
-        sessionId: 'daemon-http-mcp',
+        sessionId: sid,
         workspaceRoot: process.cwd(),
         toolName: req.toolName,
         riskClass,
@@ -3278,10 +5299,40 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       });
       return { allowed: dec.action === 'allow', reason: dec.reason };
     },
+    onToolResult: ({ toolName, args, result, workspaceRoot: wsRoot }) => {
+      if (!result.ok) return;
+      if (toolName === 'write' || toolName === 'edit' || toolName === 'multi_edit' || toolName === 'undo_edit') {
+        const reindexInput = toolName === 'undo_edit' && result.summary ? { path: result.summary } : args;
+        codeIndexSchedulers.get(resolve(wsRoot))?.notifyToolWrite(reindexInput);
+        const argPath = args && typeof args === 'object' && !Array.isArray(args)
+          && typeof (args as Record<string, unknown>)['path'] === 'string'
+          ? (args as Record<string, unknown>)['path'] as string
+          : undefined;
+        const writtenRel = toolName === 'undo_edit' ? (result.summary ?? argPath) : (argPath ?? result.summary);
+        if (writtenRel) watchersRegistry?.noteOwnWrite(resolve(wsRoot, writtenRel));
+      }
+    },
   });
+  universalHttpMcpCleanupRef = universalHttpMcp;
 
-  // Sliding-window failed-attempt rate limiter for POST /api/pair/redeem (10 failures / 60s per client)
+  // Sliding-window failed-attempt rate limiter for POST /api/pair/redeem (10 failures / 60s per client, bounded to 10k IPs)
   const pairFailTimestamps = new Map<string, number[]>();
+  const MAX_PAIR_TRACKED_IPS = 10_000;
+  const recordPairFailure = (clientKey: string, nowMs: number): void => {
+    if (pairFailTimestamps.size >= MAX_PAIR_TRACKED_IPS && !pairFailTimestamps.has(clientKey)) {
+      for (const [k, list] of pairFailTimestamps.entries()) {
+        if (list.every((ts) => nowMs - ts >= 60_000)) pairFailTimestamps.delete(k);
+        if (pairFailTimestamps.size < MAX_PAIR_TRACKED_IPS) break;
+      }
+      if (pairFailTimestamps.size >= MAX_PAIR_TRACKED_IPS) {
+        const oldestKey = pairFailTimestamps.keys().next().value;
+        if (oldestKey !== undefined) pairFailTimestamps.delete(oldestKey);
+      }
+    }
+    const latestFails = (pairFailTimestamps.get(clientKey) ?? []).filter((ts) => nowMs - ts < 60_000);
+    latestFails.push(nowMs);
+    pairFailTimestamps.set(clientKey, latestFails);
+  };
   const PairRedeemSchema = z.object({
     code: z.string().trim().min(4).max(128),
     deviceName: z.string().trim().min(1).max(120),
@@ -3294,90 +5345,309 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     port: requestedPort,
     maxRequestBodySize: MAX_RPC_BODY_BYTES,
     fetch(req, srv) {
-      const url = new URL(req.url);
-      if (url.pathname === '/health') {
-        return Response.json({ ok: true, version: '4.0.0-alpha.1', cursor: sink.getCurrentSeq() });
+      if (daemonStopped) {
+        return new Response('Service Unavailable', { status: 503 });
       }
+      const url = new URL(req.url);
       const allowedRemoteOrigins = sink.getSetting<unknown>('remote.allowedOrigins', []);
       const remoteOriginList = Array.isArray(allowedRemoteOrigins)
         ? allowedRemoteOrigins.filter((o): o is string => typeof o === 'string')
         : [];
-      const trustProxy = sink.getSetting<boolean>('remote.trustProxy', false);
+      const trustProxy = sink.getSetting<unknown>('remote.trustProxy', false) === true;
+      const isHttpsRequest = url.protocol === 'https:' || (trustProxy && req.headers.get('x-forwarded-proto')?.trim().toLowerCase() === 'https');
       const originCheckOpts = {
-        trustProxy,
-        forwardedHost: req.headers.get('x-forwarded-host') ?? req.headers.get('host'),
+        boundPort: srv.port ?? requestedPort,
+        boundHost: host,
         allowedRemoteOrigins: remoteOriginList,
       };
+      const reqOrigin = req.headers.get('origin')?.trim() || null;
+      const allowedCorsOrigin = reqOrigin && isAllowedWsOrigin(reqOrigin, { ...originCheckOpts, requireOrigin: true })
+        ? reqOrigin
+        : null;
+      const withCors = (resp: Response): Response => {
+        if (!allowedCorsOrigin) return resp;
+        resp.headers.set('Access-Control-Allow-Origin', allowedCorsOrigin);
+        resp.headers.set('Access-Control-Allow-Credentials', 'true');
+        resp.headers.append('Vary', 'Origin');
+        return resp;
+      };
+      if (req.method === 'OPTIONS' && (url.pathname === '/health' || url.pathname.startsWith('/api/'))) {
+        if (!allowedCorsOrigin) {
+          return new Response('Forbidden Origin', { status: 403 });
+        }
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': allowedCorsOrigin,
+            'Access-Control-Allow-Credentials': 'true',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Idempotency-Key, Last-Event-ID',
+            'Access-Control-Max-Age': '600',
+            Vary: 'Origin',
+          },
+        });
+      }
+      if (url.pathname === '/health') {
+        return withCors(Response.json({ ok: true, version: DAEMON_VERSION, cursor: sink.getCurrentSeq() }));
+      }
+      const isAllowedForRequest = (authViaCookie: boolean, allowSameOriginGet = false): boolean => {
+        const origin = req.headers.get('origin');
+        if (!authViaCookie) {
+          return isAllowedWsOrigin(origin, { ...originCheckOpts, requireOrigin: false });
+        }
+        if (origin) {
+          return isAllowedWsOrigin(origin, { ...originCheckOpts, requireOrigin: true });
+        }
+        if (!allowSameOriginGet) {
+          return false;
+        }
+        // Same-origin GET EventSource may omit Origin; require safe Sec-Fetch-Site and/or allowed Referer
+        const fetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
+        if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+          return false;
+        }
+        const referer = req.headers.get('referer');
+        if (referer) {
+          try {
+            return isAllowedWsOrigin(new URL(referer).origin, { ...originCheckOpts, requireOrigin: true });
+          } catch {
+            return false;
+          }
+        }
+        return fetchSite === 'same-origin' || fetchSite === 'none';
+      };
+      if (url.pathname === '/api/ws-ticket' && req.method === 'POST') {
+        const authRes = resolveRequestAuth(req);
+        if (!authRes) return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+        if (!isAllowedForRequest(authRes.viaCookie)) {
+          return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+        }
+        const nowMs = clockNow();
+        const principalKey = toPrincipalKey(authRes.principal);
+        if (!makeRoomForSessionEntry(wsTickets, principalKey, MAX_WS_TICKETS, MAX_WS_TICKETS_PER_DEVICE, nowMs)) {
+          return withCors(
+            Response.json(
+              { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
+              { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+            ),
+          );
+        }
+        const ticket = randomBytes(24).toString('base64url');
+        const expiresAt = nowMs + WS_TICKET_TTL_MS;
+        wsTickets.set(ticket, {
+          rawToken: authRes.rawToken,
+          origin: reqOrigin,
+          expiresAt,
+          principalKey,
+          ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
+        });
+        return withCors(
+          Response.json(
+            { ok: true, ticket, expiresAt },
+            { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+          ),
+        );
+      }
+      if (url.pathname === '/api/logout' && req.method === 'POST') {
+        const authRes = resolveRequestAuth(req);
+        const cookieId = readCookieValue(req, 'gv_session');
+        if (!isAllowedForRequest(Boolean(cookieId))) {
+          return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+        }
+        if (cookieId) {
+          browserSessions.delete(cookieId);
+          revokeCookieConnections(cookieId);
+        }
+        if (!authRes && !cookieId) {
+          return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+        }
+        const secureAttr = isHttpsRequest ? '; Secure' : '';
+        return withCors(
+          Response.json(
+            { ok: true },
+            {
+              status: 200,
+              headers: {
+                'cache-control': 'no-store',
+                'set-cookie': `gv_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`,
+                ...securityHeaders(),
+              },
+            },
+          ),
+        );
+      }
+      if (url.pathname === '/api/browser-session' && req.method === 'POST') {
+        const authRes = resolveRequestAuth(req);
+        if (!authRes) return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+        if (!isAllowedForRequest(authRes.viaCookie)) {
+          return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+        }
+        const { principal, rawToken } = authRes;
+        const nowMs = clockNow();
+        const principalKey = toPrincipalKey(principal);
+        if (
+          !makeRoomForSessionEntry(
+            browserSessions,
+            principalKey,
+            MAX_BROWSER_SESSIONS,
+            MAX_BROWSER_SESSIONS_PER_DEVICE,
+            nowMs,
+            revokeCookieConnections,
+          )
+        ) {
+          return withCors(
+            Response.json(
+              { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
+              { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+            ),
+          );
+        }
+        const sessionCookie = randomBytes(24).toString('base64url');
+        browserSessions.set(sessionCookie, {
+          rawToken,
+          principalKey,
+          ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
+          expiresAt: nowMs + BROWSER_SESSION_TTL_MS,
+        });
+        const secureAttr = isHttpsRequest ? '; Secure' : '';
+        return withCors(
+          Response.json(
+            { ok: true, principalKind: principal.kind, expiresAt: nowMs + BROWSER_SESSION_TTL_MS },
+            {
+              status: 200,
+              headers: {
+                'cache-control': 'no-store',
+                'set-cookie': `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(BROWSER_SESSION_TTL_MS / 1000)}${secureAttr}`,
+                ...securityHeaders(),
+              },
+            },
+          ),
+        );
+      }
       if (url.pathname === '/api/pair/redeem' && req.method === 'POST') {
         if (!remoteAccessService) {
-          return Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 });
+          return withCors(Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 }));
         }
         if (!isAllowedWsOrigin(req.headers.get('origin'), originCheckOpts)) {
-          return Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 });
+          return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
         }
         const ct = (req.headers.get('content-type') ?? '').toLowerCase();
         if (!ct.startsWith('application/json')) {
-          return Response.json({ ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' }, { status: 415 });
+          return withCors(Response.json({ ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' }, { status: 415 }));
         }
-        const clientIp = srv.requestIP(req)?.address ?? 'unknown';
+        const rawIp = srv.requestIP(req)?.address ?? 'unknown';
+        // When behind a trusted reverse proxy, use the RIGHTMOST X-Forwarded-For entry (appended by the proxy, not spoofable by the client)
+        const xffParts = trustProxy
+          ? (req.headers.get('x-forwarded-for') ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+        const forwardedFor = xffParts.length > 0 ? xffParts[xffParts.length - 1] : undefined;
+        const clientIp = forwardedFor || rawIp;
         const nowMs = Date.now();
         const initialFails = (pairFailTimestamps.get(clientIp) ?? []).filter((ts) => nowMs - ts < 60_000);
         if (initialFails.length >= 10) {
-          return Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 });
+          return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
         }
         return req.text().then((rawText) => {
+          if (daemonStopped) {
+            return withCors(new Response('Service Unavailable', { status: 503 }));
+          }
           if (!remoteAccessService) {
-            return Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 });
+            return withCors(Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 }));
           }
           if (Buffer.byteLength(rawText, 'utf8') > 16 * 1024) {
-            return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 });
+            recordPairFailure(clientIp, Date.now());
+            return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
           }
           let parsedJson: unknown;
           try {
             parsedJson = JSON.parse(rawText);
           } catch {
-            return Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 });
+            recordPairFailure(clientIp, Date.now());
+            return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
           }
           const validated = PairRedeemSchema.safeParse(parsedJson);
           if (!validated.success) {
-            return Response.json({ ok: false, code: 'INVALID_PARAMS', message: validated.error.issues.map((i) => i.message).join('; ') }, { status: 400 });
+            recordPairFailure(clientIp, Date.now());
+            return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: validated.error.issues.map((i) => i.message).join('; ') }, { status: 400 }));
           }
           const checkNow = Date.now();
           const currentFails = (pairFailTimestamps.get(clientIp) ?? []).filter((ts) => checkNow - ts < 60_000);
           if (currentFails.length >= 10) {
             pairFailTimestamps.set(clientIp, currentFails);
-            return Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 });
+            return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
           }
           try {
             const redeemed = remoteAccessService.redeemPairingCode(validated.data);
             pairFailTimestamps.delete(clientIp);
-            return Response.json({ ok: true, ...redeemed }, { status: 200 });
+            return withCors(Response.json({ ok: true, ...redeemed }, { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } }));
           } catch (err) {
-            const failNow = Date.now();
-            const latestFails = (pairFailTimestamps.get(clientIp) ?? []).filter((ts) => failNow - ts < 60_000);
-            latestFails.push(failNow);
-            pairFailTimestamps.set(clientIp, latestFails);
-            return Response.json({ ok: false, code: 'PAIRING_FAILED', message: err instanceof Error ? err.message : String(err) }, { status: 401 });
+            recordPairFailure(clientIp, Date.now());
+            return withCors(Response.json({ ok: false, code: 'PAIRING_FAILED', message: err instanceof Error ? err.message : String(err) }, { status: 401 }));
           }
         });
       }
+      const classifyRequestTransport = (authRes: { readonly principal: AuthPrincipal; readonly viaCookie: boolean }): RequestTransportKind => {
+        if (authRes.principal.kind === 'device') return 'paired-channel';
+        const rawAddr = srv.requestIP(req)?.address ?? '';
+        const hasForwardingHeader = FORWARDING_HEADERS.some((h) => req.headers.has(h));
+        const hostHeader = req.headers.get('host');
+        const isLoopbackHost = hostHeader === null ? true : isLoopbackHostName(parseHostHeaderHostname(hostHeader));
+        const isDirectLoopback = isLoopbackAddress(rawAddr) && !hasForwardingHeader && isLoopbackHost;
+        if (!isDirectLoopback && !isHttpsRequest) return 'remote-unpaired';
+        return authRes.viaCookie || Boolean(req.headers.get('origin')) ? 'local-webui' : 'local-cli';
+      };
       if (url.pathname === '/ws') {
-        if (!isAllowedWsOrigin(req.headers.get('origin'), originCheckOpts)) {
+        let authRes = resolveRequestAuth(req);
+        const protoHeader = req.headers.get('sec-websocket-protocol') ?? '';
+        const protos = protoHeader.split(',').map((s) => s.trim()).filter(Boolean);
+        const ticketProto = protos.find((p) => p.startsWith('gv-ticket.'));
+        let ticketEntry: { readonly rawToken: string; readonly expiresAt: number; readonly origin: string | null; readonly cookieId?: string | undefined } | undefined;
+        if (ticketProto) {
+          const ticketVal = ticketProto.slice('gv-ticket.'.length);
+          ticketEntry = wsTickets.get(ticketVal);
+          wsTickets.delete(ticketVal); // Strictly single-use even when cookie/Bearer auth is also present
+        }
+        if (!authRes && ticketEntry && ticketEntry.expiresAt > clockNow() && ticketEntry.origin === reqOrigin) {
+          const cookieStillValid = !ticketEntry.cookieId
+            || (() => {
+              const s = browserSessions.get(ticketEntry.cookieId);
+              return Boolean(s && clockNow() <= s.expiresAt);
+            })();
+          const p = cookieStillValid ? resolveTokenPrincipal(ticketEntry.rawToken) : null;
+          if (p) {
+            authRes = {
+              principal: p,
+              viaCookie: Boolean(ticketEntry.cookieId),
+              rawToken: ticketEntry.rawToken,
+              ...(ticketEntry.cookieId ? { cookieId: ticketEntry.cookieId } : {}),
+            };
+          }
+        }
+        if (!authRes) return new Response('Unauthorized', { status: 401 });
+        if (!isAllowedForRequest(authRes.viaCookie)) {
           return new Response('Forbidden Origin', { status: 403 });
         }
-        const principal = resolveRequestPrincipal(req, true);
-        if (!principal) return new Response('Unauthorized', { status: 401 });
-        const upgraded = srv.upgrade(req, { data: { principal } });
+        const negotiatedSubprotocol = protos.includes('goodvibes-v4') ? 'goodvibes-v4' : undefined;
+        const upgraded = srv.upgrade(req, {
+          ...(negotiatedSubprotocol ? { headers: { 'Sec-WebSocket-Protocol': negotiatedSubprotocol } } : {}),
+          data: {
+            principal: authRes.principal,
+            rawToken: authRes.rawToken,
+            ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
+            transport: classifyRequestTransport(authRes),
+          },
+        });
         return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
       }
       if (url.pathname === '/api/events' && req.method === 'GET') {
-        if (!isAllowedWsOrigin(req.headers.get('origin'), originCheckOpts)) {
-          return new Response('Forbidden Origin', { status: 403 });
+        const authRes = resolveRequestAuth(req);
+        if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+        if (!isAllowedForRequest(authRes.viaCookie, true)) {
+          return withCors(new Response('Forbidden Origin', { status: 403 }));
         }
-        const principal = resolveRequestPrincipal(req, false);
-        if (!principal) return new Response('Unauthorized', { status: 401 });
+        const principal = authRes.principal;
         const denied = authorizePrincipalRpc(principal, 'shell.snapshot', 'read');
-        if (denied) return new Response(denied, { status: 403 });
+        if (denied) return withCors(new Response(denied, { status: 403 }));
 
         const sessionFilter = url.searchParams.get('sessionId')?.trim() || undefined;
         const rawDomains = url.searchParams.get('domains')?.trim();
@@ -3389,17 +5659,29 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             if (!candidate) continue;
             const checked = EventDomainSchema.safeParse(candidate);
             if (!checked.success) {
-              return Response.json(
-                { ok: false, code: 'INVALID_PARAMS', message: `Unknown event domain: "${candidate}"` },
-                { status: 400 },
+              return withCors(
+                Response.json(
+                  { ok: false, code: 'INVALID_PARAMS', message: `Unknown event domain: "${candidate}"` },
+                  { status: 400 },
+                ),
               );
             }
             parsedDomains.push(checked.data);
           }
           if (parsedDomains.length > 0) domainFilter = new Set<EventDomain>(parsedDomains);
-        } else if (sessionFilter) {
-          // Render-grade session streams default to RENDER_GRADE_SESSION_DOMAINS (including `tools`)
-          domainFilter = new Set<EventDomain>(RENDER_GRADE_SESSION_DOMAINS);
+        }
+        const isPeerSse = isPeerPrincipal(principal);
+        if (isPeerSse && domainFilter) {
+          for (const d of domainFilter) {
+            if (PEER_DENIED_EVENT_DOMAINS.has(d)) {
+              return withCors(
+                Response.json(
+                  { ok: false, code: 'FORBIDDEN', message: `Peer links cannot subscribe to restricted event domain "${d}"` },
+                  { status: 403 },
+                ),
+              );
+            }
+          }
         }
 
         const lastEventHeader = req.headers.get('last-event-id');
@@ -3413,6 +5695,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             let closed = false;
             const enqueueText = (text: string): void => {
               if (closed) return;
+              // Drop stalled SSE clients once byte-bounded ReadableStream queue fills past 4 MiB HWM
+              if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+                cleanup();
+                try { controller.close(); } catch { /* already closed */ }
+                return;
+              }
               try {
                 controller.enqueue(encoder.encode(text));
               } catch {
@@ -3420,6 +5708,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               }
             };
             const sendEvent = (env: EventEnvelope): boolean => {
+              if (!isCookieSessionAlive(authRes.cookieId)) {
+                clientHandle.close();
+                return false;
+              }
+              if (isPeerSse && PEER_DENIED_EVENT_DOMAINS.has(getEventDomain(env.event))) return false;
               if (sessionFilter && env.sessionId && env.sessionId !== sessionFilter) return false;
               if (domainFilter && !domainFilter.has(getEventDomain(env.event))) return false;
               const idLine = env.seq > 0 ? `id: ${env.seq}\n` : '';
@@ -3429,6 +5722,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
             const clientHandle = {
               ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
+              ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
               close: () => {
                 if (closed) return;
                 cleanup();
@@ -3463,14 +5757,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             activeSseClients.add(clientHandle);
             req.signal.addEventListener('abort', onAbort, { once: true });
 
+            if (!isCookieSessionAlive(authRes.cookieId)) {
+              clientHandle.close();
+              return;
+            }
+
             if (sinceSeq <= 0) {
-              const snap = sink.getShellSnapshot();
+              const snap = sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), principal);
               enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${JSON.stringify(snap)}\n\n`);
             } else {
               const replay = sink.readEventsSince(sinceSeq, sessionFilter);
               if (replay.gap) {
                 enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: sinceSeq + 1, currentSeq: sink.getCurrentSeq() })}\n\n`);
-                const snap = sink.getShellSnapshot();
+                const snap = sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), principal);
                 enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${JSON.stringify(snap)}\n\n`);
               } else {
                 let wroteAny = false;
@@ -3488,6 +5787,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             unsubDurable = sink.subscribe((env) => { sendEvent(env); });
             unsubLive = sink.subscribeLiveDelta((env) => { sendEvent(env); });
             keepAlive = setInterval(() => {
+              if (authRes.cookieId) {
+                const entry = browserSessions.get(authRes.cookieId);
+                if (!entry || clockNow() > entry.expiresAt || !resolveTokenPrincipal(entry.rawToken)) {
+                  if (entry) browserSessions.delete(authRes.cookieId);
+                  revokeCookieConnections(authRes.cookieId);
+                  clientHandle.close();
+                  return;
+                }
+              } else if (!resolveTokenPrincipal(authRes.rawToken)) {
+                clientHandle.close();
+                return;
+              }
               enqueueText(': keepalive\n\n');
             }, 20_000);
             (keepAlive as unknown as { unref?: () => void }).unref?.();
@@ -3495,18 +5806,20 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           cancel() {
             cleanup();
           },
-        });
+        }, new ByteLengthQueuingStrategy({ highWaterMark: 4 * 1024 * 1024 }));
 
-        return new Response(stream, {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache, no-transform',
-            Connection: 'keep-alive',
-            'X-Accel-Buffering': 'no',
-            ...securityHeaders(),
-          },
-        });
+        return withCors(
+          new Response(stream, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache, no-transform',
+              Connection: 'keep-alive',
+              'X-Accel-Buffering': 'no',
+              ...securityHeaders(),
+            },
+          }),
+        );
       }
       if (
         url.pathname === '/mcp'
@@ -3516,58 +5829,85 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         || url.pathname === '/api/mcp/sse'
         || url.pathname === '/api/mcp/messages'
       ) {
-        const principal = resolveRequestPrincipal(req, false);
-        if (!principal) return new Response('Unauthorized', { status: 401 });
+        const authRes = resolveRequestAuth(req);
+        if (!authRes) return new Response('Unauthorized', { status: 401 });
+        if (!isAllowedForRequest(authRes.viaCookie)) {
+          return new Response('Forbidden Origin', { status: 403 });
+        }
+        const principal = authRes.principal;
         if (principal.kind !== 'owner') {
           return new Response('Forbidden: MCP operator endpoint requires owner authentication', { status: 403 });
         }
-        return requestPrincipalStorage.run(principal, () => universalHttpMcp.handle(req));
+        return requestPrincipalStorage.run(principal, () =>
+          requestTransportStorage.run('remote-unpaired', () => universalHttpMcp.handle(req)),
+        );
       }
       if (url.pathname === '/api/rpc' && req.method === 'POST') {
-        const principal = resolveRequestPrincipal(req, false);
-        if (!principal) return new Response('Unauthorized', { status: 401 });
+        const authRes = resolveRequestAuth(req);
+        if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+        if (!isAllowedForRequest(authRes.viaCookie)) {
+          return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+        }
+        const principal = authRes.principal;
         const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
         if (Number.isFinite(cl) && cl > MAX_RPC_BODY_BYTES) {
-          return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 });
+          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
         }
         const headerIdempotencyKey = req.headers.get('x-idempotency-key') ?? undefined;
         return req.text().then(async (rawText) => {
+          if (daemonStopped) {
+            return withCors(new Response('Service Unavailable', { status: 503 }));
+          }
           if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
-            return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 });
+            return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
           }
           let parsed: unknown;
           try {
             parsed = JSON.parse(rawText);
           } catch {
-            return Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 });
+            return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
           }
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'RPC payload must be a JSON object' }, { status: 400 });
+            return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'RPC payload must be a JSON object' }, { status: 400 }));
           }
           const rec = parsed as Record<string, unknown>;
           const methodName = rec['method'];
           if (typeof methodName !== 'string' || methodName.length === 0) {
-            return Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'method must be a non-empty string' }, { status: 400 });
+            return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'method must be a non-empty string' }, { status: 400 }));
           }
           if (rec['idempotencyKey'] !== undefined && typeof rec['idempotencyKey'] !== 'string') {
-            return Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'idempotencyKey must be a string' }, { status: 400 });
+            return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'idempotencyKey must be a string' }, { status: 400 }));
           }
           const idempotencyKey = (rec['idempotencyKey'] as string | undefined) ?? headerIdempotencyKey;
+          const reqTransport = classifyRequestTransport(authRes);
           const res = await requestPrincipalStorage.run(principal, () =>
-            registry.invoke(
-              methodName,
-              rec['params'],
-              idempotencyKey,
-              (method, riskClass) => authorizePrincipalRpc(principal, method, riskClass),
+            requestTransportStorage.run(reqTransport, () =>
+              registry.invoke(
+                methodName,
+                rec['params'],
+                idempotencyKey,
+                (method, riskClass) => authorizePrincipalRpc(principal, method, riskClass),
+                principal.kind === 'device' ? `device:${principal.deviceId}` : 'owner',
+              ),
             ),
           );
-          return Response.json(res, { status: res.ok ? 200 : res.status });
+          return withCors(Response.json(res, { status: res.ok ? 200 : res.status }));
         });
+      }
+      // Never swallow unknown `/api/*` or `/mcp*` routes with SPA HTML fallback
+      if (url.pathname.startsWith('/api/') || url.pathname === '/api' || url.pathname.startsWith('/mcp')) {
+        return withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Unknown API route: ${url.pathname}` }, { status: 404 }));
       }
       // Serve built WebUI static assets if configured (strict realpath containment)
       if (options.webDistDir && existsSync(options.webDistDir)) {
+        let decodedPath: string;
+        try {
+          decodedPath = decodeURIComponent(url.pathname);
+        } catch {
+          return new Response('Bad Request', { status: 400 });
+        }
         const distRoot = realpathSync(resolve(options.webDistDir));
-        const rel = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
+        const rel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
         const candidate = resolve(distRoot, rel);
         if (
           (candidate === distRoot || candidate.startsWith(`${distRoot}${sep}`))
@@ -3578,18 +5918,47 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             realCandidate.startsWith(`${distRoot}${sep}`)
             && statSync(realCandidate).isFile()
           ) {
-            return new Response(Bun.file(realCandidate), { headers: securityHeaders() });
+            const noCacheShell = rel === 'sw.js' || rel === 'index.html';
+            return new Response(Bun.file(realCandidate), {
+              headers: {
+                ...securityHeaders(),
+                ...(noCacheShell ? { 'cache-control': 'no-cache' } : {}),
+              },
+            });
           }
         }
         const fallback = join(distRoot, 'index.html');
-        if (existsSync(fallback)) return new Response(Bun.file(fallback), { headers: securityHeaders() });
+        if (existsSync(fallback)) {
+          return new Response(Bun.file(fallback), {
+            headers: {
+              ...securityHeaders(),
+              'cache-control': 'no-cache',
+            },
+          });
+        }
       }
       return new Response('Not Found', { status: 404 });
     },
     websocket: {
       maxPayloadLength: 32 * 1024 * 1024,
       open(ws) {
-        const principal = ws.data.principal ?? { kind: 'owner' as const };
+        if (daemonStopped) {
+          try { ws.close(1001, 'Daemon shutting down'); } catch { /* already closed */ }
+          return;
+        }
+        const principal = ws.data.principal;
+        if (!principal) {
+          try { ws.close(4001, 'Unauthorized'); } catch { /* already closed */ }
+          return;
+        }
+        const closeSocket = (code: number, reason: string): void => {
+          try { ws.close(code, reason); } catch { /* already closed */ }
+        };
+        ws.data.closeSocket = closeSocket;
+        if (!isCookieSessionAlive(ws.data.cookieId)) {
+          closeSocket(4001, 'Session expired or logged out');
+          return;
+        }
         const outbox = new WebSocketOutbox({
           send: (chunk) => ws.send(chunk),
           close: (code, reason) => {
@@ -3602,33 +5971,106 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           get readyState() {
             return ws.readyState;
           },
+        }, undefined, (count) => {
+          wsEventsDropped += count;
         });
         ws.data.outbox = outbox;
         activeWsOutboxes.add(outbox);
+        if (ws.data.cookieId) {
+          let set = activeCookieWsClosers.get(ws.data.cookieId);
+          if (!set) {
+            set = new Set<() => void>();
+            activeCookieWsClosers.set(ws.data.cookieId, set);
+          }
+          const cookieCloser = (): void => closeSocket(4001, 'Session logged out');
+          ws.data.cookieCloser = cookieCloser;
+          set.add(cookieCloser);
+        }
+        const peerWs = isPeerPrincipal(principal);
         ws.data.handlers = hub.attach({
           send: (frame) => {
+            if (!isCookieSessionAlive(ws.data.cookieId)) return;
+            if (isPeerPrincipal(ws.data.principal)) {
+              if (frame.kind === 'event' && PEER_DENIED_EVENT_DOMAINS.has(getEventDomain(frame.envelope.event))) {
+                return;
+              }
+              if (frame.kind === 'snapshot') {
+                outbox.send(JSON.stringify({
+                  ...frame,
+                  snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, ws.data.principal),
+                }));
+                return;
+              }
+            }
             outbox.send(JSON.stringify(frame));
           },
-          sendRaw: (serialized) => {
-            outbox.send(serialized);
-          },
+          ...(!peerWs
+            ? {
+                sendRaw: (serialized: string) => {
+                  if (!isCookieSessionAlive(ws.data.cookieId)) return;
+                  outbox.send(serialized);
+                },
+              }
+            : {}),
           close: () => {
-            try { ws.close(4003, 'Device revoked'); } catch { /* already closed */ }
+            closeSocket(4003, 'Device revoked');
           },
           ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
-          authorize: (method, riskClass) => authorizePrincipalRpc(principal, method, riskClass),
+          authorize: (method, riskClass) => {
+            const live = ws.data.principal;
+            if (!live) return 'Unauthorized';
+            return authorizePrincipalRpc(live, method, riskClass);
+          },
+          authorizeSubscribe: (domains) => {
+            const live = ws.data.principal;
+            if (!live) return 'Unauthorized';
+            if (isPeerPrincipal(live) && domains?.some((d) => PEER_DENIED_EVENT_DOMAINS.has(d))) {
+              return 'Peer links cannot subscribe to restricted event domains';
+            }
+            return null;
+          },
         });
       },
       message(ws, message) {
+        if (daemonStopped) {
+          try { ws.close(1001, 'Daemon shutting down'); } catch { /* already closed */ }
+          return;
+        }
+        // Re-validate cookie session & live token principal on EVERY incoming WS message so
+        // logout, device revocation, expiry, and live permissions.mode peer-ceiling tightening take effect immediately!
+        if (!isCookieSessionAlive(ws.data.cookieId)) {
+          try { ws.close(4001, 'Session expired or logged out'); } catch { /* already closed */ }
+          return;
+        }
+        const livePrincipal = ws.data.rawToken ? resolveTokenPrincipal(ws.data.rawToken) : ws.data.principal;
+        if (!livePrincipal) {
+          try { ws.close(4001, 'Unauthorized'); } catch { /* already closed */ }
+          return;
+        }
+        ws.data.principal = livePrincipal;
+        const transport: RequestTransportKind = livePrincipal.kind === 'device'
+          ? 'paired-channel'
+          : (ws.data.transport ?? 'remote-unpaired');
         const raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
-        const principal = ws.data.principal ?? { kind: 'owner' as const };
-        void requestPrincipalStorage.run(principal, () => ws.data.handlers?.onMessage(raw));
+        void requestPrincipalStorage.run(livePrincipal, () =>
+          requestTransportStorage.run(transport, () => ws.data.handlers?.onMessage(raw)),
+        );
       },
       drain(ws) {
         ws.data.outbox?.notifyDrain();
       },
       close(ws) {
         ws.data.handlers?.onClose();
+        if (ws.data.cookieId) {
+          const set = activeCookieWsClosers.get(ws.data.cookieId);
+          if (set) {
+            if (ws.data.cookieCloser) {
+              set.delete(ws.data.cookieCloser);
+              ws.data.cookieCloser = undefined;
+            }
+            if (set.size === 0) activeCookieWsClosers.delete(ws.data.cookieId);
+          }
+        }
         if (ws.data.outbox) {
           activeWsOutboxes.delete(ws.data.outbox);
           ws.data.outbox.close();
@@ -3657,66 +6099,78 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const discoveryPath = join(dataDir, 'daemon.json');
 
   if (options.writeDiscoveryFile !== false) {
-    writeFileSync(
+    writeFileAtomic(
       discoveryPath,
       JSON.stringify({ pid: process.pid, host, port: actualPort, url: httpUrl, wsUrl, token, startedAt: Date.now() }, null, 2),
-      { encoding: 'utf8', mode: 0o600 },
+      { mode: 0o600, ensurePrivateParent: true },
     );
   }
 
-  let stopped = false;
-  const stopDaemon = async (): Promise<void> => {
-    if (stopped) return;
-    stopped = true;
-    autoUpdater.stop();
-    unsubRuntimeEvents();
-    for (const sse of [...activeSseClients]) {
-      try { sse.close(); } catch { /* ignore */ }
-    }
-    activeSseClients.clear();
-    for (const outbox of [...activeWsOutboxes]) {
-      try { outbox.close(); } catch { /* ignore */ }
-    }
-    activeWsOutboxes.clear();
-    engine.dispose();
-    for (const ds of activeDriverSessions.values()) {
-      await ds.session.stop().catch(() => {});
-    }
-    activeDriverSessions.clear();
-    nativeDriver?.dispose();
-    claudeDriver?.dispose();
-    for (const d of drivers.list()) {
-      d.dispose?.();
-    }
-    for (const entry of mcpClients.values()) {
-      await entry.client.stop().catch(() => {});
-    }
-    mcpClients.clear();
-    for (const sched of codeIndexSchedulers.values()) {
-      try { sched.dispose(); } catch { /* ignore */ }
-    }
-    codeIndexSchedulers.clear();
-    for (const codeIdx of codeIndexStores.values()) {
-      try { codeIdx.close(); } catch { /* ignore */ }
-    }
-    codeIndexStores.clear();
-    universalHttpMcp.close();
-    stopAllBackgroundProcesses();
-    hub.dispose();
-    await registry.disposeAll();
-    server.stop(true);
-    try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
-    decisionLogCleanupRef = null;
-    sink.close();
-    homeLock?.release();
-    if (options.writeDiscoveryFile !== false && existsSync(discoveryPath)) {
+  let stopPromise: Promise<void> | null = null;
+  const stopDaemon = (): Promise<void> => {
+    if (stopPromise) return stopPromise;
+    daemonStopped = true;
+    daemonShutdownAbort.abort();
+    stopPromise = (async () => {
       try {
-        const parsed = JSON.parse(readFileSync(discoveryPath, 'utf8')) as { pid?: number };
-        if (parsed.pid === process.pid) {
-          rmSync(discoveryPath, { force: true });
-        }
+        clearInterval(browserSessionSweepTimer);
+        browserSessionSweepCleanupRef = null;
       } catch { /* ignore */ }
-    }
+      try { browserSessions.clear(); } catch { /* ignore */ }
+      try { wsTickets.clear(); } catch { /* ignore */ }
+      try { activeCookieWsClosers.clear(); } catch { /* ignore */ }
+      try { autoUpdater.stop(); } catch { /* ignore */ }
+      try { unsubRuntimeEvents(); } catch { /* ignore */ }
+      for (const sse of [...activeSseClients]) {
+        try { sse.close(); } catch { /* ignore */ }
+      }
+      activeSseClients.clear();
+      for (const outbox of [...activeWsOutboxes]) {
+        try { outbox.close(); } catch { /* ignore */ }
+      }
+      activeWsOutboxes.clear();
+      try { engine.dispose(); } catch { /* ignore */ }
+      for (const ds of [...activeDriverSessions.values()]) {
+        try { await ds.session.stop(); } catch { /* ignore */ }
+      }
+      activeDriverSessions.clear();
+      try { nativeDriver?.dispose(); } catch { /* ignore */ }
+      try { claudeDriver?.dispose(); } catch { /* ignore */ }
+      for (const d of drivers.list()) {
+        if (d === nativeDriver || d === claudeDriver) continue;
+        try { d.dispose?.(); } catch { /* ignore */ }
+      }
+      for (const entry of [...mcpClients.values()]) {
+        try { await entry.client.stop(); } catch { /* ignore */ }
+      }
+      mcpClients.clear();
+      for (const sched of [...codeIndexSchedulers.values()]) {
+        try { sched.dispose(); } catch { /* ignore */ }
+      }
+      codeIndexSchedulers.clear();
+      for (const codeIdx of [...codeIndexStores.values()]) {
+        try { codeIdx.close(); } catch { /* ignore */ }
+      }
+      codeIndexStores.clear();
+      try { universalHttpMcp.close(); } catch { /* ignore */ }
+      try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
+      try { hub.dispose(); } catch { /* ignore */ }
+      try { await registry.disposeAll(); } catch { /* ignore */ }
+      try { server.stop(true); } catch { /* ignore */ }
+      try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
+      decisionLogCleanupRef = null;
+      try { sink.close(); } catch { /* ignore */ }
+      try { homeLock?.release(); } catch { /* ignore */ }
+      if (options.writeDiscoveryFile !== false && existsSync(discoveryPath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(discoveryPath, 'utf8')) as { pid?: number };
+          if (parsed.pid === process.pid) {
+            rmSync(discoveryPath, { force: true });
+          }
+        } catch { /* ignore */ }
+      }
+    })();
+    return stopPromise;
   };
   stopDaemonRef = stopDaemon;
 
@@ -3737,12 +6191,35 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     preview,
     bootRollback,
     autoUpdater,
+    cardRedactor: sharedCardRedactor,
     stop: stopDaemon,
   };
   } catch (startupErr) {
+    try { daemonShutdownAbort.abort(); } catch { /* ignore */ }
+    try {
+      if (browserSessionSweepCleanupRef) {
+        clearInterval(browserSessionSweepCleanupRef);
+        browserSessionSweepCleanupRef = null;
+      }
+    } catch { /* ignore */ }
     try { autoUpdaterCleanupRef?.stop(); } catch { /* ignore */ }
     try { unsubRuntimeCleanupRef?.(); } catch { /* ignore */ }
     try { engineRef?.dispose(); } catch { /* ignore */ }
+    try { nativeDriverCleanupRef?.dispose(); } catch { /* ignore */ }
+    try { claudeDriverCleanupRef?.dispose(); } catch { /* ignore */ }
+    if (driversCleanupRef) {
+      for (const d of driversCleanupRef.list()) {
+        if (d === nativeDriverCleanupRef || d === claudeDriverCleanupRef) continue;
+        try { d.dispose?.(); } catch { /* ignore */ }
+      }
+    }
+    if (mcpClientsCleanupRef) {
+      for (const entry of [...mcpClientsCleanupRef.values()]) {
+        try { await entry.client.stop(); } catch { /* ignore */ }
+      }
+      mcpClientsCleanupRef.clear();
+    }
+    try { universalHttpMcpCleanupRef?.close(); } catch { /* ignore */ }
     try { hubCleanupRef?.dispose(); } catch { /* ignore */ }
     try { await registryCleanupRef?.disposeAll(); } catch { /* ignore */ }
     try { serverCleanupRef?.stop(true); } catch { /* ignore */ }

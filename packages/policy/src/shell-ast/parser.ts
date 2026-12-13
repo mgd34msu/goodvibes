@@ -50,9 +50,9 @@ export interface BraceGroupNode {
 
 export interface CompoundNode {
   readonly kind: 'compound';
-  readonly keyword: 'if' | 'while' | 'until' | 'for' | 'case' | 'function';
+  readonly keyword: 'if' | 'while' | 'until' | 'for' | 'select' | 'case' | 'function' | '[[';
   readonly name?: string | undefined;
-  /** Header words (`for x in <words>`, `for (( ... ))`, `case <word> in <patterns>`) preserved so command substitutions and arithmetic assignments are walked. */
+  /** Header words (`for x in <words>`, `for (( ... ))`, `case <word> in <patterns>`, `[[ <expr> ]]`) preserved so command substitutions and arithmetic assignments are walked. */
   readonly headerWords?: readonly ShellWord[] | undefined;
   /** True for C-style arithmetic `for (( init; cond; step ))` headers. */
   readonly arithmeticHeader?: boolean | undefined;
@@ -276,25 +276,67 @@ export function parseCommandASTBounded(
       return { kind: 'brace-group', body, redirects };
     }
 
-    // Compound keywords: if / while / until / for / case / coproc / function (must be unquoted reserved words)
+    // Bash/Zsh extended conditional compound command `[[ ... ]]`
+    if (first.kind === 'word' && unquotedKeyword(first.word) === '[[') {
+      next();
+      const headerWords: ShellWord[] = [];
+      let condParenDepth = 0;
+      let closed = false;
+      while (pos < tokens.length) {
+        const t = peek();
+        if (!t) break;
+        if (t.kind === 'op' && t.op === '(') {
+          condParenDepth += 1;
+          next();
+          continue;
+        }
+        if (t.kind === 'op' && t.op === ')') {
+          if (condParenDepth > 0) condParenDepth -= 1;
+          next();
+          continue;
+        }
+        if (t.kind === 'word' && condParenDepth === 0 && unquotedKeyword(t.word) === ']]') {
+          next();
+          closed = true;
+          break;
+        }
+        if (t.kind === 'word') headerWords.push(t.word);
+        next();
+      }
+      if (!closed) {
+        failReason = 'truncated';
+        return null;
+      }
+      const redirects = parseTrailingRedirects();
+      if (!bumpNode()) return null;
+      return {
+        kind: 'compound',
+        keyword: '[[',
+        ...(headerWords.length > 0 ? { headerWords } : {}),
+        body: [],
+        redirects,
+      };
+    }
+
+    // Compound keywords: if / while / until / for / select / case / coproc / function (must be unquoted reserved words)
     if (first.kind === 'word') {
       const kw = unquotedKeyword(first.word);
-      if (kw === 'if' || kw === 'while' || kw === 'until' || kw === 'for') {
+      if (kw === 'if' || kw === 'while' || kw === 'until' || kw === 'for' || kw === 'select') {
         next();
         const closeKw = kw === 'if' ? 'fi' : 'done';
         const parts: ShellNode[] = [];
         const headerWords: ShellWord[] = [];
         let arithmeticHeader = false;
-        // For `for x in ...; do ... done` and C-style `for (( i=0; cd=1; i++ )); do ... done`,
+        // For `for`/`select x in ...; do ... done` and C-style `for (( i=0; cd=1; i++ )); do ... done`,
         // collect loop header words up to `;` or `\n` or `do` at paren depth 0 so all clauses and
         // embedded `$(...)` / backtick substitutions are inspected.
-        if (kw === 'for') {
+        if (kw === 'for' || kw === 'select') {
           let headerParenDepth = 0;
           while (pos < tokens.length) {
             const t = peek();
             if (!t) break;
             if (t.kind === 'op' && t.op === '(') {
-              if (headerWords.length === 0 && headerParenDepth === 0) {
+              if (kw === 'for' && headerWords.length === 0 && headerParenDepth === 0) {
                 arithmeticHeader = true;
               }
               headerParenDepth += 1;
@@ -461,7 +503,7 @@ export function parseCommandASTBounded(
           if (!t) return false;
           if (t.kind === 'op') return t.op === '(';
           const k = unquotedKeyword(t.word);
-          return k === '{' || k === 'if' || k === 'while' || k === 'until' || k === 'for' || k === 'case';
+          return k === '{' || k === '[[' || k === 'if' || k === 'while' || k === 'until' || k === 'for' || k === 'select' || k === 'case';
         };
         if (t1?.kind === 'word' && !isCompoundStarter(t1) && isCompoundStarter(t2)) {
           next();

@@ -4,6 +4,7 @@ import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
 export interface DetectedCiPush {
   readonly kind: 'push' | 'pr';
   readonly remote?: string | undefined;
+  readonly remoteUrl?: string | undefined;
   readonly branch?: string | undefined;
   readonly dir?: string | undefined;
 }
@@ -20,6 +21,12 @@ const PUSH_FLAG_NO_BRANCH = new Set(['--delete', '-d', '--tags', '--dry-run', '-
 const PUSH_FLAG_WITH_VALUE = new Set(['-o', '--push-option', '--receive-pack', '--repo', '--exec']);
 const GIT_GLOBAL_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix']);
 const GIT_GLOBAL_ELSEWHERE = /^--(?:git-dir|work-tree)(?:=|$)/;
+const SAFE_REMOTE_NAME = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
+const GITHUB_SLUG_SEGMENT = /^[A-Za-z0-9_.-]+$/;
+
+function isSafeRemoteName(value: string): boolean {
+  return value !== '.' && value !== '..' && SAFE_REMOTE_NAME.test(value);
+}
 
 function literalDirectory(word: string | undefined): string | null {
   if (!word) return null;
@@ -50,22 +57,93 @@ function gitSubcommand(
   return { index: -1, dir: current };
 }
 
+function isRemoteDeleteRefspec(refspec: string): boolean {
+  const cleaned = refspec.replace(/^\+/, '');
+  return cleaned.startsWith(':');
+}
+
+function isNonBranchRefspec(refspec: string): boolean {
+  const cleaned = refspec.replace(/^\+/, '');
+  const parts = cleaned.split(':');
+  const dest = ((parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? '').trim();
+  return dest.startsWith('refs/') && !dest.startsWith('refs/heads/');
+}
+
+function isHeadRefspec(refspec: string): boolean {
+  const cleaned = refspec.replace(/^\+/, '');
+  if (cleaned.startsWith(':')) return false;
+  const parts = cleaned.split(':');
+  const dest = (parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? '';
+  return dest.trim() === 'HEAD';
+}
+
 function normalizeBranchRef(refspec: string): string | null {
   const cleaned = refspec.replace(/^\+/, '');
   if (cleaned.startsWith(':')) return null; // Remote delete refspec (`:branch`)
   const parts = cleaned.split(':');
-  const dest = (parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? '';
+  const dest = ((parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? '').trim();
+  if (dest.startsWith('refs/') && !dest.startsWith('refs/heads/')) return null;
   const stripped = dest.replace(/^refs\/heads\//, '').trim();
-  if (!stripped || stripped === 'HEAD' || stripped.startsWith('refs/tags/')) return null;
+  if (!stripped || stripped === 'HEAD') return null;
+  if (stripped.startsWith('-') || stripped.includes('..')) return null;
   if (!/^[A-Za-z0-9._/@+-]+$/.test(stripped)) return null;
   return stripped;
+}
+
+function splitShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < command.length) {
+        current += ch + command[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      current += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      current += ch + command[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if ((ch === '&' && command[i + 1] === '&') || (ch === '|' && command[i + 1] === '|')) {
+      segments.push(current);
+      current = '';
+      i += 1;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '\n') {
+      segments.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  segments.push(current);
+  return segments;
 }
 
 export function detectCiPushInCommand(command: string): DetectedCiPush | null {
   let dir: string | undefined;
   let dirUnknown = false;
 
-  for (const segment of command.split(/&&|\|\||[;|\n]/)) {
+  for (const segment of splitShellSegments(command)) {
     const tokens = segment.trim().split(/\s+/).filter(Boolean);
     if (tokens.length === 0) continue;
 
@@ -84,15 +162,29 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
     if (tokens[0] === 'gh' && tokens[1] === 'pr' && tokens[2] === 'create') {
       if (dirUnknown) continue;
       let branch: string | undefined;
+      let invalidHead = false;
       for (let i = 3; i < tokens.length; i++) {
         const tok = tokens[i]!;
         if ((tok === '--head' || tok === '-H') && tokens[i + 1]) {
-          branch = normalizeBranchRef(tokens[i + 1]!) ?? undefined;
+          const rawHead = tokens[i + 1]!;
+          const normalized = normalizeBranchRef(rawHead);
+          if (normalized === null && !isHeadRefspec(rawHead)) {
+            invalidHead = true;
+          } else {
+            branch = normalized ?? undefined;
+          }
           i += 1;
         } else if (tok.startsWith('--head=')) {
-          branch = normalizeBranchRef(tok.slice('--head='.length)) ?? undefined;
+          const rawHead = tok.slice('--head='.length);
+          const normalized = normalizeBranchRef(rawHead);
+          if (normalized === null && !isHeadRefspec(rawHead)) {
+            invalidHead = true;
+          } else {
+            branch = normalized ?? undefined;
+          }
         }
       }
+      if (invalidHead) continue;
       return {
         kind: 'pr',
         ...(branch ? { branch } : {}),
@@ -106,6 +198,9 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
       if (!sub || sub.index < 0 || tokens[sub.index] !== 'push') continue;
 
       const positionals: string[] = [];
+      let repoFlagRemote: string | undefined;
+      let repoFlagRemoteUrl: string | undefined;
+      let hasRepoFlag = false;
       let skipPush = false;
       for (let i = sub.index + 1; i < tokens.length; i++) {
         const tok = tokens[i]!;
@@ -113,9 +208,40 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
           positionals.push(...tokens.slice(i + 1));
           break;
         }
-        if (PUSH_FLAG_NO_BRANCH.has(tok) || tok.startsWith('--delete=')) {
+        if (PUSH_FLAG_NO_BRANCH.has(tok) || tok.startsWith('--delete=') || /^-[a-zA-Z]*[dn][a-zA-Z]*$/.test(tok)) {
           skipPush = true;
           break;
+        }
+        if (tok === '--repo') {
+          hasRepoFlag = true;
+          const val = tokens[i + 1];
+          if (val && isSafeRemoteName(val)) {
+            repoFlagRemote = val;
+            repoFlagRemoteUrl = undefined;
+          } else if (val && parseGitHubRemoteSlug(val)) {
+            repoFlagRemote = undefined;
+            repoFlagRemoteUrl = val;
+          } else {
+            skipPush = true;
+            break;
+          }
+          i += 1;
+          continue;
+        }
+        if (tok.startsWith('--repo=')) {
+          hasRepoFlag = true;
+          const val = tok.slice('--repo='.length);
+          if (val && isSafeRemoteName(val)) {
+            repoFlagRemote = val;
+            repoFlagRemoteUrl = undefined;
+          } else if (val && parseGitHubRemoteSlug(val)) {
+            repoFlagRemote = undefined;
+            repoFlagRemoteUrl = val;
+          } else {
+            skipPush = true;
+            break;
+          }
+          continue;
         }
         if (PUSH_FLAG_WITH_VALUE.has(tok)) {
           i += 1;
@@ -126,23 +252,56 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
       }
       if (skipPush) continue;
 
-      // positionals[0] is remote (e.g., `origin` or `upstream`), positionals[1..] are refspecs
-      let remote: string | undefined;
-      let branch: string | undefined;
-      if (positionals.length >= 1) {
-        const candidateRemote = positionals[0]!;
-        if (/^[A-Za-z0-9._-]+$/.test(candidateRemote)) {
-          remote = candidateRemote;
+      // positionals[0] is remote (e.g., `origin` or `upstream`) or direct GitHub URL, positionals[1..] are refspecs,
+      // unless `--repo=<remote>` / `--repo <remote>` supplied the remote, in which case all positionals are refspecs.
+      let remote: string | undefined = repoFlagRemote;
+      let remoteUrl: string | undefined = repoFlagRemoteUrl;
+      let refspecs: readonly string[] = [];
+      if (hasRepoFlag && positionals.length >= 1) {
+        refspecs = positionals;
+      } else if (!hasRepoFlag) {
+        if (positionals.length >= 1) {
+          const candidateRemote = positionals[0]!;
+          if (isSafeRemoteName(candidateRemote)) {
+            remote = candidateRemote;
+          } else if (parseGitHubRemoteSlug(candidateRemote)) {
+            remoteUrl = candidateRemote;
+          } else {
+            continue;
+          }
+        }
+        if (positionals.length >= 2) {
+          refspecs = positionals.slice(1);
         }
       }
-      if (positionals.length >= 2) {
-        const refspec = positionals[1]!;
-        if (refspec.startsWith(':')) continue; // remote delete
-        branch = normalizeBranchRef(refspec) ?? undefined;
+      let branch: string | undefined;
+      if (refspecs.length > 0) {
+        let sawBranchRefspec = false;
+        for (let idx = 0; idx < refspecs.length; idx++) {
+          const refspec = refspecs[idx]!;
+          if (refspec === 'tag' && idx + 1 < refspecs.length) {
+            idx += 1; // `git push origin tag v1.0.0` is a tag-only push
+            continue;
+          }
+          if (isRemoteDeleteRefspec(refspec) || isNonBranchRefspec(refspec)) {
+            continue;
+          }
+          const normalized = normalizeBranchRef(refspec);
+          if (normalized !== null) {
+            sawBranchRefspec = true;
+            if (!branch) {
+              branch = normalized;
+            }
+          } else if (isHeadRefspec(refspec)) {
+            sawBranchRefspec = true;
+          }
+        }
+        if (!sawBranchRefspec) continue;
       }
       return {
         kind: 'push',
         ...(remote ? { remote } : {}),
+        ...(remoteUrl ? { remoteUrl } : {}),
         ...(branch ? { branch } : {}),
         ...(sub.dir ? { dir: sub.dir } : {}),
       };
@@ -151,19 +310,56 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
   return null;
 }
 
+function parseOwnerRepoSegments(rawPath: string): { readonly owner: string; readonly repo: string } | null {
+  if (!rawPath.startsWith('/')) return null;
+  const withoutTrailing = rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath;
+  const parts = withoutTrailing.slice(1).split('/');
+  if (parts.length !== 2) return null;
+  const owner = parts[0]!;
+  const rawRepo = parts[1]!;
+  const repo = rawRepo.endsWith('.git') ? rawRepo.slice(0, -4) : rawRepo;
+  if (!owner || !repo) return null;
+  if (!GITHUB_SLUG_SEGMENT.test(owner) || !GITHUB_SLUG_SEGMENT.test(repo)) return null;
+  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
+  return { owner, repo };
+}
+
 export function parseGitHubRemoteSlug(remoteUrl: string): { readonly owner: string; readonly repo: string } | null {
   const trimmed = remoteUrl.trim();
-  const patterns = [
-    /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/,
-    /^ssh:\/\/git@github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/,
-    /^https?:\/\/(?:[^@/\s]+@)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/,
-  ];
-  for (const re of patterns) {
-    const m = re.exec(trimmed);
-    if (m && m[1] && m[2]) {
-      return { owner: m[1], repo: m[2] };
-    }
+  if (!trimmed || trimmed.includes('\\')) return null;
+
+  if (trimmed.startsWith('git@github.com:')) {
+    const rest = trimmed.slice('git@github.com:'.length);
+    if (rest.includes('?') || rest.includes('#') || rest.startsWith('/') || rest.endsWith('/')) return null;
+    return parseOwnerRepoSegments(`/${rest}`);
   }
+
+  if (/^(?:https?|ssh):\/\//i.test(trimmed)) {
+    if (trimmed.includes('?') || trimmed.includes('#')) return null;
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:' && proto !== 'ssh:') return null;
+    if (parsed.hostname.toLowerCase() !== 'github.com') return null;
+    if (parsed.search || parsed.hash) return null;
+    if (proto === 'ssh:') {
+      if (parsed.username !== 'git' || parsed.password !== '') return null;
+      if (parsed.port !== '' && parsed.port !== '22') return null;
+    } else {
+      if (parsed.port !== '') return null;
+    }
+    const schemeEnd = trimmed.indexOf('://');
+    const pathStart = trimmed.indexOf('/', schemeEnd + 3);
+    if (pathStart < 0) return null;
+    const rawPathname = trimmed.slice(pathStart);
+    if (rawPathname !== parsed.pathname) return null;
+    return parseOwnerRepoSegments(parsed.pathname);
+  }
+
   return null;
 }
 
@@ -178,18 +374,30 @@ export async function resolveGitPushTarget(
     return null;
   }
 
-  const remoteName = detected.remote ?? 'origin';
-  const remoteRes = await runContained(['git', 'remote', 'get-url', remoteName], { cwd: repoDir, timeoutMs: 5_000 });
-  if (remoteRes.exitCode !== 0) return null;
-  const slug = parseGitHubRemoteSlug(remoteRes.stdout.trim());
+  let slug: { readonly owner: string; readonly repo: string } | null;
+  if (detected.remoteUrl !== undefined) {
+    slug = parseGitHubRemoteSlug(detected.remoteUrl);
+  } else {
+    const remoteName = detected.remote ?? 'origin';
+    if (!isSafeRemoteName(remoteName)) return null;
+    const remoteRes = await runContained(['git', 'remote', 'get-url', '--', remoteName], { cwd: repoDir, timeoutMs: 5_000 });
+    if (remoteRes.exitCode !== 0) return null;
+    slug = parseGitHubRemoteSlug(remoteRes.stdout.trim());
+  }
   if (!slug) return null;
 
   let ref = detected.branch;
-  if (!ref) {
+  if (ref !== undefined) {
+    if (!ref || ref === 'HEAD' || ref.startsWith('-') || ref.includes('..') || !/^[A-Za-z0-9._/@+-]+$/.test(ref)) {
+      return null;
+    }
+  } else {
     const branchRes = await runContained(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoDir, timeoutMs: 5_000 });
     if (branchRes.exitCode !== 0) return null;
     const resolvedBranch = branchRes.stdout.trim();
-    if (!resolvedBranch || resolvedBranch === 'HEAD') return null;
+    if (!resolvedBranch || resolvedBranch === 'HEAD' || resolvedBranch.startsWith('-') || resolvedBranch.includes('..') || !/^[A-Za-z0-9._/@+-]+$/.test(resolvedBranch)) {
+      return null;
+    }
     ref = resolvedBranch;
   }
 

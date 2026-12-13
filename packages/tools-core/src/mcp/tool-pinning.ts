@@ -95,7 +95,14 @@ export class McpToolPinStore {
     const servers = Object.create(null) as PinFileShape['servers'];
     for (const [k, v] of Object.entries((parsed as PinFileShape).servers)) {
       if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      servers[k] = v;
+      const safeTools = Object.create(null) as Record<string, string>;
+      if (v && typeof v === 'object' && v.tools && typeof v.tools === 'object') {
+        for (const [tk, tv] of Object.entries(v.tools)) {
+          if (tk === '__proto__' || tk === 'constructor' || tk === 'prototype') continue;
+          if (typeof tv === 'string') safeTools[tk] = tv;
+        }
+      }
+      servers[k] = { updatedAt: typeof v?.updatedAt === 'string' ? v.updatedAt : '', tools: safeTools };
     }
     return { version: 1, servers };
   }
@@ -110,12 +117,13 @@ export class McpToolPinStore {
   verifyOrAutoPin(serverName: string, endpoint: string, tools: readonly PinnableMcpTool[]): McpToolPinCheckResult {
     const key = pinServerKey(serverName, endpoint);
     const data = this.load();
-    const currentHashes: Record<string, string> = {};
+    const currentHashes = Object.create(null) as Record<string, string>;
     for (const tool of tools) {
+      if (tool.name === '__proto__' || tool.name === 'constructor' || tool.name === 'prototype') continue;
       currentHashes[tool.name] = canonicalToolSchemaHash(tool);
     }
 
-    const existing = data.servers[key];
+    const existing = Object.hasOwn(data.servers, key) ? data.servers[key] : undefined;
     if (!existing) {
       data.servers[key] = { updatedAt: new Date().toISOString(), tools: currentHashes };
       this.save(data);
@@ -124,7 +132,7 @@ export class McpToolPinStore {
 
     const drifted: McpToolDriftItem[] = [];
     for (const [toolName, actualHash] of Object.entries(currentHashes)) {
-      const expectedHash = existing.tools[toolName];
+      const expectedHash = Object.hasOwn(existing.tools, toolName) ? existing.tools[toolName] : undefined;
       if (expectedHash === undefined) {
         drifted.push({ toolName, expectedHash: 'unpinned-new-tool', actualHash });
       } else if (expectedHash !== actualHash) {
@@ -142,8 +150,9 @@ export class McpToolPinStore {
   repinServerToolSchemas(serverName: string, endpoint: string, tools: readonly PinnableMcpTool[]): McpToolPinCheckResult {
     const key = pinServerKey(serverName, endpoint);
     const data = this.load();
-    const hashes: Record<string, string> = {};
+    const hashes = Object.create(null) as Record<string, string>;
     for (const tool of tools) {
+      if (tool.name === '__proto__' || tool.name === 'constructor' || tool.name === 'prototype') continue;
       hashes[tool.name] = canonicalToolSchemaHash(tool);
     }
     data.servers[key] = { updatedAt: new Date().toISOString(), tools: hashes };

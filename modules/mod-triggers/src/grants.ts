@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
 
 export interface TriggerApprovedAction {
@@ -118,11 +119,11 @@ export function createActionGrant(
     throw new Error('Action grant id must be 1-80 safe identifier characters');
   }
   const { command, args } = validateGrantArgv(input.command, input.args);
-  const confirmedBy = input.confirmedBy.trim();
+  const confirmedBy = redactLocalText(input.confirmedBy.trim());
   if (!confirmedBy) {
     throw new Error('An action grant must record who confirmed it');
   }
-  const description = input.description.trim();
+  const description = redactLocalText(input.description.trim());
   if (!description) {
     throw new Error('An action grant must carry a description of what it does');
   }

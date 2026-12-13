@@ -1,7 +1,8 @@
 import { Component, Suspense, lazy, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { Camera, Keyboard, Play, Search, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { discoverLocalDaemon, isTauriDesktop, parseSafeDaemonUrl, startLocalDaemon } from '../lib/desktop-bridge.ts';
+import { discoverLocalDaemon, isTauriDesktop, parseSafeDaemonUrl, startLocalDaemon, validateDaemonWsUrl } from '../lib/desktop-bridge.ts';
+import { savePushDeviceId } from '../lib/push-client.ts';
 
 const PairingQrScanner = lazy(() =>
   import('./PairingQrScanner.tsx').then((m) => ({ default: m.PairingQrScanner })),
@@ -81,6 +82,7 @@ export function CommandPalette(props: {
       setSearchResults([]);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(() => {
       void props.client!
         .call<{
@@ -91,6 +93,7 @@ export function CommandPalette(props: {
           { query: q, limit: 10 },
         )
         .then((res) => {
+          if (cancelled) return;
           const items: Array<{ sessionId: string; title: string; snippet: string }> = [];
           for (const s of res.sessions ?? []) {
             items.push({ sessionId: s.id, title: s.title, snippet: 'Session match' });
@@ -108,7 +111,10 @@ export function CommandPalette(props: {
         })
         .catch(() => {});
     }, 120);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [query, props.open, props.client]);
 
   const q = query.trim();
@@ -284,11 +290,13 @@ export function ConnectionGate(props: {
   readonly initialPairCode?: string | undefined;
   readonly initialDaemonUrl?: string | undefined;
   readonly crossOriginWarning?: boolean | undefined;
+  readonly blockedExternalNotice?: { readonly wsUrl: string; readonly token?: string | undefined; readonly reason: string } | undefined;
+  readonly onDismissBlockedExternal?: (() => void) | undefined;
   readonly onReconnect: (wsUrl: string, token: string) => void;
 }) {
   const [mode, setMode] = useState<'direct' | 'pair'>(props.initialPairCode ? 'pair' : 'direct');
-  const [wsUrl, setWsUrl] = useState(() => defaultBrowserWsUrl(props.initialDaemonUrl));
-  const [token, setToken] = useState('');
+  const [wsUrl, setWsUrl] = useState(() => props.blockedExternalNotice?.wsUrl ?? defaultBrowserWsUrl(props.initialDaemonUrl));
+  const [token, setToken] = useState(() => props.blockedExternalNotice?.token ?? '');
   const [pairCode, setPairCode] = useState(props.initialPairCode ?? '');
   const [deviceName, setDeviceName] = useState('Web Client');
   const [bootStatus, setBootStatus] = useState('');
@@ -305,20 +313,46 @@ export function ConnectionGate(props: {
     }
   }, [props.initialPairCode, props.initialDaemonUrl]);
 
-  if (props.connection === 'connected') return null;
+  useEffect(() => {
+    if (props.blockedExternalNotice) {
+      setMode('direct');
+      setWsUrl(props.blockedExternalNotice.wsUrl);
+      setToken(props.blockedExternalNotice.token ?? '');
+      setBootStatus(props.blockedExternalNotice.reason);
+    }
+  }, [props.blockedExternalNotice]);
+
+  useEffect(() => {
+    if (props.connection === 'connected' && !props.blockedExternalNotice) {
+      setToken('');
+      setPairCode('');
+      setBootStatus('');
+      setQrCrossOriginWarning(false);
+    }
+  }, [props.connection, props.blockedExternalNotice]);
+
+  if (props.connection === 'connected' && !props.blockedExternalNotice) return null;
+
+  const connectDirect = (): void => {
+    const validated = validateDaemonWsUrl(wsUrl);
+    if (!validated.ok) {
+      setBootStatus(validated.error);
+      return;
+    }
+    setBootStatus('');
+    props.onReconnect(validated.wsUrl, token.trim());
+  };
 
   const redeemPairCode = async (): Promise<void> => {
     const cleanCode = pairCode.trim();
     if (!cleanCode) return;
-    const parsedWs = parseSafeDaemonUrl(wsUrl);
-    if (!parsedWs) {
-      setBootStatus('Invalid daemon URL (must be ws://, wss://, http://, or https:// without embedded credentials)');
+    const validated = validateDaemonWsUrl(wsUrl);
+    if (!validated.ok) {
+      setBootStatus(validated.error);
       return;
     }
-    const httpProto = parsedWs.protocol === 'wss:' || parsedWs.protocol === 'https:' ? 'https:' : 'http:';
-    const wsProto = httpProto === 'https:' ? 'wss:' : 'ws:';
-    const redeemOrigin = `${httpProto}//${parsedWs.host}`;
-    const normalizedWsUrl = `${wsProto}//${parsedWs.host}/ws`;
+    const redeemOrigin = validated.httpOrigin;
+    const normalizedWsUrl = validated.wsUrl;
     try {
       const resp = await fetch(`${redeemOrigin}/api/pair/redeem`, {
         method: 'POST',
@@ -329,12 +363,22 @@ export function ConnectionGate(props: {
           principalId: `client-${Date.now().toString(36)}`,
         }),
       });
-      const data = (await resp.json()) as { ok?: boolean; bearerToken?: string; deviceToken?: string; message?: string };
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        bearerToken?: string;
+        deviceToken?: string;
+        device?: { id?: string };
+        message?: string;
+      };
       const issuedToken = data.bearerToken ?? data.deviceToken;
       if (!resp.ok || !data.ok || !issuedToken) {
         setBootStatus(data.message ?? `Pairing failed (HTTP ${resp.status})`);
         return;
       }
+      if (typeof data.device?.id === 'string' && data.device.id.trim()) {
+        savePushDeviceId(data.device.id.trim());
+      }
+      setPairCode('');
       setBootStatus('Paired! Connecting...');
       props.onReconnect(normalizedWsUrl, issuedToken);
     } catch (err) {
@@ -344,9 +388,25 @@ export function ConnectionGate(props: {
 
   return (
     <div className="gv-conn-banner">
-      {(props.crossOriginWarning || qrCrossOriginWarning) && (
-        <div className="gv-banner-warn" style={{ marginBottom: 8 }}>
-          External daemon target detected from pairing link (<code>{wsUrl}</code>). Verify you trust this host before redeeming.
+      {(props.crossOriginWarning || qrCrossOriginWarning || props.blockedExternalNotice) && (
+        <div className="gv-banner-warn gv-row-between" style={{ marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
+          <span>
+            {props.blockedExternalNotice
+              ? props.blockedExternalNotice.reason
+              : <>External daemon target detected from pairing link (<code>{wsUrl}</code>). Verify you trust this host before redeeming.</>}
+          </span>
+          {props.blockedExternalNotice && props.onDismissBlockedExternal && (
+            <button
+              type="button"
+              className="gv-btn"
+              onClick={() => {
+                setBootStatus('');
+                props.onDismissBlockedExternal?.();
+              }}
+            >
+              Dismiss &amp; Keep Current Daemon
+            </button>
+          )}
         </div>
       )}
       <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
@@ -406,7 +466,7 @@ export function ConnectionGate(props: {
               <button
                 type="button"
                 className="gv-btn"
-                onClick={() => props.onReconnect(wsUrl.trim(), token.trim())}
+                onClick={connectDirect}
               >
                 Connect
               </button>

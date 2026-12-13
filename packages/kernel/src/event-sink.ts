@@ -1,7 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { redactLocalText } from '@goodvibes/redaction';
+import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
 import {
   AUTONOMY_LEVELS,
   permissionModeToAutonomyLevel,
@@ -73,7 +74,7 @@ export class EventSink {
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
-      mkdirSync(dirname(dbPath), { recursive: true });
+      ensurePrivateDir(dirname(dbPath));
     }
     this.db = new Database(dbPath);
     this.db.exec('PRAGMA busy_timeout = 5000;');
@@ -81,6 +82,11 @@ export class EventSink {
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.initSchema();
+    if (dbPath !== ':memory:') {
+      chmodPrivateFile(dbPath);
+      chmodPrivateFile(`${dbPath}-wal`);
+      chmodPrivateFile(`${dbPath}-shm`);
+    }
   }
 
   private initSchema(): void {
@@ -274,30 +280,158 @@ export class EventSink {
   }
 
   /**
-   * Recover from an unclean daemon crash: resets any sessions left in `running`/`waiting_approval`
-   * back to `idle`, fails stale `pending`/`running` outbox rows, settles orphaned `streaming`
-   * messages, denies unresolvable `pending` approvals, and clears stuck `running` fleet nodes.
+   * Recover from an unclean daemon crash:
+   * - Emits real domain events (`approval.resolved`, `turn.cancelled`, `session.updated`, `fleet.upserted`)
+   *   so cursor-resumable clients synchronize cleanly on reconnect instead of staying stuck in `running`.
+   * - Leaves unstarted `pending` outbox rows intact so they execute after restart.
+   * - Moves interrupted `running` outbox rows to `dead_letter` with `last_error` so operators can inspect/requeue.
    */
-  recoverInterruptedWork(): { readonly recoveredSessions: number; readonly recoveredOutbox: number } {
-    return this.db.transaction(() => {
-      const now = Date.now();
-      const recoveredSessions = this.db.query(
-        'UPDATE sessions SET status = \'idle\', active_turn_id = NULL, updated_at = ? WHERE status IN (\'running\', \'waiting_approval\')',
+  recoverInterruptedWork(secretValues?: readonly string[]): { readonly recoveredSessions: number; readonly recoveredOutbox: number } {
+    const now = Date.now();
+    const eventsToCommit: Array<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }> = [];
+
+    const pendingApprovals = this.db.query<
+      {
+        id: string;
+        session_id: string;
+        turn_id: string;
+        call_id: string;
+        tool_name: string;
+        risk_class: string;
+        summary: string;
+        detail: string | null;
+        created_at: number;
+      },
+      []
+    >("SELECT id, session_id, turn_id, call_id, tool_name, risk_class, summary, detail, created_at FROM approvals WHERE status = 'pending'").all();
+    for (const a of pendingApprovals) {
+      eventsToCommit.push({
+        sessionId: a.session_id,
+        event: {
+          type: 'approval.resolved',
+          approval: {
+            id: a.id,
+            sessionId: a.session_id,
+            turnId: a.turn_id,
+            callId: a.call_id,
+            toolName: a.tool_name,
+            riskClass: a.risk_class as ApprovalRecord['riskClass'],
+            summary: a.summary,
+            ...(a.detail !== null ? { detail: a.detail } : {}),
+            status: 'denied',
+            decisionReason: 'Interrupted by daemon restart',
+            createdAt: a.created_at,
+            resolvedAt: now,
+          },
+        },
+      });
+    }
+
+    const stuckSessions = this.listSessions().filter((s) => s.status === 'running' || s.status === 'waiting_approval');
+    const activeTurnBySession = new Map<string, string | null>(stuckSessions.map((s) => [s.id, s.activeTurnId]));
+    const streamingMsgs = this.db.query<
+      { id: string; session_id: string; turn_id: string | null; content: string; thinking: string | null },
+      []
+    >("SELECT id, session_id, turn_id, content, thinking FROM messages WHERE delivery_state = 'streaming'").all();
+    const settledSessions = new Set<string>();
+    const updateMsgContent = this.db.query('UPDATE messages SET content = ? WHERE id = ?');
+    const updateMsgThinking = this.db.query('UPDATE messages SET thinking = ? WHERE id = ?');
+    const selectDeltaEvents = this.db.query<{ seq: number; type: string; payload_json: string }, [string]>(
+      "SELECT seq, type, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
+    );
+    const updateEventPayload = this.db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
+    for (const m of streamingMsgs) {
+      const safeContent = redactLocalText(m.content, secretValues);
+      const safeThinking = m.thinking ? redactLocalText(m.thinking, secretValues) : m.thinking;
+      const contentScrubbed = safeContent !== m.content;
+      const thinkingScrubbed = Boolean(m.thinking && safeThinking !== m.thinking);
+      if (contentScrubbed) {
+        updateMsgContent.run(safeContent, m.id);
+      }
+      if (thinkingScrubbed) {
+        updateMsgThinking.run(safeThinking, m.id);
+      }
+      if (contentScrubbed || thinkingScrubbed) {
+        const deltaRows = selectDeltaEvents.all(m.session_id);
+        for (const evRow of deltaRows) {
+          try {
+            const parsed = JSON.parse(evRow.payload_json) as { turnId?: string; assistantMessageId?: string; delta?: string };
+            if (
+              parsed.assistantMessageId === m.id
+              && (!m.turn_id || parsed.turnId === m.turn_id)
+              && typeof parsed.delta === 'string'
+            ) {
+              parsed.delta = '[REDACTED]';
+              updateEventPayload.run(JSON.stringify(parsed), evRow.seq);
+            }
+          } catch {
+            // ignore malformed row
+          }
+        }
+        const refreshed = this.listMessages(m.session_id).find((msg) => msg.id === m.id);
+        if (refreshed) {
+          eventsToCommit.push({
+            sessionId: m.session_id,
+            event: { type: 'message.upserted', message: refreshed },
+          });
+        }
+      }
+      if (m.turn_id) {
+        if (activeTurnBySession.get(m.session_id) === m.turn_id) {
+          settledSessions.add(m.session_id);
+        }
+        eventsToCommit.push({
+          sessionId: m.session_id,
+          event: {
+            type: 'turn.cancelled',
+            sessionId: m.session_id,
+            turnId: m.turn_id,
+            assistantMessageId: m.id,
+            partialContent: safeContent,
+          },
+        });
+      }
+    }
+
+    for (const s of stuckSessions) {
+      if (!settledSessions.has(s.id)) {
+        eventsToCommit.push({
+          sessionId: s.id,
+          event: {
+            type: 'session.updated',
+            session: { ...s, status: 'idle', activeTurnId: null, updatedAt: now },
+          },
+        });
+      }
+    }
+
+    const stuckFleet = this.listFleetNodes().filter((f) => f.status === 'running' && !f.isBackgroundService);
+    for (const f of stuckFleet) {
+      eventsToCommit.push({
+        sessionId: f.sessionId,
+        event: {
+          type: 'fleet.upserted',
+          node: { ...f, status: 'idle', updatedAt: now },
+        },
+      });
+    }
+
+    if (eventsToCommit.length > 0) {
+      this.commit(eventsToCommit);
+    }
+
+    const recoveredOutbox = this.db.transaction(() => {
+      // Clean any streaming messages without a turn_id
+      this.db.query(
+        "UPDATE messages SET delivery_state = 'cancelled', updated_at = ? WHERE delivery_state = 'streaming'",
+      ).run(now);
+      // Only dead-letter actively interrupted `running` outbox rows; leave `pending` rows to execute cleanly
+      return this.db.query(
+        "UPDATE outbox SET status = 'dead_letter', last_error = 'Interrupted by daemon restart', dead_lettered_at = ? WHERE status = 'running'",
       ).run(now).changes;
-      const recoveredOutbox = this.db.query(
-        'UPDATE outbox SET status = \'failed\' WHERE status IN (\'pending\', \'running\')',
-      ).run().changes;
-      this.db.query(
-        'UPDATE approvals SET status = \'denied\', decision_reason = \'Interrupted by daemon restart\', resolved_at = ? WHERE status = \'pending\'',
-      ).run(now);
-      this.db.query(
-        'UPDATE messages SET delivery_state = \'cancelled\', updated_at = ? WHERE delivery_state = \'streaming\'',
-      ).run(now);
-      this.db.query(
-        'UPDATE fleet_nodes SET status = \'idle\', updated_at = ? WHERE status = \'running\' AND is_background_service = 0',
-      ).run(now);
-      return { recoveredSessions, recoveredOutbox };
     })();
+
+    return { recoveredSessions: stuckSessions.length, recoveredOutbox };
   }
 
   listPermissionRules(): Array<{
@@ -324,7 +458,7 @@ export class EventSink {
         created_at: number;
       },
       []
-    >('SELECT * FROM permission_rules ORDER BY created_at ASC LIMIT 500').all().map((r) => ({
+    >('SELECT * FROM permission_rules ORDER BY created_at ASC').all().map((r) => ({
       id: r.id,
       scope: r.scope as 'once' | 'session' | 'workspace' | 'always',
       ...(r.session_id !== null ? { sessionId: r.session_id } : {}),
@@ -396,13 +530,18 @@ export class EventSink {
 
   close(): void {
     if (this.closed) return;
-    this.flushStreamingDeltas();
-    if (this.deltaFlushTimer) {
-      clearTimeout(this.deltaFlushTimer);
-      this.deltaFlushTimer = null;
+    try {
+      this.flushStreamingDeltas();
+    } catch {
+      // Best-effort flush; always clear timer and close DB handle to avoid FD leaks
+    } finally {
+      if (this.deltaFlushTimer) {
+        clearTimeout(this.deltaFlushTimer);
+        this.deltaFlushTimer = null;
+      }
+      this.closed = true;
+      this.db.close();
     }
-    this.closed = true;
-    this.db.close();
   }
 
   subscribe(fn: EventSubscriber): () => void {
@@ -574,13 +713,16 @@ export class EventSink {
     entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }>,
     effects: ReadonlyArray<OutboxEffectInput> = [],
   ): EventEnvelope[] {
+    if (this.closed) {
+      throw new Error('EventSink is closed');
+    }
     // Flush any buffered streaming deltas first so turn ordering is strictly preserved
     this.flushStreamingDeltas();
     for (const entry of entries) {
       if (entry.event.type === 'turn.completed' || entry.event.type === 'turn.cancelled' || entry.event.type === 'turn.failed') {
         this.deltaOffsets.delete(`turn.delta:${entry.event.turnId}:${entry.event.assistantMessageId}`);
         this.deltaOffsets.delete(`turn.thinking_delta:${entry.event.turnId}:${entry.event.assistantMessageId}`);
-      } else if (entry.event.type === 'session.deleted') {
+      } else if (entry.event.type === 'session.deleted' || entry.event.type === 'session.rewound') {
         this.purgeSessionDeltaTracking(entry.event.sessionId);
       }
     }
@@ -705,20 +847,39 @@ export class EventSink {
         this.db.query('DELETE FROM checkpoints WHERE session_id = ?').run(event.sessionId);
         this.db.query('DELETE FROM fleet_nodes WHERE session_id = ?').run(event.sessionId);
         this.db.query('DELETE FROM session_exposure WHERE session_id = ?').run(event.sessionId);
+        this.db.query('DELETE FROM permission_rules WHERE session_id = ?').run(event.sessionId);
+        this.db.query("DELETE FROM outbox WHERE status IN ('pending', 'dead_letter') AND INSTR(payload_json, ?) > 0").run(`"sessionId":"${event.sessionId}"`);
         break;
+      case 'session.rewound': {
+        if (event.clearAll) {
+          this.db.query('DELETE FROM messages WHERE session_id = ?').run(event.sessionId);
+        } else if (event.upToMessageId) {
+          const anchor = this.db.query<{ created_at: number; rid: number }, [string, string]>(
+            'SELECT created_at, rowid AS rid FROM messages WHERE session_id = ? AND id = ?',
+          ).get(event.sessionId, event.upToMessageId);
+          if (anchor) {
+            this.db.query(
+              'DELETE FROM messages WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND rowid > ?))',
+            ).run(event.sessionId, anchor.created_at, anchor.created_at, anchor.rid);
+          }
+        }
+        this.db.query('UPDATE sessions SET updated_at = ? WHERE id = ?').run(Date.now(), event.sessionId);
+        break;
+      }
       case 'message.upserted': {
         const m = event.message;
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, role, content, driver_id, delivery_state, tools_json, attachments_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             content = excluded.content,
+            thinking = COALESCE(excluded.thinking, messages.thinking),
             delivery_state = excluded.delivery_state,
             tools_json = excluded.tools_json,
             attachments_json = COALESCE(excluded.attachments_json, messages.attachments_json),
             updated_at = excluded.updated_at
         `).run(
-          m.id, m.sessionId, m.turnId ?? null, m.role, m.content, m.driverId ?? null,
+          m.id, m.sessionId, m.turnId ?? null, m.role, m.content, m.thinking ?? null, m.driverId ?? null,
           m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
           m.attachments ? JSON.stringify(m.attachments) : null, m.createdAt, m.updatedAt,
         );
@@ -753,11 +914,11 @@ export class EventSink {
         `).run(event.assistantMessageId, event.sessionId, event.turnId, event.driverId, now, now);
         break;
       case 'turn.delta':
-        this.db.query('UPDATE messages SET content = content || ?, updated_at = ? WHERE id = ?')
+        this.db.query("UPDATE messages SET content = content || ?, updated_at = ? WHERE id = ? AND delivery_state = 'streaming'")
           .run(event.delta, now, event.assistantMessageId);
         break;
       case 'turn.thinking_delta':
-        this.db.query('UPDATE messages SET thinking = COALESCE(thinking, \'\') || ?, updated_at = ? WHERE id = ?')
+        this.db.query("UPDATE messages SET thinking = COALESCE(thinking, '') || ?, updated_at = ? WHERE id = ? AND delivery_state = 'streaming'")
           .run(event.delta, now, event.assistantMessageId);
         break;
       case 'turn.usage':
@@ -836,8 +997,13 @@ export class EventSink {
         if (event.type === 'approval.requested') {
           this.db.query('UPDATE sessions SET status = \'waiting_approval\', updated_at = ? WHERE id = ?').run(now, a.sessionId);
         } else {
-          this.db.query('UPDATE sessions SET status = CASE WHEN active_turn_id IS NOT NULL THEN \'running\' ELSE \'idle\' END, updated_at = ? WHERE id = ?')
-            .run(now, a.sessionId);
+          const stillPending = this.db.query<{ cnt: number }, [string]>(
+            "SELECT COUNT(*) AS cnt FROM approvals WHERE session_id = ? AND status = 'pending'",
+          ).get(a.sessionId)?.cnt ?? 0;
+          if (stillPending === 0) {
+            this.db.query('UPDATE sessions SET status = CASE WHEN active_turn_id IS NOT NULL THEN \'running\' ELSE \'idle\' END, updated_at = ? WHERE id = ?')
+              .run(now, a.sessionId);
+          }
         }
         break;
       }
@@ -1003,9 +1169,37 @@ export class EventSink {
       }));
   }
 
+  /** Reset a partial streaming assistant message before an outbox retry attempt so attempt 2 starts cleanly. */
+  resetAssistantMessageForRetry(
+    sessionId: string,
+    turnId: string,
+    userMessageId: string,
+    assistantMessageId: string,
+    driverId: SessionRecord['driverId'],
+  ): void {
+    if (this.closed) return;
+    this.flushStreamingDeltas();
+    this.deltaOffsets.delete(`turn.delta:${turnId}:${assistantMessageId}`);
+    this.deltaOffsets.delete(`turn.thinking_delta:${turnId}:${assistantMessageId}`);
+    this.commit([{
+      sessionId,
+      event: {
+        type: 'turn.started',
+        sessionId,
+        turnId,
+        userMessageId,
+        assistantMessageId,
+        driverId,
+      },
+    }]);
+    this.db.query("UPDATE messages SET content = '', thinking = NULL, tools_json = '[]', delivery_state = 'streaming', updated_at = ? WHERE id = ?")
+      .run(Date.now(), assistantMessageId);
+  }
+
   requeueDeadLetterOutbox(id: number): boolean {
     if (this.closed) return false;
-    return this.db.transaction(() => {
+    let turnRestartInfo: { sessionId: string; turnId: string; userMessageId: string; assistantMessageId: string; driverId: SessionRecord['driverId'] } | null = null;
+    const ok = this.db.transaction(() => {
       const row = this.db.query<{ kind: string; payload_json: string }, [number]>(
         'SELECT kind, payload_json FROM outbox WHERE id = ? AND status = \'dead_letter\'',
       ).get(id);
@@ -1014,10 +1208,11 @@ export class EventSink {
         const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
         const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'] : '';
         const turnId = typeof payload['turnId'] === 'string' ? payload['turnId'] : '';
+        const userMessageId = typeof payload['userMessageId'] === 'string' ? payload['userMessageId'] : '';
         const assistantMessageId = typeof payload['assistantMessageId'] === 'string' ? payload['assistantMessageId'] : '';
         if (!sessionId || !turnId) return false;
-        const sess = this.db.query<{ status: string; active_turn_id: string | null }, [string]>(
-          'SELECT status, active_turn_id FROM sessions WHERE id = ?',
+        const sess = this.db.query<{ status: string; active_turn_id: string | null; driver_id: string }, [string]>(
+          'SELECT status, active_turn_id, driver_id FROM sessions WHERE id = ?',
         ).get(sessionId);
         // Refuse requeue if session was deleted or is busy running a different turn
         if (!sess || (sess.active_turn_id !== null && sess.active_turn_id !== turnId)) {
@@ -1029,15 +1224,39 @@ export class EventSink {
         ).run(turnId, now, sessionId);
         if (assistantMessageId) {
           this.db.query(
-            'UPDATE messages SET content = \'\', delivery_state = \'streaming\', updated_at = ? WHERE id = ?',
+            "UPDATE messages SET content = '', thinking = NULL, tools_json = '[]', delivery_state = 'streaming', updated_at = ? WHERE id = ?",
           ).run(now, assistantMessageId);
+          this.deltaOffsets.delete(`turn.delta:${turnId}:${assistantMessageId}`);
+          this.deltaOffsets.delete(`turn.thinking_delta:${turnId}:${assistantMessageId}`);
+          turnRestartInfo = {
+            sessionId,
+            turnId,
+            userMessageId,
+            assistantMessageId,
+            driverId: sess.driver_id as SessionRecord['driverId'],
+          };
         }
       }
       const res = this.db.query(
-        'UPDATE outbox SET status = \'pending\', attempts = 0, next_attempt_at = 0, dead_lettered_at = NULL WHERE id = ? AND status = \'dead_letter\'',
+        'UPDATE outbox SET status = \'pending\', attempts = 0, next_attempt_at = 0, last_error = NULL, dead_lettered_at = NULL WHERE id = ? AND status = \'dead_letter\'',
       ).run(id);
       return res.changes > 0;
     })();
+    if (ok && turnRestartInfo) {
+      const info = turnRestartInfo as { sessionId: string; turnId: string; userMessageId: string; assistantMessageId: string; driverId: SessionRecord['driverId'] };
+      this.commit([{
+        sessionId: info.sessionId,
+        event: {
+          type: 'turn.started',
+          sessionId: info.sessionId,
+          turnId: info.turnId,
+          userMessageId: info.userMessageId,
+          assistantMessageId: info.assistantMessageId,
+          driverId: info.driverId,
+        },
+      }]);
+    }
+    return ok;
   }
 
   getIdempotentResponse(key: string, method?: string): unknown | undefined {
@@ -1055,7 +1274,7 @@ export class EventSink {
   saveIdempotentResponse(key: string, method: string, response: unknown): void {
     const now = Date.now();
     this.db.query('INSERT OR REPLACE INTO idempotency (key, method, response_json, created_at) VALUES (?, ?, ?, ?)')
-      .run(key, method, JSON.stringify(response), now);
+      .run(key, method, JSON.stringify(response ?? null), now);
     this.db.query('DELETE FROM idempotency WHERE created_at < ?').run(now - 24 * 60 * 60 * 1000);
   }
 
@@ -1107,6 +1326,7 @@ export class EventSink {
       {
         id: string;
         project_id: string;
+        parent_session_id: string | null;
         title: string;
         driver_id: string;
         model: string | null;
@@ -1114,6 +1334,7 @@ export class EventSink {
         branch_name: string | null;
         status: string;
         active_turn_id: string | null;
+        last_usage_json: string | null;
         created_at: number;
         updated_at: number;
       },
@@ -1121,6 +1342,7 @@ export class EventSink {
     >('SELECT * FROM sessions WHERE INSTR(LOWER(title), ?) > 0 ORDER BY updated_at DESC LIMIT ?').all(needle, clamped).map((r) => ({
       id: r.id,
       projectId: r.project_id,
+      ...(r.parent_session_id !== null ? { parentSessionId: r.parent_session_id } : {}),
       title: r.title,
       driverId: r.driver_id as SessionRecord['driverId'],
       ...(r.model !== null ? { model: r.model } : {}),
@@ -1128,6 +1350,7 @@ export class EventSink {
       ...(r.branch_name !== null ? { branchName: r.branch_name } : {}),
       status: r.status as SessionRecord['status'],
       activeTurnId: r.active_turn_id,
+      ...(r.last_usage_json !== null ? { lastUsage: JSON.parse(r.last_usage_json) as SessionRecord['lastUsage'] } : {}),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     }));
@@ -1139,9 +1362,11 @@ export class EventSink {
         turn_id: string | null;
         role: string;
         content: string;
+        thinking: string | null;
         driver_id: string | null;
         delivery_state: string;
         tools_json: string | null;
+        attachments_json: string | null;
         created_at: number;
         updated_at: number;
       },
@@ -1163,9 +1388,11 @@ export class EventSink {
         ...(r.turn_id !== null ? { turnId: r.turn_id } : {}),
         role: r.role as MessageRecord['role'],
         content: r.content,
+        ...(r.thinking !== null ? { thinking: r.thinking } : {}),
         ...(r.driver_id !== null ? { driverId: r.driver_id as SessionRecord['driverId'] } : {}),
         deliveryState: r.delivery_state as MessageRecord['deliveryState'],
         ...(r.tools_json !== null ? { tools: JSON.parse(r.tools_json) as MessageRecord['tools'] } : {}),
+        ...(r.attachments_json !== null ? { attachments: JSON.parse(r.attachments_json) as MessageRecord['attachments'] } : {}),
         createdAt: r.created_at,
         updatedAt: r.updated_at,
       },
@@ -1173,17 +1400,81 @@ export class EventSink {
     return { sessions, messages };
   }
 
-  /** Rewind a session's messages by removing all messages strictly after `upToMessageId` (tie-breaking on rowid). */
-  rewindSessionMessages(sessionId: string, upToMessageId: string): number {
+  /** Rewind a session's messages by removing all messages strictly after `upToMessageId` (tie-breaking on rowid), or all messages when `upToMessageId` is `null` (`clearAll`). */
+  rewindSessionMessages(sessionId: string, upToMessageId: string | null, secretValues?: readonly string[]): number {
     this.flushStreamingDeltas();
+    let deletedStreaming: Array<{ id: string; turn_id: string | null; content: string; thinking: string | null }>;
+    let removedCount: number;
+    if (upToMessageId !== null) {
+      const anchor = this.db.query<{ created_at: number; rid: number }, [string, string]>(
+        'SELECT created_at, rowid AS rid FROM messages WHERE session_id = ? AND id = ?',
+      ).get(sessionId, upToMessageId);
+      if (!anchor) throw new Error(`Message not found in session: ${upToMessageId}`);
+      deletedStreaming = this.db.query<
+        { id: string; turn_id: string | null; content: string; thinking: string | null },
+        [string, number, number, number]
+      >(
+        "SELECT id, turn_id, content, thinking FROM messages WHERE session_id = ? AND delivery_state = 'streaming' AND (created_at > ? OR (created_at = ? AND rowid > ?))",
+      ).all(sessionId, anchor.created_at, anchor.created_at, anchor.rid);
+      removedCount = this.db.query<{ c: number }, [string, number, number, number]>(
+        'SELECT COUNT(*) AS c FROM messages WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND rowid > ?))',
+      ).get(sessionId, anchor.created_at, anchor.created_at, anchor.rid)?.c ?? 0;
+    } else {
+      const sess = this.getSession(sessionId);
+      if (!sess) throw new Error(`Session not found: ${sessionId}`);
+      deletedStreaming = this.db.query<
+        { id: string; turn_id: string | null; content: string; thinking: string | null },
+        [string]
+      >(
+        "SELECT id, turn_id, content, thinking FROM messages WHERE session_id = ? AND delivery_state = 'streaming'",
+      ).all(sessionId);
+      removedCount = this.db.query<{ c: number }, [string]>(
+        'SELECT COUNT(*) AS c FROM messages WHERE session_id = ?',
+      ).get(sessionId)?.c ?? 0;
+    }
     this.purgeSessionDeltaTracking(sessionId);
-    const anchor = this.db.query<{ created_at: number; rid: number }, [string, string]>(
-      'SELECT created_at, rowid AS rid FROM messages WHERE session_id = ? AND id = ?',
-    ).get(sessionId, upToMessageId);
-    if (!anchor) throw new Error(`Message not found in session: ${upToMessageId}`);
-    return this.db.query(
-      'DELETE FROM messages WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND rowid > ?))',
-    ).run(sessionId, anchor.created_at, anchor.created_at, anchor.rid).changes;
+    // Scrub any split-chunk streaming secrets from WAL delta events BEFORE deleting streaming message rows
+    if (deletedStreaming.length > 0) {
+      const selectDeltaEvents = this.db.query<{ seq: number; payload_json: string }, [string]>(
+        "SELECT seq, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
+      );
+      const updateEventPayload = this.db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
+      let cachedDeltaRows: Array<{ seq: number; payload_json: string }> | undefined;
+      for (const m of deletedStreaming) {
+        const safeContent = redactLocalText(m.content, secretValues);
+        const safeThinking = m.thinking ? redactLocalText(m.thinking, secretValues) : m.thinking;
+        if (safeContent !== m.content || (m.thinking && safeThinking !== m.thinking)) {
+          if (!cachedDeltaRows) cachedDeltaRows = selectDeltaEvents.all(sessionId);
+          for (const evRow of cachedDeltaRows) {
+            try {
+              const parsed = JSON.parse(evRow.payload_json) as { turnId?: string; assistantMessageId?: string; delta?: string };
+              if (
+                parsed.assistantMessageId === m.id
+                && (!m.turn_id || parsed.turnId === m.turn_id)
+                && typeof parsed.delta === 'string'
+              ) {
+                parsed.delta = '[REDACTED]';
+                updateEventPayload.run(JSON.stringify(parsed), evRow.seq);
+              }
+            } catch {
+              // ignore malformed row
+            }
+          }
+        }
+      }
+    }
+    this.commit([
+      {
+        sessionId,
+        event: {
+          type: 'session.rewound',
+          sessionId,
+          ...(upToMessageId !== null ? { upToMessageId } : { clearAll: true }),
+          removedCount,
+        },
+      },
+    ]);
+    return removedCount;
   }
 
   // -------------------------------------------------------------------------
@@ -1216,11 +1507,11 @@ export class EventSink {
   readEventsSince(sinceSeq: number, sessionId?: string): { readonly gap: boolean; readonly events: EventEnvelope[] } {
     this.flushStreamingDeltas();
     const current = this.getCurrentSeq();
-    if (sinceSeq > current) {
+    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || sinceSeq > current) {
       return { gap: true, events: [] };
     }
     const oldest = this.getOldestRetainedSeq();
-    if (oldest > 1 && sinceSeq > 0 && sinceSeq < oldest - 1) {
+    if (oldest > 1 && sinceSeq < oldest - 1) {
       return { gap: true, events: [] };
     }
     const rows = sessionId

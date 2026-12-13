@@ -1,5 +1,12 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafePublicHttpsUrlResolved,
+  isRestrictedHost,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafePublicDestination,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
 
 export interface SlackSocketEnvelope {
   readonly envelope_id?: string | undefined;
@@ -52,6 +59,7 @@ export function verifySlackWebhookSignature(params: {
 export class SlackSocketModeClient {
   private ws: WebSocket | null = null;
   private stopped = false;
+  private startGen = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private connected = false;
 
@@ -59,6 +67,7 @@ export class SlackSocketModeClient {
     private readonly options: {
       readonly appToken: string;
       readonly fetchImpl?: typeof fetch | undefined;
+      readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
       readonly onEvent: (ev: SlackSocketEvent) => void;
       readonly onStateChange?: ((state: 'connected' | 'disconnected' | 'error', detail?: string) => void) | undefined;
@@ -71,38 +80,88 @@ export class SlackSocketModeClient {
 
   async openSocketUrl(): Promise<string> {
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const resp = await fetchImpl('https://slack.com/api/apps.connections.open', {
-      method: 'POST',
-      headers: { authorization: `Bearer ${this.options.appToken}`, 'content-type': 'application/x-www-form-urlencoded' },
-      signal: AbortSignal.timeout(15_000),
-    });
+    const openApiUrl = 'https://slack.com/api/apps.connections.open';
+    const headers = { authorization: `Bearer ${this.options.appToken}`, 'content-type': 'application/x-www-form-urlencoded' };
+    const signal = AbortSignal.timeout(15_000);
+    let resp: Response;
+    if (fetchImpl === fetch) {
+      const dest = await resolveSafePublicDestination(openApiUrl, this.options.dnsLookupFn, { requireHttps: true });
+      resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, signal });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Slack apps.connections.open redirect rejected (HTTP ${resp.status})`);
+      }
+    } else {
+      resp = await fetchImpl(openApiUrl, {
+        method: 'POST',
+        redirect: 'error',
+        headers,
+        signal,
+      });
+    }
     if (!resp.ok) throw new Error(`Slack apps.connections.open failed: HTTP ${resp.status}`);
     const data = (await readBoundedJsonStrict(resp, 64 * 1024, 'Slack connections.open')) as { ok?: boolean; url?: string; error?: string };
     if (!data.ok || !data.url) throw new Error(`Slack Socket Mode rejected: ${data.error ?? 'unknown error'}`);
     const parsed = new URL(data.url);
+    if (parsed.username || parsed.password) {
+      throw new Error('Refused Slack Socket Mode URL containing embedded credentials');
+    }
     if (parsed.protocol !== 'wss:') throw new Error(`Refused non-TLS Slack Socket Mode URL: ${parsed.protocol}`);
+    if (isRestrictedHost(parsed.hostname)) {
+      throw new Error(`Refused restricted host in Slack Socket Mode URL: ${parsed.hostname}`);
+    }
+    const host = parsed.hostname.trim().toLowerCase().replace(/\.$/, '');
+    if (
+      host !== 'slack-msgs.com'
+      && !host.endsWith('.slack-msgs.com')
+      && host !== 'slack.com'
+      && !host.endsWith('.slack.com')
+    ) {
+      throw new Error(`Refused non-Slack Socket Mode hostname: ${parsed.hostname}`);
+    }
+    if (!this.options.webSocketFactory || this.options.dnsLookupFn !== undefined) {
+      const httpsEquivalent = `https://${parsed.host}${parsed.pathname}${parsed.search}`;
+      await assertSafePublicHttpsUrlResolved(httpsEquivalent, this.options.dnsLookupFn);
+    }
     return parsed.toString();
   }
 
   async start(): Promise<void> {
-    this.stop();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try { this.ws.close(); } catch { /* ignore */ }
+      this.ws = null;
+    }
+    this.connected = false;
     this.stopped = false;
+    const gen = ++this.startGen;
     const wsUrl = await this.openSocketUrl();
+    if (this.stopped || gen !== this.startGen) return;
     const ws = this.options.webSocketFactory ? this.options.webSocketFactory(wsUrl) : new WebSocket(wsUrl);
+    if (this.stopped || gen !== this.startGen) {
+      try { ws.close(); } catch { /* ignore */ }
+      return;
+    }
     this.ws = ws;
 
     ws.addEventListener('open', () => {
+      if (this.ws !== ws) return;
       this.connected = true;
       this.options.onStateChange?.('connected');
     });
 
     ws.addEventListener('message', (ev) => {
+      if (this.ws !== ws) return;
       this.handleRawFrame(String(ev.data), (ackPayload) => {
         try { ws.send(ackPayload); } catch { /* ignore */ }
       });
     });
 
     ws.addEventListener('close', () => {
+      if (this.ws !== ws) return;
       this.connected = false;
       this.ws = null;
       this.options.onStateChange?.('disconnected');
@@ -110,6 +169,7 @@ export class SlackSocketModeClient {
     });
 
     ws.addEventListener('error', () => {
+      if (this.ws !== ws) return;
       this.options.onStateChange?.('error', 'WebSocket error');
     });
   }
@@ -145,15 +205,21 @@ export class SlackSocketModeClient {
 
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
+    const gen = this.startGen;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.stopped) void this.start().catch(() => { this.scheduleReconnect(); });
+      if (this.stopped || gen !== this.startGen) return;
+      const attemptGen = this.startGen + 1;
+      void this.start().catch(() => {
+        if (!this.stopped && this.startGen === attemptGen) this.scheduleReconnect();
+      });
     }, 3_000);
     (this.reconnectTimer as unknown as { unref?: () => void }).unref?.();
   }
 
   stop(): void {
     this.stopped = true;
+    this.startGen += 1;
     this.connected = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

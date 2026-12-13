@@ -1,7 +1,9 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 
 export interface WorkflowCondition {
@@ -150,6 +152,43 @@ export interface WorkflowRunOptions {
 const MAX_RETAINED_RUNS = 500;
 const MAX_RETRY_ATTEMPTS = 5;
 const MAX_RETRY_BACKOFF_MS = 30_000;
+const MAX_WORKFLOW_PROMPT_CHARS = 262_144;
+
+function normalizeWorkflowFilePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const normalized = posix.normalize(trimmed.replace(/\\/g, '/')).replace(/^\.\//, '');
+  return normalized === '.' ? '' : normalized;
+}
+
+function interpolateWorkflowPrompt(
+  prompt: string,
+  inputs?: Readonly<Record<string, string>>,
+): string {
+  if (prompt.length > MAX_WORKFLOW_PROMPT_CHARS) {
+    throw new Error(`Interpolated workflow prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
+  }
+  if (!inputs || Object.keys(inputs).length === 0) return prompt;
+  let outputChars = prompt.length;
+  return prompt.replace(/\{\{\s*(?:inputs\.)?([a-zA-Z0-9_.-]+)\s*\}\}/g, (match, key: string) => {
+    const replacement = Object.prototype.hasOwnProperty.call(inputs, key) ? inputs[key]! : match;
+    outputChars += replacement.length - match.length;
+    if (outputChars > MAX_WORKFLOW_PROMPT_CHARS) {
+      throw new Error(`Interpolated workflow prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
+    }
+    return replacement;
+  });
+}
+
+function safeParseStepResults(raw: string | null | undefined): WorkflowStepResult[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as WorkflowStepResult[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
@@ -176,6 +215,7 @@ export class WorkflowEngine {
   private readonly runs: WorkflowRunRecord[] = [];
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly db?: Database | undefined;
+  private disposed = false;
 
   constructor(db?: Database) {
     this.db = db;
@@ -219,20 +259,32 @@ export class WorkflowEngine {
       }
       // Recover orphaned 'running' runs from unclean daemon restart
       const now = Date.now();
+      const orphanedRuns = db.query<{ run_id: string }, []>(
+        "SELECT run_id FROM mod_workflow_runs WHERE status = 'running'",
+      ).all();
       db.query(
         "UPDATE mod_workflow_runs SET status = 'failed', finished_at = COALESCE(finished_at, ?) WHERE status = 'running'",
       ).run(now);
       db.query(
         "UPDATE mod_workflow_step_runs SET status = 'failed', error = COALESCE(error, 'Daemon restarted while workflow run was in progress'), finished_at = COALESCE(finished_at, ?) WHERE status = 'running'",
       ).run(now);
+      for (const orphan of orphanedRuns) {
+        const steps = this.loadRunSteps(orphan.run_id, '[]');
+        if (steps.length > 0) {
+          db.query('UPDATE mod_workflow_runs SET results_json = ? WHERE run_id = ?').run(
+            JSON.stringify(redactValue(steps, 'local')),
+            orphan.run_id,
+          );
+        }
+      }
       this.loadFromDb();
     }
   }
 
   private loadFromDb(): void {
-    if (!this.db) return;
+    if (this.disposed || !this.db) return;
     const rows = this.db.query<{ id: string; name: string; description: string; max_concurrency: number | null; steps_json: string }, []>(
-      'SELECT id, name, description, max_concurrency, steps_json FROM mod_workflows ORDER BY updated_at DESC',
+      'SELECT id, name, description, max_concurrency, steps_json FROM mod_workflows ORDER BY updated_at DESC, rowid DESC',
     ).all();
     for (const r of rows) {
       if (this.defs.has(r.id)) continue;
@@ -256,17 +308,48 @@ export class WorkflowEngine {
   }
 
   define(def: WorkflowDefinition): WorkflowDefinition {
+    if (this.disposed) throw new Error('WorkflowEngine is disposed');
     sortWorkflowSteps(def.steps);
     for (const step of def.steps) {
+      if (step.prompt.length > MAX_WORKFLOW_PROMPT_CHARS) {
+        throw new Error(`Workflow step "${step.id}" prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
+      }
       if (step.when?.op === 'matches') {
         compileSafeWorkflowRegex(step.when.value ?? '');
       }
     }
+    const redactedSteps = redactValue(
+      def.steps.map((s) => {
+        const safePrompt = redactLocalText(s.prompt);
+        if (safePrompt.length > MAX_WORKFLOW_PROMPT_CHARS) {
+          throw new Error(`Workflow step "${s.id}" prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
+        }
+        return {
+          ...s,
+          name: redactLocalText(s.name),
+          prompt: safePrompt,
+          ...(s.when
+            ? {
+                when: {
+                  ...s.when,
+                  ...(s.when.value !== undefined ? { value: redactLocalText(s.when.value) } : {}),
+                },
+              }
+            : {}),
+        };
+      }),
+      'local',
+    ) as WorkflowStepDef[];
+    for (const step of redactedSteps) {
+      if (step.prompt.length > MAX_WORKFLOW_PROMPT_CHARS) {
+        throw new Error(`Workflow step "${step.id}" prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
+      }
+    }
     const normalized: WorkflowDefinition = {
       id: def.id,
-      name: def.name,
+      name: redactLocalText(def.name),
       ...(def.maxConcurrency !== undefined ? { maxConcurrency: Math.max(1, Math.min(16, Math.floor(def.maxConcurrency))) } : {}),
-      steps: def.steps,
+      steps: redactedSteps,
     };
     this.defs.set(normalized.id, normalized);
     this.db?.query(
@@ -283,25 +366,44 @@ export class WorkflowEngine {
   }
 
   list(): WorkflowDefinition[] {
+    if (this.disposed) return [];
     this.loadFromDb();
     return [...this.defs.values()];
   }
 
+  private loadRunSteps(runId: string, fallbackResultsJson: string): WorkflowStepResult[] {
+    if (!this.db) return safeParseStepResults(fallbackResultsJson);
+    const stepRows = this.db.query<
+      { step_id: string; status: string; attempts: number; output: string | null; error: string | null; started_at: number | null; finished_at: number | null },
+      [string]
+    >('SELECT step_id, status, attempts, output, error, started_at, finished_at FROM mod_workflow_step_runs WHERE run_id = ? ORDER BY rowid ASC').all(runId);
+    if (stepRows.length === 0) return safeParseStepResults(fallbackResultsJson);
+    return stepRows.map((s) => ({
+      stepId: s.step_id,
+      status: s.status as WorkflowStepResult['status'],
+      attempts: s.attempts,
+      ...(s.output !== null ? { output: s.output } : {}),
+      ...(s.error !== null ? { error: s.error } : {}),
+      ...(s.started_at !== null ? { startedAt: s.started_at } : {}),
+      ...(s.finished_at !== null ? { finishedAt: s.finished_at } : {}),
+    }));
+  }
+
   listRuns(workflowId?: string, limit = 50): WorkflowRunRecord[] {
+    if (this.disposed) return [];
     const clamped = Math.max(1, Math.min(MAX_RETAINED_RUNS, Math.floor(limit)));
     if (this.db) {
       const rows = workflowId
         ? this.db.query<
             { run_id: string; workflow_id: string; status: string; started_at: number; finished_at: number | null; results_json: string; context_json: string },
             [string, number]
-          >('SELECT * FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC LIMIT ?').all(workflowId, clamped)
+          >('SELECT * FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?').all(workflowId, clamped)
         : this.db.query<
             { run_id: string; workflow_id: string; status: string; started_at: number; finished_at: number | null; results_json: string; context_json: string },
             [number]
-          >('SELECT * FROM mod_workflow_runs ORDER BY started_at DESC LIMIT ?').all(clamped);
+          >('SELECT * FROM mod_workflow_runs ORDER BY started_at DESC, rowid DESC LIMIT ?').all(clamped);
       return rows.map((r) => {
-        let results: WorkflowStepResult[] = [];
-        try { results = JSON.parse(r.results_json) as WorkflowStepResult[]; } catch { results = []; }
+        const results = this.loadRunSteps(r.run_id, r.results_json);
         let inputs: Record<string, string> | undefined;
         try {
           const parsed = JSON.parse(r.context_json) as Record<string, string>;
@@ -323,27 +425,14 @@ export class WorkflowEngine {
   }
 
   getRunDetail(runId: string): WorkflowRunRecord | null {
+    if (this.disposed) return null;
     if (this.db) {
       const r = this.db.query<
         { run_id: string; workflow_id: string; status: string; started_at: number; finished_at: number | null; results_json: string; context_json: string },
         [string]
       >('SELECT * FROM mod_workflow_runs WHERE run_id = ?').get(runId);
       if (!r) return null;
-      const stepRows = this.db.query<
-        { step_id: string; status: string; attempts: number; output: string | null; error: string | null; started_at: number | null; finished_at: number | null },
-        [string]
-      >('SELECT * FROM mod_workflow_step_runs WHERE run_id = ?').all(runId);
-      const results: WorkflowStepResult[] = stepRows.length > 0
-        ? stepRows.map((s) => ({
-            stepId: s.step_id,
-            status: s.status as WorkflowStepResult['status'],
-            attempts: s.attempts,
-            ...(s.output !== null ? { output: s.output } : {}),
-            ...(s.error !== null ? { error: s.error } : {}),
-            ...(s.started_at !== null ? { startedAt: s.started_at } : {}),
-            ...(s.finished_at !== null ? { finishedAt: s.finished_at } : {}),
-          }))
-        : (JSON.parse(r.results_json) as WorkflowStepResult[]);
+      const results = this.loadRunSteps(r.run_id, r.results_json);
       let parsedInputs: Record<string, string> | undefined;
       try {
         const raw = JSON.parse(r.context_json) as Record<string, string>;
@@ -369,7 +458,8 @@ export class WorkflowEngine {
     return true;
   }
 
-  clear(): void {
+  dispose(): void {
+    this.disposed = true;
     for (const ctrl of this.activeControllers.values()) {
       ctrl.abort(new Error('Workflow engine disposed'));
     }
@@ -378,65 +468,79 @@ export class WorkflowEngine {
     this.runs.length = 0;
   }
 
+  clear(): void {
+    this.dispose();
+  }
+
   private persistRunHeader(record: WorkflowRunRecord, isRunning = false): void {
-    if (!this.db) return;
-    this.db.query(`
-      INSERT INTO mod_workflow_runs (run_id, workflow_id, status, started_at, finished_at, results_json, context_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(run_id) DO UPDATE SET
-        status = excluded.status,
-        finished_at = excluded.finished_at,
-        results_json = excluded.results_json
-    `).run(
-      record.runId,
-      record.workflowId,
-      record.status,
-      record.startedAt,
-      isRunning ? null : record.finishedAt,
-      JSON.stringify(record.results),
-      JSON.stringify(record.inputs ?? {}),
-    );
-    // Bound retained runs per workflow and cascade-delete orphaned step rows
-    const pruned = this.db.query<{ run_id: string }, [string, string, number]>(`
-      SELECT run_id FROM mod_workflow_runs
-      WHERE workflow_id = ?
-        AND run_id NOT IN (
-          SELECT run_id FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC LIMIT ?
-        )
-    `).all(record.workflowId, record.workflowId, MAX_RETAINED_RUNS);
-    if (pruned.length > 0) {
-      const tx = this.db.transaction(() => {
-        for (const p of pruned) {
-          this.db!.query('DELETE FROM mod_workflow_step_runs WHERE run_id = ?').run(p.run_id);
-          this.db!.query('DELETE FROM mod_workflow_runs WHERE run_id = ?').run(p.run_id);
-        }
-      });
-      tx();
+    if (this.disposed || !this.db) return;
+    try {
+      this.db.query(`
+        INSERT INTO mod_workflow_runs (run_id, workflow_id, status, started_at, finished_at, results_json, context_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+          status = excluded.status,
+          finished_at = excluded.finished_at,
+          results_json = excluded.results_json
+      `).run(
+        record.runId,
+        record.workflowId,
+        record.status,
+        record.startedAt,
+        isRunning ? null : record.finishedAt,
+        JSON.stringify(redactValue(record.results, 'local')),
+        JSON.stringify(redactValue(record.inputs ?? {}, 'local')),
+      );
+      // Bound retained runs per workflow and cascade-delete orphaned step rows
+      const pruned = this.db.query<{ run_id: string }, [string, string, number]>(`
+        SELECT run_id FROM mod_workflow_runs
+        WHERE workflow_id = ?
+          AND run_id NOT IN (
+            SELECT run_id FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?
+          )
+      `).all(record.workflowId, record.workflowId, MAX_RETAINED_RUNS);
+      if (pruned.length > 0) {
+        const tx = this.db.transaction(() => {
+          for (const p of pruned) {
+            this.db!.query('DELETE FROM mod_workflow_step_runs WHERE run_id = ?').run(p.run_id);
+            this.db!.query('DELETE FROM mod_workflow_runs WHERE run_id = ?').run(p.run_id);
+          }
+        });
+        tx();
+      }
+    } catch (err) {
+      if (this.disposed || (err instanceof Error && /closed/i.test(err.message))) return;
+      throw err;
     }
   }
 
   private persistStepState(runId: string, step: WorkflowStepResult): void {
-    if (!this.db) return;
-    this.db.query(`
-      INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, output, error, started_at, finished_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(run_id, step_id) DO UPDATE SET
-        status = excluded.status,
-        attempts = excluded.attempts,
-        output = excluded.output,
-        error = excluded.error,
-        started_at = excluded.started_at,
-        finished_at = excluded.finished_at
-    `).run(
-      runId,
-      step.stepId,
-      step.status,
-      step.attempts,
-      step.output ?? null,
-      step.error ?? null,
-      step.startedAt ?? null,
-      step.finishedAt ?? null,
-    );
+    if (this.disposed || !this.db) return;
+    try {
+      this.db.query(`
+        INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, output, error, started_at, finished_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, step_id) DO UPDATE SET
+          status = excluded.status,
+          attempts = excluded.attempts,
+          output = excluded.output,
+          error = excluded.error,
+          started_at = excluded.started_at,
+          finished_at = excluded.finished_at
+      `).run(
+        runId,
+        step.stepId,
+        step.status,
+        step.attempts,
+        step.output !== undefined ? redactLocalText(step.output) : null,
+        step.error !== undefined ? redactLocalText(step.error) : null,
+        step.startedAt ?? null,
+        step.finishedAt ?? null,
+      );
+    } catch (err) {
+      if (this.disposed || (err instanceof Error && /closed/i.test(err.message))) return;
+      throw err;
+    }
   }
 
   async run(
@@ -444,6 +548,7 @@ export class WorkflowEngine {
     runner: WorkflowStepRunner,
     opts?: WorkflowRunOptions,
   ): Promise<WorkflowRunRecord> {
+    if (this.disposed) throw new Error('WorkflowEngine is disposed');
     this.loadFromDb();
     const def = this.defs.get(workflowId);
     if (!def) throw new Error(`Unknown workflow: ${workflowId}`);
@@ -456,7 +561,7 @@ export class WorkflowEngine {
       const deps = new Set<string>(step.dependsOn ?? []);
       if (step.when) deps.add(step.when.stepId);
       for (const file of step.files ?? []) {
-        const norm = file.trim();
+        const norm = normalizeWorkflowFilePath(file);
         if (!norm) continue;
         const prev = lastWriterByFile.get(norm);
         if (prev && prev !== step.id) deps.add(prev);
@@ -509,6 +614,7 @@ export class WorkflowEngine {
     const stepById = new Map(ordered.map((s) => [s.id, s]));
 
     const finishStep = (res: WorkflowStepResult): void => {
+      if (this.disposed) return;
       stepState.set(res.stepId, res);
       this.persistStepState(runId, res);
     };
@@ -538,19 +644,35 @@ export class WorkflowEngine {
           attemptsRun = attempt;
           finishStep({ stepId: step.id, status: 'running', attempts: attempt, startedAt: sStart });
           try {
-            const out = await runner(step, { ...outputs }, controller.signal);
+            const interpolatedPrompt = interpolateWorkflowPrompt(step.prompt, opts?.inputs);
+            const effectiveStep: WorkflowStepDef = interpolatedPrompt !== step.prompt
+              ? { ...step, prompt: interpolatedPrompt }
+              : step;
+            const out = await runner(effectiveStep, { ...outputs }, controller.signal);
+            if (this.disposed) return;
+            if (controller.signal.aborted) {
+              finishStep({
+                stepId: step.id,
+                status: 'skipped',
+                attempts: attemptsRun,
+                error: 'Workflow cancelled',
+                startedAt: sStart,
+                finishedAt: Date.now(),
+              });
+              return;
+            }
             Object.defineProperty(outputs, step.id, { value: out, enumerable: true, writable: true, configurable: true });
             finishStep({
               stepId: step.id,
               status: 'done',
               attempts: attempt,
-              output: out,
+              output: redactLocalText(out),
               startedAt: sStart,
               finishedAt: Date.now(),
             });
             return;
           } catch (err) {
-            lastError = err instanceof Error ? err.message : String(err);
+            lastError = redactLocalText(err instanceof Error ? err.message : String(err));
             if (controller.signal.aborted) {
               finishStep({
                 stepId: step.id,
@@ -591,9 +713,14 @@ export class WorkflowEngine {
       })();
 
       inFlight.set(step.id, task);
-      void task.finally(() => {
-        inFlight.delete(step.id);
-      });
+      task.then(
+        () => {
+          inFlight.delete(step.id);
+        },
+        () => {
+          inFlight.delete(step.id);
+        },
+      );
     };
 
     try {
@@ -634,7 +761,7 @@ export class WorkflowEngine {
             progressed = true;
             continue;
           }
-          if (hasSkippedDep && !step.when && depPolicy !== 'run') {
+          if (hasSkippedDep && depPolicy !== 'run') {
             pendingSteps.delete(stepId);
             finishStep({ stepId, status: 'skipped', attempts: 0, error: 'Upstream dependency skipped', finishedAt: Date.now() });
             progressed = true;
@@ -678,6 +805,9 @@ export class WorkflowEngine {
         ? 'failed'
         : 'completed';
 
+    const redactedInputs = opts?.inputs
+      ? (redactValue(opts.inputs, 'local') as Record<string, string>)
+      : undefined;
     const record: WorkflowRunRecord = {
       runId,
       workflowId,
@@ -685,12 +815,14 @@ export class WorkflowEngine {
       startedAt,
       finishedAt: Date.now(),
       results: finalResults,
-      ...(opts?.inputs ? { inputs: opts.inputs } : {}),
+      ...(redactedInputs ? { inputs: redactedInputs } : {}),
     };
-    this.persistRunHeader(record);
-    this.runs.unshift(record);
-    if (this.runs.length > MAX_RETAINED_RUNS) {
-      this.runs.length = MAX_RETAINED_RUNS;
+    if (!this.disposed) {
+      this.persistRunHeader(record);
+      this.runs.unshift(record);
+      if (this.runs.length > MAX_RETAINED_RUNS) {
+        this.runs.length = MAX_RETAINED_RUNS;
+      }
     }
     return record;
   }
@@ -699,6 +831,7 @@ export class WorkflowEngine {
 export function createWorkflowsModule(
   engineOrDb?: WorkflowEngine | Database,
   defaultRunner: WorkflowStepRunner = async (step) => `Completed: ${step.name}`,
+  options?: { readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined },
 ): GoodVibesModule {
   let engine: WorkflowEngine | undefined = engineOrDb instanceof WorkflowEngine ? engineOrDb : undefined;
   const db = engineOrDb && !(engineOrDb instanceof WorkflowEngine) ? engineOrDb : undefined;
@@ -728,7 +861,7 @@ export function createWorkflowsModule(
           steps: z.array(z.object({
             id: z.string().trim().min(1),
             name: z.string().trim().min(1),
-            prompt: z.string().trim().min(1),
+            prompt: z.string().trim().min(1).max(MAX_WORKFLOW_PROMPT_CHARS),
             dependsOn: z.array(z.string()).optional(),
             when: z.object({
               stepId: z.string().min(1),
@@ -796,7 +929,13 @@ export function createWorkflowsModule(
         riskClass: 'exec',
         inputSchema: z.object({ workflowId: z.string().min(1), inputs: z.record(z.string()).optional() }),
         activityLabel: (i) => `Running workflow ${(i as { workflowId?: string }).workflowId ?? ''}`,
-        execute: async (i) => {
+        execute: async (i, toolCtx) => {
+          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+            return {
+              output: 'Non-owner session cannot run owner workflows.',
+              isError: true,
+            };
+          }
           const parsed = i as { workflowId: string; inputs?: Record<string, string> };
           const run = await eng.run(parsed.workflowId, defaultRunner, { inputs: parsed.inputs });
           return { output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)`, detail: run.runId, isError: run.status === 'failed' };
@@ -804,7 +943,10 @@ export function createWorkflowsModule(
       });
     },
     dispose() {
-      engine?.clear();
+      engine?.dispose();
+      if (!(engineOrDb instanceof WorkflowEngine)) {
+        engine = undefined;
+      }
     },
   });
 }

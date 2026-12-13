@@ -171,6 +171,7 @@ describe('TUI double-buffered full-screen compositor & input decoder', () => {
     const compositor = new TuiCompositor(
       (ansi) => writes.push(ansi),
       () => ({ cols: 100, rows: 24 }),
+      { capability: 'truecolor', syncedOutput: true },
     );
     const theme = resolveTuiTheme('goodvibes-dark', {});
     const composer = new ComposerBuffer();
@@ -255,5 +256,95 @@ describe('TUI double-buffered full-screen compositor & input decoder', () => {
 
     compositor.leave();
     expect(writes[writes.length - 1]).toBe(ALT_SCREEN_LEAVE);
+  });
+
+  test('F-R7 P2-2: maxScroll accounts for Back-to-bottom pill so scrollToTop(), scrollToHistoryRow(0), and Ctrl+F match on line 0 all visibly render line-0 with scrollTop === 0', () => {
+    const theme = resolveTuiTheme('goodvibes-dark', {});
+    const composer = new ComposerBuffer();
+    const lines25 = Array.from({ length: 25 }, (_, i) => `line-${i}`);
+    const baseState: CompositorRenderState = {
+      header: {
+        driverId: 'native',
+        model: 'openai/gpt-5',
+        permissionMode: 'jev-decides',
+        gitBranch: 'goodvibes-next',
+        activeFleetCount: 0,
+        pendingApprovals: 0,
+        queuedCount: 0,
+        turnRunning: false,
+      },
+      splash: {
+        workingDir: '/tmp/repo',
+        model: 'openai/gpt-5',
+        provider: 'native',
+        toolCount: 16,
+        version: '4.0.0-alpha.1',
+      },
+      transcriptLines: lines25,
+      composer,
+      queued: [],
+      fleetPaneOpen: false,
+      fleetNodes: [],
+      theme,
+      noColor: true,
+    };
+
+    // Total chrome without search bar: 2 header rows + 3 composer box rows + 1 hint row = 6 rows -> height 16 gives viewportHeight === 10
+    const compositor = new TuiCompositor(
+      () => {},
+      () => ({ cols: 80, rows: 16 }),
+    );
+
+    // 1. At bottom (`scrollOffset === 0`): shows last 10 lines (`line-15`..`line-24`), no pill, `maxScrollOffset === 25 - 9 === 16`
+    const bottomFrame = compositor.render(baseState);
+    expect(bottomFrame.transcriptHeight).toBe(10);
+    expect(bottomFrame.scrollOffset).toBe(0);
+    expect(bottomFrame.maxScrollOffset).toBe(16);
+    expect(bottomFrame.scrollTop).toBe(15);
+    const bottomText = stripAnsi(bottomFrame.rows.join('\n'));
+    expect(bottomText).toContain('line-15');
+    expect(bottomText).toContain('line-24');
+    expect(bottomText).not.toContain('Back to bottom');
+
+    // 2. `scrollToTop()` reveals `line-0`..`line-8` with `scrollTop === 0` and pill on row 10
+    compositor.scrollToTop();
+    const topFrame = compositor.render(baseState);
+    expect(topFrame.scrollOffset).toBe(16);
+    expect(topFrame.scrollTop).toBe(0);
+    expect(topFrame.transcriptHeight).toBe(9);
+    const topText = stripAnsi(topFrame.rows.join('\n'));
+    expect(topText).toContain('line-0');
+    expect(topText).toContain('line-8');
+    expect(topText).not.toContain('line-9');
+    expect(topText).toContain('Back to bottom (16 lines below');
+
+    // 3. `scrollToHistoryRow(0)` from bottom reveals `line-0` with `scrollTop === 0`
+    compositor.scrollToBottom();
+    compositor.render(baseState);
+    compositor.scrollToHistoryRow(0);
+    const row0Frame = compositor.render(baseState);
+    expect(row0Frame.scrollTop).toBe(0);
+    expect(stripAnsi(row0Frame.rows.join('\n'))).toContain('line-0');
+    expect(stripAnsi(row0Frame.rows.join('\n'))).toContain('Back to bottom (16 lines below');
+
+    // 4. `Ctrl+F` match on `line-0` (height 17 so viewportHeight === 10 with 1-row search bar) reveals `line-0` with `scrollTop === 0`
+    const searchFrame = buildScreenFrame(
+      80,
+      17,
+      { ...baseState, search: { active: true, query: 'line-0', matchIndex: 0 } },
+      0,
+    );
+    expect(searchFrame.searchMatchCount).toBe(1);
+    expect(searchFrame.scrollTop).toBe(0);
+    expect(searchFrame.scrollOffset).toBe(16);
+    expect(stripAnsi(searchFrame.rows.join('\n'))).toContain('line-0');
+    expect(stripAnsi(searchFrame.rows.join('\n'))).toContain('Back to bottom (16 lines below');
+
+    // 5. Transcript that fits exactly (`10` lines in `viewportHeight = 10`) has `maxScrollOffset === 0` and no pill
+    const fitsFrame = buildScreenFrame(80, 16, { ...baseState, transcriptLines: lines25.slice(0, 10) }, 5);
+    expect(fitsFrame.maxScrollOffset).toBe(0);
+    expect(fitsFrame.scrollOffset).toBe(0);
+    expect(fitsFrame.scrollTop).toBe(0);
+    expect(stripAnsi(fitsFrame.rows.join('\n'))).not.toContain('Back to bottom');
   });
 });

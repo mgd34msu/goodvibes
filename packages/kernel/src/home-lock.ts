@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
-import { chmodSync, closeSync, constants, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, lstatSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { ensurePrivateDir, verifyHomeCustody, writeFileAtomic } from '@goodvibes/sandbox';
 
 /**
  * Single-writer process guard for a GoodVibes v4 state directory (`~/.goodvibes/next/`),
@@ -92,15 +93,7 @@ function isSqliteBusyError(err: unknown): boolean {
 }
 
 function writeAdvisoryClaimAtomic(claimPath: string, claim: HomeOwnerClaim): void {
-  const tmpPath = `${claimPath}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    writeFileSync(tmpPath, `${JSON.stringify(claim, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    try { chmodSync(tmpPath, 0o600); } catch { /* ignore */ }
-    renameSync(tmpPath, claimPath);
-  } catch (err) {
-    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
-    throw err;
-  }
+  writeFileAtomic(claimPath, `${JSON.stringify(claim, null, 2)}\n`, { mode: 0o600, ensurePrivateParent: true });
 }
 
 function ensurePrivateLockFile(lockPath: string): void {
@@ -110,25 +103,36 @@ function ensurePrivateLockFile(lockPath: string): void {
   } catch (err) {
     const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
     if (code !== 'EEXIST') throw err;
+    const lst = lstatSync(lockPath);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new Error(`Refused lock file "${lockPath}": must be a regular file, not a symlink`);
+    }
   }
   try { chmodSync(lockPath, 0o600); } catch { /* ignore */ }
 }
 
 /**
  * Claim exclusive single-writer ownership of `dataDir`.
- * Re-entrant within the same process (ref-counted); refuses with `HomeLockBusyError`
+ * Re-entrant within the same process (ref-counted by canonical realpath); refuses with `HomeLockBusyError`
  * when another live process owns the kernel lock, or `HomeLockUnavailableError` on
  * filesystem/permission/corruption failures.
  */
 export function acquireHomeSingleWriterLock(dataDir: string, options?: AcquireHomeLockOptions): HeldHomeLock {
   const resolvedDir = resolve(dataDir);
+  const custodyRefusal = verifyHomeCustody(resolvedDir);
+  if (custodyRefusal) {
+    throw new HomeLockUnavailableError(resolvedDir, custodyRefusal);
+  }
   try {
-    mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+    ensurePrivateDir(resolvedDir);
   } catch (err) {
     throw new HomeLockUnavailableError(resolvedDir, err instanceof Error ? err.message : String(err));
   }
-  const lockPath = join(resolvedDir, 'owner.writer.sqlite');
-  const claimPath = join(resolvedDir, 'owner.json');
+  const canonicalDir = (() => {
+    try { return realpathSync(resolvedDir); } catch { return resolvedDir; }
+  })();
+  const lockPath = join(canonicalDir, 'owner.writer.sqlite');
+  const claimPath = join(canonicalDir, 'owner.json');
 
   const existing = heldByLockPath.get(lockPath);
   if (existing) {

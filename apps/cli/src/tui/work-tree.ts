@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { createEmptyCell, stringToLine, type Cell, type Line } from './cell-grid.ts';
 import { getDisplayWidth, truncateDisplay } from './width.ts';
 
@@ -299,8 +300,21 @@ export interface PaintedWorkTreeBlock {
   readonly startRow: number;
   readonly endRow: number;
   readonly rawContent: string;
+  readonly folded?: boolean | undefined;
   readonly agentId?: string | undefined;
   readonly processId?: string | undefined;
+}
+
+export interface PaintWorkTreeOptions {
+  readonly events: readonly LaneEvent[];
+  readonly width: number;
+  readonly expandedIds?: ReadonlySet<string> | undefined;
+  readonly foldedIds?: ReadonlySet<string> | undefined;
+  readonly unfoldedIds?: ReadonlySet<string> | undefined;
+  readonly uncappedIds?: ReadonlySet<string> | undefined;
+  readonly focusedId?: string | undefined;
+  readonly glyphMode?: LaneGlyphMode | undefined;
+  readonly isLight?: boolean | undefined;
 }
 
 export interface PaintedWorkTree {
@@ -374,29 +388,95 @@ function buildGutterCells(
  * foldable bead bodies (capped at `BODY_CAP=12` or `DIFF_CAP=40`, expandable with `moreKeys`),
  * semantic diff header chips, and navigable `blocks` index.
  */
-export function paintWorkTree(options: {
-  readonly events: readonly LaneEvent[];
-  readonly width: number;
-  readonly expandedIds?: ReadonlySet<string> | undefined;
-  readonly uncappedIds?: ReadonlySet<string> | undefined;
-  readonly focusedId?: string | undefined;
-  readonly glyphMode?: LaneGlyphMode | undefined;
-}): PaintedWorkTree {
+export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
   const expandedIds = options.expandedIds ?? new Set<string>();
+  const foldedIds = options.foldedIds ?? new Set<string>();
   const glyphs = LANE_GLYPHS[options.glyphMode ?? detectLaneGlyphMode()];
   const width = Math.max(32, options.width);
-  const layout = layoutLaneGraph(options.events);
+  const bodyBg = options.isLight ? '#f6f8fa' : '#161b22';
+
+  // Filter out child rows belonging to folded turns or folded spawned lanes BEFORE laying out the graph
+  const visibleEvents: LaneEvent[] = [];
+  const hiddenCountsByHeader = new Map<string, number>();
+  let activeFoldedTurnId: string | null = null;
+  const foldedLanes = new Map<string, string>(); // laneId -> spawnEventId
+  for (const ev of options.events) {
+    if (ev.kind === 'head' || ev.kind === 'turn') {
+      activeFoldedTurnId = null;
+      visibleEvents.push(ev);
+      const isTurnFolded = foldedIds.has(ev.id) || (ev.kind === 'turn' && Boolean(ev.folded) && !options.unfoldedIds?.has(ev.id));
+      if (ev.kind === 'turn' && isTurnFolded) {
+        activeFoldedTurnId = ev.id;
+        hiddenCountsByHeader.set(ev.id, 0);
+      }
+      continue;
+    }
+    if (activeFoldedTurnId !== null) {
+      hiddenCountsByHeader.set(activeFoldedTurnId, (hiddenCountsByHeader.get(activeFoldedTurnId) ?? 0) + 1);
+      continue;
+    }
+    if (ev.kind === 'spawn') {
+      if (foldedLanes.has(ev.parent)) {
+        const ownerId = foldedLanes.get(ev.parent)!;
+        foldedLanes.set(ev.lane, ownerId);
+        hiddenCountsByHeader.set(ownerId, (hiddenCountsByHeader.get(ownerId) ?? 0) + 1);
+        continue;
+      }
+      if (foldedIds.has(ev.id)) {
+        visibleEvents.push({
+          kind: 'folded',
+          id: ev.id,
+          lane: ev.parent,
+          child: ev.lane,
+          label: ev.label,
+          ...(ev.agentId ? { agentId: ev.agentId } : {}),
+        });
+        foldedLanes.set(ev.lane, ev.id);
+        hiddenCountsByHeader.set(ev.id, 0);
+      } else {
+        visibleEvents.push(ev);
+      }
+      continue;
+    }
+    if (ev.kind === 'folded' && foldedLanes.has(ev.lane)) {
+      const ownerId = foldedLanes.get(ev.lane)!;
+      hiddenCountsByHeader.set(ownerId, (hiddenCountsByHeader.get(ownerId) ?? 0) + 1);
+      continue;
+    }
+    if ((ev.kind === 'bead' || ev.kind === 'row' || ev.kind === 'merge') && foldedLanes.has(ev.lane)) {
+      const ownerId = foldedLanes.get(ev.lane)!;
+      hiddenCountsByHeader.set(ownerId, (hiddenCountsByHeader.get(ownerId) ?? 0) + 1);
+      if (ev.kind === 'merge') foldedLanes.delete(ev.lane);
+      continue;
+    }
+    visibleEvents.push(ev);
+  }
+
+  const layout = layoutLaneGraph(visibleEvents);
   const textCol = GUTTER_X + layout.gutterWidth;
-  const textWidth = Math.max(12, width - textCol - 2);
+  const textWidth = Math.max(8, width - textCol - 2);
   const lines: Line[] = [];
   const blocks: PaintedWorkTreeBlock[] = [];
 
-  for (let i = 0; i < options.events.length; i += 1) {
-    const ev = options.events[i]!;
+  const finalizeRow = (row: Line): Line => {
+    if (row.length > width) {
+      row.length = width;
+      if (width > 0 && row[width - 1]!.char !== '' && getDisplayWidth(row[width - 1]!.char) > 1) {
+        row[width - 1] = { ...row[width - 1]!, char: ' ' };
+      }
+    }
+    while (row.length < width) row.push(createEmptyCell());
+    return row;
+  };
+
+  for (let i = 0; i < visibleEvents.length; i += 1) {
+    const ev = visibleEvents[i]!;
     const gRow = layout.rows[i]!;
     const cRow = layout.cont[i]!;
     const isFocused = options.focusedId === ev.id;
     const isExpanded = expandedIds.has(ev.id);
+    const isFolded = foldedIds.has(ev.id) || (ev.kind === 'turn' && Boolean(ev.folded) && !options.unfoldedIds?.has(ev.id));
+    const hiddenCount = hiddenCountsByHeader.get(ev.id) ?? 0;
     const startRow = lines.length;
 
     const beadStatus = ev.kind === 'bead' ? ev.status : undefined;
@@ -411,34 +491,41 @@ export function paintWorkTree(options: {
 
     if (ev.kind === 'head' || ev.kind === 'turn') {
       blockKind = 'turn';
-      const foldMark = ev.kind === 'turn' ? `${ev.folded ? glyphs.foldClosed : glyphs.foldOpen} ` : '';
-      titleText = `${foldMark}${ev.label}`;
-      rawContent = ev.label;
+      const foldMark = ev.kind === 'turn' ? `${isFolded ? glyphs.foldClosed : glyphs.foldOpen} ` : '';
+      const safeLabel = sanitizeDisplayText(ev.label);
+      titleText = `${foldMark}${safeLabel}`;
+      if (isFolded && hiddenCount > 0) rightText = `${hiddenCount} hidden`;
+      rawContent = safeLabel;
     } else if (ev.kind === 'spawn' || ev.kind === 'folded') {
       blockKind = 'lane';
       agentId = ev.agentId;
-      titleText = `${isExpanded ? glyphs.foldOpen : glyphs.foldClosed} ${ev.label}`;
-      rawContent = ev.label;
+      const safeLabel = sanitizeDisplayText(ev.label);
+      titleText = `${isFolded || ev.kind === 'folded' ? glyphs.foldClosed : glyphs.foldOpen} ${safeLabel}`;
+      if (isFolded && hiddenCount > 0) rightText = `${hiddenCount} hidden`;
+      rawContent = safeLabel;
     } else if (ev.kind === 'bead') {
       blockKind = 'bead';
       processId = ev.processId;
       const hasBody = (ev.bodyLines?.length ?? 0) > 0;
       const foldMark = hasBody ? `${isExpanded ? glyphs.foldOpen : glyphs.foldClosed} ` : '  ';
-      titleText = `${foldMark}${ev.tool}${ev.arg ? ` ${ev.arg}` : ''}`;
+      const safeTool = sanitizeDisplayText(ev.tool);
+      const safeArg = ev.arg ? sanitizeDisplayText(ev.arg) : '';
+      titleText = `${foldMark}${safeTool}${safeArg ? ` ${safeArg}` : ''}`;
       const bits: string[] = [];
-      if (ev.summary) bits.push(ev.summary);
+      if (ev.summary) bits.push(sanitizeDisplayText(ev.summary));
       if (ev.elapsedMs !== undefined) bits.push(`${ev.elapsedMs}ms`);
       rightText = bits.join('  ');
-      rawContent = [titleText.trim(), ...(ev.bodyLines ?? [])].join('\n');
+      rawContent = [titleText.trim(), ...(ev.bodyLines ?? []).map((l) => stripAllAnsi(l))].join('\n');
     } else if (ev.kind === 'merge') {
-      titleText = ev.label ?? `merged ${ev.lane}`;
+      titleText = sanitizeDisplayText(ev.label ?? `merged ${ev.lane}`);
       rawContent = titleText;
     } else if (ev.kind === 'answer') {
-      titleText = `${glyphs.answerMark} ${ev.label}`;
-      rawContent = ev.label;
+      const safeLabel = sanitizeDisplayText(ev.label);
+      titleText = `${glyphs.answerMark} ${safeLabel}`;
+      rawContent = safeLabel;
     } else {
-      titleText = ev.label;
-      rawContent = ev.label;
+      titleText = sanitizeDisplayText(ev.label);
+      rawContent = titleText;
     }
 
     const rightWidth = getDisplayWidth(rightText);
@@ -449,38 +536,31 @@ export function paintWorkTree(options: {
       `${leftTrimmed}${rightText ? `${' '.repeat(gap)}\x1b[38;5;244m${rightText}\x1b[0m` : ''}`,
       { width: textWidth },
     );
-    const fullRow: Line = [...prefix, ...contentLine];
-    while (fullRow.length < width) fullRow.push(createEmptyCell());
-    lines.push(fullRow);
+    lines.push(finalizeRow([...prefix, ...contentLine]));
 
     // Opened bead body inset panel
     if (ev.kind === 'bead' && isExpanded && ev.bodyLines && ev.bodyLines.length > 0) {
       const cap = options.uncappedIds?.has(ev.id) ? ev.bodyLines.length : (ev.isDiff ? DIFF_CAP : BODY_CAP);
       if (ev.diffSummary) {
         const contPrefix = buildGutterCells(cRow, glyphs, isFocused);
-        const chip = stringToLine(`  \x1b[38;5;44m${truncateDisplay(ev.diffSummary, textWidth - 4)}\x1b[0m`, { width: textWidth, chrome: true });
-        const chipRow: Line = [...contPrefix, ...chip];
-        while (chipRow.length < width) chipRow.push(createEmptyCell());
-        lines.push(chipRow);
+        const chip = stringToLine(`  \x1b[38;5;44m${truncateDisplay(sanitizeDisplayText(ev.diffSummary), Math.max(4, textWidth - 4))}\x1b[0m`, { width: textWidth, chrome: true });
+        lines.push(finalizeRow([...contPrefix, ...chip]));
       }
       const visible = ev.bodyLines.slice(0, cap);
       for (const bLine of visible) {
         const contPrefix = buildGutterCells(cRow, glyphs, isFocused);
-        const bodyCells = stringToLine(`  ${truncateDisplay(bLine, textWidth - 4)}`, { width: textWidth, verbatim: true });
+        const safeBody = stripAllAnsi(bLine).replace(/[\r\n]+/g, ' ');
+        const bodyCells = stringToLine(`  ${truncateDisplay(safeBody, Math.max(4, textWidth - 4))}`, { width: textWidth, verbatim: true });
         for (const c of bodyCells) {
-          if (!c.bg) c.bg = '#161b22';
+          if (!c.bg) c.bg = bodyBg;
         }
-        const row: Line = [...contPrefix, ...bodyCells];
-        while (row.length < width) row.push(createEmptyCell());
-        lines.push(row);
+        lines.push(finalizeRow([...contPrefix, ...bodyCells]));
       }
       if (ev.bodyLines.length > visible.length) {
         const remaining = ev.bodyLines.length - visible.length;
         const contPrefix = buildGutterCells(cRow, glyphs, isFocused);
         const moreCells = stringToLine(`  \x1b[38;5;244m… ${remaining} more (press → to expand all)\x1b[0m`, { width: textWidth, chrome: true });
-        const row: Line = [...contPrefix, ...moreCells];
-        while (row.length < width) row.push(createEmptyCell());
-        lines.push(row);
+        lines.push(finalizeRow([...contPrefix, ...moreCells]));
       }
     }
 
@@ -491,6 +571,7 @@ export function paintWorkTree(options: {
         startRow,
         endRow: lines.length - 1,
         rawContent,
+        ...(isFolded ? { folded: true } : {}),
         ...(agentId ? { agentId } : {}),
         ...(processId ? { processId } : {}),
       });
@@ -504,6 +585,8 @@ export interface WorkTreeKeyAction {
   readonly handled: boolean;
   readonly passThrough?: boolean | undefined;
   readonly copyBlock?: PaintedWorkTreeBlock | undefined;
+  readonly saveBlock?: PaintedWorkTreeBlock | undefined;
+  readonly bookmarkBlock?: PaintedWorkTreeBlock | undefined;
   readonly openAgentId?: string | undefined;
   readonly openProcessId?: string | undefined;
   readonly scrollToRow?: number | undefined;
@@ -511,12 +594,14 @@ export interface WorkTreeKeyAction {
 
 /**
  * Keyboard focus & fold controller for the Work Tree (`Alt+Up` enters focus; `Up/Down` navigates;
- * `Left/Right` folds/expands/uncaps; `Enter` activates/toggles; `y` copies; `Esc` leaves focus;
- * typing any other key leaves focus and passes through to the composer).
+ * `Left/Right` folds/expands/uncaps; `Enter` activates/toggles; `y` copies; `s` saves; `b` bookmarks;
+ * `Esc` leaves focus; typing any other key leaves focus and passes through to the composer).
  */
 export class WorkTreeFocusController {
   private focusedId: string | undefined;
   private readonly expanded = new Set<string>();
+  private readonly folded = new Set<string>();
+  private readonly unfolded = new Set<string>();
   private readonly uncapped = new Set<string>();
 
   isFocused(): boolean {
@@ -531,8 +616,33 @@ export class WorkTreeFocusController {
     return this.expanded;
   }
 
+  getFoldedIds(): ReadonlySet<string> {
+    return this.folded;
+  }
+
+  getUnfoldedIds(): ReadonlySet<string> {
+    return this.unfolded;
+  }
+
   getUncappedIds(): ReadonlySet<string> {
     return this.uncapped;
+  }
+
+  setFolded(id: string, isFolded: boolean): void {
+    if (isFolded) {
+      this.folded.add(id);
+      this.unfolded.delete(id);
+    } else {
+      this.folded.delete(id);
+      this.unfolded.add(id);
+    }
+  }
+
+  resetFolds(): void {
+    this.expanded.clear();
+    this.folded.clear();
+    this.unfolded.clear();
+    this.uncapped.clear();
   }
 
   enterFocus(blocks: readonly PaintedWorkTreeBlock[], anchorRow?: number): boolean {
@@ -571,6 +681,11 @@ export class WorkTreeFocusController {
       return { handled: false };
     }
 
+    if (blocks.length === 0) {
+      this.leaveFocus();
+      return key.name === 'escape' ? { handled: true } : { handled: false, passThrough: true };
+    }
+
     const idx = blocks.findIndex((b) => b.id === this.focusedId);
     const current = idx >= 0 ? blocks[idx] : undefined;
 
@@ -579,19 +694,19 @@ export class WorkTreeFocusController {
       return { handled: true };
     }
     if (key.name === 'up') {
-      if (blocks.length === 0) return { handled: true };
       const next = blocks[Math.max(0, (idx < 0 ? blocks.length - 1 : idx - 1))]!;
       this.focusedId = next.id;
       return { handled: true, scrollToRow: next.startRow };
     }
     if (key.name === 'down') {
-      if (blocks.length === 0) return { handled: true };
       const next = blocks[Math.min(blocks.length - 1, (idx < 0 ? 0 : idx + 1))]!;
       this.focusedId = next.id;
       return { handled: true, scrollToRow: next.startRow };
     }
     if (key.name === 'left' && current) {
-      if (this.uncapped.has(current.id)) {
+      if (current.kind === 'turn' || current.kind === 'lane') {
+        this.setFolded(current.id, true);
+      } else if (this.uncapped.has(current.id)) {
         this.uncapped.delete(current.id);
       } else {
         this.expanded.delete(current.id);
@@ -599,7 +714,9 @@ export class WorkTreeFocusController {
       return { handled: true };
     }
     if (key.name === 'right' && current) {
-      if (!this.expanded.has(current.id)) {
+      if (current.kind === 'turn' || current.kind === 'lane') {
+        this.setFolded(current.id, false);
+      } else if (!this.expanded.has(current.id)) {
         this.expanded.add(current.id);
       } else {
         this.uncapped.add(current.id);
@@ -609,7 +726,10 @@ export class WorkTreeFocusController {
     if (key.name === 'return' && current) {
       if (current.agentId) return { handled: true, openAgentId: current.agentId };
       if (current.processId) return { handled: true, openProcessId: current.processId };
-      if (this.expanded.has(current.id)) {
+      if (current.kind === 'turn' || current.kind === 'lane') {
+        const currentlyFolded = current.folded ?? this.folded.has(current.id);
+        this.setFolded(current.id, !currentlyFolded);
+      } else if (this.expanded.has(current.id)) {
         this.expanded.delete(current.id);
         this.uncapped.delete(current.id);
       } else {
@@ -619,6 +739,12 @@ export class WorkTreeFocusController {
     }
     if (key.name === 'y' && !key.ctrl && !key.alt && current) {
       return { handled: true, copyBlock: current };
+    }
+    if (key.name === 's' && !key.ctrl && !key.alt && current) {
+      return { handled: true, saveBlock: current };
+    }
+    if (key.name === 'b' && !key.ctrl && !key.alt && current) {
+      return { handled: true, bookmarkBlock: current };
     }
 
     // Any other key immediately leaves work-tree focus and passes straight through to the composer
@@ -657,5 +783,29 @@ export class WorkTreeFoldStore {
     const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
     writeFileSync(tmp, `${JSON.stringify({ version: 1, folds: bounded }, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, this.filePath);
+  }
+
+  /** Load only folds scoped to `sessionId`, preserving other sessions' persisted fold states. */
+  loadForSession(sessionId: string): Record<string, boolean> {
+    const prefix = `${sessionId}::`;
+    const all = this.load();
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(all)) {
+      if (k.startsWith(prefix)) out[k.slice(prefix.length)] = Boolean(v);
+    }
+    return out;
+  }
+
+  /** Merge `sessionId`-scoped fold states into the sidecar store without overwriting other sessions. */
+  saveForSession(sessionId: string, sessionFolds: Readonly<Record<string, boolean>>): void {
+    const prefix = `${sessionId}::`;
+    const merged = this.load();
+    for (const k of Object.keys(merged)) {
+      if (k.startsWith(prefix)) delete merged[k];
+    }
+    for (const [k, v] of Object.entries(sessionFolds)) {
+      merged[`${prefix}${k}`] = Boolean(v);
+    }
+    this.save(merged);
   }
 }

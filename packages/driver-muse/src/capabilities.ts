@@ -4,6 +4,7 @@ import {
   NdjsonLineBuffer,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
+  resolveSafeProbeCwd,
   type DriverModelInfo,
   type DriverUsageLimits,
   type DriverUsageWindow,
@@ -14,6 +15,7 @@ import {
   stopChildGracefully,
   type ContainedProcessHandle,
   type ContainedRunResult,
+  type SpawnSandboxPolicy,
 } from '@goodvibes/sandbox';
 
 /**
@@ -67,12 +69,11 @@ export async function checkMuseStatus(options?: {
       replaceEnv: true,
       timeoutMs: opts.timeoutMs,
       maxOutputBytes: opts.maxOutputBytes,
-      useBubblewrap: false,
     })
   );
   try {
     const res = await runner([found, '--version'], {
-      cwd: process.cwd(),
+      cwd: resolveSafeProbeCwd(),
       env,
       timeoutMs: 8_000,
       maxOutputBytes: 16 * 1024,
@@ -113,33 +114,43 @@ export async function probeMuseModels(options?: {
   readonly cwd?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
   readonly spawnImpl?: MuseProbeSpawnFn | undefined;
 }): Promise<DriverModelInfo[]> {
   const bin = options?.binaryPath ?? resolveHarnessBinary('muse', { env: options?.env });
   if (!bin && !options?.spawnImpl) return [];
-  const cwd = options?.cwd ?? process.cwd();
+  const cwd = resolveSafeProbeCwd(options?.cwd);
   const env = buildMuseHarnessEnv(options?.env ?? process.env);
   const timeoutMs = Math.max(500, options?.timeoutMs ?? 12_000);
   const args = ['serve', '--disable-shell', '--disable-write', '--no-session-log'];
-  const binds = resolveHarnessSandboxBinds('muse');
-  const proc = options?.spawnImpl
-    ? options.spawnImpl([bin ?? 'muse', ...args], { cwd, env })
-    : spawnContainedProcess([bin!, ...args], {
-        cwd,
-        env,
-        sandboxPolicy: 'contain',
-        boundary: 'host-allowed',
-        isolateNetwork: false,
-        extraRoBinds: binds.extraRoBinds,
-        extraRwBinds: binds.extraRwBinds,
-      });
+  const binds = resolveHarnessSandboxBinds('muse', { env });
+  let proc: Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'>;
+  try {
+    proc = options?.spawnImpl
+      ? options.spawnImpl([bin ?? 'muse', ...args], { cwd, env })
+      : spawnContainedProcess([bin!, ...args], {
+          cwd,
+          env,
+          sandboxPolicy: options?.sandboxPolicy ?? 'contain',
+          boundary: 'host-allowed',
+          isolateNetwork: false,
+          extraRoBinds: binds.extraRoBinds,
+          extraRwBinds: binds.extraRwBinds,
+        });
+  } catch {
+    return [];
+  }
   void drainStream(proc.stderr);
 
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   let nextId = 1;
   let closed = false;
+  let disconnected = false;
 
   const request = (method: string, params: Record<string, unknown>): Promise<unknown> => {
+    if (closed || disconnected) return Promise.reject(new Error('Muse probe is closed'));
+    const stdin = proc.stdin;
+    if (!stdin) return Promise.reject(new Error('Muse probe stdin is unavailable'));
     const id = nextId++;
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -147,39 +158,65 @@ export async function probeMuseModels(options?: {
       }, timeoutMs);
       (timer as unknown as { unref?: () => void }).unref?.();
       pending.set(id, { resolve, reject, timer });
-      proc.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      try {
+        stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      } catch (err) {
+        if (pending.delete(id)) {
+          clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
     });
   };
 
+  const readerState: { current: ReadableStreamDefaultReader<Uint8Array> | null } = { current: null };
   const readOut = async (): Promise<void> => {
-    if (!proc.stdout) return;
+    if (!proc.stdout) {
+      disconnected = true;
+      return;
+    }
     const reader = proc.stdout.getReader();
+    readerState.current = reader;
     const decoder = new TextDecoder();
     const lineBuf = new NdjsonLineBuffer(4 * 1024 * 1024);
+    const processProbeLine = (line: string): void => {
+      let parsed: unknown;
+      try { parsed = JSON.parse(line); } catch { return; }
+      const msg = asRecord(parsed);
+      if (!msg) return;
+      const id = msg['id'];
+      if (typeof id === 'number') {
+        const p = pending.get(id);
+        if (p) {
+          pending.delete(id);
+          clearTimeout(p.timer);
+          const err = asRecord(msg['error']);
+          if (err) p.reject(new Error(String(err['message'] ?? 'Muse probe error')));
+          else p.resolve(msg['result']);
+        }
+      }
+    };
     try {
       while (!closed) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          const tail = decoder.decode();
+          if (tail) {
+            for (const line of lineBuf.push(tail)) processProbeLine(line);
+          }
+          for (const line of lineBuf.flush()) processProbeLine(line);
+          break;
+        }
         if (!value) continue;
         for (const line of lineBuf.push(decoder.decode(value, { stream: true }))) {
-          let msg: Record<string, unknown>;
-          try { msg = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
-          const id = msg['id'];
-          if (typeof id === 'number') {
-            const p = pending.get(id);
-            if (p) {
-              pending.delete(id);
-              clearTimeout(p.timer);
-              const err = asRecord(msg['error']);
-              if (err) p.reject(new Error(String(err['message'] ?? 'Muse probe error')));
-              else p.resolve(msg['result']);
-            }
-          }
+          processProbeLine(line);
         }
       }
     } catch {
       // stream closed or errored during probe
     } finally {
+      disconnected = true;
+      if (readerState.current === reader) readerState.current = null;
       reader.releaseLock();
       for (const p of pending.values()) {
         clearTimeout(p.timer);
@@ -188,27 +225,42 @@ export async function probeMuseModels(options?: {
       pending.clear();
     }
   };
-  void readOut();
 
   try {
-    await request('initialize', { clientInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' } }).catch(() => {});
+    if (!proc.stdout || !proc.stdin) return [];
+    void readOut();
+    await request('initialize', {
+      clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.0.0-alpha.1' },
+      capabilities: { requestedCapabilities: [] },
+    });
     const rawResult = asRecord(await request('model/list', {}));
     const list = Array.isArray(rawResult?.['models'])
       ? rawResult['models']
       : Array.isArray(rawResult?.['data'])
         ? rawResult['data']
         : [];
+    const topProviderId = typeof rawResult?.['providerId'] === 'string' ? rawResult['providerId'].trim().toLowerCase() : '';
     const out: DriverModelInfo[] = [];
     for (const item of list) {
       const r = asRecord(item);
       if (!r) continue;
       // Strict Meta-only provider filter (anti-ban / subscription isolation invariant)
-      const providerId = typeof r['providerId'] === 'string' ? r['providerId'].trim().toLowerCase() : '';
+      const providerId = typeof r['providerId'] === 'string' ? r['providerId'].trim().toLowerCase() : topProviderId;
       if (providerId !== 'meta') continue;
-      const rawId = typeof r['id'] === 'string' ? r['id'].trim() : '';
+      const rawId = typeof r['modelId'] === 'string' && r['modelId'].trim()
+        ? r['modelId'].trim()
+        : typeof r['id'] === 'string'
+          ? r['id'].trim()
+          : '';
       if (!rawId) continue;
       const id = rawId.includes('/') ? rawId : `meta/${rawId}`;
-      const displayName = typeof r['name'] === 'string' ? r['name'] : typeof r['displayName'] === 'string' ? r['displayName'] : id;
+      const displayName = typeof r['displayLabel'] === 'string' && r['displayLabel'].trim()
+        ? r['displayLabel']
+        : typeof r['name'] === 'string' && r['name'].trim()
+          ? r['name']
+          : typeof r['displayName'] === 'string' && r['displayName'].trim()
+            ? r['displayName']
+            : id;
       const variants = Array.isArray(r['variants']) ? r['variants'] : [];
       const effortLevels = variants
         .map((v) => (typeof v === 'string' ? v.toLowerCase() : typeof asRecord(v)?.['reasoningEffort'] === 'string' ? String(asRecord(v)!['reasoningEffort']).toLowerCase() : ''))
@@ -229,6 +281,7 @@ export async function probeMuseModels(options?: {
     return [];
   } finally {
     closed = true;
+    void readerState.current?.cancel().catch(() => {});
     await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 2_000 });
   }
 }

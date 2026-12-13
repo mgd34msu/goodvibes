@@ -1,4 +1,11 @@
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafePublicHttpsUrlResolved,
+  isRestrictedHost,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafePublicDestination,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
 
 export const DISCORD_FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
 
@@ -29,6 +36,7 @@ export interface DiscordInboundMessage {
 export class DiscordGatewayClient {
   private ws: WebSocket | null = null;
   private stopped = false;
+  private startGen = 0;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private initialHeartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -43,6 +51,7 @@ export class DiscordGatewayClient {
       readonly botToken: string;
       readonly intents?: number | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
+      readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
       readonly onMessage: (msg: DiscordInboundMessage) => void;
       readonly onStateChange?: ((state: 'ready' | 'resumed' | 'disconnected' | 'fatal', detail?: string) => void) | undefined;
@@ -63,35 +72,78 @@ export class DiscordGatewayClient {
 
   private formatGatewayWsUrl(rawBase: string): string {
     const parsed = new URL(rawBase);
+    if (parsed.username || parsed.password) {
+      throw new Error('Refused Discord gateway URL containing embedded credentials');
+    }
     if (parsed.protocol !== 'wss:') {
       throw new Error(`Refused non-TLS Discord gateway URL: ${parsed.protocol}`);
+    }
+    if (isRestrictedHost(parsed.hostname)) {
+      throw new Error(`Refused restricted host in Discord gateway URL: ${parsed.hostname}`);
+    }
+    const host = parsed.hostname.trim().toLowerCase().replace(/\.$/, '');
+    if (
+      host !== 'discord.gg'
+      && !host.endsWith('.discord.gg')
+      && host !== 'discord.com'
+      && !host.endsWith('.discord.com')
+    ) {
+      throw new Error(`Refused non-Discord gateway hostname: ${parsed.hostname}`);
     }
     if (!parsed.searchParams.has('v')) parsed.searchParams.set('v', '10');
     if (!parsed.searchParams.has('encoding')) parsed.searchParams.set('encoding', 'json');
     return parsed.toString();
   }
 
+  private async validateResolvedGatewayWsUrl(rawBase: string): Promise<string> {
+    const formatted = this.formatGatewayWsUrl(rawBase);
+    if (!this.options.webSocketFactory || this.options.dnsLookupFn !== undefined) {
+      const parsed = new URL(formatted);
+      const httpsEquivalent = `https://${parsed.host}${parsed.pathname}${parsed.search}`;
+      await assertSafePublicHttpsUrlResolved(httpsEquivalent, this.options.dnsLookupFn);
+    }
+    return formatted;
+  }
+
   async resolveGatewayUrl(): Promise<string> {
-    if (this.resumeGatewayUrl) return this.formatGatewayWsUrl(this.resumeGatewayUrl);
+    if (this.resumeGatewayUrl) return this.validateResolvedGatewayWsUrl(this.resumeGatewayUrl);
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const resp = await fetchImpl('https://discord.com/api/v10/gateway/bot', {
-      redirect: 'error',
-      headers: { authorization: `Bot ${this.options.botToken}` },
-      signal: AbortSignal.timeout(15_000),
-    });
+    const gatewayApiUrl = 'https://discord.com/api/v10/gateway/bot';
+    const headers = { authorization: `Bot ${this.options.botToken}` };
+    const signal = AbortSignal.timeout(15_000);
+    let resp: Response;
+    if (fetchImpl === fetch) {
+      const dest = await resolveSafePublicDestination(gatewayApiUrl, this.options.dnsLookupFn, { requireHttps: true });
+      resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', headers, signal });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Discord gateway/bot redirect rejected (HTTP ${resp.status})`);
+      }
+    } else {
+      resp = await fetchImpl(gatewayApiUrl, {
+        redirect: 'error',
+        headers,
+        signal,
+      });
+    }
     if (!resp.ok) throw new Error(`Discord gateway/bot failed: HTTP ${resp.status}`);
     const data = (await readBoundedJsonStrict(resp, 64 * 1024, 'Discord gateway')) as { url?: string };
-    return this.formatGatewayWsUrl(data.url || 'wss://gateway.discord.gg');
+    return this.validateResolvedGatewayWsUrl(data.url || 'wss://gateway.discord.gg');
   }
 
   async start(): Promise<void> {
     this.clearHeartbeat();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
       try { this.ws.close(1000); } catch { /* ignore */ }
       this.ws = null;
     }
     this.stopped = false;
     this.fatalCloseCode = null;
+    const gen = ++this.startGen;
     let url: string;
     try {
       url = await this.resolveGatewayUrl();
@@ -99,16 +151,23 @@ export class DiscordGatewayClient {
       this.resumeGatewayUrl = null;
       throw err;
     }
+    if (this.stopped || gen !== this.startGen) return;
     const ws = this.options.webSocketFactory ? this.options.webSocketFactory(url) : new WebSocket(url);
+    if (this.stopped || gen !== this.startGen) {
+      try { ws.close(1000); } catch { /* ignore */ }
+      return;
+    }
     this.ws = ws;
 
     ws.addEventListener('message', (ev) => {
+      if (this.ws !== ws) return;
       this.handleRawPayload(String(ev.data), (out) => {
         try { ws.send(JSON.stringify(out)); } catch { /* ignore */ }
       });
     });
 
     ws.addEventListener('close', (ev) => {
+      if (this.ws !== ws) return;
       this.clearHeartbeat();
       this.ws = null;
       const code = (ev as CloseEvent).code ?? 1000;
@@ -137,7 +196,8 @@ export class DiscordGatewayClient {
 
     // Op 10: Hello
     if (pkt.op === 10) {
-      const intervalMs = Math.max(5_000, Number((pkt.d as { heartbeat_interval?: number } | undefined)?.heartbeat_interval ?? 41_250));
+      const raw = Number((pkt.d as { heartbeat_interval?: number } | undefined)?.heartbeat_interval);
+      const intervalMs = Number.isFinite(raw) ? Math.max(5_000, raw) : 41_250;
       this.startHeartbeat(intervalMs, send);
       if (this.sessionId && this.lastSeq !== null) {
         send({
@@ -222,6 +282,7 @@ export class DiscordGatewayClient {
   private startHeartbeat(intervalMs: number, send: (payload: DiscordGatewayPayload) => void): void {
     this.clearHeartbeat();
     this.awaitingAck = false;
+    const safeIntervalMs = Number.isFinite(intervalMs) ? Math.max(5_000, intervalMs) : 41_250;
     const beat = (): void => {
       if (this.awaitingAck) {
         // Missed Heartbeat ACK -> zombie connection; force reconnect and clear stale resume URL
@@ -233,11 +294,11 @@ export class DiscordGatewayClient {
       send({ op: 1, d: this.lastSeq });
     };
     // Discord Gateway v10 requires jittering the initial heartbeat by `interval * random()`
-    const firstDelay = Math.max(50, Math.floor(intervalMs * Math.random()));
+    const firstDelay = Math.max(50, Math.floor(safeIntervalMs * Math.random()));
     this.initialHeartbeatTimer = setTimeout(() => {
       this.initialHeartbeatTimer = null;
       beat();
-      this.heartbeatTimer = setInterval(beat, intervalMs);
+      this.heartbeatTimer = setInterval(beat, safeIntervalMs);
       (this.heartbeatTimer as unknown as { unref?: () => void }).unref?.();
     }, firstDelay);
     (this.initialHeartbeatTimer as unknown as { unref?: () => void }).unref?.();
@@ -256,15 +317,21 @@ export class DiscordGatewayClient {
 
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
+    const gen = this.startGen;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.stopped) void this.start().catch(() => { this.scheduleReconnect(); });
+      if (this.stopped || gen !== this.startGen) return;
+      const attemptGen = this.startGen + 1;
+      void this.start().catch(() => {
+        if (!this.stopped && this.startGen === attemptGen) this.scheduleReconnect();
+      });
     }, 3_000);
     (this.reconnectTimer as unknown as { unref?: () => void }).unref?.();
   }
 
   stop(): void {
     this.stopped = true;
+    this.startGen += 1;
     this.clearHeartbeat();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

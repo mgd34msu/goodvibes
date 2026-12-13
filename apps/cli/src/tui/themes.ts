@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isSafeSgrSequence, stripAllAnsi } from './ansi-sanitize.ts';
 
 export interface TuiThemePalette {
   readonly id: string;
@@ -19,8 +20,11 @@ const BOLD = '\x1b[1m';
 const DIM = '\x1b[2m';
 const ITALIC = '\x1b[3m';
 
-// Only allow safe ANSI SGR color sequences (`\x1b[...m`) or empty string in custom theme files
-const SAFE_ANSI_SGR_RE = /^(?:\x1b\[[0-9;]{1,24}m)?$/;
+// Only allow safe non-concealing ANSI SGR color sequences (`\x1b[...m`) or empty string in custom theme files
+function isSafeThemeSgr(value: string): boolean {
+  if (value === '') return true;
+  return value.length <= 32 && isSafeSgrSequence(value);
+}
 
 export const BUNDLED_TUI_THEMES: readonly TuiThemePalette[] = [
   { id: 'goodvibes-dark', name: 'GoodVibes Dark', accent: '\x1b[38;5;44m', heading: '\x1b[1;38;5;51m', muted: '\x1b[38;5;244m', success: '\x1b[38;5;78m', warning: '\x1b[38;5;221m', danger: '\x1b[38;5;203m', code: '\x1b[38;5;152m', border: '\x1b[38;5;239m' },
@@ -48,10 +52,9 @@ export function isLightTuiTheme(theme: TuiThemePalette): boolean {
 }
 
 function sanitizeThemeLabel(raw: string): string {
-  // Strip C0/C1 control characters and ESC sequences so custom theme labels cannot inject terminal escapes
-  return raw
-    .replace(/\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g, '')
-    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+  // Strip all ANSI/control/bidi sequences to a fixed point so custom theme labels cannot inject terminal escapes
+  return stripAllAnsi(raw)
+    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
     .trim()
     .slice(0, 60);
 }
@@ -76,7 +79,7 @@ export function loadCustomTuiThemes(dataDir?: string): TuiThemePalette[] {
         if (!/^[a-z0-9_-]{1,40}$/.test(id) || RESERVED_THEME_IDS.has(id)) continue;
         const pick = (k: string, fallback: string): string => {
           const val = typeof parsed[k] === 'string' ? parsed[k] : fallback;
-          return SAFE_ANSI_SGR_RE.test(val) ? val : fallback;
+          return isSafeThemeSgr(val) ? val : fallback;
         };
         const base = BUNDLED_TUI_THEMES[0]!;
         const cleanName = typeof parsed['name'] === 'string' ? sanitizeThemeLabel(parsed['name']) : '';
@@ -113,7 +116,7 @@ export function resolveTuiTheme(
   dataDir?: string,
   probedMode?: 'light' | 'dark' | undefined,
 ): TuiThemePalette {
-  const noColor = env['NO_COLOR'] !== undefined || env['TERM'] === 'dumb';
+  const noColor = Boolean(env['NO_COLOR']) || env['TERM'] === 'dumb';
   if (noColor) {
     return { id: 'plain', name: 'No Color', accent: '', heading: '', muted: '', success: '', warning: '', danger: '', code: '', border: '' };
   }

@@ -21,20 +21,32 @@ export interface ExposurePersistenceStore {
 }
 
 const MAX_EXPOSURES_PER_SESSION = 16;
+const OVERFLOW_SENTINEL_SURFACE = '__overflow__';
+const OVERFLOW_SENTINEL_ORIGIN = 'truncated';
 
 export class ExposureTracker {
   private readonly bySession = new Map<string, ConversationExposure[]>();
   private readonly revisions = new Map<string, number>();
+  private readonly overflowed = new Set<string>();
   private readonly store?: ExposurePersistenceStore | undefined;
 
   constructor(store?: ExposurePersistenceStore) {
     this.store = store;
     if (store) {
       for (const row of store.loadAll()) {
+        if (row.surface === OVERFLOW_SENTINEL_SURFACE && row.origin === OVERFLOW_SENTINEL_ORIGIN) {
+          this.overflowed.add(row.sessionId);
+          this.bumpRevision(row.sessionId);
+          continue;
+        }
         const list = this.bySession.get(row.sessionId) ?? [];
-        if (list.length < MAX_EXPOSURES_PER_SESSION && !list.some((e) => e.surface === row.surface && e.origin === row.origin)) {
+        if (list.some((e) => e.surface === row.surface && e.origin === row.origin)) continue;
+        if (list.length < MAX_EXPOSURES_PER_SESSION) {
           list.push({ surface: row.surface, origin: row.origin, at: row.at });
           this.bySession.set(row.sessionId, list);
+          this.bumpRevision(row.sessionId);
+        } else {
+          this.overflowed.add(row.sessionId);
           this.bumpRevision(row.sessionId);
         }
       }
@@ -59,15 +71,45 @@ export class ExposureTracker {
       this.bySession.set(sessionId, list);
       this.bumpRevision(sessionId);
       this.store?.save(sessionId, entry);
+    } else {
+      // Fail-closed: record and persist monotonic overflow so semantic taint cannot assume full coverage across restarts
+      const newlyOverflowed = !this.overflowed.has(sessionId);
+      this.overflowed.add(sessionId);
+      this.bumpRevision(sessionId);
+      if (newlyOverflowed) {
+        this.store?.save(sessionId, {
+          surface: OVERFLOW_SENTINEL_SURFACE,
+          origin: OVERFLOW_SENTINEL_ORIGIN,
+          at: Date.now(),
+        });
+      }
     }
+  }
+
+  /** True when one or more distinct exposures exceeded MAX_EXPOSURES_PER_SESSION and could not be retained individually. */
+  isIncomplete(sessionId: string): boolean {
+    return this.overflowed.has(sessionId);
   }
 
   /** Propagate parent session exposure into a spawned subagent or forked session. */
   inherit(parentSessionId: string, childSessionId: string): void {
     const parent = this.bySession.get(parentSessionId);
-    if (!parent || parent.length === 0) return;
-    for (const entry of parent) {
-      this.record(childSessionId, entry.surface, entry.origin);
+    if (parent && parent.length > 0) {
+      for (const entry of parent) {
+        this.record(childSessionId, entry.surface, entry.origin);
+      }
+    }
+    if (this.overflowed.has(parentSessionId)) {
+      const newlyOverflowed = !this.overflowed.has(childSessionId);
+      this.overflowed.add(childSessionId);
+      this.bumpRevision(childSessionId);
+      if (newlyOverflowed) {
+        this.store?.save(childSessionId, {
+          surface: OVERFLOW_SENTINEL_SURFACE,
+          origin: OVERFLOW_SENTINEL_ORIGIN,
+          at: Date.now(),
+        });
+      }
     }
   }
 
@@ -76,10 +118,11 @@ export class ExposureTracker {
   }
 
   isExposed(sessionId: string): boolean {
-    return (this.bySession.get(sessionId)?.length ?? 0) > 0;
+    return (this.bySession.get(sessionId)?.length ?? 0) > 0 || this.overflowed.has(sessionId);
   }
 
   hasAnyExposed(): boolean {
+    if (this.overflowed.size > 0) return true;
     for (const list of this.bySession.values()) {
       if (list.length > 0) return true;
     }
@@ -92,7 +135,9 @@ export class ExposureTracker {
    */
   resetOnOwnerTurn(sessionId: string, explicitOwnerReset: boolean): boolean {
     if (!explicitOwnerReset) return false;
-    const existed = this.bySession.delete(sessionId);
+    const hadEntries = this.bySession.delete(sessionId);
+    const hadOverflow = this.overflowed.delete(sessionId);
+    const existed = hadEntries || hadOverflow;
     if (existed) {
       this.bumpRevision(sessionId);
       this.store?.deleteSession(sessionId);
@@ -102,6 +147,7 @@ export class ExposureTracker {
 
   clear(sessionId: string): void {
     this.bySession.delete(sessionId);
+    this.overflowed.delete(sessionId);
     this.bumpRevision(sessionId);
     this.store?.deleteSession(sessionId);
   }

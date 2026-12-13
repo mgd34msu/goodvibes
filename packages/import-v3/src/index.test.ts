@@ -1,10 +1,53 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { EventSink } from '@goodvibes/kernel';
 import { importFromV3 } from './index.ts';
+
+function snapshotTree(root: string): Record<string, { readonly kind: string; readonly mtimeMs: number; readonly sha256?: string }> {
+  const out: Record<string, { readonly kind: string; readonly mtimeMs: number; readonly sha256?: string }> = {};
+  const walk = (dir: string): void => {
+    const entries = readdirSync(dir).sort();
+    for (const entry of entries) {
+      const full = join(dir, entry);
+      const rel = relative(root, full);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        out[rel] = { kind: 'symlink', mtimeMs: st.mtimeMs };
+      } else if (st.isDirectory()) {
+        out[rel] = { kind: 'dir', mtimeMs: st.mtimeMs };
+        walk(full);
+      } else if (st.isFile()) {
+        const hash = createHash('sha256').update(readFileSync(full)).digest('hex');
+        out[rel] = { kind: 'file', mtimeMs: st.mtimeMs, sha256: hash };
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
+function chmodRecursive(root: string, dirMode: number, fileMode: number): void {
+  const walk = (dir: string): void => {
+    const entries = readdirSync(dir);
+    for (const entry of entries) {
+      const full = join(dir, entry);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        walk(full);
+        chmodSync(full, dirMode);
+      } else if (st.isFile()) {
+        chmodSync(full, fileMode);
+      }
+    }
+  };
+  walk(root);
+  chmodSync(root, dirMode);
+}
 
 describe('import-v3', () => {
   test('imports real v3 multi-tier disk layout across all 16 stores without modifying source files', () => {
@@ -121,6 +164,9 @@ describe('import-v3', () => {
         'utf8',
       );
 
+      // Snapshot entire v3Dir tree BEFORE import (files, mtimes, hashes)
+      const beforeTree = snapshotTree(v3Dir);
+
       const report = importFromV3({ sourceDir: v3Dir, sink });
       expect(report.projectsImported).toBe(1);
       expect(report.sessionsImported).toBe(2);
@@ -165,8 +211,220 @@ describe('import-v3', () => {
       expect(secondRun.occasionsImported).toBe(0);
       expect(secondRun.channelsImported).toBe(0);
 
-      // Source v3 files remain 100% untouched
+      // Entire source v3 tree (filenames, hashes, mtimes) must remain 100% untouched
+      expect(snapshotTree(v3Dir)).toEqual(beforeTree);
       expect(readFileSync(join(v3Dir, 'companion-chat', 'sessions', 'c1.jsonl'), 'utf8')).toBe(chatRaw);
+    } finally {
+      sink.close();
+      rmSync(v3Dir, { recursive: true, force: true });
+    }
+  });
+
+  test('opens real v3 WAL-mode SQLite databases from a 0o555 read-only directory without mutating ~/.goodvibes/', () => {
+    const v3Dir = mkdtempSync(join(tmpdir(), 'gv-v3-wal-ro-'));
+    const sink = new EventSink(':memory:');
+    try {
+      mkdirSync(join(v3Dir, 'shared'), { recursive: true });
+      const dbPath = join(v3Dir, 'shared', 'memory.sqlite');
+      const db = new Database(dbPath);
+      db.exec('PRAGMA journal_mode = WAL;');
+      db.exec(`
+        CREATE TABLE memory_records (
+          id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          cls TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          detail TEXT,
+          tags TEXT NOT NULL DEFAULT '[]',
+          project TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      db.query('INSERT INTO memory_records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        'm_proj',
+        'project',
+        'fact',
+        'Project layout',
+        'Uses strict TS composite build.',
+        '["build"]',
+        '/home/dev/repo-alpha',
+        1700000000000,
+        1700000001000,
+      );
+      db.close();
+
+      // Remove -shm if created on close so opening live WAL would attempt to create -shm in sourceDir
+      rmSync(`${dbPath}-shm`, { force: true });
+
+      // Snapshot and lock down v3Dir as read-only (0o555 dirs / 0o444 files)
+      const beforeTree = snapshotTree(v3Dir);
+      chmodRecursive(v3Dir, 0o555, 0o444);
+
+      const report = importFromV3({ sourceDir: v3Dir, sink });
+      expect(report.warnings).toEqual([]);
+      expect(report.memoriesImported).toBe(1);
+
+      const row = sink.db
+        .query<{ scope: string; scope_id: string | null; title: string }, [string]>(
+          'SELECT scope, scope_id, title FROM mod_memories WHERE id = ?',
+        )
+        .get('v3_m_proj');
+      expect(row?.scope).toBe('project');
+      expect(row?.scope_id).toBe('/home/dev/repo-alpha');
+      expect(row?.title).toBe('Project layout');
+
+      // Unlock permissions so we can snapshot/verify zero new files (-shm) and identical mtimes/hashes
+      chmodRecursive(v3Dir, 0o755, 0o644);
+      const afterTree = snapshotTree(v3Dir);
+      expect(Object.keys(afterTree)).toEqual(Object.keys(beforeTree));
+      for (const [rel, meta] of Object.entries(beforeTree)) {
+        expect(afterTree[rel]?.kind).toBe(meta.kind);
+        expect(afterTree[rel]?.sha256).toBe(meta.sha256);
+        expect(afterTree[rel]?.mtimeMs).toBe(meta.mtimeMs);
+      }
+    } finally {
+      try { chmodRecursive(v3Dir, 0o755, 0o644); } catch { /* ignore */ }
+      sink.close();
+      rmSync(v3Dir, { recursive: true, force: true });
+    }
+  });
+
+  test('handles real v3 knowledge_nodes(kind, slug) across multiple WAL DBs without FK failures', () => {
+    const v3Dir = mkdtempSync(join(tmpdir(), 'gv-v3-kn-'));
+    const sink = new EventSink(':memory:');
+    try {
+      mkdirSync(join(v3Dir, 'daemon'), { recursive: true });
+      const createRealKnowledgeDb = (filePath: string): void => {
+        const db = new Database(filePath);
+        db.exec('PRAGMA journal_mode = WAL;');
+        db.exec(`
+          CREATE TABLE knowledge_nodes (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(kind, slug)
+          );
+          CREATE TABLE knowledge_edges (
+            id TEXT PRIMARY KEY,
+            from_kind TEXT NOT NULL,
+            from_id TEXT NOT NULL,
+            to_kind TEXT NOT NULL,
+            to_id TEXT NOT NULL,
+            relation TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+          );
+        `);
+        // Two nodes sharing identical slug `overview` under DIFFERENT `kind`s!
+        db.query('INSERT INTO knowledge_nodes VALUES (?, ?, ?, ?, ?, ?)').run(
+          'n1', 'concept', 'overview', 'Concept Overview', 'Core concept summary', 1700000000000,
+        );
+        db.query('INSERT INTO knowledge_nodes VALUES (?, ?, ?, ?, ?, ?)').run(
+          'n2', 'guide', 'overview', 'Guide Overview', 'Step-by-step guide', 1700000000001,
+        );
+        db.query('INSERT INTO knowledge_edges VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+          'e1', 'node', 'n2', 'node', 'n1', 'explains', 1700000000002,
+        );
+        db.close();
+      };
+
+      createRealKnowledgeDb(join(v3Dir, 'daemon', 'knowledge-wiki.sqlite'));
+      createRealKnowledgeDb(join(v3Dir, 'daemon', 'knowledge-agent.sqlite'));
+
+      const report = importFromV3({ sourceDir: v3Dir, sink });
+      expect(report.warnings).toEqual([]);
+      expect(report.knowledgeNodesImported).toBe(4);
+      expect(report.knowledgeEdgesImported).toBe(2);
+
+      // Re-run idempotency must also produce zero warnings / zero FK errors
+      const second = importFromV3({ sourceDir: v3Dir, sink });
+      expect(second.warnings).toEqual([]);
+      expect(second.knowledgeNodesImported).toBe(0);
+      expect(second.knowledgeEdgesImported).toBe(0);
+    } finally {
+      sink.close();
+      rmSync(v3Dir, { recursive: true, force: true });
+    }
+  });
+
+  test('ignores symlinks escaping sourceDir and preserves sessions with colliding stems across surfaces', () => {
+    const v3Dir = mkdtempSync(join(tmpdir(), 'gv-v3-sym-'));
+    const outsideDir = mkdtempSync(join(tmpdir(), 'gv-v3-outside-'));
+    const sink = new EventSink(':memory:');
+    try {
+      mkdirSync(join(v3Dir, 'tui', 'sessions'), { recursive: true });
+      mkdirSync(join(v3Dir, 'agent', 'sessions'), { recursive: true });
+      mkdirSync(join(v3Dir, 'templates'), { recursive: true });
+      mkdirSync(join(v3Dir, 'bookmarks'), { recursive: true });
+      mkdirSync(join(v3Dir, 'skills'), { recursive: true });
+
+      // Outside secret file targeted by symlinks inside v3Dir
+      const secretFile = join(outsideDir, 'secret.txt');
+      writeFileSync(secretFile, 'https://example.com/leaked\nTOP_SECRET_OUTSIDE_CONTENT', 'utf8');
+      symlinkSync(secretFile, join(v3Dir, 'templates', 'leak.md'));
+      symlinkSync(secretFile, join(v3Dir, 'bookmarks', 'leak.txt'));
+      symlinkSync(secretFile, join(v3Dir, 'skills', 'leak.md'));
+      symlinkSync(secretFile, join(v3Dir, 'tui', 'sessions', 'leak.jsonl'));
+
+      // Two surfaces sharing the same session stem `daily`
+      writeFileSync(
+        join(v3Dir, 'tui', 'sessions', 'daily.jsonl'),
+        JSON.stringify({ role: 'user', content: 'From TUI surface' }),
+        'utf8',
+      );
+      writeFileSync(
+        join(v3Dir, 'agent', 'sessions', 'daily.jsonl'),
+        JSON.stringify({ role: 'user', content: 'From Agent surface' }),
+        'utf8',
+      );
+
+      const report = importFromV3({ sourceDir: v3Dir, sink });
+      expect(report.templatesImported).toBe(0);
+      expect(report.bookmarksImported).toBe(0);
+      expect(report.skillsImported).toBe(0);
+      expect(report.sessionsImported).toBe(2);
+      expect(report.messagesImported).toBe(2);
+      expect(sink.getSessionDetail('v3_daily')?.messages[0]?.content).toBe('From TUI surface');
+      expect(sink.getSessionDetail('v3_agent_sessions_daily')?.messages[0]?.content).toBe('From Agent surface');
+    } finally {
+      sink.close();
+      rmSync(v3Dir, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  test('watcher path normalization allows ..-prefixed filenames inside workspaceRoot while keeping escaping paths untouched', () => {
+    const v3Dir = mkdtempSync(join(tmpdir(), 'gv-v3-watchers-'));
+    const wsDir = join(v3Dir, 'ws');
+    const outsideDir = join(v3Dir, 'outside');
+    const sink = new EventSink(':memory:');
+    try {
+      mkdirSync(join(v3Dir, 'shared'), { recursive: true });
+      mkdirSync(wsDir, { recursive: true });
+      mkdirSync(outsideDir, { recursive: true });
+      const validDotDotTarget = join(wsDir, '..env');
+      const outsideTarget = join(outsideDir, 'escape.txt');
+      writeFileSync(
+        join(v3Dir, 'shared', 'watchers.json'),
+        JSON.stringify([
+          { id: 'w1', workspaceRoot: wsDir, path: validDotDotTarget, label: 'DotDot Inside' },
+          { id: 'w2', workspaceRoot: wsDir, path: outsideTarget, label: 'Outside' },
+        ]),
+        'utf8',
+      );
+
+      const report = importFromV3({ sourceDir: v3Dir, sink });
+      expect(report.watchersImported).toBe(2);
+      const rows = sink.db
+        .query('SELECT id, path FROM mod_watchers ORDER BY id ASC')
+        .all() as Array<{ id: string; path: string }>;
+      expect(rows).toEqual([
+        { id: 'v3_w1', path: '..env' },
+        { id: 'v3_w2', path: outsideTarget },
+      ]);
     } finally {
       sink.close();
       rmSync(v3Dir, { recursive: true, force: true });

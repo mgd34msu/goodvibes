@@ -1,10 +1,11 @@
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { buildUstarTar } from '@goodvibes/tools-core';
 import { runCli } from './cli.ts';
+import { handlePluginSubcommand } from './plugin-command.ts';
 
 const dirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -126,5 +127,296 @@ describe('CLI `goodvibes plugin` & `goodvibes plugin bundles`', () => {
     expect(rmRes.code).toBe(0);
     const listFinal = await execPluginCli(['plugin', 'bundles', 'list', '--json'], work, dataDir);
     expect(JSON.parse(listFinal.stdout).bundles.length).toBe(0);
+  });
+
+  test('F-R7 P1-2: plugin trust rejects manifest name mismatch across all tiers and requires matching manifest.json for signed-manifest trust', async () => {
+    const work = makeTmp('gv-cli-trust-bind-');
+    const dataDir = makeTmp('gv-cli-trust-bind-home-');
+
+    // Initialize & sign plugin "alpha"
+    const initAlpha = await execPluginCli(['plugin', 'init', '--id', 'alpha', '--kind', 'plugin', '--out', 'alpha', '--json'], work, dataDir);
+    expect(initAlpha.code).toBe(0);
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    writeFileSync(join(work, 'priv.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }).toString());
+    writeFileSync(join(work, 'pub.pem'), publicKey.export({ type: 'spki', format: 'pem' }).toString());
+    const signAlpha = await execPluginCli(['plugin', 'sign', '--dir', 'alpha', '--key', 'priv.pem', '--json'], work, dataDir);
+    expect(signAlpha.code).toBe(0);
+
+    // 1. Signed trust for "beta" pointing at signed "alpha" -> exit 1 + manifest_name_mismatch + ZERO trust record
+    const mismatchSigned = await execPluginCli(
+      ['plugin', 'trust', 'beta', 'trusted', '--dir', 'alpha', '--pubkey', 'pub.pem', '--json'],
+      work,
+      dataDir,
+    );
+    expect(mismatchSigned.code).toBe(1);
+    expect(JSON.parse(mismatchSigned.stdout)).toMatchObject({ ok: false, code: 'manifest_name_mismatch' });
+
+    // 2. Limited tier for "beta" pointing at "alpha" -> exit 1 + manifest_name_mismatch
+    const mismatchLimited = await execPluginCli(
+      ['plugin', 'trust', 'beta', 'limited', '--dir', 'alpha', '--json'],
+      work,
+      dataDir,
+    );
+    expect(mismatchLimited.code).toBe(1);
+    expect(JSON.parse(mismatchLimited.stdout)).toMatchObject({ ok: false, code: 'manifest_name_mismatch' });
+
+    // 3. Trusted --yes for "beta" pointing at "alpha" -> exit 1 + manifest_name_mismatch
+    const mismatchYes = await execPluginCli(
+      ['plugin', 'trust', 'beta', 'trusted', '--dir', 'alpha', '--yes', '--json'],
+      work,
+      dataDir,
+    );
+    expect(mismatchYes.code).toBe(1);
+    expect(JSON.parse(mismatchYes.stdout)).toMatchObject({ ok: false, code: 'manifest_name_mismatch' });
+
+    // 4. Missing manifest.json with --pubkey -> exit 1 + manifest_name_mismatch
+    const emptyDir = join(work, 'no-manifest');
+    mkdirSync(emptyDir, { recursive: true });
+    const missingManifestSigned = await execPluginCli(
+      ['plugin', 'trust', 'beta', 'trusted', '--dir', 'no-manifest', '--pubkey', 'pub.pem', '--json'],
+      work,
+      dataDir,
+    );
+    expect(missingManifestSigned.code).toBe(1);
+    expect(JSON.parse(missingManifestSigned.stdout)).toMatchObject({ ok: false, code: 'manifest_name_mismatch' });
+
+    // 5. Bundle-only directory (no manifest.json, goodvibes-bundle.json id="skill-alpha") for "beta" -> exit 1 + manifest_name_mismatch
+    const initSkill = await execPluginCli(['plugin', 'init', '--id', 'skill-alpha', '--kind', 'skill', '--out', 'skill-alpha', '--json'], work, dataDir);
+    expect(initSkill.code).toBe(0);
+    const mismatchBundle = await execPluginCli(
+      ['plugin', 'trust', 'beta', 'limited', '--dir', 'skill-alpha', '--json'],
+      work,
+      dataDir,
+    );
+    expect(mismatchBundle.code).toBe(1);
+    expect(JSON.parse(mismatchBundle.stdout)).toMatchObject({ ok: false, code: 'manifest_name_mismatch' });
+
+    // Confirm ZERO trust records were written across all rejected attempts
+    const listBefore = await execPluginCli(['plugin', 'trust', 'list', '--json'], work, dataDir);
+    expect(listBefore.code).toBe(0);
+    expect(JSON.parse(listBefore.stdout).records).toEqual([]);
+
+    // 6. Matching id "alpha" with valid signed manifest succeeds cleanly
+    const matchedSigned = await execPluginCli(
+      ['plugin', 'trust', 'alpha', 'trusted', '--dir', 'alpha', '--pubkey', 'pub.pem', '--json'],
+      work,
+      dataDir,
+    );
+    expect(matchedSigned.code).toBe(0);
+    expect(JSON.parse(matchedSigned.stdout).record).toMatchObject({
+      pluginName: 'alpha',
+      tier: 'trusted',
+      grantedBy: 'signed-manifest',
+    });
+  });
+
+  test('F-R7 P2-1: boolean flags reject --flag=false and never confirm/commit or enable JSON/digests', async () => {
+    const work = makeTmp('gv-cli-bool-');
+    const dataDir = makeTmp('gv-cli-bool-home-');
+
+    const tarBytes = buildUstarTar([
+      {
+        path: 'goodvibes-bundle.json',
+        content: JSON.stringify({
+          schemaVersion: 1,
+          id: 'bool-bundle',
+          name: 'Bool Bundle',
+          version: '1.0.0',
+          description: 'Bundle for boolean flag test',
+          kind: 'plugin',
+          author: 'tester',
+          capabilities: { runtime: ['register.panel'], tools: [], hooks: [], configDomains: [], channels: [] },
+        }),
+      },
+    ]);
+    const sha = createHash('sha256').update(tarBytes).digest('hex');
+    const tarFile = join(work, 'bool-bundle.tar');
+    writeFileSync(tarFile, tarBytes);
+
+    // 1. `--yes=false` and `-y=false` on `bundles install` exit 2 and NEVER install
+    const yesFalseInstall = await execPluginCli(
+      ['plugin', 'bundles', 'install', tarFile, '--sha256', sha, '--yes=false', '--json'],
+      work,
+      dataDir,
+    );
+    expect(yesFalseInstall.code).toBe(2);
+    expect(JSON.parse(yesFalseInstall.stdout)).toMatchObject({ ok: false, code: 'usage_error' });
+
+    const shortYesFalseInstall = await execPluginCli(
+      ['plugin', 'bundles', 'install', tarFile, '--sha256', sha, '-y=false', '--json'],
+      work,
+      dataDir,
+    );
+    expect(shortYesFalseInstall.code).toBe(2);
+    expect(JSON.parse(shortYesFalseInstall.stdout)).toMatchObject({ ok: false, code: 'usage_error' });
+
+    const installedAfter = await execPluginCli(['plugin', 'bundles', 'list', '--json'], work, dataDir);
+    expect(JSON.parse(installedAfter.stdout).bundles).toEqual([]);
+
+    // 2. `--yes=false` and `--confirm-unsigned=false` on `plugin trust <id> trusted` exit 2 and NEVER commit
+    const trustYesFalse = await execPluginCli(
+      ['plugin', 'trust', 'bool-plug', 'trusted', '--yes=false', '--json'],
+      work,
+      dataDir,
+    );
+    expect(trustYesFalse.code).toBe(2);
+    expect(JSON.parse(trustYesFalse.stdout)).toMatchObject({ ok: false, code: 'usage_error' });
+
+    const trustConfirmFalse = await execPluginCli(
+      ['plugin', 'trust', 'bool-plug', 'trusted', '--confirm-unsigned=false', '--json'],
+      work,
+      dataDir,
+    );
+    expect(trustConfirmFalse.code).toBe(2);
+    expect(JSON.parse(trustConfirmFalse.stdout)).toMatchObject({ ok: false, code: 'usage_error' });
+
+    const trustListAfter = await execPluginCli(['plugin', 'trust', 'list', '--json'], work, dataDir);
+    expect(JSON.parse(trustListAfter.stdout).records).toEqual([]);
+
+    // 3. `--require-code-digests=false` on `plugin verify` exits 2 (never evaluates to true)
+    const initPlug = await execPluginCli(['plugin', 'init', '--id', 'bool-plug', '--kind', 'plugin', '--out', 'bool-plug', '--json'], work, dataDir);
+    expect(initPlug.code).toBe(0);
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    writeFileSync(join(work, 'priv.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }).toString());
+    writeFileSync(join(work, 'pub.pem'), publicKey.export({ type: 'spki', format: 'pem' }).toString());
+    expect((await execPluginCli(['plugin', 'sign', '--dir', 'bool-plug', '--key', 'priv.pem', '--json'], work, dataDir)).code).toBe(0);
+
+    const verifyFalse = await execPluginCli(
+      ['plugin', 'verify', '--dir', 'bool-plug', '--pubkey', 'pub.pem', '--require-code-digests=false', '--json'],
+      work,
+      dataDir,
+    );
+    expect(verifyFalse.code).toBe(2);
+    expect(JSON.parse(verifyFalse.stdout)).toMatchObject({ ok: false, code: 'usage_error' });
+
+    // 4. `--json=false` rejected via BOTH `runCli` and direct `handlePluginSubcommand` (never turns JSON on)
+    const jsonFalseCli = await execPluginCli(['plugin', 'bundles', 'list', '--json=false'], work, dataDir);
+    expect(jsonFalseCli.code).toBe(2);
+    expect(jsonFalseCli.stdout.trim()).toBe('');
+    expect(jsonFalseCli.stderr).toContain('--json');
+
+    let directOut = '';
+    let directErr = '';
+    const jsonFalseDirect = await handlePluginSubcommand({
+      subArgs: ['bundles', 'list', '--json=false'],
+      cwd: work,
+      dataDir,
+      output: 'text',
+      out: (s) => { directOut += s; },
+      errOut: (s) => { directErr += s; },
+    });
+    expect(jsonFalseDirect).toBe(2);
+    expect(directOut.trim()).toBe('');
+    expect(directErr).toContain('--json');
+
+    // 5. Forbidden flags still reject `=false` / `=value` forms via `hasAnyFlagForm`
+    const allowLocalFalse = await execPluginCli(
+      ['plugin', 'bundles', 'install', tarFile, '--sha256', sha, '--allow-localhost=false', '--json'],
+      work,
+      dataDir,
+    );
+    expect(allowLocalFalse.code).toBe(2);
+    expect(JSON.parse(allowLocalFalse.stdout)).toMatchObject({ ok: false, code: 'security_refusal' });
+
+    const trustTierForm = await execPluginCli(
+      ['plugin', 'bundles', 'install', tarFile, '--sha256', sha, '--trust-tier=untrusted', '--json'],
+      work,
+      dataDir,
+    );
+    expect(trustTierForm.code).toBe(2);
+    expect(JSON.parse(trustTierForm.stdout)).toMatchObject({ ok: false, code: 'security_refusal' });
+  });
+
+  test('F-R7 E-R6 P1-2 sibling: plugin bundles browse resolves public DNS and uses IP-pinned request (no TOCTOU / no redirects)', async () => {
+    const work = makeTmp('gv-cli-browse-pin-');
+    const dataDir = makeTmp('gv-cli-browse-pin-home-');
+
+    const catalogPayload = JSON.stringify({
+      version: 1,
+      bundles: [
+        {
+          id: 'pinned-bundle',
+          name: 'Pinned Bundle',
+          version: '1.2.3',
+          kind: 'plugin',
+          description: 'Fetched over pinned socket',
+          source: { kind: 'url', location: 'https://catalog.example.test/pinned.tar', sha256: 'a'.repeat(64) },
+          capabilities: { runtime: ['register.panel'], toolCount: 0, hookCount: 0, configDomainCount: 0, channelCount: 0, highRisk: false },
+        },
+      ],
+    });
+
+    // 1. Public DNS IP is passed directly into `pinnedRequestImpl`
+    const pinnedCalls: Array<{ url: string; addresses: readonly string[]; method: string | undefined }> = [];
+    let out1 = '';
+    let err1 = '';
+    const okCode = await handlePluginSubcommand({
+      subArgs: ['bundles', 'browse', 'https://catalog.example.test/index.json', '--json'],
+      cwd: work,
+      dataDir,
+      output: 'json',
+      out: (s) => { out1 += s; },
+      errOut: (s) => { err1 += s; },
+      dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+      pinnedRequestImpl: async (url, addresses, init) => {
+        pinnedCalls.push({ url: url.toString(), addresses, method: init?.method });
+        return new Response(catalogPayload, { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    expect(okCode).toBe(0);
+    expect(err1).toBe('');
+    expect(pinnedCalls).toEqual([
+      { url: 'https://catalog.example.test/index.json', addresses: ['93.184.216.34'], method: 'GET' },
+    ]);
+    expect(JSON.parse(out1).index.bundles[0].id).toBe('pinned-bundle');
+
+    // 2. DNS rebinding to loopback/IMDS fails closed BEFORE any request is sent
+    let rebindCalls = 0;
+    let out2 = '';
+    const rebindCode = await handlePluginSubcommand({
+      subArgs: ['bundles', 'browse', 'https://rebind.example.test/index.json', '--json'],
+      cwd: work,
+      dataDir,
+      output: 'json',
+      out: (s) => { out2 += s; },
+      errOut: () => {},
+      dnsLookupFn: async () => [{ address: '169.254.169.254' }],
+      pinnedRequestImpl: async () => {
+        rebindCalls += 1;
+        return new Response(catalogPayload, { status: 200 });
+      },
+    });
+    expect(rebindCode).toBe(1);
+    expect(rebindCalls).toBe(0);
+    expect(JSON.parse(out2).error).toContain('restricted IP');
+
+    // 3. Redirects (3xx) from pinned response are refused
+    let out3 = '';
+    const redirCode = await handlePluginSubcommand({
+      subArgs: ['bundles', 'browse', 'https://catalog.example.test/redirect.json', '--json'],
+      cwd: work,
+      dataDir,
+      output: 'json',
+      out: (s) => { out3 += s; },
+      errOut: () => {},
+      dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+      pinnedRequestImpl: async () => new Response('', { status: 302, headers: { location: 'http://127.0.0.1/secret' } }),
+    });
+    expect(redirCode).toBe(1);
+    expect(JSON.parse(out3).error).toContain('redirects are not allowed');
+
+    // 4. Custom `fetchImpl` injection continues to work cleanly for unit tests
+    let out4 = '';
+    const customFetchCode = await handlePluginSubcommand({
+      subArgs: ['bundles', 'browse', 'https://catalog.example.test/custom.json', '--json'],
+      cwd: work,
+      dataDir,
+      output: 'json',
+      out: (s) => { out4 += s; },
+      errOut: () => {},
+      fetchImpl: (async () => new Response(catalogPayload, { status: 200 })) as unknown as typeof fetch,
+    });
+    expect(customFetchCode).toBe(0);
+    expect(JSON.parse(out4).index.bundles[0].id).toBe('pinned-bundle');
   });
 });

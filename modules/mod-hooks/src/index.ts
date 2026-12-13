@@ -3,15 +3,114 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrlResolved, assertSafeWorkspaceDir, readBoundedJsonStrict, runContained } from '@goodvibes/sandbox';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import {
+  assertSafePublicHttpUrl,
+  assertSafeServiceBaseUrl,
+  assertSafeWorkspaceDir,
+  buildSanitizedEnv,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafePublicDestination,
+  resolveSafeServiceDestination,
+  spawnContainedProcess,
+  stopChildGracefully,
+  type DnsLookupFn,
+  type ResolvedDestination,
+} from '@goodvibes/sandbox';
 import { hookContractSearchBattery } from './batteries.ts';
 
 export * from './batteries.ts';
 
-export type HookStage = 'pre-tool' | 'post-tool' | 'pre-turn' | 'post-turn';
+export type HookStage =
+  | 'pre-tool'
+  | 'post-tool'
+  | 'pre-turn'
+  | 'post-turn'
+  | 'pre-session'
+  | 'post-session'
+  | 'pre-compact'
+  | 'post-compact'
+  | 'on-error';
 export type HookAction = 'allow' | 'deny' | 'warn' | 'ask';
 export type HookRunnerKind = 'pattern' | 'command' | 'http' | 'prompt';
+
+const HOOK_STAGE_SCHEMA = z.enum([
+  'pre-tool',
+  'post-tool',
+  'pre-turn',
+  'post-turn',
+  'pre-session',
+  'post-session',
+  'pre-compact',
+  'post-compact',
+  'on-error',
+]);
+
+/**
+ * Mask path segments and query-string parameter values (and strip userinfo/fragment) from HTTP
+ * hook URLs before persisting or returning them in `hooks.register` / `hooks.list` views while
+ * preserving the raw URL internally (or in `secretStore`) for outbound `dispatchAsync` requests.
+ */
+export function maskHookUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.username = '';
+    u.password = '';
+    u.hash = '';
+    const maskedPath = u.pathname && u.pathname !== '/' ? '/REDACTED' : u.pathname;
+    const rawSearch = u.search;
+    if (rawSearch.length > 1) {
+      const maskedParts = rawSearch.slice(1).split('&').map((part) => {
+        const eqIdx = part.indexOf('=');
+        if (eqIdx === -1) return 'REDACTED';
+        const key = part.slice(0, eqIdx);
+        return key ? `${key}=REDACTED` : 'REDACTED';
+      });
+      return `${u.origin}${maskedPath}?${maskedParts.join('&')}`;
+    }
+    return `${u.origin}${maskedPath}`;
+  } catch {
+    return '[INVALID_URL]';
+  }
+}
+
+function scrubHookErrorMessage(rawMessage: string, hookUrl: string, extra?: readonly string[]): string {
+  const urlSecrets: string[] = [];
+  const trimmedUrl = hookUrl.trim();
+  if (trimmedUrl.length >= 4) urlSecrets.push(trimmedUrl);
+  try {
+    const parsed = new URL(trimmedUrl);
+    for (const seg of parsed.pathname.split('/')) {
+      if (seg.length >= 4) urlSecrets.push(seg);
+      try {
+        const decoded = decodeURIComponent(seg);
+        if (decoded.length >= 4 && decoded !== seg) urlSecrets.push(decoded);
+      } catch {
+        // Ignore malformed percent-encoding
+      }
+    }
+    for (const [, val] of parsed.searchParams) {
+      if (val.length >= 4) urlSecrets.push(val);
+    }
+    if (parsed.search.length > 1) {
+      for (const part of parsed.search.slice(1).split('&')) {
+        const eqIdx = part.indexOf('=');
+        const rawVal = eqIdx === -1 ? part : part.slice(eqIdx + 1);
+        if (rawVal.length >= 4) urlSecrets.push(rawVal);
+      }
+    }
+    if (parsed.password && parsed.password.length >= 4) urlSecrets.push(parsed.password);
+  } catch {
+    // Best-effort path & query secret extraction
+  }
+  const maskedUrls = rawMessage.replace(/https?:\/\/[^\s"'<>)\]}]+/gi, (match) => {
+    const trailing = match.match(/[.,;:!?]+$/)?.[0] ?? '';
+    const candidate = trailing ? match.slice(0, -trailing.length) : match;
+    return `${maskHookUrl(candidate)}${trailing}`;
+  });
+  return redactLocalText(maskedUrls, [...urlSecrets, ...(extra ?? [])]);
+}
 
 export interface HookRule {
   readonly id: string;
@@ -27,6 +126,8 @@ export interface HookRule {
   readonly url?: string | undefined;
   /** Fire-and-forget background execution — strictly allowed ONLY on post-* stages. */
   readonly asyncBackground?: boolean | undefined;
+  /** Opt-in to allow loopback/LAN HTTP hook destinations (default false: public destinations only; cloud metadata always blocked). */
+  readonly allowInternal?: boolean | undefined;
 }
 
 export interface HookDispatchResult {
@@ -135,11 +236,112 @@ function parseRichHookJson(raw: string): {
   }
 }
 
+async function readHookStreamBounded(
+  stream: ReadableStream<Uint8Array> | undefined,
+  maxBytes: number,
+  killSignal: AbortSignal,
+): Promise<string> {
+  if (!stream) return '';
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const onKill = (): void => {
+    void reader.cancel().catch(() => {});
+  };
+  killSignal.addEventListener('abort', onKill, { once: true });
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength <= maxBytes) {
+        chunks.push(value);
+        total += value.byteLength;
+      } else {
+        const rem = maxBytes - total;
+        if (rem > 0) {
+          chunks.push(value.subarray(0, rem));
+          total += rem;
+        }
+      }
+    }
+  } catch {
+    // Stream cancelled during forced termination
+  } finally {
+    killSignal.removeEventListener('abort', onKill);
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
+}
+
+async function runHookCommandWithStdin(
+  command: string,
+  stdinPayload: string,
+  options: {
+    readonly cwd: string;
+    readonly env: Record<string, string | undefined>;
+    readonly timeoutMs: number;
+    readonly maxOutputBytes: number;
+  },
+): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly timedOut: boolean }> {
+  const sanitizedEnv = buildSanitizedEnv(process.env, options.env);
+  const proc = spawnContainedProcess(['sh', '-c', command], {
+    cwd: options.cwd,
+    env: sanitizedEnv,
+    stdin: 'pipe',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    sandboxPolicy: 'contain',
+  });
+  try {
+    proc.stdin?.write(stdinPayload);
+    proc.stdin?.flush?.();
+    proc.stdin?.end?.();
+  } catch {
+    // Child may have exited before consuming stdin
+  }
+
+  let timedOut = false;
+  const readerKill = new AbortController();
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 1_500 }).finally(() => {
+      readerKill.abort();
+    });
+  }, options.timeoutMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      readHookStreamBounded(proc.stdout, options.maxOutputBytes, readerKill.signal),
+      readHookStreamBounded(proc.stderr, options.maxOutputBytes, readerKill.signal),
+      proc.exited,
+    ]);
+    return { exitCode, stdout, stderr, timedOut };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface HookSecretStore {
+  get(key: string): string | undefined;
+  set(key: string, value: string): void;
+  delete(key: string): boolean | void;
+}
+
 export class HookChainEngine {
   private readonly rules = new Map<string, HookRule>();
   private readonly db?: Database | undefined;
   private readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  private readonly secretStore?: HookSecretStore | undefined;
   private readonly memoryTraces: HookTraceRecord[] = [];
 
   constructor(
@@ -147,11 +349,15 @@ export class HookChainEngine {
     options?: {
       readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+      readonly secretStore?: HookSecretStore | undefined;
     },
   ) {
     this.db = db;
     this.isNeverRun = options?.isNeverRun;
     this.judgmentPort = options?.judgmentPort;
+    this.getExtraSecrets = options?.getExtraSecrets;
+    this.secretStore = options?.secretStore;
     if (db) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS mod_hooks (
@@ -165,7 +371,8 @@ export class HookChainEngine {
           runner TEXT,
           command TEXT,
           url TEXT,
-          async_background INTEGER NOT NULL DEFAULT 0
+          async_background INTEGER NOT NULL DEFAULT 0,
+          allow_internal INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS mod_hook_traces (
           id TEXT PRIMARY KEY,
@@ -185,6 +392,7 @@ export class HookChainEngine {
       if (!cols.has('command')) db.exec('ALTER TABLE mod_hooks ADD COLUMN command TEXT');
       if (!cols.has('url')) db.exec('ALTER TABLE mod_hooks ADD COLUMN url TEXT');
       if (!cols.has('async_background')) db.exec('ALTER TABLE mod_hooks ADD COLUMN async_background INTEGER NOT NULL DEFAULT 0');
+      if (!cols.has('allow_internal')) db.exec('ALTER TABLE mod_hooks ADD COLUMN allow_internal INTEGER NOT NULL DEFAULT 0');
       this.loadFromDb();
     }
   }
@@ -194,10 +402,11 @@ export class HookChainEngine {
     const rows = this.db.query<
       {
         id: string; name: string; stage: string; tool_pattern: string; action: string; message: string;
-        priority: number; runner: string | null; command: string | null; url: string | null; async_background: number | null;
+        priority: number; runner: string | null; command: string | null; url: string | null;
+        async_background: number | null; allow_internal: number | null;
       },
       []
-    >('SELECT id, name, stage, tool_pattern, action, message, priority, runner, command, url, async_background FROM mod_hooks ORDER BY priority ASC').all();
+    >('SELECT id, name, stage, tool_pattern, action, message, priority, runner, command, url, async_background, allow_internal FROM mod_hooks ORDER BY priority ASC').all();
     for (const r of rows) {
       if (this.rules.has(r.id)) continue;
       this.rules.set(r.id, {
@@ -212,15 +421,20 @@ export class HookChainEngine {
         ...(r.command ? { command: r.command } : {}),
         ...(r.url ? { url: r.url } : {}),
         ...(r.async_background === 1 ? { asyncBackground: true } : {}),
+        ...(r.allow_internal === 1 ? { allowInternal: true } : {}),
       });
     }
+  }
+
+  private extraSecrets(): readonly string[] | undefined {
+    return this.getExtraSecrets?.();
   }
 
   private recordTrace(entry: Omit<HookTraceRecord, 'id' | 'createdAt'>): void {
     const rec: HookTraceRecord = {
       id: `htr_${randomUUID().slice(0, 10)}`,
       ...entry,
-      ...(entry.detail ? { detail: redactLocalText(entry.detail).slice(0, 300) } : {}),
+      ...(entry.detail ? { detail: redactLocalText(entry.detail, this.extraSecrets()).slice(0, 300) } : {}),
       createdAt: Date.now(),
     };
     if (this.db) {
@@ -266,44 +480,84 @@ export class HookChainEngine {
     readonly command?: string | undefined;
     readonly url?: string | undefined;
     readonly asyncBackground?: boolean | undefined;
+    readonly allowInternal?: boolean | undefined;
   }): HookRule {
-    if (input.asyncBackground && (input.stage === 'pre-tool' || input.stage === 'pre-turn')) {
-      throw new Error(`Background async hooks are forbidden on blocking stage "${input.stage}" (only allowed on post-tool / post-turn).`);
+    if (input.asyncBackground && input.stage.startsWith('pre-')) {
+      throw new Error(`Background async hooks are forbidden on blocking stage "${input.stage}" (only allowed on post-* / on-error stages).`);
     }
     const id = `hook_${randomUUID().slice(0, 10)}`;
-    const runner = input.runner ?? (input.command ? 'command' : input.url ? 'http' : 'pattern');
+    const trimmedName = input.name.trim();
+    const trimmedCommand = input.command?.trim();
+    const trimmedUrl = input.url?.trim();
+    const allowInternal = input.allowInternal === true;
+    const validatedUrl = trimmedUrl
+      ? allowInternal
+        ? assertSafeServiceBaseUrl(trimmedUrl, `Hook "${trimmedName}" URL`, { allowQuery: true })
+        : (() => {
+            const parsed = assertSafePublicHttpUrl(trimmedUrl);
+            return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}${parsed.search}`;
+          })()
+      : undefined;
+    const runner = input.runner ?? (trimmedCommand ? 'command' : validatedUrl ? 'http' : 'pattern');
+    if (runner === 'command' && !trimmedCommand) {
+      throw new Error(`Hook "${trimmedName}" with runner "command" requires a non-empty command.`);
+    }
+    if (runner === 'http' && !validatedUrl) {
+      throw new Error(`Hook "${trimmedName}" with runner "http" requires a valid url.`);
+    }
+    const persistedUrl = validatedUrl && this.secretStore ? maskHookUrl(validatedUrl) : validatedUrl;
     const rule: HookRule = {
       id,
-      name: input.name.trim(),
+      name: trimmedName,
       stage: input.stage,
       toolPattern: input.toolPattern.trim(),
       action: input.action,
       message: input.message.trim(),
       priority: input.priority ?? 100,
       runner,
-      ...(input.command?.trim() ? { command: input.command.trim() } : {}),
-      ...(input.url?.trim() ? { url: input.url.trim() } : {}),
+      ...(trimmedCommand ? { command: trimmedCommand } : {}),
+      ...(persistedUrl ? { url: persistedUrl } : {}),
       ...(input.asyncBackground ? { asyncBackground: true } : {}),
+      ...(allowInternal ? { allowInternal: true } : {}),
     };
-    this.rules.set(id, rule);
     this.db?.query(
-      'INSERT OR REPLACE INTO mod_hooks (id, name, stage, tool_pattern, action, message, priority, runner, command, url, async_background) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(rule.id, rule.name, rule.stage, rule.toolPattern, rule.action, rule.message, rule.priority, rule.runner ?? null, rule.command ?? null, rule.url ?? null, rule.asyncBackground ? 1 : 0);
-    return rule;
+      'INSERT OR REPLACE INTO mod_hooks (id, name, stage, tool_pattern, action, message, priority, runner, command, url, async_background, allow_internal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(rule.id, rule.name, rule.stage, rule.toolPattern, rule.action, rule.message, rule.priority, rule.runner ?? null, rule.command ?? null, rule.url ?? null, rule.asyncBackground ? 1 : 0, rule.allowInternal ? 1 : 0);
+    if (validatedUrl && this.secretStore) {
+      this.secretStore.set(`hooks.url.${rule.id}`, validatedUrl);
+    }
+    this.rules.set(id, rule);
+    return this.toPublicRule(rule);
+  }
+
+  private toPublicRule(rule: HookRule): HookRule {
+    if (rule.url === undefined) return rule;
+    return { ...rule, url: maskHookUrl(rule.url) };
+  }
+
+  private listInternal(): HookRule[] {
+    this.loadFromDb();
+    return [...this.rules.values()].sort((a, b) => a.priority - b.priority);
   }
 
   list(): HookRule[] {
-    this.loadFromDb();
-    return [...this.rules.values()].sort((a, b) => a.priority - b.priority);
+    return this.listInternal().map((r) => this.toPublicRule(r));
   }
 
   remove(id: string): boolean {
     const removedMem = this.rules.delete(id);
     const removedDb = this.db ? this.db.query('DELETE FROM mod_hooks WHERE id = ?').run(id).changes > 0 : false;
+    if (removedMem || removedDb) {
+      this.secretStore?.delete(`hooks.url.${id}`);
+    }
     return removedMem || removedDb;
   }
 
   clear(): void {
+    this.loadFromDb();
+    for (const id of this.rules.keys()) {
+      this.secretStore?.delete(`hooks.url.${id}`);
+    }
     this.rules.clear();
     this.db?.exec('DELETE FROM mod_hooks');
   }
@@ -314,7 +568,7 @@ export class HookChainEngine {
     meta?: { readonly effectClass?: string | undefined; readonly eventPath?: string | undefined },
   ): HookDispatchResult {
     const warnings: string[] = [];
-    for (const rule of this.list()) {
+    for (const rule of this.listInternal()) {
       if (rule.stage !== stage) continue;
       if (!matchesHookPattern(rule.toolPattern, toolName, meta)) continue;
       if (rule.runner === 'command' || rule.runner === 'http' || rule.runner === 'prompt') continue;
@@ -347,63 +601,121 @@ export class HookChainEngine {
       readonly cwd?: string | undefined;
       readonly sessionId?: string | undefined;
       readonly summary?: string | undefined;
+      readonly input?: Readonly<Record<string, unknown>> | undefined;
       readonly effectClass?: string | undefined;
       readonly eventPath?: string | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
+      readonly dnsLookupFn?: DnsLookupFn | undefined;
+      readonly commandRunner?: typeof runHookCommandWithStdin | undefined;
     },
   ): Promise<HookDispatchResult> {
     const warnings: string[] = [];
     const additionalContext: string[] = [];
     let updatedInput: Record<string, unknown> | undefined;
 
-    for (const rule of this.list()) {
+    for (const rule of this.listInternal()) {
       if (rule.stage !== stage) continue;
       if (!matchesHookPattern(rule.toolPattern, toolName, context)) continue;
 
-      if (rule.runner === 'command' && rule.command) {
-        const cwd = assertSafeWorkspaceDir(context?.cwd || process.cwd());
-        const blockedReason = this.isNeverRun?.(rule.command, cwd);
+      const extra = this.extraSecrets();
+      const effectiveInput: Readonly<Record<string, unknown>> | undefined = updatedInput
+        ? { ...(context?.input ?? {}), ...updatedInput }
+        : context?.input;
+      const redactedSummary = context?.summary !== undefined ? redactLocalText(context.summary, extra) : undefined;
+      const redactedInput = effectiveInput !== undefined
+        ? (redactValue(effectiveInput, 'local', extra ? { secretValues: extra } : {}) as Record<string, unknown>)
+        : undefined;
+
+      if (rule.runner === 'command') {
+        const command = rule.command?.trim();
+        if (!command) {
+          const reason = 'Hook command runner is missing its command (fail-closed)';
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
+        const t0 = Date.now();
+        let cwd: string;
+        try {
+          cwd = assertSafeWorkspaceDir(context?.cwd || process.cwd());
+        } catch (err) {
+          const reason = redactLocalText(err instanceof Error ? err.message : 'Invalid hook workspace directory', extra);
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: Date.now() - t0, detail: reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command refused: ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
+        const blockedReason = this.isNeverRun?.(command, cwd);
         if (blockedReason) {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: blockedReason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command blocked by never-run policy: ${blockedReason}` };
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command blocked by never-run policy: ${blockedReason}`, ...(additionalContext.length ? { additionalContext } : {}) };
         }
-        const runCmd = async () => runContained(['sh', '-c', rule.command!], {
-          cwd,
-          workspaceRoot: cwd,
-          useBubblewrap: true,
-          timeoutMs: 15_000,
-          maxOutputBytes: 64 * 1024,
-          env: {
-            GV_HOOK_STAGE: stage,
-            GV_HOOK_TOOL: toolName,
-            ...(context?.sessionId ? { GV_HOOK_SESSION_ID: context.sessionId } : {}),
-            ...(context?.effectClass ? { GV_HOOK_EFFECT: context.effectClass } : {}),
-          },
+        const basePayloadObj = {
+          stage,
+          toolName,
+          ...(context?.sessionId !== undefined ? { sessionId: context.sessionId } : {}),
+          ...(redactedSummary !== undefined ? { summary: redactedSummary } : {}),
+          ...(context?.effectClass !== undefined ? { effectClass: context.effectClass } : {}),
+          ...(context?.eventPath !== undefined ? { eventPath: context.eventPath } : {}),
+        };
+        const fullPayloadJson = JSON.stringify({
+          ...basePayloadObj,
+          ...(redactedInput !== undefined ? { input: redactedInput } : {}),
         });
-        if (rule.asyncBackground && (stage === 'post-tool' || stage === 'post-turn')) {
+        const stdinPayloadJson = Buffer.byteLength(fullPayloadJson, 'utf8') <= 60_000
+          ? fullPayloadJson
+          : JSON.stringify({ ...basePayloadObj, inputTruncated: true });
+        const inputEnvJson = redactedInput !== undefined ? JSON.stringify(redactedInput) : undefined;
+        const safeInputEnv = inputEnvJson && Buffer.byteLength(inputEnvJson, 'utf8') <= 32_768 ? inputEnvJson : undefined;
+        const runCmd = async () => (context?.commandRunner ?? runHookCommandWithStdin)(
+          command,
+          stdinPayloadJson,
+          {
+            cwd,
+            timeoutMs: 15_000,
+            maxOutputBytes: 64 * 1024,
+            env: {
+              GV_HOOK_STAGE: stage,
+              GV_HOOK_TOOL: toolName,
+              ...(context?.sessionId ? { GV_HOOK_SESSION_ID: context.sessionId } : {}),
+              ...(context?.effectClass ? { GV_HOOK_EFFECT: context.effectClass } : {}),
+              ...(safeInputEnv !== undefined ? { GV_HOOK_INPUT: safeInputEnv } : {}),
+            },
+          },
+        );
+        if (rule.asyncBackground && !stage.startsWith('pre-')) {
           void runCmd().catch(() => { /* fire-and-forget post hook */ });
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'background', durationMs: 0 });
           continue;
         }
-        const t0 = Date.now();
-        const res = await runCmd();
-        const dur = Date.now() - t0;
-        if (res.exitCode !== 0) {
-          const reason = redactLocalText((res.stderr || res.stdout || rule.message).trim().slice(0, 300));
+        let res;
+        try {
+          res = await runCmd();
+        } catch (err) {
+          const dur = Date.now() - t0;
+          const reason = redactLocalText(err instanceof Error ? err.message : 'Hook command execution failed', extra).slice(0, 300);
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason };
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command execution failed (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
+        const dur = Date.now() - t0;
+        if (res.timedOut) {
+          const reason = 'Hook command timed out (fail-closed)';
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
+        if (res.exitCode !== 0) {
+          const reason = redactLocalText((res.stderr || res.stdout || rule.message).trim(), extra).slice(0, 300);
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
         const rich = parseRichHookJson(res.stdout);
         if (rich) {
-          if (rich.additionalContext) additionalContext.push(redactLocalText(rich.additionalContext));
-          if (rich.updatedInput) updatedInput = rich.updatedInput;
+          if (rich.additionalContext) additionalContext.push(redactLocalText(rich.additionalContext, extra));
+          if (rich.updatedInput) updatedInput = { ...(updatedInput ?? {}), ...rich.updatedInput };
           if (rich.decision === 'deny' || rich.allow === false) {
-            const reason = redactLocalText(rich.reason ?? rule.message);
+            const reason = redactLocalText(rich.reason ?? rule.message, extra);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
           }
           if (rich.decision === 'ask') {
-            const reason = redactLocalText(rich.reason ?? rule.message);
+            const reason = redactLocalText(rich.reason ?? rule.message, extra);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'ask', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
           }
@@ -412,65 +724,128 @@ export class HookChainEngine {
         continue;
       }
 
-      if (rule.runner === 'http' && rule.url) {
+      if (rule.runner === 'http') {
+        const url = this.secretStore
+          ? this.secretStore.get(`hooks.url.${rule.id}`)?.trim()
+          : rule.url?.trim();
+        if (!url) {
+          const reason = this.secretStore
+            ? 'Hook HTTP runner URL secret is missing from vault (fail-closed)'
+            : 'Hook HTTP runner is missing its URL (fail-closed)';
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
         const fetchImpl = context?.fetchImpl ?? fetch;
-        const safeUrl = await assertSafeServiceBaseUrlResolved(rule.url, `Hook "${rule.name}" URL`, {
-          allowQuery: true,
-          ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+        const t0 = Date.now();
+        let safeDest: ResolvedDestination;
+        try {
+          // Always enforce synchronous URL/SSRF validation even when fetchImpl is injected
+          if (rule.allowInternal === true) {
+            const normalized = assertSafeServiceBaseUrl(url, `Hook "${rule.name}" URL`, { allowQuery: true });
+            safeDest = fetchImpl === fetch || context?.dnsLookupFn
+              ? await resolveSafeServiceDestination(normalized, `Hook "${rule.name}" URL`, {
+                  allowQuery: true,
+                  ...(context?.dnsLookupFn ? { dnsLookupFn: context.dnsLookupFn } : {}),
+                })
+              : { url: new URL(normalized), addresses: [] };
+          } else {
+            const parsed = assertSafePublicHttpUrl(url);
+            const normalized = `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}${parsed.search}`;
+            safeDest = fetchImpl === fetch || context?.dnsLookupFn
+              ? await resolveSafePublicDestination(normalized, context?.dnsLookupFn)
+              : { url: new URL(normalized), addresses: [] };
+          }
+        } catch (err) {
+          const dur = Date.now() - t0;
+          const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url, extra).slice(0, 300);
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook URL blocked (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
+        const httpBody = JSON.stringify({
+          stage,
+          toolName,
+          sessionId: context?.sessionId,
+          summary: redactedSummary,
+          effectClass: context?.effectClass,
+          eventPath: context?.eventPath,
+          ...(redactedInput !== undefined ? { input: redactedInput } : {}),
         });
-        const invokeHttp = async () => fetchImpl(safeUrl, {
-          method: 'POST',
-          redirect: 'error',
-          headers: { 'content-type': 'application/json' },
-          signal: AbortSignal.timeout(10_000),
-          body: JSON.stringify({
-            stage,
-            toolName,
-            sessionId: context?.sessionId,
-            summary: context?.summary,
-            effectClass: context?.effectClass,
-            eventPath: context?.eventPath,
-          }),
-        });
-        if (rule.asyncBackground && (stage === 'post-tool' || stage === 'post-turn')) {
+        const invokeHttp = async (): Promise<Response> => {
+          const signal = AbortSignal.timeout(10_000);
+          const headers = { 'content-type': 'application/json' };
+          if (fetchImpl === fetch && safeDest.addresses.length > 0) {
+            const pinnedResp = await pinnedHttpRequestAnyAddress(safeDest.url, safeDest.addresses, {
+              method: 'POST',
+              headers,
+              body: httpBody,
+              signal,
+            });
+            if (pinnedResp.status >= 300 && pinnedResp.status < 400) {
+              await pinnedResp.body?.cancel().catch(() => {});
+              throw new Error(`HTTP hook redirect rejected (HTTP ${pinnedResp.status})`);
+            }
+            return pinnedResp;
+          }
+          return fetchImpl(safeDest.url.toString(), {
+            method: 'POST',
+            redirect: 'error',
+            headers,
+            signal,
+            body: httpBody,
+          });
+        };
+        if (rule.asyncBackground && !stage.startsWith('pre-')) {
           void invokeHttp().then((r) => r.body?.cancel().catch(() => {})).catch(() => {});
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'background', durationMs: 0 });
           continue;
         }
-        const t0 = Date.now();
-        const resp = await invokeHttp();
+        let resp: Response;
+        try {
+          resp = await invokeHttp();
+        } catch (err) {
+          const dur = Date.now() - t0;
+          const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'HTTP hook request failed', url, extra).slice(0, 300);
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook request failed (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
         const dur = Date.now() - t0;
         if (!resp.ok) {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: `HTTP ${resp.status}` });
-          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook rejected (HTTP ${resp.status})` };
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook rejected (HTTP ${resp.status})`, ...(additionalContext.length ? { additionalContext } : {}) };
         }
         const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
         const isJsonResp = contentType.includes('application/json') || contentType === '';
         if (isJsonResp) {
-          let data: {
+          let parsed: unknown;
+          try {
+            parsed = await readBoundedJsonStrict(resp, 32 * 1024, 'HTTP hook');
+          } catch (err) {
+            const detail = scrubHookErrorMessage(err instanceof Error ? err.message : 'Malformed or oversized JSON from HTTP hook', url, extra);
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail });
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook returned invalid JSON response: ${detail}`, ...(additionalContext.length ? { additionalContext } : {}) };
+          }
+          if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            const reason = 'HTTP hook returned non-object JSON response (fail-closed)';
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+          }
+          const data = parsed as {
             allow?: boolean; decision?: 'allow' | 'deny' | 'ask'; reason?: string;
             updatedInput?: Record<string, unknown>; additionalContext?: string;
           };
-          try {
-            data = (await readBoundedJsonStrict(resp, 32 * 1024, 'HTTP hook')) as typeof data;
-          } catch (err) {
-            const detail = redactLocalText(err instanceof Error ? err.message : 'Malformed or oversized JSON from HTTP hook');
-            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook returned invalid JSON response: ${detail}` };
-          }
-          if (typeof data.additionalContext === 'string') additionalContext.push(redactLocalText(data.additionalContext));
+          if (typeof data.additionalContext === 'string') additionalContext.push(redactLocalText(data.additionalContext, extra));
           if (data.updatedInput && typeof data.updatedInput === 'object' && !Array.isArray(data.updatedInput)) {
-            updatedInput = data.updatedInput;
+            updatedInput = { ...(updatedInput ?? {}), ...data.updatedInput };
           }
           if (data.allow === false || data.decision === 'deny') {
-            const reason = redactLocalText(data.reason ?? rule.message);
+            const reason = redactLocalText(data.reason ?? rule.message, extra);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason };
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
           }
           if (data.decision === 'ask') {
-            const reason = redactLocalText(data.reason ?? rule.message);
+            const reason = redactLocalText(data.reason ?? rule.message, extra);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
-            return { allowed: false, decision: 'ask', warnings, deniedBy: rule.name, reason };
+            return { allowed: false, decision: 'ask', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
           }
         } else {
           await resp.body?.cancel().catch(() => {});
@@ -493,7 +868,11 @@ export class HookChainEngine {
         try {
           const run = await hookContractSearchBattery.run(
             port,
-            { ruleDescription: rule.message, toolName, summary: context?.summary ?? '' },
+            {
+              ruleDescription: redactLocalText(rule.message, extra),
+              toolName,
+              summary: redactLocalText(context?.summary ?? '', extra),
+            },
             { site: 'mod-hooks.prompt-rule' },
           );
           const dur = Date.now() - t0;
@@ -563,6 +942,8 @@ export function createHooksModule(
   options?: {
     readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+    readonly secretStore?: HookSecretStore | undefined;
   },
 ): GoodVibesModule {
   let engine: HookChainEngine | undefined = engineOrDb instanceof HookChainEngine ? engineOrDb : undefined;
@@ -589,7 +970,7 @@ export function createHooksModule(
         description: 'Register a lifecycle hook rule (asyncBackground forbidden on pre-* stages)',
         inputSchema: z.object({
           name: z.string().min(1),
-          stage: z.enum(['pre-tool', 'post-tool', 'pre-turn', 'post-turn']),
+          stage: HOOK_STAGE_SCHEMA,
           toolPattern: z.string().min(1),
           action: z.enum(['allow', 'deny', 'warn', 'ask']),
           message: z.string().min(1),
@@ -598,12 +979,28 @@ export function createHooksModule(
           command: z.string().optional(),
           url: z.string().url().optional(),
           asyncBackground: z.boolean().optional(),
+          allowInternal: z.boolean().optional(),
+        }).superRefine((val, issueCtx) => {
+          if (val.runner === 'command' && !val.command?.trim()) {
+            issueCtx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['command'],
+              message: 'Hook with runner "command" requires a non-empty command',
+            });
+          }
+          if (val.runner === 'http' && !val.url?.trim()) {
+            issueCtx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['url'],
+              message: 'Hook with runner "http" requires a valid url',
+            });
+          }
         }),
         handler: async (p) => eng.register(p),
       });
       ctx.registerRpc({
         method: 'hooks.list',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'List registered lifecycle hook rules',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ rules: eng.list() }),
@@ -617,19 +1014,30 @@ export function createHooksModule(
       });
       ctx.registerRpc({
         method: 'hooks.dispatch',
-        riskClass: 'read',
-        description: 'Test-dispatch a hook stage against registered rules',
+        riskClass: 'admin',
+        description: 'Dispatch a hook stage across all pattern, command, HTTP, and prompt rules',
         inputSchema: z.object({
-          stage: z.enum(['pre-tool', 'post-tool', 'pre-turn', 'post-turn']),
+          stage: HOOK_STAGE_SCHEMA,
           toolName: z.string().min(1),
+          cwd: z.string().optional(),
+          sessionId: z.string().optional(),
+          summary: z.string().optional(),
+          input: z.record(z.unknown()).optional(),
           effectClass: z.string().optional(),
           eventPath: z.string().optional(),
         }),
-        handler: async (p) => eng.dispatch(p.stage, p.toolName, { effectClass: p.effectClass, eventPath: p.eventPath }),
+        handler: async (p) => eng.dispatchAsync(p.stage, p.toolName, {
+          cwd: p.cwd,
+          sessionId: p.sessionId,
+          summary: p.summary,
+          input: p.input,
+          effectClass: p.effectClass,
+          eventPath: p.eventPath,
+        }),
       });
       ctx.registerRpc({
         method: 'hooks.traces',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'Inspect recent hook execution traces',
         inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
         handler: async (p) => ({ traces: eng.listTraces(p?.limit ?? 50) }),

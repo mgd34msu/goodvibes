@@ -20,7 +20,10 @@ export interface ChannelDeadLetterRecord {
 }
 
 export class ChannelDeadLetterStore {
-  constructor(private readonly db: Database) {
+  constructor(
+    private readonly db: Database,
+    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
+  ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_channel_dlq (
         id TEXT PRIMARY KEY,
@@ -51,8 +54,9 @@ export class ChannelDeadLetterStore {
   }): ChannelDeadLetterRecord {
     const id = `dlq_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
-    const safeText = redactLocalText(input.text);
-    const safeErr = redactLocalText(input.errorReason).slice(0, 500);
+    const extra = this.getExtraSecrets?.();
+    const safeText = redactLocalText(input.text, extra);
+    const safeErr = redactLocalText(input.errorReason, extra).slice(0, 500);
     const targetHash = hashChannelTarget(input.rawTarget);
     this.db.query(
       `INSERT INTO mod_channel_dlq (id, channel_id, original_target, original_target_hash, text, error_reason, attempts, status, created_at, updated_at)
@@ -111,14 +115,15 @@ export class ChannelDeadLetterStore {
     return r ? this.mapRow(r) : null;
   }
 
-  markReplayed(id: string): void {
-    this.db.query("UPDATE mod_channel_dlq SET status = 'replayed', attempts = attempts + 1, updated_at = ? WHERE id = ?")
-      .run(Date.now(), id);
+  markReplayed(id: string): boolean {
+    return this.db.query(
+      "UPDATE mod_channel_dlq SET status = 'replayed', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'queued'",
+    ).run(Date.now(), id).changes > 0;
   }
 
   recordReplayFailure(id: string, reason: string): void {
-    this.db.query('UPDATE mod_channel_dlq SET attempts = attempts + 1, error_reason = ?, updated_at = ? WHERE id = ?')
-      .run(redactLocalText(reason).slice(0, 500), Date.now(), id);
+    this.db.query("UPDATE mod_channel_dlq SET attempts = attempts + 1, error_reason = ?, updated_at = ? WHERE id = ? AND status = 'queued'")
+      .run(redactLocalText(reason, this.getExtraSecrets?.()).slice(0, 500), Date.now(), id);
   }
 
   discard(id: string): boolean {
@@ -183,7 +188,10 @@ const HEALTH_ALERT_REPEAT_MS = 6 * 60 * 60_000;
  * - Suppresses repeat alerts for 6 hours per degraded channel.
  */
 export class ChannelHealthWatcher {
-  constructor(private readonly db: Database) {
+  constructor(
+    private readonly db: Database,
+    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
+  ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_channel_health (
         channel_id TEXT PRIMARY KEY,
@@ -234,7 +242,7 @@ export class ChannelHealthWatcher {
   ): ChannelHealthAnnouncement | null {
     const prev = this.get(channelId);
     const failures = (prev?.consecutiveFailures ?? 0) + 1;
-    const safeErr = redactLocalText(errorReason).slice(0, 300);
+    const safeErr = redactLocalText(errorReason, this.getExtraSecrets?.()).slice(0, 300);
     const shouldAlert = !prev?.lastAlertedAt || (nowMs - prev.lastAlertedAt >= HEALTH_ALERT_REPEAT_MS);
     const fallbackChannel = otherHealthyChannelIds.find((id) => id !== channelId);
 

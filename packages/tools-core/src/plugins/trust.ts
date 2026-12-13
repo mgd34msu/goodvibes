@@ -1,4 +1,4 @@
-import { createHash, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
+import { createHash, randomUUID, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -18,7 +18,14 @@ import { dirname, extname, join, posix, relative, resolve, sep } from 'node:path
  */
 
 export const SAFE_CAPABILITIES = ['register.panel', 'filesystem.read'] as const;
-export const LIMITED_ONLY_CAPABILITIES = ['register.tool', 'register.provider', 'register.hook'] as const;
+export const LIMITED_ONLY_CAPABILITIES = [
+  'register.command',
+  'register.tool',
+  'register.provider',
+  'register.hook',
+  'register.gateway',
+  'register.channel',
+] as const;
 export const HIGH_RISK_CAPABILITIES = ['filesystem.write', 'network.outbound', 'shell.exec'] as const;
 
 export const ALL_CAPABILITIES = [
@@ -130,6 +137,8 @@ export function resolveCapabilityManifest(
   };
 }
 
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function validatePluginManifest(
   raw: unknown,
 ): { readonly ok: true; readonly manifest: PluginManifest } | { readonly ok: false; readonly errors: readonly string[] } {
@@ -157,8 +166,12 @@ export function validatePluginManifest(
       errors.push('Manifest "main" must be a non-empty relative path string.');
     } else {
       const m = rec['main'].trim().replaceAll('\\', '/');
-      if (m.startsWith('/') || m.includes('\0') || m.split('/').includes('..')) {
-        errors.push(`Manifest "main" path "${m}" must be relative and confined to plugin directory.`);
+      if (
+        m.startsWith('/')
+        || m.includes('\0')
+        || m.split('/').some((seg) => seg === '..' || seg.toLowerCase() === '.git')
+      ) {
+        errors.push(`Manifest "main" path "${m}" must be relative and confined to plugin directory (no ".." or ".git").`);
       } else {
         main = m;
       }
@@ -186,9 +199,15 @@ export function validatePluginManifest(
     if (!rec['codeDigests'] || typeof rec['codeDigests'] !== 'object' || Array.isArray(rec['codeDigests'])) {
       errors.push('Manifest "codeDigests" must be an object mapping relative paths to sha256:<64hex>.');
     } else {
-      codeDigests = {};
+      codeDigests = Object.create(null) as Record<string, string>;
       for (const [relPath, digest] of Object.entries(rec['codeDigests'] as Record<string, unknown>)) {
-        if (relPath.startsWith('/') || relPath.includes('\\') || relPath.includes('\0') || relPath.split('/').includes('..')) {
+        if (
+          FORBIDDEN_PROTO_KEYS.has(relPath)
+          || relPath.startsWith('/')
+          || relPath.includes('\\')
+          || relPath.includes('\0')
+          || relPath.split('/').some((seg) => seg === '..' || seg.toLowerCase() === '.git')
+        ) {
           errors.push(`Invalid codeDigests path "${relPath}".`);
         } else if (typeof digest !== 'string' || !SHA256_DIGEST_RE.test(digest)) {
           errors.push(`Invalid codeDigests value for "${relPath}" (expected sha256:<64hex>).`);
@@ -240,18 +259,27 @@ export interface PluginDirectorySnapshot {
 export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'index.js'): PluginDirectorySnapshot {
   const rootReal = realpathSync(resolve(pluginDir));
   const normalizedMain = posix.normalize(mainFile.replaceAll('\\', '/')).replace(/^\.\//, '');
-  const files: Record<string, string> = {};
-  const allTrustFiles: Record<string, string> = {};
+  if (
+    normalizedMain.startsWith('/')
+    || normalizedMain.includes('\0')
+    || normalizedMain.split('/').some((seg) => seg === '..' || seg.toLowerCase() === '.git')
+  ) {
+    throw new Error(`Unsafe plugin main path: "${mainFile}"`);
+  }
+  const files: Record<string, string> = Object.create(null) as Record<string, string>;
+  const allTrustFiles: Record<string, string> = Object.create(null) as Record<string, string>;
 
   const walk = (absDir: string): void => {
     const entries = readdirSync(absDir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (entry.name === '.git') continue;
       const absPath = join(absDir, entry.name);
       const lst = lstatSync(absPath);
       if (lst.isSymbolicLink()) {
         throw new Error(`Refused symlink inside plugin directory: "${relative(rootReal, absPath)}"`);
+      }
+      if (entry.name.toLowerCase() === '.git') {
+        throw new Error(`Refused ".git" entry inside plugin directory: "${relative(rootReal, absPath)}"`);
       }
       if (lst.isDirectory()) {
         walk(absPath);
@@ -303,8 +331,12 @@ function canonicalizeObject(value: unknown): unknown {
   return out;
 }
 
-export function canonicalManifestSignPayload(manifest: PluginManifest): Buffer {
-  const { signature: _ignored, ...unsigned } = manifest;
+export function canonicalManifestSignPayload(manifest: PluginManifest | Readonly<Record<string, unknown>>): Buffer {
+  const unsigned: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(manifest)) {
+    if (k === 'signature') continue;
+    unsigned[k] = v;
+  }
   return Buffer.from(JSON.stringify(canonicalizeObject(unsigned)), 'utf8');
 }
 
@@ -379,7 +411,8 @@ export function validatePluginSignature(
 
   let verifiedSig = false;
   try {
-    const payload = canonicalManifestSignPayload(manifest);
+    // Verify against the FULL raw parsed manifest object (minus signature) so injected/tampered extra fields ALWAYS fail verification
+    const payload = canonicalManifestSignPayload(raw as Record<string, unknown>);
     verifiedSig = cryptoVerify(null, payload, publicKeyPem, Buffer.from(manifest.signature, 'base64'));
   } catch (err) {
     return {
@@ -414,7 +447,7 @@ export function validatePluginSignature(
 
   // Every declared file must exist and match exactly
   for (const [relPath, expectedDigest] of Object.entries(declared)) {
-    const actual = snapshot.files[relPath];
+    const actual = Object.hasOwn(snapshot.files, relPath) ? snapshot.files[relPath] : undefined;
     if (!actual) {
       return { valid: false, reason: `Signed file missing from plugin directory: "${relPath}"`, codeVerified: false };
     }
@@ -424,7 +457,7 @@ export function validatePluginSignature(
   }
   // Every executable/config file on disk must be covered by signed codeDigests (fail closed on extra unsigned files)
   for (const relPath of Object.keys(snapshot.files)) {
-    if (!(relPath in declared)) {
+    if (!Object.hasOwn(declared, relPath)) {
       return { valid: false, reason: `Unsigned extra code/config file detected: "${relPath}"`, codeVerified: false };
     }
   }
@@ -468,19 +501,30 @@ export class PluginTrustStore {
   constructor(readonly filePath: string) {}
 
   private load(): TrustFileShape {
-    if (!existsSync(this.filePath)) return { version: 1, plugins: {} };
+    const empty = (): TrustFileShape => ({ version: 1, plugins: Object.create(null) as Record<string, PluginTrustRecord> });
+    if (!existsSync(this.filePath)) return empty();
     try {
-      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as TrustFileShape;
-      if (parsed && parsed.version === 1 && parsed.plugins && typeof parsed.plugins === 'object') {
-        return parsed;
+      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        if (obj['version'] === 1 && obj['plugins'] && typeof obj['plugins'] === 'object' && !Array.isArray(obj['plugins'])) {
+          const cleanPlugins: Record<string, PluginTrustRecord> = Object.create(null) as Record<string, PluginTrustRecord>;
+          for (const [k, v] of Object.entries(obj['plugins'] as Record<string, unknown>)) {
+            if (FORBIDDEN_PROTO_KEYS.has(k)) continue;
+            if (v && typeof v === 'object' && !Array.isArray(v)) {
+              cleanPlugins[k] = v as PluginTrustRecord;
+            }
+          }
+          return { version: 1, plugins: cleanPlugins };
+        }
       }
     } catch { /* corrupt store fails closed to empty */ }
-    return { version: 1, plugins: {} };
+    return empty();
   }
 
   private save(data: TrustFileShape): void {
     mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
+    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
     writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, this.filePath);
   }
@@ -496,6 +540,9 @@ export class PluginTrustStore {
       readonly codeVerified?: boolean | undefined;
     },
   ): PluginTrustRecord {
+    if (!pluginName || FORBIDDEN_PROTO_KEYS.has(pluginName)) {
+      throw new Error(`Invalid plugin name: "${pluginName}"`);
+    }
     let boundDir: string | undefined;
     let contentDigest: string | undefined;
     if (opts?.pluginDir) {
@@ -521,7 +568,7 @@ export class PluginTrustStore {
 
   revoke(pluginName: string): boolean {
     const data = this.load();
-    if (!(pluginName in data.plugins)) return false;
+    if (!Object.hasOwn(data.plugins, pluginName)) return false;
     delete data.plugins[pluginName];
     this.save(data);
     return true;
@@ -533,7 +580,7 @@ export class PluginTrustStore {
 
   tierFor(pluginName: string, pluginDir?: string, mainFile?: string): ResolvedPluginTrust {
     const data = this.load();
-    const record = data.plugins[pluginName];
+    const record = Object.hasOwn(data.plugins, pluginName) ? data.plugins[pluginName] : undefined;
     if (!record) return { effectiveTier: 'untrusted' };
     if (record.tier === 'untrusted') return { effectiveTier: 'untrusted', record };
 

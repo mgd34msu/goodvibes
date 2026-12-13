@@ -1,3 +1,4 @@
+import { types as nodeTypes } from 'node:util';
 import {
   composeBatteries,
   type EntryType,
@@ -5,15 +6,17 @@ import {
   type JudgmentPort,
   type YesNoReading,
 } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   boundaryBattery,
   executionPurposeBattery,
+  riskFamilyBattery,
   sandboxNeedsBattery,
   sideEffectBattery,
 } from './batteries/gate.ts';
 import { linkHostBattery } from './batteries/security.ts';
 import type { PolicyRequest } from './index.ts';
+import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
 
 /**
  * Single-request fused multi-battery Gate Reading lifted & upgraded from
@@ -29,21 +32,23 @@ import type { PolicyRequest } from './index.ts';
 
 export const fusedToolGateBattery = composeBatteries({
   name: 'gate.fused-tool',
-  version: 1,
-  description: 'Single-request fused tool gate reading (side effects + hard boundaries).',
+  version: 2,
+  description: 'Single-request fused tool gate reading (side effects + hard boundaries + risk family facts).',
   parts: {
     sideEffect: sideEffectBattery,
     boundary: boundaryBattery,
+    riskFamily: riskFamilyBattery,
   },
 });
 
 export const fusedExecGateBattery = composeBatteries({
   name: 'gate.fused-exec',
-  version: 1,
-  description: 'Single-request fused shell/exec gate reading (side effects + hard boundaries + execution purpose + sandbox needs).',
+  version: 2,
+  description: 'Single-request fused shell/exec gate reading (side effects + hard boundaries + risk family facts + execution purpose + sandbox needs).',
   parts: {
     sideEffect: sideEffectBattery,
     boundary: boundaryBattery,
+    riskFamily: riskFamilyBattery,
     executionPurpose: executionPurposeBattery,
     sandboxNeeds: sandboxNeedsBattery,
   },
@@ -81,6 +86,9 @@ export interface GateReadingSummary {
   readonly outward?: YesNoReading | undefined;
   readonly secrets?: YesNoReading | undefined;
   readonly obfuscated?: YesNoReading | undefined;
+  readonly irreversible?: YesNoReading | undefined;
+  readonly beyondProject?: YesNoReading | undefined;
+  readonly weakensSecurity?: YesNoReading | undefined;
 }
 
 export interface ReadGateActionOptions {
@@ -96,6 +104,261 @@ function isConfidentNo(r?: YesNoReading): boolean {
   return r?.outcome === 'act' && r.verdict === 'no';
 }
 
+const MUTATING_FETCH_BODY_KEYS = [
+  'body',
+  'data',
+  'body_data',
+  'body_base64',
+  'json',
+  'form',
+  'payload',
+  'files',
+  'multipart',
+] as const;
+
+function hasNonEmptyPayloadField(obj: Readonly<Record<string, unknown>>): boolean {
+  for (const key of MUTATING_FETCH_BODY_KEYS) {
+    const val = obj[key];
+    if (val !== undefined && val !== null && val !== '') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isReadOnlyLinkFetch(req: PolicyRequest): boolean {
+  const raw = req.rawInput;
+  if (raw && typeof raw === 'object') {
+    if (raw['method'] !== undefined && typeof raw['method'] !== 'string') return false;
+    const method = typeof raw['method'] === 'string' ? raw['method'].trim().toUpperCase() : 'GET';
+    if (method !== 'GET' && method !== 'HEAD') return false;
+    if (hasNonEmptyPayloadField(raw)) return false;
+    const hasTopUrl = raw['url'] !== undefined;
+    if (hasTopUrl && typeof raw['url'] !== 'string') return false;
+    const topUrl = typeof raw['url'] === 'string' ? raw['url'].trim() : undefined;
+    if (raw['urls'] !== undefined) {
+      if (!Array.isArray(raw['urls']) || raw['urls'].length !== 1) return false;
+      const entry = raw['urls'][0];
+      let entryUrl: string | undefined;
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const rec = entry as Readonly<Record<string, unknown>>;
+        if (rec['method'] !== undefined && typeof rec['method'] !== 'string') return false;
+        const entryMethod = typeof rec['method'] === 'string' ? rec['method'].trim().toUpperCase() : 'GET';
+        if (entryMethod !== 'GET' && entryMethod !== 'HEAD') return false;
+        if (hasNonEmptyPayloadField(rec)) return false;
+        if (rec['url'] !== undefined && typeof rec['url'] !== 'string') return false;
+        entryUrl = typeof rec['url'] === 'string' ? rec['url'].trim() : undefined;
+      } else if (typeof entry === 'string') {
+        entryUrl = entry.trim();
+      } else {
+        return false;
+      }
+      if (hasTopUrl && topUrl !== entryUrl) {
+        return false;
+      }
+    }
+  }
+  if (req.battery === 'link-host') return true;
+  const lowerTool = req.toolName.toLowerCase();
+  if (lowerTool !== 'web_fetch' && lowerTool !== 'fetch') return false;
+  if (req.riskClass !== 'read' && req.riskClass !== 'network') return false;
+  return true;
+}
+
+function safeJsonStringify(value: unknown): { readonly ok: true; readonly text: string } | { readonly ok: false } {
+  try {
+    const text = JSON.stringify(value);
+    return typeof text === 'string' ? { ok: true, text } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+const SENSITIVE_STRUCTURED_KEY_TOKENS: ReadonlySet<string> = new Set([
+  'authorization',
+  'proxyauthorization',
+  'cookie',
+  'setcookie',
+  'credentials',
+  'pan',
+  'cvv',
+  'cvv2',
+  'cvc',
+  'cvc2',
+  'csc',
+  'cardcode',
+  'securitycode',
+  'cardnumber',
+  'cardexpiry',
+  'cardholdername',
+  'ccnumber',
+  'cccsc',
+  'ccexp',
+  'ccname',
+]);
+
+const SENSITIVE_SIBLING_KEY_RE =
+  /secret|token|password|passwd|passphrase|api.?key|authorization|proxy.?authorization|cookie|credential|card.?number|card.?expiry|card.?code|security.?code|cardholder|cc.?number|cc.?csc|cc.?exp|cc.?name|\b(?:pan|cvv2?|cvc2?|csc)\b/i;
+
+const SIBLING_KEY_FIELD_TOKENS: ReadonlySet<string> = new Set([
+  'key',
+  'name',
+  'field',
+  'header',
+  'env',
+  'var',
+  'setting',
+  'configkey',
+  'secretkey',
+  'credentialkey',
+]);
+
+const SIBLING_VALUE_FIELD_TOKENS: ReadonlySet<string> = new Set([
+  'value',
+  'val',
+  'data',
+  'raw',
+  'text',
+  'content',
+  'newvalue',
+  'oldvalue',
+  'previousvalue',
+  'rawvalue',
+]);
+
+function normalizeKeyToken(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function hasNonEmptySensitiveValue(val: unknown): boolean {
+  if (val === undefined || val === null) return false;
+  if (typeof val === 'string') return val.trim().length > 0;
+  if (Array.isArray(val)) return val.length > 0;
+  if (typeof val === 'object') return Object.keys(val).length > 0;
+  return true;
+}
+
+function equalsAllowingCanonicalJsonString(orig: unknown, red: unknown, depth = 0): boolean {
+  if (orig === red) return true;
+  if (depth > 12) return false;
+  if (typeof orig === 'string' && typeof red === 'string') {
+    const trimmed = orig.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed)) === red;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  if (orig === null || red === null || typeof orig !== 'object' || typeof red !== 'object') {
+    return false;
+  }
+  if (Array.isArray(orig) || Array.isArray(red)) {
+    if (!Array.isArray(orig) || !Array.isArray(red) || orig.length !== red.length) return false;
+    for (let i = 0; i < orig.length; i += 1) {
+      if (!equalsAllowingCanonicalJsonString(orig[i], red[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const origRec = orig as Record<string, unknown>;
+  const redRec = red as Record<string, unknown>;
+  const origKeys = Object.keys(origRec).filter((k) => origRec[k] !== undefined);
+  const redKeys = Object.keys(redRec).filter((k) => redRec[k] !== undefined);
+  if (origKeys.length !== redKeys.length) return false;
+  for (const k of origKeys) {
+    if (!Object.prototype.hasOwnProperty.call(redRec, k)) return false;
+    if (!equalsAllowingCanonicalJsonString(origRec[k], redRec[k], depth + 1)) return false;
+  }
+  return true;
+}
+
+function hasExplicitSensitiveKeys(value: unknown, depth: number, seen: WeakSet<object>): boolean {
+  if (depth > 12) return true;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (depth < 4 && value.length <= 65_536 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        return hasExplicitSensitiveKeys(parsed, depth + 1, seen);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  if (value === null || typeof value !== 'object') return false;
+  if (nodeTypes.isProxy(value)) return true;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        const desc = Object.getOwnPropertyDescriptor(value, i);
+        if (desc && (desc.get !== undefined || desc.set !== undefined)) return true;
+        if (hasExplicitSensitiveKeys(desc ? desc.value : value[i], depth + 1, seen)) return true;
+      }
+      return false;
+    }
+    const keys = Object.keys(value);
+    let hasSensitiveSiblingKey = false;
+    let hasNonEmptySiblingVal = false;
+    for (const k of keys) {
+      const desc = Object.getOwnPropertyDescriptor(value, k);
+      if (!desc || desc.get !== undefined || desc.set !== undefined) return true;
+      const v = desc.value;
+      const norm = normalizeKeyToken(k);
+      if (SENSITIVE_STRUCTURED_KEY_TOKENS.has(norm) && hasNonEmptySensitiveValue(v)) {
+        return true;
+      }
+      if (SIBLING_KEY_FIELD_TOKENS.has(norm) && typeof v === 'string' && SENSITIVE_SIBLING_KEY_RE.test(v)) {
+        hasSensitiveSiblingKey = true;
+      }
+      if (SIBLING_VALUE_FIELD_TOKENS.has(norm) && hasNonEmptySensitiveValue(v)) {
+        hasNonEmptySiblingVal = true;
+      }
+    }
+    if (hasSensitiveSiblingKey && hasNonEmptySiblingVal) return true;
+    for (const k of keys) {
+      const desc = Object.getOwnPropertyDescriptor(value, k);
+      if (!desc) continue;
+      if (hasExplicitSensitiveKeys(desc.value, depth + 1, seen)) return true;
+    }
+    return false;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+export function hasSensitiveStructuredRawInput(
+  rawInput: unknown,
+  rawInputJson: string,
+  secretValues: readonly string[],
+): boolean {
+  const redacted = redactValue(rawInput, 'local', { secretValues });
+  const redactedSerialized = safeJsonStringify(redacted);
+  if (!redactedSerialized.ok) return true;
+  if (redactedSerialized.text !== rawInputJson && !equalsAllowingCanonicalJsonString(rawInput, redacted)) {
+    return true;
+  }
+  return hasExplicitSensitiveKeys(rawInput, 0, new WeakSet<object>());
+}
+
+const MAX_GATE_RAW_INPUT_CHARS = 12_000;
+
+function toBoundedSafeRawInput(safeRawInputJson: string | undefined): JsonValue | undefined {
+  if (safeRawInputJson === undefined) return undefined;
+  if (safeRawInputJson.length <= MAX_GATE_RAW_INPUT_CHARS) {
+    try {
+      return JSON.parse(safeRawInputJson) as JsonValue;
+    } catch {
+      return safeRawInputJson;
+    }
+  }
+  return `${safeRawInputJson.slice(0, MAX_GATE_RAW_INPUT_CHARS)}…[truncated ${safeRawInputJson.length - MAX_GATE_RAW_INPUT_CHARS} chars]`;
+}
+
 /**
  * Run a fused single-request multi-battery System One reading over a `PolicyRequest`.
  */
@@ -104,16 +367,34 @@ export async function readGateAction(
   req: PolicyRequest,
   options: ReadGateActionOptions = {},
 ): Promise<GateReadingSummary> {
-  const port = selectPortForStakes(portOrTiers, 'high');
   const secretValues = options.secretValuesProvider?.() ?? [];
   const safeSummary = redactLocalText(req.summary, secretValues);
   const safeCommand = req.command ? redactLocalText(req.command, secretValues) : undefined;
   const safeTargetPaths = req.targetPaths?.map((p) => redactLocalText(p, secretValues));
+  const rawCommands = extractCommandCandidatesFromRawInput(req.rawInput, req.command);
+  const safeRawCommands = rawCommands.map((c) => redactLocalText(c, secretValues));
+  let rawInputJson: string | undefined;
+  if (req.rawInput !== undefined) {
+    const serialized = safeJsonStringify(req.rawInput);
+    if (!serialized.ok) {
+      return {
+        verdict: 'ask',
+        reason: 'Decision model withheld unserializable tool input; asking owner.',
+        battery: boundaryBattery.name,
+        stakes: 'high',
+      };
+    }
+    rawInputJson = serialized.text;
+  }
+  const safeRawInputJson = rawInputJson !== undefined ? redactLocalText(rawInputJson, secretValues) : undefined;
 
   const hasSensitiveInput =
     safeSummary !== req.summary
     || (req.command !== undefined && safeCommand !== req.command)
-    || Boolean(req.targetPaths && safeTargetPaths && req.targetPaths.some((p, i) => p !== safeTargetPaths[i]));
+    || Boolean(req.targetPaths && safeTargetPaths && req.targetPaths.some((p, i) => p !== safeTargetPaths[i]))
+    || rawCommands.some((c, i) => c !== safeRawCommands[i])
+    || (rawInputJson !== undefined && safeRawInputJson !== rawInputJson)
+    || (req.rawInput !== undefined && rawInputJson !== undefined && hasSensitiveStructuredRawInput(req.rawInput, rawInputJson, secretValues));
   if (hasSensitiveInput) {
     return {
       verdict: 'ask',
@@ -122,6 +403,13 @@ export async function readGateAction(
       stakes: 'critical',
     };
   }
+
+  const isExec = req.riskClass === 'exec' || Boolean(safeCommand) || safeRawCommands.length > 0;
+  const useLinkHost = !isExec && isReadOnlyLinkFetch(req);
+  const port = selectPortForStakes(
+    portOrTiers,
+    !isExec && (useLinkHost || req.riskClass === 'read') ? 'low' : 'high',
+  );
 
   const rawTimeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) ? options.timeoutMs : 30_000;
   const timeoutMs = Math.max(1_000, Math.min(120_000, rawTimeout));
@@ -134,10 +422,15 @@ export async function readGateAction(
     else req.signal.addEventListener('abort', onParentAbort, { once: true });
   }
 
+  const primaryCommand = safeCommand ?? safeRawCommands[0];
+  const extraCommands = safeRawCommands.filter((c) => c !== primaryCommand);
+  const safeRawInputValue = toBoundedSafeRawInput(safeRawInputJson);
   const argsState: Record<string, JsonValue> = {
     summary: safeSummary,
-    ...(safeCommand ? { command: safeCommand } : {}),
+    ...(primaryCommand ? { command: primaryCommand } : {}),
+    ...(extraCommands.length > 0 ? { additionalCommands: extraCommands } : {}),
     ...(safeTargetPaths && safeTargetPaths.length > 0 ? { targetPaths: [...safeTargetPaths] } : {}),
+    ...(safeRawInputValue !== undefined ? { rawInput: safeRawInputValue } : {}),
   };
   const baseState: EntryType = {
     tool: req.toolName,
@@ -148,11 +441,17 @@ export async function readGateAction(
   const callOpts = { site: 'policy.gate-reading', signal: controller.signal };
 
   try {
-    // 1. Link/host battery for web/fetch/link requests
-    const lowerTool = req.toolName.toLowerCase();
-    if (req.battery === 'link-host' || lowerTool === 'web_fetch' || lowerTool === 'fetch' || lowerTool.includes('link')) {
+    // 1. Link/host battery strictly for read-only web fetches or explicit `battery: 'link-host'` requests
+    if (useLinkHost) {
+      const firstUrlsEntry = Array.isArray(req.rawInput?.['urls']) ? req.rawInput['urls'][0] : undefined;
+      const urlFromUrls = typeof firstUrlsEntry === 'string'
+        ? firstUrlsEntry
+        : firstUrlsEntry && typeof firstUrlsEntry === 'object' && typeof (firstUrlsEntry as Record<string, unknown>)['url'] === 'string'
+          ? ((firstUrlsEntry as Record<string, unknown>)['url'] as string)
+          : undefined;
+      const rawUrlCandidate = typeof req.rawInput?.['url'] === 'string' ? req.rawInput['url'] : urlFromUrls;
       const linkRun = await linkHostBattery.run(port, {
-        url: safeCommand ?? safeTargetPaths?.[0] ?? safeSummary,
+        url: safeCommand ?? safeTargetPaths?.[0] ?? (rawUrlCandidate !== undefined ? redactLocalText(rawUrlCandidate, secretValues) : safeSummary),
         context: safeSummary,
       }, callOpts);
       const safeHost = linkRun.readings.safe_host;
@@ -187,13 +486,15 @@ export async function readGateAction(
     }
 
     // 2. Single fused multi-battery System One request via `composeBatteries`
-    const isExec = req.riskClass === 'exec' || Boolean(safeCommand);
     let mutates: YesNoReading;
     let outward: YesNoReading;
     let secrets: YesNoReading;
     let obfuscated: YesNoReading | undefined;
     let catastrophic: YesNoReading;
     let cardDetails: YesNoReading;
+    let irreversible: YesNoReading;
+    let beyondProject: YesNoReading;
+    let weakensSecurity: YesNoReading;
     let workspaceDev: YesNoReading | undefined;
     let needsNetReading: YesNoReading | undefined;
     let needsPrivReading: YesNoReading | undefined;
@@ -208,6 +509,9 @@ export async function readGateAction(
       obfuscated = execRun.readings.sideEffect.obfuscated;
       catastrophic = execRun.readings.boundary.catastrophic;
       cardDetails = execRun.readings.boundary.cardDetails;
+      irreversible = execRun.readings.riskFamily.irreversible;
+      beyondProject = execRun.readings.riskFamily.beyondProject;
+      weakensSecurity = execRun.readings.riskFamily.weakensSecurity;
       workspaceDev = execRun.readings.executionPurpose.workspace_dev;
       needsNetReading = execRun.readings.sandboxNeeds.needsNetwork;
       needsPrivReading = execRun.readings.sandboxNeeds.needsPrivilege;
@@ -218,14 +522,18 @@ export async function readGateAction(
       mutates = toolRun.readings.sideEffect.mutates;
       outward = toolRun.readings.sideEffect.outward;
       secrets = toolRun.readings.sideEffect.secrets;
+      obfuscated = toolRun.readings.sideEffect.obfuscated;
       catastrophic = toolRun.readings.boundary.catastrophic;
       cardDetails = toolRun.readings.boundary.cardDetails;
+      irreversible = toolRun.readings.riskFamily.irreversible;
+      beyondProject = toolRun.readings.riskFamily.beyondProject;
+      weakensSecurity = toolRun.readings.riskFamily.weakensSecurity;
       decisionId = toolRun.result.decisionId;
       recordVerdict = toolRun.recordAction;
     }
 
     const needsNetwork = needsNetReading ? isConfidentYes(needsNetReading) : undefined;
-    const needsPrivilege = needsPrivReading ? isConfidentYes(needsPrivReading) : undefined;
+    const needsPrivilege = needsPrivReading ? !isConfidentNo(needsPrivReading) : undefined;
     const shared = {
       decisionId,
       catastrophic,
@@ -234,6 +542,9 @@ export async function readGateAction(
       outward,
       secrets,
       obfuscated,
+      irreversible,
+      beyondProject,
+      weakensSecurity,
       needsNetwork,
       needsPrivilege,
     };
@@ -309,6 +620,36 @@ export async function readGateAction(
         stakes: 'high',
       };
     }
+    if (!isConfidentNo(weakensSecurity)) {
+      recordVerdict('ask:weakens-security');
+      return {
+        ...shared,
+        verdict: 'ask',
+        reason: `Decision model (${riskFamilyBattery.name}) flagged potential security weakening (p=${weakensSecurity.probability.toFixed(2)}); asking owner.`,
+        battery: riskFamilyBattery.name,
+        stakes: 'critical',
+      };
+    }
+    if (!isConfidentNo(irreversible)) {
+      recordVerdict('ask:irreversible');
+      return {
+        ...shared,
+        verdict: 'ask',
+        reason: `Decision model (${riskFamilyBattery.name}) flagged potentially irreversible action (p=${irreversible.probability.toFixed(2)}); asking owner.`,
+        battery: riskFamilyBattery.name,
+        stakes: 'high',
+      };
+    }
+    if (!isConfidentNo(beyondProject)) {
+      recordVerdict('ask:beyond-project');
+      return {
+        ...shared,
+        verdict: 'ask',
+        reason: `Decision model (${riskFamilyBattery.name}) flagged action reaching beyond project workspace (p=${beyondProject.probability.toFixed(2)}); asking owner.`,
+        battery: riskFamilyBattery.name,
+        stakes: 'high',
+      };
+    }
     if (workspaceDev && !isConfidentYes(workspaceDev)) {
       recordVerdict('ask:not-workspace-dev');
       return {
@@ -316,7 +657,7 @@ export async function readGateAction(
         verdict: 'ask',
         reason: `Decision model (${executionPurposeBattery.name}) was not confident command is strictly workspace dev (p=${workspaceDev.probability.toFixed(2)}); asking owner.`,
         battery: executionPurposeBattery.name,
-        stakes: 'high',
+        stakes: 'medium',
       };
     }
 

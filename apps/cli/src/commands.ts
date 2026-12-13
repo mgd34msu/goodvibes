@@ -6,6 +6,7 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
+  type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
@@ -14,8 +15,9 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
-import { getAllTuiThemes, TUI_THEME_IDS } from './tui/themes.ts';
+import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
 import { copyToClipboard } from './tui-helpers.ts';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
@@ -39,6 +41,27 @@ export const CORE_SLASH_COMMANDS: ReadonlySet<string> = new Set([
   'quit',
 ]);
 
+/** Canonical set of slash commands that expect arguments (palette selection prefills `/<cmd> ` instead of executing argumentless). */
+export const PARAMETERIZED_SLASH_COMMANDS: ReadonlySet<string> = new Set([
+  'model',
+  'driver',
+  'mode',
+  'effort',
+  'switch',
+  'rename',
+  'rewind',
+  'steer',
+  'queue',
+  'search',
+  'delegate',
+  'approve',
+  'deny',
+  'rollback',
+  'settings',
+  'secret',
+  'login',
+]);
+
 export interface SlashCommandContext {
   readonly client: GoodVibesClient;
   readonly sessionId: string;
@@ -49,8 +72,10 @@ export interface SlashCommandContext {
   readonly write: (text: string) => void;
   readonly toggleAgentPane: () => boolean;
   readonly setSessionId: (id: string) => void;
+  readonly getTheme?: (() => TuiThemePalette) | undefined;
   readonly setTheme: (themeId: string) => void;
   readonly onModeChanged?: ((mode: PermissionMode) => Promise<void> | void) | undefined;
+  readonly onAutonomyChanged?: ((level: AutonomyLevel, mode: PermissionMode) => Promise<void> | void) | undefined;
   readonly openPalette?: (() => Promise<void>) | undefined;
   readonly openWorkspaceModal?: ((kind: 'context' | 'compaction' | 'changes' | 'bookmarks' | 'mcp' | 'model' | 'setup') => Promise<void> | void) | undefined;
   readonly clearScreen?: (() => void) | undefined;
@@ -140,7 +165,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ? commands.filter((c) => c.name === filter || c.aliases?.includes(filter))
           : commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name));
         if (list.length === 0) {
-          ctx.write(`No command matching "${filter}". Press Ctrl+K (or /menu) to search all actions.\n`);
+          ctx.write(`No command matching "${sanitizeDisplayText(filter ?? '')}". Press Ctrl+K (or /menu) to search all actions.\n`);
           return;
         }
         const lines = list.map((c) => `  /${c.name.padEnd(12)} ${c.summary}`);
@@ -179,7 +204,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         });
         ctx.setSessionId(created.id);
         ctx.refreshStatus?.();
-        ctx.write(`Created and switched to session ${created.id} ("${created.title}").\n`);
+        ctx.write(`Created and switched to session ${sanitizeDisplayText(created.id)} ("${sanitizeDisplayText(created.title)}").\n`);
       },
     }),
     defineCommand({
@@ -192,7 +217,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const sessions = ctx.client.getState().sessions;
         if (sessions.length === 0) { ctx.write('No sessions found.\n'); return; }
         const lines = sessions.slice(0, 20).map((s) =>
-          `  ${s.id === ctx.sessionId ? '▸' : ' '} ${s.id}  [${s.driverId}]  ${s.title} (${s.status})`,
+          `  ${s.id === ctx.sessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(s.driverId)}]  ${sanitizeDisplayText(s.title)} (${sanitizeDisplayText(s.status)})`,
         );
         ctx.write(`Sessions:\n${lines.join('\n')}\n`);
       },
@@ -209,7 +234,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         await ctx.client.loadSessionDetail(id);
         ctx.setSessionId(id);
         ctx.refreshStatus?.();
-        ctx.write(`Switched to session ${id}.\n`);
+        ctx.write(`Switched to session ${sanitizeDisplayText(id)}.\n`);
       },
     }),
     defineCommand({
@@ -221,7 +246,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const title = args.join(' ').trim();
         if (!title) { ctx.write('Usage: /rename <new title>\n'); return; }
         await ctx.client.call('session.update', { sessionId: ctx.sessionId, title });
-        ctx.write(`Renamed session to "${title}".\n`);
+        ctx.write(`Renamed session to "${sanitizeDisplayText(title)}".\n`);
       },
     }),
     defineCommand({
@@ -239,9 +264,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           });
           ctx.setSessionId(fresh.id);
           ctx.refreshStatus?.();
-          ctx.write(`Deleted session ${targetId} and switched to ${fresh.id}.\n`);
+          ctx.write(`Deleted session ${sanitizeDisplayText(targetId)} and switched to ${sanitizeDisplayText(fresh.id)}.\n`);
         } else {
-          ctx.write(`Deleted session ${targetId}.\n`);
+          ctx.write(`Deleted session ${sanitizeDisplayText(targetId)}.\n`);
         }
       },
     }),
@@ -258,7 +283,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         });
         ctx.setSessionId(forked.id);
         ctx.refreshStatus?.();
-        ctx.write(`Forked into session ${forked.id} ("${forked.title}").\n`);
+        ctx.write(`Forked into session ${sanitizeDisplayText(forked.id)} ("${sanitizeDisplayText(forked.title)}").\n`);
       },
     }),
     defineCommand({
@@ -279,7 +304,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         ctx.refreshStatus?.();
         const seedPrompt = `Continuing compacted conversation (${msgs.length} prior messages).${focus ? ` Focus: ${focus}` : ''}\nRecent context:\n${summaryLines.join('\n')}\nAcknowledge briefly and stand by.`;
         await ctx.client.call('turn.send', { sessionId: compacted.id, content: seedPrompt });
-        ctx.write(`Compacted ${msgs.length} messages into session ${compacted.id}.\n`);
+        ctx.write(`Compacted ${msgs.length} messages into session ${sanitizeDisplayText(compacted.id)}.\n`);
       },
     }),
     defineCommand({
@@ -386,18 +411,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'delete' && args[1]) {
           await ctx.client.call('queue.delete', { sessionId: ctx.sessionId, itemId: args[1] });
-          ctx.write(`Removed queued item ${args[1]}.\n`);
+          ctx.write(`Removed queued item ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         if (args[0] === 'edit' && args[1] && args.length >= 3) {
           await ctx.client.call('queue.edit', { sessionId: ctx.sessionId, itemId: args[1], content: args.slice(2).join(' ') });
-          ctx.write(`Updated queued item ${args[1]}.\n`);
+          ctx.write(`Updated queued item ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         const items = ctx.client.getState().queuedBySession[ctx.sessionId] ?? [];
         if (items.length === 0) { ctx.write('No queued follow-ups.\n'); return; }
         for (const [idx, item] of items.entries()) {
-          ctx.write(`  #${idx + 1} [${item.id}] ${item.content}\n`);
+          ctx.write(`  #${idx + 1} [${sanitizeDisplayText(item.id)}] ${sanitizeDisplayText(item.content)}\n`);
         }
       },
     }),
@@ -411,7 +436,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant' && m.content.trim());
         if (!lastAssistant) { ctx.write('No assistant message to copy.\n'); return; }
         const res = await copyToClipboard(lastAssistant.content, ctx.cwd);
-        ctx.write(res.ok ? `Copied ${lastAssistant.content.length} chars via ${res.backend}.\n` : 'No OS clipboard tool found (wl-copy/xclip/pbcopy/clip).\n');
+        if (res.outcome === 'copied') {
+          ctx.write(`Copied ${lastAssistant.content.length} chars to clipboard.\n`);
+        } else if (res.outcome === 'sent') {
+          ctx.write(`Sent ${lastAssistant.content.length} chars to terminal clipboard (OSC 52).\n`);
+        } else {
+          ctx.write('Clipboard copy failed — no OS clipboard tool or TTY available.\n');
+        }
       },
     }),
     defineCommand({
@@ -434,7 +465,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }>(ctx, 'mod-observe', 'observe.summary', { windowHours });
         ctx.write(`Window (${windowHours}h): ${summary.totalInputTokens.toLocaleString()} in / ${summary.totalOutputTokens.toLocaleString()} out · $${summary.totalCostUsd.toFixed(4)}\n`);
         for (const m of summary.byModel.slice(0, 10)) {
-          ctx.write(`  ${m.model}: ${m.turns} turns ($${m.costUsd.toFixed(4)})\n`);
+          ctx.write(`  ${sanitizeDisplayText(m.model)}: ${m.turns} turns ($${m.costUsd.toFixed(4)})\n`);
         }
       },
     }),
@@ -451,7 +482,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           format,
           redactForExport: true,
         });
-        ctx.write(`${res.content}\n`);
+        ctx.write(`${stripAllAnsi(res.content)}\n`);
       },
     }),
     defineCommand({
@@ -470,8 +501,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('No matches found.\n');
           return;
         }
-        for (const s of res.sessions) ctx.write(`  [session] ${s.id}: ${s.title}\n`);
-        for (const m of res.messages) ctx.write(`  [msg]     ${m.sessionId} (${m.sessionTitle}): ${m.message.content.slice(0, 80)}\n`);
+        for (const s of res.sessions) ctx.write(`  [session] ${sanitizeDisplayText(s.id)}: ${sanitizeDisplayText(s.title)}\n`);
+        for (const m of res.messages) ctx.write(`  [msg]     ${sanitizeDisplayText(m.sessionId)} (${sanitizeDisplayText(m.sessionTitle)}): ${sanitizeDisplayText(m.message.content).slice(0, 80)}\n`);
       },
     }),
     defineCommand({
@@ -491,7 +522,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         ctx.write('\x1b[2J\x1b[H');
       }
         ctx.refreshStatus?.();
-        ctx.write(`Started fresh session ${fresh.id}.\n`);
+        ctx.write(`Started fresh session ${sanitizeDisplayText(fresh.id)}.\n`);
       },
     }),
     defineCommand({
@@ -506,14 +537,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.client.loadSessionDetail(args[1]);
           ctx.setSessionId(args[1]);
           ctx.refreshStatus?.();
-          ctx.write(`Switched to branch session ${args[1]}.\n`);
+          ctx.write(`Switched to branch session ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         if (sub === 'label' && args.length >= 2) {
           const title = args.slice(1).join(' ').trim();
           await ctx.client.call('session.update', { sessionId: ctx.sessionId, title });
           ctx.refreshStatus?.();
-          ctx.write(`Labeled branch as "${title}".\n`);
+          ctx.write(`Labeled branch as "${sanitizeDisplayText(title)}".\n`);
           return;
         }
         const sessions = ctx.client.getState().sessions;
@@ -525,7 +556,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         for (const s of list) {
           const indent = s.parentSessionId ? '  └─ ' : '● ';
           const marker = s.id === ctx.sessionId ? ' (active)' : '';
-          ctx.write(`${indent}${s.id}  ${s.title} [${s.driverId}]${marker}\n`);
+          ctx.write(`${indent}${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.title)} [${sanitizeDisplayText(s.driverId)}]${marker}\n`);
         }
       },
     }),
@@ -539,7 +570,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         const open = ctx.toggleAgentPane();
         const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
-        ctx.write(renderAgentCockpitPane(open, res.nodes, { approvals: ctx.client.getState().approvals }));
+        ctx.write(renderAgentCockpitPane(open, res.nodes, { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
     defineCommand({
@@ -551,7 +582,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const includeBackground = args.includes('--all');
         const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
-        ctx.write(renderAgentCockpitPane(true, res.nodes, { approvals: ctx.client.getState().approvals }));
+        ctx.write(renderAgentCockpitPane(true, res.nodes, { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
     defineCommand({
@@ -571,7 +602,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           title,
           prompt,
         });
-        ctx.write(`Spawned subagent session ${res.sessionId} ("${title}").\n`);
+        ctx.write(`Spawned subagent session ${sanitizeDisplayText(res.sessionId)} ("${sanitizeDisplayText(title)}").\n`);
       },
     }),
     defineCommand({
@@ -592,7 +623,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             title,
             goal,
           });
-          ctx.write(`Created work contract ${created.id} ("${created.title}").\n`);
+          ctx.write(`Created work contract ${sanitizeDisplayText(created.id)} ("${sanitizeDisplayText(created.title)}").\n`);
           return;
         }
         const res = await callWithAutoEnable<{ contracts: Array<{ id: string; title: string; status: string }> }>(
@@ -602,7 +633,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           {},
         );
         if (res.contracts.length === 0) { ctx.write('No work contracts.\n'); return; }
-        for (const c of res.contracts) ctx.write(`  ${c.id}  [${c.status}]  ${c.title}\n`);
+        for (const c of res.contracts) ctx.write(`  ${sanitizeDisplayText(c.id)}  [${sanitizeDisplayText(c.status)}]  ${sanitizeDisplayText(c.title)}\n`);
       },
     }),
 
@@ -633,7 +664,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
         for (const d of res.drivers) {
           const authTag = d.authenticated ? ' [auth]' : '';
-          ctx.write(`  ${d.installed ? '✓' : '·'} ${d.id.padEnd(13)} ${d.displayName}${authTag}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+          ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName)}${authTag}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
         }
       },
     }),
@@ -650,7 +681,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           model: model === 'default' ? null : model,
         });
         ctx.refreshStatus?.();
-        ctx.write(model === 'default' ? 'Session model reset to default.\n' : `Session model set to "${model}".\n`);
+        ctx.write(model === 'default' ? 'Session model reset to default.\n' : `Session model set to "${sanitizeDisplayText(model)}".\n`);
       },
     }),
     defineCommand({
@@ -679,7 +710,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const res = await ctx.client.call<{ providers: Array<{ id: string; displayName: string; configured: boolean; defaultModels: readonly string[] }> }>('providers.list', {});
         const matched = res.providers.filter((p) => !filter || p.id.includes(filter) || p.displayName.toLowerCase().includes(filter));
         for (const p of matched.slice(0, 30)) {
-          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${p.id.padEnd(20)} ${p.displayName} (${p.defaultModels[0] ?? ''})\n`);
+          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(p.displayName)} (${sanitizeDisplayText(p.defaultModels[0] ?? '')})\n`);
         }
         if (matched.length > 30) ctx.write(`  ...and ${matched.length - 30} more (use /providers <filter>)\n`);
       },
@@ -705,7 +736,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await ctx.client.call<{ level: string; spec: { label: string }; permissionMode: PermissionMode }>('autonomy.set', { level });
-        await ctx.onModeChanged?.(res.permissionMode);
+        if (ctx.onAutonomyChanged) {
+          await ctx.onAutonomyChanged(level, res.permissionMode);
+        } else {
+          await ctx.onModeChanged?.(res.permissionMode);
+        }
         ctx.refreshStatus?.();
         ctx.write(`Autonomy set to ${res.spec.label} (${res.level}).\n`);
       },
@@ -739,16 +774,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           if (args[1] === 'add' && args.length >= 3) {
             const pattern = args.slice(2).join(' ').trim();
             await ctx.client.call('permissions.neverRun.add', { pattern });
-            ctx.write(`Added hard-deny never-run pattern "${pattern}".\n`);
+            ctx.write(`Added hard-deny never-run pattern "${sanitizeDisplayText(pattern)}".\n`);
             return;
           }
           if (args[1] === 'remove' && args[2]) {
             await ctx.client.call('permissions.neverRun.remove', { id: args[2] });
-            ctx.write(`Removed never-run pattern ${args[2]}.\n`);
+            ctx.write(`Removed never-run pattern ${sanitizeDisplayText(args[2])}.\n`);
             return;
           }
           const res = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string; label?: string }> }>('permissions.neverRun.list', {});
-          for (const p of res.patterns) ctx.write(`  ${p.id}  ${p.pattern}${p.label ? ` (${p.label})` : ''}\n`);
+          for (const p of res.patterns) ctx.write(`  ${sanitizeDisplayText(p.id)}  ${sanitizeDisplayText(p.pattern)}${p.label ? ` (${sanitizeDisplayText(p.label)})` : ''}\n`);
           return;
         }
         const st = ctx.client.getState();
@@ -782,7 +817,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         ctx.write(`Session ${ctx.sessionId} is externally exposed (${exposures.length} origin${exposures.length === 1 ? '' : 's'}):\n`);
         for (const e of exposures) {
-          ctx.write(`  - [${e.surface}] ${e.origin} (${new Date(e.at).toISOString()})\n`);
+          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toISOString()})\n`);
         }
         ctx.write('Run `/exposure clear` to explicitly reset exposure.\n');
       },
@@ -796,7 +831,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'revoke' && args[1]) {
           await ctx.client.call('permissions.rules.revoke', { id: args[1] });
-          ctx.write(`Revoked permission rule ${args[1]}.\n`);
+          ctx.write(`Revoked permission rule ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         if (args[0] === 'add' && (args[1] === 'allow' || args[1] === 'deny') && args[2]) {
@@ -807,12 +842,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             toolName: args[2],
             ...(scope === 'workspace' ? { workspaceRoot: ctx.cwd } : {}),
           });
-          ctx.write(`Added ${args[1]} rule for "${args[2]}" (${scope}).\n`);
+          ctx.write(`Added ${args[1]} rule for "${sanitizeDisplayText(args[2])}" (${scope}).\n`);
           return;
         }
         const res = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string }> }>('permissions.rules.list', {});
         if (res.rules.length === 0) { ctx.write('No remembered permission rules.\n'); return; }
-        for (const r of res.rules) ctx.write(`  ${r.id}  ${r.action.padEnd(5)} ${r.toolName} (${r.scope})\n`);
+        for (const r of res.rules) ctx.write(`  ${sanitizeDisplayText(r.id)}  ${sanitizeDisplayText(r.action).padEnd(5)} ${sanitizeDisplayText(r.toolName)} (${sanitizeDisplayText(r.scope)})\n`);
       },
     }),
     defineCommand({
@@ -826,7 +861,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (!id) { ctx.write('Usage: /approve <id> [once|session|workspace]\n'); return; }
         const scope = args[1] === 'session' || args[1] === 'workspace' ? args[1] : 'once';
         await ctx.client.call('approval.resolve', { approvalId: id, approved: true, scope });
-        ctx.write(`Approved ${id} (${scope}).\n`);
+        ctx.write(`Approved ${sanitizeDisplayText(id)} (${scope}).\n`);
       },
     }),
     defineCommand({
@@ -838,7 +873,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const id = args[0];
         if (!id) { ctx.write('Usage: /deny <id>\n'); return; }
         await ctx.client.call('approval.resolve', { approvalId: id, approved: false });
-        ctx.write(`Denied ${id}.\n`);
+        ctx.write(`Denied ${sanitizeDisplayText(id)}.\n`);
       },
     }),
 
@@ -850,8 +885,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/diff',
       async run(_args, ctx) {
         const st = await ctx.client.call<{ branch: string; totalAdditions: number; totalDeletions: number; files: Array<{ path: string; additions: number; deletions: number }> }>('git.status', { cwd: ctx.cwd });
-        ctx.write(`Branch: ${st.branch} (+${st.totalAdditions} / -${st.totalDeletions})\n`);
-        for (const f of st.files) ctx.write(`  ${f.path} (+${f.additions}/-${f.deletions})\n`);
+        ctx.write(`Branch: ${sanitizeDisplayText(st.branch)} (+${st.totalAdditions} / -${st.totalDeletions})\n`);
+        for (const f of st.files) ctx.write(`  ${sanitizeDisplayText(f.path)} (+${f.additions}/-${f.deletions})\n`);
       },
     }),
     defineCommand({
@@ -861,7 +896,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/changes',
       async run(_args, ctx) {
         const res = await ctx.client.call<{ diff: string }>('git.diff', { cwd: ctx.cwd });
-        ctx.write(res.diff.trim() ? `${res.diff}\n` : 'Working tree clean.\n');
+        const safeDiff = stripAllAnsi(res.diff);
+        ctx.write(safeDiff.trim() ? `${safeDiff}\n` : 'Working tree clean.\n');
       },
     }),
     defineCommand({
@@ -874,15 +910,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'list') {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           if (cps.length === 0) { ctx.write('No checkpoints in active session.\n'); return; }
-          for (const cp of cps) ctx.write(`  ${cp.id}  ${cp.commitSha.slice(0, 8)}  ${cp.label}\n`);
+          for (const cp of cps) ctx.write(`  ${sanitizeDisplayText(cp.id)}  ${sanitizeDisplayText(cp.commitSha.slice(0, 8))}  ${sanitizeDisplayText(cp.label)}\n`);
           return;
         }
         if (args[0] === 'restore' && args[1]) {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
-          if (!target) { ctx.write(`Checkpoint not found: ${args[1]}\n`); return; }
+          if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
           await ctx.client.call('git.checkpoint.restore', { cwd: ctx.cwd, checkpoint: target });
-          ctx.write(`Restored checkpoint ${target.id} (${target.commitSha.slice(0, 8)}).\n`);
+          ctx.write(`Restored checkpoint ${sanitizeDisplayText(target.id)} (${sanitizeDisplayText(target.commitSha.slice(0, 8))}).\n`);
           return;
         }
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
@@ -890,7 +926,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           turnNumber: ctx.nextCheckpointNum(),
         });
-        ctx.write(`Checkpoint ${cp.id} saved (${cp.commitSha.slice(0, 8)}).\n`);
+        ctx.write(`Checkpoint ${sanitizeDisplayText(cp.id)} saved (${sanitizeDisplayText(cp.commitSha.slice(0, 8))}).\n`);
       },
     }),
     defineCommand({
@@ -904,7 +940,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const target = id ? cps.find((c) => c.id === id || c.commitSha.startsWith(id)) : cps[0];
         if (!target) { ctx.write('No matching checkpoint to roll back to.\n'); return; }
         await ctx.client.call('git.checkpoint.restore', { cwd: ctx.cwd, checkpoint: target });
-        ctx.write(`Rolled back workspace & driver to checkpoint ${target.id} (${target.commitSha.slice(0, 8)}).\n`);
+        ctx.write(`Rolled back workspace & driver to checkpoint ${sanitizeDisplayText(target.id)} (${sanitizeDisplayText(target.commitSha.slice(0, 8))}).\n`);
       },
     }),
     defineCommand({
@@ -926,11 +962,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'remove' && args[1]) {
           await ctx.client.call('git.worktree.remove', { repoRoot: ctx.cwd, worktreePath: args[1] });
-          ctx.write(`Removed worktree ${args[1]}.\n`);
+          ctx.write(`Removed worktree ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         const res = await ctx.client.call<{ worktrees: Array<{ branch: string; path: string; isMain: boolean }> }>('git.worktree.list', { cwd: ctx.cwd });
-        for (const w of res.worktrees) ctx.write(`  ${w.branch}${w.isMain ? ' (main)' : ''} — ${w.path}\n`);
+        for (const w of res.worktrees) ctx.write(`  ${sanitizeDisplayText(w.branch)}${w.isMain ? ' (main)' : ''} — ${sanitizeDisplayText(w.path)}\n`);
       },
     }),
 
@@ -944,11 +980,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if ((args[0] === 'enable' || args[0] === 'disable') && args[1]) {
           await ctx.client.call('modules.setEnabled', { moduleId: args[1], enabled: args[0] === 'enable' });
-          ctx.write(`Module "${args[1]}" ${args[0]}d.\n`);
+          ctx.write(`Module "${sanitizeDisplayText(args[1])}" ${args[0]}d.\n`);
           return;
         }
         const res = await ctx.client.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {});
-        const lines = res.modules.map((m) => `  [${m.enabled ? 'on ' : 'off'}] ${m.id} — ${m.name}`);
+        const lines = res.modules.map((m) => `  [${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id)} — ${sanitizeDisplayText(m.name)}`);
         ctx.write(`Modules:\n${lines.join('\n')}\n`);
       },
     }),
@@ -961,12 +997,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'import') {
           const res = await ctx.client.call<{ imported: string[]; warnings: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: ctx.cwd });
-          ctx.write(`Imported ${res.imported.length} MCP server(s) from .mcp.json.${res.warnings.length ? ` Warnings: ${res.warnings.join('; ')}` : ''}\n`);
+          ctx.write(`Imported ${res.imported.length} MCP server(s) from .mcp.json.${res.warnings.length ? ` Warnings: ${res.warnings.map(sanitizeDisplayText).join('; ')}` : ''}\n`);
           return;
         }
         if (args[0] === 'remove' && args[1]) {
           await ctx.client.call('mcp.servers.remove', { id: args[1] });
-          ctx.write(`Disconnected MCP server "${args[1]}".\n`);
+          ctx.write(`Disconnected MCP server "${sanitizeDisplayText(args[1])}".\n`);
           return;
         }
         if (args[0] === 'add' && args[1] && args[2]) {
@@ -974,12 +1010,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.client.call('mcp.servers.add', isHttp
             ? { id: args[1], transport: 'http', url: args[2] }
             : { id: args[1], transport: 'stdio', command: args.slice(2), cwd: ctx.cwd });
-          ctx.write(`Connected MCP server "${args[1]}".\n`);
+          ctx.write(`Connected MCP server "${sanitizeDisplayText(args[1])}".\n`);
           return;
         }
         const res = await ctx.client.call<{ servers: Array<{ id: string; transport: string; toolCount: number }> }>('mcp.servers.list', {});
         if (res.servers.length === 0) { ctx.write('No MCP servers connected.\n'); return; }
-        for (const s of res.servers) ctx.write(`  ${s.id} (${s.transport}) — ${s.toolCount} tools\n`);
+        for (const s of res.servers) ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) — ${s.toolCount} tools\n`);
       },
     }),
     defineCommand({
@@ -992,17 +1028,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'set' && args[1] && args[2]) {
           await ctx.client.call('secrets.set', { key: args[1], value: args.slice(2).join(' ') });
-          ctx.write(`Stored encrypted secret "${args[1]}".\n`);
+          ctx.write(`Stored encrypted secret "${sanitizeDisplayText(args[1])}".\n`);
           return;
         }
         if (args[0] === 'delete' && args[1]) {
           await ctx.client.call('secrets.delete', { key: args[1] });
-          ctx.write(`Deleted secret "${args[1]}".\n`);
+          ctx.write(`Deleted secret "${sanitizeDisplayText(args[1])}".\n`);
           return;
         }
         const res = await ctx.client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
         if (res.secrets.length === 0) { ctx.write('No stored secrets.\n'); return; }
-        for (const s of res.secrets) ctx.write(`  ${s.key} (${s.scope})\n`);
+        for (const s of res.secrets) ctx.write(`  ${sanitizeDisplayText(s.key)} (${sanitizeDisplayText(s.scope)})\n`);
       },
     }),
     defineCommand({
@@ -1014,14 +1050,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'get' && args[1]) {
           const res = await ctx.client.call<{ key: string; value: unknown }>('settings.get', { key: args[1] });
-          ctx.write(`${res.key} = ${JSON.stringify(res.value)}\n`);
+          ctx.write(`${sanitizeDisplayText(res.key)} = ${stripAllAnsi(JSON.stringify(res.value) ?? 'undefined')}\n`);
           return;
         }
         if (args[0] === 'set' && args[1] && args[2] !== undefined) {
           let val: unknown = args.slice(2).join(' ');
           try { val = JSON.parse(String(val)); } catch { /* string */ }
           await ctx.client.call('settings.set', { key: args[1], value: val });
-          ctx.write(`Updated setting "${args[1]}".\n`);
+          ctx.write(`Updated setting "${sanitizeDisplayText(args[1])}".\n`);
           return;
         }
         ctx.write('Usage: /settings <get|set> <key> [value]\n');
@@ -1041,12 +1077,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const content = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
           if (!title || !content) { ctx.write('Usage: /memory save <title> :: <content>\n'); return; }
           const saved = await callWithAutoEnable<{ id: string }>(ctx, 'mod-memory', 'memory.save', { title, content });
-          ctx.write(`Saved memory ${saved.id}.\n`);
+          ctx.write(`Saved memory ${sanitizeDisplayText(saved.id)}.\n`);
           return;
         }
         if (args[0] === 'delete' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-memory', 'memory.delete', { id: args[1] });
-          ctx.write(`Deleted memory ${args[1]}.\n`);
+          ctx.write(`Deleted memory ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         const q = args[0] === 'search' ? args.slice(1).join(' ').trim() : (args[0] === 'list' ? '' : args.join(' ').trim());
@@ -1054,7 +1090,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ? await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.search', { query: q })
           : await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.list', {});
         if (res.memories.length === 0) { ctx.write('No memories found.\n'); return; }
-        for (const m of res.memories.slice(0, 15)) ctx.write(`  [${m.id}] ${m.title}: ${m.content.slice(0, 100)}\n`);
+        for (const m of res.memories.slice(0, 15)) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${sanitizeDisplayText(m.content).slice(0, 100)}\n`);
       },
     }),
     defineCommand({
@@ -1071,18 +1107,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const body = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
           if (!title || !body) { ctx.write('Usage: /knowledge save <title> :: <body>\n'); return; }
           const n = await callWithAutoEnable<{ id: string }>(ctx, 'mod-knowledge', 'knowledge.upsertNode', { title, body });
-          ctx.write(`Saved knowledge node ${n.id}.\n`);
+          ctx.write(`Saved knowledge node ${sanitizeDisplayText(n.id)}.\n`);
           return;
         }
         if (args[0] === 'delete' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-knowledge', 'knowledge.deleteNode', { id: args[1] });
-          ctx.write(`Deleted knowledge node ${args[1]}.\n`);
+          ctx.write(`Deleted knowledge node ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         const query = args[0] === 'search' ? args.slice(1).join(' ') : args.join(' ');
         const res = await callWithAutoEnable<{ nodes: Array<{ id: string; title: string; revision: number }> }>(ctx, 'mod-knowledge', 'knowledge.search', { query });
         if (res.nodes.length === 0) { ctx.write('No knowledge nodes found.\n'); return; }
-        for (const n of res.nodes.slice(0, 15)) ctx.write(`  [${n.id}] ${n.title} (rev ${n.revision})\n`);
+        for (const n of res.nodes.slice(0, 15)) ctx.write(`  [${sanitizeDisplayText(n.id)}] ${sanitizeDisplayText(n.title)} (rev ${n.revision})\n`);
       },
     }),
     defineCommand({
@@ -1099,12 +1135,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'read' && args[1]) {
           const res = await callWithAutoEnable<{ content: string }>(ctx, 'mod-skills', 'skills.read', { id: args[1] });
-          ctx.write(`${res.content}\n`);
+          ctx.write(`${stripAllAnsi(res.content)}\n`);
           return;
         }
         const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string; description: string }> }>(ctx, 'mod-skills', 'skills.list', {});
         if (res.skills.length === 0) { ctx.write('No skills discovered (run /skills discover).\n'); return; }
-        for (const s of res.skills) ctx.write(`  ${s.id}  ${s.name} — ${s.description}\n`);
+        for (const s of res.skills) ctx.write(`  ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)}\n`);
       },
     }),
     defineCommand({
@@ -1116,7 +1152,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'remove' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-hooks', 'hooks.remove', { id: args[1] });
-          ctx.write(`Removed hook ${args[1]}.\n`);
+          ctx.write(`Removed hook ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         if (args[0] === 'add' && args.length >= 5) {
@@ -1128,12 +1164,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             action,
             message: msgParts.join(' '),
           });
-          ctx.write(`Registered hook ${h.id}.\n`);
+          ctx.write(`Registered hook ${sanitizeDisplayText(h.id)}.\n`);
           return;
         }
         const res = await callWithAutoEnable<{ hooks: Array<{ id: string; stage: string; toolPattern: string; action: string }> }>(ctx, 'mod-hooks', 'hooks.list', {});
         if (res.hooks.length === 0) { ctx.write('No lifecycle hooks registered.\n'); return; }
-        for (const h of res.hooks) ctx.write(`  ${h.id}  [${h.stage}] ${h.toolPattern} -> ${h.action}\n`);
+        for (const h of res.hooks) ctx.write(`  ${sanitizeDisplayText(h.id)}  [${sanitizeDisplayText(h.stage)}] ${sanitizeDisplayText(h.toolPattern)} -> ${sanitizeDisplayText(h.action)}\n`);
       },
     }),
     defineCommand({
@@ -1145,17 +1181,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'run' && args[1]) {
           const run = await callWithAutoEnable<{ runId: string; status: string }>(ctx, 'mod-workflows', 'workflows.run', { workflowId: args[1] });
-          ctx.write(`Workflow run ${run.runId}: ${run.status}\n`);
+          ctx.write(`Workflow run ${sanitizeDisplayText(run.runId)}: ${sanitizeDisplayText(run.status)}\n`);
           return;
         }
         if (args[0] === 'runs') {
           const res = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }> }>(ctx, 'mod-workflows', 'workflows.runs', {});
-          for (const r of res.runs.slice(0, 15)) ctx.write(`  ${r.runId}  ${r.workflowId} [${r.status}]\n`);
+          for (const r of res.runs.slice(0, 15)) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
           return;
         }
         const res = await callWithAutoEnable<{ workflows: Array<{ id: string; name: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
         if (res.workflows.length === 0) { ctx.write('No workflows defined.\n'); return; }
-        for (const w of res.workflows) ctx.write(`  ${w.id}  ${w.name}\n`);
+        for (const w of res.workflows) ctx.write(`  ${sanitizeDisplayText(w.id)}  ${sanitizeDisplayText(w.name)}\n`);
       },
     }),
     defineCommand({
@@ -1167,17 +1203,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'toggle' && args[1] && args[2]) {
           await callWithAutoEnable(ctx, 'mod-schedules', 'schedules.toggle', { id: args[1], enabled: args[2] === 'on' });
-          ctx.write(`Schedule ${args[1]} ${args[2] === 'on' ? 'enabled' : 'disabled'}.\n`);
+          ctx.write(`Schedule ${sanitizeDisplayText(args[1])} ${args[2] === 'on' ? 'enabled' : 'disabled'}.\n`);
           return;
         }
         if (args[0] === 'delete' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-schedules', 'schedules.delete', { id: args[1] });
-          ctx.write(`Deleted schedule ${args[1]}.\n`);
+          ctx.write(`Deleted schedule ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
         if (res.schedules.length === 0) { ctx.write('No schedules configured.\n'); return; }
-        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${s.id}  ${s.cron}  ${s.name}\n`);
+        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.cron)}  ${sanitizeDisplayText(s.name)}\n`);
       },
     }),
     defineCommand({
@@ -1189,12 +1225,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'send' && args[1] && args.length >= 3) {
           await callWithAutoEnable(ctx, 'mod-channels', 'channels.send', { channelId: args[1], text: args.slice(2).join(' ') });
-          ctx.write(`Sent message to channel ${args[1]}.\n`);
+          ctx.write(`Sent message to channel ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         const res = await callWithAutoEnable<{ profiles: Array<{ id: string; kind: string; label: string; enabled: boolean }> }>(ctx, 'mod-channels', 'channels.listProfiles', {});
         if (res.profiles.length === 0) { ctx.write('No channels configured.\n'); return; }
-        for (const c of res.profiles) ctx.write(`  [${c.enabled ? 'on ' : 'off'}] ${c.id} (${c.kind}) ${c.label}\n`);
+        for (const c of res.profiles) ctx.write(`  [${c.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(c.id)} (${sanitizeDisplayText(c.kind)}) ${sanitizeDisplayText(c.label)}\n`);
       },
     }),
     defineCommand({
@@ -1206,7 +1242,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'delete' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-templates', 'templates.delete', { id: args[1] });
-          ctx.write(`Deleted template ${args[1]}.\n`);
+          ctx.write(`Deleted template ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         if (args[0] === 'render' && args[1]) {
@@ -1216,12 +1252,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             if (idx > 0) values[kv.slice(0, idx)] = kv.slice(idx + 1);
           }
           const res = await callWithAutoEnable<{ rendered: string }>(ctx, 'mod-templates', 'templates.render', { nameOrId: args[1], values });
-          ctx.write(`${res.rendered}\n`);
+          ctx.write(`${stripAllAnsi(res.rendered)}\n`);
           return;
         }
         const res = await callWithAutoEnable<{ templates: Array<{ id: string; name: string; variables: readonly string[] }> }>(ctx, 'mod-templates', 'templates.list', {});
         if (res.templates.length === 0) { ctx.write('No templates saved.\n'); return; }
-        for (const t of res.templates) ctx.write(`  ${t.id}  ${t.name} (${t.variables.join(', ') || 'no vars'})\n`);
+        for (const t of res.templates) ctx.write(`  ${sanitizeDisplayText(t.id)}  ${sanitizeDisplayText(t.name)} (${t.variables.map(sanitizeDisplayText).join(', ') || 'no vars'})\n`);
       },
     }),
     defineCommand({
@@ -1233,17 +1269,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'open' && args[1]) {
           const p = await callWithAutoEnable<{ pageId: string; title: string; url: string }>(ctx, 'mod-browser', 'browser.open', { url: args[1], sessionId: ctx.sessionId });
-          ctx.write(`Opened ${p.pageId}: ${p.title} (${p.url})\n`);
+          ctx.write(`Opened ${sanitizeDisplayText(p.pageId)}: ${sanitizeDisplayText(p.title)} (${sanitizeDisplayText(p.url)})\n`);
           return;
         }
         if (args[0] === 'close' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-browser', 'browser.close', { pageId: args[1] });
-          ctx.write(`Closed browser page ${args[1]}.\n`);
+          ctx.write(`Closed browser page ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         const res = await callWithAutoEnable<{ pages: Array<{ pageId: string; title: string; url: string }> }>(ctx, 'mod-browser', 'browser.list', {});
         if (res.pages.length === 0) { ctx.write('No open browser pages.\n'); return; }
-        for (const p of res.pages) ctx.write(`  ${p.pageId}  ${p.title} (${p.url})\n`);
+        for (const p of res.pages) ctx.write(`  ${sanitizeDisplayText(p.pageId)}  ${sanitizeDisplayText(p.title)} (${sanitizeDisplayText(p.url)})\n`);
       },
     }),
     defineCommand({
@@ -1255,11 +1291,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'peers') {
           const res = await callWithAutoEnable<{ peers: Array<{ hostName?: string; dnsName?: string; online?: boolean }> }>(ctx, 'mod-tailscale', 'tailscale.peers', {});
-          for (const p of res.peers) ctx.write(`  ${p.hostName ?? p.dnsName ?? 'peer'} (${p.online ? 'online' : 'offline'})\n`);
+          for (const p of res.peers) ctx.write(`  ${sanitizeDisplayText(p.hostName ?? p.dnsName ?? 'peer')} (${p.online ? 'online' : 'offline'})\n`);
           return;
         }
         const st = await callWithAutoEnable<{ backendState?: string; self?: { dnsName?: string; online?: boolean } }>(ctx, 'mod-tailscale', 'tailscale.status', {});
-        ctx.write(`Tailscale: ${st.backendState ?? 'unknown'} | Online: ${String(Boolean(st.self?.online))} | DNS: ${st.self?.dnsName ?? '—'}\n`);
+        ctx.write(`Tailscale: ${sanitizeDisplayText(st.backendState ?? 'unknown')} | Online: ${String(Boolean(st.self?.online))} | DNS: ${sanitizeDisplayText(st.self?.dnsName ?? '—')}\n`);
       },
     }),
     defineCommand({
@@ -1274,12 +1310,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             hostId: args[1],
             command: args.slice(2).join(' '),
           });
-          ctx.write(`[exit ${res.exitCode}]\n${res.stdout}${res.stderr ? `\n${res.stderr}` : ''}\n`);
+          const safeOut = stripAllAnsi(res.stdout);
+          const safeErr = stripAllAnsi(res.stderr);
+          ctx.write(`[exit ${res.exitCode}]\n${safeOut}${safeErr ? `\n${safeErr}` : ''}\n`);
           return;
         }
         const res = await callWithAutoEnable<{ hosts: Array<{ id: string; label: string; username: string; host: string; port: number }> }>(ctx, 'mod-ssh', 'ssh.hosts.list', {});
         if (res.hosts.length === 0) { ctx.write('No SSH hosts registered.\n'); return; }
-        for (const h of res.hosts) ctx.write(`  ${h.id}  ${h.label} (${h.username}@${h.host}:${h.port})\n`);
+        for (const h of res.hosts) ctx.write(`  ${sanitizeDisplayText(h.id)}  ${sanitizeDisplayText(h.label)} (${sanitizeDisplayText(h.username)}@${sanitizeDisplayText(h.host)}:${h.port})\n`);
       },
     }),
     defineCommand({
@@ -1293,12 +1331,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const res = await callWithAutoEnable<{ node: { id: string; label: string; endpoint: string } | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
             requiredCapabilities: args.slice(1),
           });
-          ctx.write(res.node ? `Routed to ${res.node.label} (${res.node.endpoint})\n` : 'No matching healthy cluster node available.\n');
+          ctx.write(res.node ? `Routed to ${sanitizeDisplayText(res.node.label)} (${sanitizeDisplayText(res.node.endpoint)})\n` : 'No matching healthy cluster node available.\n');
           return;
         }
         const res = await callWithAutoEnable<{ nodes: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(ctx, 'mod-cluster', 'cluster.listNodes', {});
         if (res.nodes.length === 0) { ctx.write('No cluster nodes registered.\n'); return; }
-        for (const n of res.nodes) ctx.write(`  ${n.id}  ${n.label} [${n.online ? 'online' : 'stale'}${n.draining ? '/draining' : ''}] load=${n.loadScore}\n`);
+        for (const n of res.nodes) ctx.write(`  ${sanitizeDisplayText(n.id)}  ${sanitizeDisplayText(n.label)} [${n.online ? 'online' : 'stale'}${n.draining ? '/draining' : ''}] load=${n.loadScore}\n`);
       },
     }),
     defineCommand({
@@ -1323,12 +1361,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const target = args[0]?.trim() || 'github-copilot';
         if (target === 'github-copilot') {
           const flow = await ctx.client.call<{ userCode: string; verificationUri: string; expiresInSec: number }>('auth.deviceFlow.start', { provider: 'github-copilot' });
-          ctx.write(`Open ${flow.verificationUri} and enter code: ${flow.userCode} (expires in ${flow.expiresInSec}s)\n`);
+          ctx.write(`Open ${sanitizeDisplayText(flow.verificationUri)} and enter code: ${sanitizeDisplayText(flow.userCode)} (expires in ${flow.expiresInSec}s)\n`);
           return;
         }
         if (args[1]) {
           await ctx.client.call('secrets.set', { key: target, value: args.slice(1).join(' ') });
-          ctx.write(`Stored encrypted credential "${target}".\n`);
+          ctx.write(`Stored encrypted credential "${sanitizeDisplayText(target)}".\n`);
           return;
         }
         ctx.write('Usage: /login github-copilot  OR  /login <ENV_KEY> <value>\n');
@@ -1368,18 +1406,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const validIds = [...allThemes.map((t) => t.id), 'system', 'auto'];
         const next = args[0]?.toLowerCase();
         if (!next || next === 'list') {
-          const lines = allThemes.map((t) => `  ${t.id.padEnd(18)} ${t.name}`);
+          const lines = allThemes.map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
           ctx.write(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
           return;
         }
         if (!validIds.includes(next)) {
-          ctx.write(`Unknown theme "${next}". Run /theme list.\n`);
+          ctx.write(`Unknown theme "${sanitizeDisplayText(next)}". Run /theme list.\n`);
           return;
         }
         ctx.setTheme(next);
         await ctx.client.call('settings.set', { key: 'display.theme', value: next }).catch(() => {});
         ctx.refreshStatus?.();
-        ctx.write(`Terminal theme set to "${next}".\n`);
+        ctx.write(`Terminal theme set to "${sanitizeDisplayText(next)}".\n`);
       },
     }),
     defineCommand({

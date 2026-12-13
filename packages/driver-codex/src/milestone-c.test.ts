@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { CodexAgentDriver, type CodexSubprocessLike } from './index.ts';
+import { CodexAgentDriver, normalizeCodexModelId, type CodexSubprocessLike } from './index.ts';
 
 function makeStubCodex(onReq: (msg: Record<string, unknown>, send: (obj: Record<string, unknown>) => void) => void): CodexSubprocessLike {
   let ctrl!: ReadableStreamDefaultController<Uint8Array>;
@@ -180,7 +180,445 @@ describe('Milestone C: Codex CLI approvalPolicy, requestUserInput, acceptForSess
     );
     expect(seenApprovalReqs[0]).toEqual({ command: 'bun test', unverifiableReason: undefined });
     expect(seenApprovalReqs[1]?.command).toBeUndefined();
-    expect(seenApprovalReqs[1]?.unverifiableReason).toContain('non-string');
+    expect(seenApprovalReqs[1]?.unverifiableReason).toMatch(/malformed/i);
     await sess2.stop();
+
+    // F6: Real Codex wire schema: params.tokenUsage.last, params.turn.{status,error:{message}}, setModel activeModel, and grantRoot/permissions.fileSystem extraction
+    let sawRealTokens = 0;
+    let sawModelOnTurn: string | undefined;
+    let sawGrantPaths: readonly string[] | undefined;
+    const realDriver = new CodexAgentDriver({
+      spawnImpl: () => makeStubCodex((msg, send) => {
+        const id = msg['id'];
+        const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+        if (method === 'initialize') send({ jsonrpc: '2.0', id, result: {} });
+        else if (method === 'thread/start') send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_real' } } });
+        else if (method === 'thread/setModel') send({ jsonrpc: '2.0', id, result: {} });
+        else if (method === 'turn/start') {
+          sawModelOnTurn = (msg['params'] as Record<string, unknown>)['model'] as string | undefined;
+          send({ jsonrpc: '2.0', id, result: { turn: { id: 'trn_1' } } });
+          send({
+            jsonrpc: '2.0',
+            id: 'perm_fs',
+            method: 'item/permissions/requestApproval',
+            params: {
+              itemId: 'p1',
+              grantRoot: '/home/dev/.goodvibes/next',
+              permissions: { fileSystem: { write: ['/home/dev/.goodvibes/next/goodvibes.db'] } },
+            },
+          });
+        } else if (id === 'perm_fs') {
+          send({
+            jsonrpc: '2.0',
+            method: 'thread/tokenUsage/updated',
+            params: { tokenUsage: { last: { inputTokens: 120, outputTokens: 30, cachedInputTokens: 50 } } },
+          });
+          send({
+            jsonrpc: '2.0',
+            method: 'turn/completed',
+            params: { turn: { id: 'trn_1', status: 'failed', error: { message: '429 rate limit exceeded' } } },
+          });
+        }
+      }),
+    });
+    const realSess = await realDriver.startSession({ sessionId: 'codex_real', cwd: '/tmp', model: 'openai/gpt-5-codex' });
+    await realSess.setModel?.('openai/gpt-5.4');
+    await expect(
+      realSess.sendTurn(
+        'test',
+        {
+          onDelta: () => {},
+          onToolCall: () => {},
+          onToolResult: () => {},
+          onUsage: (u) => { sawRealTokens = u.inputTokens + u.outputTokens; },
+          onApproval: async () => false,
+          onApprovalDetailed: async (req) => {
+            sawGrantPaths = req.targetPaths;
+            return { approved: false, scope: 'once' };
+          },
+        },
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/rate\/quota limit reached: 429 rate limit exceeded/i);
+    expect(sawModelOnTurn).toBe('gpt-5.4');
+    expect(sawRealTokens).toBe(150);
+    expect(sawGrantPaths).toContain('/home/dev/.goodvibes/next');
+    await realSess.stop();
+
+    // C-R4 #2 & #5 + C-R6 #13: stale aborted turnId `turn/completed` & approval are ignored/declined even while Turn 2's activeTurnId is still pending!
+    let turnStartCount = 0;
+    let sendCodex!: (o: Record<string, unknown>) => void;
+    let resolveFirstTurnStart!: () => void;
+    let resolveSecondTurnStart!: () => void;
+    let staleApprovalDeclined = false;
+    let turn2ApprovalCalled = 0;
+    const staleCodexDriver = new CodexAgentDriver({
+      spawnImpl: () => makeStubCodex((msg, send) => {
+        sendCodex = send;
+        const id = msg['id'] as number | string | undefined;
+        const method = msg['method'] as string | undefined;
+        if (!method && id === 'stale_req_1') {
+          const res = msg['result'] as Record<string, unknown> | undefined;
+          if (res?.['decision'] === 'decline') staleApprovalDeclined = true;
+          return;
+        }
+        if (method === 'initialize') send({ jsonrpc: '2.0', id, result: {} });
+        else if (method === 'thread/start') send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_stale' } } });
+        else if (method === 'turn/interrupt') send({ jsonrpc: '2.0', id, result: {} });
+        else if (method === 'turn/start') {
+          turnStartCount += 1;
+          if (turnStartCount === 1) {
+            resolveFirstTurnStart = () => send({ jsonrpc: '2.0', id, result: { turn: { id: 'trn_aborted_1' } } });
+          } else {
+            resolveSecondTurnStart = () => send({ jsonrpc: '2.0', id, result: { turn: { id: 'trn_live_2' } } });
+          }
+        }
+      }),
+    });
+    const staleCodexSess = await staleCodexDriver.startSession({ sessionId: 'codex_stale', cwd: '/tmp', model: 'openai/gpt-5-codex' });
+    const ac1 = new AbortController();
+    const p1 = staleCodexSess.sendTurn('first', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, ac1.signal);
+    await Promise.resolve();
+    // Abort Turn 1 BEFORE its turn/start resolves -> resolves immediately as cancelled
+    ac1.abort();
+    expect((await p1).cancelled).toBe(true);
+    // Start Turn 2 (its activeTurnId is still undefined while turn/start is in flight)
+    const p2 = staleCodexSess.sendTurn(
+      'second',
+      {
+        onDelta: () => {},
+        onToolCall: () => {},
+        onToolResult: () => {},
+        onApproval: async () => {
+          turn2ApprovalCalled += 1;
+          return true;
+        },
+      },
+      new AbortController().signal,
+    );
+    await Promise.resolve();
+    // Turn 1's late turn/start resolves -> recorded in abortedTurnIds
+    resolveFirstTurnStart();
+    await Promise.resolve();
+    await Promise.resolve();
+    // Stale delta, stale approval request & turn/completed for trn_aborted_1 arrive BEFORE Turn 2's turn/start resolves -> MUST BE IGNORED/DECLINED!
+    sendCodex({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { turnId: 'trn_aborted_1', delta: 'STALE' } });
+    sendCodex({ jsonrpc: '2.0', id: 'stale_req_1', method: 'item/commandExecution/requestApproval', params: { turnId: 'trn_aborted_1', itemId: 'i_stale', command: 'rm -rf /tmp/bad' } });
+    sendCodex({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'trn_aborted_1', status: 'interrupted' } } });
+    // Now Turn 2's turn/start resolves and completes cleanly!
+    resolveSecondTurnStart();
+    await Promise.resolve();
+    sendCodex({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { turnId: 'trn_live_2', delta: 'turn-2-ok' } });
+    sendCodex({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'trn_live_2', status: 'completed' } } });
+    const p2Res = await p2;
+    expect(p2Res).toEqual({ content: 'turn-2-ok', cancelled: false });
+    expect(turn2ApprovalCalled).toBe(0);
+    expect(staleApprovalDeclined).toBe(true);
+    await staleCodexSess.stop();
+
+    // C-R8 P2 #8, P3 #10a & P3 #10c:
+    // - item/completed with status 'declined' or 'failed' emits 'error' (not 'done')
+    // - post-stop() rollback/setModel/steer reject immediately without hanging
+    // - probeStatus() and authStatus() read lowercase `home` case-insensitively
+    const toolResultStatuses: Array<{ id: string; status: string }> = [];
+    const r8CodexDriver = new CodexAgentDriver({
+      spawnImpl: () => makeStubCodex((msg, send) => {
+        const id = msg['id'];
+        const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+        if (method === 'initialize') send({ jsonrpc: '2.0', id, result: {} });
+        else if (method === 'thread/start') send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_r8' } } });
+        else if (method === 'turn/start') {
+          send({ jsonrpc: '2.0', id, result: { turn: { id: 'trn_r8' } } });
+          send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'tc_dec', type: 'commandExecution', status: 'declined' } } });
+          send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'tc_fail', type: 'commandExecution', status: 'failed' } } });
+          send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'tc_ok', type: 'commandExecution', status: 'completed' } } });
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'trn_r8', status: 'completed' } } });
+        }
+        // Intentionally never reply to rollback/setModel/steer to prove post-stop() rejects immediately!
+      }),
+    });
+    const r8CodexSess = await r8CodexDriver.startSession({ sessionId: 'codex_r8', cwd: '/tmp', model: 'openai/gpt-5-codex' });
+    await r8CodexSess.sendTurn(
+      'check declined status',
+      {
+        onDelta: () => {},
+        onToolCall: () => {},
+        onToolResult: (cid, st) => toolResultStatuses.push({ id: cid, status: st }),
+        onApproval: async () => true,
+      },
+      new AbortController().signal,
+    );
+    expect(toolResultStatuses).toEqual([
+      { id: 'tc_dec', status: 'error' },
+      { id: 'tc_fail', status: 'error' },
+      { id: 'tc_ok', status: 'done' },
+    ]);
+    await r8CodexSess.stop();
+    await expect(r8CodexSess.rollback!(1)).rejects.toThrow(/closed/i);
+    await expect(r8CodexSess.setModel!('openai/gpt-5.4')).rejects.toThrow(/closed/i);
+    await expect(r8CodexSess.steer!('late steer')).rejects.toThrow(/closed/i);
+
+    const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const fakeHome = mkdtempSync(join(tmpdir(), 'gv-codex-home-'));
+    try {
+      mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+      writeFileSync(join(fakeHome, '.codex', 'auth.json'), '{}', 'utf8');
+      const ciHomeDriver = new CodexAgentDriver({
+        binaryPath: process.execPath,
+        env: { home: fakeHome },
+      });
+      const st = await ciHomeDriver.probeStatus();
+      expect(st.authenticated).toBe(true);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  test('C-R9 P2-4: normalizeCodexModelId strips openai-codex/, openai:, openai-codex: across thread/start, turn/start, and thread/setModel', async () => {
+    expect(normalizeCodexModelId('openai-codex/gpt-5-codex')).toBe('gpt-5-codex');
+    expect(normalizeCodexModelId('openai:gpt-5-codex')).toBe('gpt-5-codex');
+    expect(normalizeCodexModelId('openai-codex:gpt-5-codex')).toBe('gpt-5-codex');
+    expect(normalizeCodexModelId('openai/gpt-5-codex')).toBe('gpt-5-codex');
+    expect(normalizeCodexModelId('gpt-5-codex')).toBe('gpt-5-codex');
+
+    let threadStartModel: unknown;
+    const turnStartModels: unknown[] = [];
+    const setModels: unknown[] = [];
+    let turnSeq = 0;
+
+    const driver = new CodexAgentDriver({
+      spawnImpl: () => makeStubCodex((msg, send) => {
+        const id = msg['id'];
+        const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+        const params = (msg['params'] ?? {}) as Record<string, unknown>;
+        if (method === 'initialize') send({ jsonrpc: '2.0', id, result: {} });
+        else if (method === 'thread/start') {
+          threadStartModel = params['model'];
+          send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_r9_model' } } });
+        } else if (method === 'thread/setModel') {
+          setModels.push(params['model']);
+          send({ jsonrpc: '2.0', id, result: {} });
+        } else if (method === 'turn/start') {
+          turnSeq += 1;
+          turnStartModels.push(params['model']);
+          send({ jsonrpc: '2.0', id, result: { turn: { id: `trn_r9_${turnSeq}` } } });
+          send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { turnId: `trn_r9_${turnSeq}`, delta: 'ok' } });
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: `trn_r9_${turnSeq}`, status: 'completed' } } });
+        }
+      }),
+    });
+
+    const sess = await driver.startSession({
+      sessionId: 'codex_r9_models',
+      cwd: '/tmp',
+      model: 'openai-codex/gpt-5-codex',
+    });
+    expect(threadStartModel).toBe('gpt-5-codex');
+
+    await sess.sendTurn(
+      't1',
+      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+      new AbortController().signal,
+    );
+    await sess.setModel!('openai:gpt-5-codex');
+    await sess.sendTurn(
+      't2',
+      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+      new AbortController().signal,
+    );
+    await sess.setModel!('openai-codex:gpt-5-codex');
+    await sess.sendTurn(
+      't3',
+      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+      new AbortController().signal,
+    );
+
+    expect(turnStartModels).toEqual(['gpt-5-codex', 'gpt-5-codex', 'gpt-5-codex']);
+    expect(setModels).toEqual(['gpt-5-codex', 'gpt-5-codex']);
+    await sess.stop();
+  });
+
+  test('Area 4 closure: probeUsage clamps used_percent, validates resetsAt/resets_at bounds, and sendTurn retains usage in DriverTurnResult', async () => {
+    // 1. probeUsage clamps out-of-range used_percent, handles snake_case resets_at, and ignores invalid/non-finite resetsAt
+    const usageProbeDriver1 = new CodexAgentDriver({
+      spawnImpl: () => makeStubCodex((msg, send) => {
+        const id = msg['id'];
+        const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+        if (method === 'initialize') {
+          send({ jsonrpc: '2.0', id, result: {} });
+        } else if (method === 'account/rateLimits/read') {
+          send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              rateLimits: {
+                primary: { used_percent: 145, resets_at: 1_700_000_000 },
+                secondary: { usedPercent: -12, resetsAt: 9e16 },
+              },
+            },
+          });
+        }
+      }),
+    });
+    const limits1 = await usageProbeDriver1.probeUsage();
+    expect(limits1.available).toBe(true);
+    expect(limits1.windows).toEqual([
+      { label: 'session', usedPct: 100, resetsAt: '2023-11-14T22:13:20.000Z' },
+      { label: 'weekly', usedPct: 0 },
+    ]);
+
+    // 2. probeUsage skips NaN/Infinity used_percent and omits 0/NaN/Infinity resetsAt without throwing
+    const usageProbeDriver2 = new CodexAgentDriver({
+      spawnImpl: () => makeStubCodex((msg, send) => {
+        const id = msg['id'];
+        const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+        if (method === 'initialize') {
+          send({ jsonrpc: '2.0', id, result: {} });
+        } else if (method === 'account/rateLimits/read') {
+          send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              rateLimits: {
+                primary: { used_percent: 42, resetsAt: 0 },
+                secondary: { used_percent: 'not-a-number', resetsAt: -50 },
+              },
+            },
+          });
+        }
+      }),
+    });
+    const limits2 = await usageProbeDriver2.probeUsage();
+    expect(limits2.windows).toEqual([{ label: 'session', usedPct: 42 }]);
+
+    // 3. Direct NaN/Infinity in JSON-equivalent object (e.g. non-finite values cannot serialize through JSON, test overflow 1e309 -> null & 9e16 -> omitted)
+    const usageProbeDriver3 = new CodexAgentDriver({
+      spawnImpl: () => makeStubCodex((msg, send) => {
+        const id = msg['id'];
+        const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+        if (method === 'initialize') {
+          send({ jsonrpc: '2.0', id, result: {} });
+        } else if (method === 'account/rateLimits/read') {
+          send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              rateLimits: {
+                primary: { usedPercent: 55.6, resets_at: 9e16 },
+                secondary: { used_percent: null, resetsAt: 0 },
+              },
+            },
+          });
+        }
+      }),
+    });
+    const limits3 = await usageProbeDriver3.probeUsage();
+    expect(limits3.windows).toEqual([{ label: 'session', usedPct: 56 }]);
+
+    // 4. sendTurn retains streamed token usage in DriverTurnResult.usage
+    let streamedUsage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number | undefined } | undefined;
+    const turnDriver = new CodexAgentDriver({
+      spawnImpl: () => makeStubCodex((msg, send) => {
+        const id = msg['id'];
+        const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+        if (method === 'initialize') {
+          send({ jsonrpc: '2.0', id, result: {} });
+        } else if (method === 'thread/start') {
+          send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_usage' } } });
+        } else if (method === 'turn/start') {
+          send({ jsonrpc: '2.0', id, result: { turn: { id: 'turn_usage_1' } } });
+          send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'counted' } });
+          send({
+            jsonrpc: '2.0',
+            method: 'thread/tokenUsage/updated',
+            params: {
+              tokenUsage: {
+                last: { inputTokens: 310, outputTokens: 88, cachedInputTokens: 150 },
+              },
+            },
+          });
+          send({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 'turn_usage_1', status: 'completed' } });
+        }
+      }),
+    });
+    const sess = await turnDriver.startSession({ sessionId: 's_codex_usage', cwd: '/tmp' });
+    const res = await sess.sendTurn(
+      'count tokens',
+      {
+        onDelta: () => {},
+        onToolCall: () => {},
+        onToolResult: () => {},
+        onApproval: async () => true,
+        onUsage: (u) => { streamedUsage = u; },
+      },
+      new AbortController().signal,
+    );
+    expect(res.content).toBe('counted');
+    expect(streamedUsage).toEqual({ inputTokens: 310, outputTokens: 88, cacheReadTokens: 150 });
+    expect(res.usage).toEqual({ inputTokens: 310, outputTokens: 88, cacheReadTokens: 150 });
+    await sess.stop();
+  });
+
+  test('Codex rollback rejects mid-turn and non-finite counts, ignores <=0/fractional<1, and floors positive counts', async () => {
+    const rollbackPayloads: Array<Record<string, unknown>> = [];
+    let finishTurn!: () => void;
+    let notifyTurnStarted!: () => void;
+    const turnStarted = new Promise<void>((r) => { notifyTurnStarted = r; });
+
+    const driver = new CodexAgentDriver({
+      spawnImpl: () => makeStubCodex((msg, send) => {
+        const id = msg['id'];
+        const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+        if (method === 'initialize') {
+          send({ jsonrpc: '2.0', id, result: {} });
+        } else if (method === 'thread/start') {
+          send({ jsonrpc: '2.0', id, result: { thread: { id: 'thr_rb' } } });
+        } else if (method === 'turn/start') {
+          send({ jsonrpc: '2.0', id, result: { turn: { id: 'turn_rb_1' } } });
+          finishTurn = () => {
+            send({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 'turn_rb_1', status: 'completed' } });
+          };
+          notifyTurnStarted();
+        } else if (method === 'thread/rollback') {
+          rollbackPayloads.push((msg['params'] ?? {}) as Record<string, unknown>);
+          send({ jsonrpc: '2.0', id, result: {} });
+        }
+      }),
+    });
+
+    const sess = await driver.startSession({ sessionId: 's_codex_rb', cwd: '/tmp' });
+    const callbacks = {
+      onDelta: () => {},
+      onToolCall: () => {},
+      onToolResult: () => {},
+      onApproval: async () => true,
+    };
+
+    const inFlight = sess.sendTurn('hold turn', callbacks, new AbortController().signal);
+    await turnStarted;
+
+    // Mid-turn rollback MUST reject without sending thread/rollback
+    await expect(sess.rollback!(1)).rejects.toThrow(/cannot roll back while a turn is in flight/i);
+    expect(rollbackPayloads).toEqual([]);
+
+    finishTurn();
+    await inFlight;
+
+    // Non-finite rollback turn counts MUST reject
+    await expect(sess.rollback!(Number.NaN)).rejects.toThrow(/Invalid rollback turn count/);
+    await expect(sess.rollback!(Number.POSITIVE_INFINITY)).rejects.toThrow(/Invalid rollback turn count/);
+    // Fractional < 1 and negative turn counts MUST be no-ops without RPC
+    expect(await sess.rollback!(0.5)).toBe(true);
+    expect(await sess.rollback!(-1)).toBe(true);
+    expect(rollbackPayloads).toEqual([]);
+
+    // Positive fractional count floors to integer before sending thread/rollback
+    expect(await sess.rollback!(2.9)).toBe(true);
+    expect(rollbackPayloads).toEqual([{ threadId: 'thr_rb', numTurns: 2 }]);
+
+    await sess.stop();
+    await expect(sess.rollback!(1)).rejects.toThrow(/closed/i);
   });
 });

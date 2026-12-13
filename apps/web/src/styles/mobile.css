@@ -1,33 +1,73 @@
-/* Responsive mobile / tablet layout + 44px WCAG/Apple touch target minimums */
+/* Responsive mobile / tablet layout + safe-area insets + 44px WCAG/Apple touch targets */
+
+.gv-mobile-backdrop {
+  display: none;
+}
+
 @media (max-width: 960px) {
   .gv-model-picker-steps { grid-template-columns: 1fr; }
   .gv-shell { grid-template-columns: 1fr; }
+
+  .gv-mobile-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.52);
+    backdrop-filter: blur(2px);
+    z-index: 880;
+    border: none;
+    padding: 0;
+    margin: 0;
+    cursor: pointer;
+  }
+
   .gv-sidebar {
     position: fixed;
     left: 0;
     top: 0;
     bottom: 0;
-    width: 270px;
+    width: min(86vw, 290px);
     z-index: 900;
+    padding-top: calc(12px + env(safe-area-inset-top, 0px));
+    padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
     box-shadow: 12px 0 40px rgba(0, 0, 0, 0.5);
   }
+
   .gv-inspector {
     position: fixed;
     right: 0;
-    top: 52px;
+    top: calc(52px + env(safe-area-inset-top, 0px));
     bottom: 0;
+    height: auto;
     width: min(94vw, 420px);
     z-index: 890;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
     box-shadow: -12px 0 40px rgba(0, 0, 0, 0.5);
   }
+
   .gv-settings-body { grid-template-columns: 1fr; }
   .gv-settings-nav { border-right: none; border-bottom: 1px solid var(--border); flex-direction: row; overflow-x: auto; }
   .gv-topbar { overflow-x: auto; }
 }
 
+/* Safe-area padding for composer & destination views on notched / home-indicator devices */
+.gv-composer-wrap {
+  padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+}
+
+.gv-dest-root {
+  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+}
+
 @media (pointer: coarse), (max-width: 720px) {
+  /* Core navigation, topbar, composer, diff, terminal, approvals, queues */
   .gv-topbar .gv-btn,
   .gv-topbar .gv-icon-btn,
+  .gv-sidebar .gv-nav-item,
+  .gv-sidebar .gv-session-select,
+  .gv-sidebar .gv-btn,
+  .gv-sidebar .gv-icon-btn,
+  .gv-session-hover-actions .gv-icon-btn,
   .gv-composer-bar .gv-btn,
   .gv-composer-bar .gv-icon-btn,
   .gv-msg-actions .gv-icon-btn,
@@ -37,16 +77,77 @@
   .gv-diff-line.hunk .gv-icon-btn,
   .gv-xterm-shortcuts .gv-btn,
   .gv-tab,
+  /* Developer Cockpit / Inspector, Chat controls, codeblocks, thinking & tool cards */
+  .gv-inspector .gv-btn,
+  .gv-inspector .gv-icon-btn,
+  .gv-inspector .gv-pill,
+  .gv-chat-root .gv-btn,
+  .gv-chat-root .gv-icon-btn,
+  .gv-chat-root button.gv-pill,
+  .gv-codeblock-actions .gv-icon-btn,
+  .gv-thinking-head,
+  .gv-tool-card-head,
   .gv-approval-card .gv-btn,
   .gv-queued-item .gv-btn,
-  .gv-queued-item .gv-icon-btn {
+  .gv-queued-item .gv-icon-btn,
+  /* Destination pages (Work, Library, Personal, Places, PhoneNodeView, Automation, Infra) */
+  .gv-dest-root .gv-btn,
+  .gv-dest-root .gv-icon-btn,
+  .gv-dest-root .gv-nav-item,
+  .gv-dest-root button.gv-pill,
+  /* Interactive pills, selects & inline cards */
+  .gv-select,
+  .gv-wake-chip,
+  .gv-memory-provenance-btn,
+  .gv-compaction-restore-card .gv-btn,
+  .gv-turn-failure-row .gv-btn,
+  .gv-attach-chip button,
+  .gv-attach-chip .gv-icon-btn,
+  /* Connection gate, modals, command palette, slash/mention menus, toasts */
+  .gv-conn-banner .gv-btn,
+  .gv-conn-banner .gv-icon-btn,
+  .gv-modal .gv-btn,
+  .gv-modal .gv-icon-btn,
+  .gv-modal .gv-nav-item,
+  .gv-palette-item,
+  .gv-slash-item,
+  .gv-mention-item,
+  .gv-toast .gv-icon-btn {
     min-width: 44px;
     min-height: 44px;
+  }
+
+  /* Autonomy slider touch targets */
+  .gv-autonomy-track-wrap,
+  .gv-autonomy-slider.full .gv-autonomy-track-wrap {
+    height: 44px;
+  }
+
+  .gv-autonomy-range {
+    height: 44px;
+  }
+
+  .gv-autonomy-range::-webkit-slider-thumb {
+    width: 24px;
+    height: 24px;
+  }
+
+  .gv-autonomy-range::-moz-range-thumb {
+    width: 24px;
+    height: 24px;
+  }
+
+  .gv-autonomy-stop-btn {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 
   .gv-msg-actions { opacity: 1; }
   .gv-session-hover-actions { opacity: 1; }
   .gv-chat-scroll { padding: 12px 12px; }
-  .gv-composer-wrap { padding: 8px 12px 12px; }
-  .gv-dest-root { padding: 14px 12px; }
+  .gv-composer-wrap { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .gv-dest-root { padding: 14px 12px calc(16px + env(safe-area-inset-bottom, 0px)); }
 }

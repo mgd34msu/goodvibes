@@ -1,6 +1,11 @@
 import { randomBytes } from 'node:crypto';
-import { redactValue } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
+import { redactExportText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import {
+  assertSafeServiceBaseUrl,
+  pinnedHttpRequestAnyAddress,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
 
 export interface OtlpConfig {
   readonly enabled: boolean;
@@ -72,10 +77,13 @@ const SAFE_SPAN_ATTR_KEYS = new Set([
 
 export function sanitizeTelemetryAttributes(
   raw: Readonly<Record<string, unknown>> | undefined,
-  extraSecrets: readonly string[] = [],
+  redactionContextOrSecrets?: ExportRedactionContext | readonly string[],
 ): Record<string, string | number | boolean> {
   if (!raw) return {};
-  const scrubbed = redactValue(raw, 'export', { secretValues: extraSecrets }) as Record<string, unknown>;
+  const ctx: ExportRedactionContext = Array.isArray(redactionContextOrSecrets)
+    ? { secretValues: redactionContextOrSecrets }
+    : ((redactionContextOrSecrets as ExportRedactionContext | undefined) ?? {});
+  const scrubbed = redactValue(raw, 'export', ctx) as Record<string, unknown>;
   const out: Record<string, string | number | boolean> = {};
   for (const [k, v] of Object.entries(scrubbed)) {
     if (!SAFE_SPAN_ATTR_KEYS.has(k)) continue;
@@ -90,15 +98,41 @@ export function sanitizeTelemetryAttributes(
   return out;
 }
 
+const W3C_TRACE_ID_RE = /^[0-9a-f]{32}$/i;
+const W3C_SPAN_ID_RE = /^[0-9a-f]{16}$/i;
+const ZERO_TRACE_ID = '0'.repeat(32);
+const ZERO_SPAN_ID = '0'.repeat(16);
+
+export function normalizeTraceId(candidate: string | undefined): string | undefined {
+  if (typeof candidate !== 'string') return undefined;
+  const trimmed = candidate.trim().toLowerCase();
+  if (!W3C_TRACE_ID_RE.test(trimmed) || trimmed === ZERO_TRACE_ID) return undefined;
+  return trimmed;
+}
+
+export function normalizeSpanId(candidate: string | undefined): string | undefined {
+  if (typeof candidate !== 'string') return undefined;
+  const trimmed = candidate.trim().toLowerCase();
+  if (!W3C_SPAN_ID_RE.test(trimmed) || trimmed === ZERO_SPAN_ID) return undefined;
+  return trimmed;
+}
+
 export function generateTraceId(): string {
-  return randomBytes(16).toString('hex');
+  let id = randomBytes(16).toString('hex');
+  while (id === ZERO_TRACE_ID) id = randomBytes(16).toString('hex');
+  return id;
 }
 
 export function generateSpanId(): string {
-  return randomBytes(8).toString('hex');
+  let id = randomBytes(8).toString('hex');
+  while (id === ZERO_SPAN_ID) id = randomBytes(8).toString('hex');
+  return id;
 }
 
-function toOtlpAttributes(attrs: Readonly<Record<string, string | number | boolean>>): Array<Record<string, unknown>> {
+function toOtlpAttributes(
+  attrs: Readonly<Record<string, string | number | boolean>>,
+  redactionContext?: ExportRedactionContext,
+): Array<Record<string, unknown>> {
   return Object.entries(attrs).map(([key, val]) => {
     if (typeof val === 'boolean') return { key, value: { boolValue: val } };
     if (typeof val === 'number') {
@@ -106,7 +140,7 @@ function toOtlpAttributes(attrs: Readonly<Record<string, string | number | boole
         ? { key, value: { intValue: String(val) } }
         : { key, value: { doubleValue: val } };
     }
-    return { key, value: { stringValue: val } };
+    return { key, value: { stringValue: redactExportText(val, redactionContext).slice(0, 128) } };
   });
 }
 
@@ -114,30 +148,97 @@ export function buildOtlpTracesPayload(
   spans: readonly ObserveSpanRecord[],
   serviceName = 'goodvibes-daemon',
   serviceVersion = '4.0.0-alpha.1',
+  redactionContext?: ExportRedactionContext,
 ): Record<string, unknown> {
+  const safeServiceName = redactExportText(serviceName, redactionContext).slice(0, 128);
+  const safeServiceVersion = redactExportText(serviceVersion, redactionContext).slice(0, 128);
   return {
     resourceSpans: [
       {
         resource: {
           attributes: [
-            { key: 'service.name', value: { stringValue: serviceName } },
-            { key: 'service.version', value: { stringValue: serviceVersion } },
+            { key: 'service.name', value: { stringValue: safeServiceName } },
+            { key: 'service.version', value: { stringValue: safeServiceVersion } },
           ],
         },
         scopeSpans: [
           {
             scope: { name: 'goodvibes.observe' },
-            spans: spans.map((sp) => ({
-              traceId: sp.traceId,
-              spanId: sp.spanId,
-              ...(sp.parentSpanId ? { parentSpanId: sp.parentSpanId } : {}),
-              name: sp.name,
-              kind: 1,
-              startTimeUnixNano: `${Math.max(0, Math.floor(sp.startTimeMs))}000000`,
-              endTimeUnixNano: `${Math.max(0, Math.floor(sp.endTimeMs))}000000`,
-              attributes: toOtlpAttributes(sp.attributes),
-              status: { code: sp.status === 'ok' ? 1 : 2 },
-            })),
+            spans: spans.map((sp) => {
+              const parentSpanId = normalizeSpanId(sp.parentSpanId);
+              return {
+                traceId: normalizeTraceId(sp.traceId) ?? generateTraceId(),
+                spanId: normalizeSpanId(sp.spanId) ?? generateSpanId(),
+                ...(parentSpanId ? { parentSpanId } : {}),
+                name: redactExportText(sp.name, redactionContext).slice(0, 128),
+                kind: 1,
+                startTimeUnixNano: `${Math.max(0, Math.floor(sp.startTimeMs))}000000`,
+                endTimeUnixNano: `${Math.max(0, Math.floor(sp.endTimeMs))}000000`,
+                attributes: toOtlpAttributes(sp.attributes, redactionContext),
+                status: { code: sp.status === 'ok' ? 1 : 2 },
+              };
+            }),
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export interface OtlpDeltaMetricsParams {
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly costUsd: number;
+}
+
+export function buildOtlpDeltaMetricsPayload(
+  params: OtlpDeltaMetricsParams,
+  serviceName = 'goodvibes-daemon',
+  serviceVersion = '4.0.0-alpha.1',
+  redactionContext?: ExportRedactionContext,
+): Record<string, unknown> {
+  const startNano = `${Math.max(0, Math.floor(params.startMs))}000000`;
+  const endNano = `${Math.max(Math.floor(params.startMs), Math.floor(params.endMs))}000000`;
+  const safeServiceName = redactExportText(serviceName, redactionContext).slice(0, 128);
+  const safeServiceVersion = redactExportText(serviceVersion, redactionContext).slice(0, 128);
+  return {
+    resourceMetrics: [
+      {
+        resource: {
+          attributes: [
+            { key: 'service.name', value: { stringValue: safeServiceName } },
+            { key: 'service.version', value: { stringValue: safeServiceVersion } },
+          ],
+        },
+        scopeMetrics: [
+          {
+            scope: { name: 'goodvibes.observe' },
+            metrics: [
+              {
+                name: 'goodvibes.tokens.input',
+                sum: {
+                  aggregationTemporality: 1, // AGGREGATION_TEMPORALITY_DELTA (rolling window / per-turn delta)
+                  isMonotonic: true,
+                  dataPoints: [{ startTimeUnixNano: startNano, timeUnixNano: endNano, asInt: String(params.inputTokens) }],
+                },
+              },
+              {
+                name: 'goodvibes.tokens.output',
+                sum: {
+                  aggregationTemporality: 1, // AGGREGATION_TEMPORALITY_DELTA
+                  isMonotonic: true,
+                  dataPoints: [{ startTimeUnixNano: startNano, timeUnixNano: endNano, asInt: String(params.outputTokens) }],
+                },
+              },
+              {
+                name: 'goodvibes.cost.usd',
+                gauge: {
+                  dataPoints: [{ timeUnixNano: endNano, asDouble: params.costUsd }],
+                },
+              },
+            ],
           },
         ],
       },
@@ -176,17 +277,20 @@ export class OtlpExporter {
   private lastExportAt: number | undefined;
   private lastError: string | undefined;
   private flushing = false;
+  private disposed = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private stopController: AbortController | null = null;
   private readonly fetchImpl: typeof fetch;
   private readonly getAuthHeader?: (() => string | undefined) | undefined;
   private readonly sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly dnsLookupFn?: DnsLookupFn | undefined;
 
   constructor(options?: {
     readonly config?: Partial<OtlpConfig> | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly getAuthHeader?: (() => string | undefined) | undefined;
     readonly sleepImpl?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
   }) {
     const initialEndpoint = options?.config?.endpoint ? normalizeSafeOtlpEndpoint(options.config.endpoint) : '';
     this.config = {
@@ -200,6 +304,7 @@ export class OtlpExporter {
     };
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.getAuthHeader = options?.getAuthHeader;
+    this.dnsLookupFn = options?.dnsLookupFn;
     this.sleepImpl = options?.sleepImpl ?? ((ms, signal) => new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(new Error('OTLP exporter stopped'));
@@ -239,7 +344,7 @@ export class OtlpExporter {
   }
 
   enqueue(signal: 'metrics' | 'traces', payload: Record<string, unknown>): boolean {
-    if (!this.config.enabled || !this.config.endpoint) return false;
+    if (this.disposed || !this.config.enabled || !this.config.endpoint) return false;
     if (this.queue.length >= this.config.maxQueueSize) {
       this.droppedTotal += 1;
       return false;
@@ -264,24 +369,38 @@ export class OtlpExporter {
       if (stopSignal?.aborted) {
         return { ok: false, error: 'OTLP exporter stopped' };
       }
-      // Re-validate DNS/SSRF on EVERY retry attempt to prevent DNS rebinding
+      // Re-validate DNS/SSRF on EVERY retry attempt and pin sockets to validated IPs to prevent DNS rebinding
+      let dest;
       try {
-        await assertSafeServiceBaseUrlResolved(targetUrl, 'OTLP collector endpoint');
+        dest = await resolveSafeServiceDestination(targetUrl, 'OTLP collector endpoint', {
+          ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
+        });
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
       try {
         const timeoutSig = AbortSignal.timeout(this.config.timeoutMs);
         const combinedSignal = stopSignal ? AbortSignal.any([timeoutSig, stopSignal]) : timeoutSig;
-        const res = await this.fetchImpl(targetUrl, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(item.payload),
-          redirect: 'error',
-          signal: combinedSignal,
-        });
-        // Always drain response body to avoid leaked connections
-        try { await res.arrayBuffer(); } catch { /* ignore */ }
+        const body = JSON.stringify(item.payload);
+        const res = this.fetchImpl === fetch && dest.addresses.length > 0
+          ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+              method: 'POST',
+              headers,
+              body,
+              signal: combinedSignal,
+            })
+          : await this.fetchImpl(targetUrl, {
+              method: 'POST',
+              headers,
+              body,
+              redirect: 'error',
+              signal: combinedSignal,
+            });
+        // Discard response body without buffering unbounded payloads into RAM
+        try { await res.body?.cancel(); } catch { /* ignore */ }
+        if (res.status >= 300 && res.status < 400) {
+          return { ok: false, error: 'OTLP collector redirects are not allowed' };
+        }
         if (res.ok) return { ok: true };
         lastErr = `OTLP HTTP ${res.status}`;
         if (res.status < 500 && res.status !== 429) {
@@ -302,7 +421,7 @@ export class OtlpExporter {
   }
 
   async flush(): Promise<{ readonly exported: number; readonly failed: number }> {
-    if (this.flushing || !this.config.enabled || !this.config.endpoint) {
+    if (this.disposed || this.flushing || !this.config.enabled || !this.config.endpoint) {
       return { exported: 0, failed: 0 };
     }
     this.flushing = true;
@@ -311,7 +430,7 @@ export class OtlpExporter {
     let exported = 0;
     let failed = 0;
     try {
-      while (this.queue.length > 0 && !ctrl.signal.aborted) {
+      while (this.queue.length > 0 && !ctrl.signal.aborted && !this.disposed) {
         const item = this.queue.shift()!;
         const res = await this.postItem(item, ctrl.signal);
         if (res.ok) {
@@ -332,6 +451,7 @@ export class OtlpExporter {
   }
 
   start(): void {
+    if (this.disposed) return;
     this.stop();
     if (!this.config.enabled || !this.config.endpoint) return;
     this.stopController = new AbortController();
@@ -350,6 +470,12 @@ export class OtlpExporter {
       try { this.stopController.abort(); } catch { /* ignore */ }
       this.stopController = null;
     }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.stop();
+    this.queue.length = 0;
   }
 
   status(): OtlpStatusSnapshot {

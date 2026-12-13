@@ -15,6 +15,19 @@ export interface CardFieldGuard {
   disarmSession(sessionId: string): void;
 }
 
+const MASK_SEPARATOR = '[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_]';
+const MASKED_DIGITS_ONLY_RE = new RegExp(`^(?:\\d|${MASK_SEPARATOR})+$`);
+const DIGIT_RUN_RE = new RegExp(`\\d(?:${MASK_SEPARATOR}*\\d)*`, 'g');
+
+function digitRuns(text: string): Array<{ readonly run: string; readonly digits: string }> {
+  const runs: Array<{ readonly run: string; readonly digits: string }> = [];
+  for (const match of text.matchAll(DIGIT_RUN_RE)) {
+    const run = match[0];
+    runs.push({ run, digits: run.replace(/[^\d]/g, '') });
+  }
+  return runs;
+}
+
 /**
  * Default standalone `CardFieldGuard` implementation used when `mod-browser` runs
  * without an external `CardMaterialRedactor` injected by the daemon.
@@ -27,12 +40,22 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
   }
 
   arm(sessionId: string, pageId: string, secrets: readonly string[]): void {
-    const clean = secrets.map((s) => s.trim()).filter((s) => s.length >= 3);
-    if (clean.length === 0) return;
     const k = this.key(sessionId, pageId);
     const set = this.liveByPage.get(k) ?? new Set<string>();
-    for (const s of clean) set.add(s);
-    this.liveByPage.set(k, set);
+    for (const raw of secrets) {
+      const trimmed = raw.trim();
+      if (trimmed.length < 3) continue;
+      set.add(trimmed);
+      if (MASKED_DIGITS_ONLY_RE.test(trimmed)) {
+        const digitsOnly = trimmed.replace(/[^\d]/g, '');
+        if (digitsOnly.length >= 12) {
+          set.add(digitsOnly);
+          set.add(digitsOnly.replace(/(.{4})(?=.)/g, '$1 '));
+          set.add(digitsOnly.replace(/(.{4})(?=.)/g, '$1-'));
+        }
+      }
+    }
+    if (set.size > 0) this.liveByPage.set(k, set);
   }
 
   disarm(sessionId: string, pageId: string): void {
@@ -69,10 +92,35 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
     return [...out].sort((a, b) => b.length - a.length);
   }
 
+  private static escapeRegex(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  private static cvvBoundaryRegex(secret: string, flags = ''): RegExp {
+    const escaped = DefaultCardFieldGuard.escapeRegex(secret);
+    return new RegExp(`(?<![\\d$€£¥₹₩]|\\d[.,])${escaped}(?!\\d|[.,]\\d)`, flags);
+  }
+
   containsLiveMaterial(text: string, sessionId?: string, pageId?: string): boolean {
     if (!text) return false;
+    const longDigitSecrets: string[] = [];
     for (const secret of this.collectSecrets(sessionId, pageId)) {
-      if (secret.length >= 4 && text.includes(secret)) return true;
+      if (/^\d{3,4}$/.test(secret)) {
+        if (DefaultCardFieldGuard.cvvBoundaryRegex(secret).test(text)) return true;
+      } else if (secret.length >= 3) {
+        if (text.includes(secret)) return true;
+        if (MASKED_DIGITS_ONLY_RE.test(secret)) {
+          const secretDigits = secret.replace(/[^\d]/g, '');
+          if (secretDigits.length >= 12) longDigitSecrets.push(secretDigits);
+        }
+      }
+    }
+    if (longDigitSecrets.length > 0) {
+      for (const { digits } of digitRuns(text)) {
+        if (digits.length >= 12 && longDigitSecrets.some((s) => digits.includes(s))) {
+          return true;
+        }
+      }
     }
     return false;
   }
@@ -80,13 +128,29 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
   redact(text: string, sessionId?: string, pageId?: string): string {
     if (!text) return text;
     let out = redactLocalText(text);
+    const longDigitSecrets: string[] = [];
+    const cvvSecrets: string[] = [];
     for (const secret of this.collectSecrets(sessionId, pageId)) {
-      if (secret.length >= 4) {
+      if (/^\d{3,4}$/.test(secret)) {
+        cvvSecrets.push(secret);
+      } else if (secret.length >= 3) {
         out = out.split(secret).join('[REDACTED_CARD_FIELD]');
-      } else if (secret.length === 3 && /^\d{3}$/.test(secret)) {
-        // Standalone 3-digit CVV: never blank prices like `$41.23` or `742.00`
-        out = out.replace(new RegExp(`(?<![\\d.$])${secret}(?!\\d|\\.\\d)`, 'g'), '[REDACTED_CVV]');
+        if (MASKED_DIGITS_ONLY_RE.test(secret)) {
+          const digits = secret.replace(/[^\d]/g, '');
+          if (digits.length >= 12) longDigitSecrets.push(digits);
+        }
       }
+    }
+    if (longDigitSecrets.length > 0) {
+      for (const { run, digits } of digitRuns(out)) {
+        if (digits.length >= 12 && longDigitSecrets.some((s) => digits.includes(s))) {
+          out = out.split(run).join('[REDACTED_CARD_FIELD]');
+        }
+      }
+    }
+    for (const cvv of cvvSecrets) {
+      // Currency-safe standalone 3- or 4-digit CVV/CVC: never corrupts £742, €742,00, $1,742, or $1234.56
+      out = out.replace(DefaultCardFieldGuard.cvvBoundaryRegex(cvv, 'g'), '[REDACTED_CVV]');
     }
     return out;
   }
@@ -106,8 +170,8 @@ export interface SecretFillBatchResult {
 }
 
 export interface SecretFillDriver {
-  probeSelector(selector: string): Promise<boolean>;
-  typeIntoSelector(selector: string, value: string): Promise<boolean>;
+  probeSelector(selector: string, fieldName?: string): Promise<boolean>;
+  typeIntoSelector(selector: string, value: string, fieldName?: string): Promise<boolean>;
 }
 
 /**
@@ -128,7 +192,7 @@ export async function executeSecretFillBatch(
   for (const entry of entries) {
     let found = false;
     try {
-      found = await driver.probeSelector(entry.selector);
+      found = await driver.probeSelector(entry.selector, entry.fieldName);
     } catch {
       return {
         ok: false,
@@ -151,7 +215,7 @@ export async function executeSecretFillBatch(
   const filled: string[] = [];
   for (const entry of entries) {
     try {
-      const ok = await driver.typeIntoSelector(entry.selector, entry.value);
+      const ok = await driver.typeIntoSelector(entry.selector, entry.value, entry.fieldName);
       if (!ok) {
         return {
           ok: false,

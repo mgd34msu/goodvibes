@@ -3,6 +3,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { PtyStreamWriter, type PendingPtyChunk } from '../lib/pty-hydration.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 
 function readXtermTheme() {
@@ -33,19 +34,15 @@ function readXtermTheme() {
   };
 }
 
-interface PendingPtyChunk {
-  readonly chunk: string;
-  readonly offset?: number | undefined;
-}
-
 export function XtermTerminal(props: {
   readonly client: GoodVibesClient;
   readonly ptyId: string;
+  readonly isNativePty?: boolean | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSendToChat?: ((text: string) => void) | undefined;
   readonly onKill: (ptyId: string) => void;
 }) {
-  const { client, ptyId, onNotify, onSendToChat, onKill } = props;
+  const { client, ptyId, isNativePty, onNotify, onSendToChat, onKill } = props;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const exitedRef = useRef(false);
@@ -54,7 +51,7 @@ export function XtermTerminal(props: {
 
   useEffect(() => {
     const host = hostRef.current;
-    if (!host) return;
+    if (!host) return undefined;
 
     exitedRef.current = false;
     setExitedCode(null);
@@ -64,7 +61,7 @@ export function XtermTerminal(props: {
       fontSize: 12.5,
       lineHeight: 1.32,
       scrollback: 5000,
-      convertEol: false,
+      convertEol: isNativePty === false,
       theme: readXtermTheme(),
     });
     const fitAddon = new FitAddon();
@@ -72,26 +69,14 @@ export function XtermTerminal(props: {
     term.open(host);
     termRef.current = term;
 
+    const writer = new PtyStreamWriter(term);
     let disposed = false;
     let hydrating = true;
+    let hydrateGen = 0;
     const pendingChunks: PendingPtyChunk[] = [];
     let pendingExitCode: number | null = null;
-    let lastWrittenOffset = 0;
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const writeChunkWithOffset = (item: PendingPtyChunk): void => {
-      if (!item.chunk) return;
-      if (item.offset !== undefined) {
-        const startOffset = item.offset - item.chunk.length;
-        if (item.offset <= lastWrittenOffset) return;
-        const sliceStart = Math.max(0, lastWrittenOffset - startOffset);
-        const tail = sliceStart > 0 ? item.chunk.slice(sliceStart) : item.chunk;
-        if (tail) term.write(tail);
-        lastWrittenOffset = item.offset;
-      } else {
-        term.write(item.chunk);
-      }
-    };
+    let prevConn = client.getState().connection;
 
     const pushResize = (): void => {
       if (disposed || exitedRef.current) return;
@@ -111,6 +96,41 @@ export function XtermTerminal(props: {
       }, 90);
     };
 
+    const hydrateFromDaemon = (focusAfter: boolean): void => {
+      const gen = ++hydrateGen;
+      hydrating = true;
+      void client
+        .call<{ buffer: string; vtBuffer?: string; totalChars?: number }>('pty.buffer', { ptyId })
+        .then((res) => {
+          if (disposed || hydrateGen !== gen) return;
+          const initial = typeof res.vtBuffer === 'string'
+            ? res.vtBuffer
+            : typeof res.buffer === 'string'
+              ? res.buffer.replace(/\r?\n/g, '\r\n')
+              : '';
+          writer.hydrate(initial, res.totalChars, pendingChunks);
+          pendingChunks.length = 0;
+          if (pendingExitCode !== null) {
+            term.write(`\r\n\x1b[90m[process exited with code ${pendingExitCode}]\x1b[0m\r\n`);
+            pendingExitCode = null;
+          }
+          hydrating = false;
+          pushResize();
+          if (focusAfter) term.focus();
+        })
+        .catch(() => {
+          if (disposed || hydrateGen !== gen) return;
+          hydrating = false;
+          for (const item of pendingChunks) writer.writeChunk(item);
+          pendingChunks.length = 0;
+          if (pendingExitCode !== null) {
+            term.write(`\r\n\x1b[90m[process exited with code ${pendingExitCode}]\x1b[0m\r\n`);
+            pendingExitCode = null;
+          }
+          pushResize();
+        });
+    };
+
     const unsubEvents = client.subscribeEvents((env) => {
       if (disposed) return;
       const ev = env.event;
@@ -119,7 +139,7 @@ export function XtermTerminal(props: {
         if (hydrating) {
           pendingChunks.push(item);
         } else {
-          writeChunkWithOffset(item);
+          writer.writeChunk(item);
         }
       } else if (ev.type === 'pty.exited' && ev.ptyId === ptyId) {
         exitedRef.current = true;
@@ -132,44 +152,22 @@ export function XtermTerminal(props: {
       }
     });
 
+    // Re-hydrate PTY buffer whenever the client reconnects after a disconnect window
+    const unsubState = client.subscribeState((next) => {
+      if (disposed) return;
+      const wasDisconnected = prevConn !== 'connected';
+      prevConn = next.connection;
+      if (wasDisconnected && next.connection === 'connected') {
+        hydrateFromDaemon(false);
+      }
+    });
+
     const dataDisposable = term.onData((data) => {
       if (disposed || exitedRef.current) return;
       void client.call('pty.write', { ptyId, data }).catch((err) => onNotify(errMsg(err), 'error'));
     });
 
-    void client
-      .call<{ buffer: string; totalChars?: number }>('pty.buffer', { ptyId })
-      .then((res) => {
-        if (disposed) return;
-        const initial = typeof res.buffer === 'string' ? res.buffer : '';
-        lastWrittenOffset = typeof res.totalChars === 'number' ? res.totalChars : 0;
-        term.reset();
-        if (initial) term.write(initial);
-        for (const item of pendingChunks) {
-          if (item.offset !== undefined) {
-            writeChunkWithOffset(item);
-          }
-        }
-        pendingChunks.length = 0;
-        if (pendingExitCode !== null) {
-          term.write(`\r\n\x1b[90m[process exited with code ${pendingExitCode}]\x1b[0m\r\n`);
-          pendingExitCode = null;
-        }
-        hydrating = false;
-        pushResize();
-        term.focus();
-      })
-      .catch(() => {
-        if (disposed) return;
-        hydrating = false;
-        for (const item of pendingChunks) writeChunkWithOffset(item);
-        pendingChunks.length = 0;
-        if (pendingExitCode !== null) {
-          term.write(`\r\n\x1b[90m[process exited with code ${pendingExitCode}]\x1b[0m\r\n`);
-          pendingExitCode = null;
-        }
-        pushResize();
-      });
+    hydrateFromDaemon(true);
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => pushResize()) : null;
     ro?.observe(host);
@@ -183,15 +181,23 @@ export function XtermTerminal(props: {
 
     return () => {
       disposed = true;
+      hydrateGen += 1;
       if (resizeTimer) clearTimeout(resizeTimer);
       ro?.disconnect();
       themeObserver?.disconnect();
       dataDisposable.dispose();
+      unsubState();
       unsubEvents();
       term.dispose();
       termRef.current = null;
     };
   }, [client, ptyId, onNotify]);
+
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.convertEol = isNativePty === false;
+    }
+  }, [isNativePty]);
 
   const sendSeq = (seq: string): void => {
     if (exitedRef.current) return;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
@@ -60,45 +60,58 @@ export function LibraryView(props: {
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [bmTitle, setBmTitle] = useState('');
   const [bmUrl, setBmUrl] = useState('');
+  const loadGenRef = useRef(0);
 
   const loadActive = async (): Promise<void> => {
     if (!client) return;
+    const targetTab = tab;
+    const reqGen = ++loadGenRef.current;
     setDisabledMod(null);
     setReadyTab(null);
     try {
-      if (tab === 'memory') {
+      if (targetTab === 'memory') {
         const res = memQuery.trim()
           ? await client.call<{ memories: MemoryItem[] }>('memory.search', { query: memQuery.trim() })
           : await client.call<{ memories: MemoryItem[] }>('memory.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setMemories(res.memories ?? []);
         setReadyTab('memory');
-      } else if (tab === 'knowledge') {
+      } else if (targetTab === 'knowledge') {
         const res = await client.call<{ nodes: KnowledgeNode[] }>('knowledge.search', { query: '' });
+        if (reqGen !== loadGenRef.current) return;
         setNodes(res.nodes ?? []);
         setReadyTab('knowledge');
-      } else if (tab === 'skills') {
+      } else if (targetTab === 'skills') {
         await client.call('skills.discover', { rootDir: activeCwd || '.' });
+        if (reqGen !== loadGenRef.current) return;
         const res = await client.call<{ skills: SkillItem[] }>('skills.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setSkills(res.skills ?? []);
         setReadyTab('skills');
-      } else if (tab === 'templates') {
+      } else if (targetTab === 'templates') {
         const res = await client.call<{ templates: TemplateItem[] }>('templates.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setTemplates(res.templates ?? []);
         setReadyTab('templates');
-      } else if (tab === 'bookmarks') {
+      } else if (targetTab === 'bookmarks') {
         const res = await client.call<{ bookmarks: BookmarkItem[] }>('bookmarks.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setBookmarks(res.bookmarks ?? []);
         setReadyTab('bookmarks');
       }
     } catch (err) {
-      if (isRpcNotFound(err)) setDisabledMod(TAB_MODULE[tab]);
+      if (reqGen !== loadGenRef.current) return;
+      if (isRpcNotFound(err)) setDisabledMod(TAB_MODULE[targetTab]);
       else onNotify(errMsg(err), 'error');
     }
   };
 
   useEffect(() => {
     if (state.connection === 'connected') void loadActive();
-  }, [tab, state.connection, activeCwd]);
+    return () => {
+      loadGenRef.current += 1;
+    };
+  }, [tab, state.connection, activeCwd, client]);
 
   useEffect(() => {
     if (!renderModalTpl) return;

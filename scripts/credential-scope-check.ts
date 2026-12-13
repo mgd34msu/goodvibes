@@ -8,6 +8,111 @@ import { classifyCredentialScope, CREDENTIAL_SCOPE_DECLARATIONS } from '../packa
 const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-types', 'target', '.git']);
 const SECRET_RECEIVER_RE = /(?:secrets|secretStore|secretsStore)$/i;
 const CREDENTIAL_SCOPE_FILE = resolve('packages/policy/src/credential-scope.ts');
+const VALID_EXPLICIT_SCOPES: ReadonlySet<string> = new Set(['daemon-needed', 'surface-local']);
+
+export function unwrapReceiverExpression(expr: ts.Expression): ts.Expression {
+  let cur = expr;
+  while (
+    ts.isNonNullExpression(cur)
+    || ts.isParenthesizedExpression(cur)
+    || ts.isAsExpression(cur)
+    || ts.isSatisfiesExpression(cur)
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+export function bindingNameContains(name: ts.BindingName, target: string): boolean {
+  if (ts.isIdentifier(name)) return name.text === target;
+  if (ts.isObjectBindingPattern(name)) {
+    return name.elements.some((el) => bindingNameContains(el.name, target));
+  }
+  if (ts.isArrayBindingPattern(name)) {
+    return name.elements.some((el) => !ts.isOmittedExpression(el) && bindingNameContains(el.name, target));
+  }
+  return false;
+}
+
+export function resolveIntraFileConstString(identName: string, callNode: ts.Node): string | undefined {
+  let cur: ts.Node | undefined = callNode.parent;
+  while (cur) {
+    if (ts.isFunctionLike(cur)) {
+      if (cur.parameters.some((p) => bindingNameContains(p.name, identName))) {
+        return undefined;
+      }
+      if (ts.isFunctionExpression(cur) && cur.name?.text === identName) {
+        return undefined;
+      }
+    }
+    if (ts.isClassExpression(cur) && cur.name?.text === identName) {
+      return undefined;
+    }
+    if (ts.isCatchClause(cur) && cur.variableDeclaration && bindingNameContains(cur.variableDeclaration.name, identName)) {
+      return undefined;
+    }
+    if (
+      (ts.isForOfStatement(cur) || ts.isForInStatement(cur) || ts.isForStatement(cur))
+      && cur.initializer
+      && ts.isVariableDeclarationList(cur.initializer)
+      && cur.initializer.declarations.some((d) => bindingNameContains(d.name, identName))
+    ) {
+      return undefined;
+    }
+
+    let statements: ts.NodeArray<ts.Statement> | undefined;
+    if (ts.isBlock(cur) || ts.isSourceFile(cur) || ts.isModuleBlock(cur) || ts.isCaseClause(cur) || ts.isDefaultClause(cur)) {
+      statements = cur.statements;
+    }
+    if (statements) {
+      for (const stmt of statements) {
+        if (ts.isVariableStatement(stmt)) {
+          const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+          for (const decl of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name)) {
+              if (decl.name.text === identName) {
+                if (
+                  isConst
+                  && decl.initializer
+                  && (ts.isStringLiteral(decl.initializer) || ts.isNoSubstitutionTemplateLiteral(decl.initializer))
+                ) {
+                  return decl.initializer.text;
+                }
+                // Shadowed by a non-const or non-string-literal binding in this scope — do not resolve outward
+                return undefined;
+              }
+            } else if (bindingNameContains(decl.name, identName)) {
+              return undefined;
+            }
+          }
+          continue;
+        }
+        if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === identName) {
+          return undefined;
+        }
+        if (ts.isClassDeclaration(stmt) && stmt.name?.text === identName) {
+          return undefined;
+        }
+        if (ts.isEnumDeclaration(stmt) && stmt.name.text === identName) {
+          return undefined;
+        }
+        if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+          if (stmt.importClause.name?.text === identName) return undefined;
+          const nb = stmt.importClause.namedBindings;
+          if (nb) {
+            if (ts.isNamespaceImport(nb) && nb.name.text === identName) return undefined;
+            if (ts.isNamedImports(nb) && nb.elements.some((el) => el.name.text === identName)) return undefined;
+          }
+        }
+        if (ts.isImportEqualsDeclaration(stmt) && stmt.name.text === identName) {
+          return undefined;
+        }
+      }
+    }
+    cur = cur.parent;
+  }
+  return undefined;
+}
 
 function collectSourceTs(dir: string): string[] {
   const out: string[] = [];
@@ -30,6 +135,7 @@ function collectSourceTs(dir: string): string[] {
   return out;
 }
 
+if (import.meta.main) {
 const files = [
   ...collectSourceTs(resolve('packages')),
   ...collectSourceTs(resolve('modules')),
@@ -77,10 +183,10 @@ for (const file of files) {
     }
 
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'set') {
-      const receiverText = node.expression.expression.getText(sf);
+      const receiverText = unwrapReceiverExpression(node.expression.expression).getText(sf);
       if (SECRET_RECEIVER_RE.test(receiverText)) {
         const firstArg = node.arguments[0];
-        if (firstArg && ts.isStringLiteral(firstArg)) {
+        if (firstArg && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
           checkedWrites += 1;
           const key = firstArg.text;
           secretWritePrefixes.push(key);
@@ -95,6 +201,29 @@ for (const file of files) {
           if (!classifyCredentialScope(prefixKey)) {
             console.error(`CREDENTIAL SCOPE VIOLATION ${relative(process.cwd(), file)}: template secret key prefix "${prefixKey}..." is not declared in packages/policy/src/credential-scope.ts`);
             violations += 1;
+          }
+        } else {
+          checkedWrites += 1;
+          const resolvedConst = firstArg && ts.isIdentifier(firstArg)
+            ? resolveIntraFileConstString(firstArg.text, node)
+            : undefined;
+          if (resolvedConst !== undefined) {
+            secretWritePrefixes.push(resolvedConst);
+            if (!classifyCredentialScope(resolvedConst)) {
+              console.error(`CREDENTIAL SCOPE VIOLATION ${relative(process.cwd(), file)}: resolved const secret key "${resolvedConst}" is not declared in packages/policy/src/credential-scope.ts`);
+              violations += 1;
+            }
+          } else {
+            const thirdArg = node.arguments[2];
+            const explicitScope = thirdArg && (ts.isStringLiteral(thirdArg) || ts.isNoSubstitutionTemplateLiteral(thirdArg))
+              ? thirdArg.text
+              : undefined;
+            if (!explicitScope || !VALID_EXPLICIT_SCOPES.has(explicitScope)) {
+              console.error(
+                `CREDENTIAL SCOPE VIOLATION ${relative(process.cwd(), file)}: dynamic/computed secret key write "${node.getText(sf)}" must pass an explicit scope literal ('daemon-needed' | 'surface-local') as its 3rd argument`,
+              );
+              violations += 1;
+            }
           }
         }
       }
@@ -127,3 +256,4 @@ if (violations > 0) {
 console.log(
   `credential-scope:check OK (${CREDENTIAL_SCOPE_DECLARATIONS.length} declarations — 0 ghosts, ${providerKeys.size} built-in provider keys + ${checkedWrites} secret writes verified across ${files.length} files).`,
 );
+}

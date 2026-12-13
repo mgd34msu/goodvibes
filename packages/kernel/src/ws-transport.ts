@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, constants, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, constants, lstatSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
@@ -31,13 +31,23 @@ export function sweepStaleWebSocketOutboxes(baseTmpDir: string = tmpdir()): numb
   }
   for (const name of entries) {
     if (!name.startsWith(OUTBOX_DIR_PREFIX)) continue;
+    const full = join(baseTmpDir, name);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (!st.isDirectory()) continue;
     const rest = name.slice(OUTBOX_DIR_PREFIX.length);
     const dash = rest.indexOf('-');
     const pidStr = dash >= 0 ? rest.slice(0, dash) : rest;
-    const pid = Number.parseInt(pidStr, 10);
-    if (!Number.isInteger(pid) || pid === process.pid || isPidAlive(pid)) continue;
+    if (!/^\d+$/.test(pidStr)) continue;
+    const pid = Number(pidStr);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    if (isPidAlive(pid)) continue;
     try {
-      rmSync(join(baseTmpDir, name), { recursive: true, force: true });
+      rmSync(full, { recursive: true, force: true });
       removed += 1;
     } catch {
       // Best-effort cleanup
@@ -71,6 +81,8 @@ export function* encodeWebSocketMessage(text: string): Generator<string> {
   }
 }
 
+const MAX_WEBSOCKET_CHUNK_PARTS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS) + 16;
+
 /** One ordered connection owns one partial message assembler. Never share across reconnects. */
 export class WebSocketMessageAssembler {
   private id: string | undefined;
@@ -85,17 +97,24 @@ export class WebSocketMessageAssembler {
 
   accept(frame: unknown): unknown | undefined {
     if (!frame || typeof frame !== 'object' || (frame as { type?: unknown }).type !== 'chunk') {
+      if (this.id !== undefined) {
+        this.reset();
+        throw new Error('Unexpected non-chunk frame interleaved during WebSocket chunk stream');
+      }
       return frame;
     }
     const chunk = frame as Record<string, unknown>;
     if (
       typeof chunk['id'] !== 'string'
+      || chunk['id'].length === 0
       || !Number.isSafeInteger(chunk['index'])
       || typeof chunk['data'] !== 'string'
       || typeof chunk['final'] !== 'boolean'
       || (chunk['data'] as string).length > WEBSOCKET_CHUNK_CHARS
       || chunk['index'] !== this.parts.length
       || (this.id !== undefined && chunk['id'] !== this.id)
+      || (!chunk['final'] && (chunk['data'] as string).length === 0)
+      || this.parts.length >= MAX_WEBSOCKET_CHUNK_PARTS
     ) {
       this.reset();
       throw new Error('Invalid or out-of-order WebSocket chunk');
@@ -247,7 +266,11 @@ export class WebSocketOutbox {
     const offset = file.written;
     let written = 0;
     while (written < bytes.length) {
-      written += writeSync(file.fd, bytes, written, bytes.length - written, offset + written);
+      const n = writeSync(file.fd, bytes, written, bytes.length - written, offset + written);
+      if (n <= 0) {
+        throw new Error(`Short write to WebSocket outbox spill file "${file.path}": wrote ${written}/${bytes.length} bytes`);
+      }
+      written += n;
     }
     file.written += bytes.length;
     file.pending += 1;

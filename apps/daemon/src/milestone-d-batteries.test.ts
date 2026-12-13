@@ -165,6 +165,7 @@ describe('Milestone D — Full Platform Decision Registry, Wired Domain Batterie
 
       // Live System One domain RPCs (proving domain batteries are wired into live runtime paths!)
       const checkout = await client.call<{ evaluatedBy: string; approved: boolean }>('payments.verifyCheckout', {
+        sessionId: 's_browser_test',
         requestedStore: 'Amazon',
         domain: 'www.amazon.com',
         merchantName: 'Amazon.com',

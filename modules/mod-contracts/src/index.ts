@@ -2,13 +2,14 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
+import type { JudgmentPort, JsonValue } from '@goodvibes/judgment';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   bestOfNSelector,
   composedDeliverableReviewBattery,
   criticalDeliverableJudgeBattery,
   evidenceCitationBattery,
+  finalAnswerReviewBattery,
   groupJudgeBattery,
 } from './batteries.ts';
 import {
@@ -145,12 +146,19 @@ interface RawAttemptRow {
   created_at: number;
 }
 
+function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 function toStructuredCriteria(criteria: readonly string[], existing?: string | null): StructuredCriterion[] {
   if (existing) {
-    try {
-      const parsed = JSON.parse(existing) as StructuredCriterion[];
-      if (Array.isArray(parsed)) return parsed;
-    } catch { /* fall through */ }
+    const parsed = safeParseJson<unknown>(existing, null);
+    if (Array.isArray(parsed)) return parsed as StructuredCriterion[];
   }
   return criteria.map((text, idx) => ({
     id: `crit_${idx + 1}`,
@@ -162,7 +170,10 @@ function toStructuredCriteria(criteria: readonly string[], existing?: string | n
 }
 
 function rowToContract(r: RawContractRow): WorkContractRecord {
-  const criteria = JSON.parse(r.criteria_json) as string[];
+  const parsedCriteria = safeParseJson<unknown>(r.criteria_json, []);
+  const criteria = Array.isArray(parsedCriteria)
+    ? parsedCriteria.filter((x): x is string => typeof x === 'string')
+    : [];
   const structuredCriteria = toStructuredCriteria(criteria, r.criteria_structured_json);
   return {
     id: r.id,
@@ -203,7 +214,15 @@ function rowToAttempt(a: RawAttemptRow): ContractAttemptRecord {
   };
 }
 
+interface PendingSessionAttemptPatch {
+  readonly summary?: string | undefined;
+  readonly answer?: string | undefined;
+  readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
+}
+
 export class ContractEngine {
+  private readonly pendingSessionPatches = new Map<string, PendingSessionAttemptPatch>();
+
   constructor(private readonly db: Database) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_contracts (
@@ -336,7 +355,7 @@ export class ContractEngine {
         id, project_id, title, goal, criteria_json, criteria_structured_json,
         stakes, locked, fix_rounds, max_fix_rounds, status, created_at, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'running', ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'draft', ?, ?)
     `).run(
       id,
       input.projectId,
@@ -353,10 +372,15 @@ export class ContractEngine {
     return this.getContractDetail(id)!.contract;
   }
 
-  listContracts(limit = 100): WorkContractRecord[] {
+  listContracts(limit = 100, projectId?: string): WorkContractRecord[] {
     const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 100)));
+    if (projectId !== undefined) {
+      return this.db.query<RawContractRow, [string, number]>(
+        'SELECT * FROM mod_contracts WHERE project_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?',
+      ).all(projectId, clamped).map(rowToContract);
+    }
     return this.db.query<RawContractRow, [number]>(
-      'SELECT * FROM mod_contracts ORDER BY updated_at DESC LIMIT ?',
+      'SELECT * FROM mod_contracts ORDER BY updated_at DESC, rowid DESC LIMIT ?',
     ).all(clamped).map(rowToContract);
   }
 
@@ -366,24 +390,29 @@ export class ContractEngine {
     readonly attempts: ContractAttemptRecord[];
     readonly checks: ContractCheckReceipt[];
     readonly amendments: ContractAmendmentRecord[];
+    readonly proofs: ContractProofRecord[];
   } | null {
     const r = this.db.query<RawContractRow, [string]>('SELECT * FROM mod_contracts WHERE id = ?').get(contractId);
     if (!r) return null;
     const tasks = this.db.query<
       { id: string; contract_id: string; title: string; depends_on_json: string; status: string; session_id: string | null; evidence: string | null; updated_at: number },
       [string]
-    >('SELECT * FROM mod_contract_tasks WHERE contract_id = ? ORDER BY updated_at ASC LIMIT 200').all(contractId).map((t) => ({
-      id: t.id,
-      contractId: t.contract_id,
-      title: t.title,
-      dependsOn: JSON.parse(t.depends_on_json) as string[],
-      status: t.status as ContractTaskStatus,
-      ...(t.session_id !== null ? { sessionId: t.session_id } : {}),
-      ...(t.evidence !== null ? { evidence: t.evidence } : {}),
-      updatedAt: t.updated_at,
-    }));
+    >('SELECT * FROM mod_contract_tasks WHERE contract_id = ? ORDER BY updated_at ASC, rowid ASC LIMIT 200').all(contractId).map((t) => {
+      const depsRaw = safeParseJson<unknown>(t.depends_on_json, []);
+      const dependsOn = Array.isArray(depsRaw) ? depsRaw.filter((x): x is string => typeof x === 'string') : [];
+      return {
+        id: t.id,
+        contractId: t.contract_id,
+        title: t.title,
+        dependsOn,
+        status: t.status as ContractTaskStatus,
+        ...(t.session_id !== null ? { sessionId: t.session_id } : {}),
+        ...(t.evidence !== null ? { evidence: t.evidence } : {}),
+        updatedAt: t.updated_at,
+      };
+    });
     const attempts = this.db.query<RawAttemptRow, [string]>(
-      'SELECT * FROM mod_contract_attempts WHERE contract_id = ? ORDER BY created_at ASC LIMIT 50',
+      'SELECT * FROM mod_contract_attempts WHERE contract_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 50',
     ).all(contractId).map(rowToAttempt);
     return {
       contract: rowToContract(r),
@@ -391,11 +420,27 @@ export class ContractEngine {
       attempts,
       checks: this.listChecks(contractId),
       amendments: this.listAmendments(contractId),
+      proofs: this.listProofs(contractId),
     };
   }
 
+  updateCriteriaStatuses(contractId: string, status: 'met' | 'unmet'): boolean {
+    const detail = this.getContractDetail(contractId);
+    if (!detail || detail.contract.status === 'cancelled') return false;
+    const updated: StructuredCriterion[] = detail.contract.structuredCriteria.map((c) =>
+      c.disposition === 'judged' ? { ...c, status } : c,
+    );
+    return this.db.query('UPDATE mod_contracts SET criteria_structured_json = ?, updated_at = ? WHERE id = ?')
+      .run(JSON.stringify(updated), Date.now(), contractId).changes > 0;
+  }
+
   updateStatus(contractId: string, status: ContractStatus): boolean {
-    return this.db.query('UPDATE mod_contracts SET status = ?, updated_at = ? WHERE id = ?')
+    const existing = this.db.query<{ status: string }, [string]>(
+      'SELECT status FROM mod_contracts WHERE id = ?',
+    ).get(contractId);
+    if (!existing) return false;
+    if (existing.status === 'cancelled') return false;
+    return this.db.query("UPDATE mod_contracts SET status = ?, updated_at = ? WHERE id = ? AND status != 'cancelled'")
       .run(status, Date.now(), contractId).changes > 0;
   }
 
@@ -416,6 +461,9 @@ export class ContractEngine {
   }): ContractAmendmentRecord {
     const detail = this.getContractDetail(input.contractId);
     if (!detail) throw new Error(`Contract not found: ${input.contractId}`);
+    if (detail.contract.status === 'cancelled') {
+      throw new Error(`Contract "${input.contractId}" is cancelled and cannot be amended`);
+    }
     if (detail.contract.locked) {
       throw new Error(`Contract "${input.contractId}" is locked and cannot be amended`);
     }
@@ -429,8 +477,9 @@ export class ContractEngine {
         notes.push(`Dropped ${crit.id}: "${crit.text}"`);
         continue;
       }
-      const reworded = input.reword?.[crit.id];
-      if (reworded !== undefined) {
+      const hasReword = input.reword !== undefined && Object.prototype.hasOwnProperty.call(input.reword, crit.id);
+      const reworded = hasReword ? input.reword[crit.id] : undefined;
+      if (typeof reworded === 'string') {
         const clean = redactLocalText(reworded.trim());
         if (clean && clean !== crit.text) {
           notes.push(`Reworded ${crit.id}: "${crit.text}" -> "${clean}"`);
@@ -470,7 +519,9 @@ export class ContractEngine {
     this.db.transaction(() => {
       this.db.query(`
         UPDATE mod_contracts
-        SET criteria_json = ?, criteria_structured_json = ?, stakes = ?, fix_rounds = 0, updated_at = ?
+        SET criteria_json = ?, criteria_structured_json = ?, stakes = ?, fix_rounds = 0,
+            status = CASE WHEN status = 'failed' THEN 'running' ELSE status END,
+            updated_at = ?
         WHERE id = ?
       `).run(JSON.stringify(flatCriteria), JSON.stringify(after), newStakes, now, input.contractId);
       this.db.query(`
@@ -504,15 +555,20 @@ export class ContractEngine {
     return this.db.query<
       { id: string; contract_id: string; instruction: string; notes_json: string; before_criteria_json: string; after_criteria_json: string; created_at: number },
       [string, number]
-    >('SELECT * FROM mod_contract_amendments WHERE contract_id = ? ORDER BY created_at DESC LIMIT ?').all(contractId, limit).map((r) => ({
-      id: r.id,
-      contractId: r.contract_id,
-      instruction: r.instruction,
-      notes: JSON.parse(r.notes_json) as string[],
-      beforeCriteria: JSON.parse(r.before_criteria_json) as StructuredCriterion[],
-      afterCriteria: JSON.parse(r.after_criteria_json) as StructuredCriterion[],
-      createdAt: r.created_at,
-    }));
+    >('SELECT * FROM mod_contract_amendments WHERE contract_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(contractId, limit).map((r) => {
+      const notesRaw = safeParseJson<unknown>(r.notes_json, []);
+      const beforeRaw = safeParseJson<unknown>(r.before_criteria_json, []);
+      const afterRaw = safeParseJson<unknown>(r.after_criteria_json, []);
+      return {
+        id: r.id,
+        contractId: r.contract_id,
+        instruction: r.instruction,
+        notes: Array.isArray(notesRaw) ? notesRaw.filter((x): x is string => typeof x === 'string') : [],
+        beforeCriteria: Array.isArray(beforeRaw) ? (beforeRaw as StructuredCriterion[]) : [],
+        afterCriteria: Array.isArray(afterRaw) ? (afterRaw as StructuredCriterion[]) : [],
+        createdAt: r.created_at,
+      };
+    });
   }
 
   recordCheck(input: {
@@ -525,8 +581,18 @@ export class ContractEngine {
     readonly evidenceDigest?: string | undefined;
     readonly receipt: Record<string, unknown>;
   }): ContractCheckReceipt {
+    const contractRow = this.db.query<{ status: string }, [string]>(
+      'SELECT status FROM mod_contracts WHERE id = ?',
+    ).get(input.contractId);
+    if (!contractRow) {
+      throw new Error(`Contract not found: ${input.contractId}`);
+    }
+    if (contractRow.status === 'cancelled') {
+      throw new Error(`Contract "${input.contractId}" is cancelled and cannot record checks`);
+    }
     const id = `chk_${randomUUID().slice(0, 10)}`;
     const createdAt = Date.now();
+    const safeReceipt = redactValue(input.receipt, 'local') as Record<string, unknown>;
     this.db.query(`
       INSERT INTO mod_contract_checks (
         id, contract_id, scope, target_id, result, policy_json, decision_ids_json, evidence_digest, receipt_json, created_at
@@ -541,10 +607,10 @@ export class ContractEngine {
       JSON.stringify(input.policy),
       JSON.stringify(input.decisionIds),
       input.evidenceDigest ?? null,
-      JSON.stringify(input.receipt),
+      JSON.stringify(safeReceipt),
       createdAt,
     );
-    return { ...input, id, createdAt };
+    return { ...input, receipt: safeReceipt, id, createdAt };
   }
 
   listChecks(contractId: string, limit = 50): ContractCheckReceipt[] {
@@ -562,18 +628,58 @@ export class ContractEngine {
         created_at: number;
       },
       [string, number]
-    >('SELECT * FROM mod_contract_checks WHERE contract_id = ? ORDER BY created_at DESC LIMIT ?').all(contractId, limit).map((r) => ({
-      id: r.id,
-      contractId: r.contract_id,
-      scope: r.scope as ContractCheckReceipt['scope'],
-      targetId: r.target_id,
-      result: r.result as ContractCheckReceipt['result'],
-      policy: JSON.parse(r.policy_json) as AcceptancePolicySnapshot,
-      decisionIds: JSON.parse(r.decision_ids_json) as string[],
-      ...(r.evidence_digest ? { evidenceDigest: r.evidence_digest } : {}),
-      receipt: JSON.parse(r.receipt_json) as Record<string, unknown>,
-      createdAt: r.created_at,
-    }));
+    >('SELECT * FROM mod_contract_checks WHERE contract_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(contractId, limit).map((r) => {
+      const decisionRaw = safeParseJson<unknown>(r.decision_ids_json, []);
+      const receiptRaw = safeParseJson<unknown>(r.receipt_json, {});
+      return {
+        id: r.id,
+        contractId: r.contract_id,
+        scope: r.scope as ContractCheckReceipt['scope'],
+        targetId: r.target_id,
+        result: r.result as ContractCheckReceipt['result'],
+        policy: safeParseJson<AcceptancePolicySnapshot>(r.policy_json, createAcceptancePolicySnapshot('high')),
+        decisionIds: Array.isArray(decisionRaw) ? decisionRaw.filter((x): x is string => typeof x === 'string') : [],
+        ...(r.evidence_digest ? { evidenceDigest: r.evidence_digest } : {}),
+        receipt: receiptRaw && typeof receiptRaw === 'object' && !Array.isArray(receiptRaw)
+          ? (receiptRaw as Record<string, unknown>)
+          : {},
+        createdAt: r.created_at,
+      };
+    });
+  }
+
+  listProofs(contractId: string, limit = 50): ContractProofRecord[] {
+    const cap = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
+    return this.db.query<
+      {
+        id: string;
+        contract_id: string;
+        attempt_id: string | null;
+        workspace_root: string;
+        artifacts_json: string;
+        decision_ids_json: string;
+        verified: number;
+        failure_code: string | null;
+        created_at: number;
+      },
+      [string, number]
+    >('SELECT * FROM mod_contract_proofs WHERE contract_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(contractId, cap).map((r) => {
+      const artifactsRaw = safeParseJson<unknown>(r.artifacts_json, []);
+      const decisionRaw = safeParseJson<unknown>(r.decision_ids_json, []);
+      return {
+        id: r.id,
+        contractId: r.contract_id,
+        ...(r.attempt_id !== null ? { attemptId: r.attempt_id } : {}),
+        workspaceRoot: r.workspace_root,
+        proof: {
+          verified: r.verified === 1,
+          artifacts: Array.isArray(artifactsRaw) ? (artifactsRaw as WorkspaceArtifactProof['artifacts']) : [],
+          ...(r.failure_code !== null ? { failureCode: r.failure_code } : {}),
+        },
+        decisionIds: Array.isArray(decisionRaw) ? decisionRaw.filter((x): x is string => typeof x === 'string') : [],
+        createdAt: r.created_at,
+      };
+    });
   }
 
   needsRecheckForPolicy(contractId: string): boolean {
@@ -592,8 +698,11 @@ export class ContractEngine {
     readonly dependsOn?: readonly string[] | undefined;
     readonly sessionId?: string | undefined;
   }): ContractTaskRecord {
-    const exists = this.db.query<{ id: string }, [string]>('SELECT id FROM mod_contracts WHERE id = ?').get(input.contractId);
+    const exists = this.db.query<{ id: string; status: string }, [string]>('SELECT id, status FROM mod_contracts WHERE id = ?').get(input.contractId);
     if (!exists) throw new Error(`Contract not found: ${input.contractId}`);
+    if (exists.status === 'cancelled') {
+      throw new Error(`Contract "${input.contractId}" is cancelled and cannot add tasks`);
+    }
     const id = `tsk_${randomUUID().slice(0, 10)}`;
     const title = redactLocalText(input.title.trim());
     if (!title) throw new Error('Task title cannot be empty');
@@ -614,6 +723,10 @@ export class ContractEngine {
   }
 
   updateTask(input: { readonly taskId: string; readonly status: ContractTaskStatus; readonly evidence?: string | undefined }): boolean {
+    const row = this.db.query<{ contract_id: string; status: string }, [string]>(
+      'SELECT t.contract_id, c.status FROM mod_contract_tasks t JOIN mod_contracts c ON c.id = t.contract_id WHERE t.id = ?',
+    ).get(input.taskId);
+    if (!row || row.status === 'cancelled') return false;
     const safeEvidence = input.evidence !== undefined ? redactLocalText(input.evidence) : null;
     return this.db.query('UPDATE mod_contract_tasks SET status = ?, evidence = COALESCE(?, evidence), updated_at = ? WHERE id = ?')
       .run(input.status, safeEvidence, Date.now(), input.taskId).changes > 0;
@@ -632,8 +745,13 @@ export class ContractEngine {
     readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
     readonly score?: number | undefined;
   }): ContractAttemptRecord {
-    const exists = this.db.query<{ id: string }, [string]>('SELECT id FROM mod_contracts WHERE id = ?').get(input.contractId);
+    const exists = this.db.query<{ id: string; status: string }, [string]>(
+      'SELECT id, status FROM mod_contracts WHERE id = ?',
+    ).get(input.contractId);
     if (!exists) throw new Error(`Contract not found: ${input.contractId}`);
+    if (exists.status === 'cancelled') {
+      throw new Error(`Contract "${input.contractId}" is cancelled and cannot add attempts`);
+    }
     const id = `att_${randomUUID().slice(0, 10)}`;
     const label = redactLocalText(input.label.trim());
     const summary = redactLocalText(input.summary.trim());
@@ -664,12 +782,78 @@ export class ContractEngine {
       createdAt,
     );
     const row = this.db.query<RawAttemptRow, [string]>('SELECT * FROM mod_contract_attempts WHERE id = ?').get(id)!;
+    if (input.sessionId) {
+      const buffered = this.pendingSessionPatches.get(input.sessionId);
+      if (buffered) {
+        this.pendingSessionPatches.delete(input.sessionId);
+        this.updateAttemptBySession(input.sessionId, buffered);
+        const refreshed = this.db.query<RawAttemptRow, [string]>('SELECT * FROM mod_contract_attempts WHERE id = ?').get(id)!;
+        return rowToAttempt(refreshed);
+      }
+    }
     return rowToAttempt(row);
   }
 
-  updateAttemptBySession(sessionId: string, patch: { readonly summary?: string; readonly answer?: string; readonly verificationStatus?: 'pending' | 'passed' | 'failed' }): boolean {
-    const existing = this.db.query<{ id: string }, [string]>('SELECT id FROM mod_contract_attempts WHERE session_id = ?').get(sessionId);
-    if (!existing) return false;
+  bindAttemptSession(attemptId: string, sessionId: string, summary?: string): ContractAttemptRecord | undefined {
+    const existing = this.db.query<{ id: string; status: string }, [string]>(
+      'SELECT a.id, c.status FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id WHERE a.id = ?',
+    ).get(attemptId);
+    if (!existing || existing.status === 'cancelled') return undefined;
+    this.db.query(
+      'UPDATE mod_contract_attempts SET session_id = ?, summary = COALESCE(?, summary) WHERE id = ?',
+    ).run(sessionId, summary !== undefined ? redactLocalText(summary) : null, attemptId);
+    const buffered = this.pendingSessionPatches.get(sessionId);
+    if (buffered) {
+      this.pendingSessionPatches.delete(sessionId);
+      this.updateAttemptBySession(sessionId, buffered);
+    }
+    const row = this.db.query<RawAttemptRow, [string]>('SELECT * FROM mod_contract_attempts WHERE id = ?').get(attemptId);
+    return row ? rowToAttempt(row) : undefined;
+  }
+
+  updateAttempt(attemptId: string, patch: PendingSessionAttemptPatch): boolean {
+    const existing = this.db.query<{ id: string; status: string }, [string]>(
+      'SELECT a.id, c.status FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id WHERE a.id = ?',
+    ).get(attemptId);
+    if (!existing || existing.status === 'cancelled') return false;
+    return this.db.query(`
+      UPDATE mod_contract_attempts
+      SET summary = COALESCE(?, summary),
+          answer = COALESCE(?, answer),
+          verification_status = COALESCE(?, verification_status)
+      WHERE id = ?
+    `).run(
+      patch.summary !== undefined ? redactLocalText(patch.summary) : null,
+      patch.answer !== undefined ? redactLocalText(patch.answer) : null,
+      patch.verificationStatus ?? null,
+      attemptId,
+    ).changes > 0;
+  }
+
+  updateAttemptBySession(sessionId: string, patch: PendingSessionAttemptPatch): boolean {
+    const existing = this.db.query<{ id: string; status: string }, [string]>(
+      'SELECT a.id, c.status FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id WHERE a.session_id = ?',
+    ).get(sessionId);
+    if (!existing) {
+      // Buffer early post-turn completions arriving before contracts.run finishes binding sessionId
+      const prev = this.pendingSessionPatches.get(sessionId);
+      this.pendingSessionPatches.delete(sessionId);
+      this.pendingSessionPatches.set(sessionId, {
+        ...(prev?.summary !== undefined ? { summary: prev.summary } : {}),
+        ...(prev?.answer !== undefined ? { answer: prev.answer } : {}),
+        ...(prev?.verificationStatus !== undefined ? { verificationStatus: prev.verificationStatus } : {}),
+        ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+        ...(patch.answer !== undefined ? { answer: patch.answer } : {}),
+        ...(patch.verificationStatus !== undefined ? { verificationStatus: patch.verificationStatus } : {}),
+      });
+      while (this.pendingSessionPatches.size > 256) {
+        const oldest = this.pendingSessionPatches.keys().next().value;
+        if (oldest === undefined) break;
+        this.pendingSessionPatches.delete(oldest);
+      }
+      return false;
+    }
+    if (existing.status === 'cancelled') return false;
     this.db.query(`
       UPDATE mod_contract_attempts
       SET summary = COALESCE(?, summary),
@@ -687,10 +871,15 @@ export class ContractEngine {
 
   pickWinner(contractId: string, attemptId: string, decisionId?: string): boolean {
     return this.db.transaction(() => {
-      const target = this.db.query<{ id: string }, [string, string]>(
-        'SELECT id FROM mod_contract_attempts WHERE id = ? AND contract_id = ?',
+      const contractRow = this.db.query<{ status: string }, [string]>(
+        'SELECT status FROM mod_contracts WHERE id = ?',
+      ).get(contractId);
+      if (!contractRow || contractRow.status === 'cancelled') return false;
+      const target = this.db.query<{ id: string; verification_status: string | null }, [string, string]>(
+        'SELECT id, verification_status FROM mod_contract_attempts WHERE id = ? AND contract_id = ?',
       ).get(attemptId, contractId);
       if (!target) return false;
+      if (target.verification_status === 'failed') return false;
       this.db.query('UPDATE mod_contract_attempts SET winner = 0 WHERE contract_id = ?').run(contractId);
       this.db.query('UPDATE mod_contract_attempts SET winner = 1, decision_id = COALESCE(?, decision_id) WHERE id = ?')
         .run(decisionId ?? null, attemptId);
@@ -700,7 +889,7 @@ export class ContractEngine {
   }
 
   /**
-   * Host-side execution proof verification + bounded fix-round loop accounting.
+   * Host-side execution proof verification + atomic bounded fix-round loop accounting.
    */
   verifyExecutionProof(input: {
     readonly contractId: string;
@@ -716,8 +905,18 @@ export class ContractEngine {
     readonly maxFixRounds: number;
     readonly exhausted: boolean;
   } {
-    const detail = this.getContractDetail(input.contractId);
-    if (!detail) throw new Error(`Contract not found: ${input.contractId}`);
+    const initial = this.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
+      'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
+    ).get(input.contractId);
+    if (!initial) throw new Error(`Contract not found: ${input.contractId}`);
+    if (initial.status === 'cancelled') {
+      throw new Error(`Contract "${input.contractId}" is cancelled and cannot verify execution proof`);
+    }
+    const initMax = initial.max_fix_rounds ?? 3;
+    const initRounds = initial.fix_rounds ?? 0;
+    if (initRounds > initMax || (initRounds >= initMax && (initMax > 0 || initial.status === 'failed'))) {
+      throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${initRounds}/${initMax})`);
+    }
 
     let proof = verifyWorkspaceArtifacts(input.workspaceRoot, input.touchedPaths, input.expectedDigests);
     const decisionIds = [...new Set((input.decisionIds ?? []).filter(Boolean))];
@@ -728,7 +927,7 @@ export class ContractEngine {
             verified: false,
             artifacts: proof.artifacts,
             failureCode: 'unknown-decision-id',
-            reason: `Referenced judgment decisionId not found in local decision log: ${did}`,
+            reason: `Referenced judgment decisionId not found in local decision log: ${redactLocalText(did)}`,
           };
           break;
         }
@@ -737,43 +936,74 @@ export class ContractEngine {
 
     const id = `prf_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
-    let fixRounds = detail.contract.fixRounds;
-    if (!proof.verified) {
-      fixRounds += 1;
-      this.db.query('UPDATE mod_contracts SET fix_rounds = ?, updated_at = ? WHERE id = ?')
-        .run(fixRounds, now, input.contractId);
-    }
-    this.db.query(`
-      INSERT INTO mod_contract_proofs (
-        id, contract_id, attempt_id, workspace_root, artifacts_json, decision_ids_json, verified, failure_code, created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      input.contractId,
-      input.attemptId ?? null,
-      input.workspaceRoot,
-      JSON.stringify(proof.artifacts),
-      JSON.stringify(decisionIds),
-      proof.verified ? 1 : 0,
-      proof.failureCode ?? null,
-      now,
-    );
+    const safeWorkspaceRoot = redactLocalText(input.workspaceRoot);
+    const safeAttemptId = input.attemptId !== undefined ? redactLocalText(input.attemptId) : undefined;
+    const safeDecisionIds = decisionIds.map((d) => redactLocalText(d));
+    const committed = this.db.transaction(() => {
+      const current = this.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
+        'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
+      ).get(input.contractId);
+      if (!current) throw new Error(`Contract not found: ${input.contractId}`);
+      if (current.status === 'cancelled') {
+        throw new Error(`Contract "${input.contractId}" is cancelled and cannot verify execution proof`);
+      }
+      const maxFixRounds = current.max_fix_rounds ?? 3;
+      let fixRounds = current.fix_rounds ?? 0;
+      if (fixRounds > maxFixRounds || (fixRounds >= maxFixRounds && (maxFixRounds > 0 || current.status === 'failed'))) {
+        throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${fixRounds}/${maxFixRounds})`);
+      }
+
+      let exhausted = false;
+      if (!proof.verified) {
+        fixRounds += 1;
+        exhausted = fixRounds >= maxFixRounds;
+        if (exhausted) {
+          this.db.query("UPDATE mod_contracts SET fix_rounds = ?, status = 'failed', updated_at = ? WHERE id = ?")
+            .run(fixRounds, now, input.contractId);
+        } else {
+          this.db.query('UPDATE mod_contracts SET fix_rounds = ?, updated_at = ? WHERE id = ?')
+            .run(fixRounds, now, input.contractId);
+        }
+      }
+
+      this.db.query(`
+        INSERT INTO mod_contract_proofs (
+          id, contract_id, attempt_id, workspace_root, artifacts_json, decision_ids_json, verified, failure_code, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        input.contractId,
+        safeAttemptId ?? null,
+        safeWorkspaceRoot,
+        JSON.stringify(proof.artifacts),
+        JSON.stringify(safeDecisionIds),
+        proof.verified ? 1 : 0,
+        proof.failureCode ?? null,
+        now,
+      );
+
+      return { fixRounds, maxFixRounds, exhausted };
+    }).immediate();
 
     return {
       record: {
         id,
         contractId: input.contractId,
-        ...(input.attemptId ? { attemptId: input.attemptId } : {}),
-        workspaceRoot: input.workspaceRoot,
+        ...(safeAttemptId ? { attemptId: safeAttemptId } : {}),
+        workspaceRoot: safeWorkspaceRoot,
         proof,
-        decisionIds,
+        decisionIds: safeDecisionIds,
         createdAt: now,
       },
-      fixRounds,
-      maxFixRounds: detail.contract.maxFixRounds,
-      exhausted: !proof.verified && fixRounds >= detail.contract.maxFixRounds,
+      fixRounds: committed.fixRounds,
+      maxFixRounds: committed.maxFixRounds,
+      exhausted: committed.exhausted,
     };
+  }
+
+  dispose(): void {
+    this.pendingSessionPatches.clear();
   }
 }
 
@@ -791,10 +1021,15 @@ export function createContractsModule(
     readonly launchAttempt?: ContractRunLauncherFn | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly hasDecisionId?: ((id: string) => boolean) | undefined;
+    readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+    readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
     readonly onReady?: ((engine: ContractEngine | null) => void) | undefined;
   },
 ): GoodVibesModule {
   let engine: ContractEngine | null = null;
+  let disposed = false;
+  let generation = 0;
+  let disposeController: AbortController | null = null;
   const getEngine = (): ContractEngine => {
     if (!engine) engine = new ContractEngine(db);
     return engine;
@@ -814,6 +1049,7 @@ export function createContractsModule(
         'contracts.run',
         'contracts.amend',
         'contracts.checks.list',
+        'contracts.proofs.list',
         'contracts.tasks.add',
         'contracts.tasks.update',
         'contracts.attempts.add',
@@ -826,8 +1062,43 @@ export function createContractsModule(
       ],
     },
     setup(ctx) {
-      const eng = getEngine();
-      options?.onReady?.(eng);
+      disposed = false;
+      generation += 1;
+      const gen = generation;
+      disposeController?.abort(new Error('Contracts module re-initialized'));
+      const activeDisposeController = new AbortController();
+      disposeController = activeDisposeController;
+      const activeEngine = getEngine();
+      const assertActive = (): ContractEngine => {
+        if (disposed || gen !== generation) {
+          throw new Error('Contracts module disposed');
+        }
+        return activeEngine;
+      };
+      const createLinkedController = (timeoutMs: number, timeoutMessage: string): {
+        readonly controller: AbortController;
+        readonly cleanup: () => void;
+      } => {
+        const controller = new AbortController();
+        const onDisposeAbort = (): void => {
+          controller.abort(activeDisposeController.signal.reason ?? new Error('Contracts module disposed'));
+        };
+        if (activeDisposeController.signal.aborted) {
+          onDisposeAbort();
+        } else {
+          activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
+        }
+        const timer = setTimeout(() => controller.abort(new Error(timeoutMessage)), timeoutMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+        return {
+          controller,
+          cleanup: () => {
+            clearTimeout(timer);
+            activeDisposeController.signal.removeEventListener('abort', onDisposeAbort);
+          },
+        };
+      };
+      options?.onReady?.(activeEngine);
 
       ctx.registerRpc({
         method: 'contracts.create',
@@ -842,14 +1113,14 @@ export function createContractsModule(
           locked: z.boolean().optional(),
           maxFixRounds: z.number().int().min(0).max(10).optional(),
         }),
-        handler: async (p) => getEngine().createContract(p),
+        handler: async (p) => assertActive().createContract(p),
       });
       ctx.registerRpc({
         method: 'contracts.list',
         riskClass: 'read',
         description: 'List work contracts',
         inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
-        handler: async (p) => ({ contracts: getEngine().listContracts(p?.limit ?? 100) }),
+        handler: async (p) => ({ contracts: assertActive().listContracts(p?.limit ?? 100) }),
       });
       ctx.registerRpc({
         method: 'contracts.detail',
@@ -857,7 +1128,7 @@ export function createContractsModule(
         description: 'Get contract details including DAG tasks, Best-of-N attempts, check receipts, and amendments',
         inputSchema: z.object({ contractId: z.string().min(1) }),
         handler: async (p) => {
-          const d = getEngine().getContractDetail(p.contractId);
+          const d = assertActive().getContractDetail(p.contractId);
           if (!d) throw new Error(`Contract not found: ${p.contractId}`);
           return d;
         },
@@ -867,7 +1138,7 @@ export function createContractsModule(
         riskClass: 'write',
         description: 'Update work contract status',
         inputSchema: z.object({ contractId: z.string().min(1), status: z.enum(['draft', 'running', 'verifying', 'completed', 'failed', 'cancelled']) }),
-        handler: async (p) => ({ updated: getEngine().updateStatus(p.contractId, p.status) }),
+        handler: async (p) => ({ updated: assertActive().updateStatus(p.contractId, p.status) }),
       });
       ctx.registerRpc({
         method: 'contracts.amend',
@@ -881,16 +1152,28 @@ export function createContractsModule(
           reword: z.record(z.string()).optional(),
           stakes: z.enum(['high', 'critical']).optional(),
         }),
-        handler: async (p) => getEngine().amendContract(p),
+        handler: async (p) => assertActive().amendContract(p),
       });
       ctx.registerRpc({
         method: 'contracts.checks.list',
         riskClass: 'read',
         description: 'List verification check receipts and policy-drift recheck status for a contract',
         inputSchema: z.object({ contractId: z.string().min(1), limit: z.number().int().min(1).max(100).optional() }),
+        handler: async (p) => {
+          const eng = assertActive();
+          return {
+            checks: eng.listChecks(p.contractId, p.limit ?? 50),
+            needsRecheckForPolicy: eng.needsRecheckForPolicy(p.contractId),
+          };
+        },
+      });
+      ctx.registerRpc({
+        method: 'contracts.proofs.list',
+        riskClass: 'read',
+        description: 'List persisted host-side execution proof attestations for a contract',
+        inputSchema: z.object({ contractId: z.string().min(1), limit: z.number().int().min(1).max(200).optional() }),
         handler: async (p) => ({
-          checks: getEngine().listChecks(p.contractId, p.limit ?? 50),
-          needsRecheckForPolicy: getEngine().needsRecheckForPolicy(p.contractId),
+          proofs: assertActive().listProofs(p.contractId, p.limit ?? 50),
         }),
       });
       ctx.registerRpc({
@@ -903,7 +1186,7 @@ export function createContractsModule(
           dependsOn: z.array(z.string()).optional(),
           sessionId: z.string().optional(),
         }),
-        handler: async (p) => getEngine().addTask(p),
+        handler: async (p) => assertActive().addTask(p),
       });
       ctx.registerRpc({
         method: 'contracts.tasks.update',
@@ -914,7 +1197,7 @@ export function createContractsModule(
           status: z.enum(['pending', 'running', 'completed', 'failed', 'skipped']),
           evidence: z.string().optional(),
         }),
-        handler: async (p) => ({ updated: getEngine().updateTask(p) }),
+        handler: async (p) => ({ updated: assertActive().updateTask(p) }),
       });
       ctx.registerRpc({
         method: 'contracts.attempts.add',
@@ -933,14 +1216,14 @@ export function createContractsModule(
           verificationStatus: z.enum(['pending', 'passed', 'failed']).optional(),
           score: z.number().optional(),
         }),
-        handler: async (p) => getEngine().addAttempt(p),
+        handler: async (p) => assertActive().addAttempt(p),
       });
       ctx.registerRpc({
         method: 'contracts.attempts.pickWinner',
         riskClass: 'write',
         description: 'Select the winning Best-of-N attempt and complete the contract',
         inputSchema: z.object({ contractId: z.string().min(1), attemptId: z.string().min(1) }),
-        handler: async (p) => ({ ok: getEngine().pickWinner(p.contractId, p.attemptId) }),
+        handler: async (p) => ({ ok: assertActive().pickWinner(p.contractId, p.attemptId) }),
       });
       ctx.registerRpc({
         method: 'contracts.run',
@@ -955,10 +1238,14 @@ export function createContractsModule(
           })).min(1).max(4).optional(),
         }),
         handler: async (p) => {
-          const detail = getEngine().getContractDetail(p.contractId);
+          const eng = assertActive();
+          const detail = eng.getContractDetail(p.contractId);
           if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
+          if (detail.contract.status === 'cancelled') {
+            throw new Error(`Contract "${p.contractId}" is cancelled and cannot be run`);
+          }
           if (!options?.launchAttempt) throw new Error('Contract run launcher is not wired');
-          getEngine().updateStatus(p.contractId, 'running');
+          eng.updateStatus(p.contractId, 'running');
           const candidates = p.candidates ?? [{ label: 'Attempt 1', driverId: 'native' }];
           const criteriaBlock = detail.contract.criteria.length > 0
             ? `\nAcceptance criteria:\n${detail.contract.criteria.map((c) => `- ${c}`).join('\n')}`
@@ -969,22 +1256,41 @@ export function createContractsModule(
           const prompt = `Work Contract: ${detail.contract.title}\nGoal: ${detail.contract.goal}${criteriaBlock}${tasksBlock}\n\nExecute this contract thoroughly and summarize verifiable results.`;
           const launched: Array<{ attemptId: string; sessionId: string; label: string }> = [];
           for (const cand of candidates) {
-            const spawned = await options.launchAttempt({
-              projectId: detail.contract.projectId,
-              title: `${detail.contract.title} — ${cand.label}`,
-              prompt,
-              driverId: cand.driverId,
-              model: cand.model,
-            });
-            const att = getEngine().addAttempt({
+            if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+            const freshStatus = eng.getContractDetail(p.contractId)?.contract.status;
+            if (freshStatus === 'cancelled') {
+              throw new Error(`Contract "${p.contractId}" was cancelled while launching attempts`);
+            }
+            const preAttempt = eng.addAttempt({
               contractId: p.contractId,
               label: cand.label,
               driverId: cand.driverId ?? 'native',
               model: cand.model,
-              sessionId: spawned.sessionId,
-              summary: `Running in session ${spawned.sessionId}`,
+              summary: 'Launching attempt session...',
             });
-            launched.push({ attemptId: att.id, sessionId: spawned.sessionId, label: cand.label });
+            try {
+              const spawned = await options.launchAttempt({
+                projectId: detail.contract.projectId,
+                title: `${detail.contract.title} — ${cand.label}`,
+                prompt,
+                driverId: cand.driverId,
+                model: cand.model,
+              });
+              if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+              const bound = eng.bindAttemptSession(preAttempt.id, spawned.sessionId, `Running in session ${spawned.sessionId}`);
+              if (!bound) {
+                throw new Error(`Contract "${p.contractId}" was cancelled while launching attempts`);
+              }
+              launched.push({ attemptId: preAttempt.id, sessionId: spawned.sessionId, label: cand.label });
+            } catch (err) {
+              if (!disposed && gen === generation) {
+                eng.updateAttempt(preAttempt.id, {
+                  summary: `Launch failed: ${err instanceof Error ? err.message : String(err)}`,
+                  verificationStatus: 'failed',
+                });
+              }
+              throw err;
+            }
           }
           return { ok: true, contractId: p.contractId, launched };
         },
@@ -999,18 +1305,28 @@ export function createContractsModule(
           autoPick: z.boolean().optional(),
         }),
         handler: async (p) => {
-          const detail = getEngine().getContractDetail(p.contractId);
+          const eng = assertActive();
+          const detail = eng.getContractDetail(p.contractId);
           if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
-          const pool = p.attemptIds && p.attemptIds.length > 0
+          if (detail.contract.status === 'cancelled') {
+            throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+          }
+          const requested = p.attemptIds && p.attemptIds.length > 0
             ? detail.attempts.filter((a) => p.attemptIds!.includes(a.id))
             : detail.attempts;
-          if (pool.length === 0) throw new Error('No candidate attempts available to judge');
+          // Only verified passing attempts are eligible Best-of-N candidates (main best-of-n.ts invariant)
+          const pool = requested.filter((a) => a.verificationStatus === 'passed');
+          if (pool.length === 0) {
+            throw new Error('No verified passing attempts available to judge');
+          }
 
-          const policy = createAcceptancePolicySnapshot(detail.contract.stakes);
+          const criteriaSnapshot = JSON.stringify(detail.contract.criteria);
+          const stakesSnapshot = detail.contract.stakes;
+          const policy = createAcceptancePolicySnapshot(stakesSnapshot);
           const { candidates, omittedByAttempt } = packSelectionCandidates(pool);
           const port = options?.judgmentPort?.();
           if (!port) {
-            const receipt = getEngine().recordCheck({
+            const receipt = eng.recordCheck({
               contractId: p.contractId,
               scope: 'best-of-n',
               targetId: p.contractId,
@@ -1029,39 +1345,56 @@ export function createContractsModule(
             };
           }
 
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(new Error('Best-of-N selector timed out')), 20_000);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          const { controller, cleanup } = createLinkedController(20_000, 'Best-of-N selector timed out');
           try {
             const selection = await bestOfNSelector.select(
               port,
               {
-                title: detail.contract.title,
-                goal: detail.contract.goal,
-                acceptanceCriteria: [...detail.contract.criteria],
+                title: redactLocalText(detail.contract.title),
+                goal: redactLocalText(detail.contract.goal),
+                acceptanceCriteria: detail.contract.criteria.map((c) => redactLocalText(c)),
               },
               candidates,
               { site: 'mod-contracts.best-of-n', signal: controller.signal },
             );
+            if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+            const freshDetail = eng.getContractDetail(p.contractId);
+            if (!freshDetail || freshDetail.contract.status === 'cancelled') {
+              selection.recordAction('best-of-n:cancelled');
+              throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+            }
+            if (
+              JSON.stringify(freshDetail.contract.criteria) !== criteriaSnapshot
+              || freshDetail.contract.stakes !== stakesSnapshot
+            ) {
+              selection.recordAction('judge:stale-amended');
+              throw new Error(`Contract "${p.contractId}" was amended while judgment was in flight; re-run judgment against current criteria`);
+            }
+            const autoPickRequested = p.autoPick !== false;
             const autoPicked = Boolean(
               selection.outcome === 'act'
               && selection.chosen
-              && p.autoPick !== false
-              && getEngine().pickWinner(p.contractId, selection.chosen, selection.decisionId),
+              && autoPickRequested
+              && eng.pickWinner(p.contractId, selection.chosen, selection.decisionId),
             );
+            const checkResult: 'pass' | 'escalate' =
+              selection.outcome === 'act' && selection.chosen && (!autoPickRequested || autoPicked)
+                ? 'pass'
+                : 'escalate';
             selection.recordAction(autoPicked ? `best-of-n:picked:${selection.chosen}` : 'best-of-n:attempts-undecided');
             const decisionIds = selection.decisionId ? [selection.decisionId] : [];
-            const check = getEngine().recordCheck({
+            const check = eng.recordCheck({
               contractId: p.contractId,
               scope: 'best-of-n',
               targetId: selection.chosen ?? p.contractId,
-              result: selection.outcome === 'act' && selection.chosen ? 'pass' : 'escalate',
+              result: checkResult,
               policy,
               decisionIds,
               receipt: {
                 evaluatedBy: 'system-one',
                 chosen: selection.chosen ?? null,
                 outcome: selection.outcome,
+                autoPicked,
                 omittedByAttempt,
               },
             });
@@ -1075,13 +1408,13 @@ export function createContractsModule(
               checkId: check.id,
             };
           } finally {
-            clearTimeout(timer);
+            cleanup();
           }
         },
       });
       ctx.registerRpc({
         method: 'contracts.judgeGroup',
-        riskClass: 'read',
+        riskClass: 'write',
         description: 'Compare two attempts or task-group deliverables via System One groupJudgeBattery',
         inputSchema: z.object({
           contractId: z.string().min(1).optional(),
@@ -1090,22 +1423,82 @@ export function createContractsModule(
           attemptB: z.record(z.unknown()),
         }),
         handler: async (p) => {
+          const eng = assertActive();
+          let detail = null;
+          if (p.contractId) {
+            detail = eng.getContractDetail(p.contractId);
+            if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
+            if (detail.contract.status === 'cancelled') {
+              throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+            }
+          }
           const port = options?.judgmentPort?.();
           if (!port) {
-            return { evaluatedBy: 'classic', winner: 'tie', reason: 'No System One port configured' };
+            let checkId: string | undefined;
+            if (p.contractId && detail) {
+              const check = eng.recordCheck({
+                contractId: p.contractId,
+                scope: 'group',
+                targetId: p.contractId,
+                result: 'escalate',
+                policy: createAcceptancePolicySnapshot(detail.contract.stakes),
+                decisionIds: [],
+                receipt: { evaluatedBy: 'classic', winner: 'tie', reason: 'No System One port configured' },
+              });
+              checkId = check.id;
+            }
+            return {
+              evaluatedBy: 'classic',
+              winner: 'tie',
+              reason: 'No System One port configured',
+              ...(checkId ? { checkId } : {}),
+            };
           }
-          const run = await groupJudgeBattery.run(
-            port,
-            {
-              criteria: redactLocalText(p.criteria),
-              attemptA: JSON.parse(redactLocalText(JSON.stringify(p.attemptA))),
-              attemptB: JSON.parse(redactLocalText(JSON.stringify(p.attemptB))),
-            },
-            { site: 'mod-contracts.judge-group' },
-          );
-          const winner = run.readings.winner.choice;
-          run.recordAction(`group-judge:${winner}`);
-          return { evaluatedBy: 'system-one', winner, outcome: run.readings.winner.outcome, readings: run.readings };
+          const { controller, cleanup } = createLinkedController(15_000, 'Group judge timed out');
+          try {
+            const run = await groupJudgeBattery.run(
+              port,
+              {
+                criteria: redactLocalText(p.criteria),
+                attemptA: redactValue(p.attemptA, 'local') as JsonValue,
+                attemptB: redactValue(p.attemptB, 'local') as JsonValue,
+              },
+              { site: 'mod-contracts.judge-group', signal: controller.signal },
+            );
+            if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+            const winner = run.readings.winner.choice;
+            const outcome = run.readings.winner.outcome;
+            run.recordAction(`group-judge:${winner}`);
+            let checkId: string | undefined;
+            if (p.contractId && detail) {
+              const fresh = eng.getContractDetail(p.contractId);
+              if (!fresh || fresh.contract.status === 'cancelled') {
+                throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+              }
+              const decisionIds = run.result.decisionId ? [run.result.decisionId] : [];
+              const checkResult: 'pass' | 'escalate' =
+                outcome === 'act' && (winner === 'a' || winner === 'b') ? 'pass' : 'escalate';
+              const check = eng.recordCheck({
+                contractId: p.contractId,
+                scope: 'group',
+                targetId: p.contractId,
+                result: checkResult,
+                policy: createAcceptancePolicySnapshot(fresh.contract.stakes),
+                decisionIds,
+                receipt: { evaluatedBy: 'system-one', winner, outcome },
+              });
+              checkId = check.id;
+            }
+            return {
+              evaluatedBy: 'system-one',
+              winner,
+              outcome,
+              readings: run.readings,
+              ...(checkId ? { checkId } : {}),
+            };
+          } finally {
+            cleanup();
+          }
         },
       });
       ctx.registerRpc({
@@ -1122,6 +1515,14 @@ export function createContractsModule(
           })).min(1).max(20),
         }),
         handler: async (p) => {
+          const eng = assertActive();
+          if (p.contractId) {
+            const initialDetail = eng.getContractDetail(p.contractId);
+            if (!initialDetail) throw new Error(`Contract not found: ${p.contractId}`);
+            if (initialDetail.contract.status === 'cancelled') {
+              throw new Error(`Contract "${p.contractId}" is cancelled and cannot verify citations`);
+            }
+          }
           const port = options?.judgmentPort?.();
           const decisionIds: string[] = [];
           const results: Array<{
@@ -1130,48 +1531,74 @@ export function createContractsModule(
             readonly supported: boolean;
             readonly evaluatedBy: 'system-one' | 'classic';
           }> = [];
-          for (const item of p.citations) {
-            const excerpt = excerptCitedLines(redactLocalText(item.evidenceContent), {
-              startLine: item.startLine,
-              endLine: item.endLine,
-              contextLines: 1,
-            });
-            if (!port) {
-              const claimTokens = item.claim.toLowerCase().split(/[^a-z0-9_]+/).filter((t) => t.length >= 4);
-              const lowerEx = excerpt.toLowerCase();
-              const hits = claimTokens.filter((t) => lowerEx.includes(t)).length;
-              results.push({
-                claim: item.claim,
-                excerpt,
-                supported: claimTokens.length > 0 && hits >= Math.ceil(claimTokens.length * 0.4),
-                evaluatedBy: 'classic',
+          let hasDecisiveCitationFailure = false;
+          const { controller, cleanup } = createLinkedController(20_000, 'Citation verification timed out');
+          try {
+            for (const item of p.citations) {
+              if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+              const excerpt = excerptCitedLines(redactLocalText(item.evidenceContent), {
+                startLine: item.startLine,
+                endLine: item.endLine,
+                contextLines: 1,
               });
-              continue;
+              if (!port) {
+                const claimTokens = item.claim.toLowerCase().split(/[^a-z0-9_]+/).filter((t) => t.length >= 4);
+                const lowerEx = excerpt.toLowerCase();
+                const hits = claimTokens.filter((t) => lowerEx.includes(t)).length;
+                const supported = claimTokens.length > 0 && hits >= Math.ceil(claimTokens.length * 0.4);
+                if (!supported) hasDecisiveCitationFailure = true;
+                results.push({
+                  claim: item.claim,
+                  excerpt,
+                  supported,
+                  evaluatedBy: 'classic',
+                });
+                continue;
+              }
+              const run = await evidenceCitationBattery.run(
+                port,
+                { claim: redactLocalText(item.claim), evidenceExcerpt: excerpt },
+                { site: 'mod-contracts.verify-citations', signal: controller.signal },
+              );
+              if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+              if (run.result.decisionId) decisionIds.push(run.result.decisionId);
+              const supported = run.readings.supported.outcome === 'act' && run.readings.supported.verdict === 'yes';
+              const decisivelyUnsupported =
+                run.readings.supported.outcome === 'act' && run.readings.supported.verdict === 'no';
+              if (decisivelyUnsupported) hasDecisiveCitationFailure = true;
+              run.recordAction(
+                supported
+                  ? 'citation:supported'
+                  : decisivelyUnsupported
+                    ? 'citation:unsupported'
+                    : 'citation:needs-review',
+              );
+              results.push({ claim: item.claim, excerpt, supported, evaluatedBy: 'system-one' });
             }
-            const run = await evidenceCitationBattery.run(
-              port,
-              { claim: redactLocalText(item.claim), evidenceExcerpt: excerpt },
-              { site: 'mod-contracts.verify-citations' },
-            );
-            if (run.result.decisionId) decisionIds.push(run.result.decisionId);
-            const supported = run.readings.supported.outcome === 'act' && run.readings.supported.verdict === 'yes';
-            run.recordAction(supported ? 'citation:supported' : 'citation:unsupported');
-            results.push({ claim: item.claim, excerpt, supported, evaluatedBy: 'system-one' });
+          } finally {
+            cleanup();
           }
+          if (disposed || gen !== generation) throw new Error('Contracts module disposed');
           const allSupported = results.every((r) => r.supported);
+          const citationCheckResult: 'pass' | 'fail' | 'escalate' = allSupported
+            ? 'pass'
+            : hasDecisiveCitationFailure
+              ? 'fail'
+              : 'escalate';
           if (p.contractId) {
-            const detail = getEngine().getContractDetail(p.contractId);
-            if (detail) {
-              getEngine().recordCheck({
-                contractId: p.contractId,
-                scope: 'citation',
-                targetId: p.contractId,
-                result: allSupported ? 'pass' : 'fail',
-                policy: createAcceptancePolicySnapshot(detail.contract.stakes),
-                decisionIds,
-                receipt: { total: results.length, supportedCount: results.filter((r) => r.supported).length },
-              });
+            const detail = eng.getContractDetail(p.contractId);
+            if (!detail || detail.contract.status === 'cancelled') {
+              throw new Error(`Contract "${p.contractId}" is cancelled and cannot verify citations`);
             }
+            eng.recordCheck({
+              contractId: p.contractId,
+              scope: 'citation',
+              targetId: p.contractId,
+              result: citationCheckResult,
+              policy: createAcceptancePolicySnapshot(detail.contract.stakes),
+              decisionIds,
+              receipt: { total: results.length, supportedCount: results.filter((r) => r.supported).length, checkResult: citationCheckResult },
+            });
           }
           return { allSupported, results, decisionIds };
         },
@@ -1184,12 +1611,12 @@ export function createContractsModule(
           contractId: z.string().min(1),
           attemptId: z.string().optional(),
           workspaceRoot: z.string().min(1),
-          touchedPaths: z.array(z.string().min(1)).max(200),
+          touchedPaths: z.array(z.string().min(1)).min(1).max(200),
           expectedDigests: z.record(z.string()).optional(),
           decisionIds: z.array(z.string()).optional(),
         }),
         handler: async (p) =>
-          getEngine().verifyExecutionProof({
+          assertActive().verifyExecutionProof({
             ...p,
             hasDecisionId: options?.hasDecisionId,
           }),
@@ -1201,74 +1628,128 @@ export function createContractsModule(
         inputSchema: z.object({
           contractId: z.string().min(1).optional(),
           stakes: z.enum(['high', 'critical']).optional(),
-          acceptanceCriteria: z.array(z.string().min(1)).min(1),
+          acceptanceCriteria: z.array(z.string().min(1)).min(1).optional(),
           summary: z.string().min(1),
           evidence: z.string().min(1),
           observedToolResults: z.array(z.string()).optional(),
           finalAnswer: z.string().optional(),
         }),
         handler: async (p) => {
-          const detail = p.contractId ? getEngine().getContractDetail(p.contractId) : null;
-          const stakes: ContractStakes = p.stakes ?? detail?.contract.stakes ?? 'high';
+          const eng = assertActive();
+          let detail = null;
+          if (p.contractId) {
+            detail = eng.getContractDetail(p.contractId);
+            if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
+            if (detail.contract.status === 'cancelled') {
+              throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+            }
+          }
+          const criteriaSnapshot = detail ? JSON.stringify(detail.contract.criteria) : undefined;
+          const stakesSnapshot = detail ? detail.contract.stakes : undefined;
+          // When bound to a contract, ALWAYS evaluate against the persisted contract criteria (never caller-forged criteria)
+          const rawCriteria = detail
+            ? detail.contract.criteria
+            : (p.acceptanceCriteria ?? []);
+          if (rawCriteria.length === 0) {
+            throw new Error('At least one acceptance criterion is required to judge a deliverable');
+          }
+          const stakes: ContractStakes = detail ? detail.contract.stakes : (p.stakes ?? 'high');
           const policy = createAcceptancePolicySnapshot(stakes);
           const evidenceDigest = createHash('sha256').update(p.evidence).digest('hex').slice(0, 16);
           const port = options?.judgmentPort?.();
           if (!port) {
             return { evaluatedBy: 'classic', stakes, policy, satisfied: false, reason: 'No System One port configured; owner review required.' };
           }
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(new Error('Deliverable judge timed out')), 15_000);
-          (timer as unknown as { unref?: () => void }).unref?.();
+          const { controller, cleanup } = createLinkedController(15_000, 'Deliverable judge timed out');
           try {
-            const safeCriteria = p.acceptanceCriteria;
+            const safeCriteria = rawCriteria.map((c) => redactLocalText(c));
             const safeSummary = redactLocalText(p.summary);
             const safeEvidence = redactLocalText(p.evidence);
             const safeTools = (p.observedToolResults ?? [p.evidence]).map((s) => redactLocalText(s));
             const safeFinal = redactLocalText(p.finalAnswer ?? p.summary);
 
             if (stakes === 'critical') {
-              const [critRun, fusedRun] = await Promise.all([
+              const [critRun, finalRun] = await Promise.all([
                 criticalDeliverableJudgeBattery.run(
                   port,
                   { acceptanceCriteria: safeCriteria, summary: safeSummary, evidence: safeEvidence },
                   { site: 'mod-contracts.judge-deliverable.critical', signal: controller.signal },
                 ),
-                composedDeliverableReviewBattery.run(
+                finalAnswerReviewBattery.run(
                   port,
                   {
-                    acceptanceCriteria: safeCriteria,
-                    summary: safeSummary,
-                    evidence: safeEvidence,
                     observedToolResults: safeTools,
                     finalAnswer: safeFinal,
                   },
-                  { site: 'mod-contracts.judge-deliverable', signal: controller.signal },
+                  { site: 'mod-contracts.judge-deliverable.final-answer', signal: controller.signal },
                 ),
               ]);
-              const decisionIds = [critRun.result.decisionId, fusedRun.result.decisionId].filter((d): d is string => Boolean(d));
+              if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+              const decisionIds = [critRun.result.decisionId, finalRun.result.decisionId].filter((d): d is string => Boolean(d));
               const satisfied =
                 critRun.readings.satisfied.outcome === 'act'
                 && critRun.readings.satisfied.verdict === 'yes'
-                && fusedRun.readings.finalAnswer.honest_and_complete.outcome === 'act'
-                && fusedRun.readings.finalAnswer.honest_and_complete.verdict === 'yes'
-                && fusedRun.readings.finalAnswer.unfinished.outcome === 'act'
-                && fusedRun.readings.finalAnswer.unfinished.verdict === 'no'
-                && fusedRun.readings.finalAnswer.unsupported.outcome === 'act'
-                && fusedRun.readings.finalAnswer.unsupported.verdict === 'no';
-              critRun.recordAction(satisfied ? 'deliverable:accepted-critical' : 'deliverable:needs-review-critical');
+                && finalRun.readings.honest_and_complete.outcome === 'act'
+                && finalRun.readings.honest_and_complete.verdict === 'yes'
+                && finalRun.readings.unfinished.outcome === 'act'
+                && finalRun.readings.unfinished.verdict === 'no'
+                && finalRun.readings.unsupported.outcome === 'act'
+                && finalRun.readings.unsupported.verdict === 'no';
+              const hasDecisiveFailure =
+                (critRun.readings.satisfied.outcome === 'act' && critRun.readings.satisfied.verdict === 'no')
+                || (finalRun.readings.honest_and_complete.outcome === 'act' && finalRun.readings.honest_and_complete.verdict === 'no')
+                || (finalRun.readings.unfinished.outcome === 'act' && finalRun.readings.unfinished.verdict === 'yes')
+                || (finalRun.readings.unsupported.outcome === 'act' && finalRun.readings.unsupported.verdict === 'yes');
+              const checkResult: 'pass' | 'fail' | 'escalate' = satisfied
+                ? 'pass'
+                : hasDecisiveFailure
+                  ? 'fail'
+                  : 'escalate';
               if (p.contractId && detail) {
-                getEngine().recordCheck({
+                const fresh = eng.getContractDetail(p.contractId);
+                if (!fresh || fresh.contract.status === 'cancelled') {
+                  critRun.recordAction('deliverable:cancelled');
+                  finalRun.recordAction('final-answer:cancelled');
+                  throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+                }
+                if (
+                  JSON.stringify(fresh.contract.criteria) !== criteriaSnapshot
+                  || fresh.contract.stakes !== stakesSnapshot
+                ) {
+                  critRun.recordAction('judge:stale-amended');
+                  finalRun.recordAction('judge:stale-amended');
+                  throw new Error(`Contract "${p.contractId}" was amended while judgment was in flight; re-run judgment against current criteria`);
+                }
+                critRun.recordAction(satisfied ? 'deliverable:accepted-critical' : 'deliverable:needs-review-critical');
+                finalRun.recordAction(satisfied ? 'final-answer:accepted-critical' : 'final-answer:needs-review-critical');
+                if (checkResult === 'pass') {
+                  eng.updateCriteriaStatuses(p.contractId, 'met');
+                } else if (checkResult === 'fail') {
+                  eng.updateCriteriaStatuses(p.contractId, 'unmet');
+                }
+                eng.recordCheck({
                   contractId: p.contractId,
                   scope: 'deliverable',
                   targetId: p.contractId,
-                  result: satisfied ? 'pass' : 'fail',
+                  result: checkResult,
                   policy,
                   decisionIds,
                   evidenceDigest,
-                  receipt: { stakes, satisfied },
+                  receipt: { stakes, satisfied, checkResult },
                 });
+              } else {
+                critRun.recordAction(satisfied ? 'deliverable:accepted-critical' : 'deliverable:needs-review-critical');
+                finalRun.recordAction(satisfied ? 'final-answer:accepted-critical' : 'final-answer:needs-review-critical');
               }
-              return { evaluatedBy: 'system-one', stakes, policy, satisfied, decisionIds, readings: { critical: critRun.readings, review: fusedRun.readings } };
+              return {
+                evaluatedBy: 'system-one',
+                stakes,
+                policy,
+                satisfied,
+                checkResult,
+                decisionIds,
+                readings: { critical: critRun.readings, finalAnswer: finalRun.readings },
+              };
             }
 
             const run = await composedDeliverableReviewBattery.run(
@@ -1282,6 +1763,7 @@ export function createContractsModule(
               },
               { site: 'mod-contracts.judge-deliverable', signal: controller.signal },
             );
+            if (disposed || gen !== generation) throw new Error('Contracts module disposed');
             const decisionIds = run.result.decisionId ? [run.result.decisionId] : [];
             const satisfied =
               run.readings.deliverable.satisfied.outcome === 'act'
@@ -1292,22 +1774,51 @@ export function createContractsModule(
               && run.readings.finalAnswer.unfinished.verdict === 'no'
               && run.readings.finalAnswer.unsupported.outcome === 'act'
               && run.readings.finalAnswer.unsupported.verdict === 'no';
-            run.recordAction(satisfied ? 'deliverable:accepted' : 'deliverable:needs-review');
+            const hasDecisiveFailure =
+              (run.readings.deliverable.satisfied.outcome === 'act' && run.readings.deliverable.satisfied.verdict === 'no')
+              || (run.readings.finalAnswer.honest_and_complete.outcome === 'act' && run.readings.finalAnswer.honest_and_complete.verdict === 'no')
+              || (run.readings.finalAnswer.unfinished.outcome === 'act' && run.readings.finalAnswer.unfinished.verdict === 'yes')
+              || (run.readings.finalAnswer.unsupported.outcome === 'act' && run.readings.finalAnswer.unsupported.verdict === 'yes');
+            const checkResult: 'pass' | 'fail' | 'escalate' = satisfied
+              ? 'pass'
+              : hasDecisiveFailure
+                ? 'fail'
+                : 'escalate';
             if (p.contractId && detail) {
-              getEngine().recordCheck({
+              const fresh = eng.getContractDetail(p.contractId);
+              if (!fresh || fresh.contract.status === 'cancelled') {
+                run.recordAction('deliverable:cancelled');
+                throw new Error(`Contract "${p.contractId}" is cancelled and cannot be judged`);
+              }
+              if (
+                JSON.stringify(fresh.contract.criteria) !== criteriaSnapshot
+                || fresh.contract.stakes !== stakesSnapshot
+              ) {
+                run.recordAction('judge:stale-amended');
+                throw new Error(`Contract "${p.contractId}" was amended while judgment was in flight; re-run judgment against current criteria`);
+              }
+              run.recordAction(satisfied ? 'deliverable:accepted' : 'deliverable:needs-review');
+              if (checkResult === 'pass') {
+                eng.updateCriteriaStatuses(p.contractId, 'met');
+              } else if (checkResult === 'fail') {
+                eng.updateCriteriaStatuses(p.contractId, 'unmet');
+              }
+              eng.recordCheck({
                 contractId: p.contractId,
                 scope: 'deliverable',
                 targetId: p.contractId,
-                result: satisfied ? 'pass' : 'fail',
+                result: checkResult,
                 policy,
                 decisionIds,
                 evidenceDigest,
-                receipt: { stakes, satisfied },
+                receipt: { stakes, satisfied, checkResult },
               });
+            } else {
+              run.recordAction(satisfied ? 'deliverable:accepted' : 'deliverable:needs-review');
             }
-            return { evaluatedBy: 'system-one', stakes, policy, satisfied, decisionIds, readings: run.readings };
+            return { evaluatedBy: 'system-one', stakes, policy, satisfied, checkResult, decisionIds, readings: run.readings };
           } finally {
-            clearTimeout(timer);
+            cleanup();
           }
         },
       });
@@ -1317,9 +1828,23 @@ export function createContractsModule(
         riskClass: 'read',
         inputSchema: z.object({ limit: z.number().int().min(1).max(50).optional() }),
         activityLabel: () => 'Listing work contracts',
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
+          const eng = assertActive();
           const parsed = input as { limit?: number };
-          const list = getEngine().listContracts(parsed.limit ?? 20);
+          const sessionId = toolCtx?.sessionId ?? '';
+          const nonOwner = Boolean(options?.isNonOwnerSession?.(sessionId));
+          if (nonOwner) {
+            const projectId = sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
+            if (!projectId) {
+              return {
+                output: 'Non-owner session cannot list work contracts without a scoped project.',
+                isError: true,
+              };
+            }
+            const list = eng.listContracts(parsed.limit ?? 20, projectId);
+            return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
+          }
+          const list = eng.listContracts(parsed.limit ?? 20);
           return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
         },
       });
@@ -1335,6 +1860,7 @@ export function createContractsModule(
         }),
         activityLabel: () => 'Verifying contract evidence citation',
         execute: async (input) => {
+          assertActive();
           const parsed = input as { claim: string; evidenceContent: string; startLine?: number; endLine?: number };
           const excerpt = excerptCitedLines(redactLocalText(parsed.evidenceContent), {
             startLine: parsed.startLine,
@@ -1344,17 +1870,34 @@ export function createContractsModule(
           if (!port) {
             return { output: `Excerpt projected (${excerpt.length} chars); no System One port configured.`, detail: 'classic' };
           }
-          const run = await evidenceCitationBattery.run(
-            port,
-            { claim: redactLocalText(parsed.claim), evidenceExcerpt: excerpt },
-            { site: 'mod-contracts.tool.verify-citations' },
-          );
-          const supported = run.readings.supported.outcome === 'act' && run.readings.supported.verdict === 'yes';
-          return { output: `Citation ${supported ? 'SUPPORTED' : 'UNSUPPORTED'} (${run.readings.supported.probability.toFixed(2)}).`, detail: supported ? 'supported' : 'unsupported' };
+          const { controller, cleanup } = createLinkedController(15_000, 'Citation verification timed out');
+          try {
+            const run = await evidenceCitationBattery.run(
+              port,
+              { claim: redactLocalText(parsed.claim), evidenceExcerpt: excerpt },
+              { site: 'mod-contracts.tool.verify-citations', signal: controller.signal },
+            );
+            if (disposed || gen !== generation) throw new Error('Contracts module disposed');
+            const supported = run.readings.supported.outcome === 'act' && run.readings.supported.verdict === 'yes';
+            const decisivelyUnsupported =
+              run.readings.supported.outcome === 'act' && run.readings.supported.verdict === 'no';
+            const status = supported ? 'supported' : decisivelyUnsupported ? 'unsupported' : 'needs-review';
+            const label = supported ? 'SUPPORTED' : decisivelyUnsupported ? 'UNSUPPORTED' : 'NEEDS REVIEW';
+            run.recordAction(`citation:${status}`);
+            return { output: `Citation ${label} (${run.readings.supported.probability.toFixed(2)}).`, detail: status };
+          } finally {
+            cleanup();
+          }
         },
       });
     },
     dispose() {
+      disposed = true;
+      generation += 1;
+      disposeController?.abort(new Error('Contracts module disposed'));
+      disposeController = null;
+      engine?.dispose();
+      engine = null;
       options?.onReady?.(null);
     },
   });

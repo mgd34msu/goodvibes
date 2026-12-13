@@ -173,6 +173,7 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
       let stopGracefullyCalls = 0;
       let restartOk = true;
       let incompleteHandoverReason = '';
+      let incompleteHandoverStopStarted: boolean | undefined;
 
       const fetchImpl = (async (input: string | URL | Request): Promise<Response> => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -185,7 +186,7 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
               : '4.1.0';
           return Response.json({
             version,
-            assetUrl: 'http://127.0.0.1:9999/download/goodvibes',
+            assetUrl: 'https://releases.example.com/download/goodvibes',
             sha256: feedMode === 'bad-sha' ? '0'.repeat(64) : goodSha,
           });
         }
@@ -198,7 +199,7 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
         enabled: true,
         currentVersion: '4.0.0',
         binaryPath: binPath,
-        releasesLatestUrl: 'http://127.0.0.1:9999/latest',
+        releasesLatestUrl: 'https://releases.example.com/latest',
         failureQuietWindowMs: 60_000,
         isIdle: () => idle,
         describeActiveWork: () => ['session:active_1'],
@@ -207,7 +208,10 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
         now: () => now,
         stopGracefully: () => { stopGracefullyCalls += 1; },
         requestRestart: () => (restartOk ? { ok: true } : { ok: false, reason: 'systemd unavailable' }),
-        onIncompleteHandover: (r) => { incompleteHandoverReason = r; },
+        onIncompleteHandover: (r, stopStarted) => {
+          incompleteHandoverReason = r;
+          incompleteHandoverStopStarted = stopStarted;
+        },
         onReceipt: (r) => { receipts.push(`${r.kind}:${r.message}`); },
       });
 
@@ -273,6 +277,7 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
       const swapRes = await updater.checkNow();
       expect(swapRes.status).toBe('handover-incomplete');
       expect(incompleteHandoverReason).toBe('systemd unavailable');
+      expect(incompleteHandoverStopStarted).toBe(true);
       expect(stopGracefullyCalls).toBe(1);
       expect(readFileSync(binPath, 'utf8')).toBe('v4.1.0-verified-binary');
       expect(readFileSync(`${binPath}.previous`, 'utf8')).toBe('v4.0.0-binary');
@@ -293,19 +298,32 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
       });
       const ssrfRes = await ssrfUpdater.checkNow();
       expect(ssrfRes.status).toBe('error');
-      if (ssrfRes.status === 'error') expect(ssrfRes.error).toContain('cloud metadata');
+      if (ssrfRes.status === 'error') expect(ssrfRes.error).toContain('restricted IP');
+
+      // Plaintext HTTP and loopback/RFC1918 feeds are strictly refused
+      const httpUpdater = new DaemonAutoUpdater({
+        enabled: true,
+        currentVersion: '4.0.0',
+        binaryPath: binPath,
+        releasesLatestUrl: 'http://releases.example.com/latest',
+        isIdle: () => true,
+        fetchImpl: async () => new Response('{}', { status: 200 }),
+      });
+      const httpRes = await httpUpdater.checkNow();
+      expect(httpRes.status).toBe('error');
+      if (httpRes.status === 'error') expect(httpRes.error).toContain('HTTPS is required');
 
       const redirectUpdater = new DaemonAutoUpdater({
         enabled: true,
         currentVersion: '4.0.0',
         binaryPath: binPath,
-        releasesLatestUrl: 'http://127.0.0.1:9999/latest',
+        releasesLatestUrl: 'https://releases.example.com/latest',
         isIdle: () => true,
         fetchImpl: async () => new Response(null, { status: 302, headers: { Location: 'http://169.254.169.254/latest/meta-data/' } }),
       });
       const redirRes = await redirectUpdater.checkNow();
       expect(redirRes.status).toBe('error');
-      if (redirRes.status === 'error') expect(redirRes.error).toContain('cloud metadata');
+      if (redirRes.status === 'error') expect(redirRes.error).toMatch(/private or metadata|HTTPS is required/i);
 
       const ghBinPath = join(dir, 'gh-goodvibes');
       writeFileSync(ghBinPath, 'v4.0.0-gh', 'utf8');
@@ -316,7 +334,7 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
         currentVersion: '4.0.0',
         binaryPath: ghBinPath,
         assetName: 'goodvibes-linux-x64',
-        releasesLatestUrl: 'http://127.0.0.1:9999/releases/latest',
+        releasesLatestUrl: 'https://releases.example.com/releases/latest',
         isIdle: () => true,
         fetchImpl: (async (input: string | URL | Request): Promise<Response> => {
           const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -324,8 +342,8 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
             return Response.json({
               tag_name: 'v4.2.0',
               assets: [
-                { name: 'goodvibes-linux-x64', browser_download_url: 'http://127.0.0.1:9999/cdn/goodvibes-linux-x64?sig=signed123' },
-                { name: 'SHA256SUMS', browser_download_url: 'http://127.0.0.1:9999/cdn/SHA256SUMS?sig=sums456' },
+                { name: 'goodvibes-linux-x64', browser_download_url: 'https://cdn.releases.example.com/goodvibes-linux-x64?sig=signed123' },
+                { name: 'SHA256SUMS', browser_download_url: 'https://cdn.releases.example.com/SHA256SUMS?sig=sums456' },
               ],
             });
           }
@@ -419,7 +437,7 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
       expect(sseEvents.some((e) => e.event.type === 'turn.tool_call')).toBe(true);
       sseClient.disconnect();
 
-      // Verify Last-Event-ID replay + session-scoped RENDER_GRADE_SESSION_DOMAINS default (includes `tools`, filters `fleet`)
+      // Verify Last-Event-ID replay matches `/ws` (all domains by default) AND explicit `domains=` filters cleanly
       daemon.engine.upsertFleetNode({
         id: 'fleet_only_node',
         kind: 'background-service',
@@ -428,8 +446,25 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
         isBackgroundService: true,
         updatedAt: Date.now(),
       });
+      const replayAllAbort = new AbortController();
+      const replayAllRes = await fetch(`${daemon.url}/api/events?sessionId=${encodeURIComponent(sess.id)}`, {
+        headers: {
+          Authorization: `Bearer ${daemon.token}`,
+          'Last-Event-ID': String(seqBeforeTool),
+        },
+        signal: replayAllAbort.signal,
+      });
+      expect(replayAllRes.status).toBe(200);
+      const allReader = replayAllRes.body!.getReader();
+      const allChunk = new TextDecoder().decode((await allReader.read()).value);
+      replayAllAbort.abort();
+      try { await allReader.cancel(); } catch { /* ignore */ }
+      expect(allChunk).toContain('turn.tool_call');
+      expect(allChunk).toContain('fleet.upserted');
+      expect(allChunk).not.toContain('event: snapshot');
+
       const replayAbort = new AbortController();
-      const replayRes = await fetch(`${daemon.url}/api/events?sessionId=${encodeURIComponent(sess.id)}`, {
+      const replayRes = await fetch(`${daemon.url}/api/events?sessionId=${encodeURIComponent(sess.id)}&domains=tools,turn`, {
         headers: {
           Authorization: `Bearer ${daemon.token}`,
           'Last-Event-ID': String(seqBeforeTool),
@@ -643,6 +678,696 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
     } finally {
       await daemon.stop();
       expect(existsSync(join(dir, 'owner.json'))).toBe(false);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Milestone C daemon integration: drivers.usage/models/auth RPCs, live usage ingestion & per-request AbortSignal cancellation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-mc-daemon-'));
+    let usageProbeCount = 0;
+    let authLoggedIn = false;
+    let resolveApprovalOutcome!: (v: boolean) => void;
+    const approvalOutcomePromise = new Promise<boolean>((r) => { resolveApprovalOutcome = r; });
+    const mockDriver: import('@goodvibes/driver-core').AgentDriver = {
+      id: 'codex',
+      displayName: 'Mock Codex Harness',
+      capabilities: { streaming: true, tools: true, steer: false, rollback: false, usageProbe: true },
+      async probeStatus() {
+        return {
+          id: 'codex',
+          displayName: 'Mock Codex Harness',
+          installed: true,
+          authenticated: authLoggedIn,
+          models: ['openai/gpt-5-codex'],
+          capabilities: this.capabilities,
+        };
+      },
+      async probeModels() {
+        return [{ id: 'openai/gpt-5-codex', displayName: 'GPT-5 Codex', providerId: 'openai' }];
+      },
+      async probeUsage() {
+        usageProbeCount += 1;
+        return {
+          driverId: 'codex',
+          available: true,
+          summary: `session: ${usageProbeCount * 10}%`,
+          windows: [{ label: 'session', usedPct: usageProbeCount * 10 }],
+        };
+      },
+      async authStatus() {
+        return {
+          driverId: 'codex',
+          loggedIn: authLoggedIn,
+          supported: true,
+          authenticated: authLoggedIn,
+          source: authLoggedIn ? 'oauth-login' : 'none',
+          canStartLogin: true,
+        };
+      },
+      async startAuthLogin() {
+        return {
+          flowId: 'flow_1',
+          driverId: 'codex',
+          status: 'pending',
+          method: 'device-code',
+          verificationUri: 'https://auth.example.com',
+          startedAt: Date.now(),
+        };
+      },
+      getAuthFlow(flowId: string) {
+        return flowId === 'flow_1'
+          ? {
+            flowId: 'flow_1',
+            driverId: 'codex',
+            status: authLoggedIn ? 'succeeded' : 'pending',
+            method: 'device-code',
+            startedAt: Date.now(),
+          }
+          : undefined;
+      },
+      async submitAuthCode() {
+        authLoggedIn = true;
+        return {
+          flowId: 'flow_1',
+          driverId: 'codex',
+          status: 'succeeded',
+          method: 'device-code',
+          startedAt: Date.now(),
+        };
+      },
+      async cancelAuthLogin() {
+        return true;
+      },
+      async logoutAuth() {
+        authLoggedIn = false;
+        return { ok: true };
+      },
+      async startSession(opts) {
+        return {
+          driverId: 'codex',
+          sessionId: opts.sessionId,
+          async sendTurn(_prompt, callbacks) {
+            callbacks.onUsageLimitsUpdate?.({
+              driverId: 'codex',
+              available: true,
+              partial: true,
+              summary: 'session: 77%',
+              windows: [{ label: 'session', usedPct: 77 }],
+            });
+            const reqAbort = new AbortController();
+            const pendingApproval = callbacks.onApprovalDetailed!(
+              {
+                callId: 'mc_req_1',
+                toolName: 'exec',
+                riskClass: 'exec',
+                kind: 'command',
+                summary: 'Mock destructive command',
+                command: 'rm -rf ./tmp-dir',
+                signal: reqAbort.signal,
+              },
+              reqAbort.signal,
+            );
+            // Cancel ONLY this approval request's signal — daemon gateToolAction MUST cancel immediately!
+            reqAbort.abort();
+            const decision = await pendingApproval;
+            resolveApprovalOutcome(decision.approved);
+            return { content: 'done', cancelled: false };
+          },
+          async interrupt() {},
+          async stop() {},
+        };
+      },
+    };
+
+    const daemon = await startDaemon({
+      port: 0,
+      host: '127.0.0.1',
+      dataDir: dir,
+      dbPath: join(dir, 'goodvibes.db'),
+      writeDiscoveryFile: false,
+      customDrivers: [mockDriver],
+    });
+    const wsClient = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token, reconnect: false });
+    try {
+      await wsClient.connect();
+
+      const modelsRes = await wsClient.call<{ models: Array<{ id: string }> }>('drivers.models', { driverId: 'codex' });
+      expect(modelsRes.models[0]?.id).toBe('openai/gpt-5-codex');
+
+      const usageRes1 = await wsClient.call<{ usage: Array<{ driverId: string; windows: Array<{ usedPct: number }> }> }>('drivers.usage', { driverId: 'codex' });
+      expect(usageRes1.usage[0]?.windows[0]?.usedPct).toBe(10);
+
+      const statusBefore = await wsClient.call<{ authenticated: boolean }>('drivers.auth.status', { driverId: 'codex' });
+      expect(statusBefore.authenticated).toBe(false);
+      const started = await wsClient.call<{ flowId: string; status: string }>('drivers.auth.start', { driverId: 'codex' });
+      expect(started.flowId).toBe('flow_1');
+      const flowSnap = await wsClient.call<{ flow: { status: string } | null }>('drivers.auth.flow', { driverId: 'codex', flowId: 'flow_1' });
+      expect(flowSnap.flow?.status).toBe('pending');
+      const submitted = await wsClient.call<{ status: string }>('drivers.auth.submitCode', { driverId: 'codex', flowId: 'flow_1', code: '123456' });
+      expect(submitted.status).toBe('succeeded');
+      // Auth completion invalidates usage cache -> next drivers.usage re-probes (20%)
+      const usageAfterAuth = await wsClient.call<{ usage: Array<{ windows: Array<{ label: string; usedPct: number }> }> }>('drivers.usage', { driverId: 'codex' });
+      expect(usageAfterAuth.usage[0]?.windows.find((w) => w.label === 'session')?.usedPct).toBe(20);
+      expect(usageProbeCount).toBe(2);
+      const cancelled = await wsClient.call<{ cancelled: boolean }>('drivers.auth.cancel', { driverId: 'codex', flowId: 'flow_1' });
+      expect(cancelled.cancelled).toBe(true);
+
+      // Run a turn in 'ask' mode so exec requires approval, verify per-request AbortSignal cancels gateToolAction & live usage updates cached window
+      const proj = daemon.engine.upsertProject({ name: 'MC Daemon Proj', path: dir });
+      const sess = await wsClient.call<{ id: string }>('session.create', {
+        projectId: proj.id,
+        title: 'MC Daemon Proof',
+        driverId: 'codex',
+        model: 'openai/gpt-5-codex',
+        permissionMode: 'ask',
+      });
+      await wsClient.call('turn.send', { sessionId: sess.id, content: 'run check' });
+      expect(await approvalOutcomePromise).toBe(false);
+
+      const usageAfterTurn = await wsClient.call<{ usage: Array<{ windows: Array<{ label: string; usedPct: number }> }> }>('drivers.usage', { driverId: 'codex' });
+      expect(usageAfterTurn.usage[0]?.windows.find((w) => w.label === 'session')?.usedPct).toBe(77);
+
+      const loggedOut = await wsClient.call<{ ok: boolean }>('drivers.auth.logout', { driverId: 'codex' });
+      expect(loggedOut.ok).toBe(true);
+      wsClient.disconnect();
+    } finally {
+      await daemon.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Milestone A R2 daemon security: cookie CSRF Origin/Sec-Fetch-Site, /api/logout, /ws?token= rejection, and live update.releasesUrl pause/resume', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-ma-sec-'));
+    const daemon = await startDaemon({
+      port: 0,
+      host: '127.0.0.1',
+      dataDir: dir,
+      dbPath: join(dir, 'goodvibes.db'),
+      writeDiscoveryFile: false,
+    });
+    try {
+      // 1. Mint browser session cookie
+      const sessionRes = await fetch(`${daemon.url}/api/browser-session`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${daemon.token}`,
+          Origin: daemon.url,
+        },
+      });
+      expect(sessionRes.status).toBe(200);
+      const setCookie = sessionRes.headers.get('set-cookie') ?? '';
+      const cookiePair = setCookie.split(';')[0] ?? '';
+      expect(cookiePair).toContain('gv_session=');
+
+      // 2. Cookie-authenticated RPC WITHOUT Origin header MUST be rejected 403 (CSRF protection)
+      const noOriginRpc = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookiePair,
+        },
+        body: JSON.stringify({ method: 'shell.snapshot', params: {} }),
+      });
+      expect(noOriginRpc.status).toBe(403);
+
+      // 3. Cookie-authenticated GET /api/events with cross-site Sec-Fetch-Site MUST be rejected 403
+      const crossSiteSse = await fetch(`${daemon.url}/api/events`, {
+        headers: {
+          Cookie: cookiePair,
+          'Sec-Fetch-Site': 'cross-site',
+        },
+      });
+      expect(crossSiteSse.status).toBe(403);
+
+      // 4. Cookie-authenticated RPC WITH own Origin succeeds
+      const okOriginRpc = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookiePair,
+          Origin: daemon.url,
+        },
+        body: JSON.stringify({ method: 'shell.snapshot', params: {} }),
+      });
+      expect(okOriginRpc.status).toBe(200);
+
+      // 5. POST /api/logout immediately revokes the cookie
+      const logoutRes = await fetch(`${daemon.url}/api/logout`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookiePair,
+          Origin: daemon.url,
+        },
+      });
+      expect(logoutRes.status).toBe(200);
+      const afterLogoutRpc = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookiePair,
+          Origin: daemon.url,
+        },
+        body: JSON.stringify({ method: 'shell.snapshot', params: {} }),
+      });
+      expect(afterLogoutRpc.status).toBe(401);
+
+      // 6. /ws?token=<token> query-string token MUST be rejected 401
+      const wsQueryRes = await fetch(`${daemon.url}/ws?token=${encodeURIComponent(daemon.token)}`);
+      expect(wsQueryRes.status).toBe(401);
+
+      // 7. Live update.releasesUrl disable -> re-enable does not permanently stop autoUpdater
+      const disableRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemon.token}`,
+        },
+        body: JSON.stringify({ method: 'settings.set', params: { key: 'update.releasesUrl', value: '' } }),
+      });
+      expect(disableRes.status).toBe(200);
+      const enableRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemon.token}`,
+        },
+        body: JSON.stringify({ method: 'settings.set', params: { key: 'update.releasesUrl', value: 'https://93.184.216.34/releases.json' } }),
+      });
+      expect(enableRes.status).toBe(200);
+      const updStatus = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemon.token}`,
+        },
+        body: JSON.stringify({ method: 'daemon.update.status', params: {} }),
+      });
+      expect(updStatus.status).toBe(200);
+      const updJson = await updStatus.json() as { ok: boolean; result: { enabled: boolean; paused: boolean } };
+      expect(updJson.ok).toBe(true);
+      expect(updJson.result.paused).toBe(false);
+
+      // 8. Milestone A R3 #12: POST /api/logout immediately terminates live cookie-authenticated WS & SSE connections!
+      const s2Res = await fetch(`${daemon.url}/api/browser-session`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, Origin: daemon.url },
+      });
+      expect(s2Res.status).toBe(200);
+      expect(s2Res.headers.get('cache-control')).toBe('no-store');
+      const cookie2 = (s2Res.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+      const sseController = new AbortController();
+      const liveSse = await fetch(`${daemon.url}/api/events`, {
+        headers: { Cookie: cookie2, Origin: daemon.url },
+        signal: sseController.signal,
+      });
+      expect(liveSse.status).toBe(200);
+      const sseReader = liveSse.body!.getReader();
+      const firstChunk = await sseReader.read();
+      expect(firstChunk.done).toBe(false);
+
+      const logout2 = await fetch(`${daemon.url}/api/logout`, {
+        method: 'POST',
+        headers: { Cookie: cookie2, Origin: daemon.url },
+      });
+      expect(logout2.status).toBe(200);
+      expect(logout2.headers.get('cache-control')).toBe('no-store');
+      // After logout, the open SSE stream MUST close promptly
+      const closedChunk = await sseReader.read();
+      expect(closedChunk.done).toBe(true);
+      sseController.abort();
+
+      // 9. Milestone A R3 #12 & A-R6 #1: DaemonAutoUpdater passes stopStarted=false when no requestRestart is configured,
+      //    and stopStarted=true when stopGracefully() or requestRestart() fails after orderly shutdown begins
+      const noRestartBin = join(dir, 'no-restart-bin');
+      writeFileSync(noRestartBin, 'v4.0.0', 'utf8');
+      const nrBytes = new TextEncoder().encode('v4.3.0-bin');
+      const nrSha = createHash('sha256').update(nrBytes).digest('hex');
+      let nrStopCalled = 0;
+      let nrHandoverArgs: { reason: string; stopStarted: boolean } | undefined;
+      const nrUpdater = new DaemonAutoUpdater({
+        enabled: true,
+        currentVersion: '4.0.0',
+        binaryPath: noRestartBin,
+        releasesLatestUrl: 'https://93.184.216.34/releases/latest',
+        isIdle: () => true,
+        stopGracefully: () => { nrStopCalled += 1; },
+        onIncompleteHandover: (reason, stopStarted) => { nrHandoverArgs = { reason, stopStarted }; },
+        fetchImpl: (async (input: string | URL | Request): Promise<Response> => {
+          const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (u.endsWith('/latest')) {
+            return Response.json({ version: '4.3.0', assetUrl: 'https://93.184.216.34/bin', sha256: nrSha });
+          }
+          return new Response(nrBytes, { status: 200 });
+        }) as typeof fetch,
+      });
+      const nrRes = await nrUpdater.checkNow();
+      expect(nrRes.status).toBe('handover-incomplete');
+      expect(nrStopCalled).toBe(0);
+      expect(nrHandoverArgs?.stopStarted).toBe(false);
+
+      const stopFailBin = join(dir, 'stop-fail-bin');
+      writeFileSync(stopFailBin, 'v4.0.0', 'utf8');
+      let stopFailHandover: { reason: string; stopStarted: boolean } | undefined;
+      const stopFailUpdater = new DaemonAutoUpdater({
+        enabled: true,
+        currentVersion: '4.0.0',
+        binaryPath: stopFailBin,
+        releasesLatestUrl: 'https://93.184.216.34/releases/latest',
+        isIdle: () => true,
+        stopGracefully: async () => { throw new Error('stopGracefully failed mid-teardown'); },
+        requestRestart: () => ({ ok: true }),
+        onIncompleteHandover: (reason, stopStarted) => { stopFailHandover = { reason, stopStarted }; },
+        fetchImpl: (async (input: string | URL | Request): Promise<Response> => {
+          const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (u.endsWith('/latest')) {
+            return Response.json({ version: '4.3.0', assetUrl: 'https://93.184.216.34/bin', sha256: nrSha });
+          }
+          return new Response(nrBytes, { status: 200 });
+        }) as typeof fetch,
+      });
+      const stopFailRes = await stopFailUpdater.checkNow();
+      expect(stopFailRes.status).toBe('handover-incomplete');
+      expect(stopFailHandover?.stopStarted).toBe(true);
+      expect(stopFailHandover?.reason).toContain('stopGracefully failed mid-teardown');
+
+      const restartThrowBin = join(dir, 'restart-throw-bin');
+      writeFileSync(restartThrowBin, 'v4.0.0', 'utf8');
+      let restartThrowHandover: { reason: string; stopStarted: boolean } | undefined;
+      const restartThrowUpdater = new DaemonAutoUpdater({
+        enabled: true,
+        currentVersion: '4.0.0',
+        binaryPath: restartThrowBin,
+        releasesLatestUrl: 'https://93.184.216.34/releases/latest',
+        isIdle: () => true,
+        stopGracefully: () => {},
+        requestRestart: async () => { throw new Error('restart transport down'); },
+        onIncompleteHandover: (reason, stopStarted) => { restartThrowHandover = { reason, stopStarted }; },
+        fetchImpl: (async (input: string | URL | Request): Promise<Response> => {
+          const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (u.endsWith('/latest')) {
+            return Response.json({ version: '4.3.0', assetUrl: 'https://93.184.216.34/bin', sha256: nrSha });
+          }
+          return new Response(nrBytes, { status: 200 });
+        }) as typeof fetch,
+      });
+      const restartThrowRes = await restartThrowUpdater.checkNow();
+      expect(restartThrowRes.status).toBe('handover-incomplete');
+      expect(restartThrowHandover?.stopStarted).toBe(true);
+      expect(restartThrowHandover?.reason).toContain('restart transport down');
+
+      // 10. G-R3 #1 + A-R4 #3: Tauri Desktop CORS preflight, single-use /api/ws-ticket upgrade, and settings.delete session.overrides.* guard
+      const tauriPreflight = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'tauri://localhost', 'Access-Control-Request-Method': 'POST' },
+      });
+      expect(tauriPreflight.status).toBe(204);
+      expect(tauriPreflight.headers.get('access-control-allow-origin')).toBe('tauri://localhost');
+
+      const evilPreflight = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'POST' },
+      });
+      expect(evilPreflight.status).toBe(403);
+
+      const ticketRes = await fetch(`${daemon.url}/api/ws-ticket`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, Origin: 'tauri://localhost' },
+      });
+      expect(ticketRes.status).toBe(200);
+      expect(ticketRes.headers.get('access-control-allow-origin')).toBe('tauri://localhost');
+      const ticketBody = await ticketRes.json() as { ok: boolean; ticket: string };
+      expect(ticketBody.ok).toBe(true);
+      expect(ticketBody.ticket.length).toBeGreaterThan(16);
+
+      // Ticket redeems once over WS subprotocol and replay is rejected 401
+      const wsWithTicket = new (WebSocket as unknown as new (url: string, opts?: { protocols?: string[]; headers?: Record<string, string> }) => WebSocket)(
+        daemon.wsUrl,
+        { protocols: ['goodvibes-v4', `gv-ticket.${ticketBody.ticket}`], headers: { Origin: 'tauri://localhost' } },
+      );
+      await new Promise<void>((resolve, reject) => {
+        wsWithTicket.addEventListener('open', () => resolve(), { once: true });
+        wsWithTicket.addEventListener('error', () => reject(new Error('WS ticket connect failed')), { once: true });
+      });
+      wsWithTicket.close();
+      const replayRes = await fetch(`${daemon.url}/ws`, {
+        headers: {
+          Origin: 'tauri://localhost',
+          'Sec-WebSocket-Protocol': `goodvibes-v4, gv-ticket.${ticketBody.ticket}`,
+        },
+      });
+      expect(replayRes.status).toBe(401);
+
+      // A-R4 #3: settings.delete refuses session.overrides.*
+      const delOverrideRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({ method: 'settings.delete', params: { key: 'session.overrides.s1' } }),
+      });
+      const delOverrideBody = await delOverrideRes.json() as { ok: boolean; message?: string; error?: string | { message?: string } };
+      expect(delOverrideBody.ok).toBe(false);
+      const delErrMsg = typeof delOverrideBody.error === 'string'
+        ? delOverrideBody.error
+        : (delOverrideBody.error?.message ?? delOverrideBody.message ?? '');
+      expect(delErrMsg).toMatch(/session\.setOverrides/i);
+
+      // 11. A-R5 #1: /ws with BOTH Cookie and Sec-WebSocket-Protocol: goodvibes-v4, gv-ticket.<t> negotiates goodvibes-v4 AND consumes ticket
+      const browserSessRes = await fetch(`${daemon.url}/api/browser-session`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, Origin: daemon.url },
+      });
+      expect(browserSessRes.status).toBe(200);
+      const setCookieHeader = browserSessRes.headers.get('set-cookie') ?? '';
+      const dualCookiePair = setCookieHeader.split(';')[0] ?? '';
+      expect(dualCookiePair.startsWith('gv_session=')).toBe(true);
+
+      const ticket2Res = await fetch(`${daemon.url}/api/ws-ticket`, {
+        method: 'POST',
+        headers: { Cookie: dualCookiePair, Origin: daemon.url },
+      });
+      expect(ticket2Res.status).toBe(200);
+      const ticket2Body = await ticket2Res.json() as { ok: boolean; ticket: string };
+
+      const wsDual = new (WebSocket as unknown as new (url: string, opts?: { protocols?: string[]; headers?: Record<string, string> }) => WebSocket)(
+        daemon.wsUrl,
+        {
+          protocols: ['goodvibes-v4', `gv-ticket.${ticket2Body.ticket}`],
+          headers: { Origin: daemon.url, Cookie: dualCookiePair },
+        },
+      );
+      await new Promise<void>((resolve, reject) => {
+        wsDual.addEventListener('open', () => resolve(), { once: true });
+        wsDual.addEventListener('error', () => reject(new Error('WS dual cookie+ticket connect failed')), { once: true });
+      });
+      expect(wsDual.protocol).toBe('goodvibes-v4');
+      wsDual.close();
+
+      // Replaying ticket2 without cookie must be rejected 401 (strictly single-use even when cookie was present)
+      const ticket2Replay = await fetch(`${daemon.url}/ws`, {
+        headers: {
+          Origin: daemon.url,
+          'Sec-WebSocket-Protocol': `goodvibes-v4, gv-ticket.${ticket2Body.ticket}`,
+        },
+      });
+      expect(ticket2Replay.status).toBe(401);
+
+      // 12. A-R5 #6: GET /api/events?domains=nonexistent returns 400 WITH CORS headers
+      const badDomRes = await fetch(`${daemon.url}/api/events?domains=nonexistent`, {
+        headers: { Authorization: `Bearer ${daemon.token}`, Origin: 'tauri://localhost' },
+      });
+      expect(badDomRes.status).toBe(400);
+      expect(badDomRes.headers.get('access-control-allow-origin')).toBe('tauri://localhost');
+      expect(badDomRes.headers.get('vary')).toBe('Origin');
+
+      // 13. A-R5 #2: DaemonAutoUpdater.stop() blocks checkNow() and aborts in-flight download without leaving .staged file
+      let stoppedFetchCount = 0;
+      const stoppedBin = join(dir, 'stopped-bin');
+      writeFileSync(stoppedBin, 'v4.0.0', 'utf8');
+      const stoppedUpdater = new DaemonAutoUpdater({
+        enabled: true,
+        currentVersion: '4.0.0',
+        binaryPath: stoppedBin,
+        releasesLatestUrl: 'https://93.184.216.34/releases/latest',
+        isIdle: () => true,
+        fetchImpl: (async (): Promise<Response> => {
+          stoppedFetchCount += 1;
+          return Response.json({ version: '4.5.0', assetUrl: 'https://93.184.216.34/bin', sha256: nrSha });
+        }) as unknown as typeof fetch,
+      });
+      stoppedUpdater.stop();
+      const afterStopRes = await stoppedUpdater.checkNow();
+      expect(afterStopRes.status).toBe('disabled');
+      expect(stoppedFetchCount).toBe(0);
+
+      let releaseMidDownload!: () => void;
+      const midDownloadStarted = new Promise<void>((resolve) => { releaseMidDownload = resolve; });
+      const abortBin = join(dir, 'abort-bin');
+      writeFileSync(abortBin, 'v4.0.0', 'utf8');
+      let downloadAborted = false;
+      const abortUpdater = new DaemonAutoUpdater({
+        enabled: true,
+        currentVersion: '4.0.0',
+        binaryPath: abortBin,
+        releasesLatestUrl: 'https://93.184.216.34/releases/latest',
+        isIdle: () => true,
+        fetchImpl: (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+          const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (u.endsWith('/latest')) {
+            return Response.json({ version: '4.5.0', assetUrl: 'https://93.184.216.34/bin', sha256: nrSha });
+          }
+          releaseMidDownload();
+          return new Promise<Response>((_res, rej) => {
+            init?.signal?.addEventListener('abort', () => {
+              downloadAborted = true;
+              rej(new Error('aborted'));
+            }, { once: true });
+          });
+        }) as typeof fetch,
+      });
+      const checkP = abortUpdater.checkNow();
+      await midDownloadStarted;
+      abortUpdater.stop();
+      const midRes = await checkP;
+      expect(midRes.status).toBe('disabled');
+      expect(downloadAborted).toBe(true);
+      expect(readdirSync(dir).some((f) => f.startsWith('abort-bin.staged.'))).toBe(false);
+
+      // 14. A-R7 #2: session.rewind refuses non-idle sessions
+      const rwProj = daemon.engine.upsertProject({ name: 'rw-nonidle', path: dir });
+      const rwSess = daemon.engine.createSession({ projectId: rwProj.id, title: 'Running Session' });
+      daemon.sink.commit([
+        {
+          sessionId: rwSess.id,
+          event: {
+            type: 'message.upserted',
+            message: {
+              id: 'm_rw_anchor_daemon',
+              sessionId: rwSess.id,
+              role: 'user',
+              content: 'hi',
+              deliveryState: 'sent',
+              createdAt: Date.now() - 5,
+              updatedAt: Date.now() - 5,
+            },
+          },
+        },
+        {
+          sessionId: rwSess.id,
+          event: {
+            type: 'turn.started',
+            sessionId: rwSess.id,
+            turnId: 't_rw_daemon',
+            userMessageId: 'u_rw_daemon',
+            assistantMessageId: 'a_rw_daemon',
+            driverId: 'native',
+          },
+        },
+      ]);
+      const rwRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({
+          method: 'session.rewind',
+          params: { sessionId: rwSess.id, upToMessageId: 'm_rw_anchor_daemon' },
+        }),
+      });
+      const rwBody = await rwRes.json() as { ok: boolean; error?: string | { message?: string }; message?: string };
+      expect(rwBody.ok).toBe(false);
+      const rwErr = typeof rwBody.error === 'string' ? rwBody.error : (rwBody.error?.message ?? rwBody.message ?? '');
+      expect(rwErr).toMatch(/Cannot rewind session while status is "running"/i);
+
+      // 15. G-R5 #5a: Origin allowlist rejects malformed / non-serialized Origins (paths, credentials, queries, trailing slash)
+      const badOrigins = [
+        'tauri://localhost/evil',
+        'tauri://localhost?x=1',
+        'tauri://localhost#frag',
+        `${daemon.url}/`,
+        `${daemon.url}/subpath`,
+        daemon.url.replace('http://', 'http://user:pass@'),
+        `${daemon.url}?q=1`,
+      ];
+      for (const badOrigin of badOrigins) {
+        const res = await fetch(`${daemon.url}/api/browser-session`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${daemon.token}`, Origin: badOrigin },
+        });
+        expect(res.status).toBe(403);
+      }
+      const okTauri = await fetch(`${daemon.url}/api/browser-session`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, Origin: 'tauri://localhost' },
+      });
+      expect(okTauri.status).toBe(200);
+
+      // 16. D-R6 #7/#9 & D-R7 #8: narrowSessionCeiling clamps autonomyLevel against global hostAutonomy & preserves when within host ceiling; session.setOverrides rejects conflicts without evicting
+      const ovSess = daemon.engine.createSession({ projectId: rwProj.id, title: 'Autonomy Override Session' });
+      const setHighRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({ method: 'session.setOverrides', params: { sessionId: ovSess.id, autonomyLevel: 'high' } }),
+      });
+      expect((await setHighRes.json() as { ok: boolean }).ok).toBe(true);
+      expect(daemon.engine.getSessionOverrides(ovSess.id)?.autonomyLevel).toBe('high');
+      // Under default global hostAutonomy ('medium'), fork clamps autonomyLevel down to 'medium' (D-R7 #8)
+      const clampedForkRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({ method: 'session.fork', params: { sessionId: ovSess.id, title: 'Forked Clamped' } }),
+      });
+      const clampedForkBody = await clampedForkRes.json() as { ok: boolean; result?: { id?: string } };
+      expect(clampedForkBody.ok).toBe(true);
+      expect(daemon.engine.getSessionOverrides(clampedForkBody.result?.id ?? '')?.autonomyLevel).toBe('medium');
+      // When global hostAutonomy is 'high', fork & turnInputParty-only tightening preserve autonomyLevel='high'
+      await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({ method: 'autonomy.set', params: { level: 'high' } }),
+      });
+      const forkRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({ method: 'session.fork', params: { sessionId: ovSess.id, title: 'Forked High' } }),
+      });
+      const forkBody = await forkRes.json() as { ok: boolean; result?: { id?: string } };
+      expect(forkBody.ok).toBe(true);
+      const forkedId = forkBody.result?.id ?? '';
+      expect(forkedId).toBeTruthy();
+      expect(daemon.engine.getSessionOverrides(forkedId)?.autonomyLevel).toBe('high');
+      // Tightening turnInputParty only preserves autonomyLevel='high'
+      await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({
+          method: 'session.tightenCeiling',
+          params: { sessionId: forkedId, turnInputParty: { party: 'other', who: 'guest' } },
+        }),
+      });
+      expect(daemon.engine.getSessionOverrides(forkedId)?.autonomyLevel).toBe('high');
+      expect(daemon.engine.getSessionOverrides(forkedId)?.turnInputParty?.party).toBe('other');
+      // Tightening permissionMode to 'ask' clamps autonomyLevel to 'low'
+      await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({
+          method: 'session.tightenCeiling',
+          params: { sessionId: forkedId, permissionMode: 'ask' },
+        }),
+      });
+      expect(daemon.engine.getSessionOverrides(forkedId)?.permissionMode).toBe('ask');
+      expect(daemon.engine.getSessionOverrides(forkedId)?.autonomyLevel).toBe('low');
+      // Conflicting override returns error cleanly
+      const conflictRes = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
+        body: JSON.stringify({
+          method: 'session.setOverrides',
+          params: { sessionId: ovSess.id, permissionMode: 'ask', autonomyLevel: 'high' },
+        }),
+      });
+      const conflictBody = await conflictRes.json() as { ok: boolean };
+      expect(conflictBody.ok).toBe(false);
+      expect(daemon.engine.getSessionOverrides(ovSess.id)?.autonomyLevel).toBe('high');
+    } finally {
+      await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
     }
   });

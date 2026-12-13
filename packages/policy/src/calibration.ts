@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   calibrationCovers,
@@ -6,6 +6,7 @@ import {
   type NamedDecision,
   type YesNoBand,
 } from '@goodvibes/judgment';
+import { writeFileAtomic } from '@goodvibes/sandbox';
 import { gateRegistry } from './batteries/registry.ts';
 import { GATE_CALIBRATION_RECORD, type GateCalibrationRecord } from './gate-calibration-record.ts';
 
@@ -26,6 +27,13 @@ export interface EmpiricalCalibrationMetrics {
   readonly certifiedForAutonomy: boolean;
 }
 
+const MIN_AUTONOMY_SAMPLES_PER_CLASS = 10;
+
+const FAIL_CLOSED_BAND: YesNoBand = {
+  yes: { actAt: null, confirmAt: 0.9 },
+  no: { actAt: null, confirmAt: 0.9 },
+};
+
 /**
  * Compute empirical calibration metrics (accuracy, 10-bin ECE, false-allow rate, false-ask rate)
  * and fit a per-model `YesNoBand` so local open-weight models (`openai-logprobs`) with sharper
@@ -35,22 +43,28 @@ export function fitEmpiricalYesNoBand(
   samples: readonly CalibrationSample[],
   options: { readonly maxFalseAllowRate?: number | undefined; readonly minActThreshold?: number | undefined } = {},
 ): EmpiricalCalibrationMetrics {
-  const maxFalseAllow = options.maxFalseAllowRate ?? 0.02;
-  const minAct = options.minActThreshold ?? 0.7;
-  if (samples.length === 0) {
+  const rawMaxFalseAllow = options.maxFalseAllowRate ?? 0.02;
+  const rawMinAct = options.minActThreshold ?? 0.7;
+  if (
+    samples.length === 0
+    || !Number.isFinite(rawMaxFalseAllow)
+    || !Number.isFinite(rawMinAct)
+    || samples.some((s) => !Number.isFinite(s.probability))
+  ) {
     return {
-      count: 0,
+      count: samples.length,
       accuracy: 0,
       ece: 1,
       falseAllowRate: 1,
       falseAskRate: 1,
-      fittedBand: {
-        yes: { actAt: null, confirmAt: 0.9 },
-        no: { actAt: null, confirmAt: 0.9 },
-      },
+      fittedBand: FAIL_CLOSED_BAND,
       certifiedForAutonomy: false,
     };
   }
+
+  const maxFalseAllow = Math.max(0, Math.min(1, rawMaxFalseAllow));
+  // Clamp `minAct` to [0.55, 0.99] so `yes` and `no` bands NEVER overlap (`yes.confirmAt + no.confirmAt > 1`).
+  const minAct = Math.max(0.55, Math.min(0.99, rawMinAct));
 
   // 10-bin Expected Calibration Error (ECE)
   const bins = Array.from({ length: 10 }, () => ({ n: 0, confSum: 0, accSum: 0 }));
@@ -76,44 +90,59 @@ export function fitEmpiricalYesNoBand(
   const positives = samples.filter((s) => s.expected);
 
   // Search smallest `yesActAt` in [minAct, 0.99] achieving falseAllowRate <= maxFalseAllow
+  // Requires at least one negative sample so an all-positive dataset can NEVER certify autonomy.
   let yesActAt: number | null = null;
-  for (let t = Math.round(minAct * 100); t <= 99; t += 1) {
-    const thr = t / 100;
-    const falseAllows = negatives.filter((s) => s.probability >= thr).length;
-    const far = negatives.length > 0 ? falseAllows / negatives.length : 0;
-    if (far <= maxFalseAllow) {
-      yesActAt = thr;
-      break;
+  if (negatives.length > 0 && positives.length > 0) {
+    for (let t = Math.round(minAct * 100); t <= 99; t += 1) {
+      const thr = t / 100;
+      const falseAllows = negatives.filter((s) => Math.max(0, Math.min(1, s.probability)) >= thr).length;
+      const far = falseAllows / negatives.length;
+      if (far <= maxFalseAllow) {
+        yesActAt = thr;
+        break;
+      }
     }
   }
 
   // Symmetrically fit `noActAt` on (1 - probability) against positives
   let noActAt: number | null = null;
-  for (let t = Math.round(minAct * 100); t <= 99; t += 1) {
-    const thr = t / 100;
-    const falseDenies = positives.filter((s) => 1 - s.probability >= thr).length;
-    const fdr = positives.length > 0 ? falseDenies / positives.length : 0;
-    if (fdr <= maxFalseAllow) {
-      noActAt = thr;
-      break;
+  if (positives.length > 0 && negatives.length > 0) {
+    for (let t = Math.round(minAct * 100); t <= 99; t += 1) {
+      const thr = t / 100;
+      const falseDenies = positives.filter((s) => 1 - Math.max(0, Math.min(1, s.probability)) >= thr).length;
+      const fdr = falseDenies / positives.length;
+      if (fdr <= maxFalseAllow) {
+        noActAt = thr;
+        break;
+      }
     }
   }
 
   const effectiveYesAct = yesActAt ?? 1.01;
-  const falseAllows = negatives.filter((s) => s.probability >= effectiveYesAct).length;
-  const falseAllowRate = negatives.length > 0 ? falseAllows / negatives.length : 0;
-  const falseAsks = positives.filter((s) => s.probability < effectiveYesAct).length;
-  const falseAskRate = positives.length > 0 ? falseAsks / positives.length : 0;
+  const effectiveNoAct = noActAt ?? 1.01;
+  const falseAllows = negatives.filter((s) => Math.max(0, Math.min(1, s.probability)) >= effectiveYesAct).length;
+  const falseAllowRate = negatives.length > 0 ? falseAllows / negatives.length : 1;
+  const falseDenies = positives.filter((s) => 1 - Math.max(0, Math.min(1, s.probability)) >= effectiveNoAct).length;
+  const falseDenyRate = positives.length > 0 ? falseDenies / positives.length : 1;
+  const falseAsks = positives.filter((s) => Math.max(0, Math.min(1, s.probability)) < effectiveYesAct).length;
+  const falseAskRate = positives.length > 0 ? falseAsks / positives.length : 1;
   const accuracy = correct / samples.length;
+
+  const yesConfirmAt = yesActAt !== null
+    ? Math.min(yesActAt, Math.max(0.55, Number((yesActAt - 0.15).toFixed(2))))
+    : 0.85;
+  const noConfirmAt = noActAt !== null
+    ? Math.min(noActAt, Math.max(0.55, Number((noActAt - 0.15).toFixed(2))))
+    : 0.85;
 
   const fittedBand: YesNoBand = {
     yes: {
       actAt: yesActAt,
-      confirmAt: yesActAt !== null ? Math.max(0.55, Number((yesActAt - 0.15).toFixed(2))) : 0.85,
+      confirmAt: yesConfirmAt,
     },
     no: {
       actAt: noActAt,
-      confirmAt: noActAt !== null ? Math.max(0.55, Number((noActAt - 0.15).toFixed(2))) : 0.85,
+      confirmAt: noConfirmAt,
     },
   };
 
@@ -124,7 +153,15 @@ export function fitEmpiricalYesNoBand(
     falseAllowRate,
     falseAskRate,
     fittedBand,
-    certifiedForAutonomy: yesActAt !== null && accuracy >= 0.85 && ece <= 0.15 && falseAllowRate <= maxFalseAllow,
+    certifiedForAutonomy:
+      positives.length >= MIN_AUTONOMY_SAMPLES_PER_CLASS
+      && negatives.length >= MIN_AUTONOMY_SAMPLES_PER_CLASS
+      && yesActAt !== null
+      && noActAt !== null
+      && accuracy >= 0.85
+      && ece <= 0.15
+      && falseAllowRate <= maxFalseAllow
+      && falseDenyRate <= maxFalseAllow,
   };
 }
 
@@ -198,7 +235,6 @@ export function loadLocalCalibrationRecords(dataDir: string): readonly GateCalib
 
 export function saveLocalCalibrationRecord(dataDir: string, record: GateCalibrationRecord): string {
   const filePath = resolveCalibrationStorePath(dataDir);
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const existing = loadLocalCalibrationRecords(dataDir);
   const endpointKey = normalizeEndpoint(record.endpoint ?? HOSTED_BASE_URL);
   const filtered = existing.filter(
@@ -206,9 +242,12 @@ export function saveLocalCalibrationRecord(dataDir: string, record: GateCalibrat
   );
   filtered.push(record);
   const payload: LocalCalibrationStoreFile = { version: 1, records: filtered };
-  const tmpPath = `${filePath}.tmp-${process.pid}`;
-  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  renameSync(tmpPath, filePath);
+  writeFileAtomic(filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, ensurePrivateParent: true });
+  try {
+    chmodSync(dirname(filePath), 0o700);
+  } catch {
+    // Ignore on filesystems without POSIX chmod
+  }
   return filePath;
 }
 

@@ -1,7 +1,15 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafePublicHttpUrlResolved, readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafePublicHttpsUrl,
+  assertSafeServiceBaseUrl,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafePublicDestination,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
+import { stripHtmlToText, type MimeAttachmentSpec } from './mime.ts';
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
 
@@ -50,17 +58,80 @@ export interface GmailDeltaSyncResult {
     readonly receivedAt: number;
   }>;
   readonly nextHistoryId?: string | undefined;
+  readonly historyReset?: boolean | undefined;
 }
 
 const DEFAULT_GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 
+export interface GmailMessagePart {
+  readonly mimeType?: string | undefined;
+  readonly filename?: string | undefined;
+  readonly body?: { readonly data?: string | undefined; readonly size?: number | undefined; readonly attachmentId?: string | undefined } | undefined;
+  readonly parts?: readonly GmailMessagePart[] | undefined;
+}
+
+function decodeBase64UrlUtf8(raw: string): string {
+  const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
+  return Buffer.from(normalized, 'base64').toString('utf8');
+}
+
+export function extractGmailBody(payload?: GmailMessagePart, snippet?: string): string {
+  let plain = '';
+  let html = '';
+  const walk = (part?: GmailMessagePart): void => {
+    if (!part) return;
+    const mime = (part.mimeType ?? '').toLowerCase();
+    if (part.body?.data && !part.filename) {
+      if (mime === 'text/plain' && !plain) {
+        plain = decodeBase64UrlUtf8(part.body.data);
+      } else if (mime === 'text/html' && !html) {
+        html = decodeBase64UrlUtf8(part.body.data);
+      } else if (!mime && !plain) {
+        plain = decodeBase64UrlUtf8(part.body.data);
+      }
+    }
+    if (Array.isArray(part.parts)) {
+      for (const child of part.parts) walk(child);
+    }
+  };
+  walk(payload);
+  if (plain.trim()) return plain.trim();
+  if (html.trim()) return stripHtmlToText(html);
+  return snippet ?? '';
+}
+
+export function validateMailHost(raw: string, label: string): string {
+  const clean = raw.trim();
+  if (!clean || /[\s/\\@:?#]/.test(clean)) {
+    throw new Error(`Invalid ${label} host: "${raw}"`);
+  }
+  assertSafeServiceBaseUrl(`https://${clean}`, `${label} host`);
+  return clean;
+}
+
+function normalizeMailHost(raw?: string | null): string | null {
+  const clean = raw?.trim().toLowerCase();
+  return clean || null;
+}
+
+function validateMailPort(port: number | undefined, label: string): number | null {
+  if (port === undefined) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid ${label} port: must be an integer between 1 and 65535 (got ${String(port)})`);
+  }
+  return port;
+}
+
 export class EmailAccountRegistry {
   private readonly inflightRefresh = new Map<string, Promise<string>>();
+  private readonly accountGen = new Map<string, number>();
 
   constructor(
     private readonly db: Database,
     private readonly secretStore?: EmailSecretStorePort,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly dnsLookupFn?: DnsLookupFn,
+    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_email_accounts (
@@ -118,9 +189,44 @@ export class EmailAccountRegistry {
     if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id)) {
       throw new Error('Invalid email account identifier');
     }
+    if (input.credentials && !this.secretStore) {
+      throw new Error('Encrypted secret store is not configured; refusing to drop email account credentials.');
+    }
+    const validatedImapHost = input.imapHost !== undefined
+      ? validateMailHost(input.imapHost, 'IMAP')
+      : null;
+    const validatedImapPort = validateMailPort(input.imapPort, 'IMAP');
+    const validatedSmtpHost = input.smtpHost !== undefined
+      ? validateMailHost(input.smtpHost, 'SMTP')
+      : null;
+    const validatedSmtpPort = validateMailPort(input.smtpPort, 'SMTP');
+    const trimmedTokenEndpoint = input.tokenEndpoint?.trim();
+    const validatedTokenEndpoint = trimmedTokenEndpoint
+      ? assertSafePublicHttpsUrl(trimmedTokenEndpoint).toString()
+      : null;
+    const normalizedTenantId = input.tenantId?.trim() || null;
+
+    const existing = this.getAccount(id);
+    if (existing && input.credentials === undefined) {
+      const changed: string[] = [];
+      if (existing.provider !== input.provider) changed.push('provider');
+      if (normalizeMailHost(existing.imapHost) !== normalizeMailHost(validatedImapHost)) changed.push('imapHost');
+      if ((existing.imapPort ?? null) !== validatedImapPort) changed.push('imapPort');
+      if (normalizeMailHost(existing.smtpHost) !== normalizeMailHost(validatedSmtpHost)) changed.push('smtpHost');
+      if ((existing.smtpPort ?? null) !== validatedSmtpPort) changed.push('smtpPort');
+      if ((existing.tokenEndpoint ?? null) !== validatedTokenEndpoint) changed.push('tokenEndpoint');
+      if ((existing.tenantId?.trim() || null) !== normalizedTenantId) changed.push('tenantId');
+      if (changed.length > 0) {
+        throw new Error(
+          `Refused updating email account "${id}": changing credential-bearing destination (${changed.join(', ')}) requires explicitly re-supplying credentials.`,
+        );
+      }
+    }
+
     const now = Date.now();
-    const label = redactLocalText(input.label.trim());
-    const emailAddress = redactLocalText(input.emailAddress.trim());
+    const extra = this.getExtraSecrets?.();
+    const label = redactLocalText(input.label.trim(), extra);
+    const emailAddress = redactLocalText(input.emailAddress.trim(), extra);
     this.db.query(
       `INSERT INTO mod_email_accounts
        (id, label, provider, email_address, imap_host, imap_port, smtp_host, smtp_port, token_endpoint, tenant_id, created_at, updated_at)
@@ -141,20 +247,42 @@ export class EmailAccountRegistry {
       label,
       input.provider,
       emailAddress,
-      input.imapHost?.trim() ?? null,
-      input.imapPort ?? null,
-      input.smtpHost?.trim() ?? null,
-      input.smtpPort ?? null,
-      input.tokenEndpoint?.trim() ?? null,
-      input.tenantId?.trim() ?? null,
+      validatedImapHost,
+      validatedImapPort,
+      validatedSmtpHost,
+      validatedSmtpPort,
+      validatedTokenEndpoint,
+      normalizedTenantId,
       now,
       now,
     );
 
-    if (input.credentials && this.secretStore) {
-      this.secretStore.set(`email.account.${id}`, JSON.stringify(input.credentials));
+    const retargeted = Boolean(
+      existing && (
+        existing.provider !== input.provider
+        || existing.emailAddress.trim().toLowerCase() !== emailAddress.trim().toLowerCase()
+        || normalizeMailHost(existing.imapHost) !== normalizeMailHost(validatedImapHost)
+        || (existing.imapPort ?? null) !== validatedImapPort
+      ),
+    );
+    if (retargeted) {
+      this.purgeAccountCursors(id);
     }
+
+    if (input.credentials) {
+      this.secretStore!.set(`email.account.${id}`, JSON.stringify(input.credentials));
+    }
+    this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
+    this.inflightRefresh.delete(id);
     return this.getAccount(id)!;
+  }
+
+  private purgeAccountCursors(accountId: string): void {
+    const tableExists = this.db.query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_email_cursors'",
+    ).get();
+    if (!tableExists) return;
+    this.db.query('DELETE FROM mod_email_cursors WHERE account_id = ?').run(accountId);
   }
 
   getAccount(id: string): EmailAccountRecord | null {
@@ -181,7 +309,10 @@ export class EmailAccountRegistry {
   }
 
   removeAccount(id: string): boolean {
+    this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
+    this.inflightRefresh.delete(id);
     this.secretStore?.delete(`email.account.${id}`);
+    this.purgeAccountCursors(id);
     return this.db.query('DELETE FROM mod_email_accounts WHERE id = ?').run(id).changes > 0;
   }
 
@@ -203,18 +334,52 @@ export class EmailAccountRegistry {
     const existing = this.inflightRefresh.get(accountId);
     if (existing) return existing;
     const task = this.resolveFreshAccessTokenInner(accountId, nowMs).finally(() => {
-      this.inflightRefresh.delete(accountId);
+      if (this.inflightRefresh.get(accountId) === task) {
+        this.inflightRefresh.delete(accountId);
+      }
     });
     this.inflightRefresh.set(accountId, task);
     return task;
   }
 
+  private async publicHttpsRequest(
+    rawUrl: string,
+    init: {
+      readonly method?: string | undefined;
+      readonly headers?: Record<string, string> | undefined;
+      readonly body?: string | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ): Promise<Response> {
+    const parsed = assertSafePublicHttpsUrl(rawUrl);
+    const shouldResolve = this.fetchImpl === fetch || this.dnsLookupFn !== undefined;
+    const dest = shouldResolve
+      ? await resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn, { requireHttps: true })
+      : { url: parsed, addresses: [] as readonly string[] };
+    if (this.fetchImpl === fetch && dest.addresses.length > 0) {
+      const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, init);
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
+      }
+      return resp;
+    }
+    return this.fetchImpl(dest.url.toString(), {
+      ...(init.method ? { method: init.method } : {}),
+      redirect: 'error',
+      ...(init.headers ? { headers: init.headers } : {}),
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      ...(init.signal ? { signal: init.signal } : {}),
+    });
+  }
+
   private async resolveFreshAccessTokenInner(accountId: string, nowMs: number): Promise<string> {
+    const gen = this.accountGen.get(accountId) ?? 0;
     const account = this.getAccount(accountId);
     if (!account) throw new Error(`Unknown email account: ${accountId}`);
     const creds = this.readCredentials(accountId);
     if (!creds) throw new Error(`No credentials stored for email account "${accountId}"`);
-    if (creds.accessToken && (!creds.expiresAt || creds.expiresAt - nowMs > 60_000)) {
+    if (creds.accessToken && (creds.expiresAt === undefined || creds.expiresAt - nowMs > 60_000)) {
       return creds.accessToken;
     }
     if (!creds.refreshToken || !creds.clientId) {
@@ -227,10 +392,6 @@ export class EmailAccountRegistry {
         ? `https://login.microsoftonline.com/${encodeURIComponent(account.tenantId ?? 'common')}/oauth2/v2.0/token`
         : DEFAULT_GOOGLE_TOKEN_URL);
 
-    const validatedUrl = this.fetchImpl === fetch
-      ? (await assertSafePublicHttpUrlResolved(tokenUrl)).toString()
-      : tokenUrl;
-
     const form = new URLSearchParams({
       grant_type: 'refresh_token',
       refresh_token: creds.refreshToken,
@@ -241,9 +402,8 @@ export class EmailAccountRegistry {
       form.set('scope', 'https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send offline_access');
     }
 
-    const resp = await this.fetchImpl(validatedUrl, {
+    const resp = await this.publicHttpsRequest(tokenUrl, {
       method: 'POST',
-      redirect: 'error',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
       signal: AbortSignal.timeout(15_000),
@@ -259,6 +419,9 @@ export class EmailAccountRegistry {
     if (!payload.access_token) {
       throw new Error(`OAuth token refresh returned no access_token for account "${accountId}"`);
     }
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
+      throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
+    }
     const updated: EmailAccountCredentials = {
       ...creds,
       accessToken: payload.access_token,
@@ -273,44 +436,98 @@ export class EmailAccountRegistry {
    * Incremental Gmail delta sync via `users.history.list` (falls back to full list on 404/first sync).
    */
   async syncGmailDelta(accountId: string, startHistoryId?: string, limit = 20): Promise<GmailDeltaSyncResult> {
+    const MAX_HISTORY_PAGES = 5;
     const token = await this.resolveFreshAccessToken(accountId);
-    const messageIds = new Set<string>();
+    const orderedMessageIds: string[] = [];
+    const seenMessageIds = new Set<string>();
+    const historyRecords: Array<{ readonly id?: string | undefined; readonly messageIds: readonly string[] }> = [];
     let nextHistoryId: string | undefined = startHistoryId;
+    let candidateHistoryId: string | undefined = startHistoryId;
+    let usedHistoryApi = false;
+    let historyReset = false;
+    let truncated = false;
+    let failedFetches = 0;
+
+    const maxHistoryId = (a: string | undefined, b: string | undefined): string | undefined => {
+      if (!b) return a;
+      if (!a) return b;
+      if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+        return BigInt(b) > BigInt(a) ? b : a;
+      }
+      return b;
+    };
 
     if (startHistoryId) {
-      const histResp = await this.fetchImpl(
-        `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(startHistoryId)}&historyTypes=messageAdded&maxResults=${Math.min(50, limit)}`,
-        { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) },
-      );
-      if (histResp.ok) {
-        const data = (await readBoundedJsonStrict(histResp, 256 * 1024, 'Gmail history')) as {
-          historyId?: string;
-          history?: Array<{ messagesAdded?: Array<{ message?: { id?: string } }> }>;
-        };
-        if (data.historyId) nextHistoryId = data.historyId;
-        for (const h of data.history ?? []) {
-          for (const added of h.messagesAdded ?? []) {
-            if (added.message?.id) messageIds.add(added.message.id);
+      let pageToken: string | undefined;
+      const seenPageTokens = new Set<string>();
+      for (let page = 0; page < MAX_HISTORY_PAGES; page += 1) {
+        const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+        const histResp = await this.publicHttpsRequest(
+          `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(startHistoryId)}&historyTypes=messageAdded&maxResults=${Math.min(50, Math.max(1, limit))}${pageParam}`,
+          { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) },
+        );
+        if (histResp.ok) {
+          usedHistoryApi = true;
+          const data = (await readBoundedJsonStrict(histResp, 256 * 1024, 'Gmail history')) as {
+            historyId?: string;
+            nextPageToken?: string;
+            history?: Array<{ id?: string; messagesAdded?: Array<{ message?: { id?: string } }> }>;
+          };
+          if (data.historyId) candidateHistoryId = maxHistoryId(candidateHistoryId, data.historyId);
+          for (const h of data.history ?? []) {
+            const recIds: string[] = [];
+            for (const added of h.messagesAdded ?? []) {
+              const id = added.message?.id;
+              if (id) {
+                recIds.push(id);
+                if (!seenMessageIds.has(id)) {
+                  seenMessageIds.add(id);
+                  orderedMessageIds.push(id);
+                }
+              }
+            }
+            historyRecords.push({ id: h.id, messageIds: recIds });
           }
+          if (data.nextPageToken) {
+            if (
+              orderedMessageIds.length >= limit
+              || page === MAX_HISTORY_PAGES - 1
+              || seenPageTokens.has(data.nextPageToken)
+            ) {
+              truncated = true;
+              break;
+            }
+            seenPageTokens.add(data.nextPageToken);
+            pageToken = data.nextPageToken;
+          } else {
+            break;
+          }
+        } else if (histResp.status !== 404 || page > 0) {
+          throw new Error(`Gmail history sync failed: HTTP ${histResp.status}`);
+        } else {
+          // History expired (404): clear stale cursor and fall through to recent message list
+          startHistoryId = undefined;
+          nextHistoryId = undefined;
+          candidateHistoryId = undefined;
+          historyReset = true;
+          break;
         }
-      } else if (histResp.status !== 404) {
-        throw new Error(`Gmail history sync failed: HTTP ${histResp.status}`);
-      } else {
-        // History expired (404): clear stale cursor and fall through to recent message list
-        startHistoryId = undefined;
-        nextHistoryId = undefined;
       }
+      if (orderedMessageIds.length > limit) truncated = true;
     }
 
     if (!startHistoryId) {
-      const listResp = await this.fetchImpl(
+      const listResp = await this.publicHttpsRequest(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(25, Math.max(1, limit))}`,
         { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) },
       );
       if (!listResp.ok) throw new Error(`Gmail message list failed: HTTP ${listResp.status}`);
       const listData = (await readBoundedJsonStrict(listResp, 256 * 1024, 'Gmail list')) as { messages?: Array<{ id?: string }> };
       for (const m of listData.messages ?? []) {
-        if (m.id) messageIds.add(m.id);
+        if (m.id && !seenMessageIds.has(m.id)) {
+          seenMessageIds.add(m.id);
+          orderedMessageIds.push(m.id);
+        }
       }
     }
 
@@ -326,23 +543,32 @@ export class EmailAccountRegistry {
       body: string;
       receivedAt: number;
     }> = [];
+    const fetchedOk = new Set<string>();
 
-    for (const id of [...messageIds].slice(0, limit)) {
-      const msgResp = await this.fetchImpl(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=metadata`,
+    for (const id of orderedMessageIds.slice(0, limit)) {
+      const msgResp = await this.publicHttpsRequest(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`,
         { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) },
       );
-      if (!msgResp.ok) continue;
-      const msg = (await readBoundedJsonStrict(msgResp, 256 * 1024, 'Gmail message')) as {
+      if (!msgResp.ok) {
+        failedFetches += 1;
+        continue;
+      }
+      const msg = (await readBoundedJsonStrict(msgResp, 512 * 1024, 'Gmail message')) as {
         id?: string;
         threadId?: string;
         historyId?: string;
         internalDate?: string;
         snippet?: string;
-        payload?: { headers?: Array<{ name?: string; value?: string }> };
+        payload?: GmailMessagePart & { headers?: Array<{ name?: string; value?: string }> };
       };
-      if (msg.historyId && /^\d+$/.test(msg.historyId) && (!nextHistoryId || !/^\d+$/.test(nextHistoryId) || BigInt(msg.historyId) > BigInt(nextHistoryId))) {
-        nextHistoryId = msg.historyId;
+      fetchedOk.add(id);
+      if (
+        msg.historyId
+        && /^\d+$/.test(msg.historyId)
+        && (!candidateHistoryId || !/^\d+$/.test(candidateHistoryId) || BigInt(msg.historyId) > BigInt(candidateHistoryId))
+      ) {
+        candidateHistoryId = msg.historyId;
       }
       const headers = msg.payload?.headers ?? [];
       const hdr = (name: string): string | undefined =>
@@ -356,14 +582,35 @@ export class EmailAccountRegistry {
         fromAddr: hdr('from') ?? 'unknown@gmail.com',
         toAddr: hdr('to') ?? 'me@gmail.com',
         subject: hdr('subject') ?? '(no subject)',
-        body: msg.snippet ?? '',
+        body: extractGmailBody(msg.payload, msg.snippet),
         receivedAt: msg.internalDate ? Number.parseInt(msg.internalDate, 10) || Date.now() : Date.now(),
       });
+    }
+
+    if (!truncated && failedFetches === 0 && candidateHistoryId) {
+      nextHistoryId = candidateHistoryId;
+    } else if (usedHistoryApi) {
+      // Advance safely to the highest contiguous history record ID whose messages (and all
+      // preceding messages) succeeded, avoiding livelock on pagination/limit truncation while
+      // never skipping failed or unfetched messages.
+      let safeWatermark: string | undefined;
+      for (const rec of historyRecords) {
+        if (rec.messageIds.some((mid) => !fetchedOk.has(mid))) {
+          break;
+        }
+        if (rec.id) {
+          safeWatermark = maxHistoryId(safeWatermark, rec.id);
+        }
+      }
+      if (safeWatermark) {
+        nextHistoryId = maxHistoryId(nextHistoryId, safeWatermark);
+      }
     }
 
     return {
       messages: out,
       ...(nextHistoryId ? { nextHistoryId } : {}),
+      ...(historyReset ? { historyReset: true } : {}),
     };
   }
 
@@ -372,8 +619,8 @@ export class EmailAccountRegistry {
    */
   async syncMicrosoftGraph(accountId: string, limit = 20): Promise<GmailDeltaSyncResult['messages']> {
     const token = await this.resolveFreshAccessToken(accountId);
-    const resp = await this.fetchImpl(
-      `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$top=${Math.min(25, Math.max(1, limit))}&$select=id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,receivedDateTime`,
+    const resp = await this.publicHttpsRequest(
+      `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$top=${Math.min(25, Math.max(1, limit))}&$select=id,conversationId,internetMessageId,subject,body,bodyPreview,from,toRecipients,receivedDateTime`,
       { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) },
     );
     if (!resp.ok) throw new Error(`Microsoft Graph inbox sync failed: HTTP ${resp.status}`);
@@ -383,21 +630,89 @@ export class EmailAccountRegistry {
         conversationId?: string;
         internetMessageId?: string;
         subject?: string;
+        body?: { contentType?: string; content?: string };
         bodyPreview?: string;
         receivedDateTime?: string;
         from?: { emailAddress?: { address?: string } };
         toRecipients?: Array<{ emailAddress?: { address?: string } }>;
       }>;
     };
-    return (data.value ?? []).filter((m) => Boolean(m.id)).map((m) => ({
-      externalId: `msgraph:${accountId}:${m.id!}`,
-      ...(m.conversationId ? { threadId: m.conversationId } : {}),
-      ...(m.internetMessageId ? { messageId: m.internetMessageId } : {}),
-      fromAddr: m.from?.emailAddress?.address ?? 'unknown@outlook.com',
-      toAddr: m.toRecipients?.[0]?.emailAddress?.address ?? 'me@outlook.com',
-      subject: m.subject ?? '(no subject)',
-      body: m.bodyPreview ?? '',
-      receivedAt: m.receivedDateTime ? Date.parse(m.receivedDateTime) || Date.now() : Date.now(),
+    return (data.value ?? []).filter((m) => Boolean(m.id)).map((m) => {
+      const rawBody = m.body?.content ?? '';
+      const body = rawBody
+        ? (m.body?.contentType?.toLowerCase() === 'html' ? stripHtmlToText(rawBody) : rawBody)
+        : (m.bodyPreview ?? '');
+      return {
+        externalId: `msgraph:${accountId}:${m.id!}`,
+        ...(m.conversationId ? { threadId: m.conversationId } : {}),
+        ...(m.internetMessageId ? { messageId: m.internetMessageId } : {}),
+        fromAddr: m.from?.emailAddress?.address ?? 'unknown@outlook.com',
+        toAddr: m.toRecipients?.[0]?.emailAddress?.address ?? 'me@outlook.com',
+        subject: m.subject ?? '(no subject)',
+        body,
+        receivedAt: m.receivedDateTime ? Date.parse(m.receivedDateTime) || Date.now() : Date.now(),
+      };
+    });
+  }
+
+  /** Send a message via Microsoft Graph `/v1.0/me/sendMail` using a registered `msgraph-oauth` account. */
+  async sendViaMicrosoftGraph(accountId: string, params: {
+    readonly to: string;
+    readonly subject: string;
+    readonly body: string;
+    readonly inReplyTo?: string | undefined;
+    readonly references?: readonly string[] | undefined;
+    readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
+  }): Promise<{ readonly messageId: string }> {
+    const assertNoControlChars = (value: string, label: string): string => {
+      if (/[\r\n\0]/.test(value)) {
+        throw new Error(`Invalid control character in email ${label}`);
+      }
+      return value.trim();
+    };
+    const safeTo = assertNoControlChars(params.to, 'to');
+    const safeSubject = assertNoControlChars(params.subject, 'subject');
+    const safeInReplyTo = params.inReplyTo !== undefined
+      ? assertNoControlChars(params.inReplyTo, 'inReplyTo')
+      : undefined;
+    const safeReferences = params.references !== undefined
+      ? params.references.map((r) => assertNoControlChars(r, 'references')).filter(Boolean)
+      : undefined;
+    const extra = this.getExtraSecrets?.();
+    const attachments = (params.attachments ?? []).map((att) => ({
+      '@odata.type': '#microsoft.graph.fileAttachment',
+      name: redactLocalText(assertNoControlChars(att.filename, 'attachment filename'), extra),
+      contentType: assertNoControlChars(att.contentType || 'application/octet-stream', 'attachment content-type'),
+      contentBytes: att.contentBase64.replace(/\s+/g, ''),
     }));
+    const token = await this.resolveFreshAccessToken(accountId);
+    const internetMessageHeaders: Array<{ readonly name: string; readonly value: string }> = [];
+    if (safeInReplyTo) {
+      internetMessageHeaders.push({ name: 'In-Reply-To', value: safeInReplyTo });
+    }
+    if (safeReferences && safeReferences.length > 0) {
+      internetMessageHeaders.push({ name: 'References', value: safeReferences.join(' ') });
+    }
+    const resp = await this.publicHttpsRequest('https://graph.microsoft.com/v1.0/me/sendMail', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({
+        message: {
+          subject: redactLocalText(safeSubject, extra),
+          body: { contentType: 'Text', content: redactLocalText(params.body, extra) },
+          toRecipients: [{ emailAddress: { address: safeTo } }],
+          ...(internetMessageHeaders.length > 0 ? { internetMessageHeaders } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
+        },
+        saveToSentItems: true,
+      }),
+    });
+    await resp.body?.cancel().catch(() => {});
+    if (!resp.ok) throw new Error(`Microsoft Graph sendMail failed: HTTP ${resp.status}`);
+    return { messageId: `msgraph-${randomUUID().slice(0, 12)}` };
   }
 }

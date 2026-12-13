@@ -6,6 +6,7 @@
     { "path": "../../packages/contracts" },
     { "path": "../../packages/judgment" },
     { "path": "../../packages/policy" },
-    { "path": "../../packages/redaction" }
+    { "path": "../../packages/redaction" },
+    { "path": "../mod-browser" }
   ]
 }

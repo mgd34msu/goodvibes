@@ -73,8 +73,17 @@ export function extractAndVerifyCheckout(raw: RawCheckoutSummary): ExtractedChec
     const unit = item.unitPrice !== undefined ? parseMinorUnits(item.unitPrice, currency) : null;
     const line = item.lineTotal !== undefined ? parseMinorUnits(item.lineTotal, currency) : null;
 
+    if (item.unitPrice !== undefined && unit === null) {
+      issues.push(`Line ${i + 1} ("${item.name}") has unparseable unitPrice "${String(item.unitPrice)}"`);
+    }
+    if (item.lineTotal !== undefined && line === null) {
+      issues.push(`Line ${i + 1} ("${item.name}") has unparseable lineTotal "${String(item.lineTotal)}"`);
+    }
+
     if (unit === null && line === null) {
-      issues.push(`Line ${i + 1} ("${item.name}") is missing parseable price`);
+      if (item.unitPrice === undefined && item.lineTotal === undefined) {
+        issues.push(`Line ${i + 1} ("${item.name}") is missing parseable price`);
+      }
       continue;
     }
     let resolvedUnit: MinorUnits;
@@ -119,6 +128,8 @@ export function extractAndVerifyCheckout(raw: RawCheckoutSummary): ExtractedChec
     const parsed = parseDiscountMinorUnits(d, currency);
     if (parsed === null) {
       issues.push(`Unparseable discount value "${String(d)}"`);
+    } else if (!Number.isSafeInteger(discountsMinor + parsed)) {
+      issues.push('Checkout discounts overflow safe integer minor-unit range');
     } else {
       discountsMinor += parsed;
     }
@@ -141,15 +152,30 @@ export function extractAndVerifyCheckout(raw: RawCheckoutSummary): ExtractedChec
   const safeFees = feesMinor ?? 0;
   const safeStated = statedTotalMinor ?? 0;
 
-  const computedTotalMinor = itemsSubtotalMinor - discountsMinor + safeShipping + safeTax + safeFees;
-  const discrepancyMinor = safeStated - computedTotalMinor;
+  const afterDiscounts = itemsSubtotalMinor - discountsMinor;
+  const withShipping = afterDiscounts + safeShipping;
+  const withTax = withShipping + safeTax;
+  const computedTotalMinor = withTax + safeFees;
+  const computedSafe =
+    Number.isSafeInteger(afterDiscounts)
+    && Number.isSafeInteger(withShipping)
+    && Number.isSafeInteger(withTax)
+    && Number.isSafeInteger(computedTotalMinor);
+  if (!computedSafe) {
+    issues.push('Computed checkout total overflows safe integer minor-unit range');
+  }
 
-  if (statedTotalMinor !== null && discrepancyMinor !== 0) {
+  const discrepancyMinor = safeStated - computedTotalMinor;
+  if (computedSafe && !Number.isSafeInteger(discrepancyMinor)) {
+    issues.push('Checkout discrepancy overflows safe integer minor-unit range');
+  }
+
+  if (statedTotalMinor !== null && computedSafe && Number.isSafeInteger(discrepancyMinor) && discrepancyMinor !== 0) {
     issues.push(
       `Checkout math mismatch: computed ${formatMinorUnits(computedTotalMinor, currency)} vs stated ${formatMinorUnits(safeStated, currency)} (diff ${formatMinorUnits(discrepancyMinor, currency)})`,
     );
   }
-  if (computedTotalMinor < 0) {
+  if (computedSafe && computedTotalMinor < 0) {
     issues.push('Computed checkout total is negative');
   }
 

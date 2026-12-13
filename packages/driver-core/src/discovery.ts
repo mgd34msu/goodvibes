@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import type { DriverId } from '@goodvibes/contracts';
@@ -22,9 +22,28 @@ export function isHarnessPaused(driverId: DriverId): boolean {
   return driverId === 'antigravity' && ANTIGRAVITY_HARNESS_PAUSED;
 }
 
+const AGY_BINARY_NAMES = new Set([
+  'agy',
+  'agy.exe',
+  'agy.cmd',
+  'agy.bat',
+  'antigravity',
+  'antigravity.exe',
+  'antigravity.cmd',
+  'antigravity.bat',
+]);
+
 export function isAntigravityBinaryPath(binaryPath: string): boolean {
-  const base = basename(binaryPath.trim()).toLowerCase();
-  return base === 'agy' || base === 'agy.exe' || base === 'agy.cmd' || base === 'antigravity' || base === 'antigravity.exe';
+  const trimmed = binaryPath.trim();
+  if (!trimmed) return false;
+  if (AGY_BINARY_NAMES.has(basename(trimmed).toLowerCase())) return true;
+  try {
+    if (existsSync(trimmed)) {
+      const real = realpathSync(trimmed);
+      if (AGY_BINARY_NAMES.has(basename(real).toLowerCase())) return true;
+    }
+  } catch { /* ignore broken/unreadable path */ }
+  return false;
 }
 
 export function getKnownBinarySearchDirs(env: Readonly<Record<string, string | undefined>> = process.env): string[] {
@@ -86,6 +105,7 @@ export function resolveHarnessBinary(
   binaryNameOrPath: string,
   options?: {
     readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+    readonly cwd?: string | undefined;
     readonly extraDirs?: readonly string[] | undefined;
     readonly allowPausedAntigravity?: boolean | undefined;
   },
@@ -96,7 +116,10 @@ export function resolveHarnessBinary(
     return null;
   }
   if (isAbsolute(trimmed) || trimmed.includes('/') || trimmed.includes('\\')) {
-    const abs = resolve(trimmed);
+    const abs = options?.cwd ? resolve(options.cwd, trimmed) : resolve(trimmed);
+    if (!options?.allowPausedAntigravity && ANTIGRAVITY_HARNESS_PAUSED && isAntigravityBinaryPath(abs)) {
+      return null;
+    }
     return existsSync(abs) && isExecutableFile(abs) ? abs : null;
   }
   const searchDirs = [
@@ -106,10 +129,30 @@ export function resolveHarnessBinary(
   for (const dir of searchDirs) {
     const candidate = join(dir, trimmed);
     if (existsSync(candidate) && isExecutableFile(candidate)) {
+      if (!options?.allowPausedAntigravity && ANTIGRAVITY_HARNESS_PAUSED && isAntigravityBinaryPath(candidate)) {
+        return null;
+      }
       return candidate;
     }
   }
   return null;
+}
+
+/**
+ * Returns `true` if `binaryNameOrPath` directly names OR resolves via `$PATH`/symlinks
+ * to a paused Antigravity (`agy`) binary.
+ */
+export function isPausedAntigravityCommand(
+  binaryNameOrPath: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  cwd?: string,
+): boolean {
+  if (!ANTIGRAVITY_HARNESS_PAUSED) return false;
+  const trimmed = binaryNameOrPath.trim();
+  if (!trimmed) return false;
+  if (isAntigravityBinaryPath(trimmed)) return true;
+  const resolved = resolveHarnessBinary(trimmed, { env, ...(cwd ? { cwd } : {}), allowPausedAntigravity: true });
+  return resolved !== null && isAntigravityBinaryPath(resolved);
 }
 
 export interface DiscoveredHarness {

@@ -1,4 +1,9 @@
-import { assertSafeServiceBaseUrlResolved, readBoundedJsonStrict } from './ssrf.ts';
+import {
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+} from './ssrf.ts';
 
 /**
  * Open, extensible local runtime discovery (single source of truth for BOTH
@@ -74,21 +79,25 @@ export interface DiscoverOpenAiModelsOptions {
   readonly timeoutMs?: number | undefined;
   readonly maxModels?: number | undefined;
   readonly fetchImpl?: LocalDiscoveryFetchLike | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
 /**
- * Query `GET <baseUrl>/models` on any OpenAI-compatible server with SSRF protection
- * and bounded JSON reading. Returns raw model IDs (empty array on unreachable/error).
+ * Query `GET <baseUrl>/models` on any OpenAI-compatible server with fail-closed SSRF protection,
+ * IP-pinned egress (when using real sockets), and bounded JSON reading.
  */
 export async function discoverOpenAiModels(
   baseUrl: string,
   options: DiscoverOpenAiModelsOptions = {},
 ): Promise<readonly string[]> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const safeBase = await assertSafeServiceBaseUrlResolved(baseUrl, 'local runtime baseUrl', {
-    ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+  const usePinnedRealSocket = fetchImpl === fetch;
+  const dest = await resolveSafeServiceDestination(baseUrl, 'local runtime baseUrl', {
+    dnsLookupFn: options.dnsLookupFn,
+    allowUnresolvedDns: !usePinnedRealSocket && !options.dnsLookupFn,
   });
+  const safeBase = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
   const timeoutMs = Math.max(250, Math.min(15_000, options.timeoutMs ?? 2_500));
   const maxModels = Math.max(1, Math.min(200, options.maxModels ?? 100));
 
@@ -108,16 +117,27 @@ export async function discoverOpenAiModels(
         ? [`${clean}/models`]
         : [`${clean}/v1/models`, `${clean}/models`];
 
+    const headers: Record<string, string> = {
+      accept: 'application/json',
+      ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
+    };
+
     for (const modelsUrl of candidates) {
-      const resp = await fetchImpl(modelsUrl, {
-        redirect: 'error',
-        headers: {
-          accept: 'application/json',
-          ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
-        },
-        signal: controller.signal,
-      });
-      if (!resp.ok) continue;
+      const resp = usePinnedRealSocket && dest.addresses.length > 0
+        ? await pinnedHttpRequestAnyAddress(new URL(modelsUrl), dest.addresses, {
+            method: 'GET',
+            headers,
+            signal: controller.signal,
+          })
+        : await fetchImpl(modelsUrl, {
+            redirect: 'error',
+            headers,
+            signal: controller.signal,
+          });
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        continue;
+      }
       const data = (await readBoundedJsonStrict(resp, 512 * 1024, 'OpenAI models')) as {
         data?: Array<{ id?: string }>;
         models?: Array<{ id?: string; name?: string }>;

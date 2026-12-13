@@ -1,3 +1,5 @@
+import { types as utilTypes } from 'node:util';
+
 /**
  * Clean 3-tier redactor for GoodVibes Next:
  *
@@ -6,9 +8,9 @@
  *                   NEVER collapses normal truncated code/JSON into `[REDACTED]`.
  *  2. `export`    — Everything in `local` PLUS owner-profile fields and home-dir /
  *                   OS-username anonymization for text leaving the owner's machine.
- *  3. `telemetry` — Metadata and counters only; withholds all free-text fields
- *                   (`prompt`, `response`, `content`, `stdout`, `args`, etc.) as
- *                   `[REDACTED_TEXT]`.
+ *  3. `telemetry` — Fail-closed strict allowlist: ONLY explicitly allowlisted metadata
+ *                   keys pass string values (still export-redacted); all undeclared
+ *                   string fields are withheld as `[REDACTED_TEXT]`.
  */
 
 export type RedactionTier = 'local' | 'export' | 'telemetry';
@@ -23,22 +25,156 @@ export interface ExportRedactionContext {
 const ISSUER_PATTERNS: ReadonlyArray<{ readonly pattern: RegExp; readonly replacement: string }> = [
   { pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
   { pattern: /\bgithub_pat_[A-Za-z0-9_]{36,}\b/g, replacement: '[REDACTED_GITHUB_TOKEN]' },
-  { pattern: /\bglpat-[A-Za-z0-9_-]{20,}\b/g, replacement: '[REDACTED_GITLAB_TOKEN]' },
-  { pattern: /\bxox[baprs]-[A-Za-z0-9-]{24,}\b/g, replacement: '[REDACTED_SLACK_TOKEN]' },
+  { pattern: /\bglpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_GITLAB_TOKEN]' },
+  { pattern: /\bxox[baprs]-[A-Za-z0-9-]{24,}(?![A-Za-z0-9-])/g, replacement: '[REDACTED_SLACK_TOKEN]' },
+  { pattern: /\bxapp-[A-Za-z0-9-]{24,}(?![A-Za-z0-9-])/g, replacement: '[REDACTED_SLACK_TOKEN]' },
+  { pattern: /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{20,}(?![A-Za-z0-9])/g, replacement: '[REDACTED_SLACK_WEBHOOK]' },
   { pattern: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, replacement: '[REDACTED_AWS_KEY]' },
-  { pattern: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g, replacement: '[REDACTED_API_KEY]' },
-  { pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g, replacement: '[REDACTED_API_KEY]' },
-  { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\s\S]*$)/g, replacement: '[REDACTED_PRIVATE_KEY]' },
-  { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, replacement: '[REDACTED_JWT]' },
+  { pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}\b/g, replacement: '[REDACTED_STRIPE_KEY]' },
+  { pattern: /\b\d{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_TELEGRAM_TOKEN]' },
+  { pattern: /\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_SENDGRID_KEY]' },
+  { pattern: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
+  { pattern: /\bkey-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
+  { pattern: /\bAIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_API_KEY]' },
+  { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*$)/g, replacement: '[REDACTED_PRIVATE_KEY]' },
+  { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g, replacement: '[REDACTED_JWT]' },
 ];
 
-const BEARER_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/-]{16,}=*)/gi;
+const BEARER_SCAN_RE = /\b(Bearer\s+)((?=[A-Za-z0-9._~+/:=-]{8,})[A-Za-z0-9._~+/-]+(?:[:=]+[A-Za-z0-9._~+/-]+)*(?:=+(?![A-Za-z0-9_~+/:=-]))?)/gi;
+const BASIC_SCAN_RE = /\b(Basic\s+)((?=[A-Za-z0-9+/=]{4,})[A-Za-z0-9+/]+(?:=+(?![A-Za-z0-9+/=-]))?)/gi;
+const TRAILING_AUTH_SCHEME_RE = /(?<![A-Za-z0-9_])(?:Bearer|Basic)$/i;
+const TRAILING_CREDENTIAL_KEY_DELIM_RE =
+  /(?:(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?)(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie|api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|credentials?|secret|token|cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)$/i;
+const TRAILING_CREDENTIAL_KEY_CAMEL_RE =
+  /(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?=[A-Z])(?:Authorization|ProxyAuthorization|Cookie|SetCookie|ApiKey|APIKey|Password|Passwd|Passphrase|ClientSecret|AccessToken|RefreshToken|AuthToken|PrivateKey|SecretKey|SigningKey|Credentials?|Secret|Token|Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)$/;
+const KNOWN_AUTH_HEADER_KEY_RE = /^(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie)$/i;
+const TRAILING_KEY_CONTINUATION_RE = /^([_-][A-Za-z0-9_-]{1,64}|\s+code)(?=\s*[:=])/i;
+const URL_CREDENTIALS_RE = /\b(https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/([^:@/\s]{0,128}):([^@/\s]{1,4096})@/gi;
+const COOKIE_HEADER_RE = /\b((?:set-)?cookie\s*:\s*)([^\r\n]+)/gi;
+const AUTH_HEADER_RE = /\b((?:proxy-)?authorization\s*:\s*)([^\r\n]+)/gi;
+
+function matchTrailingCredentialKey(value: string): RegExpExecArray | null {
+  const delimMatch = TRAILING_CREDENTIAL_KEY_DELIM_RE.exec(value);
+  const camelMatch = TRAILING_CREDENTIAL_KEY_CAMEL_RE.exec(value);
+  if (delimMatch && camelMatch) {
+    return delimMatch.index <= camelMatch.index ? delimMatch : camelMatch;
+  }
+  return delimMatch ?? camelMatch;
+}
+
+function isPlainCredentialKey(key: string): boolean {
+  return !/\d/.test(key.replace(/(?:cvv|cvc)2$/i, ''));
+}
+
+function isPlainWordAssignment(token: string): boolean {
+  if (!token.includes('=')) return false;
+  if (token.includes(':')) return false;
+  const trimmed = token.replace(/=+$/, '');
+  if (!trimmed.includes('=')) return false;
+  const parts = trimmed.split('=');
+  if (parts.length !== 2) return false;
+  const [lhs, rhs] = parts;
+  return Boolean(
+    lhs && rhs
+    && lhs.length < 8
+    && rhs.length < 8
+    && isPlainEnglishWord(lhs)
+    && isPlainEnglishWord(rhs),
+  );
+}
+
+function redactAuthSchemeRuns(text: string, schemeRe: RegExp, minLength = 8): string {
+  schemeRe.lastIndex = 0;
+  let out = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = schemeRe.exec(text)) !== null) {
+    const full = match[0];
+    const prefix = match[1]!;
+    const token = match[2]!;
+    const start = match.index;
+    const end = start + full.length;
+    const after = text.slice(end);
+    let trailing: RegExpExecArray | null = null;
+    // Check internal `:` or `=` separators left-to-right for an embedded credential key (e.g. `Bearer ab/password=secret` or `Bearer tok/card_cvv=123`)
+    for (let i = 1; i < token.length; i += 1) {
+      const ch = token[i];
+      if (ch !== '=' && ch !== ':') continue;
+      const beforeSep = token.slice(0, i);
+      const afterSep = token.slice(i);
+      const credMatch = matchTrailingCredentialKey(beforeSep);
+      if (credMatch) {
+        const matchedKey = credMatch[0];
+        const allowFullRewind = ch === '='
+          || KNOWN_AUTH_HEADER_KEY_RE.test(matchedKey)
+          || isPlainCredentialKey(matchedKey);
+        if (credMatch.index > 0 || allowFullRewind) {
+          trailing = credMatch;
+          break;
+        }
+      }
+      if (afterSep.startsWith('=') && TRAILING_AUTH_SCHEME_RE.test(beforeSep)) {
+        const authMatch = TRAILING_AUTH_SCHEME_RE.exec(beforeSep);
+        if (authMatch) {
+          trailing = authMatch;
+          break;
+        }
+      }
+    }
+    if (!trailing) {
+      trailing = TRAILING_AUTH_SCHEME_RE.exec(token);
+    }
+    if (!trailing) {
+      let credTrailing: RegExpExecArray | null = null;
+      let afterKey = after;
+      if (/^\s*[:=]/.test(after)) {
+        credTrailing = matchTrailingCredentialKey(token);
+      } else {
+        const cont = TRAILING_KEY_CONTINUATION_RE.exec(after);
+        if (cont) {
+          const combinedMatch = matchTrailingCredentialKey(token + cont[1]!);
+          if (combinedMatch && combinedMatch.index < token.length) {
+            credTrailing = combinedMatch;
+            afterKey = after.slice(cont[1]!.length);
+          }
+        }
+      }
+      if (credTrailing) {
+        const matchedKey = credTrailing[0];
+        const allowFullRewind = /^\s*=/.test(afterKey)
+          || KNOWN_AUTH_HEADER_KEY_RE.test(matchedKey)
+          || isPlainCredentialKey(matchedKey);
+        if (credTrailing.index > 0 || allowFullRewind) {
+          trailing = credTrailing;
+        }
+      }
+    }
+    if (trailing) {
+      // Token ended with another scheme keyword or adjacent credential/header key (e.g. `Bearer ab/Basic <secret>` or `Bearer ab/password=<secret>`):
+      // rewind before that keyword so subsequent scheme/header/assignment redactors redact the adjacent credential cleanly!
+      const rewindPos = start + prefix.length + trailing.index;
+      const beforeTrailing = token.slice(0, trailing.index);
+      const maskedHead = beforeTrailing.length >= minLength && !isPlainEnglishWord(beforeTrailing) && !isPlainWordAssignment(beforeTrailing)
+        ? `${prefix}[REDACTED_TOKEN]`
+        : text.slice(start, rewindPos);
+      out += text.slice(lastIndex, start) + maskedHead;
+      lastIndex = rewindPos;
+      schemeRe.lastIndex = rewindPos;
+      continue;
+    }
+    if (token.length >= minLength && !isPlainEnglishWord(token) && !isPlainWordAssignment(token)) {
+      out += text.slice(lastIndex, start) + `${prefix}[REDACTED_TOKEN]`;
+      lastIndex = end;
+    }
+  }
+  return lastIndex === 0 ? text : out + text.slice(lastIndex);
+}
 
 const SECRET_KEY_TOKENS: ReadonlySet<string> = new Set([
   'token', 'accesstoken', 'refreshtoken', 'idtoken', 'bearertoken', 'authtoken',
   'apikey', 'secret', 'secretkey', 'clientsecret', 'password', 'passwd', 'passphrase',
   'privatekey', 'signingkey', 'authorization', 'cookie', 'setcookie', 'credential',
-  'credentials', 'cvv', 'cvc', 'csc', 'pan', 'cardnumber', 'securitycode',
+  'credentials', 'cvv', 'cvv2', 'cvc', 'cvc2', 'csc', 'pan', 'cardnumber', 'securitycode', 'cardcode',
 ]);
 
 const CARD_PARENT_TOKENS: ReadonlySet<string> = new Set([
@@ -48,7 +184,7 @@ const CARD_PARENT_TOKENS: ReadonlySet<string> = new Set([
 
 const CARD_LEAF_TOKENS: ReadonlySet<string> = new Set([
   'number', 'pan', 'expiry', 'expirymonth', 'expiryyear', 'expmonth', 'expyear',
-  'cvv', 'cvc', 'csc', 'securitycode', 'cardholdername', 'ccname',
+  'cvv', 'cvv2', 'cvc', 'cvc2', 'csc', 'securitycode', 'cardcode', 'cardholdername', 'ccname',
 ]);
 
 const PROFILE_KEY_TOKENS: ReadonlySet<string> = new Set([
@@ -56,11 +192,38 @@ const PROFILE_KEY_TOKENS: ReadonlySet<string> = new Set([
   'shippingaddress', 'billingaddress', 'ssn', 'socialsecuritynumber', 'dateofbirth', 'dob',
 ]);
 
-const TELEMETRY_FREE_TEXT_TOKENS: ReadonlySet<string> = new Set([
-  'prompt', 'response', 'content', 'body', 'text', 'stdout', 'stderr', 'output',
-  'command', 'cmd', 'args', 'arguments', 'toolinput', 'preview', 'message', 'messages',
-  'summary', 'detail', 'title', 'task', 'query', 'path', 'filepath',
+/**
+ * Fail-closed allowlist of safe metadata field names permitted to carry short string scalars
+ * in `telemetry` tier. Every undeclared string field is withheld as `[REDACTED_TEXT]`.
+ */
+const TELEMETRY_ALLOWED_STRING_KEYS: ReadonlySet<string> = new Set([
+  'id', 'sessionid', 'turnid', 'eventid', 'runid', 'stepid', 'nodeid', 'driverid', 'driver',
+  'provider', 'providerid', 'model', 'modelid', 'kind', 'type', 'status', 'state', 'phase',
+  'action', 'decision', 'riskclass', 'autonomylevel', 'permissionmode', 'hitlprofile',
+  'tier', 'scope', 'code', 'stopreason', 'battery', 'batteryid', 'site', 'version',
+  'platform', 'arch', 'source', 'surface', 'channel', 'role', 'category', 'severity',
+  'toolname', 'method', 'protocol', 'transport', 'currency', 'unit', 'outcome',
+  'eventtype', 'metric', 'name',
 ]);
+
+const TELEMETRY_ALLOWED_SCALAR_KEYS: ReadonlySet<string> = new Set([
+  'ok', 'success', 'enabled', 'disabled', 'active', 'count', 'total', 'bytes',
+  'tokens', 'inputtokens', 'outputtokens', 'costusd', 'durationms', 'latencyms',
+  'exitcode', 'httpstatus', 'retrycount', 'when', 'timestamp', 'at',
+  'createdat', 'updatedat', 'startedat', 'finishedat',
+]);
+
+const TELEMETRY_ALLOWED_CONTAINER_KEYS: ReadonlySet<string> = new Set([
+  'meta', 'metadata', 'usage', 'metrics', 'stats', 'counts', 'timings', 'latency',
+  'err', 'error', 'result', 'summary', 'windows', 'tags', 'capabilities', 'limits',
+]);
+
+function isSafeTelemetryKeyName(key: string): boolean {
+  const norm = normalizeToken(key);
+  return TELEMETRY_ALLOWED_STRING_KEYS.has(norm)
+    || TELEMETRY_ALLOWED_SCALAR_KEYS.has(norm)
+    || TELEMETRY_ALLOWED_CONTAINER_KEYS.has(norm);
+}
 
 const SIBLING_KEY_TOKENS: ReadonlySet<string> = new Set([
   'key', 'name', 'field', 'header', 'env', 'var', 'setting', 'configkey', 'secretkey', 'credentialkey',
@@ -69,6 +232,8 @@ const SIBLING_KEY_TOKENS: ReadonlySet<string> = new Set([
 const SIBLING_VALUE_TOKENS: ReadonlySet<string> = new Set([
   'value', 'val', 'data', 'raw', 'text', 'content', 'newvalue', 'oldvalue', 'previousvalue', 'rawvalue',
 ]);
+
+const MAX_STRUCTURED_REDACTION_NODES = 10_000;
 
 function normalizeToken(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -97,38 +262,33 @@ function luhnValid(digits: string): boolean {
 
 function matchesPaymentCardIin(digits: string): boolean {
   const len = digits.length;
-  // Visa: 4xxx (13, 16, or 19 digits)
   if (digits.startsWith('4') && (len === 13 || len === 16 || len === 19)) return true;
-  // Mastercard: 51-55 or 2221-2720 (16 digits)
   if (len === 16) {
     const p2 = Number.parseInt(digits.slice(0, 2), 10);
     const p4 = Number.parseInt(digits.slice(0, 4), 10);
     if ((p2 >= 51 && p2 <= 55) || (p4 >= 2221 && p4 <= 2720)) return true;
   }
-  // Amex: 34 or 37 (15 digits)
   if (len === 15 && (digits.startsWith('34') || digits.startsWith('37'))) return true;
-  // Discover: 6011, 65, 644-649 (16 or 19 digits)
   if ((len === 16 || len === 19) && (digits.startsWith('6011') || digits.startsWith('65') || /^64[4-9]/.test(digits))) return true;
-  // JCB: 3528-3589 (16-19 digits)
   if (len >= 16 && len <= 19) {
     const p4 = Number.parseInt(digits.slice(0, 4), 10);
     if (p4 >= 3528 && p4 <= 3589) return true;
   }
-  // Diners Club: 300-305, 36, 38 (14-16 digits)
   if (len >= 14 && len <= 16 && (/^30[0-5]/.test(digits) || digits.startsWith('36') || digits.startsWith('38'))) return true;
-  // UnionPay: 62 (16-19 digits)
   if (len >= 16 && len <= 19 && digits.startsWith('62')) return true;
   return false;
 }
 
 function redactPaymentCards(text: string): string {
-  return text.replace(/\b(?:\d[ -]?){13,19}\b/g, (match) => {
-    const digits = match.replace(/[ -]/g, '');
+  return text.replace(/(?<!\d)\d(?:[\s-]{0,3}\d){12,18}(?!\d)/g, (match) => {
+    const digits = match.replace(/[\s-]/g, '');
     return matchesPaymentCardIin(digits) && luhnValid(digits) ? '[REDACTED_CARD]' : match;
   });
 }
 
 function isPlainEnglishWord(token: string): boolean {
+  // Never exempt >=8-char hex tokens (e.g. `deadbeefcafebabe`) as plain English words
+  if (token.length >= 8 && /^[a-f0-9]+$/i.test(token)) return false;
   return /^[A-Za-z][a-z]{1,18}$/.test(token) && /[aeiouy]/i.test(token);
 }
 
@@ -137,25 +297,40 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
   if (text.length === 0) return text;
   let out = text;
   if (secretValues.length > 0) {
-    const sortedSecrets = [...secretValues].filter((s) => s.length >= 6).sort((a, b) => b.length - a.length);
+    const sortedSecrets = [...secretValues].filter((s) => s.length >= 4).sort((a, b) => b.length - a.length);
     for (const secret of sortedSecrets) {
       out = out.split(secret).join('[REDACTED]');
     }
   }
+  // Mask embedded URL passwords while preserving scheme/user/host
+  out = out.replace(URL_CREDENTIALS_RE, (_full, scheme: string, user: string) => `${scheme}://${user}:[REDACTED]@`);
   for (const { pattern, replacement } of ISSUER_PATTERNS) {
-    out = out.replace(pattern, replacement);
+    out = out.replace(pattern, () => replacement);
   }
-  out = out.replace(BEARER_RE, (full, prefix: string, token: string) =>
-    isPlainEnglishWord(token) ? full : `${prefix}[REDACTED_TOKEN]`,
-  );
-  // Explicit credential-named inline assignments (idempotent on all [REDACTED_*] tokens, handles bare api_key=... and JSON-quoted "api_key": "...")
+  out = redactAuthSchemeRuns(out, BEARER_SCAN_RE, 8);
+  out = redactAuthSchemeRuns(out, BASIC_SCAN_RE, 4);
+  out = out.replace(AUTH_HEADER_RE, (_full, prefix: string) => `${prefix}[REDACTED_AUTH]`);
+  out = out.replace(COOKIE_HEADER_RE, (_full, prefix: string) => `${prefix}[REDACTED_COOKIE]`);
+  // Explicit credential-named inline assignments (supports prefixed keys like OPENAI_API_KEY=, database_password=, x-auth-token:, JSON "cookie"/"authorization"/"credentials":, escaped & truncated quotes)
   out = out.replace(
-    /((?:["'])?\b(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key)\b(?:["'])?\s*[:=]\s*)(?:\[REDACTED(?:_[A-Z]+)*\][^\s,;}\]]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)/gi,
-    '$1[REDACTED]',
+    /((?:["'])?(?:[A-Za-z0-9_-]{0,48}[_-])?(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\b(?:["'])?\s*[:=]\s*)(\[REDACTED(?:_[A-Z]+)*\][^\s,;}\]]*|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*\\?|'(?:\\.|[^'\\\r\n])*\\?|[^\s,;}\]]+)/gi,
+    (_full, prefix: string, val: string) => {
+      if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) return `${prefix}"[REDACTED]"`;
+      if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) return `${prefix}'[REDACTED]'`;
+      if (val.startsWith('"')) return `${prefix}"[REDACTED]`;
+      if (val.startsWith("'")) return `${prefix}'[REDACTED]`;
+      return `${prefix}[REDACTED]`;
+    },
   );
-  // Inline payment card security codes (CVV/CVC/CSC/security code)
+  // Inline payment card security codes (CVV/CVC/CSC/security code):
+  // Pass 1: case-insensitive standalone or delimiter-prefixed (e.g. `cvv=123`, `card_cvv=123`, `card-cvc2: "4567"`)
   out = out.replace(
-    /((?:["'])?\b(?:cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/gi,
+    /((?:["'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/gi,
+    '$1[REDACTED_CVV]',
+  );
+  // Pass 2: case-sensitive camelCase & PascalCase (e.g. `cardCvv=123`, `CardCvv=123`, `my_cardCvv=123`, `card2Cvv=123`, `PaymentCardCvc=456`, `CardSecurityCode=789`; keeps ALLCAPS `DISCCSC`/`V2CSC` excluded)
+  out = out.replace(
+    /((?:["'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/g,
     '$1[REDACTED_CVV]',
   );
   out = redactPaymentCards(out);
@@ -171,9 +346,9 @@ export function redactExportText(text: string, ctx: ExportRedactionContext = {})
     for (const val of sorted) {
       const escaped = escapeRegExp(val);
       const re = val.length <= 4
-        ? new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, 'gi')
-        : new RegExp(escaped, 'gi');
-      out = out.replace(re, '[REDACTED_PROFILE]');
+        ? new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu')
+        : new RegExp(escaped, 'giu');
+      out = out.replace(re, () => '[REDACTED_PROFILE]');
     }
   }
   if (ctx.homeDirectory) {
@@ -181,14 +356,24 @@ export function redactExportText(text: string, ctx: ExportRedactionContext = {})
     const sep = Math.max(home.lastIndexOf('/'), home.lastIndexOf('\\'));
     if (sep >= 0 && sep < home.length - 1) {
       const replacement = `${home.slice(0, sep + 1)}[REDACTED]`;
-      out = out.replace(new RegExp(`${escapeRegExp(home)}(?![A-Za-z0-9_-])`, 'g'), replacement);
+      // Case-insensitive match (macOS/Windows paths) without mangling sibling dirs like `/home/alice.old`
+      out = out.replace(new RegExp(`${escapeRegExp(home)}(?![\\p{L}\\p{N}_.-])`, 'giu'), () => replacement);
     }
   }
   if (ctx.userName && ctx.userName.trim().length > 0) {
     const u = ctx.userName.trim();
-    out = out.replace(new RegExp(`(?<![A-Za-z0-9_.-])${escapeRegExp(u)}(?![A-Za-z0-9_-])`, 'g'), '[REDACTED]');
+    out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}_.-])${escapeRegExp(u)}(?![\\p{L}\\p{N}_.-])`, 'giu'), () => '[REDACTED]');
   }
   return out;
+}
+
+function splitKeyWords(key: string): string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .split(/[\s.\[\]\/:_-]+/)
+    .map((part) => part.toLowerCase().replace(/[^a-z0-9]/g, ''))
+    .filter(Boolean);
 }
 
 function classifyKey(
@@ -199,16 +384,294 @@ function classifyKey(
   const segs = [...pathPrefix, ...key.split(/[.\[\]\/:]+/).filter(Boolean)].map(normalizeToken).filter(Boolean);
   const leaf = segs.at(-1);
   if (leaf && SECRET_KEY_TOKENS.has(leaf)) return 'secret';
-  if (leaf && CARD_LEAF_TOKENS.has(leaf)) {
+  const words = splitKeyWords(key);
+  const lastWord = words.at(-1);
+  const lastTwoWords = words.length >= 2 ? `${words[words.length - 2]!}${lastWord!}` : undefined;
+  if (lastWord && SECRET_KEY_TOKENS.has(lastWord)) return 'secret';
+  if (lastTwoWords && SECRET_KEY_TOKENS.has(lastTwoWords)) return 'secret';
+  if ((leaf && CARD_LEAF_TOKENS.has(leaf)) || (lastWord && CARD_LEAF_TOKENS.has(lastWord)) || (lastTwoWords && CARD_LEAF_TOKENS.has(lastTwoWords))) {
+    const parentWords = [...pathPrefix.flatMap(splitKeyWords), ...words.slice(0, -1)];
     for (let i = 0; i < segs.length - 1; i += 1) {
       if (CARD_PARENT_TOKENS.has(segs[i]!)) return 'secret';
+    }
+    for (const pw of parentWords) {
+      if (CARD_PARENT_TOKENS.has(pw)) return 'secret';
     }
   }
   const flat = normalizeToken(key);
   if (SECRET_KEY_TOKENS.has(flat)) return 'secret';
-  if (tier !== 'local' && leaf && PROFILE_KEY_TOKENS.has(leaf)) return 'profile';
-  if (tier === 'telemetry' && leaf && TELEMETRY_FREE_TEXT_TOKENS.has(leaf)) return 'telemetry-text';
+  if (tier !== 'local' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
+    return 'profile';
+  }
+  if (tier === 'telemetry' && (!leaf || !TELEMETRY_ALLOWED_STRING_KEYS.has(leaf))) return 'telemetry-text';
   return undefined;
+}
+
+function isBinaryLike(value: object): boolean {
+  return ArrayBuffer.isView(value) || value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer);
+}
+
+function tryUnboxPrimitive(value: object): { readonly unboxed: true; readonly primitive: string | number | boolean } | { readonly unboxed: false } {
+  try {
+    if (utilTypes.isStringObject(value)) {
+      return { unboxed: true, primitive: String.prototype.valueOf.call(value) };
+    }
+    if (utilTypes.isNumberObject(value)) {
+      return { unboxed: true, primitive: Number.prototype.valueOf.call(value) };
+    }
+    if (utilTypes.isBooleanObject(value)) {
+      return { unboxed: true, primitive: Boolean.prototype.valueOf.call(value) };
+    }
+  } catch {
+    return { unboxed: false };
+  }
+  return { unboxed: false };
+}
+
+function allocateUniqueOutputKey(target: Record<string, unknown>, baseKey: string): string {
+  if (!Object.prototype.hasOwnProperty.call(target, baseKey)) return baseKey;
+  let idx = 2;
+  while (Object.prototype.hasOwnProperty.call(target, `${baseKey}_${idx}`)) idx += 1;
+  return `${baseKey}_${idx}`;
+}
+
+function readOwnSafeDataProperty(record: object, key: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(record, key);
+    if (!desc) return { ok: false };
+    if ('get' in desc && desc.get !== undefined) return { ok: false };
+    return { ok: true, value: desc.value };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function readSafeErrorName(err: Error): { readonly ok: boolean; readonly value: unknown } {
+  const ownDesc = readOwnSafeDataProperty(err, 'name');
+  if (ownDesc.ok) return ownDesc;
+  // If the Error instance defines an own getter/accessor for 'name', fail closed instead of invoking it!
+  if (Object.prototype.hasOwnProperty.call(err, 'name')) return { ok: false, value: undefined };
+  try {
+    let proto: object | null = Object.getPrototypeOf(err) as object | null;
+    let hops = 0;
+    while (proto !== null && hops < 16) {
+      hops += 1;
+      if (utilTypes.isProxy(proto)) return { ok: false, value: undefined };
+      const desc = readOwnSafeDataProperty(proto, 'name');
+      if (desc.ok && typeof desc.value === 'string') return desc;
+      proto = Object.getPrototypeOf(proto) as object | null;
+    }
+  } catch {
+    return { ok: false, value: undefined };
+  }
+  return { ok: true, value: Error.prototype.name };
+}
+
+interface RedactionBudget {
+  nodes: number;
+  readonly seen: WeakSet<object>;
+}
+
+function redactValueInternal(
+  value: unknown,
+  tier: RedactionTier,
+  ctx: ExportRedactionContext,
+  depth: number,
+  pathPrefix: readonly string[],
+  budget: RedactionBudget,
+): unknown {
+  budget.nodes += 1;
+  if (budget.nodes > MAX_STRUCTURED_REDACTION_NODES) return '[REDACTED_TRUNCATED]';
+
+  if (typeof value === 'string') {
+    // Telemetry tier is fail-closed BEFORE any JSON parsing: undeclared/top-level strings are withheld immediately
+    if (tier === 'telemetry') {
+      const leaf = pathPrefix.at(-1);
+      if (pathPrefix.length === 0 || !leaf || !TELEMETRY_ALLOWED_STRING_KEYS.has(normalizeToken(leaf))) {
+        return '[REDACTED_TEXT]';
+      }
+      const trimmed = value.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        return '[REDACTED_TEXT]';
+      }
+      return redactExportText(value, ctx);
+    }
+    const trimmed = value.trim();
+    if (depth < 4 && value.length <= 65_536 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        return JSON.stringify(redactValueInternal(parsed, tier, ctx, depth + 1, pathPrefix, budget));
+      } catch {
+        // Not valid JSON; treat as ordinary text.
+      }
+    }
+    return tier === 'export' ? redactExportText(value, ctx) : redactLocalText(value, ctx.secretValues);
+  }
+  if (value === null || typeof value === 'boolean' || typeof value === 'number') return value;
+  if (typeof value === 'undefined') return undefined;
+  if (depth >= 8) return '[...]';
+  if (typeof value !== 'object') return '[REDACTED]';
+
+  // Fail closed on Proxy objects (arbitrary traps)
+  if (utilTypes.isProxy(value)) return '[REDACTED]';
+
+  // Fail closed on binary buffers (never dump byte indices!)
+  if (isBinaryLike(value)) return '[REDACTED_BINARY]';
+
+  // Unbox boxed primitives (`new String(...)`, `new Number(...)`, `new Boolean(...)`)
+  const unboxed = tryUnboxPrimitive(value);
+  if (unboxed.unboxed) {
+    return redactValueInternal(unboxed.primitive, tier, ctx, depth, pathPrefix, budget);
+  }
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? '[INVALID_DATE]' : value.toISOString();
+  }
+
+  if (value instanceof Error) {
+    const errOut = Object.create(null) as Record<string, unknown>;
+    const readErrorField = (prop: 'name' | 'message' | 'stack', fallback?: unknown): { readonly ok: boolean; readonly value: unknown } => {
+      const ownDesc = readOwnSafeDataProperty(value, prop);
+      if (ownDesc.ok) return ownDesc;
+      // If the Error subclass defines an own getter/accessor for this property, fail closed instead of invoking it!
+      if (Object.prototype.hasOwnProperty.call(value, prop)) return { ok: false, value: undefined };
+      return { ok: true, value: fallback };
+    };
+    const nameField = readSafeErrorName(value);
+    const msgField = readErrorField('message', '');
+    const stackField = readErrorField('stack', undefined);
+    errOut['name'] = !nameField.ok
+      ? '[REDACTED]'
+      : typeof nameField.value === 'string'
+        ? redactValueInternal(nameField.value, tier, ctx, depth + 1, [...pathPrefix, 'name'], budget)
+        : 'Error';
+    errOut['message'] = !msgField.ok
+      ? '[REDACTED]'
+      : typeof msgField.value === 'string'
+        ? (tier === 'telemetry' ? '[REDACTED_TEXT]' : tier === 'export' ? redactExportText(msgField.value, ctx) : redactLocalText(msgField.value, ctx.secretValues))
+        : '[REDACTED]';
+    if (stackField.ok && typeof stackField.value === 'string' && tier !== 'telemetry') {
+      errOut['stack'] = tier === 'export' ? redactExportText(stackField.value, ctx) : redactLocalText(stackField.value, ctx.secretValues);
+    }
+    return errOut;
+  }
+
+  if (budget.seen.has(value)) return '[CIRCULAR]';
+  budget.seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const nextPrefix = tier === 'telemetry' ? [...pathPrefix, '[]'] : pathPrefix;
+      return value.map((item) => redactValueInternal(item, tier, ctx, depth + 1, nextPrefix, budget));
+    }
+
+    let keys: string[];
+    try {
+      keys = Object.keys(value);
+    } catch {
+      return '[REDACTED]';
+    }
+
+    let siblingSecret = false;
+    let siblingProfile = false;
+    const siblingPrefixes: string[][] = [];
+    for (const k of keys) {
+      const norm = normalizeToken(k);
+      const prop = readOwnSafeDataProperty(value, k);
+      if (!prop.ok) continue;
+      const v = prop.value;
+      if (norm === 'secret' && v === true) {
+        siblingSecret = true;
+        break;
+      }
+      if (typeof v === 'string' && SIBLING_KEY_TOKENS.has(norm)) {
+        const kind = classifyKey(v, pathPrefix, tier);
+        if (kind === 'secret') {
+          siblingSecret = true;
+          break;
+        }
+        if (kind === 'profile') siblingProfile = true;
+        const parts = v.split(/[.\[\]\/:]+/).filter(Boolean);
+        if (parts.length > 0 && siblingPrefixes.length < 10) siblingPrefixes.push(parts);
+      }
+    }
+
+    const out = Object.create(null) as Record<string, unknown>;
+    for (const k of keys) {
+      const prop = readOwnSafeDataProperty(value, k);
+      const rawSafeKey = tier !== 'local' ? redactExportText(k, ctx) : redactLocalText(k, ctx.secretValues);
+      // In telemetry tier, undeclared object keys are withheld as [REDACTED_KEY] so free-text keys cannot smuggle user content
+      const telemetryKeyAllowed = tier !== 'telemetry' || isSafeTelemetryKeyName(k);
+      const baseSafeKey = telemetryKeyAllowed ? rawSafeKey : '[REDACTED_KEY]';
+      const safeKey = allocateUniqueOutputKey(out, baseSafeKey);
+      const keyRedacted = rawSafeKey !== k;
+      const norm = normalizeToken(k);
+      const isSiblingVal = SIBLING_VALUE_TOKENS.has(norm);
+      const directKind = classifyKey(k, pathPrefix, tier);
+
+      let safeVal: unknown;
+      if (!prop.ok) {
+        safeVal = '[REDACTED]';
+      } else {
+        const v = prop.value;
+        if (keyRedacted || directKind === 'secret' || (siblingSecret && isSiblingVal)) {
+          safeVal = '[REDACTED]';
+        } else if (directKind === 'profile' || (siblingProfile && isSiblingVal)) {
+          safeVal = '[REDACTED_PROFILE]';
+        } else if (tier === 'telemetry' && !telemetryKeyAllowed) {
+          // Non-allowlisted telemetry keys withhold strings and nested subtrees fail-closed;
+          // preserve only safe non-identifying scalar primitives or explicit binary/proxy markers.
+          if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
+            safeVal = v;
+          } else if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
+            safeVal = '[REDACTED]';
+          } else if (typeof v === 'object' && v !== null && isBinaryLike(v)) {
+            safeVal = '[REDACTED_BINARY]';
+          } else {
+            safeVal = '[REDACTED_TEXT]';
+          }
+        } else if (directKind === 'telemetry-text' && typeof v === 'string') {
+          safeVal = '[REDACTED_TEXT]';
+        } else if (tier === 'telemetry' && TELEMETRY_ALLOWED_SCALAR_KEYS.has(norm) && !(typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined || v instanceof Date)) {
+          if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
+            safeVal = '[REDACTED]';
+          } else if (typeof v === 'object' && v !== null && isBinaryLike(v)) {
+            safeVal = '[REDACTED_BINARY]';
+          } else {
+            safeVal = '[REDACTED_TEXT]';
+          }
+        } else if (
+          tier === 'telemetry'
+          && TELEMETRY_ALLOWED_STRING_KEYS.has(norm)
+          && !TELEMETRY_ALLOWED_CONTAINER_KEYS.has(norm)
+          && !(typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined)
+        ) {
+          // String-only allowlisted telemetry keys must never accept arrays or objects (prevents `{ status: ['raw prompt'] }` or `{ status: { status: 'leaked' } }`)
+          if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
+            safeVal = '[REDACTED]';
+          } else if (typeof v === 'object' && v !== null && isBinaryLike(v)) {
+            safeVal = '[REDACTED_BINARY]';
+          } else {
+            safeVal = '[REDACTED_TEXT]';
+          }
+        } else {
+          const nextPrefix = isSiblingVal && siblingPrefixes.length > 0
+            ? [...pathPrefix, ...siblingPrefixes.flat()]
+            : [...pathPrefix, ...k.split(/[.\[\]\/:]+/).filter(Boolean)];
+          safeVal = redactValueInternal(v, tier, ctx, depth + 1, nextPrefix, budget);
+        }
+      }
+
+      Object.defineProperty(out, safeKey, {
+        value: safeVal,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  } finally {
+    budget.seen.delete(value);
+  }
 }
 
 /** Structurally redact any JSON-compatible value according to tier (`local`, `export`, `telemetry`). */
@@ -219,85 +682,8 @@ export function redactValue(
   depth = 0,
   pathPrefix: readonly string[] = [],
 ): unknown {
-  if (typeof value === 'string') {
-    if (tier === 'telemetry') {
-      const leaf = pathPrefix.at(-1);
-      if (pathPrefix.length === 0 || (leaf && TELEMETRY_FREE_TEXT_TOKENS.has(normalizeToken(leaf)))) {
-        return '[REDACTED_TEXT]';
-      }
-      return redactExportText(value, ctx);
-    }
-    const trimmed = value.trim();
-    if (depth < 4 && value.length <= 65_536 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        return JSON.stringify(redactValue(parsed, tier, ctx, depth + 1, pathPrefix));
-      } catch {
-        // Not valid JSON; treat as ordinary text.
-      }
-    }
-    return tier === 'export' ? redactExportText(value, ctx) : redactLocalText(value, ctx.secretValues);
-  }
-  if (value === null || typeof value === 'boolean' || typeof value === 'number') return value;
-  if (depth >= 8) return '[...]';
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, tier, ctx, depth + 1, pathPrefix));
-  }
-  if (typeof value !== 'object') return '[REDACTED]';
-
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record);
-  let siblingSecret = false;
-  let siblingProfile = false;
-  const siblingPrefixes: string[][] = [];
-  for (const k of keys) {
-    const norm = normalizeToken(k);
-    const v = record[k];
-    if (norm === 'secret' && v === true) {
-      siblingSecret = true;
-      break;
-    }
-    if (typeof v === 'string' && SIBLING_KEY_TOKENS.has(norm)) {
-      const kind = classifyKey(v, pathPrefix, tier);
-      if (kind === 'secret') {
-        siblingSecret = true;
-        break;
-      }
-      if (kind === 'profile') siblingProfile = true;
-      const parts = v.split(/[.\[\]\/:]+/).filter(Boolean);
-      if (parts.length > 0 && siblingPrefixes.length < 4) siblingPrefixes.push(parts);
-    }
-  }
-
-  const out = Object.create(null) as Record<string, unknown>;
-  for (const k of keys) {
-    const v = record[k];
-    const safeKey = tier !== 'local' ? redactExportText(k, ctx) : redactLocalText(k, ctx.secretValues);
-    const keyRedacted = safeKey !== k;
-    const norm = normalizeToken(k);
-    const isSiblingVal = SIBLING_VALUE_TOKENS.has(norm);
-    const directKind = classifyKey(k, pathPrefix, tier);
-
-    let safeVal: unknown;
-    if (keyRedacted || directKind === 'secret' || (siblingSecret && isSiblingVal)) {
-      safeVal = '[REDACTED]';
-    } else if (directKind === 'profile' || (siblingProfile && isSiblingVal)) {
-      safeVal = '[REDACTED_PROFILE]';
-    } else if (directKind === 'telemetry-text') {
-      safeVal = '[REDACTED_TEXT]';
-    } else {
-      const nextPrefix = isSiblingVal && siblingPrefixes.length > 0
-        ? [...pathPrefix, ...siblingPrefixes[0]!]
-        : [...pathPrefix, ...k.split(/[.\[\]\/:]+/).filter(Boolean)];
-      safeVal = redactValue(v, tier, ctx, depth + 1, nextPrefix);
-    }
-
-    Object.defineProperty(out, safeKey, {
-      value: safeVal,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  return out;
+  return redactValueInternal(value, tier, ctx, depth, pathPrefix, {
+    nodes: 0,
+    seen: new WeakSet<object>(),
+  });
 }

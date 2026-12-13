@@ -20,8 +20,7 @@ export function acpConnectionParty(
   const raw = env[ACP_STARTED_FOR_ENV];
   if (typeof raw !== 'string') return { party: 'owner' };
   const cleaned = sanitizePartyLabel(raw);
-  if (!cleaned) return { party: 'owner' };
-  return { party: 'other', who: cleaned };
+  return { party: 'other', who: cleaned || 'a caller the daemon started this agent for' };
 }
 
 /**

@@ -61,6 +61,9 @@ export function composeBatteries<const Parts extends ComposedBatteryParts>(confi
     const exempt = new Set<string>(battery.withoutContext ?? []);
     for (const [itemKey, item] of Object.entries(battery.items)) {
       const wireKey = `${alias}__${itemKey}`;
+      if (Object.hasOwn(questions, wireKey)) {
+        throw new Error(`composeBatteries("${config.name}") wire key collision on "${wireKey}"`);
+      }
       questions[wireKey] = item.question;
       if (exempt.has(itemKey) || !battery.context) {
         withoutContext.push(wireKey);
@@ -70,12 +73,24 @@ export function composeBatteries<const Parts extends ComposedBatteryParts>(confi
 
   const description = config.description ?? `Composed single-request battery: ${aliases.join(', ')}`;
   const sharedContext = contextSections.length > 0 ? contextSections.join('\n\n') : undefined;
+  const accuracyFloor = Math.max(...aliases.map((alias) => config.parts[alias]!.accuracyFloor));
+  const partModels = new Set<string>();
+  for (const alias of aliases) {
+    const pm = config.parts[alias]!.model;
+    if (pm !== undefined) partModels.add(pm);
+  }
+  if (config.model === undefined && partModels.size > 1) {
+    throw new Error(
+      `composeBatteries("${config.name}") cannot combine parts with conflicting pinned models: ${[...partModels].join(', ')}`,
+    );
+  }
+  const effectiveModel = config.model ?? (partModels.size === 1 ? [...partModels][0] : undefined);
   const header = {
     name: config.name,
     version: config.version,
     description,
-    accuracyFloor: 0.9,
-    ...(config.model !== undefined ? { model: config.model } : {}),
+    accuracyFloor,
+    ...(effectiveModel !== undefined ? { model: effectiveModel } : {}),
     ...(sharedContext !== undefined ? { context: sharedContext } : {}),
     ...(sharedContext !== undefined && withoutContext.length > 0 ? { withoutContext } : {}),
   };

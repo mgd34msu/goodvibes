@@ -109,13 +109,25 @@ export async function runCodemodeSandbox(options: {
   const maxMemoryMb = options.maxMemoryMb ?? DEFAULT_CODEMODE_MAX_MEMORY_MB;
   const initialStore = options.initialStore ?? {};
 
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      consoleLines: [],
+      textOutputs: [],
+      images: [],
+      storeUpdates: {},
+      error: 'codemode execution aborted',
+      aborted: true,
+    };
+  }
+
   const inBunfs = import.meta.url.includes('/$bunfs/') || import.meta.url.includes('/~BUN/');
   const shouldUseWorker = options.useWorker !== false && !inBunfs && typeof Worker === 'function';
 
   if (!shouldUseWorker) {
     const interruptBuf = new SharedArrayBuffer(8);
     const interruptView = new Int32Array(interruptBuf);
-    Atomics.store(interruptView, 0, options.signal?.aborted ? CODEMODE_INTERRUPT_ABORTED : CODEMODE_INTERRUPT_RUNNING);
+    Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_RUNNING);
     const onAbort = (): void => {
       Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_ABORTED);
     };
@@ -206,6 +218,7 @@ export async function runCodemodeSandbox(options: {
         return;
       }
       if (msg.type === 'tool-call') {
+        if (settled) return;
         void Promise.resolve()
           .then(() => options.callTool(msg.name, msg.args))
           .then(
@@ -246,6 +259,8 @@ export interface CodemodeHostOptions {
 /**
  * Create `codemode`, `codemode_classify`, and `codemode_generate_images` core tools.
  */
+const MAX_CODEMODE_SESSIONS = 128;
+
 export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefinition[] {
   const sessionStores = new Map<string, Record<string, unknown>>();
   const maxTimeoutMs = host.settings?.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_MS;
@@ -351,18 +366,43 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           schema: getToolJsonSchema(t),
         }));
 
-      const sessionStore = sessionStores.get(ctx.sessionId) ?? (Object.create(null) as Record<string, unknown>);
+      let sessionStore = sessionStores.get(ctx.sessionId);
+      if (sessionStore) {
+        // Refresh LRU order
+        sessionStores.delete(ctx.sessionId);
+      } else {
+        sessionStore = Object.create(null) as Record<string, unknown>;
+      }
       sessionStores.set(ctx.sessionId, sessionStore);
+      while (sessionStores.size > MAX_CODEMODE_SESSIONS) {
+        const oldestKey = sessionStores.keys().next().value;
+        if (oldestKey === undefined) break;
+        sessionStores.delete(oldestKey);
+      }
+
+      const localAbort = new AbortController();
+      const onParentAbort = (): void => {
+        localAbort.abort(ctx.signal.reason ?? new Error('codemode execution aborted'));
+      };
+      if (ctx.signal.aborted) {
+        onParentAbort();
+      } else {
+        ctx.signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+      const subCtx: ToolExecutionContext = { ...ctx, signal: localAbort.signal };
 
       const callTool: CodemodeToolCaller = async (name, args) => {
+        if (localAbort.signal.aborted) {
+          throw new Error('codemode execution aborted');
+        }
         if (name === 'codemode') throw new Error('Recursive codemode invocation is forbidden.');
         if (host.invokeTool) {
-          return host.invokeTool(name, args, ctx);
+          return host.invokeTool(name, args, subCtx);
         }
         const tool = host.registry.get(name);
         if (!tool) throw new Error(`Unknown tool "${name}"`);
         const parsed = tool.inputSchema.parse(args);
-        const res = await tool.execute(parsed, ctx);
+        const res = await tool.execute(parsed, subCtx);
         if (!res.ok) throw new Error(res.error || res.output || `Tool "${name}" failed`);
         return res.output;
       };
@@ -375,15 +415,22 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
           initialStore: sessionStore,
           timeoutMs: effectiveTimeout,
           maxMemoryMb,
-          signal: ctx.signal,
+          signal: localAbort.signal,
           callTool,
         });
       } catch (err) {
         return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
+      } finally {
+        ctx.signal.removeEventListener('abort', onParentAbort);
+        if (!localAbort.signal.aborted) {
+          localAbort.abort(new Error('codemode execution completed'));
+        }
       }
 
-      for (const [k, v] of Object.entries(result.storeUpdates)) {
-        sessionStore[k] = v;
+      if (result.ok) {
+        for (const [k, v] of Object.entries(result.storeUpdates)) {
+          sessionStore[k] = v;
+        }
       }
 
       const sections: string[] = [];

@@ -1,3 +1,8 @@
+import {
+  safeGetSessionStorage,
+  safeRemoveSessionStorage,
+} from './safe-browser.ts';
+
 export interface DaemonDiscoveryInfo {
   readonly pid?: number;
   readonly host?: string;
@@ -12,6 +17,32 @@ export interface DesktopInfo {
   readonly platform: string;
   readonly stateDir: string;
   readonly isDesktop: boolean;
+}
+
+export type DaemonWsUrlValidation =
+  | {
+      readonly ok: true;
+      readonly wsUrl: string;
+      readonly httpOrigin: string;
+      readonly isSameOrigin: boolean;
+      readonly isLoopback: boolean;
+      readonly isTls: boolean;
+      readonly crossOriginWarning: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+    };
+
+export interface ResolvedDaemonConnection {
+  readonly wsUrl: string;
+  readonly token?: string | undefined;
+  readonly discoveryPending?: boolean | undefined;
+  readonly blockedExternalWs?: {
+    readonly wsUrl: string;
+    readonly token?: string | undefined;
+    readonly reason: string;
+  } | undefined;
 }
 
 declare global {
@@ -32,40 +63,183 @@ async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Prom
   return result as T;
 }
 
-export async function resolveDaemonConnection(): Promise<{ readonly wsUrl: string; readonly token?: string | undefined }> {
+export function isLoopbackHostName(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+/** Validate a daemon HTTP(S) or WS(S) origin strictly (no embedded credentials, no non-HTTP(S)/WS(S) schemes). */
+export function parseSafeDaemonUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) return null;
+    if (parsed.username || parsed.password || !parsed.hostname) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Centrally validates and normalizes a daemon WebSocket/HTTP URL:
+ * - Rejects malformed URLs, embedded credentials, and non-HTTP(S)/WS(S) schemes.
+ * - Rejects plaintext `ws://` / `http://` targets unless loopback or same-origin.
+ * - Flags `crossOriginWarning` when target differs from the current HTTP(S) origin and is non-loopback.
+ */
+export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
+  const parsed = parseSafeDaemonUrl(raw);
+  if (!parsed) {
+    return {
+      ok: false,
+      error: 'Invalid daemon URL (expected ws://, wss://, http://, or https:// without embedded credentials).',
+    };
+  }
+  const isTls = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
+  const isLoopback = isLoopbackHostName(parsed.hostname);
+  const httpOrigin = `${isTls ? 'https:' : 'http:'}//${parsed.host}`;
+  const currentOrigin =
+    typeof window !== 'undefined' &&
+    window.location?.protocol?.startsWith('http') &&
+    window.location.origin &&
+    window.location.origin !== 'null'
+      ? window.location.origin
+      : undefined;
+  const isSameOrigin = currentOrigin !== undefined && httpOrigin === currentOrigin;
+
+  if (!isTls && !isLoopback && !isSameOrigin) {
+    return {
+      ok: false,
+      error: `Refusing plaintext remote daemon URL (${parsed.host}); use wss:// or https:// for non-loopback hosts.`,
+    };
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const wsPath = cleanPath.endsWith('/ws') ? cleanPath : `${cleanPath}/ws`;
+  const wsUrl = `${isTls ? 'wss:' : 'ws:'}//${parsed.host}${wsPath}`;
+
+  return {
+    ok: true,
+    wsUrl,
+    httpOrigin,
+    isSameOrigin,
+    isLoopback,
+    isTls,
+    crossOriginWarning: !isSameOrigin && !isLoopback,
+  };
+}
+
+function defaultSameOriginWsUrl(): string {
+  if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http') && window.location.host) {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${window.location.host}/ws`;
+  }
+  return 'ws://127.0.0.1:4878/ws';
+}
+
+function scrubSensitiveQueryParams(): { readonly queryWs: string | null; readonly queryToken: string | undefined } {
+  if (typeof window === 'undefined') return { queryWs: null, queryToken: undefined };
   const params = new URLSearchParams(window.location.search);
   const queryWs = params.get('ws');
   const queryToken = params.get('token') ?? undefined;
-  if (queryWs) return { wsUrl: queryWs, token: queryToken };
+  if (params.has('token') || params.has('ws')) {
+    params.delete('token');
+    params.delete('ws');
+    const remaining = params.toString();
+    const nextUrl = `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash}`;
+    try {
+      window.history.replaceState(null, '', nextUrl);
+    } catch {
+      // Restricted history API
+    }
+  }
+  return { queryWs, queryToken };
+}
 
-  const storedWs = window.sessionStorage.getItem('gv_ws_url');
-  const storedToken = window.sessionStorage.getItem('gv_ws_token') ?? undefined;
-  if (storedWs) return { wsUrl: storedWs, token: storedToken };
+export async function resolveDaemonConnection(): Promise<ResolvedDaemonConnection> {
+  const { queryWs, queryToken } = scrubSensitiveQueryParams();
+  let blockedExternalWs: ResolvedDaemonConnection['blockedExternalWs'];
+
+  if (queryWs) {
+    const validated = validateDaemonWsUrl(queryWs);
+    if (validated.ok) {
+      if (!validated.crossOriginWarning) {
+        return { wsUrl: validated.wsUrl, token: queryToken };
+      }
+      // Never auto-connect silently to a cross-origin `?ws=` target; require explicit user confirmation in ConnectionGate.
+      blockedExternalWs = {
+        wsUrl: validated.wsUrl,
+        ...(queryToken ? { token: queryToken } : {}),
+        reason: `Blocked unconfirmed external daemon URL from query parameter (${validated.wsUrl}). Confirm in the connection bar if you trust this host.`,
+      };
+    } else {
+      blockedExternalWs = {
+        wsUrl: defaultSameOriginWsUrl(),
+        reason: validated.error,
+      };
+    }
+  }
+
+  const storedWs = safeGetSessionStorage('gv_ws_url');
+  const storedToken = safeGetSessionStorage('gv_ws_token') ?? undefined;
+  if (storedWs) {
+    const validated = validateDaemonWsUrl(storedWs);
+    if (validated.ok) {
+      return {
+        wsUrl: validated.wsUrl,
+        token: storedToken,
+        ...(blockedExternalWs ? { blockedExternalWs } : {}),
+      };
+    }
+    // Clear corrupt/invalid persisted URL so reload recovery is never wedged
+    safeRemoveSessionStorage('gv_ws_url');
+    safeRemoveSessionStorage('gv_ws_token');
+  }
 
   if (isTauriDesktop()) {
     // Retry briefly so an auto-started local daemon has time to write daemon.json on cold boot
-    for (let attempt = 0; attempt < 10; attempt += 1) {
+    for (let attempt = 0; attempt < 16; attempt += 1) {
       try {
         const info = await invokeTauri<DaemonDiscoveryInfo>('discover_daemon');
-        if (info?.wsUrl) return { wsUrl: info.wsUrl, token: info.token };
+        if (info?.wsUrl) {
+          const validated = validateDaemonWsUrl(info.wsUrl);
+          if (validated.ok) {
+            return {
+              wsUrl: validated.wsUrl,
+              token: info.token,
+              ...(blockedExternalWs ? { blockedExternalWs } : {}),
+            };
+          }
+        }
       } catch {
         // Wait briefly before retrying
       }
-      if (attempt < 9) {
+      if (attempt < 15) {
         await new Promise<void>((resolve) => setTimeout(resolve, 250));
       }
     }
-    return { wsUrl: 'ws://127.0.0.1:4878/ws', token: queryToken };
+    return {
+      wsUrl: 'ws://127.0.0.1:4878/ws',
+      token: blockedExternalWs ? undefined : queryToken,
+      discoveryPending: true,
+      ...(blockedExternalWs ? { blockedExternalWs } : {}),
+    };
   }
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return { wsUrl: `${proto}//${window.location.host}/ws`, token: queryToken };
+
+  return {
+    wsUrl: defaultSameOriginWsUrl(),
+    token: blockedExternalWs ? undefined : queryToken,
+    ...(blockedExternalWs ? { blockedExternalWs } : {}),
+  };
 }
 
 export async function discoverLocalDaemon(): Promise<DaemonDiscoveryInfo | null> {
   if (!isTauriDesktop()) return null;
   try {
     const info = await invokeTauri<DaemonDiscoveryInfo>('discover_daemon');
-    return info?.wsUrl ? info : null;
+    if (!info?.wsUrl) return null;
+    const validated = validateDaemonWsUrl(info.wsUrl);
+    if (!validated.ok) return null;
+    return { ...info, wsUrl: validated.wsUrl };
   } catch {
     return null;
   }
@@ -73,16 +247,17 @@ export async function discoverLocalDaemon(): Promise<DaemonDiscoveryInfo | null>
 
 export async function openExternalUrl(url: string): Promise<boolean> {
   const trimmed = url.trim();
-  if (!/^https?:\/\//i.test(trimmed)) return false;
+  const parsed = parseSafeDaemonUrl(trimmed);
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return false;
   if (isTauriDesktop()) {
     try {
-      await invokeTauri<void>('open_external_url', { url: trimmed });
+      await invokeTauri<void>('open_external_url', { url: parsed.toString() });
       return true;
     } catch {
       return false;
     }
   }
-  window.open(trimmed, '_blank', 'noopener,noreferrer');
+  window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
   return true;
 }
 
@@ -147,23 +322,6 @@ export async function openDeepLink(url: string): Promise<string | null> {
   }
 }
 
-/** Validate a daemon HTTP(S) or WS(S) origin strictly (no embedded credentials, no non-HTTP(S)/WS(S) schemes). */
-export function parseSafeDaemonUrl(raw: string): URL | null {
-  try {
-    const parsed = new URL(raw.trim());
-    if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) return null;
-    if (parsed.username || parsed.password || !parsed.hostname) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function isLoopbackHostName(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
-  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
-}
-
 /** Parse a `#pair=` handoff URL fragment (`#pair=<code>` or `#pair=<code>&url=<daemonUrl>`), strictly validating any `url`. */
 export function consumePairingFragment(): { readonly code: string; readonly daemonUrl?: string; readonly crossOriginWarning?: boolean } | null {
   if (typeof window === 'undefined') return null;
@@ -177,19 +335,18 @@ export function consumePairingFragment(): { readonly code: string; readonly daem
   let daemonUrl: string | undefined;
   let crossOriginWarning = false;
   if (rawUrl) {
-    const parsed = parseSafeDaemonUrl(rawUrl);
-    if (parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
-      const sameOrigin = window.location.protocol.startsWith('http') && parsed.origin === window.location.origin;
-      const loopback = isLoopbackHostName(parsed.hostname);
-      // Only accept same-origin, loopback, or explicit HTTPS remote URLs (never plaintext remote HTTP)
-      if (sameOrigin || loopback || parsed.protocol === 'https:') {
-        daemonUrl = parsed.origin;
-        crossOriginWarning = !sameOrigin && !loopback;
-      }
+    const validated = validateDaemonWsUrl(rawUrl);
+    if (validated.ok) {
+      daemonUrl = validated.httpOrigin;
+      crossOriginWarning = validated.crossOriginWarning;
     }
   }
   // Scrub pairing code from browser URL bar immediately
-  window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/chat`);
+  try {
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/chat`);
+  } catch {
+    // Restricted history API
+  }
   return {
     code,
     ...(daemonUrl ? { daemonUrl } : {}),

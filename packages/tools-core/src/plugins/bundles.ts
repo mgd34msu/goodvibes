@@ -1,11 +1,15 @@
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, posix, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import {
-  assertSafePublicHttpUrlResolved,
-  assertSafeServiceBaseUrlResolved,
+  assertSafePublicHttpsUrl,
+  pinnedHttpRequestAnyAddress,
+  resolveSafePublicDestination,
+  resolveSafeServiceDestination,
   runContained,
+  type DnsLookupFn,
+  type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import {
   isHighRiskCapability,
@@ -23,6 +27,7 @@ import {
  */
 
 export const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
+export const MAX_BUNDLE_ENTRIES = 4_096;
 export const MAX_MARKETPLACE_INDEX_BYTES = 4 * 1024 * 1024;
 export const BUNDLE_FETCH_TIMEOUT_MS = 60_000;
 export const MAX_BUNDLE_REDIRECTS = 5;
@@ -238,7 +243,7 @@ export function planBundleActivation(
       tools: resolved.granted.includes('register.tool') ? manifest.capabilities.tools : [],
       hooks: resolved.granted.includes('register.hook') ? manifest.capabilities.hooks : [],
       configDomains: manifest.capabilities.configDomains,
-      channels: trustTier === 'untrusted' ? [] : manifest.capabilities.channels,
+      channels: resolved.granted.includes('register.channel') ? manifest.capabilities.channels : [],
     },
     quarantine: {
       required: quarantined,
@@ -293,10 +298,48 @@ async function readBoundedBytes(resp: Response, maxBytes: number): Promise<Uint8
  * Fetch bundle bytes from `file`, `url`, or `git` and verify exact 64-hex SHA-256 pin BEFORE returning bytes.
  * No bypass flag exists; any missing or mismatched pin throws `BundlePinRefusal`.
  */
+const LOOPBACK_BUNDLE_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+async function resolveBundleRemoteDestination(
+  rawUrl: string,
+  allowLocalhostUrl: boolean,
+  allowQuery: boolean,
+  options?: {
+    readonly useRealTransport: boolean;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
+  },
+): Promise<ResolvedDestination> {
+  const trimmed = rawUrl.trim();
+  const parsed = new URL(trimmed);
+  if (parsed.username || parsed.password) {
+    throw new BundlePinRefusal('Embedded credentials are not allowed in bundle URL.');
+  }
+  if (!allowQuery && (parsed.search || parsed.hash)) {
+    throw new BundlePinRefusal('Query parameters and fragments are not allowed in git bundle URL.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (allowLocalhostUrl && LOOPBACK_BUNDLE_HOSTS.has(host)) {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new BundlePinRefusal(`Unsupported loopback bundle URL scheme: ${parsed.protocol}`);
+    }
+    return resolveSafeServiceDestination(trimmed, 'bundle URL', {
+      allowQuery,
+      preserveTrailingSlash: true,
+      ...(options?.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
+    });
+  }
+  if (!options?.useRealTransport && !options?.dnsLookupFn) {
+    return { url: assertSafePublicHttpsUrl(trimmed), addresses: [] };
+  }
+  // Public hosts MUST use HTTPS and pass full SSRF + DNS resolution validation (blocking RFC1918, loopback, metadata)
+  return resolveSafePublicDestination(trimmed, options?.dnsLookupFn, { requireHttps: true });
+}
+
 export async function fetchAndVerifyBundle(
   source: PinnedBundleSource,
   opts?: {
     readonly fetchImpl?: typeof fetch | undefined;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly allowLocalhostUrl?: boolean | undefined;
     readonly cwd?: string | undefined;
   },
@@ -314,32 +357,38 @@ export async function fetchAndVerifyBundle(
     bytes = new Uint8Array(readFileSync(source.location));
   } else if (source.kind === 'url') {
     const fetcher = opts?.fetchImpl ?? fetch;
+    const useRealTransport = fetcher === fetch;
     let currentUrl = source.location;
     let resp: Response | undefined;
     for (let hop = 0; hop <= MAX_BUNDLE_REDIRECTS; hop += 1) {
-      const validatedUrl = opts?.allowLocalhostUrl
-        ? await assertSafeServiceBaseUrlResolved(currentUrl, 'bundle URL', {
-            allowQuery: true,
-            preserveTrailingSlash: true,
-            ...(opts?.fetchImpl ? { dnsLookupFn: async () => [] } : {}),
-          })
-        : (await assertSafePublicHttpUrlResolved(currentUrl)).toString();
-      resp = await fetcher(validatedUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: AbortSignal.timeout(BUNDLE_FETCH_TIMEOUT_MS),
+      const dest = await resolveBundleRemoteDestination(currentUrl, opts?.allowLocalhostUrl === true, true, {
+        useRealTransport,
+        dnsLookupFn: opts?.dnsLookupFn,
       });
+      const signal = AbortSignal.timeout(BUNDLE_FETCH_TIMEOUT_MS);
+      resp = useRealTransport
+        ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+            method: 'GET',
+            signal,
+          })
+        : await fetcher(dest.url.toString(), {
+            method: 'GET',
+            redirect: 'manual',
+            signal,
+          });
       if (resp.status >= 300 && resp.status < 400) {
         const loc = resp.headers.get('location');
+        await resp.body?.cancel().catch(() => {});
         if (!loc || hop === MAX_BUNDLE_REDIRECTS) {
           throw new BundlePinRefusal(`Bundle URL redirect refused or exceeded ${MAX_BUNDLE_REDIRECTS} hops.`);
         }
-        currentUrl = new URL(loc, validatedUrl).toString();
+        currentUrl = new URL(loc, dest.url).toString();
         continue;
       }
       break;
     }
     if (!resp || !resp.ok) {
+      await resp?.body?.cancel().catch(() => {});
       throw new BundlePinRefusal(`Failed to fetch bundle URL "${source.location}": HTTP ${resp?.status ?? 0}`);
     }
     bytes = await readBoundedBytes(resp, MAX_BUNDLE_BYTES);
@@ -348,21 +397,28 @@ export async function fetchAndVerifyBundle(
     if (!ref || ref.startsWith('-') || /[\s\0]/.test(ref)) {
       throw new BundlePinRefusal('Git bundle source requires a safe non-empty --ref (commit/tag/branch).');
     }
-    const validatedGitUrl = opts?.allowLocalhostUrl
-      ? await assertSafeServiceBaseUrlResolved(source.location, 'git bundle remote', { allowQuery: false })
-      : (await assertSafePublicHttpUrlResolved(source.location)).toString();
+    const validatedGitDest = await resolveBundleRemoteDestination(source.location, opts?.allowLocalhostUrl === true, false, {
+      useRealTransport: true,
+      dnsLookupFn: opts?.dnsLookupFn,
+    });
+    const validatedGitUrl = validatedGitDest.url.toString();
+    const gitUrlParsed = new URL(validatedGitUrl);
+    const gitAllowProtocol =
+      opts?.allowLocalhostUrl === true && gitUrlParsed.protocol === 'http:' && LOOPBACK_BUNDLE_HOSTS.has(gitUrlParsed.hostname.toLowerCase())
+        ? 'http:https'
+        : 'https';
     const tmpDir = mkdtempSync(join(tmpdir(), 'gv-git-bundle-'));
     const outTar = join(tmpDir, 'bundle.tar');
     try {
       const res = await runContained(
-        ['git', 'archive', '--format=tar', `--output=${outTar}`, `--remote=${validatedGitUrl}`, ref],
+        ['git', '-c', 'http.followRedirects=false', 'archive', '--format=tar', `--output=${outTar}`, `--remote=${validatedGitUrl}`, ref],
         {
           cwd: opts?.cwd ?? process.cwd(),
           useBubblewrap: false,
           timeoutMs: BUNDLE_FETCH_TIMEOUT_MS,
           maxOutputBytes: 64 * 1024,
           env: {
-            GIT_ALLOW_PROTOCOL: 'https',
+            GIT_ALLOW_PROTOCOL: gitAllowProtocol,
             GIT_TERMINAL_PROMPT: '0',
           },
         },
@@ -416,7 +472,7 @@ function verifyTarChecksum(block: Uint8Array): boolean {
 
 function parsePaxRecords(data: Uint8Array): Record<string, string> {
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null) as Record<string, string>;
   let pos = 0;
   while (pos < data.byteLength) {
     let sp = -1;
@@ -453,7 +509,10 @@ function normalizeAndCheckArchivePath(rawPath: string, isDir: boolean): string {
   if (/^[A-Za-z]:/.test(rawPath) || rawPath.startsWith('/')) {
     throw new Error(`Refused absolute or drive-prefixed archive path: "${rawPath}"`);
   }
-  const stripped = rawPath.replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!isDir && rawPath.endsWith('/')) {
+    throw new Error(`Refused regular file archive entry ending with "/": "${rawPath}"`);
+  }
+  const stripped = rawPath.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
   if (!stripped || stripped === '.') {
     if (isDir) return '';
     throw new Error(`Unsafe archive file path: "${rawPath}"`);
@@ -462,6 +521,9 @@ function normalizeAndCheckArchivePath(rawPath: string, isDir: boolean): string {
   for (const seg of segments) {
     if (!seg || seg === '.' || seg === '..') {
       throw new Error(`Refused path traversal in archive entry: "${rawPath}"`);
+    }
+    if (seg.toLowerCase() === '.git') {
+      throw new Error(`Refused ".git" path segment in archive entry: "${rawPath}"`);
     }
   }
   const normalized = posix.join(...segments);
@@ -505,12 +567,27 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
   const dirs = new Set<string>();
   let offset = 0;
   let nextPaxPath: string | undefined;
+  let hasPendingPax = false;
+  let entryCount = 0;
+  let sawZeroEof = false;
 
   while (offset + 512 <= bytes.byteLength) {
     const header = bytes.subarray(offset, offset + 512);
     if (header.every((b) => b === 0)) {
-      offset += 512;
-      continue;
+      if (hasPendingPax) {
+        throw new Error('Dangling PAX extended header before end-of-archive.');
+      }
+      for (let i = offset + 512; i < bytes.byteLength; i += 1) {
+        if (bytes[i] !== 0) {
+          throw new Error('Refused trailing non-zero data after tar end-of-archive zero block.');
+        }
+      }
+      sawZeroEof = true;
+      break;
+    }
+    entryCount += 1;
+    if (entryCount > MAX_BUNDLE_ENTRIES) {
+      throw new Error(`Bundle archive exceeded maximum entry count (${MAX_BUNDLE_ENTRIES}).`);
     }
     if (!verifyTarChecksum(header)) {
       throw new Error(`Corrupt tar header checksum at offset ${offset}`);
@@ -527,6 +604,13 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
     offset = dataStart + paddedSize;
 
     if (typeFlag === 'x' || typeFlag === 'g') {
+      if (hasPendingPax) {
+        throw new Error(
+          typeFlag === 'x'
+            ? 'Refused consecutive PAX extended headers without target entry.'
+            : 'Refused global PAX header following a pending local PAX header.',
+        );
+      }
       const pax = parsePaxRecords(payload);
       if ('size' in pax || 'linkpath' in pax) {
         throw new Error('Refused PAX size/linkpath override in bundle archive.');
@@ -534,8 +618,11 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
       if (typeFlag === 'g' && 'path' in pax) {
         throw new Error('Refused global PAX path override in bundle archive.');
       }
-      if (typeFlag === 'x' && typeof pax['path'] === 'string') {
-        nextPaxPath = pax['path'];
+      if (typeFlag === 'x') {
+        hasPendingPax = true;
+        if (typeof pax['path'] === 'string') {
+          nextPaxPath = pax['path'];
+        }
       }
       continue;
     }
@@ -548,10 +635,19 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
     const prefixPart = readTarString(header, 345, 155);
     const rawName = nextPaxPath ?? (prefixPart ? `${prefixPart}/${namePart}` : namePart);
     nextPaxPath = undefined;
+    hasPendingPax = false;
 
     const isDir = typeFlag === '5';
     const relPath = normalizeAndCheckArchivePath(rawName, isDir);
     if (!relPath) continue;
+
+    // Check parent prefixes do not collide with existing files for BOTH directory and file entries
+    const parts = relPath.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      const parent = parts.slice(0, i).join('/');
+      if (files.has(parent)) throw new Error(`Archive parent path "${parent}" conflicts with file`);
+      dirs.add(parent);
+    }
 
     if (isDir) {
       if (files.has(relPath)) throw new Error(`Archive file/directory conflict at "${relPath}"`);
@@ -559,15 +655,15 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
     } else {
       if (files.has(relPath)) throw new Error(`Duplicate archive entry "${relPath}"`);
       if (dirs.has(relPath)) throw new Error(`Archive directory/file conflict at "${relPath}"`);
-      // Check parent prefixes do not collide with existing files
-      const parts = relPath.split('/');
-      for (let i = 1; i < parts.length; i += 1) {
-        const parent = parts.slice(0, i).join('/');
-        if (files.has(parent)) throw new Error(`Archive parent path "${parent}" conflicts with file`);
-        dirs.add(parent);
-      }
       files.set(relPath, new Uint8Array(payload));
     }
+  }
+
+  if (hasPendingPax) {
+    throw new Error('Dangling PAX extended header at end of bundle archive.');
+  }
+  if (!sawZeroEof && offset !== bytes.byteLength) {
+    throw new Error('Truncated tar archive or trailing unaligned data at end of bundle archive.');
   }
 
   const manifestBytes = files.get('goodvibes-bundle.json');
@@ -611,32 +707,56 @@ export function installVerifiedBundle(params: {
 }): InstalledBundleReceipt {
   const plan = planBundleActivation(params.unpacked.manifest, { trustTier: params.trustTier });
   const m = params.unpacked.manifest;
-  const installDir = join(params.ecosystemDir, 'bundles', `${m.kind}-${m.id}`);
-  rmSync(installDir, { recursive: true, force: true });
-  mkdirSync(installDir, { recursive: true, mode: 0o700 });
+  const bundlesRoot = join(params.ecosystemDir, 'bundles');
+  mkdirSync(bundlesRoot, { recursive: true, mode: 0o700 });
+  const installDir = join(bundlesRoot, `${m.kind}-${m.id}`);
+  const stageDir = join(bundlesRoot, `.staging-${m.kind}-${m.id}-${randomUUID().slice(0, 12)}`);
+  const backupDir = join(bundlesRoot, `.backup-${m.kind}-${m.id}-${randomUUID().slice(0, 12)}`);
 
-  for (const [relPath, content] of params.unpacked.files.entries()) {
-    const dest = join(installDir, relPath);
-    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-    writeFileSync(dest, content);
+  mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+  try {
+    for (const [relPath, content] of params.unpacked.files.entries()) {
+      const dest = join(stageDir, relPath);
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      writeFileSync(dest, content);
+    }
+
+    // Persist authoritative runtime capability grant inside staged bundle directory BEFORE atomic swap
+    writeFileSync(
+      join(stageDir, RESERVED_GRANT_FILENAME),
+      `${JSON.stringify(
+        {
+          bundleId: m.id,
+          trustTier: plan.trustTier,
+          quarantined: plan.quarantine.required,
+          granted: plan.activeCapabilities,
+          revoked: plan.quarantine.revokedCapabilities,
+        },
+        null,
+        2,
+      )}\n`,
+      { mode: 0o600 },
+    );
+
+    const hadExisting = existsSync(installDir);
+    if (hadExisting) {
+      renameSync(installDir, backupDir);
+    }
+    try {
+      renameSync(stageDir, installDir);
+    } catch (swapErr) {
+      if (hadExisting && existsSync(backupDir) && !existsSync(installDir)) {
+        try { renameSync(backupDir, installDir); } catch { /* best-effort rollback */ }
+      }
+      throw swapErr;
+    }
+    if (hadExisting && existsSync(backupDir)) {
+      rmSync(backupDir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    rmSync(stageDir, { recursive: true, force: true });
+    throw err;
   }
-
-  // Persist authoritative runtime capability grant inside bundle directory
-  writeFileSync(
-    join(installDir, RESERVED_GRANT_FILENAME),
-    `${JSON.stringify(
-      {
-        bundleId: m.id,
-        trustTier: plan.trustTier,
-        quarantined: plan.quarantine.required,
-        granted: plan.activeCapabilities,
-        revoked: plan.quarantine.revokedCapabilities,
-      },
-      null,
-      2,
-    )}\n`,
-    { mode: 0o600 },
-  );
 
   const receipt: InstalledBundleReceipt = {
     id: m.id,
@@ -654,7 +774,10 @@ export function installVerifiedBundle(params: {
   };
   const receiptsDir = join(params.ecosystemDir, 'installed');
   mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(receiptsDir, `${m.kind}-${m.id}.json`), `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+  const receiptPath = join(receiptsDir, `${m.kind}-${m.id}.json`);
+  const receiptTmp = `${receiptPath}.tmp.${process.pid}.${randomUUID()}`;
+  writeFileSync(receiptTmp, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+  renameSync(receiptTmp, receiptPath);
   return receipt;
 }
 
@@ -671,14 +794,25 @@ export function listInstalledBundles(ecosystemDir: string): InstalledBundleRecei
   return out;
 }
 
-export function uninstallBundle(ecosystemDir: string, bundleId: string): boolean {
+export function uninstallBundle(ecosystemDir: string, bundleId: string, kind?: BundleKind): boolean {
   const installed = listInstalledBundles(ecosystemDir);
-  const match = installed.find((r) => r.id === bundleId);
+  let matches: InstalledBundleReceipt[];
+  if (kind) {
+    matches = installed.filter((r) => r.id === bundleId && r.kind === kind);
+  } else {
+    matches = installed.filter((r) => r.id === bundleId || `${r.kind}-${r.id}` === bundleId);
+    if (matches.length > 1) {
+      throw new Error(
+        `Multiple installed bundles match "${bundleId}" (${matches.map((m) => `${m.kind}-${m.id}`).join(', ')}); specify kind.`,
+      );
+    }
+  }
+  const match = matches[0];
   if (!match) return false;
   const bundlesRoot = resolve(ecosystemDir, 'bundles');
   const resolvedInstall = resolve(match.installDir);
   const rel = relative(bundlesRoot, resolvedInstall);
-  if (!rel || rel.startsWith('..') || rel.startsWith(sep)) {
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
     throw new Error(`Refused to remove bundle directory outside "${bundlesRoot}": "${match.installDir}"`);
   }
   rmSync(resolvedInstall, { recursive: true, force: true });
@@ -800,30 +934,75 @@ export function buildUstarTar(entries: ReadonlyArray<{ readonly path: string; re
     buf.set(encoded.subarray(0, Math.min(len, encoded.length)), offset);
   };
 
-  for (const entry of entries) {
-    const data = typeof entry.content === 'string' ? encoder.encode(entry.content) : entry.content;
+  const makeHeader = (name: string, prefix: string, size: number, typeFlag: string): Uint8Array => {
     const header = new Uint8Array(512);
-    writeField(header, 0, 100, entry.path);
+    writeField(header, 0, 100, name);
     writeField(header, 100, 8, '0000644\0');
     writeField(header, 108, 8, '0000000\0');
     writeField(header, 116, 8, '0000000\0');
-    writeField(header, 124, 12, `${data.byteLength.toString(8).padStart(11, '0')}\0`);
+    writeField(header, 124, 12, `${size.toString(8).padStart(11, '0')}\0`);
     writeField(header, 136, 12, `${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`);
     header.fill(32, 148, 156);
-    header[156] = '0'.charCodeAt(0);
+    header[156] = typeFlag.charCodeAt(0);
     writeField(header, 257, 6, 'ustar\0');
     writeField(header, 263, 2, '00');
+    if (prefix) writeField(header, 345, 155, prefix);
     let checksum = 0;
     for (let i = 0; i < 512; i += 1) checksum += header[i]!;
     writeField(header, 148, 8, `${checksum.toString(8).padStart(6, '0')}\0 `);
+    return header;
+  };
 
-    blocks.push(header);
+  const pushDataBlocks = (data: Uint8Array): void => {
     const paddedLen = Math.ceil(data.byteLength / 512) * 512;
     if (paddedLen > 0) {
       const padded = new Uint8Array(paddedLen);
       padded.set(data, 0);
       blocks.push(padded);
     }
+  };
+
+  const buildPaxPathRecord = (fullPath: string): Uint8Array => {
+    const body = ` path=${fullPath}\n`;
+    const bodyBytes = encoder.encode(body).byteLength;
+    let len = bodyBytes + String(bodyBytes + 2).length;
+    while (String(len).length + bodyBytes !== len) {
+      len = String(len).length + bodyBytes;
+    }
+    return encoder.encode(`${len}${body}`);
+  };
+
+  for (const entry of entries) {
+    const data = typeof entry.content === 'string' ? encoder.encode(entry.content) : entry.content;
+    const pathBytes = encoder.encode(entry.path);
+    let nameField = entry.path;
+    let prefixField = '';
+    let needsPax = false;
+
+    if (pathBytes.byteLength > 100) {
+      // Try USTAR prefix/name split at a `/` boundary first; fall back to PAX `path=` header for arbitrary long paths
+      const slash = entry.path.lastIndexOf('/');
+      if (
+        slash > 0
+        && encoder.encode(entry.path.slice(0, slash)).byteLength <= 155
+        && encoder.encode(entry.path.slice(slash + 1)).byteLength <= 100
+      ) {
+        prefixField = entry.path.slice(0, slash);
+        nameField = entry.path.slice(slash + 1);
+      } else {
+        needsPax = true;
+        nameField = entry.path.slice(-100);
+      }
+    }
+
+    if (needsPax) {
+      const paxPayload = buildPaxPathRecord(entry.path);
+      blocks.push(makeHeader('PaxHeader/entry', '', paxPayload.byteLength, 'x'));
+      pushDataBlocks(paxPayload);
+    }
+
+    blocks.push(makeHeader(nameField, prefixField, data.byteLength, '0'));
+    pushDataBlocks(data);
   }
   blocks.push(new Uint8Array(1024));
   const total = blocks.reduce((acc, b) => acc + b.byteLength, 0);

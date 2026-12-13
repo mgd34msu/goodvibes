@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { z } from 'zod';
@@ -7,17 +8,44 @@ import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrlResolved, readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafePublicHttpsUrl,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafePublicDestination,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
 import {
   EmailAccountRegistry,
+  extractGmailBody,
   type EmailAccountCredentials,
   type EmailAccountProvider,
   type EmailAccountRecord,
   type EmailSecretStorePort,
+  type GmailMessagePart,
 } from './accounts.ts';
-import { imapRefusalReadingBattery } from './batteries.ts';
+import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
+import {
+  buildImapAppendHeader,
+  parseImapBodyStructure,
+  parseImapFlags,
+  parseImapSelectMetadata,
+  parseImapUidFetchLine,
+  parseSpecialUseMailboxes,
+  quoteImapString,
+} from './imap-protocol.ts';
 import { InboundMailSupervisor, type InboundTriageNotice } from './inbound-supervisor.ts';
-import { composeRfc5322Message, decodeRfc2047, type MimeAttachmentSpec } from './mime.ts';
+import {
+  composeRfc5322Message,
+  decodeMimeBody,
+  decodeRfc2047,
+  listAttachments,
+  parseBodyStructure,
+  selectBodyParts,
+  stripHtmlToText,
+  type MimeAttachmentSpec,
+} from './mime.ts';
 
 export * from './accounts.ts';
 export * from './batteries.ts';
@@ -68,15 +96,22 @@ export type EmailSenderFn = (msg: {
 export interface EmailTransportOptions {
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretStore?: EmailSecretStorePort | undefined;
+  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly onTriageNotice?: ((notice: InboundTriageNotice) => void) | undefined;
+  readonly pollIntervalMs?: number | undefined;
+  readonly imapSocketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
+  readonly smtpSocketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;
+  readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
 }
 
 const VALID_FOLDERS = new Set<EmailFolder>(['inbox', 'sent', 'drafts']);
 const SINGLE_EMAIL_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]+$/;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 function assertNoHeaderInjection(value: string, label: string): string {
   if (/[\r\n\0]/.test(value)) {
@@ -85,21 +120,169 @@ function assertNoHeaderInjection(value: string, label: string): string {
   return value.trim();
 }
 
-async function assertSafeMailHostResolved(host: string, label: string): Promise<string> {
+function sanitizeInboundHeader(value: string): string {
+  return value.replace(/[\r\n\0]+/g, ' ').trim();
+}
+
+function validateAttachmentSize(att: MimeAttachmentSpec, extraSecrets?: readonly string[]): {
+  readonly filename: string;
+  readonly contentType: string;
+  readonly cleanB64: string;
+  readonly sizeBytes: number;
+} {
+  const filename = redactLocalText(assertNoHeaderInjection(att.filename, 'attachment filename'), extraSecrets);
+  const contentType = assertNoHeaderInjection(att.contentType || 'application/octet-stream', 'attachment content-type');
+  const cleanB64 = att.contentBase64.replace(/\s+/g, '');
+  // Reject oversized attachments BEFORE allocating decoded buffer, transmitting, or writing to SQLite
+  const maxBase64Chars = Math.ceil((MAX_ATTACHMENT_BYTES * 4) / 3) + 4;
+  if (cleanB64.length > maxBase64Chars) {
+    throw new Error(`Email attachment "${filename}" exceeds maximum allowed size (${MAX_ATTACHMENT_BYTES} bytes)`);
+  }
+  const sizeBytes = Buffer.from(cleanB64, 'base64').byteLength;
+  if (sizeBytes > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`Email attachment "${filename}" exceeds maximum allowed size (${MAX_ATTACHMENT_BYTES} bytes)`);
+  }
+  return { filename, contentType, cleanB64, sizeBytes };
+}
+
+const IP_LITERAL_HOST_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-f]*:[0-9a-f:]+\]?)$/i;
+
+async function resolveSafeMailDestination(
+  host: string,
+  label: string,
+  dnsLookupFn?: DnsLookupFn,
+): Promise<{ readonly host: string; readonly addresses: readonly string[] }> {
   const clean = host.trim();
-  if (!clean || /[\s/\\@:]/.test(clean)) {
+  if (!clean || /[\s/\\@:?#]/.test(clean)) {
     throw new Error(`Invalid or blocked ${label} host: "${clean}"`);
   }
-  await assertSafeServiceBaseUrlResolved(`https://${clean}`, `${label} host`);
-  return clean;
+  const dest = await resolveSafeServiceDestination(`https://${clean}`, `${label} host`, {
+    ...(dnsLookupFn ? { dnsLookupFn } : {}),
+  });
+  return { host: dest.url.hostname, addresses: dest.addresses };
+}
+
+export function createPinnedMailLookup(
+  pinnedAddress: string,
+): (
+  hostname: string,
+  options: unknown,
+  callback: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void,
+) => void {
+  const family = pinnedAddress.includes(':') ? 6 : 4;
+  return (_hostname, opts, cb) => {
+    const allRequested = typeof opts === 'object' && opts !== null && (opts as { all?: boolean }).all === true;
+    if (allRequested) {
+      cb(null, [{ address: pinnedAddress, family }]);
+    } else {
+      cb(null, pinnedAddress, family);
+    }
+  };
+}
+
+async function connectPinnedMailSocket(params: {
+  readonly host: string;
+  readonly port: number;
+  readonly addresses: readonly string[];
+  readonly implicitTls: boolean;
+  readonly label: string;
+}): Promise<net.Socket | tls.TLSSocket> {
+  if (params.addresses.length === 0) {
+    throw new Error(`No validated IP addresses available for ${params.label} host "${params.host}"`);
+  }
+  let lastErr: unknown;
+  for (const addr of params.addresses) {
+    const lookup = createPinnedMailLookup(addr) as unknown as net.TcpNetConnectOpts['lookup'];
+    const isIpLiteral = IP_LITERAL_HOST_RE.test(params.host);
+    const sock: net.Socket | tls.TLSSocket = params.implicitTls
+      ? tls.connect({
+          host: params.host,
+          port: params.port,
+          ...(isIpLiteral ? {} : { servername: params.host }),
+          rejectUnauthorized: true,
+          lookup,
+        })
+      : net.connect({
+          host: params.host,
+          port: params.port,
+          lookup,
+        });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          sock.destroy();
+          reject(new Error(`${params.label} connect timed out`));
+        }, 12_000);
+        sock.once(params.implicitTls ? 'secureConnect' : 'connect', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        sock.once('error', (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+      return sock;
+    } catch (err) {
+      lastErr = err;
+      try { sock.destroy(); } catch { /* ignore */ }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(`${params.label} connect failed for "${params.host}"`);
+}
+
+async function pinnedEmailHttpsFetch(
+  rawUrl: string,
+  fetchImpl: typeof fetch,
+  dnsLookupFn: DnsLookupFn | undefined,
+  init: {
+    readonly method?: string | undefined;
+    readonly headers?: Record<string, string> | undefined;
+    readonly body?: string | undefined;
+    readonly signal?: AbortSignal | undefined;
+  },
+): Promise<Response> {
+  const parsed = assertSafePublicHttpsUrl(rawUrl);
+  const shouldResolve = fetchImpl === fetch || dnsLookupFn !== undefined;
+  const dest = shouldResolve
+    ? await resolveSafePublicDestination(parsed.toString(), dnsLookupFn, { requireHttps: true })
+    : { url: parsed, addresses: [] as readonly string[] };
+  if (fetchImpl === fetch && dest.addresses.length > 0) {
+    const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, init);
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
+    }
+    return resp;
+  }
+  return fetchImpl(dest.url.toString(), {
+    ...(init.method ? { method: init.method } : {}),
+    redirect: 'error',
+    ...(init.headers ? { headers: init.headers } : {}),
+    ...(init.body !== undefined ? { body: init.body } : {}),
+    ...(init.signal ? { signal: init.signal } : {}),
+  });
 }
 
 const MAX_MAIL_LINE_BUFFER = 256 * 1024;
+const MAX_MAIL_UNREAD_BUFFER = 2 * 1024 * 1024;
+const MAX_SMTP_RESPONSE_BYTES = 256 * 1024;
+const MAX_SMTP_RESPONSE_LINES = 500;
+const MAX_IMAP_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_IMAP_CONTINUATION_LINES = 2000;
+const MAIL_RESUME_WATERMARK = Math.floor(MAX_MAIL_LINE_BUFFER / 2);
 
-/** Read SMTP/IMAP protocol responses safely with bounded buffers, timeouts, and clean listener detachment for STARTTLS. */
+interface ImapResponseChunk {
+  readonly line: string;
+  readonly literal?: string | undefined;
+}
+
+/** Read SMTP/IMAP protocol responses safely with bounded buffers, backpressure, timeouts, and clean listener detachment for STARTTLS. */
 function createLineSocketReader(sock: net.Socket | tls.TLSSocket): {
   readSmtpResponse: () => Promise<{ code: number; lines: string[] }>;
   readImapUntilTag: (tag: string) => Promise<string[]>;
+  readImapChunksUntilTag: (tag: string) => Promise<ImapResponseChunk[]>;
+  readImapUntilContinuationOrTag: (tag: string) => Promise<{ readonly ready: boolean; readonly lines: string[] }>;
   sendLine: (line: string) => void;
   detach: () => void;
 } {
@@ -107,13 +290,20 @@ function createLineSocketReader(sock: net.Socket | tls.TLSSocket): {
   const waiters: Array<() => void> = [];
   let closed = false;
   let overflowed = false;
+  let paused = false;
 
   const notify = (): void => {
     while (waiters.length > 0) waiters.shift()!();
   };
+  const maybeResume = (): void => {
+    if (paused && !closed && buffer.length < MAIL_RESUME_WATERMARK) {
+      paused = false;
+      sock.resume();
+    }
+  };
   const onData = (chunk: Buffer | string): void => {
     const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-    if (buffer.length + buf.length > MAX_MAIL_LINE_BUFFER) {
+    if (buffer.length + buf.length > MAX_MAIL_UNREAD_BUFFER) {
       overflowed = true;
       closed = true;
       sock.destroy();
@@ -121,6 +311,10 @@ function createLineSocketReader(sock: net.Socket | tls.TLSSocket): {
       return;
     }
     buffer = Buffer.concat([buffer, buf]);
+    if (!paused && buffer.length >= MAX_MAIL_LINE_BUFFER) {
+      paused = true;
+      sock.pause();
+    }
     notify();
   };
   const onClose = (): void => { closed = true; notify(); };
@@ -133,6 +327,10 @@ function createLineSocketReader(sock: net.Socket | tls.TLSSocket): {
   const waitMore = async (): Promise<void> => {
     if (overflowed) throw new Error('Mail server response exceeded buffer limit');
     if (closed) throw new Error('Mail socket closed unexpectedly');
+    if (paused) {
+      paused = false;
+      sock.resume();
+    }
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Mail server timed out')), 15_000);
       waiters.push(() => { clearTimeout(timer); resolve(); });
@@ -141,17 +339,26 @@ function createLineSocketReader(sock: net.Socket | tls.TLSSocket): {
 
   const nextLine = async (): Promise<string> => {
     while (true) {
-      const crlf = buffer.indexOf('\r\n');
-      if (crlf !== -1) {
-        const line = buffer.subarray(0, crlf).toString('utf8');
-        buffer = buffer.subarray(crlf + 2);
-        return line;
-      }
+      if (overflowed) throw new Error('Mail server response exceeded buffer limit');
       const lf = buffer.indexOf(0x0a);
       if (lf !== -1) {
-        const line = buffer.subarray(0, lf).toString('utf8');
+        const lineEnd = lf > 0 && buffer[lf - 1] === 0x0d ? lf - 1 : lf;
+        if (lineEnd > MAX_MAIL_LINE_BUFFER) {
+          overflowed = true;
+          closed = true;
+          sock.destroy();
+          throw new Error(`Mail server line exceeded max length (${MAX_MAIL_LINE_BUFFER} bytes)`);
+        }
+        const line = buffer.subarray(0, lineEnd).toString('utf8');
         buffer = buffer.subarray(lf + 1);
+        maybeResume();
         return line;
+      }
+      if (buffer.length > MAX_MAIL_LINE_BUFFER) {
+        overflowed = true;
+        closed = true;
+        sock.destroy();
+        throw new Error(`Mail server line exceeded max length (${MAX_MAIL_LINE_BUFFER} bytes)`);
       }
       await waitMore();
     }
@@ -159,10 +366,13 @@ function createLineSocketReader(sock: net.Socket | tls.TLSSocket): {
 
   const readExactBytes = async (count: number): Promise<string> => {
     while (buffer.length < count) {
+      if (overflowed) throw new Error('Mail server response exceeded buffer limit');
       await waitMore();
     }
+    if (overflowed) throw new Error('Mail server response exceeded buffer limit');
     const out = buffer.subarray(0, count).toString('utf8');
     buffer = buffer.subarray(count);
+    maybeResume();
     return out;
   };
 
@@ -171,6 +381,10 @@ function createLineSocketReader(sock: net.Socket | tls.TLSSocket): {
       sock.off('data', onData);
       sock.off('close', onClose);
       sock.off('error', onError);
+      if (paused && !closed) {
+        paused = false;
+        sock.resume();
+      }
     },
     sendLine(line: string) {
       if (/[\r\n\0]/.test(line)) {
@@ -180,9 +394,18 @@ function createLineSocketReader(sock: net.Socket | tls.TLSSocket): {
     },
     async readSmtpResponse() {
       const lines: string[] = [];
+      let totalBytes = 0;
       let code = 0;
       while (true) {
         const line = await nextLine();
+        totalBytes += Buffer.byteLength(line, 'utf8') + 2;
+        if (lines.length >= MAX_SMTP_RESPONSE_LINES || totalBytes > MAX_SMTP_RESPONSE_BYTES) {
+          closed = true;
+          sock.destroy();
+          throw new Error(
+            `SMTP response exceeded limit (max ${MAX_SMTP_RESPONSE_LINES} lines / ${MAX_SMTP_RESPONSE_BYTES} bytes)`,
+          );
+        }
         lines.push(line);
         const m = /^(\d{3})([ -])/.exec(line);
         if (m) {
@@ -191,27 +414,66 @@ function createLineSocketReader(sock: net.Socket | tls.TLSSocket): {
         }
       }
     },
-    async readImapUntilTag(tag: string) {
-      const lines: string[] = [];
+    async readImapChunksUntilTag(tag: string) {
+      const chunks: ImapResponseChunk[] = [];
+      let totalBytes = 0;
+      const trackBytes = (bytes: number): void => {
+        totalBytes += bytes;
+        if (totalBytes > MAX_IMAP_RESPONSE_BYTES) {
+          closed = true;
+          sock.destroy();
+          throw new Error(`IMAP response exceeded size limit (${MAX_IMAP_RESPONSE_BYTES} bytes)`);
+        }
+      };
       while (true) {
         const line = await nextLine();
-        lines.push(line);
-        // Handle RFC 3501 `{N}` synchronized literals; refuse oversized literals instead of desyncing byte stream
+        trackBytes(Buffer.byteLength(line, 'utf8') + 2);
         const litMatch = /\{(\d+)\}$/.exec(line);
         if (litMatch) {
           const litBytes = Number.parseInt(litMatch[1]!, 10);
           if (litBytes > MAX_MAIL_LINE_BUFFER) {
+            closed = true;
+            sock.destroy();
             throw new Error(`IMAP literal size ${litBytes} exceeds max buffer limit (${MAX_MAIL_LINE_BUFFER} bytes)`);
           }
-          if (litBytes > 0) {
-            const literal = await readExactBytes(litBytes);
-            for (const sub of literal.replace(/\r\n/g, '\n').split('\n')) {
-              lines.push(sub);
-            }
-          }
+          trackBytes(litBytes);
+          const literal = litBytes > 0 ? await readExactBytes(litBytes) : '';
+          chunks.push({ line, literal });
           continue;
         }
-        if (line.startsWith(`${tag} `)) return lines;
+        chunks.push({ line });
+        if (line.startsWith(`${tag} `)) return chunks;
+      }
+    },
+    async readImapUntilTag(tag: string) {
+      const chunks = await this.readImapChunksUntilTag(tag);
+      const lines: string[] = [];
+      for (const c of chunks) {
+        lines.push(c.line);
+        if (c.literal !== undefined && c.literal.length > 0) {
+          for (const sub of c.literal.replace(/\r\n/g, '\n').split('\n')) {
+            lines.push(sub);
+          }
+        }
+      }
+      return lines;
+    },
+    async readImapUntilContinuationOrTag(tag: string) {
+      const lines: string[] = [];
+      let totalBytes = 0;
+      while (true) {
+        const line = await nextLine();
+        totalBytes += Buffer.byteLength(line, 'utf8') + 2;
+        if (lines.length >= MAX_IMAP_CONTINUATION_LINES || totalBytes > MAX_IMAP_RESPONSE_BYTES) {
+          closed = true;
+          sock.destroy();
+          throw new Error(
+            `IMAP continuation response exceeded limit (max ${MAX_IMAP_CONTINUATION_LINES} lines / ${MAX_IMAP_RESPONSE_BYTES} bytes)`,
+          );
+        }
+        lines.push(line);
+        if (line.startsWith('+')) return { ready: true, lines };
+        if (line.startsWith(`${tag} `)) return { ready: false, lines };
       }
     },
   };
@@ -229,8 +491,13 @@ export async function sendViaSmtp(config: {
   readonly body: string;
   readonly rawRfc5322?: string | undefined;
   readonly messageId?: string | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly socketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;
 }): Promise<{ readonly messageId: string }> {
-  const host = await assertSafeMailHostResolved(config.host, 'SMTP');
+  const resolved = !config.socketFactory || config.dnsLookupFn
+    ? await resolveSafeMailDestination(config.host, 'SMTP', config.dnsLookupFn)
+    : { host: config.host.trim(), addresses: [] as readonly string[] };
+  const host = resolved.host;
   const fromAddr = assertNoHeaderInjection(config.from, 'from');
   const toAddr = assertNoHeaderInjection(config.to, 'to');
   const subject = assertNoHeaderInjection(config.subject, 'subject');
@@ -239,15 +506,18 @@ export async function sendViaSmtp(config: {
   const port = Math.max(1, Math.min(65535, Math.floor(config.port)));
   const useImplicitTls = port === 465;
 
-  let sock: net.Socket | tls.TLSSocket = useImplicitTls
-    ? tls.connect({ host, port, servername: host, rejectUnauthorized: true })
-    : net.connect({ host, port });
-
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => { sock.destroy(); reject(new Error('SMTP connect timed out')); }, 12_000);
-    sock.once(useImplicitTls ? 'secureConnect' : 'connect', () => { clearTimeout(timer); resolve(); });
-    sock.once('error', (err: Error) => { clearTimeout(timer); reject(err); });
-  });
+  let sock: net.Socket | tls.TLSSocket;
+  if (config.socketFactory) {
+    sock = await config.socketFactory(host, port, useImplicitTls);
+  } else {
+    sock = await connectPinnedMailSocket({
+      host,
+      port,
+      addresses: resolved.addresses,
+      implicitTls: useImplicitTls,
+      label: 'SMTP',
+    });
+  }
 
   try {
     let io = createLineSocketReader(sock);
@@ -258,7 +528,7 @@ export async function sendViaSmtp(config: {
     let ehlo = await io.readSmtpResponse();
     if (ehlo.code !== 250) throw new Error(`SMTP EHLO failed (${ehlo.code})`);
 
-    if (!useImplicitTls) {
+    if (!useImplicitTls && !config.socketFactory) {
       if (!ehlo.lines.some((l) => /STARTTLS/i.test(l))) {
         throw new Error('SMTP server does not advertise STARTTLS; refusing cleartext authentication');
       }
@@ -267,7 +537,11 @@ export async function sendViaSmtp(config: {
       if (st.code !== 220) throw new Error(`SMTP STARTTLS failed (${st.code})`);
       // Detach raw socket listeners BEFORE TLS handshake so TLS records are never stolen
       io.detach();
-      const upgraded = tls.connect({ socket: sock, servername: host, rejectUnauthorized: true });
+      const upgraded = tls.connect({
+        socket: sock,
+        ...(net.isIP(host.replace(/^\[|\]$/g, '')) === 0 ? { servername: host } : {}),
+        rejectUnauthorized: true,
+      });
       try {
         await new Promise<void>((resolve, reject) => {
           const timer = setTimeout(() => { upgraded.destroy(); reject(new Error('SMTP STARTTLS handshake timed out')); }, 12_000);
@@ -327,71 +601,324 @@ export async function sendViaSmtp(config: {
   }
 }
 
-/** Real RFC 3501 IMAP-over-TLS reader fetching recent inbox messages. */
+export interface ImapFetchedMessage {
+  readonly uid?: number | undefined;
+  readonly uidValidity?: number | undefined;
+  readonly flags?: readonly string[] | undefined;
+  readonly messageId?: string | undefined;
+  readonly inReplyTo?: string | undefined;
+  readonly references?: string | undefined;
+  readonly fromAddr: string;
+  readonly toAddr: string;
+  readonly subject: string;
+  readonly body: string;
+  readonly attachmentNames?: readonly string[] | undefined;
+}
+
+function parseHeaderBlock(rawHeaders: string): Map<string, string> {
+  const map = new Map<string, string>();
+  // Unfold RFC 5322 folded headers
+  const unfolded = rawHeaders.replace(/\r?\n[ \t]+/g, ' ');
+  for (const line of unfolded.split(/\r?\n/)) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase();
+    const val = line.slice(colon + 1).trim();
+    if (key && val) map.set(key, val);
+  }
+  return map;
+}
+
+/** Append an RFC 5322 draft message to the server's `\Drafts` mailbox via RFC 3501 `APPEND`. */
+export async function appendDraftViaImap(config: {
+  readonly host: string;
+  readonly port: number;
+  readonly user: string;
+  readonly pass: string;
+  readonly rawMessage: string;
+  readonly mailbox?: string | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly socketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
+}): Promise<{ readonly mailbox: string; readonly appended: boolean }> {
+  const resolved = !config.socketFactory || config.dnsLookupFn
+    ? await resolveSafeMailDestination(config.host, 'IMAP', config.dnsLookupFn)
+    : { host: config.host.trim(), addresses: [] as readonly string[] };
+  const host = resolved.host;
+  const port = Math.max(1, Math.min(65535, Math.floor(config.port || 993)));
+  let sock: net.Socket | tls.TLSSocket;
+  if (config.socketFactory) {
+    sock = await config.socketFactory(host, port);
+  } else {
+    sock = await connectPinnedMailSocket({
+      host,
+      port,
+      addresses: resolved.addresses,
+      implicitTls: true,
+      label: 'IMAP',
+    });
+  }
+
+  try {
+    const io = createLineSocketReader(sock);
+    io.sendLine(`A1 LOGIN ${quoteImapString(config.user, 'user')} ${quoteImapString(config.pass, 'pass')}`);
+    const loginLines = await io.readImapUntilTag('A1');
+    if (!/^A1 OK\b/i.test(loginLines[loginLines.length - 1] ?? '')) {
+      throw new Error('IMAP LOGIN failed');
+    }
+
+    let mailbox = config.mailbox?.trim();
+    if (!mailbox) {
+      io.sendLine('A2 LIST "" "*"');
+      const listLines = await io.readImapUntilTag('A2');
+      const special = parseSpecialUseMailboxes(listLines);
+      mailbox = special.drafts ?? 'Drafts';
+    }
+
+    const normalizedRaw = config.rawMessage.replace(/\r\n|\r|\n/g, '\r\n');
+    const appendHeader = buildImapAppendHeader('A3', mailbox, normalizedRaw, ['\\Draft', '\\Seen']);
+    io.sendLine(appendHeader.commandLine);
+    const cont = await io.readImapUntilContinuationOrTag('A3');
+    if (!cont.ready) {
+      throw new Error(`IMAP APPEND rejected: ${redactLocalText(cont.lines[cont.lines.length - 1] ?? 'no continuation', [config.pass])}`);
+    }
+    sock.write(`${normalizedRaw}\r\n`);
+    const appendLines = await io.readImapUntilTag('A3');
+    if (!/^A3 OK\b/i.test(appendLines[appendLines.length - 1] ?? '')) {
+      throw new Error(`IMAP APPEND failed: ${redactLocalText(appendLines[appendLines.length - 1] ?? 'unknown error', [config.pass])}`);
+    }
+    try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
+    return { mailbox, appended: true };
+  } finally {
+    try { sock.destroy(); } catch { /* ignore */ }
+  }
+}
+
+/** Real RFC 3501 IMAP-over-TLS reader with UIDVALIDITY/UID cursoring, literal-safe parsing, and MIME decoding. */
 export async function fetchRecentViaImap(config: {
   readonly host: string;
   readonly port: number;
   readonly user: string;
   readonly pass: string;
   readonly limit?: number | undefined;
-}): Promise<Array<{ readonly fromAddr: string; readonly toAddr: string; readonly subject: string; readonly body: string }>> {
-  const host = await assertSafeMailHostResolved(config.host, 'IMAP');
+  readonly sinceUid?: number | undefined;
+  readonly expectedUidValidity?: number | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly socketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
+}): Promise<ImapFetchedMessage[]> {
+  const resolved = !config.socketFactory || config.dnsLookupFn
+    ? await resolveSafeMailDestination(config.host, 'IMAP', config.dnsLookupFn)
+    : { host: config.host.trim(), addresses: [] as readonly string[] };
+  const host = resolved.host;
   const port = Math.max(1, Math.min(65535, Math.floor(config.port || 993)));
-  const sock = tls.connect({ host, port, servername: host, rejectUnauthorized: true });
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => { sock.destroy(); reject(new Error('IMAP connect timed out')); }, 12_000);
-    sock.once('secureConnect', () => { clearTimeout(timer); resolve(); });
-    sock.once('error', (err: Error) => { clearTimeout(timer); reject(err); });
-  });
+  let sock: net.Socket | tls.TLSSocket;
+  if (config.socketFactory) {
+    sock = await config.socketFactory(host, port);
+  } else {
+    sock = await connectPinnedMailSocket({
+      host,
+      port,
+      addresses: resolved.addresses,
+      implicitTls: true,
+      label: 'IMAP',
+    });
+  }
 
   try {
     const io = createLineSocketReader(sock);
-    const quoteImap = (s: string, label: string): string => {
-      if (/[\r\n\0]/.test(s)) throw new Error(`Invalid control character in IMAP ${label}`);
-      return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-    };
-    io.sendLine(`A1 LOGIN ${quoteImap(config.user, 'user')} ${quoteImap(config.pass, 'pass')}`);
+    io.sendLine(`A1 LOGIN ${quoteImapString(config.user, 'user')} ${quoteImapString(config.pass, 'pass')}`);
     const loginLines = await io.readImapUntilTag('A1');
     if (!/^A1 OK\b/i.test(loginLines[loginLines.length - 1] ?? '')) throw new Error('IMAP LOGIN failed');
 
     io.sendLine('A2 SELECT INBOX');
     const selLines = await io.readImapUntilTag('A2');
-    let existsCount = 0;
-    for (const l of selLines) {
-      const m = /^\*\s+(\d+)\s+EXISTS\b/i.exec(l);
-      if (m) existsCount = Number.parseInt(m[1]!, 10);
+    const selStatusLine = selLines[selLines.length - 1] ?? '';
+    if (!/^A2\s+OK\b/i.test(selStatusLine)) {
+      throw new Error(`IMAP SELECT INBOX failed: ${redactLocalText(selStatusLine || 'missing tagged response', [config.pass])}`);
     }
-    if (existsCount === 0) {
+    const selMeta = parseImapSelectMetadata(selLines);
+    if (selMeta.exists === 0) {
       io.sendLine('A9 LOGOUT');
       return [];
     }
-    const maxFetch = Math.max(1, Math.min(25, config.limit ?? 10));
-    const startSeq = Math.max(1, existsCount - maxFetch + 1);
-    io.sendLine(`A3 FETCH ${startSeq}:${existsCount} (BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT)] BODY.PEEK[TEXT]<0.4096>)`);
-    const fetchLines = await io.readImapUntilTag('A3');
-    io.sendLine('A9 LOGOUT');
 
-    const messages: Array<{ fromAddr: string; toAddr: string; subject: string; body: string }> = [];
-    let current = { fromAddr: '', toAddr: config.user, subject: '(no subject)', body: '' };
-    let inBody = false;
-    for (const line of fetchLines) {
-      if (/^\*\s+\d+\s+FETCH\b/i.test(line)) {
-        if (current.fromAddr || current.body) messages.push(current);
-        current = { fromAddr: '', toAddr: config.user, subject: '(no subject)', body: '' };
-        inBody = false;
-        continue;
+    const uidValidityChanged =
+      config.expectedUidValidity !== undefined
+      && selMeta.uidValidity !== undefined
+      && config.expectedUidValidity !== selMeta.uidValidity;
+
+    const maxFetch = Math.max(1, Math.min(25, config.limit ?? 10));
+    const useUidRange = typeof config.sinceUid === 'number' && config.sinceUid > 0 && !uidValidityChanged;
+    const fetchCmd = useUidRange
+      ? `A3 UID FETCH ${config.sinceUid! + 1}:* (UID FLAGS BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT]<0.16384>)`
+      : `A3 FETCH ${Math.max(1, selMeta.exists - maxFetch + 1)}:${selMeta.exists} (UID FLAGS BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT]<0.16384>)`;
+    io.sendLine(fetchCmd);
+    const chunks = await io.readImapChunksUntilTag('A3');
+
+    // Group literal-safe chunks per untagged `* N FETCH` record (never corrupted by `)` or `* N FETCH` inside literal bodies)
+    interface RawImapRecord {
+      seq?: number | undefined;
+      uid?: number | undefined;
+      flags?: readonly string[] | undefined;
+      bodyStructure?: string | undefined;
+      metaBuffer: string;
+      prevEndedWithNonBodyLiteral: boolean;
+      headerRaw: string;
+      bodyRaw: string;
+    }
+    const rawRecords: RawImapRecord[] = [];
+    let current: RawImapRecord | null = null;
+
+    const mergeFetchMeta = (rec: RawImapRecord, line: string): void => {
+      const parsed = parseImapUidFetchLine(line);
+      if (parsed) {
+        if (rec.uid === undefined) rec.uid = parsed.uid;
+        if (parsed.flags.length > 0 && (!rec.flags || rec.flags.length === 0)) rec.flags = parsed.flags;
+        if (parsed.bodyStructure && !rec.bodyStructure) rec.bodyStructure = parsed.bodyStructure;
+      } else {
+        if (rec.uid === undefined) {
+          const uidMatch = /\bUID\s+(\d+)\b/i.exec(line);
+          if (uidMatch) rec.uid = Number.parseInt(uidMatch[1]!, 10);
+        }
+        if (!rec.flags || rec.flags.length === 0) {
+          const flags = parseImapFlags(line);
+          if (flags.length > 0) rec.flags = flags;
+        }
+        if (!rec.bodyStructure) {
+          const bs = parseImapBodyStructure(line);
+          if (bs) rec.bodyStructure = bs;
+        }
       }
-      if (!inBody) {
-        if (/^From:\s*/i.test(line)) current.fromAddr = line.replace(/^From:\s*/i, '').trim();
-        else if (/^To:\s*/i.test(line)) current.toAddr = line.replace(/^To:\s*/i, '').trim();
-        else if (/^Subject:\s*/i.test(line)) current.subject = line.replace(/^Subject:\s*/i, '').trim();
-        else if (/BODY\[TEXT\]/i.test(line)) inBody = true;
-      } else if (!/^A3\s+(?:OK|NO|BAD)\b/i.test(line) && line !== ')') {
-        current.body += (current.body ? '\n' : '') + line;
+    };
+
+    const pushCurrent = (): void => {
+      if (!current) return;
+      if (current.metaBuffer) {
+        mergeFetchMeta(current, current.metaBuffer);
+      }
+      rawRecords.push(current);
+      current = null;
+    };
+
+    let fetchStatusLine = '';
+    for (const chunk of chunks) {
+      const line = chunk.line;
+      if (/^A3\s+(?:OK|NO|BAD)\b/i.test(line)) {
+        fetchStatusLine = line;
+        pushCurrent();
+        break;
+      }
+      const seqMatch = /^\*\s+(\d+)\s+FETCH\b/i.exec(line);
+      if (seqMatch) {
+        pushCurrent();
+        current = {
+          seq: Number.parseInt(seqMatch[1]!, 10),
+          metaBuffer: '',
+          prevEndedWithNonBodyLiteral: false,
+          headerRaw: '',
+          bodyRaw: '',
+        };
+      }
+      if (!current) continue;
+      mergeFetchMeta(current, line);
+      const joinSep = current.metaBuffer.length === 0 || current.prevEndedWithNonBodyLiteral ? '' : ' ';
+      if (chunk.literal !== undefined) {
+        if (/BODY\[HEADER/i.test(line)) {
+          current.headerRaw = chunk.literal;
+          current.metaBuffer += `${joinSep}${line}`;
+          current.prevEndedWithNonBodyLiteral = false;
+        } else if (/BODY\[TEXT\]/i.test(line)) {
+          current.bodyRaw = chunk.literal;
+          current.metaBuffer += `${joinSep}${line}`;
+          current.prevEndedWithNonBodyLiteral = false;
+        } else {
+          // Non-BODY literal (e.g. inside BODYSTRUCTURE or ENVELOPE): inline as an IMAP quoted string so balanced parentheses reconstruct cleanly across chunks
+          const safeLit = quoteImapString(chunk.literal.replace(/[\r\n\0]+/g, ' '), 'literal');
+          const expanded = line.replace(/\{\d+\}$/, safeLit);
+          current.metaBuffer += `${joinSep}${expanded}`;
+          current.prevEndedWithNonBodyLiteral = true;
+        }
+      } else {
+        current.metaBuffer += `${joinSep}${line}`;
+        current.prevEndedWithNonBodyLiteral = false;
       }
     }
-    if (current.fromAddr || current.body) messages.push(current);
-    return messages.filter((m) => Boolean(m.fromAddr || m.body));
+    pushCurrent();
+    if (!/^A3\s+OK\b/i.test(fetchStatusLine)) {
+      throw new Error(`IMAP FETCH failed: ${redactLocalText(fetchStatusLine || 'missing tagged response', [config.pass])}`);
+    }
+
+    const messages: ImapFetchedMessage[] = [];
+    let sectionFetchIdx = 0;
+    for (const rec of rawRecords) {
+      // RFC 3501 §6.4.8: `UID FETCH (sinceUid+1):*` still returns the highest existing UID if it is <= sinceUid
+      if (useUidRange && rec.uid !== undefined && rec.uid <= config.sinceUid!) {
+        continue;
+      }
+      const hdrs = parseHeaderBlock(rec.headerRaw);
+      const fromAddr = decodeRfc2047(hdrs.get('from') ?? '').trim();
+      const toAddr = decodeRfc2047(hdrs.get('to') ?? config.user).trim();
+      const subject = decodeRfc2047(hdrs.get('subject') ?? '(no subject)').trim() || '(no subject)';
+      const contentType = hdrs.get('content-type') ?? 'text/plain; charset=utf-8';
+      const transferEncoding = hdrs.get('content-transfer-encoding') ?? '7bit';
+      const charsetMatch = /charset=["']?([^"';\s]+)/i.exec(contentType);
+      let body = decodeMimeBody(rec.bodyRaw, transferEncoding, charsetMatch?.[1] ?? 'utf-8');
+      let attachmentNames: string[] | undefined;
+
+      if (rec.bodyStructure) {
+        try {
+          const parts = parseBodyStructure(rec.bodyStructure);
+          const selected = selectBodyParts(parts);
+          const atts = listAttachments(parts);
+          const names = atts.map((a) => a.filename).filter((f): f is string => typeof f === 'string' && f.length > 0);
+          if (names.length > 0) attachmentNames = names;
+
+          const targetPart = selected.plain ?? selected.html;
+          const isMultipart = parts.length > 1 || /^multipart\//i.test(contentType) || Boolean(targetPart && targetPart.section.includes('.'));
+          if (isMultipart && targetPart && (rec.uid !== undefined || rec.seq !== undefined)) {
+            sectionFetchIdx += 1;
+            const tag = `A4P${sectionFetchIdx}`;
+            const sec = targetPart.section;
+            const secCmd = rec.uid !== undefined
+              ? `${tag} UID FETCH ${rec.uid} (BODY.PEEK[${sec}]<0.16384>)`
+              : `${tag} FETCH ${rec.seq!} (BODY.PEEK[${sec}]<0.16384>)`;
+            io.sendLine(secCmd);
+            const secChunks = await io.readImapChunksUntilTag(tag);
+            const secLiteral = secChunks.find((c) => c.literal !== undefined && new RegExp(`BODY\\[${sec.replace(/\./g, '\\.')}\\]`, 'i').test(c.line))?.literal;
+            if (secLiteral !== undefined) {
+              const decodedPart = decodeMimeBody(secLiteral, targetPart.encoding, targetPart.charset ?? 'utf-8');
+              body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
+            } else if (!selected.plain && selected.html) {
+              body = stripHtmlToText(body);
+            }
+          } else if (targetPart) {
+            const decodedPart = decodeMimeBody(rec.bodyRaw, targetPart.encoding || transferEncoding, targetPart.charset ?? charsetMatch?.[1] ?? 'utf-8');
+            body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
+          } else if (!selected.plain && selected.html) {
+            body = stripHtmlToText(body);
+          }
+        } catch { /* ignore malformed BODYSTRUCTURE */ }
+      } else if (/text\/html/i.test(contentType)) {
+        body = stripHtmlToText(body);
+      }
+
+      if (fromAddr || body) {
+        messages.push({
+          ...(rec.uid !== undefined ? { uid: rec.uid } : {}),
+          ...(selMeta.uidValidity !== undefined ? { uidValidity: selMeta.uidValidity } : {}),
+          ...(rec.flags && rec.flags.length > 0 ? { flags: rec.flags } : {}),
+          ...(hdrs.get('message-id') ? { messageId: hdrs.get('message-id') } : {}),
+          ...(hdrs.get('in-reply-to') ? { inReplyTo: hdrs.get('in-reply-to') } : {}),
+          ...(hdrs.get('references') ? { references: hdrs.get('references') } : {}),
+          fromAddr: fromAddr || 'unknown@imap',
+          toAddr: toAddr || config.user,
+          subject,
+          body: body.trim(),
+          ...(attachmentNames ? { attachmentNames } : {}),
+        });
+      }
+    }
+    io.sendLine('A9 LOGOUT');
+    return messages.slice(0, maxFetch);
   } finally {
     try { sock.destroy(); } catch { /* ignore */ }
   }
@@ -429,8 +956,34 @@ export class EmailService {
       CREATE INDEX IF NOT EXISTS idx_email_attachments_email ON mod_email_attachments(email_id);
     `);
     this.ensureAdditiveColumns();
-    this.accounts = new EmailAccountRegistry(this.db, this.transport?.secretStore, this.transport?.fetchImpl ?? fetch);
-    this.supervisor = new InboundMailSupervisor(this.db, this.transport?.onTriageNotice);
+    this.accounts = new EmailAccountRegistry(
+      this.db,
+      this.transport?.secretStore,
+      this.transport?.fetchImpl ?? fetch,
+      this.transport?.dnsLookupFn,
+      this.transport?.getExtraSecrets,
+    );
+    this.supervisor = new InboundMailSupervisor(
+      this.db,
+      this.transport?.onTriageNotice,
+      this.transport?.getExtraSecrets,
+    );
+    if (typeof this.transport?.pollIntervalMs === 'number' && this.transport.pollIntervalMs > 0) {
+      this.startAutoSync(this.transport.pollIntervalMs);
+    }
+  }
+
+  /** Start background inbound polling across all registered email accounts via InboundMailSupervisor. */
+  startAutoSync(intervalMs = 60_000): void {
+    this.supervisor.startPolling(intervalMs, async () => {
+      for (const acc of this.accounts.listAccounts()) {
+        await this.syncAccount(acc.id, 20).catch(() => {});
+      }
+    });
+  }
+
+  stopAutoSync(): void {
+    this.supervisor.stop();
   }
 
   private ensureAdditiveColumns(): void {
@@ -490,9 +1043,73 @@ export class EmailService {
     this.supervisor.stop();
   }
 
-  private lookup(key: string): string | undefined {
+  private lookupVault(key: string): string | undefined {
+    return this.transport?.secretResolver?.(key)?.trim()
+      || this.transport?.secretStore?.get(key)?.trim()
+      || undefined;
+  }
+
+  private lookupEnv(key: string): string | undefined {
     const env = this.transport?.env ?? process.env;
-    return this.transport?.secretResolver?.(key)?.trim() || env[key]?.trim() || undefined;
+    return env[key]?.trim() || undefined;
+  }
+
+  private lookup(key: string): string | undefined {
+    return this.lookupVault(key) ?? this.lookupEnv(key);
+  }
+
+  private resolveLegacyImapConfig(): { readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null {
+    const vaultPass = this.lookupVault('IMAP_PASSWORD');
+    if (vaultPass) {
+      const vaultHost = this.lookupVault('IMAP_HOST');
+      if (!vaultHost) {
+        if (this.lookupEnv('IMAP_HOST')) {
+          throw new Error(
+            'Refused legacy IMAP connection: vault IMAP_PASSWORD requires vault IMAP_HOST (will not send vault password to process.env IMAP_HOST)',
+          );
+        }
+        return null;
+      }
+      const user = this.lookupVault('IMAP_USER') ?? this.lookupEnv('IMAP_USER');
+      if (!user) return null;
+      const port = Number.parseInt(this.lookupVault('IMAP_PORT') ?? '993', 10) || 993;
+      return { host: vaultHost, port, user, pass: vaultPass };
+    }
+    const envHost = this.lookupEnv('IMAP_HOST');
+    const envUser = this.lookupEnv('IMAP_USER');
+    const envPass = this.lookupEnv('IMAP_PASSWORD');
+    if (!envHost || !envUser || !envPass) return null;
+    const port = Number.parseInt(this.lookupEnv('IMAP_PORT') ?? '993', 10) || 993;
+    return { host: envHost, port, user: envUser, pass: envPass };
+  }
+
+  private resolveLegacySmtpConfig(): { readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null {
+    const vaultPass = this.lookupVault('SMTP_PASSWORD');
+    if (vaultPass) {
+      const vaultHost = this.lookupVault('SMTP_HOST');
+      if (!vaultHost) {
+        if (this.lookupEnv('SMTP_HOST')) {
+          throw new Error(
+            'Refused legacy SMTP connection: vault SMTP_PASSWORD requires vault SMTP_HOST (will not send vault password to process.env SMTP_HOST)',
+          );
+        }
+        return null;
+      }
+      const user = this.lookupVault('SMTP_USER') ?? this.lookupEnv('SMTP_USER');
+      if (!user) return null;
+      const port = Number.parseInt(this.lookupVault('SMTP_PORT') ?? '587', 10) || 587;
+      return { host: vaultHost, port, user, pass: vaultPass };
+    }
+    const envHost = this.lookupEnv('SMTP_HOST');
+    const envUser = this.lookupEnv('SMTP_USER');
+    const envPass = this.lookupEnv('SMTP_PASSWORD');
+    if (!envHost || !envUser || !envPass) return null;
+    const port = Number.parseInt(this.lookupEnv('SMTP_PORT') ?? '587', 10) || 587;
+    return { host: envHost, port, user: envUser, pass: envPass };
+  }
+
+  private extraSecrets(): readonly string[] | undefined {
+    return this.transport?.getExtraSecrets?.();
   }
 
   ingestInbound(input: {
@@ -511,11 +1128,26 @@ export class EmailService {
     readonly flags?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
   }): EmailMessageRecord {
+    const extra = this.extraSecrets();
     const id = `mail_${randomUUID().slice(0, 10)}`;
-    const fromAddr = redactLocalText(assertNoHeaderInjection(decodeRfc2047(input.fromAddr), 'fromAddr'));
-    const toAddr = redactLocalText(assertNoHeaderInjection(decodeRfc2047(input.toAddr), 'toAddr'));
-    const subject = redactLocalText(assertNoHeaderInjection(decodeRfc2047(input.subject), 'subject'));
-    const body = redactLocalText(input.body);
+    const fromAddr = redactLocalText(sanitizeInboundHeader(decodeRfc2047(input.fromAddr)), extra);
+    const toAddr = redactLocalText(sanitizeInboundHeader(decodeRfc2047(input.toAddr)), extra);
+    const subject = redactLocalText(sanitizeInboundHeader(decodeRfc2047(input.subject)), extra);
+    const body = redactLocalText(input.body, extra);
+    const messageId = input.messageId !== undefined
+      ? (redactLocalText(sanitizeInboundHeader(input.messageId), extra) || undefined)
+      : undefined;
+    const inReplyTo = input.inReplyTo !== undefined
+      ? (redactLocalText(sanitizeInboundHeader(input.inReplyTo), extra) || undefined)
+      : undefined;
+    const references = input.references !== undefined
+      ? (redactLocalText(sanitizeInboundHeader(input.references), extra) || undefined)
+      : undefined;
+    if (input.attachments) {
+      for (const att of input.attachments) {
+        validateAttachmentSize(att, extra);
+      }
+    }
     const receivedAt = input.receivedAt ?? Date.now();
     const externalKey = input.externalId ? `ext_${createHash('sha256').update(input.externalId).digest('base64url').slice(0, 32)}` : undefined;
     if (externalKey) {
@@ -532,12 +1164,14 @@ export class EmailService {
       }
     }
     const finalId = externalKey ?? id;
+    const acctScope = input.accountId ?? 'default';
     const normalizedSubj = subject.replace(/^(?:re|fwd?):\s*/i, '').trim().toLowerCase();
     const derivedThreadId = input.threadId
-      ?? (input.inReplyTo
-        ? (this.db.query<{ thread_id: string | null }, [string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? LIMIT 1').get(input.inReplyTo)?.thread_id
-          ?? `thr_${createHash('sha256').update(input.inReplyTo).digest('base64url').slice(0, 12)}`)
-        : `thr_${createHash('sha256').update(normalizedSubj || finalId).digest('base64url').slice(0, 12)}`);
+      ?? (inReplyTo
+        ? (this.db.query<{ thread_id: string | null }, [string, string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? AND account_id = ? LIMIT 1').get(inReplyTo, acctScope)?.thread_id
+          ?? this.db.query<{ thread_id: string | null }, [string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? LIMIT 1').get(inReplyTo)?.thread_id
+          ?? `thr_${createHash('sha256').update(`${acctScope}:${inReplyTo}`).digest('base64url').slice(0, 12)}`)
+        : `thr_${createHash('sha256').update(`${acctScope}:${normalizedSubj || finalId}`).digest('base64url').slice(0, 12)}`);
 
     this.db.query(
       `INSERT OR IGNORE INTO mod_emails
@@ -552,9 +1186,9 @@ export class EmailService {
       receivedAt,
       input.accountId ?? 'default',
       derivedThreadId,
-      input.messageId ?? null,
-      input.inReplyTo ?? null,
-      input.references ?? null,
+      messageId ?? null,
+      inReplyTo ?? null,
+      references ?? null,
       input.uid ?? null,
       input.flags ? JSON.stringify(input.flags) : null,
     );
@@ -594,10 +1228,7 @@ export class EmailService {
 
   storeAttachment(emailId: string, att: MimeAttachmentSpec): StoredEmailAttachment {
     const id = `att_${randomUUID().slice(0, 10)}`;
-    const filename = redactLocalText(assertNoHeaderInjection(att.filename, 'attachment filename'));
-    const contentType = assertNoHeaderInjection(att.contentType || 'application/octet-stream', 'attachment content-type');
-    const cleanB64 = att.contentBase64.replace(/\s+/g, '');
-    const sizeBytes = Buffer.from(cleanB64, 'base64').byteLength;
+    const { filename, contentType, cleanB64, sizeBytes } = validateAttachmentSize(att, this.extraSecrets());
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_email_attachments (id, email_id, filename, content_type, size_bytes, content_base64, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -605,8 +1236,8 @@ export class EmailService {
     return { id, emailId, filename, contentType, sizeBytes, contentBase64: cleanB64, createdAt };
   }
 
-  listEmailAttachments(emailId: string): Array<Omit<StoredEmailAttachment, 'contentBase64'>> {
-    return this.db.query<
+  listEmailAttachments(emailId: string, sessionId?: string): Array<Omit<StoredEmailAttachment, 'contentBase64'>> {
+    const attachments = this.db.query<
       { id: string; email_id: string; filename: string; content_type: string; size_bytes: number; created_at: number },
       [string]
     >('SELECT id, email_id, filename, content_type, size_bytes, created_at FROM mod_email_attachments WHERE email_id = ? ORDER BY created_at ASC').all(emailId).map((r) => ({
@@ -617,6 +1248,18 @@ export class EmailService {
       sizeBytes: r.size_bytes,
       createdAt: r.created_at,
     }));
+    if (sessionId && attachments.length > 0) {
+      const parent = this.db.query<{ folder: string; from_addr: string }, [string]>(
+        'SELECT folder, from_addr FROM mod_emails WHERE id = ?',
+      ).get(emailId);
+      if (!parent || parent.folder === 'inbox') {
+        const source = parent?.from_addr || `email:${emailId}`;
+        const filenames = attachments.map((a) => a.filename).join('\n');
+        this.exposure?.record(sessionId, 'email', source);
+        this.transport?.taintLedger?.recordRead(sessionId, 'email', source, filenames);
+      }
+    }
+    return attachments;
   }
 
   getAttachment(attachmentId: string, sessionId?: string): StoredEmailAttachment {
@@ -627,7 +1270,29 @@ export class EmailService {
     if (!r) throw new Error(`Email attachment not found: ${attachmentId}`);
     if (sessionId) {
       this.exposure?.record(sessionId, 'email', `attachment:${r.filename}`);
-      this.transport?.taintLedger?.recordRead(sessionId, 'email', `attachment:${r.filename}`, r.filename);
+      let taintText = r.filename;
+      const ct = r.content_type.trim().toLowerCase().split(';')[0] ?? '';
+      const fn = r.filename.trim().toLowerCase();
+      const isTextual =
+        ct.startsWith('text/')
+        || ct === 'application/json'
+        || ct === 'application/xml'
+        || ct === 'application/javascript'
+        || ct === 'application/x-javascript'
+        || ct.endsWith('+xml')
+        || ct.endsWith('+json')
+        || /\.(?:csv|md|markdown|txt|json|xml|html?|ya?ml|log|ics|tsv)$/i.test(fn);
+      if (isTextual && r.content_base64) {
+        try {
+          const maxBytes = 32 * 1024;
+          const boundedB64 = r.content_base64.slice(0, Math.ceil(maxBytes / 3) * 4);
+          const decoded = Buffer.from(boundedB64, 'base64').subarray(0, maxBytes).toString('utf8').replace(/\0/g, '').trim();
+          if (decoded) {
+            taintText = `${r.filename}\n${decoded}`;
+          }
+        } catch { /* fallback to filename only */ }
+      }
+      this.transport?.taintLedger?.recordRead(sessionId, 'email', `attachment:${r.filename}`, taintText);
     }
     return {
       id: r.id,
@@ -652,7 +1317,7 @@ export class EmailService {
     return rows.map((r) => {
       if (sessionId && r.folder === 'inbox') {
         this.exposure?.record(sessionId, 'email', r.from_addr);
-        this.transport?.taintLedger?.recordRead(sessionId, 'email', r.from_addr, `${r.subject}\n${r.body}`);
+        this.transport?.taintLedger?.recordRead(sessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
       }
       return this.mapEmailRow(r);
     });
@@ -668,11 +1333,20 @@ export class EmailService {
     readonly references?: string | undefined;
     readonly accountId?: string | undefined;
   }): EmailMessageRecord {
+    const extra = this.extraSecrets();
     const id = input.id?.trim() || `draft_${randomUUID().slice(0, 10)}`;
-    const fromAddr = redactLocalText(assertNoHeaderInjection(input.fromAddr ?? 'operator@local.invalid', 'fromAddr'));
-    const toAddr = redactLocalText(assertNoHeaderInjection(input.toAddr, 'toAddr'));
-    const subject = redactLocalText(assertNoHeaderInjection(input.subject, 'subject'));
-    const body = redactLocalText(input.body);
+    const hasExplicitFromAddr = input.fromAddr !== undefined;
+    const hasExplicitAccountId = input.accountId !== undefined;
+    const fromAddr = redactLocalText(assertNoHeaderInjection(input.fromAddr ?? 'operator@local.invalid', 'fromAddr'), extra);
+    const toAddr = redactLocalText(assertNoHeaderInjection(input.toAddr, 'toAddr'), extra);
+    const subject = redactLocalText(assertNoHeaderInjection(input.subject, 'subject'), extra);
+    const body = redactLocalText(input.body, extra);
+    const inReplyTo = input.inReplyTo !== undefined
+      ? (redactLocalText(assertNoHeaderInjection(input.inReplyTo, 'inReplyTo'), extra) || undefined)
+      : undefined;
+    const references = input.references !== undefined
+      ? (redactLocalText(assertNoHeaderInjection(input.references, 'references'), extra) || undefined)
+      : undefined;
     const now = Date.now();
     const existingRow = this.db.query<{ folder: string }, [string]>('SELECT folder FROM mod_emails WHERE id = ?').get(id);
     if (existingRow && existingRow.folder !== 'drafts') {
@@ -682,15 +1356,118 @@ export class EmailService {
       `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, account_id, in_reply_to, references_hdr, flags_json)
        VALUES (?, 'drafts', ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
+         from_addr = CASE WHEN ? = 1 THEN excluded.from_addr ELSE mod_emails.from_addr END,
          to_addr = excluded.to_addr,
          subject = excluded.subject,
          body = excluded.body,
          received_at = excluded.received_at,
+         account_id = CASE WHEN ? = 1 THEN excluded.account_id ELSE mod_emails.account_id END,
          in_reply_to = excluded.in_reply_to,
          references_hdr = excluded.references_hdr
        WHERE mod_emails.folder = 'drafts'`,
-    ).run(id, fromAddr, toAddr, subject, body, now, input.accountId ?? 'default', input.inReplyTo ?? null, input.references ?? null, JSON.stringify(['\\Draft']));
+    ).run(
+      id,
+      fromAddr,
+      toAddr,
+      subject,
+      body,
+      now,
+      input.accountId ?? 'default',
+      inReplyTo ?? null,
+      references ?? null,
+      JSON.stringify(['\\Draft']),
+      hasExplicitFromAddr ? 1 : 0,
+      hasExplicitAccountId ? 1 : 0,
+    );
     return this.readRawRow(id)!;
+  }
+
+  /** Sync a stored local draft to the remote IMAP server's `\Drafts` folder via RFC 3501 `APPEND`. */
+  async syncDraftToImap(
+    draftId: string,
+    accountId?: string,
+  ): Promise<{ readonly draftId: string; readonly accountId: string; readonly mailbox: string; readonly appended: boolean }> {
+    const draft = this.readRawRow(draftId);
+    if (!draft || draft.folder !== 'drafts') {
+      throw new Error(`Email draft not found: ${draftId}`);
+    }
+    const targetAccountId = accountId?.trim() || (draft.accountId && draft.accountId !== 'default' ? draft.accountId : undefined);
+    let host: string;
+    let port: number;
+    let user: string;
+    let pass: string;
+    let resolvedAccountId: string;
+
+    if (targetAccountId) {
+      const account = this.accounts.getAccount(targetAccountId);
+      if (!account) throw new Error(`Unknown email account: ${targetAccountId}`);
+      if (account.provider !== 'imap-smtp') {
+        throw new Error(`IMAP draft sync requires an imap-smtp account (got "${account.provider}")`);
+      }
+      const creds = this.accounts.readCredentials(targetAccountId);
+      if (!account.imapHost || !creds?.username || !creds.password) {
+        throw new Error(`IMAP credentials incomplete for account "${targetAccountId}"`);
+      }
+      host = account.imapHost;
+      port = account.imapPort ?? 993;
+      user = creds.username;
+      pass = creds.password;
+      resolvedAccountId = targetAccountId;
+    } else {
+      const legacyImap = this.resolveLegacyImapConfig();
+      if (!legacyImap) {
+        throw new Error('No IMAP account configured for draft sync.');
+      }
+      host = legacyImap.host;
+      port = legacyImap.port;
+      user = legacyImap.user;
+      pass = legacyImap.pass;
+      resolvedAccountId = 'default';
+    }
+
+    const refsList = draft.references ? draft.references.split(/\s+/).filter(Boolean) : [];
+    const composed = composeRfc5322Message({
+      from: draft.fromAddr,
+      to: draft.toAddr,
+      subject: draft.subject,
+      body: draft.body,
+      ...(draft.inReplyTo ? { inReplyTo: draft.inReplyTo } : {}),
+      ...(refsList.length > 0 ? { references: refsList } : {}),
+    });
+    const res = await appendDraftViaImap({
+      host,
+      port,
+      user,
+      pass,
+      rawMessage: composed.raw,
+      dnsLookupFn: this.transport?.dnsLookupFn,
+      socketFactory: this.transport?.imapSocketFactory,
+    });
+    return { draftId: draft.id, accountId: resolvedAccountId, mailbox: res.mailbox, appended: res.appended };
+  }
+
+  /** Save a draft locally and, when an IMAP account is configured, automatically sync it to the remote `\Drafts` folder. */
+  async saveDraftAndSync(input: {
+    readonly id?: string | undefined;
+    readonly toAddr: string;
+    readonly subject: string;
+    readonly body: string;
+    readonly fromAddr?: string | undefined;
+    readonly inReplyTo?: string | undefined;
+    readonly references?: string | undefined;
+    readonly accountId?: string | undefined;
+    readonly syncRemote?: boolean | undefined;
+  }): Promise<EmailMessageRecord & { readonly syncedMailbox?: string | undefined }> {
+    const draft = this.saveDraft(input);
+    if (input.syncRemote !== false && input.accountId && input.accountId !== 'default') {
+      const account = this.accounts.getAccount(input.accountId);
+      const creds = account ? this.accounts.readCredentials(input.accountId) : null;
+      if (account?.provider === 'imap-smtp' && account.imapHost && creds?.username && creds.password) {
+        const synced = await this.syncDraftToImap(draft.id, input.accountId);
+        return { ...draft, syncedMailbox: synced.mailbox };
+      }
+    }
+    return draft;
   }
 
   deleteDraft(id: string): boolean {
@@ -712,6 +1489,8 @@ export class EmailService {
       }
       if (delta.nextHistoryId) {
         this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: delta.nextHistoryId });
+      } else if (delta.historyReset) {
+        this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: null });
       }
       return { synced, provider: 'gmail-oauth' };
     }
@@ -729,21 +1508,89 @@ export class EmailService {
     if (!account.imapHost || !creds?.username || !creds.password) {
       throw new Error(`IMAP credentials incomplete for account "${accountId}"`);
     }
+    const cursor = this.supervisor.getCursor(accountId, 'INBOX');
     const fetched = await fetchRecentViaImap({
       host: account.imapHost,
       port: account.imapPort ?? 993,
       user: creds.username,
       pass: creds.password,
       limit,
+      ...(cursor?.lastUid !== undefined ? { sinceUid: cursor.lastUid } : {}),
+      ...(cursor?.uidValidity !== undefined ? { expectedUidValidity: cursor.uidValidity } : {}),
+      dnsLookupFn: this.transport?.dnsLookupFn,
+      socketFactory: this.transport?.imapSocketFactory,
     });
+    let maxUid = cursor?.lastUid ?? 0;
+    let uidValidity = cursor?.uidValidity;
+    let uidValidityReset = false;
     for (const m of fetched) {
-      const externalId = `imap:${accountId}:${m.fromAddr}|${m.subject}|${m.body.slice(0, 256)}`;
+      if (m.uidValidity !== undefined) {
+        if (!uidValidityReset && cursor?.uidValidity !== undefined && m.uidValidity !== cursor.uidValidity) {
+          maxUid = 0;
+          uidValidityReset = true;
+        }
+        uidValidity = m.uidValidity;
+      }
+      if (m.uid !== undefined && m.uid > maxUid) maxUid = m.uid;
+      const externalId = m.uid !== undefined
+        ? `imap:${accountId}:${uidValidity ?? 0}:${m.uid}`
+        : `imap:${accountId}:${m.fromAddr}|${m.subject}|${m.body.slice(0, 256)}`;
       const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
       const before = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
-      this.ingestInbound({ externalId, accountId, ...m });
+      this.ingestInbound({
+        externalId,
+        accountId,
+        fromAddr: m.fromAddr,
+        toAddr: m.toAddr,
+        subject: m.subject,
+        body: m.body,
+        ...(m.messageId ? { messageId: m.messageId } : {}),
+        ...(m.inReplyTo ? { inReplyTo: m.inReplyTo } : {}),
+        ...(m.references ? { references: m.references } : {}),
+        ...(m.uid !== undefined ? { uid: m.uid } : {}),
+        ...(m.flags ? { flags: m.flags } : {}),
+      });
       if (before === 0) synced += 1;
     }
+    if (maxUid > 0 || uidValidity !== undefined || uidValidityReset) {
+      this.supervisor.saveCursor({
+        accountId,
+        mailbox: 'INBOX',
+        ...(uidValidity !== undefined ? { uidValidity } : {}),
+        ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
+      });
+    }
     return { synced, provider: 'imap-smtp' };
+  }
+
+  /** Classify the owner's preferred reply register from recent sent emails using `emailStyleProfileBattery`. */
+  async classifyStyleProfile(sampleLimit = 5): Promise<{
+    readonly register: 'concise_casual' | 'warm_professional' | 'formal_executive';
+    readonly evaluatedBy: 'system-one' | 'heuristic';
+    readonly sampleCount: number;
+  }> {
+    const sent = this.list('sent', Math.max(1, Math.min(20, sampleLimit)));
+    const samples = sent.map((m) => m.body).join('\n—\n').slice(0, 4_000);
+    const port = this.transport?.judgmentPort?.();
+    if (port && samples.trim()) {
+      try {
+        const run = await emailStyleProfileBattery.run(port, { samples: redactLocalText(samples, this.extraSecrets()) }, { site: 'mod-email.style-profile' });
+        if (run.readings.register.outcome === 'act') {
+          return {
+            register: run.readings.register.choice,
+            evaluatedBy: 'system-one',
+            sampleCount: sent.length,
+          };
+        }
+      } catch { /* fall through to heuristic */ }
+    }
+    const lower = samples.toLowerCase();
+    const register = /\b(dear|sincerely|regards|correspondence|respectfully)\b/.test(lower)
+      ? 'formal_executive'
+      : samples.length > 0 && samples.length / Math.max(1, sent.length) < 80
+        ? 'concise_casual'
+        : 'warm_professional';
+    return { register, evaluatedBy: 'heuristic', sampleCount: sent.length };
   }
 
   async diagnoseImapRefusal(responseLine: string): Promise<{ readonly cause: string; readonly evaluatedBy: 'deterministic' | 'system-one' }> {
@@ -754,7 +1601,11 @@ export class EmailService {
     if (/nonexistent|mailbox.*not found|trycreate/.test(lower)) return { cause: 'mailbox_missing', evaluatedBy: 'deterministic' };
     const port = this.transport?.judgmentPort?.();
     if (port) {
-      const run = await imapRefusalReadingBattery.run(port, { response: responseLine.slice(0, 1000) }, { site: 'mod-email.imap-refusal' });
+      const run = await imapRefusalReadingBattery.run(
+        port,
+        { response: redactLocalText(responseLine, this.extraSecrets()).slice(0, 1000) },
+        { site: 'mod-email.imap-refusal' },
+      );
       if (run.readings.cause.outcome === 'act') {
         return { cause: run.readings.cause.choice, evaluatedBy: 'system-one' };
       }
@@ -767,26 +1618,37 @@ export class EmailService {
     const gmailToken = this.lookup('GMAIL_ACCESS_TOKEN');
     const fetchImpl = this.transport?.fetchImpl ?? fetch;
     if (gmailToken) {
-      const listResp = await fetchImpl(`https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(25, Math.max(1, limit))}`, {
-        headers: { authorization: `Bearer ${gmailToken}` },
-        signal: AbortSignal.timeout(15_000),
-      });
+      const listResp = await pinnedEmailHttpsFetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(25, Math.max(1, limit))}`,
+        fetchImpl,
+        this.transport?.dnsLookupFn,
+        {
+          headers: { authorization: `Bearer ${gmailToken}` },
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
       if (!listResp.ok) throw new Error(`Gmail list failed: HTTP ${listResp.status}`);
       const listData = (await readBoundedJsonStrict(listResp, 256 * 1024, 'Gmail list')) as { messages?: Array<{ id?: string }> };
       let synced = 0;
       for (const item of listData.messages ?? []) {
         if (!item.id) continue;
-        const msgResp = await fetchImpl(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(item.id)}?format=metadata`, {
-          headers: { authorization: `Bearer ${gmailToken}` },
-          signal: AbortSignal.timeout(15_000),
-        });
+        const msgResp = await pinnedEmailHttpsFetch(
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(item.id)}?format=full`,
+          fetchImpl,
+          this.transport?.dnsLookupFn,
+          {
+            headers: { authorization: `Bearer ${gmailToken}` },
+            signal: AbortSignal.timeout(15_000),
+          },
+        );
         if (!msgResp.ok) continue;
-        const msg = (await readBoundedJsonStrict(msgResp, 256 * 1024, 'Gmail message')) as {
+        const msg = (await readBoundedJsonStrict(msgResp, 512 * 1024, 'Gmail message')) as {
           snippet?: string;
-          payload?: { headers?: Array<{ name?: string; value?: string }> };
+          payload?: GmailMessagePart & { headers?: Array<{ name?: string; value?: string }> };
         };
         const headers = msg.payload?.headers ?? [];
         const hdr = (n: string): string => headers.find((h) => h.name?.toLowerCase() === n)?.value ?? '';
+        const fullBody = extractGmailBody(msg.payload, msg.snippet);
         const externalId = `gmail_${item.id}`;
         const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
         const beforeCount = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
@@ -795,22 +1657,45 @@ export class EmailService {
           fromAddr: hdr('from') || 'unknown@gmail.com',
           toAddr: hdr('to') || 'me@gmail.com',
           subject: hdr('subject') || '(no subject)',
-          body: msg.snippet ?? '',
+          body: fullBody,
         });
         if (beforeCount === 0) synced += 1;
       }
       return { synced, provider: 'gmail' };
     }
 
-    const imapHost = this.lookup('IMAP_HOST');
-    const imapUser = this.lookup('IMAP_USER');
-    const imapPass = this.lookup('IMAP_PASSWORD');
-    if (imapHost && imapUser && imapPass) {
-      const imapPort = Number.parseInt(this.lookup('IMAP_PORT') ?? '993', 10) || 993;
-      const fetched = await fetchRecentViaImap({ host: imapHost, port: imapPort, user: imapUser, pass: imapPass, limit });
+    const legacyImap = this.resolveLegacyImapConfig();
+    if (legacyImap) {
+      const { host: imapHost, port: imapPort, user: imapUser, pass: imapPass } = legacyImap;
+      const legacyAccountId = `legacy-imap:${imapHost}:${imapUser}`;
+      const cursor = this.supervisor.getCursor(legacyAccountId, 'INBOX');
+      const fetched = await fetchRecentViaImap({
+        host: imapHost,
+        port: imapPort,
+        user: imapUser,
+        pass: imapPass,
+        limit,
+        ...(cursor?.lastUid !== undefined ? { sinceUid: cursor.lastUid } : {}),
+        ...(cursor?.uidValidity !== undefined ? { expectedUidValidity: cursor.uidValidity } : {}),
+        dnsLookupFn: this.transport?.dnsLookupFn,
+        socketFactory: this.transport?.imapSocketFactory,
+      });
+      let maxUid = cursor?.lastUid ?? 0;
+      let uidValidity = cursor?.uidValidity;
+      let uidValidityReset = false;
       let synced = 0;
       for (const m of fetched) {
-        const externalId = `imap:${imapHost}:${m.fromAddr}|${m.subject}|${m.body.slice(0, 256)}`;
+        if (m.uidValidity !== undefined) {
+          if (!uidValidityReset && cursor?.uidValidity !== undefined && m.uidValidity !== cursor.uidValidity) {
+            maxUid = 0;
+            uidValidityReset = true;
+          }
+          uidValidity = m.uidValidity;
+        }
+        if (m.uid !== undefined && m.uid > maxUid) maxUid = m.uid;
+        const externalId = m.uid !== undefined
+          ? `imap:${imapHost}:${uidValidity ?? 0}:${m.uid}`
+          : `imap:${imapHost}:${m.fromAddr}|${m.subject}|${m.body.slice(0, 256)}`;
         const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
         const beforeCount = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
         this.ingestInbound({
@@ -819,8 +1704,21 @@ export class EmailService {
           toAddr: m.toAddr || imapUser,
           subject: m.subject || '(no subject)',
           body: m.body,
+          ...(m.messageId ? { messageId: m.messageId } : {}),
+          ...(m.inReplyTo ? { inReplyTo: m.inReplyTo } : {}),
+          ...(m.references ? { references: m.references } : {}),
+          ...(m.uid !== undefined ? { uid: m.uid } : {}),
+          ...(m.flags ? { flags: m.flags } : {}),
         });
         if (beforeCount === 0) synced += 1;
+      }
+      if (maxUid > 0 || uidValidity !== undefined || uidValidityReset) {
+        this.supervisor.saveCursor({
+          accountId: legacyAccountId,
+          mailbox: 'INBOX',
+          ...(uidValidity !== undefined ? { uidValidity } : {}),
+          ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
+        });
       }
       return { synced, provider: 'imap' };
     }
@@ -846,7 +1744,7 @@ export class EmailService {
     return rows.map((r) => {
       if (sessionId && r.folder === 'inbox') {
         this.exposure?.record(sessionId, 'email', r.from_addr);
-        this.transport?.taintLedger?.recordRead(sessionId, 'email', r.from_addr, `${r.subject}\n${r.body}`);
+        this.transport?.taintLedger?.recordRead(sessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
       }
       return this.mapEmailRow(r);
     });
@@ -865,7 +1763,7 @@ export class EmailService {
     if (!r) throw new Error(`Email not found: ${id}`);
     if (sessionId && r.folder === 'inbox') {
       this.exposure?.record(sessionId, 'email', r.from_addr);
-      this.transport?.taintLedger?.recordRead(sessionId, 'email', r.from_addr, `${r.subject}\n${r.body}`);
+      this.transport?.taintLedger?.recordRead(sessionId, 'email', r.from_addr, `${r.from_addr}\n${r.subject}\n${r.body}`);
     }
     return this.mapEmailRow(r);
   }
@@ -875,34 +1773,54 @@ export class EmailService {
     readonly subject: string;
     readonly body: string;
     readonly fromAddr?: string | undefined;
+    readonly accountId?: string | undefined;
     readonly inReplyTo?: string | undefined;
     readonly references?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
   }): Promise<EmailMessageRecord> {
+    const extra = this.extraSecrets();
     const rawTo = assertNoHeaderInjection(input.to, 'to');
     if (!SINGLE_EMAIL_RE.test(rawTo)) {
-      throw new Error(`Invalid recipient email: "${redactLocalText(rawTo)}"`);
+      throw new Error(`Invalid recipient email: "${redactLocalText(rawTo, extra)}"`);
     }
-    const configuredFrom = this.lookup('SMTP_FROM') ?? this.lookup('SMTP_USER');
+    const targetAccount = input.accountId ? this.accounts.getAccount(input.accountId) : null;
+    if (input.accountId && !targetAccount) {
+      throw new Error(`Unknown email account: ${input.accountId}`);
+    }
+    const configuredFrom = targetAccount?.emailAddress ?? this.lookup('SMTP_FROM') ?? this.lookup('SMTP_USER');
     const rawFrom = input.fromAddr !== undefined ? assertNoHeaderInjection(input.fromAddr, 'fromAddr') : (configuredFrom || 'operator@local.invalid');
     if (input.fromAddr !== undefined && !SINGLE_EMAIL_RE.test(rawFrom)) {
-      throw new Error(`Invalid sender email: "${redactLocalText(rawFrom)}"`);
+      throw new Error(`Invalid sender email: "${redactLocalText(rawFrom, extra)}"`);
     }
     const rawSubject = assertNoHeaderInjection(input.subject, 'subject');
     if (!rawSubject) throw new Error('Email subject cannot be empty');
+    const safeAttachments: MimeAttachmentSpec[] | undefined = input.attachments?.map((att) => {
+      const v = validateAttachmentSize(att, extra);
+      return {
+        filename: v.filename,
+        contentType: v.contentType,
+        contentBase64: v.cleanB64,
+      };
+    });
 
-    const safeTo = redactLocalText(rawTo);
-    const safeFrom = redactLocalText(rawFrom || 'operator@local');
-    const safeSubject = redactLocalText(rawSubject);
-    const safeBody = redactLocalText(input.body);
+    const safeTo = redactLocalText(rawTo, extra);
+    const safeFrom = redactLocalText(rawFrom || 'operator@local', extra);
+    const safeSubject = redactLocalText(rawSubject, extra);
+    const safeBody = redactLocalText(input.body, extra);
+    const safeInReplyTo = input.inReplyTo !== undefined
+      ? (redactLocalText(assertNoHeaderInjection(input.inReplyTo, 'inReplyTo'), extra) || undefined)
+      : undefined;
+    const safeReferences = input.references !== undefined
+      ? input.references.map((r) => redactLocalText(assertNoHeaderInjection(r, 'references'), extra)).filter(Boolean)
+      : undefined;
     const composed = composeRfc5322Message({
       from: safeFrom,
       to: safeTo,
       subject: safeSubject,
       body: safeBody,
-      ...(input.inReplyTo ? { inReplyTo: input.inReplyTo } : {}),
-      ...(input.references ? { references: input.references } : {}),
-      ...(input.attachments ? { attachments: input.attachments } : {}),
+      ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
+      ...(safeReferences && safeReferences.length > 0 ? { references: safeReferences } : {}),
+      ...(safeAttachments ? { attachments: safeAttachments } : {}),
     });
 
     let result: { readonly messageId: string } | undefined;
@@ -911,57 +1829,115 @@ export class EmailService {
         to: safeTo,
         subject: safeSubject,
         body: safeBody,
-        ...(input.inReplyTo ? { inReplyTo: input.inReplyTo } : {}),
-        ...(input.references ? { references: input.references } : {}),
-        ...(input.attachments ? { attachments: input.attachments } : {}),
+        ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
+        ...(safeReferences && safeReferences.length > 0 ? { references: safeReferences } : {}),
+        ...(safeAttachments ? { attachments: safeAttachments } : {}),
       });
-    } else {
-      const gmailToken = this.lookup('GMAIL_ACCESS_TOKEN');
-      const smtpHost = this.lookup('SMTP_HOST');
-      const smtpUser = this.lookup('SMTP_USER');
-      const smtpPass = this.lookup('SMTP_PASSWORD');
-      if (gmailToken) {
-        const fetchImpl = this.transport?.fetchImpl ?? fetch;
+    } else if (targetAccount) {
+      const fetchImpl = this.transport?.fetchImpl ?? fetch;
+      if (targetAccount.provider === 'gmail-oauth') {
+        const accessToken = await this.accounts.resolveFreshAccessToken(targetAccount.id);
         const raw = Buffer.from(composed.raw, 'utf8').toString('base64url');
-        const resp = await fetchImpl('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
-          method: 'POST',
-          headers: { authorization: `Bearer ${gmailToken}`, 'content-type': 'application/json' },
-          signal: AbortSignal.timeout(15_000),
-          body: JSON.stringify({ raw }),
-        });
+        const resp = await pinnedEmailHttpsFetch(
+          'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+          fetchImpl,
+          this.transport?.dnsLookupFn,
+          {
+            method: 'POST',
+            headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
+            signal: AbortSignal.timeout(15_000),
+            body: JSON.stringify({ raw }),
+          },
+        );
         if (!resp.ok) throw new Error(`Gmail send failed: HTTP ${resp.status}`);
         const sentData = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string };
         result = { messageId: sentData.id ?? composed.messageId };
-      } else if (smtpHost && smtpUser && smtpPass) {
-        const smtpPort = Number.parseInt(this.lookup('SMTP_PORT') ?? '587', 10) || 587;
+      } else if (targetAccount.provider === 'msgraph-oauth') {
+        result = await this.accounts.sendViaMicrosoftGraph(targetAccount.id, {
+          to: safeTo,
+          subject: safeSubject,
+          body: safeBody,
+          ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
+          ...(safeReferences && safeReferences.length > 0 ? { references: safeReferences } : {}),
+          ...(safeAttachments ? { attachments: safeAttachments } : {}),
+        });
+      } else {
+        const creds = this.accounts.readCredentials(targetAccount.id);
+        if (!targetAccount.smtpHost || !creds?.username || !creds.password) {
+          throw new Error(`SMTP credentials incomplete for account "${targetAccount.id}"`);
+        }
         result = await sendViaSmtp({
-          host: smtpHost,
-          port: smtpPort,
-          user: smtpUser,
-          pass: smtpPass,
+          host: targetAccount.smtpHost,
+          port: targetAccount.smtpPort ?? 587,
+          user: creds.username,
+          pass: creds.password,
           from: safeFrom,
           to: safeTo,
           subject: safeSubject,
           body: safeBody,
           rawRfc5322: composed.raw,
           messageId: composed.messageId,
+          dnsLookupFn: this.transport?.dnsLookupFn,
+          socketFactory: this.transport?.smtpSocketFactory,
         });
+      }
+    } else {
+      const gmailToken = this.lookup('GMAIL_ACCESS_TOKEN');
+      if (gmailToken) {
+        const fetchImpl = this.transport?.fetchImpl ?? fetch;
+        const raw = Buffer.from(composed.raw, 'utf8').toString('base64url');
+        const resp = await pinnedEmailHttpsFetch(
+          'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+          fetchImpl,
+          this.transport?.dnsLookupFn,
+          {
+            method: 'POST',
+            headers: { authorization: `Bearer ${gmailToken}`, 'content-type': 'application/json' },
+            signal: AbortSignal.timeout(15_000),
+            body: JSON.stringify({ raw }),
+          },
+        );
+        if (!resp.ok) throw new Error(`Gmail send failed: HTTP ${resp.status}`);
+        const sentData = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string };
+        result = { messageId: sentData.id ?? composed.messageId };
+      } else {
+        const legacySmtp = this.resolveLegacySmtpConfig();
+        if (legacySmtp) {
+          result = await sendViaSmtp({
+            host: legacySmtp.host,
+            port: legacySmtp.port,
+            user: legacySmtp.user,
+            pass: legacySmtp.pass,
+            from: safeFrom,
+            to: safeTo,
+            subject: safeSubject,
+            body: safeBody,
+            rawRfc5322: composed.raw,
+            messageId: composed.messageId,
+            dnsLookupFn: this.transport?.dnsLookupFn,
+            socketFactory: this.transport?.smtpSocketFactory,
+          });
+        } else {
+          throw new Error('No outbound email transport configured (pass accountId for a registered email account, or configure GMAIL_ACCESS_TOKEN / SMTP_HOST + SMTP_USER + SMTP_PASSWORD).');
+        }
       }
     }
 
     const rowId = `sent_${randomUUID().slice(0, 10)}`;
     const receivedAt = Date.now();
-    const refsStr = input.references?.join(' ') ?? null;
-    const threadId = input.inReplyTo
-      ? (this.db.query<{ thread_id: string | null }, [string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? LIMIT 1').get(input.inReplyTo)?.thread_id
-        ?? `thr_${createHash('sha256').update(input.inReplyTo).digest('base64url').slice(0, 12)}`)
-      : `thr_${createHash('sha256').update(safeSubject.replace(/^(?:re|fwd?):\s*/i, '').trim().toLowerCase() || rowId).digest('base64url').slice(0, 12)}`;
+    const refsStr = safeReferences && safeReferences.length > 0 ? safeReferences.join(' ') : null;
+    const acctScope = targetAccount?.id ?? 'default';
+    const threadId = safeInReplyTo
+      ? (this.db.query<{ thread_id: string | null }, [string, string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? AND account_id = ? LIMIT 1').get(safeInReplyTo, acctScope)?.thread_id
+        ?? this.db.query<{ thread_id: string | null }, [string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? LIMIT 1').get(safeInReplyTo)?.thread_id
+        ?? `thr_${createHash('sha256').update(`${acctScope}:${safeInReplyTo}`).digest('base64url').slice(0, 12)}`)
+      : `thr_${createHash('sha256').update(`${acctScope}:${safeSubject.replace(/^(?:re|fwd?):\s*/i, '').trim().toLowerCase() || rowId}`).digest('base64url').slice(0, 12)}`;
     this.db.query(
-      `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, thread_id, message_id, in_reply_to, references_hdr)
-       VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(rowId, safeFrom, safeTo, safeSubject, safeBody, receivedAt, threadId, composed.messageId, input.inReplyTo ?? null, refsStr);
-    if (input.attachments) {
-      for (const att of input.attachments) this.storeAttachment(rowId, att);
+      `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr)
+       VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(rowId, safeFrom, safeTo, safeSubject, safeBody, receivedAt, targetAccount?.id ?? 'default', threadId, composed.messageId, safeInReplyTo ?? null, refsStr);
+    if (safeAttachments) {
+      for (const att of safeAttachments) this.storeAttachment(rowId, att);
     }
     return {
       id: rowId,
@@ -973,9 +1949,9 @@ export class EmailService {
       receivedAt,
       threadId,
       messageId: composed.messageId,
-      ...(input.inReplyTo ? { inReplyTo: input.inReplyTo } : {}),
+      ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
       ...(refsStr ? { references: refsStr } : {}),
-      ...(result?.messageId ? { relayMessageId: redactLocalText(result.messageId) } : {}),
+      ...(result?.messageId ? { relayMessageId: redactLocalText(result.messageId, extra) } : {}),
     };
   }
 }
@@ -1000,17 +1976,24 @@ export function createEmailModule(
       description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting and redaction',
       capabilities: [
         'email.ingest', 'email.sync', 'email.list', 'email.read', 'email.send',
-        'email.thread.get', 'email.drafts.save', 'email.drafts.delete',
+        'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete',
         'email.attachments.list', 'email.attachments.get',
         'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
-        'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal',
+        'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
       ],
     },
     setup(ctx) {
       getService();
+      const assertOwnerSession = (method: string, sessionId?: string): void => {
+        if (sessionId !== undefined && transport?.isNonOwnerSession?.(sessionId)) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${sessionId}" cannot access private owner email.`,
+          );
+        }
+      };
       ctx.registerRpc({
         method: 'email.ingest',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Ingest an inbound email message into the inbox',
         inputSchema: z.object({
           fromAddr: z.string().trim().min(1),
@@ -1022,38 +2005,45 @@ export function createEmailModule(
       });
       ctx.registerRpc({
         method: 'email.sync',
-        riskClass: 'network',
+        riskClass: 'admin',
         description: 'Sync recent inbox messages via configured IMAP or Gmail REST API',
         inputSchema: z.object({ limit: z.number().int().min(1).max(25).optional() }).optional(),
         handler: async (p) => getService().syncInbound(p?.limit ?? 10),
       });
       ctx.registerRpc({
         method: 'email.list',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'List email messages by folder (taints session on inbox exposure)',
         inputSchema: z.object({
           folder: z.enum(['inbox', 'sent', 'drafts']).optional(),
           limit: z.number().int().positive().max(200).optional(),
           sessionId: z.string().optional(),
         }).optional(),
-        handler: async (p) => ({ messages: getService().list(p?.folder, p?.limit ?? 50, p?.sessionId) }),
+        handler: async (p) => {
+          assertOwnerSession('email.list', p?.sessionId);
+          return { messages: getService().list(p?.folder, p?.limit ?? 50, p?.sessionId) };
+        },
       });
       ctx.registerRpc({
         method: 'email.read',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'Read a single email (taints reading session on inbound mail)',
         inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().optional() }),
-        handler: async (p) => getService().read(p.id, p.sessionId),
+        handler: async (p) => {
+          assertOwnerSession('email.read', p.sessionId);
+          return getService().read(p.id, p.sessionId);
+        },
       });
       ctx.registerRpc({
         method: 'email.send',
-        riskClass: 'network',
+        riskClass: 'admin',
         description: 'Send an outbound email via SMTP/Gmail/relay (supports threading & attachments) and store in Sent folder',
         inputSchema: z.object({
           to: z.string().trim().min(1),
           subject: z.string().trim().min(1),
           body: z.string(),
           fromAddr: z.string().trim().optional(),
+          accountId: z.string().trim().min(1).optional(),
           inReplyTo: z.string().trim().optional(),
           references: z.array(z.string()).optional(),
           attachments: z.array(z.object({
@@ -1074,6 +2064,12 @@ export function createEmailModule(
         }),
         activityLabel: (input) => `Listing ${(input as { folder?: string }).folder ?? 'all'} emails`,
         execute: async (input, toolCtx) => {
+          if (transport?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+            return {
+              output: 'Refused email_list: non-owner / peer-exposed session cannot read private owner data.',
+              isError: true,
+            };
+          }
           const p = input as { folder?: EmailFolder; limit?: number };
           const msgs = getService().list(p.folder, p.limit ?? 20, toolCtx.sessionId);
           return {
@@ -1089,6 +2085,12 @@ export function createEmailModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         activityLabel: (input) => `Reading email ${(input as { id?: string }).id ?? ''}`,
         execute: async (input, toolCtx) => {
+          if (transport?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+            return {
+              output: 'Refused email_read: non-owner / peer-exposed session cannot read private owner data.',
+              isError: true,
+            };
+          }
           const p = input as { id: string };
           const m = getService().read(p.id, toolCtx.sessionId);
           return { output: `From: ${m.fromAddr}\nTo: ${m.toAddr}\nSubject: ${m.subject}\n\n${m.body}`, detail: m.subject };
@@ -1099,8 +2101,14 @@ export function createEmailModule(
         description: 'Send an outbound email message via configured SMTP/Gmail.',
         riskClass: 'network',
         inputSchema: z.object({ to: z.string().min(1), subject: z.string().min(1), body: z.string() }),
-        activityLabel: (input) => `Sending email to ${(input as { to?: string }).to ?? ''}`,
-        execute: async (input) => {
+        activityLabel: (input) => `Sending email to ${redactLocalText((input as { to?: string }).to ?? '', transport?.getExtraSecrets?.())}`,
+        execute: async (input, toolCtx) => {
+          if (transport?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
+            return {
+              output: 'Refused email_send: non-owner / peer-exposed session cannot send email on behalf of the owner.',
+              isError: true,
+            };
+          }
           const p = input as { to: string; subject: string; body: string };
           const sent = await getService().send(p);
           return { output: `Sent email ${sent.id} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
@@ -1108,15 +2116,18 @@ export function createEmailModule(
       });
       ctx.registerRpc({
         method: 'email.thread.get',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'Read all messages in an email thread ordered chronologically',
         inputSchema: z.object({ threadId: z.string().min(1), sessionId: z.string().optional() }),
-        handler: async (p) => ({ messages: getService().getThread(p.threadId, p.sessionId) }),
+        handler: async (p) => {
+          assertOwnerSession('email.thread.get', p.sessionId);
+          return { messages: getService().getThread(p.threadId, p.sessionId) };
+        },
       });
       ctx.registerRpc({
         method: 'email.drafts.save',
-        riskClass: 'write',
-        description: 'Create or update a local email draft',
+        riskClass: 'admin',
+        description: 'Create or update a local email draft (and sync to IMAP \\Drafts when an IMAP accountId is configured)',
         inputSchema: z.object({
           id: z.string().optional(),
           toAddr: z.string().min(1),
@@ -1126,29 +2137,46 @@ export function createEmailModule(
           inReplyTo: z.string().optional(),
           references: z.string().optional(),
           accountId: z.string().optional(),
+          syncRemote: z.boolean().optional(),
         }),
-        handler: async (p) => getService().saveDraft(p),
+        handler: async (p) => getService().saveDraftAndSync(p),
+      });
+      ctx.registerRpc({
+        method: 'email.drafts.sync',
+        riskClass: 'admin',
+        description: 'Sync a local email draft to the remote IMAP \\Drafts folder via APPEND',
+        inputSchema: z.object({
+          draftId: z.string().min(1),
+          accountId: z.string().min(1).optional(),
+        }),
+        handler: async (p) => getService().syncDraftToImap(p.draftId, p.accountId),
       });
       ctx.registerRpc({
         method: 'email.drafts.delete',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Delete a local email draft',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getService().deleteDraft(p.id) }),
       });
       ctx.registerRpc({
         method: 'email.attachments.list',
-        riskClass: 'read',
-        description: 'List attachments associated with an email',
-        inputSchema: z.object({ emailId: z.string().min(1) }),
-        handler: async (p) => ({ attachments: getService().listEmailAttachments(p.emailId) }),
+        riskClass: 'admin',
+        description: 'List attachments associated with an email (records untrusted exposure for inbound emails)',
+        inputSchema: z.object({ emailId: z.string().min(1), sessionId: z.string().min(1).optional() }),
+        handler: async (p) => {
+          assertOwnerSession('email.attachments.list', p.sessionId);
+          return { attachments: getService().listEmailAttachments(p.emailId, p.sessionId) };
+        },
       });
       ctx.registerRpc({
         method: 'email.attachments.get',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'Download a stored email attachment (records untrusted exposure)',
         inputSchema: z.object({ attachmentId: z.string().min(1), sessionId: z.string().optional() }),
-        handler: async (p) => getService().getAttachment(p.attachmentId, p.sessionId),
+        handler: async (p) => {
+          assertOwnerSession('email.attachments.get', p.sessionId);
+          return getService().getAttachment(p.attachmentId, p.sessionId);
+        },
       });
       ctx.registerRpc({
         method: 'email.accounts.register',
@@ -1160,9 +2188,9 @@ export function createEmailModule(
           provider: z.enum(['imap-smtp', 'gmail-oauth', 'msgraph-oauth']),
           emailAddress: z.string().min(1),
           imapHost: z.string().optional(),
-          imapPort: z.number().int().optional(),
+          imapPort: z.number().int().min(1).max(65535).optional(),
           smtpHost: z.string().optional(),
-          smtpPort: z.number().int().optional(),
+          smtpPort: z.number().int().min(1).max(65535).optional(),
           tokenEndpoint: z.string().optional(),
           tenantId: z.string().optional(),
           credentials: z.object({
@@ -1183,7 +2211,7 @@ export function createEmailModule(
       });
       ctx.registerRpc({
         method: 'email.accounts.list',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'List configured email accounts (metadata only; never returns credentials)',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ accounts: getService().accounts.listAccounts() }),
@@ -1197,14 +2225,14 @@ export function createEmailModule(
       });
       ctx.registerRpc({
         method: 'email.accounts.sync',
-        riskClass: 'network',
+        riskClass: 'admin',
         description: 'Sync inbox delta for a registered multi-account email provider (Gmail historyId / MS Graph / IMAP)',
         inputSchema: z.object({ accountId: z.string().min(1), limit: z.number().int().min(1).max(50).optional() }),
         handler: async (p) => getService().syncAccount(p.accountId, p.limit ?? 20),
       });
       ctx.registerRpc({
         method: 'email.expectations.add',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Register an inbound email triage expectation (record-before-notice)',
         inputSchema: z.object({
           label: z.string().min(1),
@@ -1216,17 +2244,24 @@ export function createEmailModule(
       });
       ctx.registerRpc({
         method: 'email.expectations.list',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'List inbound email triage expectations',
         inputSchema: z.object({ includeMatched: z.boolean().optional() }).optional(),
         handler: async (p) => ({ expectations: getService().supervisor.listExpectations(p?.includeMatched ?? false) }),
       });
       ctx.registerRpc({
         method: 'email.diagnoseRefusal',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'Diagnose an IMAP/SMTP server refusal line',
         inputSchema: z.object({ responseLine: z.string().min(1) }),
         handler: async (p) => getService().diagnoseImapRefusal(p.responseLine),
+      });
+      ctx.registerRpc({
+        method: 'email.styleProfile',
+        riskClass: 'admin',
+        description: 'Classify the owner preferred email reply register from recent sent messages',
+        inputSchema: z.object({ sampleLimit: z.number().int().min(1).max(20).optional() }).optional(),
+        handler: async (p) => getService().classifyStyleProfile(p?.sampleLimit ?? 5),
       });
     },
     dispose() {

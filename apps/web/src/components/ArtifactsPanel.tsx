@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react';
 import { Copy, Download, FileCode2, X } from 'lucide-react';
 import type { MessageRecord } from '@goodvibes/contracts';
+import { safeAtob } from '../lib/safe-browser.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
+import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 
 export interface SessionArtifact {
   readonly id: string;
@@ -20,7 +22,7 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
       out.push({
         id: `${msg.id}_att_${att.id}`,
         title: `Attachment: ${att.name}`,
-        language: att.mimeType === 'application/pdf' ? 'pdf' : att.mimeType.startsWith('image/') ? 'image' : 'text',
+        language: att.mimeType === 'application/pdf' ? 'pdf' : isSafeAttachmentImageMime(att.mimeType) ? 'image' : 'text',
         content: att.dataBase64 ? `data:${att.mimeType};base64,${att.dataBase64}` : (att.path ?? att.name),
         messageId: msg.id,
       });
@@ -75,7 +77,11 @@ export function ArtifactsPanel(props: {
     if (dataUriMatch) {
       const mime = dataUriMatch[1] ?? 'application/octet-stream';
       const b64 = dataUriMatch[2] ?? '';
-      const raw = atob(b64);
+      const raw = safeAtob(b64);
+      if (raw === null) {
+        onNotify('Could not decode malformed base64 artifact payload', 'error');
+        return;
+      }
       const bytes = new Uint8Array(raw.length);
       for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
       blob = new Blob([bytes], { type: mime });
@@ -100,7 +106,10 @@ export function ArtifactsPanel(props: {
   const svgDataUri = active && active.language === 'svg' && active.content.trim().startsWith('<svg')
     ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(active.content)}`
     : null;
-  const isImageDataUri = Boolean(active && active.language === 'image' && active.content.startsWith('data:image/'));
+  const imageDataUriMatch = active && active.language === 'image'
+    ? /^data:([^;,]+);base64,/i.exec(active.content)
+    : null;
+  const isImageDataUri = Boolean(imageDataUriMatch?.[1] && isSafeAttachmentImageMime(imageDataUriMatch[1]));
   const isPdfDataUri = Boolean(active && active.language === 'pdf' && active.content.startsWith('data:application/pdf'));
 
   return (

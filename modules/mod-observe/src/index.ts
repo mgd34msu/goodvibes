@@ -5,11 +5,12 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { DecisionLog } from '@goodvibes/judgment';
 import { platformDecisionRegistry } from '@goodvibes/policy';
-import { redactValue } from '@goodvibes/redaction';
+import { redactExportText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   computeJudgmentAccuracy,
   computeJudgmentDrift,
   JudgmentVolumeMonitor,
+  validateVolumeBudgets,
   type DriftWindowOptions,
   type JudgmentAccuracySummary,
   type JudgmentDriftSummary,
@@ -19,14 +20,18 @@ import {
   type JudgmentVolumeMonitorSettingsPatch,
 } from './judgment-monitors.ts';
 import {
+  buildOtlpDeltaMetricsPayload,
   buildOtlpTracesPayload,
   generateSpanId,
   generateTraceId,
+  normalizeSpanId,
+  normalizeTraceId,
   OtlpExporter,
   sanitizeTelemetryAttributes,
   type ObserveSpanRecord,
   type OtlpConfig,
   type OtlpConfigPatch,
+  type OtlpDeltaMetricsParams,
   type OtlpStatusSnapshot,
 } from './otlp.ts';
 
@@ -58,11 +63,44 @@ export interface ObserveServiceOptions {
 
 const MAX_PERSISTED_SPANS = 2_000;
 
+function isValidPersistedVolumeBudget(item: unknown): item is JudgmentVolumeBudget {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const r = item as Record<string, unknown>;
+  if (typeof r.name !== 'string' || r.name.trim().length === 0) return false;
+  if (r.scope !== 'total' && r.scope !== 'battery' && r.scope !== 'site') return false;
+  if (r.scope === 'battery' || r.scope === 'site') {
+    if (typeof r.match !== 'string' || r.match.trim().length === 0) return false;
+  } else if (r.match !== undefined && typeof r.match !== 'string') {
+    return false;
+  }
+  if (r.kind !== 'decisions' && r.kind !== 'wireAttempts' && r.kind !== 'unknownDispatchAttempts') return false;
+  if (typeof r.maximum !== 'number' || !Number.isFinite(r.maximum) || r.maximum < 0) return false;
+  return true;
+}
+
+function safeParseAttributes(raw: string | null | undefined): Record<string, string | number | boolean> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string | number | boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export class ObserveService {
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly getDecisionLog?: (() => DecisionLog | undefined) | undefined;
   private readonly onVolumeAlert?: ((alert: JudgmentVolumeAlert) => void) | undefined;
   readonly otlp: OtlpExporter;
+  private disposed = false;
   private volumeMonitor: JudgmentVolumeMonitor | null = null;
   private volumeSettings: JudgmentVolumeMonitorSettings = {
     enabled: false,
@@ -130,12 +168,27 @@ export class ObserveService {
     `);
 
     const savedOtlp = this.loadOtlpConfig();
-    this.otlp = new OtlpExporter({
-      config: savedOtlp,
-      fetchImpl: opts.fetchImpl,
-      getAuthHeader: opts.getOtlpAuthHeader,
-    });
-    if (savedOtlp?.enabled && savedOtlp.endpoint) {
+    let exporter: OtlpExporter;
+    try {
+      exporter = new OtlpExporter({
+        config: savedOtlp,
+        fetchImpl: opts.fetchImpl,
+        getAuthHeader: opts.getOtlpAuthHeader,
+      });
+    } catch {
+      // Fail-safe: never crash ObserveService startup if a persisted OTLP endpoint is corrupted or newly disallowed
+      exporter = new OtlpExporter({
+        config: {
+          ...savedOtlp,
+          enabled: false,
+          endpoint: '',
+        },
+        fetchImpl: opts.fetchImpl,
+        getAuthHeader: opts.getOtlpAuthHeader,
+      });
+    }
+    this.otlp = exporter;
+    if (this.otlp.getConfig().enabled && this.otlp.getConfig().endpoint) {
       this.otlp.start();
     }
 
@@ -143,7 +196,7 @@ export class ObserveService {
     if (savedVol) {
       this.volumeSettings = savedVol;
     }
-    this.syncVolumeMonitor();
+    this.syncVolumeMonitor(true);
   }
 
   private loadOtlpConfig(): Partial<OtlpConfig> | undefined {
@@ -169,32 +222,69 @@ export class ObserveService {
       []
     >('SELECT * FROM mod_observe_volume_budgets WHERE id = 1').get();
     if (!row) return undefined;
-    let budgets: JudgmentVolumeBudget[] = [];
+    const budgets: JudgmentVolumeBudget[] = [];
+    let corrupted = false;
     try {
-      budgets = JSON.parse(row.budgets_json) as JudgmentVolumeBudget[];
+      const parsed: unknown = JSON.parse(row.budgets_json);
+      if (!Array.isArray(parsed)) {
+        corrupted = true;
+      } else {
+        for (const item of parsed) {
+          if (isValidPersistedVolumeBudget(item)) {
+            budgets.push(item);
+          } else {
+            corrupted = true;
+          }
+        }
+      }
     } catch {
-      budgets = [];
+      corrupted = true;
     }
+    const intervalMs = typeof row.interval_ms === 'number' && Number.isFinite(row.interval_ms)
+      ? Math.max(1_000, Math.min(row.interval_ms, 86_400_000))
+      : 60_000;
+    const windowMs = typeof row.window_ms === 'number' && Number.isFinite(row.window_ms)
+      ? Math.max(1_000, Math.min(row.window_ms, 30 * 86_400_000))
+      : 3_600_000;
+    const limit = typeof row.row_limit === 'number' && Number.isFinite(row.row_limit)
+      ? Math.max(1, Math.min(row.row_limit, 100_000))
+      : 10_000;
     return {
-      enabled: row.enabled === 1,
+      enabled: row.enabled === 1 && !(corrupted && budgets.length === 0),
       budgets,
-      intervalMs: row.interval_ms,
-      windowMs: row.window_ms,
-      limit: row.row_limit,
+      intervalMs,
+      windowMs,
+      limit,
     };
   }
 
-  private syncVolumeMonitor(): void {
+  private syncVolumeMonitor(failSafe = false): void {
+    if (this.disposed) return;
     const log = this.getDecisionLog?.();
     if (!log) return;
-    if (!this.volumeMonitor) {
+    try {
+      if (!this.volumeMonitor) {
+        this.volumeMonitor = new JudgmentVolumeMonitor({
+          log,
+          settings: this.volumeSettings,
+          notify: this.onVolumeAlert,
+        });
+      }
+      this.volumeMonitor.configure(this.volumeSettings);
+    } catch (err) {
+      if (!failSafe) throw err;
+      // Fail-safe: never crash ObserveService startup if persisted volume budgets are corrupted
+      this.volumeSettings = {
+        ...this.volumeSettings,
+        enabled: false,
+        budgets: [],
+      };
       this.volumeMonitor = new JudgmentVolumeMonitor({
         log,
         settings: this.volumeSettings,
         notify: this.onVolumeAlert,
       });
     }
-    this.volumeMonitor.configure(this.volumeSettings);
   }
 
   recordUsage(input: {
@@ -206,7 +296,15 @@ export class ObserveService {
     readonly cacheReadTokens?: number | undefined;
     readonly costUsd?: number | undefined;
   }): { readonly id: string } {
+    if (this.disposed) {
+      return { id: '' };
+    }
     const id = `usg_${randomUUID().slice(0, 10)}`;
+    const recordedAt = Date.now();
+    const safeInputTokens = Math.max(0, Math.floor(input.inputTokens));
+    const safeOutputTokens = Math.max(0, Math.floor(input.outputTokens));
+    const safeCacheTokens = Math.max(0, Math.floor(input.cacheReadTokens ?? 0));
+    const safeCostUsd = Math.max(0, Number.isFinite(input.costUsd) ? input.costUsd! : 0);
     this.db.query(`
       INSERT INTO mod_usage_ledger (id, session_id, driver_id, model, input_tokens, output_tokens, cache_read_tokens, cost_usd, recorded_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -215,16 +313,35 @@ export class ObserveService {
       input.sessionId,
       input.driverId,
       input.model,
-      Math.max(0, Math.floor(input.inputTokens)),
-      Math.max(0, Math.floor(input.outputTokens)),
-      Math.max(0, Math.floor(input.cacheReadTokens ?? 0)),
-      Math.max(0, Number.isFinite(input.costUsd) ? input.costUsd! : 0),
-      Date.now(),
+      safeInputTokens,
+      safeOutputTokens,
+      safeCacheTokens,
+      safeCostUsd,
+      recordedAt,
     );
-    if (this.otlp.getConfig().enabled) {
-      this.otlp.enqueue('metrics', this.exportOtlpPayload(1));
+    if (!this.disposed && this.otlp.getConfig().enabled) {
+      this.otlp.enqueue(
+        'metrics',
+        this.buildOtlpDeltaMetricsPayload({
+          startMs: recordedAt,
+          endMs: recordedAt,
+          inputTokens: safeInputTokens,
+          outputTokens: safeOutputTokens,
+          costUsd: safeCostUsd,
+        }),
+      );
     }
     return { id };
+  }
+
+  private buildExportRedactionContext(): ExportRedactionContext {
+    let currentUser: string | undefined;
+    try { currentUser = userInfo().username; } catch { /* ignore */ }
+    return {
+      homeDirectory: homedir(),
+      ...(currentUser ? { userName: currentUser } : {}),
+      secretValues: this.getExtraSecrets?.() ?? [],
+    };
   }
 
   recordSpan(input: {
@@ -234,20 +351,39 @@ export class ObserveService {
     readonly endTimeMs: number;
     readonly status?: 'ok' | 'error' | undefined;
     readonly traceId?: string | undefined;
+    readonly spanId?: string | undefined;
     readonly parentSpanId?: string | undefined;
     readonly attributes?: Readonly<Record<string, unknown>> | undefined;
   }): ObserveSpanRecord {
+    const validTraceId = normalizeTraceId(input.traceId) ?? generateTraceId();
+    const validSpanId = normalizeSpanId(input.spanId) ?? generateSpanId();
+    const validParentSpanId = normalizeSpanId(input.parentSpanId);
+    if (this.disposed) {
+      return {
+        id: '',
+        traceId: validTraceId,
+        spanId: validSpanId,
+        ...(validParentSpanId ? { parentSpanId: validParentSpanId } : {}),
+        name: '',
+        kind: input.kind,
+        startTimeMs: Math.max(0, Math.floor(input.startTimeMs)),
+        endTimeMs: Math.max(Math.floor(input.startTimeMs), Math.floor(input.endTimeMs)),
+        status: input.status ?? 'ok',
+        attributes: {},
+      };
+    }
+    const redactionCtx = this.buildExportRedactionContext();
     const record: ObserveSpanRecord = {
       id: `spn_${randomUUID().slice(0, 10)}`,
-      traceId: input.traceId ?? generateTraceId(),
-      spanId: generateSpanId(),
-      ...(input.parentSpanId ? { parentSpanId: input.parentSpanId } : {}),
-      name: input.name.slice(0, 128),
+      traceId: validTraceId,
+      spanId: validSpanId,
+      ...(validParentSpanId ? { parentSpanId: validParentSpanId } : {}),
+      name: redactExportText(input.name, redactionCtx).slice(0, 128),
       kind: input.kind,
       startTimeMs: Math.max(0, Math.floor(input.startTimeMs)),
       endTimeMs: Math.max(Math.floor(input.startTimeMs), Math.floor(input.endTimeMs)),
       status: input.status ?? 'ok',
-      attributes: sanitizeTelemetryAttributes(input.attributes, this.getExtraSecrets?.() ?? []),
+      attributes: sanitizeTelemetryAttributes(input.attributes, redactionCtx),
     };
     this.db.query(`
       INSERT INTO mod_observe_spans
@@ -268,11 +404,14 @@ export class ObserveService {
     // Keep spans table bounded
     this.db.query(`
       DELETE FROM mod_observe_spans
-      WHERE id NOT IN (SELECT id FROM mod_observe_spans ORDER BY start_time_ms DESC LIMIT ?)
+      WHERE id NOT IN (SELECT id FROM mod_observe_spans ORDER BY start_time_ms DESC, rowid DESC LIMIT ?)
     `).run(MAX_PERSISTED_SPANS);
 
-    if (this.otlp.getConfig().enabled) {
-      this.otlp.enqueue('traces', buildOtlpTracesPayload([record], this.otlp.getConfig().serviceName));
+    if (!this.disposed && this.otlp.getConfig().enabled) {
+      this.otlp.enqueue(
+        'traces',
+        buildOtlpTracesPayload([record], this.otlp.getConfig().serviceName, '4.0.0-alpha.1', redactionCtx),
+      );
     }
     return record;
   }
@@ -282,7 +421,7 @@ export class ObserveService {
     return this.db.query<
       { id: string; trace_id: string; span_id: string; parent_span_id: string | null; name: string; kind: string; start_time_ms: number; end_time_ms: number; status: string; attributes_json: string },
       [number]
-    >('SELECT * FROM mod_observe_spans ORDER BY start_time_ms DESC LIMIT ?').all(cap).map((r) => ({
+    >('SELECT * FROM mod_observe_spans ORDER BY start_time_ms DESC, rowid DESC LIMIT ?').all(cap).map((r) => ({
       id: r.id,
       traceId: r.trace_id,
       spanId: r.span_id,
@@ -292,11 +431,14 @@ export class ObserveService {
       startTimeMs: r.start_time_ms,
       endTimeMs: r.end_time_ms,
       status: r.status as 'ok' | 'error',
-      attributes: JSON.parse(r.attributes_json || '{}') as Record<string, string | number | boolean>,
+      attributes: safeParseAttributes(r.attributes_json),
     }));
   }
 
   configureOtlp(patch: OtlpConfigPatch): OtlpConfig {
+    if (this.disposed) {
+      throw new Error('ObserveService is disposed');
+    }
     const next = this.otlp.configure(patch);
     this.db.query(`
       INSERT OR REPLACE INTO mod_observe_otlp_config
@@ -324,6 +466,9 @@ export class ObserveService {
   }
 
   async flushOtlp(): Promise<{ readonly exported: number; readonly failed: number; readonly status: OtlpStatusSnapshot }> {
+    if (this.disposed) {
+      return { exported: 0, failed: 0, status: this.otlp.status() };
+    }
     const res = await this.otlp.flush();
     return { ...res, status: this.otlp.status() };
   }
@@ -340,7 +485,7 @@ export class ObserveService {
       FROM mod_usage_ledger
       WHERE recorded_at >= ?
       GROUP BY model
-      ORDER BY cost DESC
+      ORDER BY cost DESC, model ASC
       LIMIT 100
     `).all(cutoff);
 
@@ -374,8 +519,6 @@ export class ObserveService {
 
   /** Export a secret-scrubbed, owner-anonymized diagnostic support bundle. */
   exportSupportBundle(note?: string): Record<string, unknown> {
-    let currentUser: string | undefined;
-    try { currentUser = userInfo().username; } catch { /* ignore */ }
     const raw = {
       version: '4.0.0-alpha.1',
       generatedAt: new Date().toISOString(),
@@ -386,58 +529,30 @@ export class ObserveService {
       usage7d: this.summary(168),
       otlp: this.getOtlpStatus(),
     };
-    return redactValue(raw, 'export', {
-      homeDirectory: homedir(),
-      ...(currentUser ? { userName: currentUser } : {}),
-      secretValues: this.getExtraSecrets?.() ?? [],
-    }) as Record<string, unknown>;
+    return redactValue(raw, 'export', this.buildExportRedactionContext()) as Record<string, unknown>;
+  }
+
+  private buildOtlpDeltaMetricsPayload(params: OtlpDeltaMetricsParams): Record<string, unknown> {
+    return buildOtlpDeltaMetricsPayload(
+      params,
+      this.otlp.getConfig().serviceName,
+      '4.0.0-alpha.1',
+      this.buildExportRedactionContext(),
+    );
   }
 
   /** Export an OpenTelemetry OTLP/JSON metrics payload (telemetry-tier safe — metadata & numeric counters only). */
   exportOtlpPayload(windowHours = 24): Record<string, unknown> {
     const s = this.summary(windowHours);
-    const nowNano = `${Date.now()}000000`;
-    return {
-      resourceMetrics: [
-        {
-          resource: {
-            attributes: [
-              { key: 'service.name', value: { stringValue: this.otlp.getConfig().serviceName } },
-              { key: 'service.version', value: { stringValue: '4.0.0-alpha.1' } },
-            ],
-          },
-          scopeMetrics: [
-            {
-              scope: { name: 'goodvibes.observe' },
-              metrics: [
-                {
-                  name: 'goodvibes.tokens.input',
-                  sum: {
-                    aggregationTemporality: 2,
-                    isMonotonic: true,
-                    dataPoints: [{ timeUnixNano: nowNano, asInt: String(s.totalInputTokens) }],
-                  },
-                },
-                {
-                  name: 'goodvibes.tokens.output',
-                  sum: {
-                    aggregationTemporality: 2,
-                    isMonotonic: true,
-                    dataPoints: [{ timeUnixNano: nowNano, asInt: String(s.totalOutputTokens) }],
-                  },
-                },
-                {
-                  name: 'goodvibes.cost.usd',
-                  gauge: {
-                    dataPoints: [{ timeUnixNano: nowNano, asDouble: s.totalCostUsd }],
-                  },
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    };
+    const nowMs = Date.now();
+    const startMs = nowMs - s.windowHours * 3_600_000;
+    return this.buildOtlpDeltaMetricsPayload({
+      startMs,
+      endMs: nowMs,
+      inputTokens: s.totalInputTokens,
+      outputTokens: s.totalOutputTokens,
+      costUsd: s.totalCostUsd,
+    });
   }
 
   // ---- Judgment Accuracy, Drift & Volume Monitors ----
@@ -469,6 +584,12 @@ export class ObserveService {
   }
 
   configureVolumeMonitor(patch: JudgmentVolumeMonitorSettingsPatch): JudgmentVolumeMonitorSettings {
+    if (this.disposed) {
+      throw new Error('ObserveService is disposed');
+    }
+    if (patch.budgets) {
+      validateVolumeBudgets(patch.budgets);
+    }
     this.volumeSettings = {
       enabled: patch.enabled ?? this.volumeSettings.enabled,
       budgets: patch.budgets ?? this.volumeSettings.budgets,
@@ -495,6 +616,12 @@ export class ObserveService {
     readonly alert: JudgmentVolumeAlert;
     readonly settings: JudgmentVolumeMonitorSettings;
   } {
+    if (this.disposed) {
+      return {
+        alert: { kind: 'unavailable', reason: 'ObserveServiceDisposed' },
+        settings: this.volumeSettings,
+      };
+    }
     this.syncVolumeMonitor();
     if (!this.volumeMonitor) {
       return {
@@ -507,7 +634,8 @@ export class ObserveService {
   }
 
   dispose(): void {
-    this.otlp.stop();
+    this.disposed = true;
+    this.otlp.dispose();
     this.volumeMonitor?.dispose();
     this.volumeMonitor = null;
   }
@@ -516,9 +644,17 @@ export class ObserveService {
 const volumeBudgetSchema = z.object({
   name: z.string().trim().min(1).max(120),
   scope: z.enum(['total', 'battery', 'site']),
-  match: z.string().min(1).max(120).optional(),
+  match: z.string().trim().min(1).max(120).optional(),
   kind: z.enum(['decisions', 'wireAttempts', 'unknownDispatchAttempts']),
   maximum: z.number().int().nonnegative(),
+}).superRefine((val, ctx) => {
+  if ((val.scope === 'battery' || val.scope === 'site') && !val.match) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['match'],
+      message: `match is required when scope is "${val.scope}"`,
+    });
+  }
 });
 
 export function createObserveModule(
@@ -527,6 +663,8 @@ export function createObserveModule(
   onServiceReady?: (svc: ObserveService | null) => void,
 ): GoodVibesModule {
   let svc: ObserveService | null = null;
+  let disposed = false;
+  let generation = 0;
   const getSvc = (): ObserveService => {
     if (!svc) svc = new ObserveService(db, optionsOrSecrets);
     return svc;
@@ -554,7 +692,17 @@ export function createObserveModule(
       ],
     },
     setup(ctx) {
-      onServiceReady?.(getSvc());
+      disposed = false;
+      generation += 1;
+      const gen = generation;
+      const activeSvc = getSvc();
+      const requireActiveSvc = (): ObserveService => {
+        if (disposed || gen !== generation) {
+          throw new Error('Observe module disposed');
+        }
+        return activeSvc;
+      };
+      onServiceReady?.(activeSvc);
       ctx.registerRpc({
         method: 'observe.recordUsage',
         riskClass: 'write',
@@ -568,21 +716,21 @@ export function createObserveModule(
           cacheReadTokens: z.number().int().nonnegative().optional(),
           costUsd: z.number().nonnegative().optional(),
         }),
-        handler: async (p) => getSvc().recordUsage(p),
+        handler: async (p) => requireActiveSvc().recordUsage(p),
       });
       ctx.registerRpc({
         method: 'observe.summary',
         riskClass: 'read',
         description: 'Summarize token and USD spend over a rolling time window',
         inputSchema: z.object({ windowHours: z.number().int().min(1).max(8760).optional() }).optional(),
-        handler: async (p) => getSvc().summary(p?.windowHours ?? 24),
+        handler: async (p) => requireActiveSvc().summary(p?.windowHours ?? 24),
       });
       ctx.registerRpc({
         method: 'observe.exportOtlp',
         riskClass: 'read',
         description: 'Generate an OpenTelemetry OTLP/JSON usage metrics payload',
         inputSchema: z.object({ windowHours: z.number().int().min(1).max(8760).optional() }).optional(),
-        handler: async (p) => getSvc().exportOtlpPayload(p?.windowHours ?? 24),
+        handler: async (p) => requireActiveSvc().exportOtlpPayload(p?.windowHours ?? 24),
       });
       ctx.registerRpc({
         method: 'observe.otlp.configure',
@@ -597,35 +745,38 @@ export function createObserveModule(
           maxQueueSize: z.number().int().min(10).max(2_000).optional(),
           maxRetries: z.number().int().min(0).max(5).optional(),
         }),
-        handler: async (p) => ({ config: getSvc().configureOtlp(p), status: getSvc().getOtlpStatus() }),
+        handler: async (p) => {
+          const active = requireActiveSvc();
+          return { config: active.configureOtlp(p), status: active.getOtlpStatus() };
+        },
       });
       ctx.registerRpc({
         method: 'observe.otlp.status',
         riskClass: 'read',
         description: 'Inspect OTLP exporter queue and delivery counters',
         inputSchema: z.object({}).optional(),
-        handler: async () => getSvc().getOtlpStatus(),
+        handler: async () => requireActiveSvc().getOtlpStatus(),
       });
       ctx.registerRpc({
         method: 'observe.otlp.flush',
         riskClass: 'network',
         description: 'Immediately flush queued OTLP metrics and trace spans',
         inputSchema: z.object({}).optional(),
-        handler: async () => getSvc().flushOtlp(),
+        handler: async () => requireActiveSvc().flushOtlp(),
       });
       ctx.registerRpc({
         method: 'observe.spans.list',
         riskClass: 'read',
         description: 'List recent recorded telemetry spans',
         inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
-        handler: async (p) => ({ spans: getSvc().listSpans(p?.limit ?? 50) }),
+        handler: async (p) => ({ spans: requireActiveSvc().listSpans(p?.limit ?? 50) }),
       });
       ctx.registerRpc({
         method: 'observe.judgment.accuracy',
         riskClass: 'read',
         description: 'Compute System One decision accuracy, ECE, Brier score, and confidence-bin sweeps',
         inputSchema: z.object({ windowHours: z.number().int().min(1).max(8760).optional() }).optional(),
-        handler: async (p) => getSvc().judgmentAccuracy(p?.windowHours ?? 168),
+        handler: async (p) => requireActiveSvc().judgmentAccuracy(p?.windowHours ?? 168),
       });
       ctx.registerRpc({
         method: 'observe.judgment.drift',
@@ -637,14 +788,14 @@ export function createObserveModule(
           windows: z.number().int().min(1).max(365).optional(),
           minReadings: z.number().int().min(1).max(1_000).optional(),
         }).optional(),
-        handler: async (p) => getSvc().judgmentDrift(p?.windowHours ?? 168, p),
+        handler: async (p) => requireActiveSvc().judgmentDrift(p?.windowHours ?? 168, p),
       });
       ctx.registerRpc({
         method: 'observe.judgment.volume',
         riskClass: 'read',
         description: 'Evaluate System One decision volume budgets and return latest alert status',
         inputSchema: z.object({}).optional(),
-        handler: async () => getSvc().checkJudgmentVolume(),
+        handler: async () => requireActiveSvc().checkJudgmentVolume(),
       });
       ctx.registerRpc({
         method: 'observe.judgment.volume.configure',
@@ -657,17 +808,19 @@ export function createObserveModule(
           windowMs: z.number().int().min(1_000).max(30 * 86_400_000).optional(),
           limit: z.number().int().min(1).max(100_000).optional(),
         }),
-        handler: async (p) => ({ settings: getSvc().configureVolumeMonitor(p) }),
+        handler: async (p) => ({ settings: requireActiveSvc().configureVolumeMonitor(p) }),
       });
       ctx.registerRpc({
         method: 'support.bundle',
         riskClass: 'read',
         description: 'Generate an export-tier redacted diagnostic support bundle',
         inputSchema: z.object({ note: z.string().max(1000).optional() }).optional(),
-        handler: async (p) => ({ bundle: getSvc().exportSupportBundle(p?.note) }),
+        handler: async (p) => ({ bundle: requireActiveSvc().exportSupportBundle(p?.note) }),
       });
     },
     dispose() {
+      disposed = true;
+      generation += 1;
       svc?.dispose();
       svc = null;
       onServiceReady?.(null);

@@ -136,6 +136,49 @@ export function messageChunkText(update: Record<string, unknown>): string {
   return '';
 }
 
+/** Recursively extract plain text from ACP tool call `error`, `content`, or `rawOutput` payloads. */
+export function extractAcpPlainText(value: unknown, maxChars = 8_192): string {
+  const chunks: string[] = [];
+  let length = 0;
+  const visit = (node: unknown, depth: number): void => {
+    if (length >= maxChars || depth > 5 || node === null || node === undefined) return;
+    if (typeof node === 'string') {
+      const trimmed = node.trim();
+      if (!trimmed) return;
+      const sep = chunks.length > 0 ? '\n' : '';
+      const remaining = maxChars - length - sep.length;
+      if (remaining <= 0) return;
+      const slice = trimmed.length <= remaining ? trimmed : trimmed.slice(0, remaining);
+      if (slice) {
+        if (sep) {
+          chunks.push(sep);
+          length += sep.length;
+        }
+        chunks.push(slice);
+        length += slice.length;
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        visit(item, depth + 1);
+        if (length >= maxChars) break;
+      }
+      return;
+    }
+    if (typeof node !== 'object') return;
+    const rec = node as Record<string, unknown>;
+    for (const key of ['text', 'message', 'error', 'content', 'output', 'stderr', 'stdout', 'result']) {
+      if (Object.hasOwn(rec, key)) {
+        visit(rec[key], depth + 1);
+        if (length >= maxChars) break;
+      }
+    }
+  };
+  visit(value, 0);
+  return chunks.join('');
+}
+
 /** Map ACP usage payloads (`cachedReadTokens`/`cachedWriteTokens`) onto `DriverTurnUsage`. */
 export function mapAcpUsage(raw: unknown): DriverTurnUsage | undefined {
   if (!raw || typeof raw !== 'object') return undefined;

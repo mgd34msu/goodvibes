@@ -1,7 +1,8 @@
 import { createInterface, emitKeypressEvents } from 'node:readline';
-import { sanitizeTerminalPlainText } from './accessible.ts';
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { getTerminalWidth } from './renderer.ts';
 import { ansiBold, ansiWrap, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
+import { getDisplayWidth, truncateDisplay } from './width.ts';
 
 export interface PickerItem {
   readonly id: string;
@@ -38,6 +39,68 @@ export function filterPickerItems(items: readonly PickerItem[], query: string): 
     .map((x) => x.item);
 }
 
+export function renderInteractivePickerLines(input: {
+  readonly title: string;
+  readonly placeholder?: string | undefined;
+  readonly query: string;
+  readonly items: readonly PickerItem[];
+  readonly filtered: readonly PickerItem[];
+  readonly visible: readonly PickerItem[];
+  readonly start: number;
+  readonly cursor: number;
+  readonly width: number;
+  readonly theme: TuiThemePalette;
+}): string[] {
+  const { width, theme, filtered, visible, start, cursor } = input;
+  const colorOn = Boolean(theme.accent);
+  const maxContent = Math.max(12, width - 4);
+  const lines: string[] = [];
+  const safeTitle = truncateDisplay(sanitizeDisplayText(input.title), Math.max(8, width - 8));
+  const head = `─ ${safeTitle} `;
+  const headWidth = getDisplayWidth(head);
+  lines.push(ansiWrap(theme.accent, `┌${head}${'─'.repeat(Math.max(4, width - headWidth - 2))}┐`));
+  const queryBudget = Math.max(8, maxContent - 10);
+  const cleanQuery = stripAllAnsi(input.query).replace(/[\r\n]+/g, ' ');
+  const shownQuery = getDisplayWidth(cleanQuery) > queryBudget ? truncateDisplay(cleanQuery, queryBudget) : cleanQuery;
+  const shownPlaceholder = truncateDisplay(sanitizeDisplayText(input.placeholder ?? 'Type to filter...'), queryBudget);
+  const searchLine = cleanQuery
+    ? `│ Filter: ${ansiBold(shownQuery, colorOn)}▌`
+    : `│ Filter: ${ansiWrap(theme.muted, shownPlaceholder)}`;
+  lines.push(searchLine);
+  lines.push(ansiWrap(theme.border, `├${'─'.repeat(Math.max(4, width - 2))}┤`));
+  if (visible.length === 0) {
+    lines.push(`│ ${ansiWrap(theme.muted, '(no matching items)')}`);
+  } else {
+    visible.forEach((item, i) => {
+      const active = start + i === cursor;
+      const prefix = active ? ansiWrap(theme.accent, '▸ ') : '  ';
+      const safeCat = item.category ? sanitizeDisplayText(item.category) : '';
+      const catPlain = safeCat ? `[${safeCat}] ` : '';
+      const budgetAfterPrefix = Math.max(6, maxContent - 2);
+      const catClamped = catPlain ? truncateDisplay(catPlain, Math.max(4, Math.floor(budgetAfterPrefix * 0.3))) : '';
+      const catWidth = getDisplayWidth(catClamped);
+      const budgetForLabelAndDet = Math.max(4, budgetAfterPrefix - catWidth);
+      const safeLabel = sanitizeDisplayText(item.label);
+      const labelPlain = truncateDisplay(safeLabel, budgetForLabelAndDet);
+      const labelWidth = getDisplayWidth(labelPlain);
+      const remainingForDet = budgetForLabelAndDet - labelWidth - 3;
+      const safeDetail = item.detail ? sanitizeDisplayText(item.detail) : '';
+      const detPlain = safeDetail && remainingForDet >= 4
+        ? ` — ${truncateDisplay(safeDetail, remainingForDet)}`
+        : '';
+      const cat = catClamped ? ansiWrap(theme.muted, catClamped) : '';
+      const det = detPlain ? ansiWrap(theme.muted, detPlain) : '';
+      const label = active ? ansiBold(labelPlain, colorOn) : labelPlain;
+      lines.push(`│ ${prefix}${cat}${label}${det}`);
+    });
+  }
+  lines.push(ansiWrap(theme.border, `├${'─'.repeat(Math.max(4, width - 2))}┤`));
+  const footerPlain = truncateDisplay(`↑↓ Move · Enter Select · Esc Cancel · ${filtered.length}/${input.items.length}`, maxContent);
+  lines.push(`│ ${ansiWrap(theme.muted, footerPlain)}`);
+  lines.push(ansiWrap(theme.accent, `└${'─'.repeat(Math.max(4, width - 2))}┘`));
+  return lines;
+}
+
 /**
  * Crisp, zero-chord interactive TUI modal picker (`Ctrl+K` Command Palette, `Ctrl+R` History Search,
  * Sessions, Models, Themes, Modules). Type to filter, ↑/↓ move, Enter selects, Esc cancels.
@@ -49,37 +112,74 @@ export async function runInteractivePicker(options: {
   readonly theme?: TuiThemePalette | undefined;
   readonly out: (s: string) => void;
   readonly accessible?: boolean | undefined;
+  readonly stdin?: NodeJS.ReadableStream | undefined;
+  readonly readLine?: (() => Promise<string | null>) | undefined;
+  readonly onAbort?: (() => void) | undefined;
 }): Promise<PickerItem | null> {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
-  if (options.accessible) {
+  const effectiveAccessible = Boolean(options.accessible || process.env['TERM'] === 'dumb');
+  if (effectiveAccessible) {
+    if (!options.readLine && !options.stdin && (!process.stdin.isTTY || !process.stdout.isTTY)) {
+      return null;
+    }
     // Linear append-only numbered picker with zero ANSI cursor-up overwrites for screen readers
-    options.out(`${sanitizeTerminalPlainText(options.title)}\n`);
+    options.out(`${sanitizeDisplayText(options.title)}\n`);
     const shown = options.items.slice(0, 25);
     shown.forEach((item, idx) => {
-      const cat = item.category ? `[${sanitizeTerminalPlainText(item.category)}] ` : '';
-      const det = item.detail ? ` - ${sanitizeTerminalPlainText(item.detail)}` : '';
-      options.out(`  ${idx + 1}. ${cat}${sanitizeTerminalPlainText(item.label)}${det}\n`);
+      const cat = item.category ? `[${sanitizeDisplayText(item.category)}] ` : '';
+      const det = item.detail ? ` - ${sanitizeDisplayText(item.detail)}` : '';
+      options.out(`  ${idx + 1}. ${cat}${sanitizeDisplayText(item.label)}${det}\n`);
     });
+    if (options.items.length > shown.length) {
+      options.out(`  (... showing ${shown.length} of ${options.items.length} items — type filter text to match any item)\n`);
+    }
     options.out('Enter number or filter text (blank to cancel): ');
+    const resolveAccessibleSelection = (line: string | null): PickerItem | null => {
+      if (line === null) return null;
+      const trimmed = line.trim();
+      if (!trimmed) return null;
+      const num = Number.parseInt(trimmed, 10);
+      if (/^\d+$/.test(trimmed) && num >= 1 && num <= shown.length) {
+        return shown[num - 1] ?? null;
+      }
+      const hits = filterPickerItems(options.items, trimmed);
+      return hits[0] ?? null;
+    };
+    if (options.readLine) {
+      const line = await options.readLine();
+      return resolveAccessibleSelection(line);
+    }
     return new Promise<PickerItem | null>((resolvePicker) => {
-      const rl = createInterface({ input: process.stdin });
-      rl.once('line', (line) => {
-        rl.close();
-        const trimmed = line.trim();
-        if (!trimmed) { resolvePicker(null); return; }
-        const num = Number.parseInt(trimmed, 10);
-        if (/^\d+$/.test(trimmed) && num >= 1 && num <= shown.length) {
-          resolvePicker(shown[num - 1] ?? null);
-          return;
-        }
-        const hits = filterPickerItems(options.items, trimmed);
-        resolvePicker(hits[0] ?? null);
-      });
-      rl.once('close', () => { resolvePicker(null); });
+      const rl = createInterface({ input: options.stdin ?? process.stdin, terminal: false });
+      let settled = false;
+      const finish = (choice: PickerItem | null): void => {
+        if (settled) return;
+        settled = true;
+        process.off('SIGINT', onAbort);
+        process.off('SIGTERM', onAbort);
+        rl.off('line', onLine);
+        rl.off('close', onClose);
+        try { rl.close(); } catch { /* ignore */ }
+        resolvePicker(choice);
+      };
+      const onLine = (line: string): void => {
+        finish(resolveAccessibleSelection(line));
+      };
+      const onClose = (): void => {
+        finish(null);
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        options.onAbort?.();
+        finish(null);
+      };
+      rl.once('line', onLine);
+      rl.once('close', onClose);
+      process.once('SIGINT', onAbort);
+      process.once('SIGTERM', onAbort);
     });
   }
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
   const theme = options.theme ?? resolveTuiTheme();
-  const colorOn = Boolean(theme.accent);
   let query = '';
   let cursor = 0;
   const maxVisible = 10;
@@ -88,47 +188,23 @@ export async function runInteractivePicker(options: {
 
   const render = (): void => {
     width = getTerminalWidth();
-    const maxContent = Math.max(12, width - 4);
     const filtered = filterPickerItems(options.items, query);
     if (cursor >= filtered.length) cursor = Math.max(0, filtered.length - 1);
     const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), Math.max(0, filtered.length - maxVisible)));
     const visible = filtered.slice(start, start + maxVisible);
 
-    const lines: string[] = [];
-    const head = `─ ${options.title.slice(0, Math.max(8, width - 8))} `;
-    lines.push(ansiWrap(theme.accent, `┌${head}${'─'.repeat(Math.max(4, width - head.length - 2))}┐`));
-    const shownQuery = query.slice(-Math.max(8, maxContent - 10));
-    const shownPlaceholder = (options.placeholder ?? 'Type to filter...').slice(0, Math.max(8, maxContent - 10));
-    const searchLine = query
-      ? `│ Filter: ${ansiBold(shownQuery, colorOn)}▌`
-      : `│ Filter: ${ansiWrap(theme.muted, shownPlaceholder)}`;
-    lines.push(searchLine);
-    lines.push(ansiWrap(theme.border, `├${'─'.repeat(Math.max(4, width - 2))}┤`));
-    if (visible.length === 0) {
-      lines.push(`│ ${ansiWrap(theme.muted, '(no matching items)')}`);
-    } else {
-      visible.forEach((item, i) => {
-        const active = start + i === cursor;
-        const prefix = active ? ansiWrap(theme.accent, '▸ ') : '  ';
-        const catPlain = item.category ? `[${item.category}] ` : '';
-        const budgetAfterPrefix = Math.max(6, maxContent - 2);
-        const catClamped = catPlain.slice(0, Math.floor(budgetAfterPrefix * 0.3));
-        const budgetForLabelAndDet = Math.max(4, budgetAfterPrefix - catClamped.length);
-        const labelPlain = item.label.replace(/[\r\n]+/g, ' ').slice(0, budgetForLabelAndDet);
-        const remainingForDet = budgetForLabelAndDet - labelPlain.length - 3;
-        const detPlain = item.detail && remainingForDet >= 4
-          ? ` — ${item.detail.replace(/[\r\n]+/g, ' ').slice(0, remainingForDet)}`
-          : '';
-        const cat = catClamped ? ansiWrap(theme.muted, catClamped) : '';
-        const det = detPlain ? ansiWrap(theme.muted, detPlain) : '';
-        const label = active ? ansiBold(labelPlain, colorOn) : labelPlain;
-        lines.push(`│ ${prefix}${cat}${label}${det}`);
-      });
-    }
-    lines.push(ansiWrap(theme.border, `├${'─'.repeat(Math.max(4, width - 2))}┤`));
-    const footerPlain = `↑↓ Move · Enter Select · Esc Cancel · ${filtered.length}/${options.items.length}`.slice(0, maxContent);
-    lines.push(`│ ${ansiWrap(theme.muted, footerPlain)}`);
-    lines.push(ansiWrap(theme.accent, `└${'─'.repeat(Math.max(4, width - 2))}┘`));
+    const lines = renderInteractivePickerLines({
+      title: options.title,
+      placeholder: options.placeholder,
+      query,
+      items: options.items,
+      filtered,
+      visible,
+      start,
+      cursor,
+      width,
+      theme,
+    });
 
     if (renderedLines > 0) {
       options.out(`\x1b[${renderedLines}A\x1b[J`);
@@ -154,8 +230,9 @@ export async function runInteractivePicker(options: {
       if (settled) return;
       settled = true;
       stdin.off('keypress', onKey);
-      stdin.off('end', onAbort);
-      stdin.off('close', onAbort);
+      stdin.off('end', onEnd);
+      stdin.off('close', onEnd);
+      process.off('SIGINT', onAbort);
       process.off('SIGTERM', onAbort);
       process.stdout.off('resize', onResize);
       try { stdin.setRawMode(Boolean(prevRaw)); } catch { /* ignore */ }
@@ -165,12 +242,22 @@ export async function runInteractivePicker(options: {
       resolvePicker(choice);
     };
 
-    const onAbort = (): void => { finish(null); };
+    const onEnd = (): void => { finish(null); };
+    const onAbort = (): void => {
+      if (settled) return;
+      options.onAbort?.();
+      finish(null);
+    };
 
     const onKey = (str: string, key?: { name?: string; ctrl?: boolean; meta?: boolean }): void => {
       try {
         const filtered = filterPickerItems(options.items, query);
-        if (key?.name === 'escape' || (key?.ctrl && key.name === 'c')) {
+        if ((key?.ctrl && key.name === 'c') || str === '\x03') {
+          if (!settled) options.onAbort?.();
+          finish(null);
+          return;
+        }
+        if (key?.name === 'escape') {
           finish(null);
           return;
         }
@@ -205,8 +292,9 @@ export async function runInteractivePicker(options: {
     };
 
     stdin.on('keypress', onKey);
-    stdin.once('end', onAbort);
-    stdin.once('close', onAbort);
+    stdin.once('end', onEnd);
+    stdin.once('close', onEnd);
+    process.once('SIGINT', onAbort);
     process.once('SIGTERM', onAbort);
     process.stdout.on('resize', onResize);
     try {

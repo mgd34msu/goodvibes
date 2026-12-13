@@ -69,6 +69,7 @@ export function splitSqlStatements(sql: string): string[] {
   let buf = '';
   let i = 0;
   let triggerDepth = 0;
+  let caseDepth = 0;
   let inSingle = false;
   let inDouble = false;
   let inBacktick = false;
@@ -82,15 +83,15 @@ export function splitSqlStatements(sql: string): string[] {
     const next = sql[i + 1];
 
     if (inLineComment) {
-      buf += ch;
-      if (ch === '\n') inLineComment = false;
+      if (ch === '\n') {
+        buf += '\n';
+        inLineComment = false;
+      }
       i += 1;
       continue;
     }
     if (inBlockComment) {
-      buf += ch;
       if (ch === '*' && next === '/') {
-        buf += '/';
         i += 2;
         inBlockComment = false;
         continue;
@@ -132,14 +133,14 @@ export function splitSqlStatements(sql: string): string[] {
       continue;
     }
 
-    if (ch === '-' && next === '-') { inLineComment = true; buf += '--'; i += 2; continue; }
-    if (ch === '/' && next === '*') { inBlockComment = true; buf += '/*'; i += 2; continue; }
+    if (ch === '-' && next === '-') { inLineComment = true; buf += ' '; i += 2; continue; }
+    if (ch === '/' && next === '*') { inBlockComment = true; buf += ' '; i += 2; continue; }
     if (ch === "'") { inSingle = true; buf += ch; i += 1; continue; }
     if (ch === '"') { inDouble = true; buf += ch; i += 1; continue; }
     if (ch === '`') { inBacktick = true; buf += ch; i += 1; continue; }
     if (ch === '[') { inBracket = true; buf += ch; i += 1; continue; }
 
-    // Detect `CREATE [TEMP|TEMPORARY] TRIGGER` and `BEGIN` / `END` keywords outside quotes/comments
+    // Detect `CREATE [TEMP|TEMPORARY] TRIGGER`, `BEGIN`, `CASE`, and `END` keywords outside quotes/comments
     if (/[A-Za-z_]/.test(ch) && (i === 0 || !/[A-Za-z0-9_]/.test(sql[i - 1]!))) {
       let end = i + 1;
       while (end < sql.length && /[A-Za-z0-9_]/.test(sql[end]!)) end += 1;
@@ -151,8 +152,14 @@ export function splitSqlStatements(sql: string): string[] {
         pendingTrigger = false;
       } else if (word === 'BEGIN' && triggerDepth > 0) {
         triggerDepth += 1;
-      } else if (word === 'END' && triggerDepth > 0) {
-        triggerDepth -= 1;
+      } else if (word === 'CASE' && triggerDepth > 0) {
+        caseDepth += 1;
+      } else if (word === 'END') {
+        if (caseDepth > 0) {
+          caseDepth -= 1;
+        } else if (triggerDepth > 0) {
+          triggerDepth -= 1;
+        }
       }
       buf += sql.slice(i, end);
       i = end;
@@ -164,6 +171,7 @@ export function splitSqlStatements(sql: string): string[] {
       if (trimmed.length > 0) statements.push(trimmed);
       buf = '';
       pendingTrigger = false;
+      caseDepth = 0;
       i += 1;
       continue;
     }
@@ -318,13 +326,13 @@ function buildSqlReplScript(sql: string, bindings: Record<string, unknown>): str
   return [
     `import { Database } from 'bun:sqlite';`,
     `const db = new Database(':memory:', { strict: true });`,
-    `const stmts = ${stmtsJson};`,
-    `const rawBindings = ${bindingsJson};`,
+    `const stmts = JSON.parse(${JSON.stringify(stmtsJson)});`,
+    `const rawBindings = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(bindingsJson)}));`,
     `const replacer = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);`,
     `let lastOutput = { rows: [] };`,
     `for (const sql of stmts) {`,
     `  const stmt = db.query(sql);`,
-    `  const params = {};`,
+    `  const params = Object.create(null);`,
     `  for (const [k, v] of Object.entries(rawBindings)) {`,
     `    const re = new RegExp('[$:@]' + k.replace(/[.*+?^$()|[\\]{}\\\\]/g, '\\\\$&') + '(?![A-Za-z0-9_])');`,
     `    if (re.test(sql)) params[k] = v;`,
@@ -408,7 +416,19 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
   }
 
   if (req.runtime === 'graphql') {
-    return evalGraphqlInProcess(req.expression, bindings);
+    const schemaBytes = typeof bindings['schema'] === 'string' ? Buffer.byteLength(bindings['schema'], 'utf8') : 0;
+    const exprBytes = Buffer.byteLength(req.expression, 'utf8');
+    if (exprBytes + schemaBytes > MAX_REPL_SCRIPT_BYTES) {
+      return { ok: false, output: '', error: `REPL graphql input exceeds ${MAX_REPL_SCRIPT_BYTES} byte limit.` };
+    }
+    const gqlRes = evalGraphqlInProcess(req.expression, bindings);
+    const out = redactLocalText(gqlRes.output, req.secretValues);
+    const err = gqlRes.error !== undefined ? redactLocalText(gqlRes.error, req.secretValues) : undefined;
+    return {
+      ok: gqlRes.ok,
+      output: out,
+      ...(err !== undefined ? { error: err } : {}),
+    };
   }
 
   let cmd: string[];
@@ -475,16 +495,26 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
     describeActivity(input) {
       if (input.mode === 'history') return { label: 'Reading REPL history' };
       const rt = input.runtime ?? 'javascript';
-      const preview = (input.expression ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      const preview = redactLocalText((input.expression ?? '').replace(/\s+/g, ' ').trim()).slice(0, 60);
       return { label: `REPL (${rt}): ${preview}` };
     },
     async execute(input, ctx) {
+      const extraSecrets = ctx.secretValuesProvider?.();
       if (input.mode === 'history') {
         const page = historyStore.page(ctx.sessionId, input.offset, input.limit ?? REPL_HISTORY_PAGE);
+        const redactedPage = {
+          ...page,
+          entries: page.entries.map((entry) => ({
+            ...entry,
+            expression: redactLocalText(entry.expression, extraSecrets),
+            ...(entry.result !== undefined ? { result: redactLocalText(entry.result, extraSecrets) } : {}),
+            ...(entry.error !== undefined ? { error: redactLocalText(entry.error, extraSecrets) } : {}),
+          })),
+        };
         return {
           ok: true,
-          output: JSON.stringify(page, null, 2),
-          summary: `${page.entries.length}/${page.total} entries`,
+          output: JSON.stringify(redactedPage, null, 2),
+          summary: `${redactedPage.entries.length}/${redactedPage.total} entries`,
         };
       }
       if (!input.expression || input.expression.trim().length === 0) {
@@ -505,12 +535,12 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
         workspaceRoot: ctx.workspaceRoot,
         requireSandbox,
         signal: ctx.signal,
-        secretValues: ctx.secretValuesProvider?.(),
+        secretValues: extraSecrets,
       });
       historyStore.push(ctx.sessionId, {
         ts: new Date().toISOString(),
         runtime,
-        expression: input.expression,
+        expression: redactLocalText(input.expression, extraSecrets),
         ...(res.ok ? { result: res.output } : { error: res.error ?? 'eval failed' }),
       });
       return {

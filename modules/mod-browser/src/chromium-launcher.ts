@@ -1,9 +1,11 @@
 import { existsSync, mkdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
+  buildSanitizedEnv,
   readBoundedJsonStrict,
   runContained,
   spawnContainedProcess,
@@ -19,6 +21,7 @@ export interface ManagedChromiumOptions {
   readonly debugPort?: number | undefined;
   readonly profilesRoot?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly extraSecrets?: (() => readonly string[]) | undefined;
 }
 
 export interface ManagedChromiumStatus {
@@ -26,8 +29,7 @@ export interface ManagedChromiumStatus {
   readonly pid?: number | undefined;
   readonly executablePath?: string | undefined;
   readonly profileDir?: string | undefined;
-  readonly cdpBaseUrl?: string | undefined;
-  readonly wsEndpoint?: string | undefined;
+  readonly cdpConnected: boolean;
   readonly browserVersion?: string | undefined;
   readonly startedAt?: number | undefined;
   readonly lastError?: string | undefined;
@@ -40,6 +42,29 @@ export interface ChromiumDiagnostic {
 }
 
 const SAFE_PROFILE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
+
+const BROWSER_NON_SECRET_ENV_KEYS = [
+  'DISPLAY',
+  'WAYLAND_DISPLAY',
+  'XDG_RUNTIME_DIR',
+  'DBUS_SESSION_BUS_ADDRESS',
+  'XAUTHORITY',
+  'XDG_SESSION_TYPE',
+  'CHROME_DEVEL_SANDBOX',
+  'FONTCONFIG_PATH',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+] as const;
+
+function buildBrowserChildEnv(sourceEnv: Readonly<Record<string, string | undefined>> = process.env): Record<string, string> {
+  const preserved: Record<string, string> = {};
+  for (const key of BROWSER_NON_SECRET_ENV_KEYS) {
+    const value = sourceEnv[key];
+    if (value !== undefined) preserved[key] = value;
+  }
+  return buildSanitizedEnv(sourceEnv, preserved);
+}
 
 const CANDIDATE_BINARIES: Readonly<Record<string, readonly string[]>> = {
   linux: [
@@ -114,6 +139,7 @@ export function buildChromiumLaunchArgs(params: {
 export async function diagnoseLaunchFailure(
   stderr: string,
   judgmentPort?: JudgmentPort,
+  extraSecrets?: readonly string[],
 ): Promise<ChromiumDiagnostic> {
   const lower = stderr.toLowerCase();
   if (/singletonlock|processsingleton|profile.*in use/.test(lower)) {
@@ -148,7 +174,7 @@ export async function diagnoseLaunchFailure(
     try {
       const run = await browserLaunchCauseBattery.run(
         judgmentPort,
-        { stderr: stderr.slice(0, 2_000) },
+        { stderr: redactLocalText(stderr, extraSecrets).slice(0, 2_000) },
         { site: 'mod-browser.launch-cause' },
       );
       if (run.readings.cause.outcome === 'act') {
@@ -160,12 +186,13 @@ export async function diagnoseLaunchFailure(
       }
     } catch { /* fall through */ }
   }
-  return { cause: 'other', summary: stderr.trim().slice(0, 240) || 'Unknown Chromium launch failure', evaluatedBy: 'deterministic' };
+  return { cause: 'other', summary: redactLocalText(stderr, extraSecrets).trim().slice(0, 240) || 'Unknown Chromium launch failure', evaluatedBy: 'deterministic' };
 }
 
 export async function diagnoseProvisionFailure(
   stderr: string,
   judgmentPort?: JudgmentPort,
+  extraSecrets?: readonly string[],
 ): Promise<ChromiumDiagnostic> {
   const lower = stderr.toLowerCase();
   if (/shared librar|libnss3|libgbm|libatk|dyld|ld\.so/.test(lower)) {
@@ -184,7 +211,7 @@ export async function diagnoseProvisionFailure(
     try {
       const run = await browserProvisionFailureBattery.run(
         judgmentPort,
-        { stderr: stderr.slice(0, 2_000) },
+        { stderr: redactLocalText(stderr, extraSecrets).slice(0, 2_000) },
         { site: 'mod-browser.provision-failure' },
       );
       if (run.readings.cause.outcome === 'act') {
@@ -192,7 +219,7 @@ export async function diagnoseProvisionFailure(
       }
     } catch { /* fall through */ }
   }
-  return { cause: 'other', summary: stderr.trim().slice(0, 240) || 'Unknown provisioning failure', evaluatedBy: 'deterministic' };
+  return { cause: 'other', summary: redactLocalText(stderr, extraSecrets).trim().slice(0, 240) || 'Unknown provisioning failure', evaluatedBy: 'deterministic' };
 }
 
 /**
@@ -202,20 +229,52 @@ export async function diagnoseProvisionFailure(
  */
 export class ManagedChromiumManager {
   private child: ContainedProcessHandle | null = null;
-  private statusState: ManagedChromiumStatus = { running: false };
+  private launchPromise: Promise<ManagedChromiumStatus> | null = null;
+  private launchGen = 0;
+  private statusState: ManagedChromiumStatus = { running: false, cdpConnected: false };
+  private internalCdpBaseUrl: string | undefined = undefined;
+  private internalWsEndpoint: string | undefined = undefined;
   private readonly defaultProfilesRoot: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly extraSecrets?: (() => readonly string[]) | undefined;
 
-  constructor(options?: { readonly profilesRoot?: string | undefined; readonly fetchImpl?: typeof fetch | undefined }) {
+  constructor(options?: {
+    readonly profilesRoot?: string | undefined;
+    readonly fetchImpl?: typeof fetch | undefined;
+    readonly extraSecrets?: (() => readonly string[]) | undefined;
+  }) {
     this.defaultProfilesRoot = options?.profilesRoot ?? join(homedir(), '.goodvibes', 'next', 'browser', 'profiles');
     this.fetchImpl = options?.fetchImpl ?? fetch;
+    this.extraSecrets = options?.extraSecrets;
+  }
+
+  private resolveExtraSecrets(override?: (() => readonly string[]) | undefined): readonly string[] | undefined {
+    const a = this.extraSecrets?.();
+    const b = override?.();
+    if (!a?.length) return b;
+    if (!b?.length) return a;
+    return [...new Set([...a, ...b])];
   }
 
   getStatus(): ManagedChromiumStatus {
     return this.statusState;
   }
 
-  async verifyBinary(executablePath: string, cwd = this.defaultProfilesRoot): Promise<{ readonly ok: boolean; readonly version?: string; readonly error?: string }> {
+  /** Internal-only CDP base URL for BrowserController; never exposed over public RPCs. */
+  getInternalCdpBaseUrl(): string | undefined {
+    return this.statusState.running ? this.internalCdpBaseUrl : undefined;
+  }
+
+  /** Internal-only CDP endpoints for internal callers; never exposed over public RPCs. */
+  getInternalEndpoints(): { readonly cdpBaseUrl?: string | undefined; readonly wsEndpoint?: string | undefined } | null {
+    if (!this.statusState.running) return null;
+    return {
+      ...(this.internalCdpBaseUrl ? { cdpBaseUrl: this.internalCdpBaseUrl } : {}),
+      ...(this.internalWsEndpoint ? { wsEndpoint: this.internalWsEndpoint } : {}),
+    };
+  }
+
+  async verifyBinary(executablePath: string, cwd = tmpdir()): Promise<{ readonly ok: boolean; readonly version?: string; readonly error?: string }> {
     mkdirSync(cwd, { recursive: true });
     const res = await runContained([executablePath, '--version'], { cwd, timeoutMs: 5_000 });
     if (res.exitCode !== 0) {
@@ -228,11 +287,30 @@ export class ManagedChromiumManager {
     if (this.child && this.statusState.running) {
       return this.statusState;
     }
+    if (this.launchPromise) {
+      return this.launchPromise;
+    }
+    const task = this.launchInner(options).finally(() => {
+      if (this.launchPromise === task) {
+        this.launchPromise = null;
+      }
+    });
+    this.launchPromise = task;
+    return task;
+  }
+
+  private async launchInner(options?: ManagedChromiumOptions & { readonly judgmentPort?: JudgmentPort | undefined }): Promise<ManagedChromiumStatus> {
+    if (this.child && this.statusState.running) {
+      return this.statusState;
+    }
+    const gen = ++this.launchGen;
 
     const bin = discoverChromiumBinary(options?.executablePath);
     if (!bin) {
       const err = 'No Chromium/Chrome executable found. Install Chromium or set GOODVIBES_CHROMIUM_PATH.';
-      this.statusState = { running: false, lastError: err };
+      this.internalCdpBaseUrl = undefined;
+      this.internalWsEndpoint = undefined;
+      this.statusState = { running: false, cdpConnected: false, lastError: err };
       throw new Error(err);
     }
 
@@ -247,11 +325,23 @@ export class ManagedChromiumManager {
     }
     mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 
-    const verified = await this.verifyBinary(bin, profileDir);
+    const verified = await this.verifyBinary(bin, tmpdir());
+    if (gen !== this.launchGen) {
+      throw new Error('Managed Chromium launch cancelled by shutdown.');
+    }
     if (!verified.ok) {
-      const diag = await diagnoseProvisionFailure(verified.error ?? '', options?.judgmentPort);
+      const diag = await diagnoseProvisionFailure(
+        verified.error ?? '',
+        options?.judgmentPort,
+        this.resolveExtraSecrets(options?.extraSecrets),
+      );
+      if (gen !== this.launchGen) {
+        throw new Error('Managed Chromium launch cancelled by shutdown.');
+      }
       const err = `Chromium binary verification failed (${diag.cause}): ${diag.summary}`;
-      this.statusState = { running: false, executablePath: bin, profileDir, lastError: err };
+      this.internalCdpBaseUrl = undefined;
+      this.internalWsEndpoint = undefined;
+      this.statusState = { running: false, cdpConnected: false, executablePath: bin, profileDir, lastError: err };
       throw new Error(err);
     }
 
@@ -261,12 +351,17 @@ export class ManagedChromiumManager {
     const cdpBaseUrl = assertSafeServiceBaseUrl(`http://127.0.0.1:${debugPort}`, 'Managed Chromium CDP URL');
 
     const child = spawnContainedProcess([bin, ...args], {
-      cwd: profileDir,
+      cwd: tmpdir(),
+      env: buildBrowserChildEnv(process.env),
       sandboxPolicy: 'host',
       stdin: 'ignore',
       stdout: 'ignore',
       stderr: 'pipe',
     });
+    if (gen !== this.launchGen) {
+      await stopChildGracefully(child, { graceMs: 500, forcedExitMs: 3_000 });
+      throw new Error('Managed Chromium launch cancelled by shutdown.');
+    }
     this.child = child;
 
     let stderrBuf = '';
@@ -291,7 +386,9 @@ export class ManagedChromiumManager {
       exitedEarly = true;
       if (this.child === child) {
         this.child = null;
-        this.statusState = { ...this.statusState, running: false };
+        this.internalCdpBaseUrl = undefined;
+        this.internalWsEndpoint = undefined;
+        this.statusState = { ...this.statusState, running: false, cdpConnected: false };
       }
     });
 
@@ -300,12 +397,13 @@ export class ManagedChromiumManager {
     let wsEndpoint: string | undefined;
     let browserVersion = verified.version;
     const deadline = Date.now() + 8_000;
-    while (Date.now() < deadline && !exitedEarly) {
+    while (Date.now() < deadline && !exitedEarly && gen === this.launchGen) {
       try {
         const res = await fetchFn(`${cdpBaseUrl}/json/version`, {
           redirect: 'error',
           signal: AbortSignal.timeout(800),
         });
+        if (gen !== this.launchGen) break;
         if (res.ok) {
           const info = (await readBoundedJsonStrict(res, 64 * 1024, 'CDP /json/version')) as {
             webSocketDebuggerUrl?: string;
@@ -320,27 +418,51 @@ export class ManagedChromiumManager {
       } catch {
         // Not listening yet
       }
+      if (gen !== this.launchGen) break;
       await new Promise<void>((r) => {
         const t = setTimeout(r, 100);
         (t as unknown as { unref?: () => void }).unref?.();
       });
     }
 
+    if (gen !== this.launchGen) {
+      if (this.child === child) {
+        this.child = null;
+      }
+      await stopChildGracefully(child, { graceMs: 500, forcedExitMs: 3_000 });
+      throw new Error('Managed Chromium launch cancelled by shutdown.');
+    }
+
     if (!wsEndpoint) {
       await this.shutdown();
-      const diag = await diagnoseLaunchFailure(stderrBuf, options?.judgmentPort);
+      const diag = await diagnoseLaunchFailure(
+        stderrBuf,
+        options?.judgmentPort,
+        this.resolveExtraSecrets(options?.extraSecrets),
+      );
       const err = `Managed Chromium failed to expose CDP (${diag.cause}): ${diag.summary}`;
-      this.statusState = { running: false, executablePath: bin, profileDir, lastError: err };
+      this.internalCdpBaseUrl = undefined;
+      this.internalWsEndpoint = undefined;
+      this.statusState = { running: false, cdpConnected: false, executablePath: bin, profileDir, lastError: err };
       throw new Error(err);
     }
 
+    if (gen !== this.launchGen) {
+      if (this.child === child) {
+        this.child = null;
+      }
+      await stopChildGracefully(child, { graceMs: 500, forcedExitMs: 3_000 });
+      throw new Error('Managed Chromium launch cancelled by shutdown.');
+    }
+
+    this.internalCdpBaseUrl = cdpBaseUrl;
+    this.internalWsEndpoint = wsEndpoint;
     this.statusState = {
       running: true,
       pid: child.pid,
       executablePath: bin,
       profileDir,
-      cdpBaseUrl,
-      wsEndpoint,
+      cdpConnected: true,
       ...(browserVersion ? { browserVersion } : {}),
       startedAt: Date.now(),
     };
@@ -348,11 +470,14 @@ export class ManagedChromiumManager {
   }
 
   async shutdown(): Promise<void> {
+    this.launchGen += 1;
     const c = this.child;
     this.child = null;
+    this.internalCdpBaseUrl = undefined;
+    this.internalWsEndpoint = undefined;
     if (c) {
       await stopChildGracefully(c, { graceMs: 500, forcedExitMs: 3_000 });
     }
-    this.statusState = { ...this.statusState, running: false };
+    this.statusState = { ...this.statusState, running: false, cdpConnected: false };
   }
 }

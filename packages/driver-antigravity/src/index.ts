@@ -1,4 +1,5 @@
-import { mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
@@ -34,82 +35,202 @@ export function isAntigravityVersionSupported(ver: readonly [number, number, num
   return pat >= reqPat;
 }
 
+/** Normalize an Antigravity model ID by stripping known provider prefixes (`google-gemini`, `google-ai`, `google`, `gemini`, `antigravity`). */
+export function normalizeAntigravityModelSlug(modelId: string): string | undefined {
+  const trimmed = modelId.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'default') return undefined;
+  const stripped = trimmed.replace(/^(?:google-gemini|google-ai|google|gemini|antigravity)[/:]/i, '').trim();
+  if (!stripped || stripped.toLowerCase() === 'default') return undefined;
+  return stripped;
+}
+
 /** Allow only Gemini models through Antigravity, rejecting Orchestrator or non-Gemini model IDs. */
 export function isAntigravityGeminiModel(modelId: string): boolean {
-  const m = modelId.trim().toLowerCase();
-  if (!m || m.includes('orchestrator')) return false;
-  return m.startsWith('google/gemini') || m.startsWith('gemini');
+  const slug = normalizeAntigravityModelSlug(modelId);
+  if (!slug || /[:/]/.test(slug)) return false;
+  const lower = slug.toLowerCase();
+  if (/(?:orchestrator|claude|sonnet|opus|haiku|gpt|codex)/.test(lower)) return false;
+  return /^gemini(?:[-._\s]|$)/.test(lower);
 }
 
-function assertAntigravityGeminiModel(model?: string): void {
-  if (!model) return;
-  assertDriverModelCompatible('antigravity', model);
-  if (!isAntigravityGeminiModel(model)) {
+function assertAndNormalizeAntigravityModel(model?: string): string | undefined {
+  if (!model) return undefined;
+  const trimmed = model.trim();
+  if (!trimmed) return undefined;
+  const normalized = normalizeAntigravityModelSlug(trimmed);
+  if (!normalized || !isAntigravityGeminiModel(trimmed)) {
+    assertDriverModelCompatible('antigravity', trimmed);
     throw new Error(`Model "${model}" is not a supported Gemini model for Antigravity (orchestrator and non-Gemini models are rejected)`);
   }
+  assertDriverModelCompatible('antigravity', normalized);
+  return normalized;
 }
 
-/** Pure host-env sanitizer for Antigravity ACP spawns (never strips HOME; strips ambient API/proxy/nested vars). */
+export const FORBIDDEN_ANTIGRAVITY_ENV_VARS: readonly string[] = [
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_GENAI_USE_VERTEXAI',
+  'GOOGLE_GEMINI_BASE_URL',
+  'GEMINI_BASE_URL',
+  'GOOGLE_VERTEX_BASE_URL',
+  'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_CLOUD_PROJECT_ID',
+  'GOOGLE_CLOUD_LOCATION',
+  'GOOGLE_CLOUD_QUOTA_PROJECT',
+  'GCLOUD_PROJECT',
+  'CLOUDSDK_CORE_PROJECT',
+  'AGY_ACP_CCPA_PROJECT',
+  'AGY_ACP_ENABLE_OAUTH',
+  'AGY_ACP_FORCE_FILE_STORAGE',
+  'GEMINI_HOME',
+  'BROWSER',
+  'CHROME_CRASHPAD_PIPE_NAME',
+];
+
+const LINUX_CA_BUNDLE_CANDIDATES = [
+  '/etc/ssl/certs/ca-certificates.crt',
+  '/etc/pki/tls/certs/ca-bundle.crt',
+  '/etc/ssl/ca-bundle.pem',
+];
+
+function hasEnvKeyCaseInsensitive(env: Readonly<Record<string, string | undefined>>, keys: readonly string[]): boolean {
+  const lowerSet = new Set(keys.map((k) => k.toLowerCase()));
+  for (const [k, v] of Object.entries(env)) {
+    if (lowerSet.has(k.toLowerCase()) && typeof v === 'string' && v.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Pure host-env sanitizer for Antigravity ACP spawns (never strips HOME; strips ambient API/proxy/GCP/nested vars). */
 export function sanitizeAntigravityHostEnvironment(
   baseEnv: Readonly<Record<string, string | undefined>>,
+  extraOverrides?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
-  return sanitizeSubscriptionCliEnv(baseEnv, ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_GENAI_USE_VERTEXAI']);
+  const sanitized = sanitizeSubscriptionCliEnv(
+    baseEnv,
+    FORBIDDEN_ANTIGRAVITY_ENV_VARS,
+    extraOverrides ?? {},
+  );
+  const internalOverrides: Record<string, string> = {
+    AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+    AGY_CLI_HIDE_ACCOUNT_INFO: 'true',
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+    PYTHONUNBUFFERED: '1',
+  };
+  if (
+    process.platform === 'linux'
+    && !hasEnvKeyCaseInsensitive(sanitized, ['SSL_CERT_FILE', 'SSL_CERT_DIR', 'NIX_SSL_CERT_FILE'])
+  ) {
+    const caBundle = LINUX_CA_BUNDLE_CANDIDATES.find((p) => existsSync(p));
+    if (caBundle) internalOverrides['SSL_CERT_FILE'] = caBundle;
+  }
+  for (const [k, v] of Object.entries(internalOverrides)) {
+    const ku = k.toUpperCase();
+    for (const existing of Object.keys(sanitized)) {
+      if (existing.toUpperCase() === ku) delete sanitized[existing];
+    }
+    sanitized[k] = v;
+  }
+  return sanitized;
 }
 
 export interface AntigravityProfilePaths {
   readonly profileDir: string;
   readonly appDataDir: string;
+  readonly geminiDir: string;
 }
 
 export function resolveAntigravityProfilePaths(
   profileId = 'default',
   baseHome = process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'next'),
 ): AntigravityProfilePaths {
-  const cleaned = profileId.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+/, '');
-  const safeId = cleaned.length > 0 ? cleaned : 'default';
+  const normalized = profileId.trim() || 'default';
+  const safeId = normalized === 'default'
+    ? 'default'
+    : `p-${createHash('sha256').update(normalized).digest('hex').slice(0, 16)}`;
   const profileDir = join(baseHome, 'profiles', 'antigravity', safeId);
   return {
     profileDir,
     appDataDir: join(profileDir, 'app-data'),
+    geminiDir: join(profileDir, 'gemini'),
   };
 }
 
 export function buildAntigravityAcpArgs(paths: AntigravityProfilePaths): readonly string[] {
-  return ['acp', '--app-data-dir', paths.appDataDir];
+  return ['acp', '--app-data-dir', paths.appDataDir, '--gemini-dir', paths.geminiDir];
+}
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function firstString(...values: readonly unknown[]): string | undefined {
+  for (const v of values) {
+    if (typeof v === 'string' && v.length > 0) return v;
+  }
+  return undefined;
 }
 
 export function parseAntigravityUsageJson(raw: string): DriverUsageLimits {
   try {
-    const parsed = JSON.parse(raw) as {
-      groups?: Array<{
-        id?: string;
-        label?: string;
-        windows?: Array<{
-          window?: string;
-          label?: string;
-          usedPct?: number;
-          usedPercent?: number;
-          remainingPct?: number;
-          resetsAt?: string;
-        }>;
-      }>;
+    const parsed = asRecord(JSON.parse(raw));
+    if (!parsed) {
+      return {
+        driverId: 'antigravity',
+        available: false,
+        summary: 'Could not parse Antigravity usage output',
+        windows: [],
+      };
+    }
+    const cmdRec = asRecord(parsed['command']);
+    const cmdDataRec = asRecord(cmdRec?.['data']);
+    const dataRec = asRecord(parsed['data']);
+    const rawGroups = cmdDataRec?.['groups'] ?? cmdRec?.['groups'] ?? dataRec?.['groups'] ?? parsed['groups'];
+    const groups = Array.isArray(rawGroups) ? rawGroups : [];
+    const rawQuotas = cmdDataRec?.['quotas'] ?? cmdRec?.['quotas'] ?? dataRec?.['quotas'];
+    const quotas = Array.isArray(rawQuotas) ? rawQuotas : [];
+    const toUsedPct = (w: Record<string, unknown>): number => {
+      if (typeof w['usedPct'] === 'number' && Number.isFinite(w['usedPct'])) return Math.max(0, Math.min(100, w['usedPct']));
+      if (typeof w['usedPercent'] === 'number' && Number.isFinite(w['usedPercent'])) return Math.max(0, Math.min(100, w['usedPercent']));
+      if (typeof w['remainingPct'] === 'number' && Number.isFinite(w['remainingPct'])) return Math.max(0, Math.min(100, 100 - w['remainingPct']));
+      const remFrac = typeof w['remaining_fraction'] === 'number' && Number.isFinite(w['remaining_fraction'])
+        ? w['remaining_fraction']
+        : typeof w['remainingFraction'] === 'number' && Number.isFinite(w['remainingFraction'])
+          ? w['remainingFraction']
+          : undefined;
+      if (remFrac !== undefined) return Math.max(0, Math.min(100, (1 - remFrac) * 100));
+      return 0;
     };
     const windows: DriverUsageWindow[] = [];
-    for (const group of parsed.groups ?? []) {
-      for (const w of group.windows ?? []) {
-        const used = typeof w.usedPct === 'number'
-          ? w.usedPct
-          : typeof w.usedPercent === 'number'
-            ? w.usedPercent
-            : typeof w.remainingPct === 'number'
-              ? Math.max(0, Math.min(100, 100 - w.remainingPct))
-              : 0;
+    for (const rawGroup of groups) {
+      const group = asRecord(rawGroup);
+      if (!group) continue;
+      const groupWindows = Array.isArray(group['windows']) ? group['windows'] : [];
+      const groupBuckets = Array.isArray(group['buckets']) ? group['buckets'] : [];
+      const items = [...groupWindows, ...groupBuckets];
+      for (const rawItem of items) {
+        const w = asRecord(rawItem);
+        if (!w) continue;
+        const resetsAt = firstString(w['resetsAt'], w['reset_time'], w['resetTime']);
         windows.push({
-          label: w.label ?? w.window ?? group.label ?? 'quota',
-          usedPct: Math.round(used),
-          resetsAt: w.resetsAt,
+          label: firstString(w['label'], w['name'], w['window'], group['label'], group['name']) ?? 'quota',
+          usedPct: Math.round(toUsedPct(w)),
+          ...(resetsAt ? { resetsAt } : {}),
         });
       }
+    }
+    for (const rawQ of quotas) {
+      const q = asRecord(rawQ);
+      if (!q) continue;
+      const resetsAt = firstString(q['resetsAt'], q['reset_time'], q['resetTime']);
+      windows.push({
+        label: firstString(q['label'], q['name'], q['model'], q['window']) ?? 'quota',
+        usedPct: Math.round(toUsedPct(q)),
+        ...(resetsAt ? { resetsAt } : {}),
+      });
     }
     return {
       driverId: 'antigravity',
@@ -177,12 +298,15 @@ export class AntigravityAgentDriver implements AgentDriver {
       id: 'antigravity',
       displayName: this.displayName,
       command: [bin, ...buildAntigravityAcpArgs(this.paths)],
+      buildEnv: (hostEnv, partyEnv) => sanitizeAntigravityHostEnvironment(hostEnv, partyEnv),
+      extraStripEnv: FORBIDDEN_ANTIGRAVITY_ENV_VARS,
       spawnImpl: options.spawnImpl,
       e2eTestingPaused: true,
       testingNote: ANTIGRAVITY_TESTING_NOTE,
       beforeStart: (sessionOpts) => {
-        assertAntigravityGeminiModel(sessionOpts.model);
+        assertAndNormalizeAntigravityModel(sessionOpts.model);
         mkdirSync(this.paths.appDataDir, { recursive: true, mode: 0o700 });
+        mkdirSync(this.paths.geminiDir, { recursive: true, mode: 0o700 });
       },
     });
   }
@@ -215,13 +339,19 @@ export class AntigravityAgentDriver implements AgentDriver {
     if (!this.hasStubSpawn) {
       throw new Error(ANTIGRAVITY_TESTING_NOTE);
     }
-    assertAntigravityGeminiModel(options.model);
-    const inner = await this.acp.startSession(options);
+    const normalizedModel = assertAndNormalizeAntigravityModel(options.model);
+    const inner = await this.acp.startSession({
+      ...options,
+      model: normalizedModel,
+    });
     return {
       ...inner,
       setModel: async (model: string) => {
-        assertAntigravityGeminiModel(model);
-        await inner.setModel?.(model);
+        const nextNormalized = assertAndNormalizeAntigravityModel(model);
+        if (!nextNormalized) {
+          throw new Error(`Model "${model}" is not a supported Gemini model for Antigravity (orchestrator and non-Gemini models are rejected)`);
+        }
+        await inner.setModel?.(nextNormalized);
       },
     };
   }

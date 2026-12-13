@@ -33,33 +33,60 @@ export function judgmentInputProblem(
     if (nodeTypes.isProxy(v)) return 'Judgment input cannot contain a Proxy';
     if (seen.has(v)) return 'Judgment input contains circular reference';
     seen.add(v);
+    try {
+      if (Array.isArray(v)) {
+        if (Object.getPrototypeOf(v) !== Array.prototype) {
+          return 'Judgment input arrays must be plain Arrays';
+        }
+        const descriptors = Object.getOwnPropertyDescriptors(v);
+        for (const key of Reflect.ownKeys(descriptors)) {
+          if (typeof key !== 'string') {
+            return 'Judgment input arrays cannot contain symbol keys';
+          }
+          if (key === 'length') continue;
+          const idx = Number(key);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= v.length || String(idx) !== key) {
+            return `Judgment input array contains non-index property "${key}"`;
+          }
+          const desc = descriptors[key]!;
+          if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) {
+            return `Judgment input array index "${key}" must be a data property (no getters)`;
+          }
+        }
+        totalKeys += v.length;
+        if (totalKeys > MAX_JUDGMENT_INPUT_KEYS) return `Judgment input exceeds ${MAX_JUDGMENT_INPUT_KEYS} elements`;
+        for (let i = 0; i < v.length; i += 1) {
+          const desc = descriptors[String(i)];
+          if (!desc) {
+            return 'Judgment input arrays cannot contain sparse holes';
+          }
+          const err = inspect(desc.value, depth + 1);
+          if (err) return err;
+        }
+        return null;
+      }
 
-    if (Array.isArray(v)) {
-      totalKeys += v.length;
-      if (totalKeys > MAX_JUDGMENT_INPUT_KEYS) return `Judgment input exceeds ${MAX_JUDGMENT_INPUT_KEYS} elements`;
-      for (const el of v) {
-        const err = inspect(el, depth + 1);
+      const proto = Object.getPrototypeOf(v);
+      if (proto !== Object.prototype && proto !== null) {
+        return 'Judgment input objects must be plain objects';
+      }
+      const descriptors = Object.getOwnPropertyDescriptors(v);
+      for (const key of Reflect.ownKeys(descriptors)) {
+        if (typeof key !== 'string') return 'Judgment input objects cannot contain symbol keys';
+        const desc = descriptors[key]!;
+        if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) {
+          return `Judgment input property "${key}" must be a data property (no getters)`;
+        }
+        totalKeys += 1;
+        if (totalKeys > MAX_JUDGMENT_INPUT_KEYS) return `Judgment input exceeds ${MAX_JUDGMENT_INPUT_KEYS} keys`;
+        if (desc.value === undefined) continue;
+        const err = inspect(desc.value, depth + 1);
         if (err) return err;
       }
       return null;
+    } finally {
+      seen.delete(v);
     }
-
-    const proto = Object.getPrototypeOf(v);
-    if (proto !== Object.prototype && proto !== null) {
-      return 'Judgment input objects must be plain objects';
-    }
-    const descriptors = Object.getOwnPropertyDescriptors(v);
-    for (const key of Reflect.ownKeys(descriptors)) {
-      if (typeof key !== 'string') return 'Judgment input objects cannot contain symbol keys';
-      const desc = descriptors[key]!;
-      if (!('value' in desc)) return `Judgment input property "${key}" must be a data property (no getters)`;
-      totalKeys += 1;
-      if (totalKeys > MAX_JUDGMENT_INPUT_KEYS) return `Judgment input exceeds ${MAX_JUDGMENT_INPUT_KEYS} keys`;
-      if (desc.value === undefined) continue;
-      const err = inspect(desc.value, depth + 1);
-      if (err) return err;
-    }
-    return null;
   };
 
   const err = inspect(value, 0);
@@ -87,6 +114,22 @@ export function assertJudgmentInput(
   }
 }
 
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        deepFreeze(value[i]);
+      }
+    } else {
+      for (const key of Object.keys(value as Record<string, unknown>)) {
+        deepFreeze((value as Record<string, unknown>)[key]);
+      }
+    }
+    Object.freeze(value);
+  }
+  return value;
+}
+
 /**
  * Snapshot a plain JSON value into an owned, frozen copy so callers cannot mutate it
  * asynchronously after judgment submission or approval grant.
@@ -96,5 +139,5 @@ export function captureOwnedJson<T extends EntryType | JsonValue>(
   options?: { readonly maxChars?: number | undefined; readonly maxDepth?: number | undefined },
 ): T {
   assertJudgmentInput(value, options);
-  return JSON.parse(JSON.stringify(value)) as T;
+  return deepFreeze(JSON.parse(JSON.stringify(value)) as T);
 }

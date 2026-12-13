@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
-import { Award, Scale } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Award, FileDiff, Scale } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { computeLineDiff } from '../lib/line-diff.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -11,15 +12,52 @@ export interface ContractAttemptView {
   readonly label: string;
   readonly driverId: string;
   readonly model?: string | undefined;
+  readonly sessionId?: string | undefined;
   readonly summary: string;
+  readonly answer?: string | undefined;
+  readonly diffStat?: string | undefined;
+  readonly unifiedDiff?: string | undefined;
+  readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
+  readonly decisionId?: string | undefined;
   readonly score?: number | undefined;
   readonly winner: boolean;
+  readonly status?: 'running' | 'completed' | 'failed' | 'cancelled' | undefined;
+  readonly failureReason?: string | undefined;
+  readonly diff?: string | undefined;
+  readonly tokensUsed?: number | undefined;
+  readonly costUsd?: number | undefined;
+  readonly toolCalls?: number | undefined;
+}
+
+export function getAttemptUnifiedDiff(att: ContractAttemptView): string | undefined {
+  return att.unifiedDiff ?? att.diff;
+}
+
+export function getAttemptEffectiveStatus(
+  att: ContractAttemptView,
+): 'pending' | 'running' | 'passed' | 'completed' | 'failed' | 'cancelled' | undefined {
+  return att.verificationStatus ?? att.status;
+}
+
+export function isAttemptFailed(att: ContractAttemptView): boolean {
+  const status = getAttemptEffectiveStatus(att);
+  return status === 'failed' || status === 'cancelled';
+}
+
+export function isAttemptPassed(att: ContractAttemptView): boolean {
+  const status = getAttemptEffectiveStatus(att);
+  return status === 'passed' || status === 'completed';
 }
 
 interface JudgeVerdict {
   readonly evaluatedBy: string;
   readonly satisfied: boolean;
   readonly reason?: string | undefined;
+}
+
+export function resolveInitialWinnerId(attempts: readonly ContractAttemptView[], currentId: string): string {
+  if (currentId && attempts.some((a) => a.id === currentId)) return currentId;
+  return attempts.find((a) => a.winner)?.id ?? attempts[0]?.id ?? '';
 }
 
 export function AttemptComparison(props: {
@@ -31,21 +69,29 @@ export function AttemptComparison(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const { client, contractId, contractGoal, attempts, onWinnerPicked, onNotify } = props;
-  const [selectedWinnerId, setSelectedWinnerId] = useState<string>(
-    () => attempts.find((a) => a.winner)?.id ?? attempts[0]?.id ?? '',
-  );
+  const [selectedWinnerId, setSelectedWinnerId] = useState<string>(() => resolveInitialWinnerId(attempts, ''));
   const [leftId, setLeftId] = useState<string>('');
   const [rightId, setRightId] = useState<string>('');
+  const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
   const [confirmPick, setConfirmPick] = useState<ContractAttemptView | null>(null);
   const [judgingId, setJudgingId] = useState<string | null>(null);
   const [verdicts, setVerdicts] = useState<Record<string, JudgeVerdict>>({});
+
+  // Re-sync selected winner whenever async attempts arrive or winner changes
+  useEffect(() => {
+    setSelectedWinnerId((prev) => resolveInitialWinnerId(attempts, prev));
+  }, [attempts]);
 
   const effectiveLeft = attempts.find((a) => a.id === leftId) ?? attempts[0];
   const effectiveRight = attempts.find((a) => a.id === rightId) ?? attempts[1];
 
   const diff = useMemo(() => {
     if (!effectiveLeft || !effectiveRight || effectiveLeft.id === effectiveRight.id) return null;
-    return computeLineDiff(effectiveLeft.summary, effectiveRight.summary);
+    const leftDiff = getAttemptUnifiedDiff(effectiveLeft);
+    const rightDiff = getAttemptUnifiedDiff(effectiveRight);
+    const leftText = leftDiff?.trim() ? leftDiff : effectiveLeft.summary;
+    const rightText = rightDiff?.trim() ? rightDiff : effectiveRight.summary;
+    return computeLineDiff(leftText, rightText);
   }, [effectiveLeft, effectiveRight]);
 
   const askJudge = async (att: ContractAttemptView): Promise<void> => {
@@ -53,6 +99,7 @@ export function AttemptComparison(props: {
     setJudgingId(att.id);
     try {
       const res = await client.call<JudgeVerdict>('contracts.judgeDeliverable', {
+        contractId,
         acceptanceCriteria: [contractGoal || 'Deliverable satisfies contract goal'],
         summary: att.summary,
         evidence: `${att.label} (${att.driverId}${att.model ? ` / ${att.model}` : ''}): ${att.summary}`,
@@ -84,6 +131,11 @@ export function AttemptComparison(props: {
         {attempts.map((att) => {
           const isSelected = att.id === chosenAttempt.id;
           const verdict = verdicts[att.id];
+          const effectiveStatus = getAttemptEffectiveStatus(att);
+          const isFailed = isAttemptFailed(att);
+          const isPassed = isAttemptPassed(att);
+          const rawDiff = getAttemptUnifiedDiff(att);
+          const parsedWorktreeDiff = rawDiff ? parseUnifiedDiff(rawDiff) : [];
           return (
             <div key={att.id} className={`gv-attempt-card ${isSelected ? 'selected' : ''}`}>
               <div className="gv-row-between">
@@ -96,14 +148,60 @@ export function AttemptComparison(props: {
                   />
                   <strong>{att.label}</strong>
                 </label>
-                <div className="gv-row">
+                <div className="gv-row-wrap">
                   <span className="gv-pill">{att.driverId}</span>
+                  {effectiveStatus && (
+                    <span className={`gv-pill ${isFailed ? 'gv-pill-danger' : isPassed ? 'gv-pill-ok' : ''}`}>
+                      {isFailed && <AlertTriangle size={10} />} {effectiveStatus}
+                    </span>
+                  )}
                   {att.score !== undefined && <span className="gv-pill gv-pill-ok">{att.score}</span>}
                   {att.winner && <span className="gv-pill gv-pill-ok"><Award size={11} /> Winner</span>}
                 </div>
               </div>
-              {att.model && <div className="gv-muted" style={{ fontSize: 11 }}>{att.model}</div>}
+              <div className="gv-row-wrap gv-muted" style={{ fontSize: 11 }}>
+                {att.model && <span>{att.model}</span>}
+                {att.tokensUsed !== undefined && <span>{att.tokensUsed.toLocaleString()} tok</span>}
+                {att.costUsd !== undefined && <span>${att.costUsd.toFixed(4)}</span>}
+                {att.toolCalls !== undefined && <span>{att.toolCalls} tool call{att.toolCalls === 1 ? '' : 's'}</span>}
+              </div>
+              {att.failureReason && (
+                <div className="gv-text-danger" style={{ fontSize: 12 }}>
+                  Failure reason: {att.failureReason}
+                </div>
+              )}
               <pre className="gv-code" style={{ maxHeight: 160, overflowY: 'auto' }}>{att.summary}</pre>
+              {parsedWorktreeDiff.length > 0 && (
+                <div className="gv-dest-stack">
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={() => setExpandedDiffId((prev) => (prev === att.id ? null : att.id))}
+                  >
+                    <FileDiff size={12} /> {expandedDiffId === att.id ? 'Hide' : 'Show'} Worktree Diff ({parsedWorktreeDiff.length} file{parsedWorktreeDiff.length === 1 ? '' : 's'})
+                  </button>
+                  {expandedDiffId === att.id && (
+                    <div className="gv-dest-stack">
+                      {parsedWorktreeDiff.map((file) => (
+                        <div key={file.path} className="gv-diff-file">
+                          <div className="gv-diff-file-head">
+                            <span className="gv-mono">{file.path}</span>
+                            <span>
+                              <span className="gv-text-success">+{file.additions}</span>{' '}
+                              <span className="gv-text-danger">-{file.deletions}</span>
+                            </span>
+                          </div>
+                          <div className="gv-diff-body" style={{ maxHeight: 180 }}>
+                            {file.lines.map((line, i) => (
+                              <div key={i} className={`gv-diff-line ${line.kind}`}>{line.text || ' '}</div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="gv-row-between">
                 <button
                   type="button"
@@ -133,7 +231,7 @@ export function AttemptComparison(props: {
         <button
           type="button"
           className="gv-btn gv-btn-accent"
-          disabled={chosenAttempt.winner}
+          disabled={chosenAttempt.winner || isAttemptFailed(chosenAttempt)}
           onClick={() => setConfirmPick(chosenAttempt)}
         >
           <Award size={13} /> {chosenAttempt.winner ? 'Current Winner' : `Promote ${chosenAttempt.label} as Winner`}

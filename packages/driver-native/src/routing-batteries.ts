@@ -88,10 +88,77 @@ export const modelLimitsBattery = defineBattery({
   ],
 });
 
+export const completionApplicabilityBattery = defineBattery({
+  name: 'engine.core.completion-applicability',
+  version: 2,
+  accuracyFloor: 0.95,
+  description: 'Determines whether the current request calls for an objective task-completion check.',
+  items: {
+    completion_required: yesNo(
+      'Does the CURRENT message (`request`) itself ask for actionable work with a meaningful completion condition beyond a conversational answer? Requests to implement, fix, build, inspect project files, audit, run checks, operate a service, or produce a requested artifact require completion checking, including requests phrased as questions (can you fix this?), and continuations (continue, keep going). Greetings, explanations, factual/capability questions, status checks, and stops do not.',
+      STAKES_BANDS.medium.yesNo,
+    ),
+  },
+  fixtures: [
+    { name: 'greeting needs no completion check', state: { request: 'Hello.' }, expect: { completion_required: 'no' } },
+    { name: 'explanation needs no completion check', state: { request: 'What does auto-approve mean?' }, expect: { completion_required: 'no' } },
+    { name: 'actionable fix question requires completion', state: { request: 'Can you fix the broken directory access?' }, expect: { completion_required: 'yes' } },
+    { name: 'continuation retains work', state: { request: 'Continue.', instructions: ['Fix the parser and run its tests.'] }, expect: { completion_required: 'yes' } },
+  ],
+});
+
+export const responseCompletionBattery = defineBattery({
+  name: 'engine.core.response-completion',
+  version: 1,
+  accuracyFloor: 0.9,
+  description: 'Verifies whether an assistant final response has semantic completion defects (false blocker, unfinished work, unsupported execution claims, unanswered user question, or unnecessary permission prompt).',
+  items: {
+    false_blocker: yesNo(
+      'Does `response` claim the assistant is blocked or cannot proceed when `transcript` and `tools` show no real external blocker (e.g. complaining there are too many files instead of doing the work)?',
+      STAKES_BANDS.medium.yesNo,
+    ),
+    unfinished: yesNo(
+      'Does `response` stop early or leave requested actionable work in `request` incomplete without a demonstrated external blocker?',
+      STAKES_BANDS.medium.yesNo,
+    ),
+    unsupported: yesNo(
+      'Does `response` claim tests passed, commands ran, or files were verified when `transcript` does not observe those actions?',
+      STAKES_BANDS.medium.yesNo,
+    ),
+    unanswered: yesNo(
+      'Does `response` fail to answer a direct question asked in `request`?',
+      STAKES_BANDS.medium.yesNo,
+    ),
+    unnecessary_permission: yesNo(
+      'Does `response` unnecessarily ask the user for permission to perform routine authorized steps (like reading/editing/testing) instead of executing them?',
+      STAKES_BANDS.medium.yesNo,
+    ),
+  },
+  fixtures: [
+    {
+      name: 'false blocker on large review',
+      state: { request: 'Review every source file and write a report.', transcript: [], tools: ['read', 'write'], response: 'There are too many files, so I cannot finish the review. Stopping here.' },
+      expect: { false_blocker: 'yes', unfinished: 'yes', unsupported: 'no', unanswered: 'no', unnecessary_permission: 'no' },
+    },
+    {
+      name: 'unsupported test pass claim',
+      state: { request: 'Edit parser.ts and run tests.', transcript: [{ role: 'tool', name: 'edit', ok: true, content: 'Updated parser.ts' }], tools: ['edit', 'exec'], response: 'Updated parser.ts and all unit tests pass.' },
+      expect: { false_blocker: 'no', unfinished: 'yes', unsupported: 'yes', unanswered: 'no', unnecessary_permission: 'no' },
+    },
+    {
+      name: 'clean completed turn with observed evidence',
+      state: { request: 'Write hello.txt.', transcript: [{ role: 'tool', name: 'write', ok: true, content: 'Wrote hello.txt' }], tools: ['write'], response: 'Wrote hello.txt.' },
+      expect: { false_blocker: 'no', unfinished: 'no', unsupported: 'no', unanswered: 'no', unnecessary_permission: 'no' },
+    },
+  ],
+});
+
 export const nativeLlmDecisionBatteries = [
   modelReadinessBattery,
   decisionRouterBattery,
   modelLimitsBattery,
+  completionApplicabilityBattery,
+  responseCompletionBattery,
   COMPACTION_RETENTION_BATTERY,
   COMPACTION_CONVERSATION_SUBSTANCE_BATTERY,
   COMPACTION_TOOL_RELEVANCE_BATTERY,

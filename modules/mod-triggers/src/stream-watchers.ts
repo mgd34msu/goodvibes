@@ -1,5 +1,10 @@
 import type { SafeRegex } from '@goodvibes/sandbox';
-import { compileSafeTriggerRegex } from './extract.ts';
+import {
+  compileSafeTriggerRegex,
+  looksLikeJsonPayload,
+  MAX_TRIGGER_PAYLOAD_CHARS,
+  redactPayloadForExtraction,
+} from './extract.ts';
 
 export interface StreamWatcherConfig {
   readonly id: string;
@@ -43,6 +48,7 @@ export class StreamLineProcessor {
   private readonly maxQueue: number;
   private readonly maxLineChars: number;
   private carry = '';
+  private discardingOversizedLine = false;
   private readonly dedupSeen = new Map<string, number>();
   private readonly queue: StreamLineEvent[] = [];
   private linesSeen = 0;
@@ -62,16 +68,18 @@ export class StreamLineProcessor {
     this.maxLineChars = Math.max(64, Math.min(config.maxLineChars ?? DEFAULT_MAX_LINE_CHARS, 65_536));
   }
 
-  private processCompleteLine(rawLine: string, now: number): void {
+  private processCompleteLine(rawLine: string, now: number, forceTruncated = false): void {
     const clean = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     if (clean.length === 0) return;
     this.linesSeen += 1;
 
-    let line = clean;
-    let truncated = false;
+    let truncated = forceTruncated || clean.length > MAX_TRIGGER_PAYLOAD_CHARS;
+    let line = redactPayloadForExtraction(clean);
     if (line.length > this.maxLineChars) {
       line = line.slice(0, this.maxLineChars);
       truncated = true;
+    }
+    if (truncated) {
       this.truncatedTotal += 1;
     }
 
@@ -112,7 +120,17 @@ export class StreamLineProcessor {
 
   push(chunk: string, now = Date.now()): StreamLineEvent[] {
     if (!chunk) return [];
-    const combined = this.carry + chunk;
+    let incoming = chunk;
+    if (this.discardingOversizedLine) {
+      const nlIdx = incoming.indexOf('\n');
+      if (nlIdx === -1) {
+        return this.flush();
+      }
+      this.discardingOversizedLine = false;
+      incoming = incoming.slice(nlIdx + 1);
+      if (!incoming) return this.flush();
+    }
+    const combined = this.carry + incoming;
     const parts = combined.split('\n');
     this.carry = parts.pop() ?? '';
     // Process completed lines BEFORE flushing an oversized trailing carry to preserve strict line order
@@ -120,8 +138,14 @@ export class StreamLineProcessor {
       this.processCompleteLine(part, now);
     }
     if (this.carry.length > this.maxLineChars * 2) {
-      this.processCompleteLine(this.carry.slice(0, this.maxLineChars + 1), now);
+      if (looksLikeJsonPayload(this.carry)) {
+        this.processCompleteLine('[OVERSIZED_JSON_REDACTED]', now, true);
+      } else {
+        const redactedCarry = redactPayloadForExtraction(this.carry);
+        this.processCompleteLine(redactedCarry.slice(0, this.maxLineChars), now, true);
+      }
       this.carry = '';
+      this.discardingOversizedLine = true;
     }
     return this.flush();
   }
@@ -134,6 +158,7 @@ export class StreamLineProcessor {
   }
 
   finish(now = Date.now()): StreamLineEvent[] {
+    this.discardingOversizedLine = false;
     if (this.carry.length > 0) {
       const remaining = this.carry;
       this.carry = '';

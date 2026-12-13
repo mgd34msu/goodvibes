@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import type { ApprovalScope } from '@goodvibes/contracts';
 import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
 import {
@@ -86,6 +87,8 @@ function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function parseSessionMcpServers(
   rawList: unknown,
   supportsHttpMcp: boolean,
@@ -99,6 +102,9 @@ function parseSessionMcpServers(
     const rec = asRecord(item);
     if (!rec) return { ok: false, message: 'Each mcpServers entry must be an object' };
     const name = typeof rec['name'] === 'string' && rec['name'].trim() ? rec['name'].trim() : '';
+    if (name && FORBIDDEN_RECORD_KEYS.has(name)) {
+      return { ok: false, message: `Invalid MCP server name "${name}"` };
+    }
     const transportType = typeof rec['type'] === 'string' ? rec['type'].toLowerCase() : '';
     if (transportType === 'http' || transportType === 'sse' || typeof rec['url'] === 'string') {
       if (!supportsHttpMcp) {
@@ -110,7 +116,35 @@ function parseSessionMcpServers(
       if (!name || typeof rec['url'] !== 'string' || !rec['url'].trim()) {
         return { ok: false, message: 'HTTP MCP server entry requires name and url' };
       }
-      out.push({ id: name, url: rec['url'].trim() });
+      const parsedHeaders = Object.create(null) as Record<string, string>;
+      if (Array.isArray(rec['headers'])) {
+        for (const h of rec['headers']) {
+          const hr = asRecord(h);
+          if (hr && typeof hr['name'] === 'string' && hr['name'].trim() && typeof hr['value'] === 'string') {
+            if (FORBIDDEN_RECORD_KEYS.has(hr['name'].trim())) {
+              return { ok: false, message: `Invalid MCP header name "${hr['name'].trim()}"` };
+            }
+            parsedHeaders[hr['name']] = hr['value'];
+          }
+        }
+      } else {
+        const headerObj = asRecord(rec['headers']);
+        if (headerObj) {
+          for (const [hk, hv] of Object.entries(headerObj)) {
+            if (hk.trim() && typeof hv === 'string') {
+              if (FORBIDDEN_RECORD_KEYS.has(hk.trim())) {
+                return { ok: false, message: `Invalid MCP header name "${hk.trim()}"` };
+              }
+              parsedHeaders[hk] = hv;
+            }
+          }
+        }
+      }
+      out.push({
+        id: name,
+        url: rec['url'].trim(),
+        ...(Object.keys(parsedHeaders).length > 0 ? { headers: parsedHeaders } : {}),
+      });
       continue;
     }
     const command = typeof rec['command'] === 'string' ? rec['command'].trim() : '';
@@ -120,11 +154,14 @@ function parseSessionMcpServers(
     const args = Array.isArray(rec['args'])
       ? (rec['args'] as unknown[]).filter((a): a is string => typeof a === 'string')
       : [];
-    const env: Record<string, string> = {};
+    const env = Object.create(null) as Record<string, string>;
     if (Array.isArray(rec['env'])) {
       for (const e of rec['env']) {
         const er = asRecord(e);
         if (er && typeof er['name'] === 'string' && typeof er['value'] === 'string') {
+          if (FORBIDDEN_RECORD_KEYS.has(er['name'].trim())) {
+            return { ok: false, message: `Invalid MCP env name "${er['name'].trim()}"` };
+          }
           env[er['name']] = er['value'];
         }
       }
@@ -200,7 +237,15 @@ export function createAcpStdioHost(
         },
         timer,
       });
-      send({ jsonrpc: '2.0', id, method, params });
+      try {
+        send({ jsonrpc: '2.0', id, method, params });
+      } catch (err) {
+        if (pendingClientResponses.delete(id)) {
+          clearTimeout(timer);
+          cleanup();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
     });
   };
 
@@ -236,6 +281,7 @@ export function createAcpStdioHost(
     requestPermission,
 
     async handleLine(raw: string): Promise<void> {
+      if (disposed) return;
       const trimmed = raw.trim();
       if (!trimmed) return;
       let parsed: unknown;
@@ -310,13 +356,21 @@ export function createAcpStdioHost(
         }
 
         if (method === 'session/new') {
-          const cwd = typeof params['cwd'] === 'string' && params['cwd'].trim() ? params['cwd'].trim() : process.cwd();
+          const rawCwd = typeof params['cwd'] === 'string' && params['cwd'].trim() ? params['cwd'].trim() : process.cwd();
+          if (!isAbsolute(rawCwd)) {
+            if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'cwd must be an absolute path' } });
+            return;
+          }
           const parsedMcp = parseSessionMcpServers(params['mcpServers'], Boolean(handler.supportsHttpMcp));
           if (!parsedMcp.ok) {
             if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32602, message: parsedMcp.message } });
             return;
           }
-          const sessionId = await handler.createSession(cwd, parsedMcp.servers);
+          const sessionId = await handler.createSession(rawCwd, parsedMcp.servers);
+          if (disposed) {
+            if (handler.closeSession) await handler.closeSession(sessionId).catch(() => {});
+            return;
+          }
           knownSessions.add(sessionId);
           if (id !== undefined) {
             send({ jsonrpc: '2.0', id, result: { sessionId } });
@@ -327,6 +381,12 @@ export function createAcpStdioHost(
         if (method === 'session/load') {
           const sessionId = String(params['sessionId'] ?? '');
           const loaded = handler.loadSession ? await handler.loadSession(sessionId) : false;
+          if (disposed) {
+            if (loaded && handler.closeSession) {
+              await handler.closeSession(sessionId).catch(() => {});
+            }
+            return;
+          }
           if (!loaded) {
             if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Session not found: ${sessionId}` } });
             return;
@@ -393,7 +453,7 @@ export function createAcpStdioHost(
             .trim();
 
           const state: ActivePromptState = {
-            phase: 'submitting',
+            phase: 'running',
             cancelled: false,
             abortController: new AbortController(),
           };
@@ -401,7 +461,6 @@ export function createAcpStdioHost(
 
           try {
             const seenTools = new Set<string>();
-            state.phase = 'running';
             const outcome = await handler.runPrompt(
               sessionId,
               prompt,
@@ -466,7 +525,9 @@ export function createAcpStdioHost(
                 },
                 requestPermission: (req) => requestPermission({
                   ...req,
-                  signal: req.signal ?? state.abortController.signal,
+                  signal: req.signal && req.signal !== state.abortController.signal
+                    ? AbortSignal.any([req.signal, state.abortController.signal])
+                    : req.signal ?? state.abortController.signal,
                 }),
                 signal: state.abortController.signal,
               },

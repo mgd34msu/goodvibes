@@ -35,6 +35,7 @@ export interface SplashOptions {
   readonly version?: string | undefined;
   readonly hint?: string | undefined;
   readonly noColor?: boolean | undefined;
+  readonly isLightTheme?: boolean | undefined;
 }
 
 export interface RgbColor {
@@ -162,20 +163,23 @@ function paintGradientRow(line: string): string {
 
 /**
  * Render the GoodVibes vaporwave gradient splash as ANSI rows ready for the
- * compositor viewport (or inline banner). Respects `NO_COLOR` cleanly.
+ * compositor viewport (or inline banner). Respects `NO_COLOR` and `TERM=dumb` cleanly.
  */
 export function renderSplashAnsi(
   columns: number,
   opts: SplashOptions = {},
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string[] {
-  const noColor = Boolean(opts.noColor || env['NO_COLOR'] !== undefined);
+  const noColor = Boolean(opts.noColor || env['NO_COLOR'] || env['TERM'] === 'dumb');
   const specs = buildSplashLines(Math.max(20, columns), opts, env);
+  const isLight = Boolean(opts.isLightTheme);
+  const metaCode = isLight ? '\x1b[38;5;238m' : '\x1b[38;5;250m';
+  const hintCode = isLight ? '\x1b[38;5;242m' : '\x1b[38;5;244m';
   return specs.map((spec) => {
     if (spec.style === 'blank') return '';
     if (noColor) return spec.text;
     if (spec.style === 'gradient') return paintGradientRow(spec.text);
-    if (spec.style === 'hint') return `\x1b[38;5;244m${spec.text}\x1b[0m`;
-    return `\x1b[38;5;250m${spec.text}\x1b[0m`;
+    if (spec.style === 'hint') return `${hintCode}${spec.text}\x1b[0m`;
+    return `${metaCode}${spec.text}\x1b[0m`;
   });
 }

@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -29,6 +29,13 @@ export interface BrowserHistoryItem {
 const SENSITIVE_QUERY_KEYS = /token|key|secret|auth|session|sid|password|passwd|code|jwt|bearer|sig|signature/i;
 const CHROME_EPOCH_OFFSET_MS = 11_644_473_600_000;
 const SAFARI_EPOCH_OFFSET_MS = 978_307_200_000;
+const MAX_BOOKMARKS_FILE_BYTES = 16 * 1024 * 1024;
+
+function parseChromeBookmarkTimestampMs(raw: unknown): number {
+  const num = typeof raw === 'string' ? Number.parseInt(raw, 10) : typeof raw === 'number' ? raw : Number.NaN;
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.max(0, Math.floor(num / 1000) - CHROME_EPOCH_OFFSET_MS);
+}
 
 const CHROMIUM_CORE_TRANSITIONS: Readonly<Record<number, string>> = {
   0: 'link',
@@ -61,7 +68,7 @@ export function sanitizeBrowserHistoryUrl(rawUrl: string): { readonly url: strin
         parsed.searchParams.delete(key);
       }
     }
-    return { url: parsed.toString(), domain: parsed.hostname.toLowerCase() };
+    return { url: redactLocalText(parsed.toString()), domain: parsed.hostname.toLowerCase() };
   } catch {
     return null;
   }
@@ -155,11 +162,33 @@ export function discoverLocalBrowserProfiles(homeDir = homedir(), platform = pro
     scanChromiumDir(join(appSup, 'Arc', 'User Data'), 'Arc', out);
     scanFirefoxDir(join(appSup, 'Firefox', 'Profiles'), 'Firefox', out);
     const safariDb = join(homeDir, 'Library', 'Safari', 'History.db');
-    if (existsSync(safariDb)) {
-      out.push({ id: 'safari:default', browser: 'Safari', family: 'safari', profile: 'default', historyDbPath: safariDb });
+    const safariBookmarks = join(homeDir, 'Library', 'Safari', 'Bookmarks.plist');
+    if (existsSync(safariDb) || existsSync(safariBookmarks)) {
+      out.push({
+        id: 'safari:default',
+        browser: 'Safari',
+        family: 'safari',
+        profile: 'default',
+        ...(existsSync(safariDb) ? { historyDbPath: safariDb } : {}),
+        ...(existsSync(safariBookmarks) ? { bookmarksPath: safariBookmarks } : {}),
+      });
     }
+  } else if (platform === 'win32') {
+    const localAppData = join(homeDir, 'AppData', 'Local');
+    const roamingAppData = join(homeDir, 'AppData', 'Roaming');
+    scanChromiumDir(join(localAppData, 'Google', 'Chrome', 'User Data'), 'Chrome', out);
+    scanChromiumDir(join(localAppData, 'Chromium', 'User Data'), 'Chromium', out);
+    scanChromiumDir(join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'), 'Brave', out);
+    scanChromiumDir(join(localAppData, 'Microsoft', 'Edge', 'User Data'), 'Edge', out);
+    scanChromiumDir(join(localAppData, 'Vivaldi', 'User Data'), 'Vivaldi', out);
+    scanFirefoxDir(join(roamingAppData, 'Mozilla', 'Firefox', 'Profiles'), 'Firefox', out);
+    scanFirefoxDir(join(roamingAppData, 'zen', 'Profiles'), 'Zen', out);
   }
   return out;
+}
+
+function escapeSqlLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
 export function readLocalBrowserHistory(
@@ -169,6 +198,7 @@ export function readLocalBrowserHistory(
   const limit = Math.max(1, Math.min(options?.limit ?? 100, 500));
   const sinceMs = options?.sinceMs ?? 0;
   const domainFilter = options?.domain?.trim().toLowerCase();
+  const domainLikePattern = domainFilter ? `%${escapeSqlLikePattern(domainFilter)}%` : undefined;
   const out: BrowserHistoryItem[] = [];
 
   if (profile.historyDbPath && existsSync(profile.historyDbPath)) {
@@ -178,15 +208,27 @@ export function readLocalBrowserHistory(
           const hasVisits = Boolean(
             db.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type='table' AND name='visits'`).get(),
           );
+          const whereClauses: string[] = [];
+          const queryParams: Array<string | number> = [];
+          if (domainLikePattern) {
+            whereClauses.push("LOWER(u.url) LIKE ? ESCAPE '\\'");
+            queryParams.push(domainLikePattern);
+          }
+          if (sinceMs > 0) {
+            whereClauses.push('u.last_visit_time >= ?');
+            queryParams.push(Math.max(0, (Math.floor(sinceMs) + CHROME_EPOCH_OFFSET_MS) * 1000 - 1000));
+          }
+          const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+          queryParams.push(limit * 2);
           const rows = hasVisits
-            ? db.query<{ url: string; title: string | null; visit_count: number; last_visit_time: number; transition: number | null }, [number]>(
+            ? db.query<{ url: string; title: string | null; visit_count: number; last_visit_time: number; transition: number | null }, Array<string | number>>(
                 `SELECT u.url, u.title, u.visit_count, u.last_visit_time,
                         (SELECT v.transition FROM visits v WHERE v.url = u.id ORDER BY v.visit_time DESC LIMIT 1) AS transition
-                 FROM urls u ORDER BY u.last_visit_time DESC LIMIT ?`,
-              ).all(limit * 2)
-            : db.query<{ url: string; title: string | null; visit_count: number; last_visit_time: number }, [number]>(
-                'SELECT url, title, visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT ?',
-              ).all(limit * 2).map((r) => ({ ...r, transition: null as number | null }));
+                 FROM urls u ${whereSql} ORDER BY u.last_visit_time DESC LIMIT ?`,
+              ).all(...queryParams)
+            : db.query<{ url: string; title: string | null; visit_count: number; last_visit_time: number }, Array<string | number>>(
+                `SELECT u.url, u.title, u.visit_count, u.last_visit_time FROM urls u ${whereSql} ORDER BY u.last_visit_time DESC LIMIT ?`,
+              ).all(...queryParams).map((r) => ({ ...r, transition: null as number | null }));
           for (const r of rows) {
             const safe = sanitizeBrowserHistoryUrl(r.url);
             if (!safe) continue;
@@ -206,9 +248,20 @@ export function readLocalBrowserHistory(
             if (out.length >= limit) break;
           }
         } else if (profile.family === 'firefox') {
-          const rows = db.query<{ url: string; title: string | null; visit_count: number; last_visit_date: number | null }, [number]>(
-            'SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE last_visit_date IS NOT NULL ORDER BY last_visit_date DESC LIMIT ?',
-          ).all(limit * 2);
+          const placesWhere: string[] = ['last_visit_date IS NOT NULL'];
+          const placesParams: Array<string | number> = [];
+          if (domainLikePattern) {
+            placesWhere.push("LOWER(url) LIKE ? ESCAPE '\\'");
+            placesParams.push(domainLikePattern);
+          }
+          if (sinceMs > 0) {
+            placesWhere.push('last_visit_date >= ?');
+            placesParams.push(Math.floor(sinceMs) * 1000);
+          }
+          placesParams.push(limit * 2);
+          const rows = db.query<{ url: string; title: string | null; visit_count: number; last_visit_date: number | null }, Array<string | number>>(
+            `SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE ${placesWhere.join(' AND ')} ORDER BY last_visit_date DESC LIMIT ?`,
+          ).all(...placesParams);
           for (const r of rows) {
             const safe = sanitizeBrowserHistoryUrl(r.url);
             if (!safe) continue;
@@ -226,13 +279,69 @@ export function readLocalBrowserHistory(
             });
             if (out.length >= limit) break;
           }
+          // Also read Firefox bookmarks from moz_bookmarks if present
+          if ((options?.includeBookmarks ?? true) && out.length < limit) {
+            const hasBookmarks = Boolean(
+              db.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type='table' AND name='moz_bookmarks'`).get(),
+            );
+            if (hasBookmarks) {
+              const bWhere: string[] = ['b.type = 1'];
+              const bParams: Array<string | number> = [];
+              if (domainLikePattern) {
+                bWhere.push("LOWER(p.url) LIKE ? ESCAPE '\\'");
+                bParams.push(domainLikePattern);
+              }
+              if (sinceMs > 0) {
+                bWhere.push('b.dateAdded >= ?');
+                bParams.push(Math.floor(sinceMs) * 1000);
+              }
+              bParams.push(limit * 2);
+              const bRows = db.query<{ url: string; title: string | null; dateAdded: number | null }, Array<string | number>>(
+                `SELECT p.url AS url, COALESCE(b.title, p.title) AS title, b.dateAdded AS dateAdded
+                 FROM moz_bookmarks b
+                 JOIN moz_places p ON p.id = b.fk
+                 WHERE ${bWhere.join(' AND ')}
+                 ORDER BY b.dateAdded DESC LIMIT ?`,
+              ).all(...bParams);
+              for (const r of bRows) {
+                const safe = sanitizeBrowserHistoryUrl(r.url);
+                if (!safe) continue;
+                if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
+                const addedAt = Math.max(0, Math.floor((r.dateAdded ?? 0) / 1000));
+                if (sinceMs > 0 && addedAt < sinceMs) continue;
+                out.push({
+                  url: safe.url,
+                  domain: safe.domain,
+                  title: redactLocalText((r.title || safe.domain).trim()).slice(0, 200),
+                  visitCount: 1,
+                  lastVisitAt: addedAt,
+                  source: 'bookmark',
+                  browser: profile.browser,
+                });
+                if (out.length >= limit) break;
+              }
+            }
+          }
         } else if (profile.family === 'safari') {
-          const rows = db.query<{ url: string; title: string | null; visit_count: number; visit_time: number }, [number]>(
+          const safariWhere: string[] = [];
+          const safariParams: Array<string | number> = [];
+          if (domainLikePattern) {
+            safariWhere.push("LOWER(hi.url) LIKE ? ESCAPE '\\'");
+            safariParams.push(domainLikePattern);
+          }
+          if (sinceMs > 0) {
+            safariWhere.push('hv.visit_time >= ?');
+            safariParams.push((sinceMs - SAFARI_EPOCH_OFFSET_MS - 1) / 1000);
+          }
+          const safariWhereSql = safariWhere.length > 0 ? `WHERE ${safariWhere.join(' AND ')}` : '';
+          safariParams.push(limit * 2);
+          const rows = db.query<{ url: string; title: string | null; visit_count: number; visit_time: number }, Array<string | number>>(
             `SELECT hi.url AS url, hv.title AS title, hi.visit_count AS visit_count, hv.visit_time AS visit_time
              FROM history_items hi
              JOIN history_visits hv ON hv.history_item = hi.id
+             ${safariWhereSql}
              ORDER BY hv.visit_time DESC LIMIT ?`,
-          ).all(limit * 2);
+          ).all(...safariParams);
           for (const r of rows) {
             const safe = sanitizeBrowserHistoryUrl(r.url);
             if (!safe) continue;
@@ -259,32 +368,58 @@ export function readLocalBrowserHistory(
 
   if ((options?.includeBookmarks ?? true) && profile.bookmarksPath && existsSync(profile.bookmarksPath) && out.length < limit) {
     try {
-      const parsed = JSON.parse(readFileSync(profile.bookmarksPath, 'utf8')) as { roots?: Record<string, unknown> };
-      const walk = (node: unknown): void => {
-        if (!node || typeof node !== 'object' || out.length >= limit) return;
-        const rec = node as { type?: string; url?: string; name?: string; children?: unknown[] };
-        if (rec.type === 'url' && typeof rec.url === 'string') {
-          const safe = sanitizeBrowserHistoryUrl(rec.url);
-          if (safe && (!domainFilter || safe.domain === domainFilter || safe.domain.endsWith(`.${domainFilter}`))) {
+      const size = statSync(profile.bookmarksPath).size;
+      if (size <= MAX_BOOKMARKS_FILE_BYTES) {
+        if (profile.family === 'safari') {
+          // Support XML-format Safari Bookmarks.plist bounded read
+          const xml = readFileSync(profile.bookmarksPath, 'utf8');
+          const urlMatches = xml.matchAll(/<key>URLString<\/key>\s*<string>([^<]+)<\/string>/g);
+          for (const m of urlMatches) {
+            if (out.length >= limit) break;
+            const safe = sanitizeBrowserHistoryUrl(m[1] ?? '');
+            if (!safe) continue;
+            if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
             out.push({
               url: safe.url,
               domain: safe.domain,
-              title: redactLocalText((rec.name || safe.domain).trim()).slice(0, 200),
+              title: safe.domain,
               visitCount: 1,
-              lastVisitAt: Date.now(),
+              lastVisitAt: 0,
               source: 'bookmark',
               browser: profile.browser,
             });
           }
+        } else {
+          const parsed = JSON.parse(readFileSync(profile.bookmarksPath, 'utf8')) as { roots?: Record<string, unknown> };
+          const walk = (node: unknown): void => {
+            if (!node || typeof node !== 'object' || out.length >= limit) return;
+            const rec = node as { type?: string; url?: string; name?: string; date_added?: string | number; date_last_used?: string | number; children?: unknown[] };
+            if (rec.type === 'url' && typeof rec.url === 'string') {
+              const safe = sanitizeBrowserHistoryUrl(rec.url);
+              if (safe && (!domainFilter || safe.domain === domainFilter || safe.domain.endsWith(`.${domainFilter}`))) {
+                const lastVisitAt = parseChromeBookmarkTimestampMs(rec.date_last_used) || parseChromeBookmarkTimestampMs(rec.date_added);
+                if (sinceMs > 0 && lastVisitAt > 0 && lastVisitAt < sinceMs) return;
+                out.push({
+                  url: safe.url,
+                  domain: safe.domain,
+                  title: redactLocalText((rec.name || safe.domain).trim()).slice(0, 200),
+                  visitCount: 1,
+                  lastVisitAt,
+                  source: 'bookmark',
+                  browser: profile.browser,
+                });
+              }
+            }
+            if (Array.isArray(rec.children)) {
+              for (const child of rec.children) walk(child);
+            }
+          };
+          if (parsed.roots) {
+            for (const r of Object.values(parsed.roots)) walk(r);
+          }
         }
-        if (Array.isArray(rec.children)) {
-          for (const child of rec.children) walk(child);
-        }
-      };
-      if (parsed.roots) {
-        for (const r of Object.values(parsed.roots)) walk(r);
       }
-    } catch { /* ignore malformed bookmarks JSON */ }
+    } catch { /* ignore malformed bookmarks file */ }
   }
 
   return out.slice(0, limit);

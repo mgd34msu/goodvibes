@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
+import { redactLocalText } from '@goodvibes/redaction';
 import { detectCiPushInCommand, resolveGitPushTarget, type ResolvedGitPushTarget } from './auto-watch.ts';
 import { buildCiRepairPrompt, type CiRepairBrief } from './repair-prompt.ts';
 
@@ -69,9 +70,57 @@ export interface BeginContinuationResult {
   readonly repairPrompt?: string | undefined;
 }
 
-const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'startup_failure', 'action_required']);
+const PASSING_CONCLUSIONS = new Set(['success', 'skipped', 'neutral']);
+const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'startup_failure', 'action_required', 'stale']);
 const DEFAULT_MAX_REPAIRS = 3;
 const MAX_RETAINED_CONTINUATIONS = 500;
+
+function isFailingCheck(c: GitHubCheckRun): boolean {
+  if (c.conclusion === null) return false;
+  if (c.status === 'completed') {
+    return !PASSING_CONCLUSIONS.has(c.conclusion);
+  }
+  return FAILING_CONCLUSIONS.has(c.conclusion);
+}
+
+function safeParseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function validateRepoSlug(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || !/^[a-zA-Z0-9._-]+$/.test(trimmed) || trimmed === '.' || trimmed === '..') {
+    throw new Error(`Invalid GitHub ${label}: "${value}"`);
+  }
+  return trimmed;
+}
+
+function validateWatchRef(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith('-') || trimmed.includes('..') || !/^[a-zA-Z0-9._/@+-]+$/.test(trimmed)) {
+    throw new Error(`Invalid git ref: "${value}"`);
+  }
+  return trimmed;
+}
+
+export function formatFailingCheckSummary(checks: readonly GitHubCheckRun[]): string {
+  const failing = checks.filter(isFailingCheck);
+  if (failing.length === 0) return '';
+  return failing
+    .map((c) => {
+      const safeName = redactLocalText(c.name);
+      const safeUrl = c.detailsUrl ? redactLocalText(c.detailsUrl) : '';
+      const urlPart = safeUrl ? ` (${safeUrl})` : '';
+      return `${safeName}: ${c.conclusion ?? c.status}${urlPart}`;
+    })
+    .join('\n');
+}
 
 interface TargetDbRow {
   readonly id: string;
@@ -109,6 +158,8 @@ interface ContinuationDbRow {
 export class CiWatchService {
   private readonly targets = new Map<string, CiWatchTarget>();
   private readonly continuations = new Map<string, CiContinuationRecord>();
+  private disposed = false;
+  private stateGeneration = 0;
 
   constructor(
     private readonly github = new GitHubForgeService(),
@@ -176,7 +227,7 @@ export class CiWatchService {
   }
 
   private loadFromDb(db: Database): void {
-    const rows = db.query<TargetDbRow, []>('SELECT * FROM mod_ci_watch_targets ORDER BY updated_at DESC').all();
+    const rows = db.query<TargetDbRow, []>('SELECT * FROM mod_ci_watch_targets ORDER BY updated_at DESC, rowid DESC').all();
     for (const r of rows) {
       this.targets.set(r.id, {
         id: r.id,
@@ -184,7 +235,7 @@ export class CiWatchService {
         repo: r.repo,
         ref: r.ref,
         lastStatus: r.last_status as CiWatchTarget['lastStatus'],
-        failingChecks: JSON.parse(r.failing_checks_json || '[]') as string[],
+        failingChecks: safeParseStringArray(r.failing_checks_json),
         ...(r.contract_id !== null ? { contractId: r.contract_id } : {}),
         ...(r.pr_number !== null ? { prNumber: r.pr_number } : {}),
         autoRetire: r.auto_retire !== 0,
@@ -196,10 +247,18 @@ export class CiWatchService {
       });
     }
     const cRows = db.query<ContinuationDbRow, []>(
-      'SELECT * FROM mod_ci_continuations ORDER BY created_at DESC LIMIT 500',
+      'SELECT * FROM mod_ci_continuations ORDER BY created_at DESC, rowid DESC LIMIT 500',
     ).all();
-    for (const c of cRows) {
-      this.continuations.set(c.id, this.mapContinuationRow(c));
+    const now = Date.now();
+    for (const c of cRows.reverse()) {
+      const mapped = this.mapContinuationRow(c);
+      if (mapped.status === 'running') {
+        const recovered: CiContinuationRecord = { ...mapped, status: 'failed', updatedAt: now };
+        this.continuations.set(recovered.id, recovered);
+        this.persistContinuation(recovered);
+      } else {
+        this.continuations.set(mapped.id, mapped);
+      }
     }
   }
 
@@ -210,7 +269,7 @@ export class CiWatchService {
       ...(c.contract_id !== null ? { contractId: c.contract_id } : {}),
       repo: c.repo,
       ref: c.ref,
-      failingChecks: JSON.parse(c.failing_checks_json || '[]') as string[],
+      failingChecks: safeParseStringArray(c.failing_checks_json),
       ...(c.session_id !== null ? { sessionId: c.session_id } : {}),
       attemptNumber: c.attempt_number,
       maxAttempts: c.max_attempts,
@@ -232,7 +291,7 @@ export class CiWatchService {
       target.repo,
       target.ref,
       target.lastStatus,
-      JSON.stringify(target.failingChecks),
+      JSON.stringify(target.failingChecks.map((name) => redactLocalText(name))),
       target.contractId ?? null,
       target.prNumber ?? null,
       target.autoRetire ? 1 : 0,
@@ -246,16 +305,21 @@ export class CiWatchService {
 
   private persistContinuation(rec: CiContinuationRecord): void {
     this.db?.query(`
-      INSERT OR REPLACE INTO mod_ci_continuations
+      INSERT INTO mod_ci_continuations
       (id, watch_id, contract_id, repo, ref, failing_checks_json, session_id, attempt_number, max_attempts, policy_revision, status, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        session_id = excluded.session_id,
+        updated_at = excluded.updated_at,
+        failing_checks_json = excluded.failing_checks_json
     `).run(
       rec.id,
       rec.watchId,
       rec.contractId ?? null,
       rec.repo,
       rec.ref,
-      JSON.stringify(rec.failingChecks),
+      JSON.stringify(rec.failingChecks.map((name) => redactLocalText(name))),
       rec.sessionId ?? null,
       rec.attemptNumber,
       rec.maxAttempts,
@@ -266,7 +330,7 @@ export class CiWatchService {
     );
     this.db?.query(`
       DELETE FROM mod_ci_continuations
-      WHERE id NOT IN (SELECT id FROM mod_ci_continuations ORDER BY created_at DESC LIMIT ?)
+      WHERE id NOT IN (SELECT id FROM mod_ci_continuations ORDER BY created_at DESC, rowid DESC LIMIT ?)
     `).run(MAX_RETAINED_CONTINUATIONS);
     while (this.continuations.size > MAX_RETAINED_CONTINUATIONS) {
       const oldest = this.continuations.keys().next().value;
@@ -276,12 +340,18 @@ export class CiWatchService {
   }
 
   add(owner: string, repo: string, ref: string, opts?: AddCiWatchOptions): CiWatchTarget {
+    if (this.disposed) {
+      throw new Error('CiWatchService is disposed');
+    }
+    const safeOwner = validateRepoSlug(owner, 'owner');
+    const safeRepo = validateRepoSlug(repo, 'repo');
+    const safeRef = validateWatchRef(ref);
     const id = `ci_${randomUUID().slice(0, 10)}`;
     const target: CiWatchTarget = {
       id,
-      owner,
-      repo,
-      ref,
+      owner: safeOwner,
+      repo: safeRepo,
+      ref: safeRef,
       lastStatus: 'pending',
       failingChecks: [],
       ...(opts?.contractId ? { contractId: opts.contractId } : {}),
@@ -308,13 +378,20 @@ export class CiWatchService {
       readonly resolveTarget?: ((cwd: string, detected: NonNullable<ReturnType<typeof detectCiPushInCommand>>) => Promise<ResolvedGitPushTarget | null>) | undefined;
     },
   ): Promise<{ readonly minted: boolean; readonly target?: CiWatchTarget | undefined; readonly reason?: string | undefined }> {
+    if (this.disposed) {
+      return { minted: false, reason: 'CiWatchService is disposed' };
+    }
     const detected = detectCiPushInCommand(command);
     if (!detected) {
       return { minted: false, reason: 'Command is not a push or PR creation' };
     }
+    const gen = this.stateGeneration;
     const resolved = opts?.resolveTarget
       ? await opts.resolveTarget(cwd, detected)
       : await resolveGitPushTarget(cwd, detected);
+    if (this.disposed || gen !== this.stateGeneration) {
+      return { minted: false, reason: 'CiWatchService disposed or cleared during push resolution' };
+    }
     if (!resolved) {
       return { minted: false, reason: 'Could not resolve GitHub origin remote or branch for push' };
     }
@@ -353,6 +430,7 @@ export class CiWatchService {
   }
 
   remove(id: string): boolean {
+    if (this.disposed) return false;
     const delMem = this.targets.delete(id);
     for (const [cid, cont] of [...this.continuations.entries()]) {
       if (cont.watchId === id) this.continuations.delete(cid);
@@ -363,11 +441,20 @@ export class CiWatchService {
   }
 
   clear(): void {
+    this.stateGeneration += 1;
     this.targets.clear();
     this.continuations.clear();
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.clear();
+  }
+
   beginContinuation(input: BeginContinuationInput): BeginContinuationResult {
+    if (this.disposed) {
+      return { allowed: false, reason: 'CiWatchService is disposed' };
+    }
     const target = this.targets.get(input.watchId);
     if (!target) {
       return { allowed: false, reason: `Unknown CI watch target: ${input.watchId}` };
@@ -387,6 +474,15 @@ export class CiWatchService {
         reason: `Max CI repair attempts reached (${target.repairAttempts}/${target.maxRepairs}) for ${target.owner}/${target.repo}@${target.ref}`,
       };
     }
+    const active = [...this.continuations.values()].find(
+      (c) => c.watchId === target.id && c.status === 'running',
+    );
+    if (active) {
+      return {
+        allowed: false,
+        reason: `A CI repair continuation (${active.id}) is already running for watch ${target.id}`,
+      };
+    }
 
     const attemptNumber = target.repairAttempts + 1;
     const now = Date.now();
@@ -398,13 +494,14 @@ export class CiWatchService {
     this.targets.set(target.id, updatedTarget);
     this.persist(updatedTarget);
 
+    const redactedFailingChecks = input.failingChecks.map((name) => redactLocalText(name));
     const cont: CiContinuationRecord = {
       id: `cicont_${randomUUID().slice(0, 10)}`,
       watchId: target.id,
       ...(target.contractId ? { contractId: target.contractId } : {}),
       repo: `${target.owner}/${target.repo}`,
       ref: target.ref,
-      failingChecks: [...input.failingChecks],
+      failingChecks: redactedFailingChecks,
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       attemptNumber,
       maxAttempts: target.maxRepairs,
@@ -420,7 +517,7 @@ export class CiWatchService {
       repo: `${target.owner}/${target.repo}`,
       ref: target.ref,
       ...(target.prNumber !== undefined ? { prNumber: target.prNumber } : {}),
-      failingJobs: input.failingChecks,
+      failingJobs: redactedFailingChecks,
       logs: input.logs ?? '',
       ...(input.contractGoal ? { contractGoal: input.contractGoal } : {}),
       ...(input.acceptanceCriteria ? { acceptanceCriteria: input.acceptanceCriteria } : {}),
@@ -435,8 +532,9 @@ export class CiWatchService {
   }
 
   completeContinuation(id: string, status: CiContinuationStatus, sessionId?: string): CiContinuationRecord | undefined {
+    if (this.disposed) return undefined;
     const existing = this.continuations.get(id);
-    if (!existing) return undefined;
+    if (!existing || existing.status !== 'running') return undefined;
     const updated: CiContinuationRecord = {
       ...existing,
       status,
@@ -448,12 +546,25 @@ export class CiWatchService {
     return updated;
   }
 
+  completeContinuationBySession(
+    sessionId: string,
+    status: Exclude<CiContinuationStatus, 'running'>,
+  ): CiContinuationRecord | undefined {
+    for (const cont of this.continuations.values()) {
+      if (cont.sessionId === sessionId && cont.status === 'running') {
+        return this.completeContinuation(cont.id, status, sessionId);
+      }
+    }
+    return undefined;
+  }
+
   revokeContinuation(id: string): boolean {
     const updated = this.completeContinuation(id, 'revoked');
     return updated !== undefined;
   }
 
   revokeContinuationsForPolicyChange(watchId: string, newPolicyRevision: string): number {
+    if (this.disposed) return 0;
     const target = this.targets.get(watchId);
     const now = Date.now();
     if (target) {
@@ -473,28 +584,41 @@ export class CiWatchService {
 
   listContinuations(watchId?: string, limit = 50): CiContinuationRecord[] {
     const items = [...this.continuations.values()]
+      .reverse()
       .filter((c) => !watchId || c.watchId === watchId)
       .sort((a, b) => b.createdAt - a.createdAt);
     return items.slice(0, Math.max(1, Math.min(limit, 500)));
   }
 
   async check(id: string): Promise<{ target: CiWatchTarget; checks: GitHubCheckRun[] }> {
+    if (this.disposed) throw new Error('CiWatchService is disposed');
     const existing = this.targets.get(id);
     if (!existing) throw new Error(`Unknown CI watch target: ${id}`);
+    const gen = this.stateGeneration;
     const checks = await this.github.getChecks(existing.owner, existing.repo, existing.ref);
+    if (this.disposed || gen !== this.stateGeneration) {
+      throw new Error('CiWatchService disposed or cleared during check');
+    }
+    const latest = this.targets.get(id);
+    if (!latest) throw new Error(`Unknown CI watch target: ${id}`);
+    if (latest.retiredAt !== undefined) {
+      return { target: latest, checks };
+    }
     const failing = checks
-      .filter((c) => c.conclusion !== null && FAILING_CONCLUSIONS.has(c.conclusion))
-      .map((c) => c.name);
-    const allCompleted = checks.length > 0 && checks.every((c) => c.status === 'completed');
+      .filter(isFailingCheck)
+      .map((c) => redactLocalText(c.name));
+    const allPassing = checks.length > 0 && checks.every(
+      (c) => c.status === 'completed' && c.conclusion !== null && PASSING_CONCLUSIONS.has(c.conclusion),
+    );
     const lastStatus: CiWatchTarget['lastStatus'] = failing.length > 0
       ? 'failing'
-      : allCompleted
+      : allPassing
         ? 'passing'
         : 'pending';
     const now = Date.now();
-    const shouldRetire = lastStatus === 'passing' && existing.autoRetire;
+    const shouldRetire = lastStatus === 'passing' && latest.autoRetire;
     const updated: CiWatchTarget = {
-      ...existing,
+      ...latest,
       lastStatus,
       failingChecks: failing,
       ...(shouldRetire ? { retiredAt: now } : {}),
@@ -518,7 +642,7 @@ export class CiWatchService {
 export function createCiWatchModule(
   serviceOrFactory: CiWatchService | (() => CiWatchService) = () => new CiWatchService(),
   options?: {
-    readonly onFailure?: ((target: CiWatchTarget) => Promise<void> | void) | undefined;
+    readonly onFailure?: ((target: CiWatchTarget, checks?: readonly GitHubCheckRun[]) => Promise<void> | void) | undefined;
     readonly pollIntervalMs?: number | undefined;
     readonly onReady?: ((svc: CiWatchService | null) => void) | undefined;
   },
@@ -530,6 +654,8 @@ export function createCiWatchModule(
   };
   let poller: ReturnType<typeof setInterval> | null = null;
   const inFlightChecks = new Set<string>();
+  let disposed = false;
+  let generation = 0;
   return defineModule({
     manifest: {
       id: 'mod-ci-watch',
@@ -548,21 +674,33 @@ export function createCiWatchModule(
       ],
     },
     setup(ctx) {
+      disposed = false;
+      generation += 1;
+      const gen = generation;
+      inFlightChecks.clear();
       const svc = getService();
+      const assertActive = (): CiWatchService => {
+        if (disposed || gen !== generation) {
+          throw new Error('CI watch module disposed');
+        }
+        return svc;
+      };
       options?.onReady?.(svc);
       if (poller) { clearInterval(poller); poller = null; }
       if (options?.onFailure && options.pollIntervalMs && options.pollIntervalMs >= 10_000) {
         poller = setInterval(() => {
+          if (disposed || gen !== generation) return;
           for (const t of svc.list(false)) {
             if (inFlightChecks.has(t.id)) continue;
             inFlightChecks.add(t.id);
             const prevStatus = t.lastStatus;
-            void svc.check(t.id).then(({ target }) => {
-              if (target.lastStatus === 'failing' && prevStatus !== 'failing') {
-                void Promise.resolve(options.onFailure!(target)).catch(() => {});
+            void svc.check(t.id).then(({ target, checks }) => {
+              if (disposed || gen !== generation) return;
+              if (target.retiredAt === undefined && target.lastStatus === 'failing' && prevStatus !== 'failing') {
+                void Promise.resolve(options.onFailure!(target, checks)).catch(() => {});
               }
             }).catch(() => {}).finally(() => {
-              inFlightChecks.delete(t.id);
+              if (gen === generation) inFlightChecks.delete(t.id);
             });
           }
         }, options.pollIntervalMs);
@@ -582,32 +720,32 @@ export function createCiWatchModule(
           policyRevision: z.string().min(1).optional(),
           maxRepairs: z.number().int().min(0).max(20).optional(),
         }),
-        handler: async (p) => svc.add(p.owner, p.repo, p.ref, p),
+        handler: async (p) => assertActive().add(p.owner, p.repo, p.ref, p),
       });
       ctx.registerRpc({
         method: 'ci.watch.list',
         riskClass: 'read',
         description: 'List CI watch targets',
         inputSchema: z.object({ includeRetired: z.boolean().optional() }).optional(),
-        handler: async (p) => ({ targets: svc.list(p?.includeRetired ?? false) }),
+        handler: async (p) => ({ targets: assertActive().list(p?.includeRetired ?? false) }),
       });
       ctx.registerRpc({
         method: 'ci.watch.check',
         riskClass: 'network',
         description: 'Fetch latest CI check runs for a watched ref',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => svc.check(p.id),
+        handler: async (p) => assertActive().check(p.id),
       });
       ctx.registerRpc({
         method: 'ci.watch.remove',
         riskClass: 'write',
         description: 'Stop watching a CI ref',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ removed: svc.remove(p.id) }),
+        handler: async (p) => ({ removed: assertActive().remove(p.id) }),
       });
       ctx.registerRpc({
         method: 'ci.watch.autoMint',
-        riskClass: 'write',
+        riskClass: 'exec',
         description: 'Detect a git push or PR creation command and mint a CI watch automatically',
         inputSchema: z.object({
           command: z.string().min(1),
@@ -615,7 +753,7 @@ export function createCiWatchModule(
           contractId: z.string().min(1).optional(),
           maxRepairs: z.number().int().min(0).max(20).optional(),
         }),
-        handler: async (p) => svc.autoMintFromCommand(p.command, p.cwd, p),
+        handler: async (p) => assertActive().autoMintFromCommand(p.command, p.cwd, p),
       });
       ctx.registerRpc({
         method: 'ci.watch.continuations',
@@ -625,7 +763,7 @@ export function createCiWatchModule(
           watchId: z.string().min(1).optional(),
           limit: z.number().int().min(1).max(500).optional(),
         }).optional(),
-        handler: async (p) => ({ continuations: svc.listContinuations(p?.watchId, p?.limit) }),
+        handler: async (p) => ({ continuations: assertActive().listContinuations(p?.watchId, p?.limit) }),
       });
       ctx.registerRpc({
         method: 'ci.watch.revokeContinuation',
@@ -637,20 +775,24 @@ export function createCiWatchModule(
           newPolicyRevision: z.string().min(1).optional(),
         }),
         handler: async (p) => {
+          const active = assertActive();
           if (p.watchId && p.newPolicyRevision) {
-            return { revokedCount: svc.revokeContinuationsForPolicyChange(p.watchId, p.newPolicyRevision) };
+            return { revokedCount: active.revokeContinuationsForPolicyChange(p.watchId, p.newPolicyRevision) };
           }
           if (p.id) {
-            return { revoked: svc.revokeContinuation(p.id) };
+            return { revoked: active.revokeContinuation(p.id) };
           }
           throw new Error('Provide either continuation id or watchId + newPolicyRevision');
         },
       });
     },
     dispose() {
+      disposed = true;
+      generation += 1;
       if (poller) { clearInterval(poller); poller = null; }
+      inFlightChecks.clear();
       options?.onReady?.(null);
-      service?.clear();
+      service?.dispose();
       if (typeof serviceOrFactory === 'function') service = null;
     },
   });

@@ -49,21 +49,44 @@ export class HarnessProviderService {
     return this.generations.get(this.cacheKey(driverId, profileId)) ?? 0;
   }
 
-  /** Bump generation and evict cached usage/models on auth state transitions (login/logout/account switch). */
+  /** Bump generation and evict cached usage/models AND in-flight probes on auth state transitions. */
   invalidate(driverId: DriverId, profileId?: string): number {
     const key = this.cacheKey(driverId, profileId);
     const nextGen = (this.generations.get(key) ?? 0) + 1;
     this.generations.set(key, nextGen);
     this.usageCache.delete(key);
     this.modelsCache.delete(key);
+    this.inflightUsage.delete(key);
+    this.inflightModels.delete(key);
     return nextGen;
   }
 
-  /** Ingest a streamed/partial usage update from an active harness turn into cache. */
+  /** Ingest a streamed/partial usage update from an active harness turn into cache without clobbering full snapshots. */
   ingestLiveUsage(driverId: DriverId, usage: DriverUsageLimits, profileId?: string): void {
     if (!usage.available) return;
     const key = this.cacheKey(driverId, profileId);
     const gen = this.generations.get(key) ?? 0;
+    const existing = this.usageCache.get(key);
+    if (existing && existing.generation === gen && usage.partial && !existing.usage.partial) {
+      const mergedByKey = new Map<string, (typeof usage.windows)[number]>();
+      for (const w of existing.usage.windows) {
+        mergedByKey.set(w.label.toLowerCase(), w);
+      }
+      for (const w of usage.windows) {
+        mergedByKey.set(w.label.toLowerCase(), w);
+      }
+      this.usageCache.set(key, {
+        usage: {
+          ...existing.usage,
+          windows: [...mergedByKey.values()],
+          summary: usage.summary || existing.usage.summary,
+          partial: false,
+        },
+        cachedAt: this.now(),
+        generation: gen,
+      });
+      return;
+    }
     this.usageCache.set(key, {
       usage,
       cachedAt: this.now(),
@@ -98,8 +121,10 @@ export class HarnessProviderService {
       return cached.usage;
     }
 
-    const existing = this.inflightUsage.get(key);
-    if (existing) return existing;
+    if (!options?.forceRefresh) {
+      const existing = this.inflightUsage.get(key);
+      if (existing) return existing;
+    }
 
     const startGen = this.generations.get(key) ?? 0;
     const promise = (async (): Promise<DriverUsageLimits> => {
@@ -157,8 +182,10 @@ export class HarnessProviderService {
       return cached.models;
     }
 
-    const existing = this.inflightModels.get(key);
-    if (existing) return existing;
+    if (!options?.forceRefresh) {
+      const existing = this.inflightModels.get(key);
+      if (existing) return existing;
+    }
 
     const startGen = this.generations.get(key) ?? 0;
     const promise = (async (): Promise<readonly DriverModelInfo[]> => {

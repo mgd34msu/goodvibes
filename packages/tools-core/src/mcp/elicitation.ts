@@ -1,3 +1,4 @@
+import { isIPv6 } from 'node:net';
 import type { PermissionMode } from '@goodvibes/contracts';
 
 /**
@@ -37,6 +38,7 @@ const ALLOWED_FIELD_KEYS = new Set([
   'maximum',
   'exclusiveMinimum',
   'exclusiveMaximum',
+  'multipleOf',
   'minItems',
   'maxItems',
   'uniqueItems',
@@ -45,15 +47,28 @@ const ALLOWED_FIELD_KEYS = new Set([
 ]);
 const ALLOWED_FIELD_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'array']);
 const ALLOWED_FORMATS = new Set(['email', 'uri', 'uuid', 'date-time', 'date', 'ipv4', 'ipv6']);
+const ALLOWED_ONEOF_ENTRY_KEYS = new Set(['const', 'title', 'description']);
+const STRING_ONLY_KEYS = ['minLength', 'maxLength', 'format'] as const;
+const NUMERIC_ONLY_KEYS = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as const;
+const ARRAY_ONLY_KEYS = ['minItems', 'maxItems', 'uniqueItems', 'items'] as const;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isRealCalendarDate(yearStr: string, monthStr: string, dayStr: string): boolean {
+  const year = Number.parseInt(yearStr, 10);
+  const month = Number.parseInt(monthStr, 10);
+  const day = Number.parseInt(dayStr, 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
 }
 
 function matchesFormat(val: string, format: string): boolean {
@@ -62,10 +77,14 @@ function matchesFormat(val: string, format: string): boolean {
       return EMAIL_RE.test(val);
     case 'uuid':
       return UUID_RE.test(val);
-    case 'date':
-      return DATE_RE.test(val);
-    case 'date-time':
-      return DATETIME_RE.test(val) && !Number.isNaN(Date.parse(val));
+    case 'date': {
+      const m = DATE_RE.exec(val);
+      return Boolean(m && isRealCalendarDate(m[1]!, m[2]!, m[3]!));
+    }
+    case 'date-time': {
+      const m = DATETIME_RE.exec(val);
+      return Boolean(m && isRealCalendarDate(m[1]!, m[2]!, m[3]!) && !Number.isNaN(Date.parse(val)));
+    }
     case 'uri':
       try {
         new URL(val);
@@ -76,10 +95,145 @@ function matchesFormat(val: string, format: string): boolean {
     case 'ipv4':
       return IPV4_RE.test(val);
     case 'ipv6':
-      return val.includes(':') && /^[0-9a-fA-F:.]+$/.test(val);
+      return isIPv6(val);
     default:
       return false;
   }
+}
+
+function validateFieldSchemaDefinition(key: string, schema: unknown, depth = 0): string | undefined {
+  if (depth > 8) return `Field "${key}" schema exceeds maximum nesting depth.`;
+  if (!isPlainObject(schema)) {
+    return `Field "${key}" schema must be a JSON object.`;
+  }
+  for (const sk of Object.keys(schema)) {
+    if (!ALLOWED_FIELD_KEYS.has(sk)) {
+      return `Field "${key}" uses disallowed schema keyword "${sk}".`;
+    }
+  }
+  const hasType = Object.hasOwn(schema, 'type');
+  const hasConstraintOnly = Object.hasOwn(schema, 'const') || Object.hasOwn(schema, 'enum') || Object.hasOwn(schema, 'oneOf');
+  const fieldType = typeof schema['type'] === 'string' ? schema['type'] : '';
+  if (hasType) {
+    if (!ALLOWED_FIELD_TYPES.has(fieldType)) {
+      return `Field "${key}" has unsupported schema type "${fieldType}".`;
+    }
+  } else if (!hasConstraintOnly) {
+    return `Field "${key}" must specify a supported type or enum/const/oneOf constraint.`;
+  }
+  if (Object.hasOwn(schema, 'enum') && (!Array.isArray(schema['enum']) || schema['enum'].length === 0)) {
+    return `Field "${key}" has malformed enum schema.`;
+  }
+  if (Object.hasOwn(schema, 'oneOf')) {
+    if (!Array.isArray(schema['oneOf']) || schema['oneOf'].length === 0) {
+      return `Field "${key}" has malformed oneOf schema.`;
+    }
+    for (const entry of schema['oneOf']) {
+      if (!isPlainObject(entry) || !Object.hasOwn(entry, 'const')) {
+        return `Field "${key}" oneOf must consist exclusively of const entries.`;
+      }
+      for (const ek of Object.keys(entry)) {
+        if (!ALLOWED_ONEOF_ENTRY_KEYS.has(ek)) {
+          return `Field "${key}" oneOf entry uses disallowed keyword "${ek}".`;
+        }
+      }
+    }
+  }
+  for (const sk of STRING_ONLY_KEYS) {
+    if (Object.hasOwn(schema, sk) && fieldType !== 'string') {
+      return `Field "${key}" uses string-only constraint "${sk}" without type="string".`;
+    }
+  }
+  for (const nk of NUMERIC_ONLY_KEYS) {
+    if (Object.hasOwn(schema, nk) && fieldType !== 'number' && fieldType !== 'integer') {
+      return `Field "${key}" uses numeric-only constraint "${nk}" without numeric type.`;
+    }
+  }
+  for (const ak of ARRAY_ONLY_KEYS) {
+    if (Object.hasOwn(schema, ak) && fieldType !== 'array') {
+      return `Field "${key}" uses array-only constraint "${ak}" without type="array".`;
+    }
+  }
+  for (const intKey of ['minLength', 'maxLength', 'minItems', 'maxItems'] as const) {
+    if (Object.hasOwn(schema, intKey)) {
+      const v = schema[intKey];
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+        return `Field "${key}" ${intKey} must be a non-negative integer.`;
+      }
+    }
+  }
+  for (const numKey of ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum'] as const) {
+    if (Object.hasOwn(schema, numKey)) {
+      const v = schema[numKey];
+      if (typeof v !== 'number' || !Number.isFinite(v)) {
+        return `Field "${key}" ${numKey} must be a finite number.`;
+      }
+    }
+  }
+  if (Object.hasOwn(schema, 'uniqueItems') && typeof schema['uniqueItems'] !== 'boolean') {
+    return `Field "${key}" uniqueItems must be a boolean.`;
+  }
+  if (Object.hasOwn(schema, 'format')) {
+    if (typeof schema['format'] !== 'string' || !ALLOWED_FORMATS.has(schema['format'])) {
+      return `Field "${key}" uses unsupported format "${String(schema['format'])}".`;
+    }
+  }
+  if (Object.hasOwn(schema, 'multipleOf')) {
+    const m = schema['multipleOf'];
+    if (typeof m !== 'number' || !Number.isFinite(m) || m <= 0) {
+      return `Field "${key}" multipleOf must be a positive finite number.`;
+    }
+  }
+  if (fieldType === 'array') {
+    if (!isPlainObject(schema['items'])) {
+      return `Field "${key}" array schema must define an object items schema.`;
+    }
+    const itemsErr = validateFieldSchemaDefinition(`${key}[]`, schema['items'], depth + 1);
+    if (itemsErr) return itemsErr;
+  }
+  return undefined;
+}
+
+function validateRequestedSchemaStructure(requestedSchema: Record<string, unknown>): string | undefined {
+  if (requestedSchema['type'] !== 'object') {
+    return 'elicitation/create requestedSchema must have type="object".';
+  }
+  if (Object.hasOwn(requestedSchema, 'additionalProperties') && typeof requestedSchema['additionalProperties'] !== 'boolean') {
+    return 'elicitation/create requestedSchema "additionalProperties" must be a boolean.';
+  }
+  for (const key of Object.keys(requestedSchema)) {
+    if (!ALLOWED_ROOT_KEYS.has(key)) {
+      return `Disallowed root keyword "${key}" in elicitation requestedSchema.`;
+    }
+  }
+  const props = requestedSchema['properties'];
+  if (!isPlainObject(props)) {
+    return 'elicitation/create requestedSchema must be an object schema with properties.';
+  }
+  if (Object.hasOwn(requestedSchema, 'required')) {
+    const req = requestedSchema['required'];
+    if (!Array.isArray(req)) {
+      return 'elicitation/create requestedSchema "required" must be an array of property names.';
+    }
+    const seenRequired = new Set<string>();
+    for (const item of req) {
+      if (typeof item !== 'string' || item.length === 0) {
+        return 'elicitation/create requestedSchema "required" must contain only non-empty strings.';
+      }
+      if (seenRequired.has(item)) {
+        return `Duplicate entry "${item}" in elicitation requestedSchema "required".`;
+      }
+      if (!Object.hasOwn(props, item)) {
+        return `Required field "${item}" is not defined in elicitation requestedSchema "properties".`;
+      }
+      seenRequired.add(item);
+    }
+  }
+  for (const [fieldKey, fieldSchema] of Object.entries(props)) {
+    const err = validateFieldSchemaDefinition(fieldKey, fieldSchema);
+    if (err) return err;
+  }
+  return undefined;
 }
 
 export function parseElicitationParams(
@@ -98,10 +252,9 @@ export function parseElicitationParams(
   if (!isPlainObject(requestedSchema) || requestedSchema['type'] !== 'object' || !isPlainObject(requestedSchema['properties'])) {
     return { ok: false, error: 'elicitation/create requestedSchema must be an object schema with properties.' };
   }
-  for (const key of Object.keys(requestedSchema)) {
-    if (!ALLOWED_ROOT_KEYS.has(key)) {
-      return { ok: false, error: `Disallowed root keyword "${key}" in elicitation requestedSchema.` };
-    }
+  const schemaErr = validateRequestedSchemaStructure(requestedSchema);
+  if (schemaErr) {
+    return { ok: false, error: schemaErr };
   }
   return {
     ok: true,
@@ -109,35 +262,36 @@ export function parseElicitationParams(
   };
 }
 
+function isMultipleOf(value: number, divisor: number): boolean {
+  const ratio = value / divisor;
+  return Number.isFinite(ratio) && Math.abs(ratio - Math.round(ratio)) <= 1e-9;
+}
+
 function validateFieldValue(key: string, val: unknown, schema: Record<string, unknown>): string | undefined {
-  for (const sk of Object.keys(schema)) {
-    if (!ALLOWED_FIELD_KEYS.has(sk)) {
-      return `Field "${key}" uses disallowed schema keyword "${sk}".`;
-    }
-  }
-  const fieldType = typeof schema['type'] === 'string' ? schema['type'] : '';
-  if (!ALLOWED_FIELD_TYPES.has(fieldType)) {
-    return `Field "${key}" has unsupported schema type "${fieldType}".`;
-  }
-  if ('const' in schema && val !== schema['const']) {
+  const defErr = validateFieldSchemaDefinition(key, schema);
+  if (defErr) return defErr;
+
+  if (Object.hasOwn(schema, 'const') && val !== schema['const']) {
     return `Field "${key}" must equal const value.`;
   }
   if (Array.isArray(schema['enum']) && !schema['enum'].includes(val)) {
     return `Field "${key}" is not in allowed enum values.`;
   }
-  if ('oneOf' in schema) {
-    if (!Array.isArray(schema['oneOf']) || schema['oneOf'].length === 0) {
-      return `Field "${key}" has malformed oneOf schema.`;
+  if (Object.hasOwn(schema, 'oneOf') && Array.isArray(schema['oneOf'])) {
+    let matchCount = 0;
+    for (const entry of schema['oneOf']) {
+      if ((entry as Record<string, unknown>)['const'] === val) {
+        matchCount += 1;
+      }
     }
-    const allowedConsts = schema['oneOf']
-      .filter((entry): entry is Record<string, unknown> => isPlainObject(entry) && 'const' in entry)
-      .map((entry) => entry['const']);
-    if (allowedConsts.length !== schema['oneOf'].length) {
-      return `Field "${key}" oneOf must consist exclusively of const entries.`;
+    if (matchCount !== 1) {
+      return `Field "${key}" must match exactly one oneOf const option (matched ${matchCount}).`;
     }
-    if (!allowedConsts.includes(val)) {
-      return `Field "${key}" does not match any oneOf const option.`;
-    }
+  }
+
+  const fieldType = typeof schema['type'] === 'string' ? schema['type'] : '';
+  if (!fieldType) {
+    return undefined;
   }
 
   if (fieldType === 'string') {
@@ -164,6 +318,9 @@ function validateFieldValue(key: string, val: unknown, schema: Record<string, un
     if (typeof schema['maximum'] === 'number' && val > schema['maximum']) return `Field "${key}" above maximum.`;
     if (typeof schema['exclusiveMinimum'] === 'number' && val <= schema['exclusiveMinimum']) return `Field "${key}" below exclusiveMinimum.`;
     if (typeof schema['exclusiveMaximum'] === 'number' && val >= schema['exclusiveMaximum']) return `Field "${key}" above exclusiveMaximum.`;
+    if (typeof schema['multipleOf'] === 'number' && !isMultipleOf(val, schema['multipleOf'])) {
+      return `Field "${key}" is not a multiple of ${schema['multipleOf']}.`;
+    }
     return undefined;
   }
 
@@ -202,6 +359,10 @@ export function validateElicitationContent(
   if (!isPlainObject(content)) {
     return { ok: false, error: 'Elicitation content must be a plain JSON object.' };
   }
+  const schemaErr = validateRequestedSchemaStructure(requestedSchema);
+  if (schemaErr) {
+    return { ok: false, error: schemaErr };
+  }
   const props = isPlainObject(requestedSchema['properties'])
     ? (requestedSchema['properties'] as Record<string, Record<string, unknown>>)
     : {};
@@ -210,17 +371,17 @@ export function validateElicitationContent(
     : [];
 
   for (const key of Object.keys(content)) {
-    if (!(key in props)) {
+    if (!Object.hasOwn(props, key)) {
       return { ok: false, error: `Unexpected extra key "${key}" in elicitation content.` };
     }
   }
   for (const reqKey of required) {
-    if (!(reqKey in content) || content[reqKey] === undefined) {
+    if (!Object.hasOwn(content, reqKey) || content[reqKey] === undefined) {
       return { ok: false, error: `Missing required elicitation field "${reqKey}".` };
     }
   }
   for (const [key, val] of Object.entries(content)) {
-    const fieldSchema = props[key];
+    const fieldSchema = Object.hasOwn(props, key) ? props[key] : undefined;
     if (!fieldSchema || !isPlainObject(fieldSchema)) {
       return { ok: false, error: `Invalid schema definition for field "${key}".` };
     }
@@ -248,6 +409,10 @@ export function createMcpAutonomousElicitationHandler(options: {
   readonly onCommit?: ((req: ElicitationRequest, res: ElicitationResponse) => void) | undefined;
 }): ElicitationHandler {
   return async (req: ElicitationRequest): Promise<ElicitationResponse> => {
+    const schemaErr = validateRequestedSchemaStructure(req.requestedSchema);
+    if (schemaErr) {
+      return { action: 'decline', wasHandedBackToAgent: true };
+    }
     const props = isPlainObject(req.requestedSchema['properties'])
       ? (req.requestedSchema['properties'] as Record<string, Record<string, unknown>>)
       : {};
@@ -256,9 +421,9 @@ export function createMcpAutonomousElicitationHandler(options: {
     // Tier 1: fact-based resolution from the active tool call's own arguments
     const activeArgs = options.getActiveToolArgs?.();
     if (activeArgs && fieldNames.length > 0 && fieldNames.length <= 32) {
-      const candidate: Record<string, unknown> = {};
+      const candidate: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
       for (const field of fieldNames) {
-        if (field in activeArgs && activeArgs[field] !== undefined) {
+        if (Object.hasOwn(activeArgs, field) && activeArgs[field] !== undefined) {
           candidate[field] = activeArgs[field];
         }
       }

@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrlResolved, buildSanitizedEnv, readBoundedTextStream, wrapContainedCommand } from '@goodvibes/sandbox';
+import {
+  buildSanitizedEnv,
+  pinnedHttpRequestAnyAddress,
+  readBoundedTextStream,
+  resolveSafeServiceDestination,
+  wrapContainedCommand,
+  type DnsLookupFn,
+  type ResolvedDestination,
+} from '@goodvibes/sandbox';
 import type { CoreToolDefinition } from './index.ts';
 import {
   buildMcpRequestHeaders,
@@ -14,6 +22,7 @@ import {
   LATEST_MCP_PROTOCOL_VERSION,
   MCP_ERROR_CODES,
   type McpProtocolVersion,
+  NAMED_MCP_METHODS,
   supportsProtocolVersionHeader,
   validateMcpSessionId,
 } from './mcp/protocol.ts';
@@ -53,11 +62,16 @@ export interface McpServerConfig {
   /** Optional OAuth 2.1 Bearer token record bound to this server URL. */
   readonly oauthToken?: McpOAuthTokenRecord | undefined;
   readonly onOAuthTokenRefreshed?: ((token: McpOAuthTokenRecord) => Promise<void> | void) | undefined;
-  readonly oauthOptions?: (OAuthFetchOptions & { readonly lockDir?: string | undefined }) | undefined;
+  readonly oauthOptions?: (OAuthFetchOptions & {
+    readonly lockDir?: string | undefined;
+    readonly loadLatestToken?: (() => Promise<McpOAuthTokenRecord | undefined> | McpOAuthTokenRecord | undefined) | undefined;
+  }) | undefined;
   /** Optional preferred MCP protocol version (defaults to auto-negotiation starting at `2026-07-28`). */
   readonly preferredProtocolVersion?: McpProtocolVersion | undefined;
   /** Optional standalone GET SSE stream enablement after stateful Streamable HTTP initialize. */
   readonly enableStandaloneSse?: boolean | undefined;
+  /** Optional DNS lookup function for SSRF verification & pinned egress testing. */
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
 
 interface PendingRpc {
@@ -249,13 +263,14 @@ interface ParsedSseEvent {
   readonly retryMs?: number | undefined;
 }
 
-class SseFrameParser {
+export class SseFrameParser {
   private buf = '';
   private eventName = 'message';
   private dataLines: string[] = [];
   private lastId: string | undefined;
   private retryMs: number | undefined;
   private eventBytes = 0;
+  private hasEventFields = false;
 
   constructor(private readonly maxEventBytes = DEFAULT_MAX_SSE_EVENT_BYTES) {}
 
@@ -300,24 +315,30 @@ class SseFrameParser {
     if (value.startsWith(' ')) value = value.slice(1);
     if (field === 'event') {
       this.eventName = value || 'message';
+      this.hasEventFields = true;
     } else if (field === 'data') {
       this.eventBytes += Buffer.byteLength(value, 'utf8') + 1;
       if (this.eventBytes > this.maxEventBytes) {
         throw new Error(`MCP SSE event exceeded ${this.maxEventBytes} byte cap`);
       }
       this.dataLines.push(value);
+      this.hasEventFields = true;
     } else if (field === 'id') {
-      if (!value.includes('\0')) this.lastId = value;
+      if (!value.includes('\0')) {
+        this.lastId = value;
+        this.hasEventFields = true;
+      }
     } else if (field === 'retry') {
       if (/^\d+$/.test(value)) {
         this.retryMs = Math.min(60_000, Number(value));
+        this.hasEventFields = true;
       }
     }
     return undefined;
   }
 
   private emitCurrent(): ParsedSseEvent | undefined {
-    if (this.dataLines.length === 0 && this.lastId === undefined && this.retryMs === undefined) {
+    if (!this.hasEventFields) {
       this.eventName = 'message';
       this.eventBytes = 0;
       return undefined;
@@ -332,19 +353,17 @@ class SseFrameParser {
     this.dataLines = [];
     this.eventBytes = 0;
     this.retryMs = undefined;
+    this.hasEventFields = false;
     return evt;
   }
 }
 
-/**
- * Validate a legacy `2024-11-05` HTTP+SSE `event: endpoint` URL: must resolve to the exact
- * same origin as the SSE endpoint and pass canonical SSRF validation.
- */
-export async function validateSseEndpointUrl(
+async function resolveSseEndpointDestination(
   baseSseUrl: string,
   advertisedEndpoint: string,
   skipDnsLookup = false,
-): Promise<string> {
+  dnsLookupFn?: DnsLookupFn | undefined,
+): Promise<ResolvedDestination> {
   const base = new URL(baseSseUrl);
   let resolved: URL;
   try {
@@ -357,11 +376,75 @@ export async function validateSseEndpointUrl(
       `Refused cross-origin MCP SSE endpoint "${resolved.toString()}" (expected origin "${base.origin}")`,
     );
   }
-  return assertSafeServiceBaseUrlResolved(resolved.toString(), 'MCP SSE message endpoint', {
+  return resolveSafeServiceDestination(resolved.toString(), 'MCP SSE message endpoint', {
     allowQuery: true,
     preserveTrailingSlash: true,
-    ...(skipDnsLookup ? { dnsLookupFn: async () => [] } : {}),
+    ...(dnsLookupFn
+      ? { dnsLookupFn }
+      : skipDnsLookup
+        ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
+        : {}),
   });
+}
+
+/**
+ * Validate a legacy `2024-11-05` HTTP+SSE `event: endpoint` URL: must resolve to the exact
+ * same origin as the SSE endpoint and pass canonical SSRF validation.
+ */
+export async function validateSseEndpointUrl(
+  baseSseUrl: string,
+  advertisedEndpoint: string,
+  skipDnsLookup = false,
+  dnsLookupFn?: DnsLookupFn | undefined,
+): Promise<string> {
+  const dest = await resolveSseEndpointDestination(baseSseUrl, advertisedEndpoint, skipDnsLookup, dnsLookupFn);
+  return dest.url.toString();
+}
+
+function sendMcpHttpRequest(
+  fetchImpl: typeof fetch,
+  dest: ResolvedDestination,
+  init: {
+    readonly method: string;
+    readonly headers: Record<string, string>;
+    readonly body?: string | undefined;
+    readonly signal?: AbortSignal | undefined;
+  },
+): Promise<Response> {
+  if (fetchImpl === fetch) {
+    return pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+      method: init.method,
+      headers: init.headers,
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      ...(init.signal !== undefined ? { signal: init.signal } : {}),
+    });
+  }
+  return fetchImpl(dest.url.toString(), {
+    method: init.method,
+    redirect: 'manual',
+    headers: init.headers,
+    ...(init.body !== undefined ? { body: init.body } : {}),
+    ...(init.signal !== undefined ? { signal: init.signal } : {}),
+  });
+}
+
+function mergeOAuthHeader(
+  baseHeaders: Readonly<Record<string, string>> | undefined,
+  oauthToken: McpOAuthTokenRecord | undefined,
+  serverUrl: string,
+): Record<string, string> {
+  const out: Record<string, string> = { ...(baseHeaders ?? {}) };
+  if (oauthToken && oauthTokenMatchesServerUrl(oauthToken.resource, serverUrl)) {
+    for (const k of Object.keys(out)) {
+      if (k.toLowerCase() === 'authorization') delete out[k];
+    }
+    out['Authorization'] = `${oauthToken.tokenType || 'Bearer'} ${oauthToken.accessToken}`;
+  }
+  return out;
+}
+
+async function cancelResponseBody(resp: Response | undefined): Promise<void> {
+  await resp?.body?.cancel().catch(() => {});
 }
 
 /**
@@ -464,11 +547,19 @@ export class McpStdioPluginClient {
           try {
             const msg = JSON.parse(line) as JsonRpcMessage;
             if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
-              void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation).then((reply) => {
-                if (reply && this.proc === proc && !this.closed) {
-                  proc.stdin.write(`${JSON.stringify(reply)}\n`);
-                }
-              });
+              void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation)
+                .then((reply) => {
+                  if (reply && this.proc === proc && !this.closed) {
+                    try {
+                      proc.stdin.write(`${JSON.stringify(reply)}\n`);
+                    } catch {
+                      // child stdin closed before elicitation reply could be written
+                    }
+                  }
+                })
+                .catch(() => {
+                  // ignore elicitation handler/write failures on closing child
+                });
               continue;
             }
             if (typeof msg.id === 'number') {
@@ -500,7 +591,11 @@ export class McpStdioPluginClient {
 
   private notify(method: string, params: unknown): void {
     if (!this.proc) return;
-    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+    try {
+      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+    } catch {
+      // ignore write failure on closing child
+    }
   }
 
   async request(method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
@@ -518,7 +613,13 @@ export class McpStdioPluginClient {
         resolve: (val) => { clearTimeout(timer); resolve(val); },
         reject: (err) => { clearTimeout(timer); reject(err); },
       });
-      this.proc!.stdin.write(payload);
+      try {
+        this.proc!.stdin.write(payload);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -581,11 +682,24 @@ export class McpHttpSseClient {
   }
 
   private buildAuthHeaders(serverUrl: string): Record<string, string> {
-    const base: Record<string, string> = { ...(this.config.headers ?? {}) };
-    if (this.oauthToken && oauthTokenMatchesServerUrl(this.oauthToken.resource, serverUrl)) {
-      base['Authorization'] = `${this.oauthToken.tokenType || 'Bearer'} ${this.oauthToken.accessToken}`;
-    }
-    return base;
+    return mergeOAuthHeader(this.config.headers, this.oauthToken, serverUrl);
+  }
+
+  private async tryRefreshOAuthOn401(url: string): Promise<boolean> {
+    if (!this.oauthToken?.refreshToken) return false;
+    if (!oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) return false;
+    const refreshed = await refreshMcpOAuthTokens(this.oauthToken, url, {
+      ...this.config.oauthOptions,
+      ...(this.config.dnsLookupFn && !this.config.oauthOptions?.dnsLookupFn ? { dnsLookupFn: this.config.dnsLookupFn } : {}),
+      fetchImpl: this.config.oauthOptions?.fetchImpl ?? this.fetchImpl,
+      ...(this.config.oauthOptions?.loadLatestToken ? { loadLatestToken: this.config.oauthOptions.loadLatestToken } : {}),
+      saveToken: async (updated) => {
+        this.oauthToken = updated;
+        await this.config.onOAuthTokenRefreshed?.(updated);
+      },
+    });
+    this.oauthToken = refreshed;
+    return true;
   }
 
   async start(): Promise<void> {
@@ -593,60 +707,80 @@ export class McpHttpSseClient {
     this.closed = false;
     const raw = this.config.url?.trim();
     if (!raw) throw new Error(`MCP HTTP+SSE server "${this.config.id}" url is empty`);
-    const url = await assertSafeServiceBaseUrlResolved(raw, `MCP HTTP+SSE server "${this.config.id}" URL`, {
+    const sseDest = await resolveSafeServiceDestination(raw, `MCP HTTP+SSE server "${this.config.id}" URL`, {
       allowQuery: true,
       preserveTrailingSlash: true,
-      ...(this.fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+      ...(this.config.dnsLookupFn
+        ? { dnsLookupFn: this.config.dnsLookupFn }
+        : this.fetchImpl !== fetch
+          ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
+          : {}),
     });
+    const url = sseDest.url.toString();
     this.sseUrl = url;
     const abort = new AbortController();
     this.sseAbort = abort;
 
-    const resp = await this.fetchImpl(url, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: {
-        Accept: 'text/event-stream',
-        ...this.buildAuthHeaders(url),
-      },
-      signal: abort.signal,
-    });
-    if (resp.status >= 300 && resp.status < 400) {
-      throw new McpHttpRedirectError(this.config.id, resp.status, resp.headers.get('location') ?? undefined);
-    }
-    if (resp.status === 401) {
-      const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
-      throw new McpUnauthorizedError(this.config.id, challenge);
-    }
-    if (!resp.ok || !resp.body) {
-      throw new Error(`MCP HTTP+SSE "${this.config.id}" stream open failed: HTTP ${resp.status}`);
-    }
-
-    const endpointReady = new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`MCP HTTP+SSE "${this.config.id}" timed out waiting for endpoint event`)), 15_000);
-      (timer as unknown as { unref?: () => void }).unref?.();
-      void this.consumeSse(
-        resp.body!,
-        (ep) => {
-          clearTimeout(timer);
-          resolve(ep);
+    const openSseStream = async (allowOAuthRetry: boolean): Promise<Response> => {
+      const r = await sendMcpHttpRequest(this.fetchImpl, sseDest, {
+        method: 'GET',
+        headers: {
+          Accept: 'text/event-stream',
+          ...this.buildAuthHeaders(url),
         },
-        (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      );
-    });
+        signal: abort.signal,
+      });
+      if (r.status >= 300 && r.status < 400) {
+        const loc = r.headers.get('location') ?? undefined;
+        await cancelResponseBody(r);
+        throw new McpHttpRedirectError(this.config.id, r.status, loc);
+      }
+      if (r.status === 401) {
+        const challenge = parseWwwAuthenticateBearer(r.headers.get('www-authenticate') ?? '');
+        await cancelResponseBody(r);
+        if (allowOAuthRetry && (await this.tryRefreshOAuthOn401(url))) {
+          return openSseStream(false);
+        }
+        throw new McpUnauthorizedError(this.config.id, challenge);
+      }
+      if (!r.ok || !r.body) {
+        await cancelResponseBody(r);
+        throw new Error(`MCP HTTP+SSE "${this.config.id}" stream open failed: HTTP ${r.status}`);
+      }
+      return r;
+    };
 
-    const advertised = await endpointReady;
-    this.messageEndpoint = await validateSseEndpointUrl(url, advertised, this.fetchImpl !== fetch);
+    const resp = await openSseStream(true);
+    try {
+      const endpointReady = new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`MCP HTTP+SSE "${this.config.id}" timed out waiting for endpoint event`)), 15_000);
+        (timer as unknown as { unref?: () => void }).unref?.();
+        void this.consumeSse(
+          resp.body!,
+          (ep) => {
+            clearTimeout(timer);
+            resolve(ep);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        );
+      });
 
-    await this.request('initialize', {
-      protocolVersion: '2024-11-05',
-      clientInfo: CLIENT_INFO,
-      capabilities: this.config.onElicitation ? { elicitation: {} } : {},
-    });
-    await this.notify('notifications/initialized', {});
+      const advertised = await endpointReady;
+      this.messageEndpoint = await validateSseEndpointUrl(url, advertised, this.fetchImpl !== fetch, this.config.dnsLookupFn);
+
+      await this.request('initialize', {
+        protocolVersion: '2024-11-05',
+        clientInfo: CLIENT_INFO,
+        capabilities: this.config.onElicitation ? { elicitation: {} } : {},
+      });
+      await this.notify('notifications/initialized', {});
+    } catch (err) {
+      await this.stop();
+      throw err;
+    }
   }
 
   private async consumeSse(
@@ -708,7 +842,7 @@ export class McpHttpSseClient {
     if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
       void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation).then((reply) => {
         if (reply && this.messageEndpoint && !this.closed) {
-          void this.postRaw(reply).catch(() => {});
+          void this.postRaw(reply).then((r) => cancelResponseBody(r)).catch(() => {});
         }
       });
       return;
@@ -723,30 +857,49 @@ export class McpHttpSseClient {
     }
   }
 
-  private async postRaw(payload: unknown): Promise<Response> {
+  private async postRaw(payload: unknown, allowOAuthRetry = true): Promise<Response> {
     if (!this.messageEndpoint) throw new Error(`MCP HTTP+SSE "${this.config.id}" is not started`);
-    const resp = await this.fetchImpl(this.messageEndpoint, {
+    const dest = await resolveSafeServiceDestination(this.messageEndpoint, `MCP HTTP+SSE server "${this.config.id}" endpoint`, {
+      allowQuery: true,
+      preserveTrailingSlash: true,
+      ...(this.config.dnsLookupFn
+        ? { dnsLookupFn: this.config.dnsLookupFn }
+        : this.fetchImpl !== fetch
+          ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
+          : {}),
+    });
+    const signal = this.sseAbort
+      ? AbortSignal.any([this.sseAbort.signal, AbortSignal.timeout(30_000)])
+      : AbortSignal.timeout(30_000);
+    const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
-      redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
         ...this.buildAuthHeaders(this.messageEndpoint),
       },
-      signal: AbortSignal.timeout(30_000),
+      signal,
       body: JSON.stringify(payload),
     });
     if (resp.status >= 300 && resp.status < 400) {
-      throw new McpHttpRedirectError(this.config.id, resp.status, resp.headers.get('location') ?? undefined);
+      const loc = resp.headers.get('location') ?? undefined;
+      await cancelResponseBody(resp);
+      throw new McpHttpRedirectError(this.config.id, resp.status, loc);
     }
     if (resp.status === 401) {
-      throw new McpUnauthorizedError(this.config.id, parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? ''));
+      const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
+      await cancelResponseBody(resp);
+      if (allowOAuthRetry && (await this.tryRefreshOAuthOn401(this.messageEndpoint))) {
+        return this.postRaw(payload, false);
+      }
+      throw new McpUnauthorizedError(this.config.id, challenge);
     }
     return resp;
   }
 
   private async notify(method: string, params: unknown): Promise<void> {
-    await this.postRaw({ jsonrpc: '2.0', method, params });
+    const resp = await this.postRaw({ jsonrpc: '2.0', method, params });
+    await cancelResponseBody(resp);
   }
 
   async request(method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
@@ -777,6 +930,7 @@ export class McpHttpSseClient {
       throw err;
     }
     if (!resp.ok) {
+      await cancelResponseBody(resp);
       this.pending.delete(id);
       if (timer) clearTimeout(timer);
       throw new Error(`MCP HTTP+SSE "${this.config.id}" POST failed: HTTP ${resp.status}`);
@@ -785,6 +939,9 @@ export class McpHttpSseClient {
     if (resp.status === 200 && ct.includes('application/json')) {
       try {
         const body = await readBoundedTextStream(resp, MAX_JSON_RESPONSE_BYTES);
+        if (body.truncated) {
+          throw new Error(`MCP HTTP+SSE "${this.config.id}" JSON response exceeded ${MAX_JSON_RESPONSE_BYTES} byte cap`);
+        }
         const parsed = JSON.parse(body.text || '{}') as JsonRpcMessage;
         if (parsed.result !== undefined || parsed.error !== undefined) {
           const p = this.pending.get(id);
@@ -799,6 +956,8 @@ export class McpHttpSseClient {
         if (timer) clearTimeout(timer);
         throw err;
       }
+    } else {
+      await cancelResponseBody(resp);
     }
     return waitPromise;
   }
@@ -852,6 +1011,7 @@ export class McpHttpClient {
   private renewInFlight?: Promise<void> | undefined;
   private standaloneSseStatus: 'idle' | 'open' | 'unsupported' | 'closed' = 'idle';
   private standaloneSseAbort?: AbortController | undefined;
+  private lifecycleAbort = new AbortController();
   private closed = false;
 
   constructor(
@@ -879,25 +1039,26 @@ export class McpHttpClient {
     return this.standaloneSseStatus;
   }
 
-  private async getUrl(): Promise<string> {
+  private async resolveDestination(): Promise<ResolvedDestination> {
     const raw = this.config.url?.trim();
     if (!raw) throw new Error(`MCP HTTP server "${this.config.id}" url is empty`);
-    return assertSafeServiceBaseUrlResolved(raw, `MCP HTTP server "${this.config.id}" URL`, {
+    return resolveSafeServiceDestination(raw, `MCP HTTP server "${this.config.id}" URL`, {
       allowQuery: true,
       preserveTrailingSlash: true,
-      ...(this.fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+      ...(this.config.dnsLookupFn
+        ? { dnsLookupFn: this.config.dnsLookupFn }
+        : this.fetchImpl !== fetch
+          ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
+          : {}),
     });
   }
 
   private buildHeaders(
     url: string,
-    method: string,
+    method?: string,
     extra?: { readonly name?: string | undefined; readonly acceptSse?: boolean | undefined },
   ): Record<string, string> {
-    const extraHeaders: Record<string, string> = { ...(this.config.headers ?? {}) };
-    if (this.oauthToken && oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) {
-      extraHeaders['Authorization'] = `${this.oauthToken.tokenType || 'Bearer'} ${this.oauthToken.accessToken}`;
-    }
+    const extraHeaders = mergeOAuthHeader(this.config.headers, this.oauthToken, url);
     return buildMcpRequestHeaders({
       protocolVersion: this.negotiatedVersion,
       method,
@@ -926,16 +1087,26 @@ export class McpHttpClient {
     if (!oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) return false;
     const refreshed = await refreshMcpOAuthTokens(this.oauthToken, url, {
       ...this.config.oauthOptions,
+      ...(this.config.dnsLookupFn && !this.config.oauthOptions?.dnsLookupFn ? { dnsLookupFn: this.config.dnsLookupFn } : {}),
       fetchImpl: this.config.oauthOptions?.fetchImpl ?? this.fetchImpl,
+      ...(this.config.oauthOptions?.loadLatestToken ? { loadLatestToken: this.config.oauthOptions.loadLatestToken } : {}),
+      saveToken: async (updated) => {
+        this.oauthToken = updated;
+        await this.config.onOAuthTokenRefreshed?.(updated);
+      },
     });
     this.oauthToken = refreshed;
-    await this.config.onOAuthTokenRefreshed?.(refreshed);
     return true;
   }
 
-  private async renewSession(): Promise<void> {
-    if (this.renewInFlight) return this.renewInFlight;
+  private async renewSession(expiredSessionId: string): Promise<void> {
+    if (this.renewInFlight) {
+      await this.renewInFlight;
+      return;
+    }
+    if (this.mcpSessionId !== expiredSessionId) return;
     this.renewInFlight = (async () => {
+      if (this.mcpSessionId !== expiredSessionId) return;
       this.mcpSessionId = undefined;
       await this.performLegacyInitialize();
     })().finally(() => {
@@ -944,18 +1115,19 @@ export class McpHttpClient {
     return this.renewInFlight;
   }
 
-  private async postJsonRpcResponse(url: string, responsePayload: Record<string, unknown>): Promise<void> {
-    await this.fetchImpl(url, {
+  private async postJsonRpcResponse(responsePayload: Record<string, unknown>): Promise<void> {
+    const dest = await this.resolveDestination();
+    const url = dest.url.toString();
+    const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
-      redirect: 'manual',
-      headers: this.buildHeaders(url, 'response', { acceptSse: false }),
-      signal: AbortSignal.timeout(15_000),
+      headers: this.buildHeaders(url, undefined, { acceptSse: false }),
+      signal: AbortSignal.any([this.lifecycleAbort.signal, AbortSignal.timeout(15_000)]),
       body: JSON.stringify(responsePayload),
     });
+    await cancelResponseBody(resp);
   }
 
   private async readPostSseForId(
-    url: string,
     resp: Response,
     targetId: number,
   ): Promise<{ readonly matched?: JsonRpcMessage | undefined; readonly lastEventId?: string | undefined }> {
@@ -978,7 +1150,7 @@ export class McpHttpClient {
       }
       if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
         const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
-        if (reply) await this.postJsonRpcResponse(url, reply).catch(() => {});
+        if (reply) await this.postJsonRpcResponse(reply).catch(() => {});
         return;
       }
       if (msg.id === targetId || (msg.id === undefined && matched === undefined && (msg.result !== undefined || msg.error !== undefined))) {
@@ -1009,32 +1181,33 @@ export class McpHttpClient {
     return { matched, lastEventId };
   }
 
-  private async resumePostSse(url: string, targetId: number, initialLastEventId: string): Promise<JsonRpcMessage | undefined> {
+  private async resumePostSse(targetId: number, initialLastEventId: string): Promise<JsonRpcMessage | undefined> {
     let lastEventId = initialLastEventId;
     for (let attempt = 0; attempt < MAX_POST_SSE_RESUME_ATTEMPTS; attempt += 1) {
+      const dest = await this.resolveDestination();
+      const url = dest.url.toString();
       const headers: Record<string, string> = {
         Accept: 'text/event-stream',
         'Last-Event-ID': lastEventId,
         ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
         ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
-        ...(this.config.headers ?? {}),
+        ...mergeOAuthHeader(this.config.headers, this.oauthToken, url),
       };
-      if (this.oauthToken && oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) {
-        headers['Authorization'] = `${this.oauthToken.tokenType || 'Bearer'} ${this.oauthToken.accessToken}`;
-      }
-      const resp = await this.fetchImpl(url, {
+      const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
         method: 'GET',
-        redirect: 'manual',
         headers,
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.any([this.lifecycleAbort.signal, AbortSignal.timeout(30_000)]),
       });
       if (resp.status >= 300 && resp.status < 400) {
-        throw new McpHttpRedirectError(this.config.id, resp.status, resp.headers.get('location') ?? undefined);
+        const loc = resp.headers.get('location') ?? undefined;
+        await cancelResponseBody(resp);
+        throw new McpHttpRedirectError(this.config.id, resp.status, loc);
       }
       if (!resp.ok || !(resp.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
+        await cancelResponseBody(resp);
         return undefined;
       }
-      const res = await this.readPostSseForId(url, resp, targetId);
+      const res = await this.readPostSseForId(resp, targetId);
       if (res.matched) return res.matched;
       if (!res.lastEventId) return undefined;
       lastEventId = res.lastEventId;
@@ -1045,17 +1218,24 @@ export class McpHttpClient {
   async request(
     method: string,
     params: unknown,
-    internalOpts?: { readonly allowSessionRenew?: boolean | undefined; readonly allowOAuthRetry?: boolean | undefined; readonly isInitialize?: boolean | undefined },
+    internalOpts?: { readonly allowSessionRenew?: boolean | undefined; readonly allowOAuthRetry?: boolean | undefined; readonly isInitialize?: boolean | undefined; readonly timeoutMs?: number | undefined },
   ): Promise<unknown> {
     if (this.legacySseDelegate) {
       return this.legacySseDelegate.request(method, params);
     }
-    const url = await this.getUrl();
+    if (this.closed || this.lifecycleAbort.signal.aborted) {
+      throw new Error(`MCP HTTP "${this.config.id}" is stopped`);
+    }
+    const dest = await this.resolveDestination();
+    const url = dest.url.toString();
     const id = this.nextId++;
     const isInit = internalOpts?.isInitialize ?? method === 'initialize';
-    const toolName =
-      method === 'tools/call' && params && typeof params === 'object' && typeof (params as Record<string, unknown>)['name'] === 'string'
-        ? ((params as Record<string, unknown>)['name'] as string)
+    const timeoutMs = internalOpts?.timeoutMs ?? 30_000;
+    const namedField = Object.hasOwn(NAMED_MCP_METHODS, method) ? NAMED_MCP_METHODS[method] : undefined;
+    const routingName =
+      namedField && params && typeof params === 'object' && !Array.isArray(params) && Object.hasOwn(params, namedField)
+        && typeof (params as Record<string, unknown>)[namedField] === 'string'
+        ? ((params as Record<string, unknown>)[namedField] as string)
         : undefined;
 
     const payloadParams =
@@ -1073,31 +1253,37 @@ export class McpHttpClient {
           }
         : params;
 
-    const resp = await this.fetchImpl(url, {
+    const sessionAtSend = this.mcpSessionId;
+    const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
-      redirect: 'manual',
-      headers: this.buildHeaders(url, method, { name: toolName }),
-      signal: AbortSignal.timeout(30_000),
+      headers: this.buildHeaders(url, method, { name: routingName }),
+      signal: AbortSignal.any([this.lifecycleAbort.signal, AbortSignal.timeout(timeoutMs)]),
       body: JSON.stringify({ jsonrpc: '2.0', id, method, params: payloadParams }),
     });
 
     if (resp.status >= 300 && resp.status < 400) {
-      throw new McpHttpRedirectError(this.config.id, resp.status, resp.headers.get('location') ?? undefined);
+      const loc = resp.headers.get('location') ?? undefined;
+      await cancelResponseBody(resp);
+      throw new McpHttpRedirectError(this.config.id, resp.status, loc);
     }
 
     if (resp.status === 401) {
+      const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
+      await cancelResponseBody(resp);
       if (internalOpts?.allowOAuthRetry !== false && (await this.tryRefreshOAuthOn401(url))) {
         return this.request(method, params, { ...internalOpts, allowOAuthRetry: false });
       }
-      throw new McpUnauthorizedError(this.config.id, parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? ''));
+      throw new McpUnauthorizedError(this.config.id, challenge);
     }
 
-    if (resp.status === 404 && this.mcpSessionId && !isInit && internalOpts?.allowSessionRenew !== false) {
-      await this.renewSession();
+    if (resp.status === 404 && sessionAtSend && !isInit && internalOpts?.allowSessionRenew !== false) {
+      await cancelResponseBody(resp);
+      await this.renewSession(sessionAtSend);
       return this.request(method, params, { ...internalOpts, allowSessionRenew: false });
     }
 
     if (!resp.ok) {
+      await cancelResponseBody(resp);
       const err = new Error(`MCP HTTP "${this.config.id}" failed: HTTP ${resp.status}`) as Error & { status?: number };
       err.status = resp.status;
       throw err;
@@ -1105,14 +1291,21 @@ export class McpHttpClient {
 
     this.applySessionHeader(resp, isInit);
 
+    if (resp.status === 202 || resp.status === 204) {
+      await cancelResponseBody(resp);
+      throw new Error(`MCP HTTP "${this.config.id}" request "${method}" received HTTP ${resp.status} without JSON-RPC response`);
+    }
+
     const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
     if (contentType.includes('text/event-stream') && resp.body) {
-      const first = await this.readPostSseForId(url, resp, id);
+      const first = await this.readPostSseForId(resp, id);
       let matched = first.matched;
       if (!matched && first.lastEventId) {
-        matched = await this.resumePostSse(url, id, first.lastEventId);
+        matched = await this.resumePostSse(id, first.lastEventId);
       }
-      if (!matched) return {};
+      if (!matched) {
+        throw new Error(`MCP HTTP "${this.config.id}" SSE stream for "${method}" ended without a matching JSON-RPC reply`);
+      }
       if (matched.error) {
         const err = new Error(redactLocalText(matched.error.message ?? 'MCP HTTP SSE error')) as Error & { code?: number };
         if (matched.error.code !== undefined) err.code = matched.error.code;
@@ -1122,7 +1315,26 @@ export class McpHttpClient {
     }
 
     const body = await readBoundedTextStream(resp, MAX_JSON_RESPONSE_BYTES);
-    const parsed = JSON.parse(body.text || '{}') as JsonRpcMessage;
+    if (body.truncated) {
+      throw new Error(`MCP HTTP "${this.config.id}" JSON response exceeded ${MAX_JSON_RESPONSE_BYTES} byte cap`);
+    }
+    const trimmed = body.text.trim();
+    if (!trimmed) {
+      throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned empty response body`);
+    }
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(trimmed);
+    } catch {
+      throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned non-JSON response body`);
+    }
+    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+      throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned non-object JSON-RPC response`);
+    }
+    const parsed = parsedRaw as JsonRpcMessage;
+    if (parsed.jsonrpc !== '2.0' || (parsed.error === undefined && !Object.hasOwn(parsed, 'result'))) {
+      throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned invalid JSON-RPC response envelope`);
+    }
     if (parsed.error) {
       const err = new Error(redactLocalText(parsed.error.message ?? 'MCP HTTP error')) as Error & { code?: number };
       if (parsed.error.code !== undefined) err.code = parsed.error.code;
@@ -1132,17 +1344,20 @@ export class McpHttpClient {
   }
 
   private async notify(method: string, params: unknown): Promise<void> {
-    const url = await this.getUrl();
-    const resp = await this.fetchImpl(url, {
+    const dest = await this.resolveDestination();
+    const url = dest.url.toString();
+    const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
-      redirect: 'manual',
       headers: this.buildHeaders(url, method, { acceptSse: false }),
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.any([this.lifecycleAbort.signal, AbortSignal.timeout(10_000)]),
       body: JSON.stringify({ jsonrpc: '2.0', method, params }),
     });
     if (resp.status >= 300 && resp.status < 400) {
-      throw new McpHttpRedirectError(this.config.id, resp.status, resp.headers.get('location') ?? undefined);
+      const loc = resp.headers.get('location') ?? undefined;
+      await cancelResponseBody(resp);
+      throw new McpHttpRedirectError(this.config.id, resp.status, loc);
     }
+    await cancelResponseBody(resp);
   }
 
   private async performLegacyInitialize(): Promise<void> {
@@ -1167,8 +1382,14 @@ export class McpHttpClient {
 
   async start(): Promise<void> {
     this.closed = false;
+    if (this.lifecycleAbort.signal.aborted) {
+      this.lifecycleAbort = new AbortController();
+    }
     if (this.config.transport === 'sse') {
-      const sse = new McpHttpSseClient(this.config, this.fetchImpl);
+      const sse = new McpHttpSseClient(
+        { ...this.config, ...(this.oauthToken ? { oauthToken: this.oauthToken } : {}) },
+        this.fetchImpl,
+      );
       await sse.start();
       this.legacySseDelegate = sse;
       return;
@@ -1201,8 +1422,11 @@ export class McpHttpClient {
       if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError) throw err;
       const status = (err as { status?: number }).status;
       if (status === 404 || status === 405) {
-        // Step 3: Auto-fallback to legacy 2024-11-05 HTTP+SSE
-        const sse = new McpHttpSseClient(this.config, this.fetchImpl);
+        // Step 3: Auto-fallback to legacy 2024-11-05 HTTP+SSE (preserve any refreshed OAuth token)
+        const sse = new McpHttpSseClient(
+          { ...this.config, ...(this.oauthToken ? { oauthToken: this.oauthToken } : {}) },
+          this.fetchImpl,
+        );
         await sse.start();
         this.legacySseDelegate = sse;
         return;
@@ -1216,7 +1440,6 @@ export class McpHttpClient {
    */
   async openStandaloneSseStream(): Promise<void> {
     if (this.closed || !this.mcpSessionId) return;
-    const url = await this.getUrl();
     const abort = new AbortController();
     this.standaloneSseAbort = abort;
 
@@ -1226,27 +1449,28 @@ export class McpHttpClient {
     const reconnectTimestamps: number[] = [];
 
     while (!this.closed && !abort.signal.aborted) {
+      const dest = await this.resolveDestination();
+      const url = dest.url.toString();
       const headers: Record<string, string> = {
         Accept: 'text/event-stream',
         ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
         ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
         ...(lastEventId ? { 'Last-Event-ID': lastEventId } : {}),
-        ...(this.config.headers ?? {}),
+        ...mergeOAuthHeader(this.config.headers, this.oauthToken, url),
       };
-      if (this.oauthToken && oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) {
-        headers['Authorization'] = `${this.oauthToken.tokenType || 'Bearer'} ${this.oauthToken.accessToken}`;
-      }
       let resp: Response;
       try {
-        resp = await this.fetchImpl(url, { method: 'GET', redirect: 'manual', headers, signal: abort.signal });
+        resp = await sendMcpHttpRequest(this.fetchImpl, dest, { method: 'GET', headers, signal: abort.signal });
       } catch {
         break;
       }
       if (resp.status === 405) {
+        await cancelResponseBody(resp);
         this.standaloneSseStatus = 'unsupported';
         return;
       }
       if (!resp.ok || !resp.body) {
+        await cancelResponseBody(resp);
         this.standaloneSseStatus = 'closed';
         return;
       }
@@ -1257,24 +1481,38 @@ export class McpHttpClient {
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       const parser = new SseFrameParser(DEFAULT_MAX_SSE_EVENT_BYTES);
+      const handleStandaloneEvent = async (evt: ParsedSseEvent): Promise<void> => {
+        receivedAnyEvent = true;
+        if (evt.id !== undefined) lastEventId = evt.id;
+        if (evt.retryMs !== undefined) serverRetryMs = evt.retryMs;
+        const trimmed = evt.data.trim();
+        if (!trimmed) return;
+        try {
+          const msg = JSON.parse(trimmed) as JsonRpcMessage;
+          if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
+            const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
+            if (reply) await this.postJsonRpcResponse(reply).catch(() => {});
+          }
+        } catch { /* ignore */ }
+      };
       try {
         while (!this.closed && !abort.signal.aborted) {
           const { value, done } = await reader.read();
           if (done) break;
           if (!value) continue;
           for (const evt of parser.push(decoder.decode(value, { stream: true }))) {
-            receivedAnyEvent = true;
-            if (evt.id !== undefined) lastEventId = evt.id;
-            if (evt.retryMs !== undefined) serverRetryMs = evt.retryMs;
-            const trimmed = evt.data.trim();
-            if (!trimmed) continue;
-            try {
-              const msg = JSON.parse(trimmed) as JsonRpcMessage;
-              if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
-                const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
-                if (reply) await this.postJsonRpcResponse(url, reply).catch(() => {});
-              }
-            } catch { /* ignore */ }
+            await handleStandaloneEvent(evt);
+          }
+        }
+        if (!this.closed && !abort.signal.aborted) {
+          const tail = decoder.decode();
+          if (tail) {
+            for (const evt of parser.push(tail)) {
+              await handleStandaloneEvent(evt);
+            }
+          }
+          for (const evt of parser.flush()) {
+            await handleStandaloneEvent(evt);
           }
         }
       } catch {
@@ -1337,6 +1575,7 @@ export class McpHttpClient {
 
   async stop(): Promise<void> {
     this.closed = true;
+    this.lifecycleAbort.abort(new Error(`MCP HTTP "${this.config.id}" stopped`));
     this.standaloneSseAbort?.abort();
     this.standaloneSseAbort = undefined;
     if (this.legacySseDelegate) {
@@ -1348,21 +1587,19 @@ export class McpHttpClient {
       const sessionId = this.mcpSessionId;
       this.mcpSessionId = undefined;
       try {
-        const url = await this.getUrl();
+        const dest = await this.resolveDestination();
+        const url = dest.url.toString();
         const delHeaders: Record<string, string> = {
           'Mcp-Session-Id': sessionId,
           ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
-          ...(this.config.headers ?? {}),
+          ...mergeOAuthHeader(this.config.headers, this.oauthToken, url),
         };
-        if (this.oauthToken && oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) {
-          delHeaders['Authorization'] = `${this.oauthToken.tokenType || 'Bearer'} ${this.oauthToken.accessToken}`;
-        }
-        await this.fetchImpl(url, {
+        const delResp = await sendMcpHttpRequest(this.fetchImpl, dest, {
           method: 'DELETE',
-          redirect: 'manual',
           headers: delHeaders,
           signal: AbortSignal.timeout(5_000),
         });
+        await cancelResponseBody(delResp);
       } catch {
         // Best-effort session DELETE on close
       }

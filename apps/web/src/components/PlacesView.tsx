@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react';
-import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Smartphone, Trash2, Upload } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
+import { sendTestPush, subscribeDevicePush, unsubscribeDevicePush } from '../lib/push-client.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { resolveTabDeepLink, type TabDeepLinkRequest } from '../lib/work-deeplink.ts';
 import { InfraView } from './InfraView.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
 
@@ -11,11 +14,12 @@ export function PlacesView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
   readonly activeCwd?: string | undefined;
-  readonly initialTab?: PlacesTab | undefined;
+  readonly initialTab?: PlacesTab | TabDeepLinkRequest<PlacesTab> | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const { client, state, activeCwd, initialTab, onNotify } = props;
-  const [tab, setTab] = useState<PlacesTab>(initialTab ?? 'mcp');
+  const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
+  const [tab, setTab] = useState<PlacesTab>(requestedTab ?? 'mcp');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
   const [remoteReady, setRemoteReady] = useState(false);
 
@@ -38,6 +42,7 @@ export function PlacesView(props: {
   const [chLabel, setChLabel] = useState('');
   const [chTarget, setChTarget] = useState('');
 
+  const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(getDefaultPairingOrigin);
   const [pairingCode, setPairingCode] = useState<string | null>(null);
   const [pairingQrSvg, setPairingQrSvg] = useState('');
   const [pairingUrl, setPairingUrl] = useState('');
@@ -45,33 +50,45 @@ export function PlacesView(props: {
   const [pushDeviceId, setPushDeviceId] = useState('');
   const [pushEndpoint, setPushEndpoint] = useState('');
   const [powerStatus, setPowerStatus] = useState<{ active: boolean; backend: string; reason?: string } | null>(null);
+  const loadGenRef = useRef(0);
+
+  const pairingAssessment = useMemo(() => assessPairingOrigin(pairingBaseOrigin), [pairingBaseOrigin]);
 
   const loadTab = async (): Promise<void> => {
     if (!client) return;
+    const targetTab = tab;
+    const reqGen = ++loadGenRef.current;
     setDisabledMod(null);
     try {
-      if (tab === 'mcp') {
+      if (targetTab === 'mcp') {
         const res = await client.call<{ servers: typeof mcpServers }>('mcp.servers.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setMcpServers(res.servers ?? []);
-      } else if (tab === 'secrets') {
+      } else if (targetTab === 'secrets') {
         const res = await client.call<{ secrets: typeof secretKeys }>('secrets.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setSecretKeys(res.secrets ?? []);
-      } else if (tab === 'schedules') {
+      } else if (targetTab === 'schedules') {
         const res = await client.call<{ schedules: typeof schedules }>('schedules.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setSchedules(res.schedules ?? []);
-      } else if (tab === 'channels') {
+      } else if (targetTab === 'channels') {
         const res = await client.call<{ profiles: typeof channels }>('channels.listProfiles', {});
+        if (reqGen !== loadGenRef.current) return;
         setChannels(res.profiles ?? []);
-      } else if (tab === 'power') {
+      } else if (targetTab === 'power') {
         const res = await client.call<{ active: boolean; backend: string; reason?: string }>('power.status', {});
+        if (reqGen !== loadGenRef.current) return;
         setPowerStatus(res);
-      } else if (tab === 'remote' || tab === 'phone') {
+      } else if (targetTab === 'remote' || targetTab === 'phone') {
         setRemoteReady(false);
         const res = await client.call<{ devices: typeof pairedDevices }>('remote.listDevices', {});
+        if (reqGen !== loadGenRef.current) return;
         setPairedDevices(res.devices ?? []);
         setRemoteReady(true);
       }
     } catch (err) {
+      if (reqGen !== loadGenRef.current) return;
       const modMap: Partial<Record<PlacesTab, string>> = {
         schedules: 'mod-schedules',
         channels: 'mod-channels',
@@ -79,18 +96,21 @@ export function PlacesView(props: {
         phone: 'mod-remote-access',
         power: 'mod-power',
       };
-      if (isRpcNotFound(err) && modMap[tab]) setDisabledMod(modMap[tab]!);
+      if (isRpcNotFound(err) && modMap[targetTab]) setDisabledMod(modMap[targetTab]!);
       else onNotify(errMsg(err), 'error');
     }
   };
 
   useEffect(() => {
-    if (initialTab) setTab(initialTab);
-  }, [initialTab]);
+    if (requestedTab) setTab(requestedTab);
+  }, [requestedTab, requestedSeq]);
 
   useEffect(() => {
     if (state.connection === 'connected') void loadTab();
-  }, [tab, state.connection]);
+    return () => {
+      loadGenRef.current += 1;
+    };
+  }, [tab, state.connection, client]);
 
   const enableMod = async (modId: string): Promise<void> => {
     if (!client) return;
@@ -138,7 +158,7 @@ export function PlacesView(props: {
       ) : (
         <>
           {tab === 'phone' && remoteReady && (
-            <PhoneNodeView client={client} onNotify={onNotify} />
+            <PhoneNodeView client={client} initialDevices={pairedDevices} onNotify={onNotify} />
           )}
 
           {tab === 'mcp' && (
@@ -379,16 +399,39 @@ export function PlacesView(props: {
               <div className="gv-card">
                 <strong>Remote Device Pairing</strong>
                 <p className="gv-muted">Issue a short-lived, single-use pairing code to connect a remote mobile or companion client safely.</p>
+                <label className="gv-muted" style={{ fontSize: 11 }}>
+                  Reachable Daemon Origin (Tailscale HTTPS, Cloudflare Tunnel, or LAN URL)
+                  <input
+                    className="gv-input"
+                    style={{ marginTop: 4 }}
+                    aria-label="Remote pairing base origin URL"
+                    placeholder="https://my-box.tailnet.ts.net"
+                    value={pairingBaseOrigin}
+                    onChange={(e) => setPairingBaseOrigin(e.target.value)}
+                  />
+                </label>
+                {pairingAssessment.warning && (
+                  <div className="gv-banner-warn" style={{ fontSize: 11 }}>
+                    <ShieldAlert size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                    {pairingAssessment.warning}
+                  </div>
+                )}
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
+                  disabled={pairingAssessment.posture === 'invalid'}
                   onClick={async () => {
                     if (!client) return;
+                    const assessment = assessPairingOrigin(pairingBaseOrigin);
+                    if (assessment.posture === 'invalid') {
+                      onNotify(assessment.warning ?? 'Enter a valid http:// or https:// pairing origin', 'error');
+                      return;
+                    }
+                    const effectiveOrigin = savePairingOrigin(assessment.origin) ?? assessment.origin;
                     try {
-                      const baseOrigin = window.location.origin.startsWith('http') ? window.location.origin : 'http://127.0.0.1:4878';
                       try {
                         const qr = await client.call<{ code: string; url: string; svg: string }>('remote.pairingQr', {
-                          baseUrl: baseOrigin,
+                          baseUrl: effectiveOrigin,
                           ttlMs: 300_000,
                         });
                         setPairingCode(qr.code);
@@ -431,62 +474,46 @@ export function PlacesView(props: {
                     disabled={!pushDeviceId.trim()}
                     onClick={async () => {
                       if (!client) return;
-                      if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
-                        onNotify('Browser Web Push is not supported in this context', 'error');
-                        return;
-                      }
                       try {
-                        const perm = await Notification.requestPermission();
-                        if (perm !== 'granted') {
-                          onNotify('Notification permission was not granted', 'error');
-                          return;
-                        }
-                        let reg = await navigator.serviceWorker.getRegistration();
-                        if (!reg) {
-                          reg = await navigator.serviceWorker.register('/sw.js');
-                        }
-                        if (!reg?.pushManager) {
-                          onNotify('Service Worker registration is unavailable for Web Push', 'error');
-                          return;
-                        }
-                        const { publicKeyBase64Url } = await client.call<{ publicKeyBase64Url: string }>('remote.vapidKey', {});
-                        const b64 = publicKeyBase64Url.replace(/-/g, '+').replace(/_/g, '/');
-                        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-                        const bin = atob(padded);
-                        const keyBytes = new Uint8Array(bin.length);
-                        for (let i = 0; i < bin.length; i += 1) keyBytes[i] = bin.charCodeAt(i);
-                        const existingSub = await reg.pushManager.getSubscription();
-                        if (existingSub) {
-                          const existingKey = existingSub.options.applicationServerKey;
-                          const existingBytes = existingKey ? new Uint8Array(existingKey) : null;
-                          const sameKey = Boolean(
-                            existingBytes
-                            && existingBytes.length === keyBytes.length
-                            && existingBytes.every((v, idx) => v === keyBytes[idx]),
-                          );
-                          if (!sameKey) {
-                            await existingSub.unsubscribe().catch(() => {});
-                          }
-                        }
-                        const sub = await reg.pushManager.subscribe({
-                          userVisibleOnly: true,
-                          applicationServerKey: keyBytes,
-                        });
-                        const subJson = sub.toJSON();
-                        const p256dh = subJson.keys?.p256dh;
-                        const auth = subJson.keys?.auth;
-                        await client.call('remote.registerPush', {
-                          deviceId: pushDeviceId.trim(),
-                          endpoint: sub.endpoint,
-                          ...(p256dh && auth ? { p256dh, auth } : {}),
-                        });
-                        onNotify('Subscribed this browser to encrypted VAPID Web Push', 'success');
+                        const res = await subscribeDevicePush(client, pushDeviceId.trim());
+                        onNotify(
+                          res.rotated
+                            ? 'Rotated VAPID key and subscribed this browser to Web Push'
+                            : 'Subscribed this browser to encrypted VAPID Web Push',
+                          'success',
+                        );
                       } catch (err) {
                         onNotify(errMsg(err), 'error');
                       }
                     }}
                   >
                     Subscribe This Browser (VAPID)
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    disabled={!pushDeviceId.trim()}
+                    onClick={async () => {
+                      if (!client) return;
+                      try {
+                        await sendTestPush(client, pushDeviceId.trim());
+                        onNotify('Sent test Web Push notification', 'success');
+                      } catch (err) {
+                        onNotify(errMsg(err), 'error');
+                      }
+                    }}
+                  >
+                    Test Push
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-danger"
+                    onClick={async () => {
+                      await unsubscribeDevicePush(client, pushDeviceId.trim() || undefined);
+                      onNotify('Unsubscribed browser from Web Push', 'info');
+                    }}
+                  >
+                    Unsubscribe
                   </button>
                 </div>
                 <input className="gv-input" placeholder="OR manual HTTPS endpoint (https://push.example.com/hook)" value={pushEndpoint} onChange={(e) => setPushEndpoint(e.target.value)} />

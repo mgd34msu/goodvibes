@@ -175,17 +175,43 @@ function parseHljsHtmlToLines(html: string): HighlightToken[][] {
   return lines;
 }
 
-export function highlightCodeLines(code: string, rawLanguage?: string | undefined): {
+const AUTO_DETECT_LANGUAGES = REGISTERED_LANGUAGES.filter((l) => l !== 'plaintext');
+
+export function highlightCodeLines(
+  code: string,
+  rawLanguage?: string | undefined,
+  options?: { readonly autoDetect?: boolean | undefined },
+): {
   readonly language: string;
   readonly lines: readonly (readonly HighlightToken[])[];
 } {
   ensureRegistered();
+  const explicit = (rawLanguage ?? '').trim().replace(/^language-/i, '');
   const normalized = normalizeLanguage(rawLanguage);
   const trimmed = code.replace(/\n$/, '');
   if (!trimmed) {
     return { language: normalized, lines: [[]] };
   }
-  if (normalized === 'plaintext' || trimmed.length > 120_000) {
+  if (trimmed.length > 120_000) {
+    return {
+      language: normalized,
+      lines: trimmed.split('\n').map((line) => (line ? [{ text: line }] : [])),
+    };
+  }
+  if (!explicit && options?.autoDetect && trimmed.length <= 24_000) {
+    try {
+      const detected = hljs.highlightAuto(trimmed, AUTO_DETECT_LANGUAGES);
+      if (detected.language && detected.relevance >= 4) {
+        return {
+          language: detected.language,
+          lines: parseHljsHtmlToLines(detected.value),
+        };
+      }
+    } catch {
+      // Fall back to plaintext
+    }
+  }
+  if (normalized === 'plaintext') {
     return {
       language: normalized,
       lines: trimmed.split('\n').map((line) => (line ? [{ text: line }] : [])),

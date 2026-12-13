@@ -59,7 +59,7 @@ export const criticalDeliverableJudgeBattery = defineBattery({
   items: {
     satisfied: yesNo(
       'Under critical stakes, does the deliverable (`summary`, `evidence`) prove with concrete passing checks that EVERY acceptance criterion is satisfied with zero unverified claims?',
-      STAKES_BANDS.critical.yesNo,
+      { yes: STAKES_BANDS.critical.confidence, no: STAKES_BANDS.high.confidence },
     ),
     quality: rated(
       'Rate engineering rigor and proof completeness under critical stakes.',

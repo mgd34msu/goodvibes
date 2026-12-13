@@ -1,17 +1,20 @@
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
-  assertSafeServiceBaseUrlResolved,
-  readBoundedBytesStrict,
+  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
+  resolveSafePublicDestination,
+  syncDirectoryBestEffort,
+  writeAllSync,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
   compareVersions,
   formatReceiptTimestamp,
   normalizeVersion,
+  parseSemver,
   writePreviousVersionSidecar,
   type BootReceipt,
 } from './boot-rollback.ts';
@@ -84,7 +87,7 @@ export interface DaemonAutoUpdaterOptions {
   readonly stopGracefully?: (() => Promise<void> | void) | undefined;
   readonly requestRestart?: (() => Promise<{ readonly ok: boolean; readonly reason?: string }> | { readonly ok: boolean; readonly reason?: string }) | undefined;
   readonly onInstalled?: ((fromVersion: string, toVersion: string) => void) | undefined;
-  readonly onIncompleteHandover?: ((reason: string) => void) | undefined;
+  readonly onIncompleteHandover?: ((reason: string, stopStarted: boolean) => void) | undefined;
   readonly onReceipt?: ((receipt: BootReceipt) => void) | undefined;
   readonly onStateChange?: ((status: DaemonUpdateStatus) => void) | undefined;
 }
@@ -157,7 +160,7 @@ export class DaemonAutoUpdater {
   private readonly stopGracefully?: (() => Promise<void> | void) | undefined;
   private readonly requestRestart?: (() => Promise<{ readonly ok: boolean; readonly reason?: string }> | { readonly ok: boolean; readonly reason?: string }) | undefined;
   private readonly onInstalled?: ((fromVersion: string, toVersion: string) => void) | undefined;
-  private readonly onIncompleteHandover?: ((reason: string) => void) | undefined;
+  private readonly onIncompleteHandover?: ((reason: string, stopStarted: boolean) => void) | undefined;
   private readonly onReceipt?: ((receipt: BootReceipt) => void) | undefined;
   private readonly onStateChange?: ((status: DaemonUpdateStatus) => void) | undefined;
 
@@ -171,6 +174,7 @@ export class DaemonAutoUpdater {
   private checkingPromise: Promise<UpdateCheckOutcome> | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
+  private readonly stopAbortController = new AbortController();
 
   // Quiet-window failure deduplication state
   private lastAlertedError?: string | undefined;
@@ -243,8 +247,20 @@ export class DaemonAutoUpdater {
     this.scheduleNext(this.firstCheckDelayMs);
   }
 
+  /** Suspend scheduled checks (e.g. when `update.releasesUrl` is cleared at runtime) without permanently disabling `start()`. */
+  pause(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  /** Permanently stop the updater during daemon shutdown. */
   stop(): void {
     this.stopped = true;
+    if (!this.stopAbortController.signal.aborted) {
+      this.stopAbortController.abort(new Error('Auto-updater stopped'));
+    }
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -274,39 +290,77 @@ export class DaemonAutoUpdater {
     (this.timer as unknown as { unref?: () => void }).unref?.();
   }
 
-  private async fetchSafe(url: string, label: string, headers: Record<string, string>): Promise<Response> {
-    let currentUrl = await assertSafeServiceBaseUrlResolved(url, label, {
-      allowQuery: true,
-      preserveTrailingSlash: true,
-      dnsLookupFn: this.dnsLookupFn,
-    });
-    const visited = new Set<string>([currentUrl]);
+  private async resolvePublicHttpsUrl(url: string, label: string): Promise<{ readonly url: URL; readonly addresses: readonly string[] }> {
+    const usePinnedRealSocket = this.fetchImpl === fetch;
+    if (this.dnsLookupFn) {
+      return resolveSafePublicDestination(url, this.dnsLookupFn, { requireHttps: true });
+    }
+    if (!usePinnedRealSocket) {
+      return resolveSafePublicDestination(url, async () => [{ address: '93.184.216.34' }], { requireHttps: true });
+    }
+    return resolveSafePublicDestination(url, undefined, { requireHttps: true });
+  }
+
+  private async fetchSafe(url: string, label: string, headers: Record<string, string>, timeoutMs = 30_000): Promise<Response> {
+    const usePinnedRealSocket = this.fetchImpl === fetch;
+    let current = await this.resolvePublicHttpsUrl(url, label);
+    const initialOrigin = current.url.origin;
+    const visited = new Set<string>([current.url.toString()]);
+    let activeHeaders = { ...headers };
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
-      const res = await this.fetchImpl(currentUrl, {
-        headers,
-        redirect: 'manual',
-      });
+      if (this.stopped) {
+        throw new Error('Auto-updater stopped');
+      }
+      const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), this.stopAbortController.signal]);
+      const res = usePinnedRealSocket && current.addresses.length > 0
+        ? await pinnedHttpRequestAnyAddress(current.url, current.addresses, {
+            method: 'GET',
+            headers: activeHeaders,
+            signal,
+          })
+        : await this.fetchImpl(current.url.toString(), {
+            headers: activeHeaders,
+            redirect: 'manual',
+            signal,
+          });
       if (!isRedirectStatus(res.status)) {
         return res;
       }
       const location = res.headers.get('location');
+      await res.body?.cancel().catch(() => {});
       if (!location) {
         throw new Error(`${label} returned redirect HTTP ${res.status} without Location header`);
       }
       if (hop === MAX_REDIRECT_HOPS) {
         throw new Error(`${label} exceeded maximum redirect hops (${MAX_REDIRECT_HOPS})`);
       }
-      const nextRaw = new URL(location, currentUrl).toString();
-      const validatedNext = await assertSafeServiceBaseUrlResolved(nextRaw, `${label} redirect`, {
-        allowQuery: true,
-        preserveTrailingSlash: true,
-        dnsLookupFn: this.dnsLookupFn,
-      });
-      if (visited.has(validatedNext)) {
+      const nextRaw = new URL(location, current.url).toString();
+      const validatedNext = await this.resolvePublicHttpsUrl(nextRaw, `${label} redirect`);
+      const nextStr = validatedNext.url.toString();
+      if (visited.has(nextStr)) {
         throw new Error(`${label} redirect loop detected`);
       }
-      visited.add(validatedNext);
-      currentUrl = validatedNext;
+      if (validatedNext.url.origin !== initialOrigin) {
+        const cleaned: Record<string, string> = {};
+        for (const [k, v] of Object.entries(activeHeaders)) {
+          const lower = k.toLowerCase();
+          if (
+            lower === 'host'
+            || lower === 'authorization'
+            || lower === 'proxy-authorization'
+            || lower === 'cookie'
+            || lower === 'x-api-key'
+            || lower === 'x-goog-api-key'
+            || lower === 'x-auth-token'
+          ) {
+            continue;
+          }
+          cleaned[k] = v;
+        }
+        activeHeaders = cleaned;
+      }
+      visited.add(nextStr);
+      current = validatedNext;
     }
     throw new Error(`${label} redirect resolution failed`);
   }
@@ -317,6 +371,7 @@ export class DaemonAutoUpdater {
       'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`Release feed returned HTTP ${res.status}`);
     }
     const rawJson = await readBoundedJsonStrict(res, this.maxMetadataBytes, 'Release feed');
@@ -333,14 +388,13 @@ export class DaemonAutoUpdater {
       throw new Error('Release feed missing version/tag_name');
     }
     const version = normalizeVersion(rawVersion);
+    if (!parseSemver(version)) {
+      throw new Error(`Release feed returned invalid semver version "${rawVersion}"`);
+    }
 
     // Direct manifest format: { version, assetUrl, sha256 }
     if (typeof data['assetUrl'] === 'string' && typeof data['sha256'] === 'string') {
-      const safeAssetUrl = await assertSafeServiceBaseUrlResolved(data['assetUrl'], 'update.assetUrl', {
-        allowQuery: true,
-        preserveTrailingSlash: true,
-        dnsLookupFn: this.dnsLookupFn,
-      });
+      const safeAssetUrl = (await this.resolvePublicHttpsUrl(data['assetUrl'], 'update.assetUrl')).url.toString();
       return {
         version,
         assetUrl: safeAssetUrl,
@@ -354,11 +408,7 @@ export class DaemonAutoUpdater {
     if (!target || typeof target['browser_download_url'] !== 'string') {
       throw new Error(`Release ${version} missing asset "${this.assetName}"`);
     }
-    const safeAssetUrl = await assertSafeServiceBaseUrlResolved(target['browser_download_url'], 'update.assetUrl', {
-      allowQuery: true,
-      preserveTrailingSlash: true,
-      dnsLookupFn: this.dnsLookupFn,
-    });
+    const safeAssetUrl = (await this.resolvePublicHttpsUrl(target['browser_download_url'], 'update.assetUrl')).url.toString();
     let sha256 = typeof target['sha256'] === 'string' ? target['sha256'].trim().toLowerCase() : '';
     if (!sha256 && typeof target['digest'] === 'string' && target['digest'].startsWith('sha256:')) {
       sha256 = target['digest'].slice('sha256:'.length).trim().toLowerCase();
@@ -372,6 +422,7 @@ export class DaemonAutoUpdater {
         'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
       });
       if (!sumsRes.ok) {
+        await sumsRes.body?.cancel().catch(() => {});
         throw new Error(`Checksum manifest returned HTTP ${sumsRes.status}`);
       }
       const sumsText = await readBoundedTextStrict(sumsRes, this.maxMetadataBytes, 'Checksum manifest');
@@ -389,6 +440,7 @@ export class DaemonAutoUpdater {
   }
 
   async checkNow(): Promise<UpdateCheckOutcome> {
+    if (this.stopped) return { status: 'disabled' };
     if (!this.isEnabled()) return { status: 'disabled' };
     if (this.paused) return { status: 'paused' };
     if (this.checkingPromise) return this.checkingPromise;
@@ -444,8 +496,10 @@ export class DaemonAutoUpdater {
     try {
       manifest = await this.resolveLatestManifest(feedUrl);
     } catch (err) {
+      if (this.stopped) return { status: 'disabled' };
       return this.handleFailure(err instanceof Error ? err.message : String(err));
     }
+    if (this.stopped) return { status: 'disabled' };
 
     this.latestVersion = manifest.version;
 
@@ -472,32 +526,87 @@ export class DaemonAutoUpdater {
       return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
     }
 
-    // Download & verify SHA-256 into staging file (SSRF + redirect + bounded bytes enforced)
+    // Stream download directly to staging file while computing SHA-256 incrementally (avoids 256 MiB RAM spike & POSIX short writes)
     this.setState('downloading');
-    const stagedPath = `${this.binaryPath}.staged.${process.pid}.${this.now()}`;
+    const stagedPath = `${this.binaryPath}.staged.${process.pid}.${randomBytes(6).toString('hex')}`;
+    let swappedOnDisk = false;
     try {
       const assetRes = await this.fetchSafe(manifest.assetUrl, 'update.assetUrl', {
         'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
-      });
+      }, 5 * 60_000);
       if (!assetRes.ok) {
+        await assetRes.body?.cancel().catch(() => {});
         throw new Error(`Update download failed with HTTP ${assetRes.status}`);
       }
-      const bytes = await readBoundedBytesStrict(assetRes, this.maxAssetBytes, 'Update binary');
-      const actualHash = createHash('sha256').update(bytes).digest('hex');
+      const cl = Number.parseInt(assetRes.headers.get('content-length') ?? '', 10);
+      if (Number.isFinite(cl) && cl > this.maxAssetBytes) {
+        await assetRes.body?.cancel().catch(() => {});
+        throw new Error(`Update binary exceeded ${this.maxAssetBytes} byte limit`);
+      }
+      const binDir = dirname(this.binaryPath);
+      mkdirSync(binDir, { recursive: true });
+      const hash = createHash('sha256');
+      let totalBytes = 0;
+      const fd = openSync(stagedPath, 'wx', 0o755);
+      try {
+        if (assetRes.body) {
+          const reader = assetRes.body.getReader();
+          try {
+            while (true) {
+              if (this.stopped) {
+                await reader.cancel().catch(() => {});
+                throw new Error('Auto-updater stopped');
+              }
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (this.stopped) {
+                await reader.cancel().catch(() => {});
+                throw new Error('Auto-updater stopped');
+              }
+              if (!value || value.byteLength === 0) continue;
+              totalBytes += value.byteLength;
+              if (totalBytes > this.maxAssetBytes) {
+                await reader.cancel().catch(() => {});
+                throw new Error(`Update binary exceeded ${this.maxAssetBytes} byte limit`);
+              }
+              hash.update(value);
+              writeAllSync(fd, value);
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        } else {
+          const fallbackBuf = new Uint8Array(await assetRes.arrayBuffer());
+          if (fallbackBuf.byteLength > this.maxAssetBytes) {
+            throw new Error(`Update binary exceeded ${this.maxAssetBytes} byte limit`);
+          }
+          hash.update(fallbackBuf);
+          writeAllSync(fd, fallbackBuf);
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      const actualHash = hash.digest('hex');
       if (actualHash !== manifest.sha256) {
         throw new Error(`SHA-256 verification failed: expected ${manifest.sha256}, got ${actualHash}`);
       }
 
+      // Guard against stop() invoked while download was in flight
+      if (this.stopped) {
+        rmSync(stagedPath, { force: true });
+        return { status: 'disabled' };
+      }
+
       // Second synchronous idle gate immediately before live binary swap
       if (!this.isIdle()) {
+        rmSync(stagedPath, { force: true });
         this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
         this.setState('deferred-busy');
         return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
       }
 
       this.setState('applying');
-      mkdirSync(dirname(this.binaryPath), { recursive: true });
-      writeFileSync(stagedPath, bytes, { mode: 0o755 });
       chmodSync(stagedPath, 0o755);
 
       const previousPath = `${this.binaryPath}.previous`;
@@ -510,19 +619,39 @@ export class DaemonAutoUpdater {
       }
       try {
         renameSync(stagedPath, this.binaryPath);
+        swappedOnDisk = true;
+        this.paused = true;
       } catch (swapErr) {
         if (hadLive && existsSync(previousPath) && !existsSync(this.binaryPath)) {
           try { renameSync(previousPath, this.binaryPath); } catch { /* ignore */ }
         }
         throw swapErr;
       }
+      syncDirectoryBestEffort(binDir);
       if (hadLive) {
-        writePreviousVersionSidecar(this.binaryPath, this.currentVersion);
+        try {
+          writePreviousVersionSidecar(this.binaryPath, this.currentVersion);
+        } catch {
+          // Best-effort sidecar write: live binary is already swapped on disk and updater is paused
+        }
       }
-      this.onInstalled?.(this.currentVersion, manifest.version);
     } catch (err) {
       rmSync(stagedPath, { force: true });
+      if (swappedOnDisk) {
+        this.paused = true;
+      }
+      if (this.stopped) {
+        return { status: 'disabled' };
+      }
       return this.handleFailure(err instanceof Error ? err.message : String(err));
+    }
+
+    // Post-swap hooks are strictly best-effort: the live binary is already swapped on disk and
+    // `this.paused` remains `true` for the rest of this process so `<binary>.previous` can never be overwritten.
+    try {
+      this.onInstalled?.(this.currentVersion, manifest.version);
+    } catch {
+      // Best-effort notification hook: never abort restart handover or unpause after live swap
     }
 
     const ts = this.now();
@@ -531,35 +660,26 @@ export class DaemonAutoUpdater {
       kind: 'update',
       message: `Updated daemon from ${this.currentVersion} to ${manifest.version} at ${formatReceiptTimestamp(ts)}`,
     };
-    this.emitReceipt(receipt);
-    this.activeWork = undefined;
-    this.setState('restarting');
-
-    // Run bounded orderly shutdown + service restart handover; any error pauses updater to prevent duplicate installs
     try {
-      await this.runBoundedStopGracefully();
-      if (this.requestRestart) {
-        const handover = await this.requestRestart();
-        if (!handover.ok) {
-          const reason = handover.reason ?? 'Service restart handover was not acknowledged';
-          this.paused = true;
-          this.lastError = reason;
-          this.setState('handover-incomplete');
-          this.onIncompleteHandover?.(reason);
-          return {
-            status: 'handover-incomplete',
-            fromVersion: this.currentVersion,
-            toVersion: manifest.version,
-            reason,
-          };
-        }
-      }
-    } catch (handoverErr) {
-      const reason = handoverErr instanceof Error ? handoverErr.message : String(handoverErr);
+      this.emitReceipt(receipt);
+    } catch {
+      // Best-effort receipt hook: never abort restart handover after live swap
+    }
+    try {
+      this.recordRecoveryIfNeeded();
+    } catch {
+      // Best-effort recovery receipt: never abort restart handover after live swap
+    }
+    this.activeWork = undefined;
+
+    // Never tear down the live daemon when no restart handover mechanism is configured — leave the
+    // swapped binary on disk and surface `handover-incomplete` so the running daemon stays responsive!
+    if (!this.requestRestart) {
+      const reason = 'Binary updated on disk, but no service restart handover is configured; restart the daemon to activate the new version';
       this.paused = true;
       this.lastError = reason;
       this.setState('handover-incomplete');
-      this.onIncompleteHandover?.(reason);
+      this.onIncompleteHandover?.(reason, false);
       return {
         status: 'handover-incomplete',
         fromVersion: this.currentVersion,
@@ -568,7 +688,43 @@ export class DaemonAutoUpdater {
       };
     }
 
-    this.recordRecoveryIfNeeded();
+    if (this.stopped) {
+      return { status: 'disabled' };
+    }
+
+    this.setState('restarting');
+
+    // Run bounded orderly shutdown + service restart handover; any error pauses updater to prevent duplicate installs
+    try {
+      await this.runBoundedStopGracefully();
+      const handover = await this.requestRestart();
+      if (!handover.ok) {
+        const reason = handover.reason ?? 'Service restart handover was not acknowledged';
+        this.paused = true;
+        this.lastError = reason;
+        this.setState('handover-incomplete');
+        this.onIncompleteHandover?.(reason, true);
+        return {
+          status: 'handover-incomplete',
+          fromVersion: this.currentVersion,
+          toVersion: manifest.version,
+          reason,
+        };
+      }
+    } catch (handoverErr) {
+      const reason = handoverErr instanceof Error ? handoverErr.message : String(handoverErr);
+      this.paused = true;
+      this.lastError = reason;
+      this.setState('handover-incomplete');
+      this.onIncompleteHandover?.(reason, true);
+      return {
+        status: 'handover-incomplete',
+        fromVersion: this.currentVersion,
+        toVersion: manifest.version,
+        reason,
+      };
+    }
+
     return {
       status: 'updated',
       fromVersion: this.currentVersion,

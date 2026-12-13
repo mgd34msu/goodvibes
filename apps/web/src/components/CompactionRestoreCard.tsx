@@ -14,29 +14,63 @@ export interface CompactionSnapshotSummary {
   readonly messagesAfter: number;
   readonly tokensBeforeEstimate: number;
   readonly tokensAfterEstimate: number;
+  readonly handoffText?: string | undefined;
   readonly lineage?: {
     readonly boundaryId?: string | undefined;
     readonly parentBoundaryId?: string | undefined;
   } | undefined;
 }
 
+export function computeCompactionSavings(snap: {
+  readonly messagesBefore: number;
+  readonly messagesAfter: number;
+  readonly tokensBeforeEstimate: number;
+  readonly tokensAfterEstimate: number;
+}): { readonly compactedCount: number; readonly savedTokens: number; readonly savedPercent: number } {
+  const compactedCount = Math.max(0, snap.messagesBefore - snap.messagesAfter);
+  const savedTokens = Math.max(0, snap.tokensBeforeEstimate - snap.tokensAfterEstimate);
+  const savedPercent =
+    snap.tokensBeforeEstimate > 0
+      ? Math.round((savedTokens / snap.tokensBeforeEstimate) * 100)
+      : 0;
+  return { compactedCount, savedTokens, savedPercent };
+}
+
 export function CompactionRestoreCard(props: {
   readonly client: GoodVibesClient | null;
   readonly sessionId?: string | undefined;
   readonly messageCount: number;
+  readonly disabled?: boolean | undefined;
+  readonly handoffText?: string | undefined;
+  readonly snapshotsOverride?: readonly CompactionSnapshotSummary[] | undefined;
   readonly onRestored: () => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, sessionId, messageCount, onRestored, onNotify } = props;
-  const [snapshots, setSnapshots] = useState<CompactionSnapshotSummary[]>([]);
+  const {
+    client,
+    sessionId,
+    messageCount,
+    disabled = false,
+    handoffText,
+    snapshotsOverride,
+    onRestored,
+    onNotify,
+  } = props;
+  const [snapshots, setSnapshots] = useState<CompactionSnapshotSummary[]>(() =>
+    snapshotsOverride ? [...snapshotsOverride] : [],
+  );
   const [expanded, setExpanded] = useState(false);
   const [confirmSnap, setConfirmSnap] = useState<CompactionSnapshotSummary | null>(null);
   const [restoring, setRestoring] = useState(false);
 
   useEffect(() => {
+    if (snapshotsOverride !== undefined) {
+      setSnapshots([...snapshotsOverride]);
+      return undefined;
+    }
     if (!client || !sessionId) {
       setSnapshots([]);
-      return;
+      return undefined;
     }
     let cancelled = false;
     void client
@@ -52,22 +86,26 @@ export function CompactionRestoreCard(props: {
       .catch(() => {
         if (!cancelled) setSnapshots([]);
       });
-    return () => { cancelled = true; };
-  }, [client, sessionId, messageCount]);
+    return () => {
+      cancelled = true;
+    };
+  }, [client, sessionId, messageCount, snapshotsOverride]);
 
   if (snapshots.length === 0) return null;
   const latest = snapshots[0]!;
-  const compactedCount = Math.max(0, latest.messagesBefore - latest.messagesAfter);
-  const savedTokens = Math.max(0, latest.tokensBeforeEstimate - latest.tokensAfterEstimate);
+  const { compactedCount, savedTokens, savedPercent } = computeCompactionSavings(latest);
+  const effectiveHandoff = (handoffText ?? latest.handoffText ?? '').trim();
+  const restoreBlocked = disabled || restoring;
 
   return (
     <>
-      <div className="gv-compaction-card" role="region" aria-label="Context compaction history">
+      <div className="gv-compaction-card gv-compaction-restore-card" role="region" aria-label="Context compaction history">
         <div className="gv-row-between">
           <button
             type="button"
             className="gv-icon-btn"
             style={{ padding: 0, color: 'var(--text-primary)' }}
+            aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
           >
             {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -77,11 +115,16 @@ export function CompactionRestoreCard(props: {
             </strong>
           </button>
           <div className="gv-row">
-            {savedTokens > 0 && <span className="gv-pill gv-pill-ok">~{savedTokens.toLocaleString()} tok saved</span>}
+            {savedTokens > 0 && (
+              <span className="gv-pill gv-pill-ok">
+                ~{savedTokens.toLocaleString()} tok saved{savedPercent > 0 ? ` (${savedPercent}%)` : ''}
+              </span>
+            )}
             <button
               type="button"
               className="gv-btn"
-              disabled={restoring}
+              disabled={restoreBlocked}
+              title={disabled ? 'Wait for the active turn to finish before restoring context' : 'Restore pre-compaction context'}
               onClick={() => setConfirmSnap(latest)}
             >
               <RotateCcw size={12} /> Restore Pre-Compaction
@@ -92,22 +135,39 @@ export function CompactionRestoreCard(props: {
           <div className="gv-dest-stack" style={{ marginTop: 4 }}>
             <div className="gv-muted">
               Trigger: <strong>{latest.trigger}</strong> · {latest.messagesBefore} → {latest.messagesAfter} msgs ·{' '}
-              ~{latest.tokensBeforeEstimate.toLocaleString()} → ~{latest.tokensAfterEstimate.toLocaleString()} tokens ·{' '}
+              ~{latest.tokensBeforeEstimate.toLocaleString()} → ~{latest.tokensAfterEstimate.toLocaleString()} tokens
+              {savedPercent > 0 ? ` (${savedPercent}% saved)` : ''} ·{' '}
               {new Date(latest.timestamp).toLocaleString()}
             </div>
+            {effectiveHandoff && (
+              <div className="gv-compaction-handoff">
+                <div className="gv-section-label">Compaction Handoff Summary</div>
+                <pre className="gv-code" style={{ whiteSpace: 'pre-wrap' }}>{effectiveHandoff}</pre>
+              </div>
+            )}
             {snapshots.length > 1 && (
               <div className="gv-dest-stack">
                 <div className="gv-section-label">Earlier Snapshots ({snapshots.length - 1})</div>
-                {snapshots.slice(1).map((snap) => (
-                  <div key={snap.snapshotId} className="gv-row-between">
-                    <span>
-                      {new Date(snap.timestamp).toLocaleTimeString()} · {snap.strategy} ({snap.messagesBefore} → {snap.messagesAfter} msgs)
-                    </span>
-                    <button type="button" className="gv-btn" disabled={restoring} onClick={() => setConfirmSnap(snap)}>
-                      Restore
-                    </button>
-                  </div>
-                ))}
+                {snapshots.slice(1).map((snap) => {
+                  const s = computeCompactionSavings(snap);
+                  return (
+                    <div key={snap.snapshotId} className="gv-row-between">
+                      <span>
+                        {new Date(snap.timestamp).toLocaleTimeString()} · {snap.strategy} ({snap.messagesBefore} → {snap.messagesAfter} msgs
+                        {s.savedPercent > 0 ? `, ${s.savedPercent}% saved` : ''})
+                      </span>
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        disabled={restoreBlocked}
+                        title={disabled ? 'Wait for active turn to finish' : 'Restore this snapshot'}
+                        onClick={() => setConfirmSnap(snap)}
+                      >
+                        Restore
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -121,7 +181,7 @@ export function CompactionRestoreCard(props: {
         confirmLabel="Restore Context"
         onCancel={() => setConfirmSnap(null)}
         onConfirm={async () => {
-          if (!client || !sessionId || !confirmSnap) return;
+          if (!client || !sessionId || !confirmSnap || disabled) return;
           const target = confirmSnap;
           setConfirmSnap(null);
           setRestoring(true);

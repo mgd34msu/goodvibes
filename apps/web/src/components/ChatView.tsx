@@ -1,6 +1,4 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import {
   Brain,
   ChevronDown,
@@ -9,7 +7,6 @@ import {
   Cpu,
   Download,
   GitBranch,
-  Image as ImageIcon,
   Mic,
   MicOff,
   Paperclip,
@@ -26,28 +23,35 @@ import {
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
-  REASONING_EFFORTS,
   type DriverId,
   type MessageRecord,
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
-import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { HighlightedCodeBlock } from '../lib/syntax.tsx';
+import { safeGetLocalStorage } from '../lib/safe-browser.ts';
+import {
+  loadPersistedTurnFailures,
+  prepareFailedAssistantDisplay,
+  reconcileTurnFailures,
+  savePersistedTurnFailures,
+} from '../lib/turn-failure.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   WakeWordController,
   getStoredWakePhrase,
   isWakeEnabledInStorage,
+  selectSupportedAudioMimeType,
   setWakeSettingsInStorage,
   type WakeRuntimeState,
 } from '../lib/voice/wake-runtime.ts';
-import { BranchCompareDrawer } from './BranchCompareDrawer.tsx';
+import { BranchCompareDrawer, collectBranchLineage } from './BranchCompareDrawer.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
+import { MarkdownMessage, isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 import { MemoryProvenanceChip } from './MemoryProvenanceChip.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
+import type { SettingsSection } from './SettingsModal.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
 import { WakeBanner, WakeChip } from './WakeIndicator.tsx';
 
@@ -71,57 +75,55 @@ const SLASH_SUGGESTIONS: readonly SlashCommandSuggestion[] = [
   { command: '/model ', description: 'Set active model (e.g. anthropic/claude-sonnet-4)' },
   { command: '/mode ', description: 'Switch permission mode (ask, jev-decides, plan, just-vibes, yolo)' },
   { command: '/diff', description: 'Open Diff & Git inspector' },
+  { command: '/git', description: 'Open Git & Diff multibuffer' },
+  { command: '/terminal', description: 'Open Integrated Terminal (PTY)' },
+  { command: '/preview', description: 'Open Live Preview panel' },
   { command: '/fleet', description: 'Open Agent Fleet cockpit' },
+  { command: '/work', description: 'Navigate to Work & Contracts' },
+  { command: '/library', description: 'Navigate to Library (Memory, Knowledge, Skills)' },
+  { command: '/personal', description: 'Navigate to Personal Ops' },
+  { command: '/places', description: 'Navigate to Places & Phone Node' },
   { command: '/fork', description: 'Fork current session into a new branch' },
   { command: '/export', description: 'Export session as redacted Markdown' },
   { command: '/settings', description: 'Open Settings modal (or use Ctrl+K for all actions)' },
 ];
 
-/** Privacy guard for Markdown images: blocks ALL remote/cross-origin/protocol-relative images until explicitly clicked. */
-function MarkdownImage(props: { readonly src?: string | undefined; readonly alt?: string | undefined }) {
-  const [loaded, setLoaded] = useState(false);
-  const src = props.src?.trim() ?? '';
-  if (!src) return null;
-  const isInlineDataImage = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,/i.test(src);
-  let isRemote = true;
-  let hostLabel = src;
-  if (isInlineDataImage) {
-    isRemote = false;
-  } else if (!src.startsWith('//') && !src.startsWith('\\\\')) {
-    try {
-      const resolved = new URL(src, window.location.href);
-      isRemote = resolved.origin !== window.location.origin;
-      hostLabel = resolved.hostname || src;
-    } catch {
-      isRemote = true;
+export async function retryFailedTurn(params: {
+  readonly client: Pick<GoodVibesClient, 'call' | 'loadSessionDetail'>;
+  readonly sessionId: string;
+  readonly messages: readonly MessageRecord[];
+}): Promise<boolean> {
+  const { client, sessionId, messages } = params;
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user') {
+      lastUserIdx = i;
+      break;
     }
+  }
+  const targetUser = lastUserIdx >= 0 ? messages[lastUserIdx] : undefined;
+  if (!targetUser) return false;
+  const beforeUser = lastUserIdx > 0 ? messages[lastUserIdx - 1] : undefined;
+  if (beforeUser !== undefined) {
+    await client.call('session.rewind', {
+      sessionId,
+      upToMessageId: beforeUser.id,
+    });
   } else {
-    try {
-      const resolved = new URL(`https:${src.replace(/^\\\\/, '//')}`);
-      hostLabel = resolved.hostname || src;
-    } catch {
-      hostLabel = src;
-    }
+    await client.call('session.rewind', {
+      sessionId,
+      clearAll: true,
+    });
   }
-  if (!isRemote || loaded) {
-    return (
-      <img
-        src={src}
-        alt={props.alt ?? 'Image'}
-        referrerPolicy="no-referrer"
-        style={{ maxWidth: '100%', borderRadius: 8, margin: '6px 0' }}
-      />
-    );
-  }
-  return (
-    <span className="gv-img-guard">
-      <ImageIcon size={13} />
-      <span>Remote image blocked for privacy ({hostLabel})</span>
-      <button type="button" className="gv-btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => setLoaded(true)}>
-        Load image
-      </button>
-    </span>
-  );
+  await client.loadSessionDetail(sessionId);
+  await client.call('turn.send', {
+    sessionId,
+    content: targetUser.content,
+    ...(targetUser.attachments && targetUser.attachments.length > 0
+      ? { attachments: targetUser.attachments }
+      : {}),
+  });
+  return true;
 }
 
 function readFileAsBase64(file: File): Promise<string> {
@@ -149,7 +151,7 @@ export function ChatView(props: {
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSelectSession: (sessionId: string) => void;
   readonly onEnsureSession: () => Promise<string | undefined>;
-  readonly onOpenSettings: () => void;
+  readonly onOpenSettings: (section?: SettingsSection) => void;
   readonly onOpenInspectorTab: (tab: 'fleet' | 'git' | 'terminal' | 'preview') => void;
 }) {
   const {
@@ -173,6 +175,7 @@ export function ChatView(props: {
   const [dragging, setDragging] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState('');
+  const [sentWhileEditingDraft, setSentWhileEditingDraft] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgText, setEditingMsgText] = useState('');
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
@@ -180,8 +183,9 @@ export function ChatView(props: {
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [recording, setRecording] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
-  const [lastFailureBySession, setLastFailureBySession] = useState<Record<string, string>>({});
-  const [showMemoryProvenance, setShowMemoryProvenance] = useState<boolean>(() => window.localStorage.getItem('gv_show_memory_provenance') === '1');
+  const [lastFailureBySession, setLastFailureBySession] = useState<Record<string, string>>(loadPersistedTurnFailures);
+  const [showMemoryProvenance, setShowMemoryProvenance] = useState<boolean>(() => safeGetLocalStorage('gv_show_memory_provenance') === '1');
+  const [sending, setSending] = useState(false);
   const [wakeEnabled, setWakeEnabled] = useState<boolean>(isWakeEnabledInStorage);
   const [wakePhrase, setWakePhrase] = useState<string>(getStoredWakePhrase);
   const [wakeState, setWakeState] = useState<WakeRuntimeState>('off');
@@ -245,6 +249,7 @@ export function ChatView(props: {
 
   const recognitionRef = useRef<{ stop(): void } | null>(null);
   const mediaRecorderRef = useRef<{ recorder: MediaRecorder; stream: MediaStream } | null>(null);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const recordingPendingRef = useRef(false);
   const unmountedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -258,6 +263,13 @@ export function ChatView(props: {
       recordingPendingRef.current = false;
       try { recognitionRef.current?.stop(); } catch { /* ignore */ }
       recognitionRef.current = null;
+      if (activeAudioRef.current) {
+        try {
+          activeAudioRef.current.pause();
+          activeAudioRef.current.src = '';
+        } catch { /* ignore */ }
+        activeAudioRef.current = null;
+      }
       if (mediaRecorderRef.current) {
         const { recorder, stream } = mediaRecorderRef.current;
         recorder.ondataavailable = null;
@@ -270,18 +282,24 @@ export function ChatView(props: {
     };
   }, []);
 
-  // Track live turn.failed events per session for actionable TurnFailureRow
+  // Track live turn.failed events per session for actionable TurnFailureRow (persisted across route switches)
   useEffect(() => {
+    setLastFailureBySession(loadPersistedTurnFailures());
     if (!client) return;
     return client.subscribeEvents((env) => {
       const ev = env.event;
       if (ev.type === 'turn.failed') {
-        setLastFailureBySession((prev) => ({ ...prev, [ev.sessionId]: ev.error }));
-      } else if (ev.type === 'turn.started' || ev.type === 'turn.completed') {
+        setLastFailureBySession((prev) => {
+          const next = { ...prev, [ev.sessionId]: ev.error };
+          savePersistedTurnFailures(next);
+          return next;
+        });
+      } else if (ev.type === 'turn.started' || ev.type === 'turn.completed' || ev.type === 'session.deleted') {
         setLastFailureBySession((prev) => {
           if (!(ev.sessionId in prev)) return prev;
           const next = { ...prev };
           delete next[ev.sessionId];
+          savePersistedTurnFailures(next);
           return next;
         });
       }
@@ -314,15 +332,42 @@ export function ChatView(props: {
   const lastUsage = activeSessionId ? state.lastUsageBySession[activeSessionId] : undefined;
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
 
-  // Branch / fork siblings & children for the active session
-  const branchSiblings = useMemo(() => {
-    if (!activeSession) return [];
-    const rootId = activeSession.parentSessionId ?? activeSession.id;
-    const related = state.sessions.filter(
-      (s) => s.id === rootId || s.parentSessionId === rootId || s.parentSessionId === activeSession.id,
-    );
-    return related.length > 1 ? related : [];
-  }, [activeSession, state.sessions]);
+  // Reconcile persisted failures whenever sessions or messages update (handles completions/deletions while unmounted)
+  useEffect(() => {
+    const sessionListAuthoritative = state.connection === 'connected' || state.cursor > 0 || state.sessions.length > 0;
+    const mergedMessages: Record<string, readonly MessageRecord[]> = activeSessionId
+      ? { ...state.messagesBySession, [activeSessionId]: messages }
+      : state.messagesBySession;
+    setLastFailureBySession((prev) => {
+      const { next, changed } = reconcileTurnFailures({
+        failures: prev,
+        sessions: state.sessions,
+        messagesBySession: mergedMessages,
+        sessionListAuthoritative,
+      });
+      if (!changed) return prev;
+      savePersistedTurnFailures(next);
+      return next;
+    });
+  }, [activeSessionId, messages, state.sessions, state.messagesBySession, state.connection, state.cursor]);
+
+  // Reconcile queued-message edit if the edited item is dequeued and sent mid-edit
+  useEffect(() => {
+    if (!editingQueueId) return;
+    if (!queued.some((item) => item.id === editingQueueId)) {
+      const preserved = editingQueueText.trim();
+      setEditingQueueId(null);
+      if (preserved) {
+        setSentWhileEditingDraft(preserved);
+      }
+    }
+  }, [editingQueueId, editingQueueText, queued]);
+
+  // Full ancestor/descendant lineage for the active session (multi-level forks + cousins)
+  const branchSiblings = useMemo(
+    () => collectBranchLineage(activeSession, state.sessions),
+    [activeSession, state.sessions],
+  );
 
   // In-chat search matches
   const searchMatches = useMemo(() => {
@@ -396,18 +441,25 @@ export function ChatView(props: {
   useEffect(() => {
     if (mentionQuery === null || !client || state.connection !== 'connected') {
       setMentionFiles([]);
-      return;
+      return undefined;
     }
+    let cancelled = false;
     const timer = setTimeout(() => {
       void client
         .call<{ files: string[] }>('workspace.files', { cwd: activeCwd || '.', query: mentionQuery, limit: 10 })
         .then((res) => {
+          if (cancelled) return;
           setMentionFiles(res.files ?? []);
           setMentionIndex(0);
         })
-        .catch(() => setMentionFiles([]));
+        .catch(() => {
+          if (!cancelled) setMentionFiles([]);
+        });
     }, 100);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [mentionQuery, client, state.connection, activeCwd]);
 
   const applyMention = (filePath: string): void => {
@@ -500,14 +552,19 @@ export function ChatView(props: {
       }
     }
     const { prompt, wireAttachments } = buildOutboundPayload();
-    if (!prompt) return;
+    if (!prompt || sending) return;
     const sid = await onEnsureSession();
     if (!sid) return;
-    setComposer('');
-    setAttachments([]);
+    setSending(true);
     try {
       if (steer && isTurnActive) {
-        await client.call('turn.steer', { sessionId: sid, content: prompt });
+        await client.call('turn.steer', {
+          sessionId: sid,
+          content: prompt,
+          ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
+        });
+        setComposer('');
+        setAttachments([]);
         onNotify('Steered active turn', 'info');
       } else {
         await client.call('turn.send', {
@@ -515,9 +572,14 @@ export function ChatView(props: {
           content: prompt,
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         });
+        setComposer('');
+        setAttachments([]);
       }
     } catch (err) {
+      // Preserve composer text and attachments when send/steer fails
       onNotify(errMsg(err), 'error');
+    } finally {
+      setSending(false);
     }
   };
 
@@ -592,7 +654,7 @@ export function ChatView(props: {
         }
         recordingPendingRef.current = false;
         try {
-          const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+          const mimeType = selectSupportedAudioMimeType();
           const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
           const chunks: Blob[] = [];
           recorder.ondataavailable = (ev) => {
@@ -611,7 +673,8 @@ export function ChatView(props: {
             mediaRecorderRef.current = null;
             if (unmountedRef.current) return;
             setRecording(false);
-            const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+            const effectiveMime = mimeType || recorder.mimeType || 'audio/webm';
+            const blob = new Blob(chunks, { type: effectiveMime });
             if (blob.size === 0) return;
             const reader = new FileReader();
             reader.onload = () => {
@@ -621,7 +684,7 @@ export function ChatView(props: {
               if (!base64) return;
               void client.call<{ text: string }>('voice.transcribe', {
                 audioBase64: base64,
-                mimeType: blob.type || 'audio/webm',
+                mimeType: blob.type || effectiveMime,
               }).then((res) => {
                 if (!unmountedRef.current && res.text?.trim()) {
                   setComposer((prev) => (prev ? `${prev} ${res.text.trim()}` : res.text.trim()));
@@ -682,6 +745,7 @@ export function ChatView(props: {
           client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).catch(() => ({ value: null })),
           client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).catch(() => ({ value: null })),
         ]);
+        if (unmountedRef.current) return;
         const ttsProvider = typeof provRes.value === 'string' && provRes.value.trim() ? provRes.value.trim() : undefined;
         const ttsVoice = typeof voiceRes.value === 'string' && voiceRes.value.trim() ? voiceRes.value.trim() : undefined;
         const res = await client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
@@ -689,14 +753,29 @@ export function ChatView(props: {
           ...(ttsProvider ? { provider: ttsProvider } : {}),
           ...(ttsVoice ? { voice: ttsVoice } : {}),
         });
+        if (unmountedRef.current) return;
+        if (activeAudioRef.current) {
+          try {
+            activeAudioRef.current.pause();
+            activeAudioRef.current.src = '';
+          } catch { /* ignore */ }
+          activeAudioRef.current = null;
+        }
         const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
+        activeAudioRef.current = audio;
+        audio.onended = () => {
+          if (activeAudioRef.current === audio) activeAudioRef.current = null;
+        };
         await audio.play();
-        onNotify('Playing speech via mod-voice TTS', 'info');
+        if (!unmountedRef.current) {
+          onNotify('Playing speech via mod-voice TTS', 'info');
+        }
         return;
       } catch {
         // Fallback cleanly to local browser Web Speech API
       }
     }
+    if (unmountedRef.current) return;
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text.slice(0, 1000));
@@ -728,6 +807,13 @@ export function ChatView(props: {
         upToMessageId: msg.id,
       });
       await client.loadSessionDetail(activeSessionId);
+      setLastFailureBySession((prev) => {
+        if (!(activeSessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[activeSessionId];
+        savePersistedTurnFailures(next);
+        return next;
+      });
       onNotify(`Rewound conversation (${res.removedMessages} newer messages removed)`, 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
@@ -779,6 +865,22 @@ export function ChatView(props: {
     if (userIdx === -1) return;
     const prompt = messages[userIdx]!.content;
     await handleEditAndResend(userIdx, prompt);
+  };
+
+  const handleRetryFailedTurn = async (): Promise<void> => {
+    if (!client || !activeSessionId) return;
+    try {
+      const retried = await retryFailedTurn({
+        client,
+        sessionId: activeSessionId,
+        messages,
+      });
+      if (retried) {
+        onNotify('Retrying turn…', 'info');
+      }
+    } catch (err) {
+      onNotify(errMsg(err), 'error');
+    }
   };
 
   const handleExportSession = async (format: 'markdown' | 'json'): Promise<void> => {
@@ -930,268 +1032,325 @@ export function ChatView(props: {
           );
         })}
 
-        <CompactionRestoreCard
-          client={client}
-          sessionId={activeSessionId}
-          messageCount={messages.length}
-          onRestored={() => {
-            if (activeSessionId && client) {
-              void client.loadSessionDetail(activeSessionId).catch(() => {});
-            }
-          }}
-          onNotify={onNotify}
-        />
+        {(() => {
+          const compactionBoundaryIdx = messages.findIndex(
+            (m) => m.role === 'system' && /compaction|compacted|summary/i.test(m.content),
+          );
+          const compactionHandoff = compactionBoundaryIdx >= 0 ? messages[compactionBoundaryIdx]?.content : undefined;
+          const compactionCard = (
+            <CompactionRestoreCard
+              key="compaction-restore-inline"
+              client={client}
+              sessionId={activeSessionId}
+              messageCount={messages.length}
+              disabled={isTurnActive}
+              handoffText={compactionHandoff}
+              onRestored={() => {
+                if (activeSessionId && client) {
+                  void client.loadSessionDetail(activeSessionId).catch(() => {});
+                }
+              }}
+              onNotify={onNotify}
+            />
+          );
 
-        {messages.length === 0 ? (
-          <div className="gv-empty-hero">
-            <div className="gv-hero-gem">◆</div>
-            <h2>How can GoodVibes help?</h2>
-            <p className="gv-muted">
-              Unified event-sourced streaming across GoodVibes Native and concurrent per-provider CLI harnesses
-              {activeProjectName ? ` in ${activeProjectName}` : ''}.
-            </p>
-            <div className="gv-row-wrap" style={{ justifyContent: 'center' }}>
-              <button type="button" className="gv-btn" onClick={() => setComposer('Inspect the working tree and summarize recent changes.')}>
-                Inspect working tree
-              </button>
-              <button type="button" className="gv-btn" onClick={() => onOpenInspectorTab('git')}>
-                Review Diff &amp; Worktrees
-              </button>
-              <button type="button" className="gv-btn" onClick={() => onOpenInspectorTab('fleet')}>
-                Check Agent Fleet
-              </button>
-              <button type="button" className="gv-btn" onClick={onOpenSettings}>
-                Configure Models &amp; Harnesses
-              </button>
-            </div>
-          </div>
-        ) : (
-          messages.map((m, idx) => {
-            const thinkingText = state.thinkingByMessage[m.id];
-            const isThinkingExpanded = Boolean(expandedThinking[m.id]);
-            const isSearchHit = searchMatches.includes(m.id);
+          if (messages.length === 0) {
             return (
-              <article
-                key={m.id}
-                ref={(el) => { msgRefs.current[m.id] = el; }}
-                className={`gv-message ${m.role} ${isSearchHit ? 'search-match' : ''}`}
-              >
-                <div className="gv-message-meta">
-                  <span>
-                    <strong>{m.role === 'user' ? 'You' : `GoodVibes${m.driverId ? ` · ${m.driverId}` : ''}`}</strong>
-                    {m.deliveryState !== 'sent' && <span className="gv-pill" style={{ marginLeft: 8 }}>{m.deliveryState}</span>}
-                  </span>
-                  <div className="gv-msg-actions">
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      title="Copy message"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(m.content).catch(() => {});
-                        onNotify('Copied message', 'info');
-                      }}
-                    >
-                      <Copy size={13} />
+              <>
+                {compactionCard}
+                <div className="gv-empty-hero">
+                  <div className="gv-hero-gem">◆</div>
+                  <h2>How can GoodVibes help?</h2>
+                  <p className="gv-muted">
+                    Unified event-sourced streaming across GoodVibes Native and concurrent per-provider CLI harnesses
+                    {activeProjectName ? ` in ${activeProjectName}` : ''}.
+                  </p>
+                  <div className="gv-row-wrap" style={{ justifyContent: 'center' }}>
+                    <button type="button" className="gv-btn" onClick={() => setComposer('Inspect the working tree and summarize recent changes.')}>
+                      Inspect working tree
                     </button>
-                    {m.role === 'user' && (
-                      <button
-                        type="button"
-                        className="gv-icon-btn"
-                        title="Edit & resend"
-                        onClick={() => {
-                          setEditingMsgId(m.id);
-                          setEditingMsgText(m.content);
-                        }}
-                      >
-                        <Pencil size={13} />
-                      </button>
-                    )}
-                    {m.role === 'assistant' && !isTurnActive && (
-                      <button
-                        type="button"
-                        className="gv-icon-btn"
-                        title="Regenerate response"
-                        onClick={() => void handleRegenerate(idx)}
-                      >
-                        <RefreshCw size={13} />
-                      </button>
-                    )}
-                    <button type="button" className="gv-icon-btn" title="Fork session from here" onClick={() => void handleForkAt(m)}>
-                      <GitBranch size={13} />
+                    <button type="button" className="gv-btn" onClick={() => onOpenInspectorTab('git')}>
+                      Review Diff &amp; Worktrees
                     </button>
-                    <button type="button" className="gv-icon-btn" title="Rewind conversation to this message" onClick={() => void handleRewindTo(m)}>
-                      <RotateCcw size={13} />
+                    <button type="button" className="gv-btn" onClick={() => onOpenInspectorTab('fleet')}>
+                      Check Agent Fleet
                     </button>
-                    {m.role === 'assistant' && m.content && (
-                      <button type="button" className="gv-icon-btn" title="Speak message" onClick={() => void speakMessage(m.content)}>
-                        <Volume2 size={13} />
-                      </button>
-                    )}
-                    <button type="button" className="gv-icon-btn" title="Export session Markdown" onClick={() => void handleExportSession('markdown')}>
-                      <Download size={13} />
+                    <button type="button" className="gv-btn" onClick={() => onOpenSettings('harnesses')}>
+                      Configure Models &amp; Harnesses
                     </button>
                   </div>
                 </div>
+              </>
+            );
+          }
 
-                {/* Live collapsible Thinking / Reasoning block */}
-                {thinkingText && (
-                  <div className="gv-thinking-block">
-                    <button
-                      type="button"
-                      className="gv-thinking-head"
-                      onClick={() => setExpandedThinking((prev) => ({ ...prev, [m.id]: !prev[m.id] }))}
+          const sessionListAuthoritative = state.connection === 'connected' || state.cursor > 0 || state.sessions.length > 0;
+          const trailingMsg = messages[messages.length - 1];
+          const isTrailingCompletedAssistant = trailingMsg?.role === 'assistant' && trailingMsg.deliveryState === 'sent';
+          const isActiveSessionMissing = Boolean(
+            activeSessionId && sessionListAuthoritative && !state.sessions.some((s) => s.id === activeSessionId),
+          );
+          const liveFailure = activeSessionId && !isTrailingCompletedAssistant && !isActiveSessionMissing
+            ? lastFailureBySession[activeSessionId]
+            : undefined;
+          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : undefined;
+          const failedTrailingThinking = failedTrailing
+            ? (state.thinkingByMessage[failedTrailing.id] ?? failedTrailing.thinking)
+            : undefined;
+          const failedTrailingDisplay = failedTrailing && failedTrailing.role === 'assistant'
+            ? prepareFailedAssistantDisplay({
+                message: failedTrailing,
+                thinkingText: failedTrailingThinking,
+                liveFailure,
+              })
+            : undefined;
+          const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'Turn failed' : undefined);
+          const hasFailureRow = Boolean(!isTurnActive && failureText);
+
+          return (
+            <>
+              {compactionBoundaryIdx < 0 && compactionCard}
+              {messages.map((m, idx) => {
+                const isFailedTrailingAssistant = Boolean(
+                  hasFailureRow && failedTrailing && m.id === failedTrailing.id && m.role === 'assistant',
+                );
+                // Suppress trailing failed assistant bubble ONLY when it has no partial text, tools, reasoning, or attachments
+                if (isFailedTrailingAssistant && failedTrailingDisplay?.suppressBubble) {
+                  return idx === compactionBoundaryIdx ? compactionCard : null;
+                }
+                const displayContent = isFailedTrailingAssistant && failedTrailingDisplay
+                  ? failedTrailingDisplay.displayContent
+                  : m.content;
+                const thinkingText = state.thinkingByMessage[m.id] ?? m.thinking;
+                const isThinkingExpanded = Boolean(expandedThinking[m.id]);
+                const isSearchHit = searchMatches.includes(m.id);
+                return (
+                  <div key={m.id}>
+                    <article
+                      ref={(el) => { msgRefs.current[m.id] = el; }}
+                      className={`gv-message ${m.role} ${isSearchHit ? 'search-match' : ''}`}
                     >
-                      <span className="gv-row">
-                        {isThinkingExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                        <Brain size={13} />
-                        <span>Reasoning ({thinkingText.length} chars)</span>
-                      </span>
-                      <span className="gv-pill">{isThinkingExpanded ? 'hide' : 'show'}</span>
-                    </button>
-                    {isThinkingExpanded && <pre className="gv-thinking-body">{thinkingText}</pre>}
-                  </div>
-                )}
-
-                {/* Attached images/files preview */}
-                {(m.attachments ?? []).length > 0 && (
-                  <div className="gv-row-wrap" style={{ margin: '6px 0' }}>
-                    {m.attachments!.map((att) =>
-                      att.mimeType.startsWith('image/') && att.dataBase64 ? (
-                        <img
-                          key={att.id}
-                          src={`data:${att.mimeType};base64,${att.dataBase64}`}
-                          alt={att.name}
-                          style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--border)' }}
-                        />
-                      ) : att.mimeType === 'application/pdf' ? (
-                        <span key={att.id} className="gv-pill gv-pill-ok"><Paperclip size={11} /> PDF · {att.name}</span>
-                      ) : (
-                        <span key={att.id} className="gv-pill"><Paperclip size={11} /> {att.name}</span>
-                      ),
-                    )}
-                  </div>
-                )}
-
-                {(m.tools ?? []).map((t) => {
-                  const isExpanded = Boolean(expandedTools[t.callId]);
-                  const durationMs = t.finishedAt ? Math.max(0, t.finishedAt - t.startedAt) : null;
-                  return (
-                    <div key={t.callId} className={`gv-tool-card ${t.status}`}>
-                      <button
-                        type="button"
-                        className="gv-tool-card-head"
-                        onClick={() => setExpandedTools((prev) => ({ ...prev, [t.callId]: !prev[t.callId] }))}
-                      >
-                        <span className="gv-tool-left">
-                          {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                          <span className={`gv-dot ${t.status}`} />
-                          <span className="gv-tool-label">{t.label}</span>
+                      <div className="gv-message-meta">
+                        <span>
+                          <strong>{m.role === 'user' ? 'You' : `GoodVibes${m.driverId ? ` · ${m.driverId}` : ''}`}</strong>
+                          {m.deliveryState !== 'sent' && <span className="gv-pill" style={{ marginLeft: 8 }}>{m.deliveryState}</span>}
                         </span>
-                        <span className="gv-tool-right">
-                          {durationMs !== null && <span>{durationMs}ms</span>}
-                          <span className="gv-pill">{t.status}</span>
-                        </span>
-                      </button>
-                      {isExpanded && (t.detail || t.error) && (
-                        <div className="gv-tool-detail">
-                          {t.detail && <pre className="gv-code"><AnsiText text={t.detail} /></pre>}
-                          {t.error && <div className="gv-text-danger">{t.error}</div>}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-
-                {editingMsgId === m.id ? (
-                  <div className="gv-dest-stack" style={{ marginTop: 6 }}>
-                    <textarea
-                      className="gv-input"
-                      rows={3}
-                      value={editingMsgText}
-                      onChange={(e) => setEditingMsgText(e.target.value)}
-                    />
-                    <div className="gv-row">
-                      <button type="button" className="gv-btn gv-btn-accent" onClick={() => void handleEditAndResend(idx, editingMsgText)}>
-                        Save &amp; Resend
-                      </button>
-                      <button type="button" className="gv-btn" onClick={() => setEditingMsgId(null)}>Cancel</button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="gv-markdown">
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm]}
-                      components={{
-                        a({ href, children }) {
-                          return (
-                            <a
-                              href={href}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={(e) => {
-                                if (href) {
-                                  e.preventDefault();
-                                  void openExternalUrl(href);
-                                }
+                        <div className="gv-msg-actions">
+                          <button
+                            type="button"
+                            className="gv-icon-btn"
+                            title="Copy message"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(displayContent).catch(() => {});
+                              onNotify('Copied message', 'info');
+                            }}
+                          >
+                            <Copy size={13} />
+                          </button>
+                          {m.role === 'user' && (
+                            <button
+                              type="button"
+                              className="gv-icon-btn"
+                              title="Edit & resend"
+                              onClick={() => {
+                                setEditingMsgId(m.id);
+                                setEditingMsgText(m.content);
                               }}
                             >
-                              {children}
-                            </a>
-                          );
-                        },
-                        img({ src, alt }) {
-                          return <MarkdownImage src={src} alt={alt} />;
-                        },
-                        code({ className, children }) {
-                          const raw = String(children ?? '');
-                          const isBlock = Boolean(className) || raw.includes('\n');
-                          if (!isBlock) return <code className="gv-inline-code">{children}</code>;
-                          return <HighlightedCodeBlock code={raw} language={className} />;
-                        },
-                      }}
-                    >
-                      {m.content}
-                    </ReactMarkdown>
-                    {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
+                              <Pencil size={13} />
+                            </button>
+                          )}
+                          {m.role === 'assistant' && !isTurnActive && (
+                            <button
+                              type="button"
+                              className="gv-icon-btn"
+                              title="Regenerate response"
+                              onClick={() => void handleRegenerate(idx)}
+                            >
+                              <RefreshCw size={13} />
+                            </button>
+                          )}
+                          <button type="button" className="gv-icon-btn" title="Fork session from here" onClick={() => void handleForkAt(m)}>
+                            <GitBranch size={13} />
+                          </button>
+                          <button type="button" className="gv-icon-btn" title="Rewind conversation to this message" onClick={() => void handleRewindTo(m)}>
+                            <RotateCcw size={13} />
+                          </button>
+                          {m.role === 'assistant' && displayContent && (
+                            <button type="button" className="gv-icon-btn" title="Speak message" onClick={() => void speakMessage(displayContent)}>
+                              <Volume2 size={13} />
+                            </button>
+                          )}
+                          <button type="button" className="gv-icon-btn" title="Export session Markdown" onClick={() => void handleExportSession('markdown')}>
+                            <Download size={13} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Live collapsible Thinking / Reasoning block */}
+                      {thinkingText && (
+                        <div className="gv-thinking-block">
+                          <button
+                            type="button"
+                            className="gv-thinking-head"
+                            onClick={() => setExpandedThinking((prev) => ({ ...prev, [m.id]: !prev[m.id] }))}
+                          >
+                            <span className="gv-row">
+                              {isThinkingExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                              <Brain size={13} />
+                              <span>Reasoning ({thinkingText.length} chars)</span>
+                            </span>
+                            <span className="gv-pill">{isThinkingExpanded ? 'hide' : 'show'}</span>
+                          </button>
+                          {isThinkingExpanded && <pre className="gv-thinking-body">{thinkingText}</pre>}
+                        </div>
+                      )}
+
+                      {/* Attached images/files preview (raster images only; blocks SVG script execution) */}
+                      {(m.attachments ?? []).length > 0 && (
+                        <div className="gv-row-wrap" style={{ margin: '6px 0' }}>
+                          {m.attachments!.map((att) =>
+                            isSafeAttachmentImageMime(att.mimeType) && att.dataBase64 ? (
+                              <img
+                                key={att.id}
+                                src={`data:${att.mimeType};base64,${att.dataBase64}`}
+                                alt={att.name}
+                                style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--border)' }}
+                              />
+                            ) : att.mimeType === 'application/pdf' ? (
+                              <span key={att.id} className="gv-pill gv-pill-ok"><Paperclip size={11} /> PDF · {att.name}</span>
+                            ) : (
+                              <span key={att.id} className="gv-pill"><Paperclip size={11} /> {att.name}</span>
+                            ),
+                          )}
+                        </div>
+                      )}
+
+                      {(m.tools ?? []).map((t) => {
+                        const isExpanded = Boolean(expandedTools[t.callId]);
+                        const durationMs = t.finishedAt ? Math.max(0, t.finishedAt - t.startedAt) : null;
+                        return (
+                          <div key={t.callId} className={`gv-tool-card ${t.status}`}>
+                            <button
+                              type="button"
+                              className="gv-tool-card-head"
+                              onClick={() => setExpandedTools((prev) => ({ ...prev, [t.callId]: !prev[t.callId] }))}
+                            >
+                              <span className="gv-tool-left">
+                                {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                <span className={`gv-dot ${t.status}`} />
+                                <span className="gv-tool-label">{t.label}</span>
+                              </span>
+                              <span className="gv-tool-right">
+                                {durationMs !== null && <span>{durationMs}ms</span>}
+                                <span className="gv-pill">{t.status}</span>
+                              </span>
+                            </button>
+                            {isExpanded && (t.detail || t.error) && (
+                              <div className="gv-tool-detail">
+                                {t.detail && <pre className="gv-code"><AnsiText text={t.detail} /></pre>}
+                                {t.error && <div className="gv-text-danger">{t.error}</div>}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      {editingMsgId === m.id ? (
+                        <div className="gv-dest-stack" style={{ marginTop: 6 }}>
+                          <textarea
+                            className="gv-input"
+                            rows={3}
+                            value={editingMsgText}
+                            onChange={(e) => setEditingMsgText(e.target.value)}
+                          />
+                          <div className="gv-row">
+                            <button type="button" className="gv-btn gv-btn-accent" onClick={() => void handleEditAndResend(idx, editingMsgText)}>
+                              Save &amp; Resend
+                            </button>
+                            <button type="button" className="gv-btn" onClick={() => setEditingMsgId(null)}>Cancel</button>
+                          </div>
+                        </div>
+                      ) : (displayContent.trim().length > 0 || m.deliveryState === 'streaming' || m.role === 'user') ? (
+                        <div className="gv-markdown">
+                          <MarkdownMessage content={displayContent} streaming={m.deliveryState === 'streaming'} />
+                          {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
+                        </div>
+                      ) : null}
+                      {m.role === 'assistant' && m.deliveryState === 'sent' && (
+                        <MemoryProvenanceChip
+                          client={client}
+                          enabled={showMemoryProvenance}
+                          content={m.content}
+                          tools={m.tools}
+                          onNotify={onNotify}
+                        />
+                      )}
+                    </article>
+                    {idx === compactionBoundaryIdx && compactionCard}
                   </div>
-                )}
-                {m.role === 'assistant' && m.deliveryState === 'sent' && (
-                  <MemoryProvenanceChip
-                    client={client}
-                    enabled={showMemoryProvenance}
-                    content={m.content}
-                    toolDetails={(m.tools ?? []).map((t) => t.detail ?? '')}
-                    onNotify={onNotify}
-                  />
-                )}
-              </article>
-            );
-          })
-        )}
+                );
+              })}
+            </>
+          );
+        })()}
         {(() => {
-          const liveFailure = activeSessionId ? lastFailureBySession[activeSessionId] : undefined;
+          const sessionListAuthoritative = state.connection === 'connected' || state.cursor > 0 || state.sessions.length > 0;
           const trailingMsg = messages[messages.length - 1];
+          const isTrailingCompletedAssistant = trailingMsg?.role === 'assistant' && trailingMsg.deliveryState === 'sent';
+          const isActiveSessionMissing = Boolean(
+            activeSessionId && sessionListAuthoritative && !state.sessions.some((s) => s.id === activeSessionId),
+          );
+          const liveFailure = activeSessionId && !isTrailingCompletedAssistant && !isActiveSessionMissing
+            ? lastFailureBySession[activeSessionId]
+            : undefined;
           const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : undefined;
-          const failureText = liveFailure ?? (failedTrailing ? failedTrailing.content || 'Turn failed' : undefined);
+          const failedTrailingThinking = failedTrailing
+            ? (state.thinkingByMessage[failedTrailing.id] ?? failedTrailing.thinking)
+            : undefined;
+          const failedTrailingDisplay = failedTrailing && failedTrailing.role === 'assistant'
+            ? prepareFailedAssistantDisplay({
+                message: failedTrailing,
+                thinkingText: failedTrailingThinking,
+                liveFailure,
+              })
+            : undefined;
+          const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'Turn failed' : undefined);
           if (!failureText || isTurnActive) return null;
           return (
             <TurnFailureRow
               errorText={failureText}
-              onRetry={() => {
-                const lastUserIdx = [...messages].reverse().findIndex((m) => m.role === 'user');
-                if (lastUserIdx >= 0) {
-                  const idx = messages.length - 1 - lastUserIdx;
-                  const target = messages[idx];
-                  if (target) void handleEditAndResend(idx, target.content);
-                }
-              }}
+              onRetry={() => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
-              onSignIn={onOpenSettings}
+              onSignIn={() => onOpenSettings('providers')}
             />
           );
         })()}
         <div ref={scrollEndRef} />
       </section>
+
+      {sentWhileEditingDraft && (
+        <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
+          <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <span>That queued message was sent while you were editing it. Your edited draft was preserved.</span>
+            <div className="gv-row">
+              <button
+                type="button"
+                className="gv-btn gv-btn-accent"
+                onClick={() => {
+                  setComposer((prev) => (prev.trim() ? `${prev.trim()}\n${sentWhileEditingDraft}` : sentWhileEditingDraft));
+                  setSentWhileEditingDraft(null);
+                }}
+              >
+                Move to composer
+              </button>
+              <button type="button" className="gv-btn" onClick={() => setSentWhileEditingDraft(null)}>
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {queued.length > 0 && (
         <section className="gv-queued-tray" aria-label="Queued follow-up messages">
@@ -1199,63 +1358,77 @@ export function ChatView(props: {
             <strong>Queued Follow-Ups ({queued.length}) — will run in order</strong>
             <span className="gv-muted" style={{ fontSize: 12 }}>Edit, delete, or press Ctrl+Enter to steer now</span>
           </div>
-          {queued.map((item, idx) => (
-            <div key={item.id} className="gv-queued-item">
-              {editingQueueId === item.id ? (
-                <div className="gv-row" style={{ flex: 1 }}>
-                  <input
-                    className="gv-input"
-                    style={{ flex: 1 }}
-                    value={editingQueueText}
-                    onChange={(e) => setEditingQueueText(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-accent"
-                    onClick={async () => {
-                      if (!activeSessionId || !editingQueueText.trim()) return;
-                      try {
-                        await client?.call('queue.edit', {
-                          sessionId: activeSessionId,
-                          itemId: item.id,
-                          content: editingQueueText.trim(),
-                        });
-                        setEditingQueueId(null);
-                      } catch (err) {
-                        onNotify(errMsg(err), 'error');
-                      }
-                    }}
-                  >
-                    Save
-                  </button>
-                  <button type="button" className="gv-btn" onClick={() => setEditingQueueId(null)}>Cancel</button>
-                </div>
-              ) : (
-                <>
-                  <span><strong>#{idx + 1}</strong> {item.content}</span>
-                  <div className="gv-row">
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      onClick={() => {
-                        setEditingQueueId(item.id);
-                        setEditingQueueText(item.content);
+          {queued.map((item, idx) => {
+            const saveQueuedEdit = async (): Promise<void> => {
+              if (!activeSessionId || !editingQueueText.trim()) return;
+              try {
+                await client?.call('queue.edit', {
+                  sessionId: activeSessionId,
+                  itemId: item.id,
+                  content: editingQueueText.trim(),
+                });
+                setEditingQueueId(null);
+              } catch (err) {
+                onNotify(errMsg(err), 'error');
+              }
+            };
+            return (
+              <div key={item.id} className="gv-queued-item">
+                {editingQueueId === item.id ? (
+                  <div className="gv-row" style={{ flex: 1 }}>
+                    <input
+                      autoFocus
+                      className="gv-input"
+                      style={{ flex: 1 }}
+                      value={editingQueueText}
+                      onChange={(e) => setEditingQueueText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void saveQueuedEdit();
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setEditingQueueId(null);
+                        }
                       }}
-                    >
-                      Edit
-                    </button>
+                    />
                     <button
                       type="button"
-                      className="gv-btn gv-btn-danger"
-                      onClick={() => activeSessionId && void client?.call('queue.delete', { sessionId: activeSessionId, itemId: item.id }).catch((e) => onNotify(errMsg(e), 'error'))}
+                      className="gv-btn gv-btn-accent"
+                      onClick={() => void saveQueuedEdit()}
                     >
-                      Remove
+                      Save
                     </button>
+                    <button type="button" className="gv-btn" onClick={() => setEditingQueueId(null)}>Cancel</button>
                   </div>
-                </>
-              )}
-            </div>
-          ))}
+                ) : (
+                  <>
+                    <span><strong>#{idx + 1}</strong> {item.content}</span>
+                    <div className="gv-row">
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        onClick={() => {
+                          setEditingQueueId(item.id);
+                          setEditingQueueText(item.content);
+                        }}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-danger"
+                        onClick={() => activeSessionId && void client?.call('queue.delete', { sessionId: activeSessionId, itemId: item.id }).catch((e) => onNotify(errMsg(e), 'error'))}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
         </section>
       )}
 
@@ -1275,9 +1448,9 @@ export function ChatView(props: {
                   type="button"
                   className={`gv-slash-item ${i === slashIndex ? 'active' : ''}`}
                   onClick={() => {
-                    if (item.command.endsWith(' ')) {
+                    if (item.command.endsWith(' ') && composer !== item.command) {
                       setComposer(item.command);
-                    } else if (item.command === '/model') {
+                    } else if (item.command.trim() === '/model') {
                       setComposer('');
                       setModelPickerOpen(true);
                     } else if (item.command === '/export') {
@@ -1285,7 +1458,7 @@ export function ChatView(props: {
                       void handleExportSession('markdown');
                     } else {
                       setComposer('');
-                      void onSlashCommand(item.command).catch((err) => onNotify(errMsg(err), 'error'));
+                      void onSlashCommand(item.command.trim()).catch((err) => onNotify(errMsg(err), 'error'));
                     }
                   }}
                 >
@@ -1302,7 +1475,7 @@ export function ChatView(props: {
                 <button
                   key={filePath}
                   type="button"
-                  className={`gv-slash-item ${i === mentionIndex ? 'active' : ''}`}
+                  className={`gv-slash-item gv-mention-item ${i === mentionIndex ? 'active' : ''}`}
                   onClick={() => applyMention(filePath)}
                 >
                   <code>@{filePath}</code>
@@ -1314,7 +1487,7 @@ export function ChatView(props: {
           {attachments.length > 0 && (
             <div className="gv-row-wrap">
               {attachments.map((att) => (
-                <span key={att.id} className="gv-pill">
+                <span key={att.id} className="gv-pill gv-attach-chip">
                   <Paperclip size={12} />
                   {att.name}
                   <button
@@ -1365,7 +1538,7 @@ export function ChatView(props: {
                 }
                 if (e.key === 'Enter' && !e.shiftKey) {
                   const chosen = slashMatches[slashIndex]?.command ?? slashMatches[0]!.command;
-                  if (chosen.endsWith(' ')) {
+                  if (chosen.endsWith(' ') && composer !== chosen) {
                     e.preventDefault();
                     setComposer(chosen);
                     return;
@@ -1497,7 +1670,7 @@ export function ChatView(props: {
                   <button
                     type="button"
                     className="gv-btn"
-                    disabled={!composer.trim()}
+                    disabled={sending || (!composer.trim() && attachments.length === 0)}
                     title="Interrupt active turn and steer immediately (Ctrl+Enter)"
                     onClick={() => void handleSend(true)}
                   >
@@ -1516,7 +1689,7 @@ export function ChatView(props: {
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"
-                disabled={!composer.trim() && attachments.length === 0}
+                disabled={sending || (!composer.trim() && attachments.length === 0)}
                 onClick={() => void handleSend(false)}
               >
                 <Send size={13} /> {isTurnActive ? 'Queue' : 'Send'}

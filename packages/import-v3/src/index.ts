@@ -1,8 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import type { EventSink } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
 import { isRestrictedHost } from '@goodvibes/sandbox';
@@ -48,8 +48,96 @@ function deterministicId(prefix: string, seed: string): string {
   return `v3_${prefix}_${hash}`;
 }
 
-function readJsonRecordSafe(path: string): Record<string, unknown> | null {
-  if (!existsSync(path)) return null;
+function isContainedPathNoSymlinks(sourceRoot: string, sourceRootReal: string, targetPath: string): boolean {
+  const rel = relative(sourceRoot, targetPath);
+  if (!rel || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
+    return false;
+  }
+  const parts = rel.split(/[\\/]+/).filter(Boolean);
+  let cur = sourceRoot;
+  for (const part of parts) {
+    cur = join(cur, part);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cur);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink()) return false;
+  }
+  try {
+    const realTarget = realpathSync(targetPath);
+    const realRel = relative(sourceRootReal, realTarget);
+    return Boolean(realRel) && realRel !== '..' && !realRel.startsWith('../') && !realRel.startsWith('..\\') && !isAbsolute(realRel);
+  } catch {
+    return false;
+  }
+}
+
+function isSafeContainedFile(sourceRoot: string, sourceRootReal: string, filePath: string): boolean {
+  if (!isContainedPathNoSymlinks(sourceRoot, sourceRootReal, filePath)) return false;
+  try {
+    return lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isSafeContainedDir(sourceRoot: string, sourceRootReal: string, dirPath: string): boolean {
+  if (!isContainedPathNoSymlinks(sourceRoot, sourceRootReal, dirPath)) return false;
+  try {
+    return lstatSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function openReadOnlyStagedSqlite(
+  sourceRoot: string,
+  sourceRootReal: string,
+  dbFile: string,
+): { readonly db: Database; readonly cleanup: () => void } {
+  const stageDir = mkdtempSync(join(tmpdir(), 'gv-import-v3-sqlite-'));
+  let db: Database | null = null;
+  try {
+    const base = basename(dbFile);
+    const stagedDb = join(stageDir, base);
+    copyFileSync(dbFile, stagedDb);
+    try { chmodSync(stagedDb, 0o600); } catch { /* ignore */ }
+    for (const suffix of ['-wal', '-shm']) {
+      const sidecar = `${dbFile}${suffix}`;
+      if (isSafeContainedFile(sourceRoot, sourceRootReal, sidecar)) {
+        const stagedSidecar = `${stagedDb}${suffix}`;
+        copyFileSync(sidecar, stagedSidecar);
+        try { chmodSync(stagedSidecar, 0o600); } catch { /* ignore */ }
+      }
+    }
+    db = new Database(stagedDb, { readonly: true });
+    return {
+      db,
+      cleanup: () => {
+        try { db?.close(); } catch { /* ignore */ }
+        try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      },
+    };
+  } catch (err) {
+    try { db?.close(); } catch { /* ignore */ }
+    try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+function knowledgeDbSpacePrefix(sqliteRel: string): string {
+  const base = basename(sqliteRel, '.sqlite').toLowerCase();
+  if (base === 'knowledge-wiki') return 'wiki';
+  if (base === 'knowledge-home-graph') return 'home-graph';
+  if (base === 'knowledge-agent') return 'agent';
+  if (base === 'memory') return 'memory';
+  return 'default';
+}
+
+function readJsonRecordSafe(sourceRoot: string, sourceRootReal: string, path: string): Record<string, unknown> | null {
+  if (!isSafeContainedFile(sourceRoot, sourceRootReal, path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -94,12 +182,18 @@ function sanitizeHttpUrl(rawUrl: string, blockPrivateHosts = false): string | nu
     if (blockPrivateHosts && isRestrictedHost(parsed.hostname)) {
       return null;
     }
-    for (const [k] of [...parsed.searchParams.entries()]) {
+    const base = redactLocalText(`${parsed.origin}${parsed.pathname}`);
+    const queryParts: string[] = [];
+    for (const [k, v] of parsed.searchParams.entries()) {
       if (SENSITIVE_QUERY_PARAM_RE.test(k)) {
-        parsed.searchParams.set(k, '[REDACTED]');
+        queryParts.push(`${encodeURIComponent(k)}=[REDACTED]`);
+      } else {
+        queryParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(redactLocalText(v))}`);
       }
     }
-    return redactLocalText(parsed.toString());
+    const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+    const hash = parsed.hash ? `#${redactLocalText(parsed.hash.slice(1))}` : '';
+    return `${base}${query}${hash}`;
   } catch {
     return null;
   }
@@ -190,9 +284,13 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     };
   }
 
+  const sourceDirReal = realpathSync(sourceDir);
+  const safeFile = (fullPath: string): boolean => isSafeContainedFile(sourceDir, sourceDirReal, fullPath);
+  const safeDir = (fullPath: string): boolean => isSafeContainedDir(sourceDir, sourceDirReal, fullPath);
+
   // Warn explicitly if v3 encrypted secrets exist (never auto-decrypted across major versions)
   for (const rel of [join('daemon', 'secrets.enc'), join('shared', 'secrets.enc'), 'secrets.enc']) {
-    if (existsSync(join(sourceDir, rel))) {
+    if (safeFile(join(sourceDir, rel))) {
       warnings.push(
         `Detected v3 encrypted secrets (${rel}); secrets are intentionally not auto-migrated across versions. Re-add API keys via "goodvibes secrets set <KEY>" or WebUI Settings.`,
       );
@@ -210,7 +308,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     join('agent', 'settings.json'),
   ];
   for (const rel of settingPaths) {
-    const cfg = readJsonRecordSafe(join(sourceDir, rel));
+    const cfg = readJsonRecordSafe(sourceDir, sourceDirReal, join(sourceDir, rel));
     if (!cfg) continue;
     for (const [k, v] of Object.entries(cfg)) {
       if (SENSITIVE_SETTING_RE.test(k)) continue;
@@ -250,7 +348,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   ];
   for (const rel of projectPaths) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     try {
       const parsed = JSON.parse(readFileSync(full, 'utf8')) as unknown;
       const list = extractArrayFromJson(parsed, ['registrations', 'workspaces', 'projects']);
@@ -305,20 +403,26 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   const seenSessions = new Set<string>();
   for (const sub of chatDirs) {
     const dir = join(sourceDir, sub);
-    if (!existsSync(dir)) continue;
+    if (!safeDir(dir)) continue;
     let files: string[];
     try {
       files = readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort();
     } catch {
       continue;
     }
+    const surfaceTag = sub.replace(/[^a-z0-9]+/gi, '_').replace(/^_+|_+$/g, '');
     for (const file of files) {
+      const fullChat = join(dir, file);
+      if (!safeFile(fullChat)) continue;
       const stem = basename(file, '.jsonl');
-      const sessionId = `v3_${stem}`;
+      let sessionId = `v3_${stem}`;
+      if (seenSessions.has(sessionId)) {
+        sessionId = `v3_${surfaceTag}_${stem}`;
+      }
       if (seenSessions.has(sessionId)) continue;
-      const meta = readJsonRecordSafe(join(dir, `${stem}.meta.json`));
+      const meta = readJsonRecordSafe(sourceDir, sourceDirReal, join(dir, `${stem}.meta.json`));
       const metaTitle = typeof meta?.['title'] === 'string' ? redactLocalText(meta['title']) : `Imported: ${stem}`;
-      const rawLines = readFileSync(join(dir, file), 'utf8').split('\n').filter((l) => l.trim());
+      const rawLines = readFileSync(fullChat, 'utf8').split('\n').filter((l) => l.trim());
       if (rawLines.length === 0) continue;
 
       const dedupedMessages = new Map<string, {
@@ -455,15 +559,16 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     join('daemon', 'knowledge-agent.sqlite'),
   ]) {
     const dbFile = join(sourceDir, sqliteRel);
-    if (!existsSync(dbFile)) continue;
-    let srcDb: Database | null = null;
+    if (!safeFile(dbFile)) continue;
+    let staged: { readonly db: Database; readonly cleanup: () => void } | null = null;
     try {
-      srcDb = new Database(dbFile, { readonly: true });
+      staged = openReadOnlyStagedSqlite(sourceDir, sourceDirReal, dbFile);
+      const srcDb = staged.db;
       const tables = new Set(
         srcDb.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'").all().map((t) => t.name),
       );
 
-      // 4a. Memories (`memory_records` uses `summary`/`detail`; maps v3 `workspace` scope -> v4 `project`)
+      // 4a. Memories (`memory_records` uses `summary`/`detail` and `project` column; maps v3 `workspace` scope -> v4 `project`)
       const memTable = tables.has('memory_records') ? 'memory_records' : tables.has('memories') ? 'memories' : undefined;
       if (memTable) {
         ensureMemoryTable();
@@ -497,11 +602,13 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
             : rawScope === 'session'
               ? 'session'
               : 'global';
-          const scopeId = typeof r['scope_id'] === 'string'
-            ? r['scope_id']
-            : typeof r['scopeId'] === 'string'
-              ? r['scopeId']
-              : null;
+          const scopeId = typeof r['scope_id'] === 'string' && r['scope_id'].trim()
+            ? r['scope_id'].trim()
+            : typeof r['scopeId'] === 'string' && r['scopeId'].trim()
+              ? r['scopeId'].trim()
+              : typeof r['project'] === 'string' && r['project'].trim()
+                ? r['project'].trim()
+                : null;
           let tags: string[] = ['v3-import'];
           const rawTags = r['tags_json'] ?? r['tags'];
           if (typeof rawTags === 'string') {
@@ -525,22 +632,33 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         }
       }
 
-      // 4b. Knowledge graph nodes & edges
+      // 4b. Knowledge graph nodes & edges (handles real v3 `kind` column & per-DB spaces without FK failures)
       if (tables.has('knowledge_nodes')) {
         ensureKnowledgeTables();
+        const dbSpace = knowledgeDbSpacePrefix(sqliteRel);
         const nodeIdMap = new Map<string, string>();
         const nodes = srcDb.query<Record<string, unknown>, []>('SELECT * FROM knowledge_nodes').all();
         const insertNode = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_knowledge_nodes (id, space, slug, title, body, source_uri, revision, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         );
+        const lookupNode = options.sink.db.query<{ id: string }, [string, string, string]>(
+          'SELECT id FROM mod_knowledge_nodes WHERE id = ? OR (space = ? AND slug = ?) LIMIT 1',
+        );
         for (let idx = 0; idx < nodes.length; idx += 1) {
           const n = nodes[idx]!;
           const title = typeof n['title'] === 'string' && n['title'].trim() ? n['title'].trim() : `node_${idx + 1}`;
-          const space = typeof n['space'] === 'string' && n['space'].trim() ? n['space'].trim() : 'default';
+          const explicitSpace = typeof n['space'] === 'string' && n['space'].trim() ? n['space'].trim() : '';
+          const rawKind = typeof n['kind'] === 'string' && n['kind'].trim() ? n['kind'].trim() : '';
+          const space = explicitSpace
+            ? explicitSpace
+            : rawKind
+              ? (dbSpace === 'default' ? rawKind : `${dbSpace}:${rawKind}`)
+              : dbSpace;
           const slug = typeof n['slug'] === 'string' && n['slug'].trim() ? n['slug'].trim() : slugify(title);
           const origId = typeof n['id'] === 'string' && n['id'].trim() ? n['id'].trim() : `${space}:${slug}:${idx}`;
-          const newId = typeof n['id'] === 'string' && n['id'].trim()
-            ? `v3_${n['id'].trim()}`
+          const rawNodeId = typeof n['id'] === 'string' && n['id'].trim() ? n['id'].trim() : '';
+          const newId = rawNodeId
+            ? (dbSpace === 'default' || dbSpace === 'memory' ? `v3_${rawNodeId}` : `v3_${dbSpace}_${rawNodeId}`)
             : deterministicId('kn', `${sqliteRel}:${origId}`);
           const body = typeof n['body'] === 'string'
             ? n['body']
@@ -554,8 +672,15 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
           const revision = typeof n['revision'] === 'number' ? n['revision'] : 1;
           const updatedAt = typeof n['updated_at'] === 'number' ? n['updated_at'] : Date.now();
           const res = insertNode.run(newId, space, slug, redactLocalText(title), redactLocalText(body), sourceUri, revision, updatedAt);
-          nodeIdMap.set(origId, newId);
-          if (res.changes > 0) knowledgeNodesImported += 1;
+          if (res.changes > 0) {
+            nodeIdMap.set(origId, newId);
+            knowledgeNodesImported += 1;
+          } else {
+            const existing = lookupNode.get(newId, space, slug);
+            if (existing) {
+              nodeIdMap.set(origId, existing.id);
+            }
+          }
         }
         if (tables.has('knowledge_edges')) {
           const edges = srcDb.query<Record<string, unknown>, []>('SELECT * FROM knowledge_edges').all();
@@ -570,8 +695,9 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
             const toId = nodeIdMap.get(toOrig);
             if (!fromId || !toId) continue;
             const relation = typeof e['relation'] === 'string' ? e['relation'] : typeof e['kind'] === 'string' ? e['kind'] : 'related';
-            const edgeId = typeof e['id'] === 'string' && e['id'].trim()
-              ? `v3_${e['id'].trim()}`
+            const rawEdgeId = typeof e['id'] === 'string' && e['id'].trim() ? e['id'].trim() : '';
+            const edgeId = rawEdgeId
+              ? (dbSpace === 'default' || dbSpace === 'memory' ? `v3_${rawEdgeId}` : `v3_${dbSpace}_${rawEdgeId}`)
               : deterministicId('ke', `${sqliteRel}:${fromId}:${toId}:${relation}:${idx}`);
             const createdAt = typeof e['created_at'] === 'number' ? e['created_at'] : Date.now();
             const res = insertEdge.run(edgeId, fromId, toId, redactLocalText(relation), createdAt);
@@ -582,14 +708,14 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     } catch (err) {
       warnings.push(`Could not import ${sqliteRel}: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      srcDb?.close();
+      staged?.cleanup();
     }
   }
 
   // 5. Calendar events (`daemon/calendar/events.json`, `agent/calendar/events.json` — supports `{ version, events }` and arrays)
   for (const calRel of [join('daemon', 'calendar', 'events.json'), join('agent', 'calendar', 'events.json')]) {
     const v3CalPath = join(sourceDir, calRel);
-    if (!existsSync(v3CalPath)) continue;
+    if (!safeFile(v3CalPath)) continue;
     try {
       const parsed = JSON.parse(readFileSync(v3CalPath, 'utf8')) as unknown;
       const list = extractArrayFromJson(parsed, ['events', 'items']);
@@ -648,7 +774,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     'permission-rules.json',
   ]) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     try {
       const parsed = JSON.parse(readFileSync(full, 'utf8')) as unknown;
       const list = extractArrayFromJson(parsed, ['rules', 'items']);
@@ -705,7 +831,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     `);
   };
   for (const rel of ownerJsonPaths) {
-    const rec = readJsonRecordSafe(join(sourceDir, rel));
+    const rec = readJsonRecordSafe(sourceDir, sourceDirReal, join(sourceDir, rel));
     if (!rec) continue;
     const displayName = typeof rec['displayName'] === 'string'
       ? rec['displayName']
@@ -730,7 +856,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   }
   for (const rel of ownerMdPaths) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     const md = readFileSync(full, 'utf8').trim();
     if (!md) continue;
     const safeMd = redactLocalText(md);
@@ -759,19 +885,17 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   const skillDirs = ['skills', join('shared', 'skills')];
   for (const sub of skillDirs) {
     const dir = join(sourceDir, sub);
-    if (!existsSync(dir)) continue;
+    if (!safeDir(dir)) continue;
     let entries: string[];
     try { entries = readdirSync(dir).sort(); } catch { continue; }
     const candidates: Array<{ name: string; filePath: string }> = [];
     for (const entry of entries) {
       const full = join(dir, entry);
-      let st: ReturnType<typeof statSync>;
-      try { st = statSync(full); } catch { continue; }
-      if (st.isFile() && entry.endsWith('.md')) {
+      if (safeFile(full) && entry.endsWith('.md')) {
         candidates.push({ name: basename(entry, '.md'), filePath: full });
-      } else if (st.isDirectory()) {
+      } else if (safeDir(full)) {
         const skillMd = join(full, 'SKILL.md');
-        if (existsSync(skillMd)) candidates.push({ name: entry, filePath: skillMd });
+        if (safeFile(skillMd)) candidates.push({ name: entry, filePath: skillMd });
       }
     }
     if (candidates.length > 0) {
@@ -816,7 +940,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   };
   for (const sub of ['templates', join('shared', 'templates')]) {
     const dir = join(sourceDir, sub);
-    if (!existsSync(dir)) continue;
+    if (!safeDir(dir)) continue;
     let entries: string[];
     try { entries = readdirSync(dir).filter((f) => f.endsWith('.md') || f.endsWith('.txt')).sort(); } catch { continue; }
     if (entries.length === 0) continue;
@@ -825,8 +949,10 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
       'INSERT OR IGNORE INTO mod_templates (id, name, body, updated_at) VALUES (?, ?, ?, ?)',
     );
     for (const entry of entries) {
+      const fullTpl = join(dir, entry);
+      if (!safeFile(fullTpl)) continue;
       const name = basename(entry, extname(entry));
-      const body = readFileSync(join(dir, entry), 'utf8').trim();
+      const body = readFileSync(fullTpl, 'utf8').trim();
       if (!body) continue;
       const res = insert.run(`v3_tpl_${slugify(name)}`, redactLocalText(name), redactLocalText(body), Date.now());
       if (res.changes > 0) templatesImported += 1;
@@ -834,7 +960,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   }
   for (const rel of ['templates.json', join('shared', 'templates.json')]) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     try {
       const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['templates', 'items']);
       if (list.length > 0) {
@@ -884,11 +1010,13 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   };
   for (const sub of ['bookmarks', join('shared', 'bookmarks')]) {
     const dir = join(sourceDir, sub);
-    if (!existsSync(dir)) continue;
+    if (!safeDir(dir)) continue;
     let entries: string[];
     try { entries = readdirSync(dir).filter((f) => f.endsWith('.txt')).sort(); } catch { continue; }
     for (const entry of entries) {
-      const lines = readFileSync(join(dir, entry), 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const fullBm = join(dir, entry);
+      if (!safeFile(fullBm)) continue;
+      const lines = readFileSync(fullBm, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       const urlLine = lines.find((l) => /^https?:\/\//i.test(l));
       if (!urlLine) continue;
       const title = basename(entry, '.txt');
@@ -898,7 +1026,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   }
   for (const rel of ['bookmarks.json', join('shared', 'bookmarks.json')]) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     try {
       const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['bookmarks', 'items']);
       for (let idx = 0; idx < list.length; idx += 1) {
@@ -927,7 +1055,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     'jobs.json',
   ]) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     try {
       const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['jobs', 'schedules', 'items']);
       if (list.length > 0) {
@@ -982,7 +1110,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   // 12. Workflows / Routines (`agent/routines/routines.json`, `daemon/workflows.json`) -> matches live `mod-workflows` schema
   for (const rel of [join('agent', 'routines', 'routines.json'), join('daemon', 'workflows.json'), 'workflows.json']) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     try {
       const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['routines', 'workflows', 'items']);
       if (list.length > 0) {
@@ -1045,7 +1173,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   // 13. Occasions (`daemon/occasions-state.json`, `occasions-state.json`, `daemon/occasions.json`)
   for (const rel of [join('daemon', 'occasions-state.json'), 'occasions-state.json', join('daemon', 'occasions.json')]) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     try {
       const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['occasions', 'items']);
       if (list.length > 0) {
@@ -1091,7 +1219,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   // 14. Watchers (`shared/watchers.json`, `daemon/watchers.json`, `watchers.json`) -> matches live `mod-watchers` schema
   for (const rel of [join('shared', 'watchers.json'), join('daemon', 'watchers.json'), 'watchers.json']) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     try {
       const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['watchers', 'items']);
       if (list.length > 0) {
@@ -1119,8 +1247,15 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
             : isAbsolute(rawTarget)
               ? dirname(rawTarget)
               : sourceDir;
-          const relTarget = isAbsolute(rawTarget) && !relative(workspaceRoot, rawTarget).startsWith('..')
-            ? relative(workspaceRoot, rawTarget) || basename(rawTarget)
+          const relFromWs = isAbsolute(rawTarget) ? relative(workspaceRoot, rawTarget) : undefined;
+          const escapesWs =
+            relFromWs === undefined
+            || relFromWs === '..'
+            || relFromWs.startsWith(`..${sep}`)
+            || relFromWs.startsWith('../')
+            || isAbsolute(relFromWs);
+          const relTarget = !escapesWs
+            ? relFromWs || basename(rawTarget)
             : rawTarget;
           const label = typeof r['label'] === 'string' && r['label'].trim()
             ? r['label'].trim()
@@ -1142,7 +1277,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   // 15. Notes (`agent/notes/notes.json`, `shared/notes.json`) -> `mod_memories` tagged `["v3-import","note"]`
   for (const rel of [join('agent', 'notes', 'notes.json'), join('shared', 'notes.json')]) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     try {
       const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['notes', 'items']);
       if (list.length > 0) {
@@ -1177,7 +1312,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     'channels.json',
   ]) {
     const full = join(sourceDir, rel);
-    if (!existsSync(full)) continue;
+    if (!safeFile(full)) continue;
     try {
       const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['bindings', 'channels', 'profiles', 'items']);
       if (list.length > 0) {

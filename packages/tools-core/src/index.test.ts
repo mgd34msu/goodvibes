@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ExposureTracker } from '@goodvibes/policy';
@@ -162,6 +162,316 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(atExp.warnings.some((w) => w.includes('outside workspace'))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('covers multi_edit, undo_edit, repo_map, todo, artifacts, read/edit hardening, web_search SearXNG, and bg_exec concurrency', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-tools-r2-'));
+    try {
+      const requestedUrls: string[] = [];
+      let searxngNonJson = false;
+      const customFetch = (async (input: string | URL | Request): Promise<Response> => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        requestedUrls.push(url);
+        if (searxngNonJson) {
+          return new Response('<html>502 Bad Gateway</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+        }
+        return Response.json({
+          results: [{ title: 'Result A', url: 'https://example.org/a', content: 'Snippet A' }],
+        });
+      }) as typeof fetch;
+
+      const reg = new ToolRegistry();
+      reg.registerAll(
+        createBuiltinCoreTools({
+          env: {
+            PATH: process.env['PATH'],
+            SEARXNG_URL: 'https://searx.example.com/subpath?token=mysecret',
+            GV_INJECTED_TEST_VAR: 'from-injected-env',
+          },
+          fetchImpl: customFetch,
+        }),
+      );
+      const exposure = new ExposureTracker();
+      const ctx = { sessionId: 's-r2', workspaceRoot: root, signal: new AbortController().signal, exposure };
+
+      // 1. read size cap (>10 MiB sparse text file) returns clean error without OOM
+      const hugePath = join(root, 'huge.txt');
+      writeFileSync(hugePath, 'a', 'utf8');
+      truncateSync(hugePath, 11 * 1024 * 1024);
+      const hugeRes = await reg.get('read')!.execute({ path: 'huge.txt' }, ctx);
+      expect(hugeRes.ok).toBe(false);
+      expect(hugeRes.error).toMatch(/exceeds .* byte read limit/i);
+      rmSync(hugePath);
+
+      // 2. edit & multi_edit return structured errors on missing files and directories (never raw ENOENT/EISDIR)
+      mkdirSync(join(root, 'subdir'));
+      const missEdit = await reg.get('edit')!.execute({ path: 'missing.ts', target: 'a', replacement: 'b' }, ctx);
+      expect(missEdit.ok).toBe(false);
+      expect(missEdit.error).toMatch(/File not found/i);
+      const dirEdit = await reg.get('edit')!.execute({ path: 'subdir', target: 'a', replacement: 'b' }, ctx);
+      expect(dirEdit.ok).toBe(false);
+      expect(dirEdit.error).toMatch(/is a directory/i);
+
+      const missMulti = await reg.get('multi_edit')!.execute({ path: 'missing.ts', edits: [{ target: 'a', replacement: 'b' }] }, ctx);
+      expect(missMulti.ok).toBe(false);
+      expect(missMulti.error).toMatch(/File not found/i);
+      const dirMulti = await reg.get('multi_edit')!.execute({ path: 'subdir', edits: [{ target: 'a', replacement: 'b' }] }, ctx);
+      expect(dirMulti.ok).toBe(false);
+      expect(dirMulti.error).toMatch(/is a directory/i);
+
+      // 3. multi_edit atomic rollback & success + undo_edit restoration
+      writeFileSync(join(root, 'src.ts'), 'export function alpha() { return 1; }\nexport function beta() { return 2; }\n', 'utf8');
+      const failMulti = await reg.get('multi_edit')!.execute(
+        { path: 'src.ts', edits: [{ target: 'return 1;', replacement: 'return 10;' }, { target: 'nonexistent', replacement: 'x' }] },
+        ctx,
+      );
+      expect(failMulti.ok).toBe(false);
+      expect(readFileSync(join(root, 'src.ts'), 'utf8')).toContain('return 1;'); // rolled back
+
+      const okMulti = await reg.get('multi_edit')!.execute(
+        { path: 'src.ts', edits: [{ target: 'return 1;', replacement: 'return 10;' }, { target: 'return 2;', replacement: 'return 20;' }] },
+        ctx,
+      );
+      expect(okMulti.ok).toBe(true);
+      expect(readFileSync(join(root, 'src.ts'), 'utf8')).toContain('return 10;');
+      expect(readFileSync(join(root, 'src.ts'), 'utf8')).toContain('return 20;');
+
+      const undoRes = await reg.get('undo_edit')!.execute({ path: 'src.ts' }, ctx);
+      expect(undoRes.ok).toBe(true);
+      expect(readFileSync(join(root, 'src.ts'), 'utf8')).toContain('return 1;');
+
+      // 4. repo_map, todo, artifacts
+      const mapRes = await reg.get('repo_map')!.execute({}, ctx);
+      expect(mapRes.ok).toBe(true);
+      expect(mapRes.output).toContain('src.ts');
+      expect(mapRes.output).toContain('export function alpha()');
+
+      const todoSet = await reg.get('todo')!.execute(
+        { action: 'set', items: [{ id: 't1', text: 'Ship fixes', status: 'in_progress' }, { id: 't2', text: 'Verify', status: 'pending' }] },
+        ctx,
+      );
+      expect(todoSet.ok).toBe(true);
+      expect(todoSet.output).toContain('[~] t1: Ship fixes');
+      const todoList = await reg.get('todo')!.execute({ action: 'list' }, ctx);
+      expect(todoList.ok).toBe(true);
+      expect(todoList.output).toContain('[ ] t2: Verify');
+
+      const artWrite = await reg.get('artifacts')!.execute({ action: 'write', name: 'plan.md', content: '# Plan\nDone\n' }, ctx);
+      expect(artWrite.ok).toBe(true);
+      const artList = await reg.get('artifacts')!.execute({ action: 'list' }, ctx);
+      expect(artList.ok).toBe(true);
+      expect(artList.output).toContain('plan.md');
+      const artRead = await reg.get('artifacts')!.execute({ action: 'read', name: 'plan.md' }, ctx);
+      expect(artRead.ok).toBe(true);
+      expect(artRead.output).toContain('# Plan');
+
+      // 5. web_search SearXNG preserves subpath + query params AND works with domain hostname + custom fetchImpl + guards non-JSON
+      const searchRes = await reg.get('web_search')!.execute({ query: 'hello' }, ctx);
+      expect(searchRes.ok).toBe(true);
+      expect(searchRes.output).toContain('Result A');
+      expect(requestedUrls[0]).toBe('https://searx.example.com/subpath/search?token=mysecret&q=hello&format=json');
+
+      searxngNonJson = true;
+      const badJsonRes = await reg.get('web_search')!.execute({ query: 'non-json-query' }, ctx);
+      expect(badJsonRes.ok).toBe(false);
+      expect(badJsonRes.error).toMatch(/invalid non-JSON/i);
+
+      // 6. bg_exec: finished jobs do NOT consume the 8-process concurrency cap, injected env is honored, and exposed sessions stay contained
+      const bgTool = reg.get('bg_exec')!;
+      const waitUntilExited = async (bgId: string): Promise<string> => {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const out = await bgTool.execute({ action: 'output', id: bgId }, ctx);
+          if (out.ok && out.summary?.startsWith('exit ')) return out.output;
+          await new Promise<void>((r) => setImmediate(r));
+        }
+        throw new Error(`Background process ${bgId} did not exit in time`);
+      };
+      // Run 9 sequential short-lived jobs (previously job #9 failed permanently because exited jobs were counted!)
+      let lastOutput = '';
+      for (let i = 0; i < 9; i += 1) {
+        const started = await bgTool.execute({ action: 'start', command: `echo job-${i}:$GV_INJECTED_TEST_VAR` }, ctx);
+        expect(started.ok).toBe(true);
+        lastOutput = await waitUntilExited(started.summary!);
+      }
+      expect(lastOutput).toContain('job-8:from-injected-env');
+      // Session was marked exposed by web_search above; verify bg_exec still succeeds cleanly under exposure containment
+      expect(exposure.isExposed(ctx.sessionId)).toBe(true);
+      const exposedBg = await bgTool.execute({ action: 'start', command: 'echo exposed-ok' }, ctx);
+      expect(exposedBg.ok).toBe(true);
+      expect(await waitUntilExited(exposedBg.summary!)).toContain('exposed-ok');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('round-3 core tools guards: grep SafeRegex fallback & glob validation, write/artifacts lstat & size cap, @-mention component walk (#4, #9)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-tools-r3-'));
+    try {
+      const reg = new ToolRegistry();
+      reg.registerAll(createBuiltinCoreTools());
+      const ctx = { sessionId: 's-r3', workspaceRoot: root, signal: new AbortController().signal, exposure: new ExposureTracker() };
+
+      const writeTool = reg.get('write')!;
+      const artifactsTool = reg.get('artifacts')!;
+      const grepTool = reg.get('grep')!;
+
+      // #9a: writeTool refuses existing directory, in-workspace symlink, and >10 MiB existing file
+      mkdirSync(join(root, 'adir'), { recursive: true });
+      const wDir = await writeTool.execute({ path: 'adir', content: 'nope' }, ctx);
+      expect(wDir.ok).toBe(false);
+      expect(wDir.error).toMatch(/directory/i);
+
+      writeFileSync(join(root, 'real.txt'), 'original', 'utf8');
+      symlinkSync(join(root, 'real.txt'), join(root, 'link.txt'));
+      const wSym = await writeTool.execute({ path: 'link.txt', content: 'overwrite' }, ctx);
+      expect(wSym.ok).toBe(false);
+      expect(wSym.error).toMatch(/symbolic link/i);
+      expect(readFileSync(join(root, 'real.txt'), 'utf8')).toBe('original');
+
+      writeFileSync(join(root, 'giant.txt'), 'x', 'utf8');
+      truncateSync(join(root, 'giant.txt'), 11 * 1024 * 1024);
+      const wBig = await writeTool.execute({ path: 'giant.txt', content: 'small' }, ctx);
+      expect(wBig.ok).toBe(false);
+      expect(wBig.error).toMatch(/exceeds/i);
+
+      // #9a: artifactsTool refuses symlinks, directories, and oversized artifacts
+      mkdirSync(join(root, '.goodvibes-artifacts', 'subdir'), { recursive: true });
+      symlinkSync(join(root, 'real.txt'), join(root, '.goodvibes-artifacts', 'sym.txt'));
+      writeFileSync(join(root, '.goodvibes-artifacts', 'huge.txt'), 'x', 'utf8');
+      truncateSync(join(root, '.goodvibes-artifacts', 'huge.txt'), 11 * 1024 * 1024);
+
+      expect((await artifactsTool.execute({ action: 'read', name: 'sym.txt' }, ctx)).ok).toBe(false);
+      expect((await artifactsTool.execute({ action: 'write', name: 'sym.txt', content: 'x' }, ctx)).ok).toBe(false);
+      expect((await artifactsTool.execute({ action: 'read', name: 'subdir' }, ctx)).ok).toBe(false);
+      expect((await artifactsTool.execute({ action: 'write', name: 'subdir', content: 'x' }, ctx)).ok).toBe(false);
+      const artHuge = await artifactsTool.execute({ action: 'read', name: 'huge.txt' }, ctx);
+      expect(artHuge.ok).toBe(false);
+      expect(artHuge.error).toMatch(/exceeds/i);
+
+      // #9b: expandWorkspaceAtFileMentions walks every path component with lstatSync (blocking symlinked intermediate dirs)
+      mkdirSync(join(root, 'realdir'), { recursive: true });
+      writeFileSync(join(root, 'realdir', 'secret.txt'), 'hidden-content\n', 'utf8');
+      symlinkSync(join(root, 'realdir'), join(root, 'linkdir'));
+      const expanded = expandWorkspaceAtFileMentions('Check @linkdir/secret.txt and @realdir/secret.txt', root);
+      expect(expanded.attachedFiles).toEqual(['realdir/secret.txt']);
+      expect(expanded.warnings.some((w) => w.includes('@linkdir/secret.txt') && w.includes('symlinks'))).toBe(true);
+
+      // #9c: grepTool rejects unsafe globs (leading /, leading -, or .. segments)
+      for (const badGlob of ['/etc/*', '-e', '../secret', 'src/../secret', '!/etc/passwd']) {
+        const badRes = await grepTool.execute({ query: 'original', glob: badGlob }, ctx);
+        expect(badRes.ok).toBe(false);
+        expect(badRes.error).toMatch(/Invalid glob pattern/i);
+      }
+
+      // #4b: grepTool JS fallback uses SafeRegex (linear time on (a+)+$, rejects lookarounds)
+      writeFileSync(join(root, 'redos.txt'), `${'a'.repeat(50)}!\nneedle_123\n`, 'utf8');
+      const fallbackReg = new ToolRegistry();
+      fallbackReg.registerAll(createBuiltinCoreTools({ env: { PATH: '/nonexistent-dir-for-js-fallback' } }));
+      const fallbackGrep = fallbackReg.get('grep')!;
+
+      const t0 = performance.now();
+      const redosRes = await fallbackGrep.execute({ query: '(a+)+$', regex: true, glob: 'redos.txt' }, ctx);
+      const elapsedMs = performance.now() - t0;
+      expect(redosRes.ok).toBe(true);
+      expect(redosRes.output).toBe('(no matches)');
+      expect(elapsedMs).toBeLessThan(250);
+
+      const lookaroundRes = await fallbackGrep.execute({ query: 'needle(?=123)', regex: true, glob: 'redos.txt' }, ctx);
+      expect(lookaroundRes.ok).toBe(false);
+      expect(lookaroundRes.error).toMatch(/Invalid or unsafe regular expression/i);
+
+      const goodRes = await fallbackGrep.execute({ query: 'needle_\\d+', regex: true, glob: 'redos.txt' }, ctx);
+      expect(goodRes.ok).toBe(true);
+      expect(goodRes.output).toContain('needle_123');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('round-4 P1 #1: component-walk symlink guard across write, edit, multi_edit, and undo_edit', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-tools-r4-ws-'));
+    const outside = mkdtempSync(join(tmpdir(), 'gv-tools-r4-out-'));
+    try {
+      const reg = new ToolRegistry();
+      reg.registerAll(createBuiltinCoreTools());
+      const ctx = { sessionId: 's-r4', workspaceRoot: root, signal: new AbortController().signal, exposure: new ExposureTracker() };
+
+      const writeTool = reg.get('write')!;
+      const editTool = reg.get('edit')!;
+      const multiEditTool = reg.get('multi_edit')!;
+      const undoEditTool = reg.get('undo_edit')!;
+
+      // (c) write refuses an intermediate symlink directory `linkdir/new.txt` (both inside-workspace & outside-workspace)
+      mkdirSync(join(root, 'realdir'), { recursive: true });
+      symlinkSync(join(root, 'realdir'), join(root, 'linkdir'));
+      const wLinkDir = await writeTool.execute({ path: 'linkdir/new.txt', content: 'should-not-write' }, ctx);
+      expect(wLinkDir.ok).toBe(false);
+      expect(wLinkDir.error).toMatch(/symbolic link/i);
+      expect(existsSync(join(root, 'realdir', 'new.txt'))).toBe(false);
+
+      symlinkSync(outside, join(root, 'escape-dir'));
+      const wEscDir = await writeTool.execute({ path: 'escape-dir/pwn.txt', content: 'nope' }, ctx);
+      expect(wEscDir.ok).toBe(false);
+      expect(wEscDir.error).toMatch(/symbolic link/i);
+      expect(existsSync(join(outside, 'pwn.txt'))).toBe(false);
+
+      // (b) edit & multi_edit refuse an in-workspace symlink pointing to another workspace file
+      writeFileSync(join(root, 'target.txt'), 'alpha=1\nbeta=2\n', 'utf8');
+      symlinkSync(join(root, 'target.txt'), join(root, 'alias.txt'));
+
+      const eSym = await editTool.execute({ path: 'alias.txt', target: 'alpha=1', replacement: 'alpha=999' }, ctx);
+      expect(eSym.ok).toBe(false);
+      expect(eSym.error).toMatch(/symbolic link/i);
+      expect(readFileSync(join(root, 'target.txt'), 'utf8')).toBe('alpha=1\nbeta=2\n');
+
+      const meSym = await multiEditTool.execute(
+        { path: 'alias.txt', edits: [{ target: 'alpha=1', replacement: 'alpha=999' }] },
+        ctx,
+      );
+      expect(meSym.ok).toBe(false);
+      expect(meSym.error).toMatch(/symbolic link/i);
+      expect(readFileSync(join(root, 'target.txt'), 'utf8')).toBe('alpha=1\nbeta=2\n');
+
+      // Also refuse edit/multi_edit through an intermediate symlink directory
+      writeFileSync(join(root, 'realdir', 'inside.txt'), 'val=1\n', 'utf8');
+      expect((await editTool.execute({ path: 'linkdir/inside.txt', target: 'val=1', replacement: 'val=2' }, ctx)).ok).toBe(false);
+      expect((await multiEditTool.execute({ path: 'linkdir/inside.txt', edits: [{ target: 'val=1', replacement: 'val=2' }] }, ctx)).ok).toBe(false);
+      expect(readFileSync(join(root, 'realdir', 'inside.txt'), 'utf8')).toBe('val=1\n');
+
+      // (a) undo_edit({}) refuses when tracked file was replaced with an escaping symlink OR a directory, AND leaves undo stack intact!
+      writeFileSync(join(root, 'undo-me.txt'), 'before-edit\n', 'utf8');
+      const okEdit = await editTool.execute({ path: 'undo-me.txt', target: 'before-edit', replacement: 'after-edit' }, ctx);
+      expect(okEdit.ok).toBe(true);
+      expect(readFileSync(join(root, 'undo-me.txt'), 'utf8')).toBe('after-edit\n');
+
+      // Replace undo-me.txt with a symlink escaping workspace
+      const outsideTarget = join(outside, 'outside-victim.txt');
+      writeFileSync(outsideTarget, 'untouched-outside\n', 'utf8');
+      rmSync(join(root, 'undo-me.txt'));
+      symlinkSync(outsideTarget, join(root, 'undo-me.txt'));
+
+      const undoSymRes = await undoEditTool.execute({}, ctx);
+      expect(undoSymRes.ok).toBe(false);
+      expect(undoSymRes.error).toMatch(/symbolic link/i);
+      expect(readFileSync(outsideTarget, 'utf8')).toBe('untouched-outside\n');
+
+      // Replace undo-me.txt with a directory: undo_edit({}) must still have the snapshot on stack and refuse directory
+      rmSync(join(root, 'undo-me.txt'));
+      mkdirSync(join(root, 'undo-me.txt'));
+      const undoDirRes = await undoEditTool.execute({}, ctx);
+      expect(undoDirRes.ok).toBe(false);
+      expect(undoDirRes.error).toMatch(/directory/i);
+
+      // Remove directory: because the stack was left intact on both failures, undo_edit({}) now cleanly restores original content!
+      rmSync(join(root, 'undo-me.txt'), { recursive: true });
+      const undoRecoverRes = await undoEditTool.execute({}, ctx);
+      expect(undoRecoverRes.ok).toBe(true);
+      expect(readFileSync(join(root, 'undo-me.txt'), 'utf8')).toBe('before-edit\n');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 });

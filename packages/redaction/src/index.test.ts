@@ -39,15 +39,597 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(exported).toContain('[REDACTED_PROFILE]');
   });
 
-  test('telemetry tier withholds free text while preserving numeric/boolean metadata', () => {
+  test('telemetry tier uses fail-closed allowlist and safely redacts non-plain objects, URL creds, and export boundaries', () => {
     const projected = redactValue(
-      { ok: true, durationMs: 42, prompt: 'secret prompt', stdout: 'file contents', paymentCards: [{ expiry: '12/29' }] },
+      {
+        ok: true,
+        durationMs: 42,
+        status: 'completed',
+        prompt: 'secret prompt',
+        stdout: 'file contents',
+        undeclaredReason: 'raw user note',
+        'user secret key': 1,
+        nestedPrompt: { name: 'should not leak' },
+        items: ['{"id":"leaked-json-id","name":"Alice Smith"}'],
+        stack: 'Error at /home/alice/secret.ts:10',
+        paymentCards: [{ expiry: '12/29' }],
+        rawBuf: Buffer.from('ghp_' + 'x'.repeat(36), 'utf8'),
+        boxedStr: new String('sk-proj-' + 'z'.repeat(28)),
+        err: new Error('failed with ' + ['ghp_', 'y'.repeat(36)].join('')),
+        when: new Date('2026-01-01T00:00:00.000Z'),
+        proxyVal: new Proxy({}, { get() { throw new Error('trap'); } }),
+      },
       'telemetry',
     ) as Record<string, unknown>;
     expect(projected['ok']).toBe(true);
     expect(projected['durationMs']).toBe(42);
-    expect(projected['prompt']).toBe('[REDACTED_TEXT]');
-    expect(projected['stdout']).toBe('[REDACTED_TEXT]');
-    expect((projected['paymentCards'] as Array<Record<string, unknown>>)[0]?.['expiry']).toBe('[REDACTED]');
+    expect(projected['status']).toBe('completed');
+    expect(projected['when']).toBe('2026-01-01T00:00:00.000Z');
+    expect((projected['err'] as Record<string, unknown>)['message']).toBe('[REDACTED_TEXT]');
+    // Undeclared keys & nested subtrees are withheld fail-closed (no key-name smuggling or JSON-parse bypass)
+    expect(projected['prompt']).toBeUndefined();
+    expect(projected['stdout']).toBeUndefined();
+    expect(projected['undeclaredReason']).toBeUndefined();
+    expect(projected['user secret key']).toBeUndefined();
+    expect(projected['nestedPrompt']).toBeUndefined();
+    expect(projected['items']).toBeUndefined();
+    const serialized = JSON.stringify(projected);
+    expect(serialized).not.toContain('secret prompt');
+    expect(serialized).not.toContain('file contents');
+    expect(serialized).not.toContain('raw user note');
+    expect(serialized).not.toContain('user secret key');
+    expect(serialized).not.toContain('should not leak');
+    expect(serialized).not.toContain('leaked-json-id');
+    expect(serialized).not.toContain('Alice Smith');
+    expect(serialized).not.toContain('12/29');
+    expect(serialized).not.toContain('ghp_');
+    expect(serialized).not.toContain('sk-proj-');
+    expect(redactValue('{"name":"Alice Smith"}', 'telemetry')).toBe('[REDACTED_TEXT]');
+
+    // Export/local tiers preserve schema keys while redacting buffers, boxed strings, proxies, and card fields
+    const localStructured = redactValue(
+      {
+        paymentCards: [{ expiry: '12/29' }],
+        rawBuf: Buffer.from('ghp_' + 'x'.repeat(36), 'utf8'),
+        boxedStr: new String('sk-proj-' + 'z'.repeat(28)),
+        proxyVal: new Proxy({}, { get() { throw new Error('trap'); } }),
+      },
+      'local',
+    ) as Record<string, unknown>;
+    expect(localStructured['rawBuf']).toBe('[REDACTED_BINARY]');
+    expect(localStructured['boxedStr']).toBe('[REDACTED_API_KEY]');
+    expect(localStructured['proxyVal']).toBe('[REDACTED]');
+    expect((localStructured['paymentCards'] as Array<Record<string, unknown>>)[0]?.['expiry']).toBe('[REDACTED]');
+
+    // Local redaction handles URL embedded passwords (including >256 chars), hex Bearer tokens, Bearer Bearer, PGP PEM, escaped quotes, Basic auth, Cookie headers, and getter properties
+    const longPwd = 'p'.repeat(400);
+    const urlWithCreds = ['https://', 'alice', ':', longPwd, '@db.example.com/app'].join('');
+    const localUrl = redactLocalText([
+      urlWithCreds,
+      'Authorization: Basic dXNlcjpwYXNz',
+      'Cookie: sid=abc123',
+      'Authorization: Bearer deadbeefcafebabe',
+      'Authorization: Bearer Bearer realtoken123456',
+      '{"password":"a\\"secret_rest"}',
+      '-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----',
+    ].join('\n'));
+    expect(localUrl).toContain(['https://', 'alice:[REDACTED]', '@db.example.com/app'].join(''));
+    expect(localUrl).not.toContain(longPwd);
+    expect(localUrl).not.toContain('dXNlcjpwYXNz');
+    expect(localUrl).not.toContain('sid=abc123');
+    expect(localUrl).not.toContain('deadbeefcafebabe');
+    expect(localUrl).not.toContain('realtoken123456');
+    expect(localUrl).not.toContain('secret_rest');
+    expect(localUrl).toContain('[REDACTED_PRIVATE_KEY]');
+
+    const objWithGetter = {};
+    Object.defineProperty(objWithGetter, 'bomb', { enumerable: true, get() { throw new Error('boom'); } });
+    expect((redactValue(objWithGetter, 'local') as Record<string, unknown>)['bomb']).toBe('[REDACTED]');
+
+    // Export redaction preserves `$` in paths, handles case-insensitive home/user matching, and does not mangle `/home/alice.old`
+    const exp = redactExportText('dir=/home/$user/app other=/home/alice.old home=/Home/ALICE/work user=ALICE', {
+      homeDirectory: '/home/alice',
+      userName: 'alice',
+    });
+    expect(exp).toContain('/home/alice.old');
+    expect(exp).toContain('/home/[REDACTED]/work');
+    expect(exp).not.toContain('ALICE');
+
+    // Milestone A R3 #5: prefixed credential keys, trailing-word Auth scheme rewind, and Error throwing own getter
+    const prefVal1 = ['pref', 'secret', 'openai', '111'].join('_');
+    const prefVal2 = ['pref', 'dbpass', '222'].join('_');
+    const prefVal3 = ['pref', 'ghtok', '333'].join('_');
+    const authVal = ['realtoken', 'rewind', '444'].join('_');
+    const prefInline = redactLocalText([
+      `OPENAI_API_KEY=${prefVal1}`,
+      `database_password=${prefVal2}`,
+      `githubToken: ${prefVal3}`,
+      `Authorization: Bearer a/Bearer ${authVal}`,
+      'Authorization: Bearer abcd_Bearer',
+    ].join('\n'));
+    expect(prefInline).not.toContain(prefVal1);
+    expect(prefInline).not.toContain(prefVal2);
+    expect(prefInline).not.toContain(prefVal3);
+    expect(prefInline).not.toContain(authVal);
+    expect(prefInline).not.toContain('abcd_Bearer');
+
+    const prefObj = redactValue(
+      {
+        OPENAI_API_KEY: prefVal1,
+        database_password: prefVal2,
+        githubToken: prefVal3,
+        entry: { key: 'OPENAI_API_KEY', value: prefVal1 },
+      },
+      'local',
+    ) as Record<string, unknown>;
+    expect(prefObj['OPENAI_API_KEY']).toBe('[REDACTED]');
+    expect(prefObj['database_password']).toBe('[REDACTED]');
+    expect(prefObj['githubToken']).toBe('[REDACTED]');
+    expect((prefObj['entry'] as Record<string, unknown>)['value']).toBe('[REDACTED]');
+
+    class ThrowingError extends Error {
+      constructor() {
+        super('safe msg');
+        Object.defineProperty(this, 'message', {
+          enumerable: true,
+          get() {
+            throw new Error('getter explosion');
+          },
+        });
+      }
+    }
+    const redErr = redactValue(new ThrowingError(), 'local') as Record<string, unknown>;
+    expect(redErr['message']).toBe('[REDACTED]');
+
+    // A-R6 #4: telemetry container bypass under string-only keys, array prefix sentinel, JSON-quoted "cookie":, and truncated quoted secret tails
+    const telemetryBypass = redactValue(
+      {
+        status: ['raw private user prompt'],
+        phase: { status: 'leaked nested string', extra: 'also leaked' },
+        meta: ['raw string inside allowed container array'],
+      },
+      'telemetry',
+    ) as Record<string, unknown>;
+    expect(telemetryBypass['status']).toBe('[REDACTED_TEXT]');
+    expect(telemetryBypass['phase']).toBe('[REDACTED_TEXT]');
+    expect(telemetryBypass['meta']).toEqual(['[REDACTED_TEXT]']);
+    expect(redactValue(['leaked array item'], 'telemetry', {}, 0, ['status'])).toEqual(['[REDACTED_TEXT]']);
+    const telemetryBypassSerialized = JSON.stringify(telemetryBypass);
+    expect(telemetryBypassSerialized).not.toContain('raw private user prompt');
+    expect(telemetryBypassSerialized).not.toContain('leaked nested string');
+    expect(telemetryBypassSerialized).not.toContain('raw string inside allowed container array');
+
+    const jsonCookieAndTruncated = redactLocalText([
+      '{"cookie": "sid=topsecret_cookie_123; theme=dark"}',
+      '{"set-cookie": "gv_session=abcdef987654; HttpOnly',
+      '{"password": "correct horse battery staple',
+      "passphrase='my long secret phrase with spaces",
+    ].join('\n'));
+    expect(jsonCookieAndTruncated).not.toContain('topsecret_cookie_123');
+    expect(jsonCookieAndTruncated).not.toContain('abcdef987654');
+    expect(jsonCookieAndTruncated).not.toContain('correct');
+    expect(jsonCookieAndTruncated).not.toContain('horse');
+    expect(jsonCookieAndTruncated).not.toContain('battery');
+    expect(jsonCookieAndTruncated).not.toContain('staple');
+    expect(jsonCookieAndTruncated).not.toContain('long secret phrase');
+
+    // A-R6 #6.3: Error subclass name preserved via prototype chain without invoking getters
+    const typeErrRedacted = redactValue(new TypeError('bad input'), 'local') as Record<string, unknown>;
+    expect(typeErrRedacted['name']).toBe('TypeError');
+    expect(typeErrRedacted['message']).toBe('bad input');
+    const telemetryTypeErr = redactValue({ err: new TypeError('secret detail') }, 'telemetry') as Record<string, unknown>;
+    expect((telemetryTypeErr['err'] as Record<string, unknown>)['name']).toBe('TypeError');
+    expect((telemetryTypeErr['err'] as Record<string, unknown>)['message']).toBe('[REDACTED_TEXT]');
+
+    class GetterNameProtoError extends Error {}
+    Object.defineProperty(GetterNameProtoError.prototype, 'name', {
+      get() {
+        throw new Error('prototype name getter must not run');
+      },
+      configurable: true,
+    });
+    const protoGetterErr = redactValue(new GetterNameProtoError('msg'), 'local') as Record<string, unknown>;
+    expect(protoGetterErr['name']).toBe('Error');
+
+    // A-R7 #3: non-Bearer/Basic Authorization/Proxy-Authorization headers and truncated JSON authorization/credentials
+    const nonBearerAuth = redactLocalText([
+      'Authorization: Token d9a8f7c6b5e4a3210fedcba9',
+      'Proxy-Authorization: Digest username="alice", response="6629fae49393a05397450978507c4ef1"',
+      'Authorization: AWS4-HMAC-SHA256 Credential=EXAMPLE/20261212/us-east-1/s3/aws4_request, Signature=deadbeef1234567890',
+      '{"authorization": "Token my_secret_token_12345',
+      '{"credentials": "raw_cred_secret_999',
+    ].join('\n'));
+    expect(nonBearerAuth).not.toContain('d9a8f7c6b5e4a3210fedcba9');
+    expect(nonBearerAuth).not.toContain('6629fae49393a05397450978507c4ef1');
+    expect(nonBearerAuth).not.toContain('deadbeef1234567890');
+    expect(nonBearerAuth).not.toContain('my_secret_token_12345');
+    expect(nonBearerAuth).not.toContain('raw_cred_secret_999');
+
+    // A-R8 #4: empty-username password URLs (RFC 3986 redis://:secret@host, https://:pat@host/repo)
+    const emptyUserUrls = redactLocalText([
+      'redis://:my_redis_secret_999@127.0.0.1:6379/0',
+      'https://:custom_pat_token_123@git.internal/org/repo.git',
+      'https://example.com:8080/foo@bar',
+    ].join('\n'));
+    expect(emptyUserUrls).toContain('redis://:[REDACTED]@127.0.0.1:6379/0');
+    expect(emptyUserUrls).toContain('https://:[REDACTED]@git.internal/org/repo.git');
+    expect(emptyUserUrls).toContain('https://example.com:8080/foo@bar');
+    expect(emptyUserUrls).not.toContain('my_redis_secret_999');
+    expect(emptyUserUrls).not.toContain('custom_pat_token_123');
+
+    // A-R9 #1: trailing hyphen `-` in issuer-prefixed tokens must still be redacted cleanly
+    const aizaDash = `AIza${'A'.repeat(34)}-`;
+    const glpatDash = `${'glpat'}-${'a'.repeat(19)}-`;
+    const xoxDash = `${'xoxb'}-${'c'.repeat(23)}-`;
+    const skDash = `${'sk'}-${'b'.repeat(19)}-`;
+    const keyDash = `${'key'}-${'d'.repeat(19)}-`;
+    const jwtDash = `${'eyJ'}hbGciOiJ.${'eyJ'}zdWIiOiJ.abcdefg-`;
+    expect(redactLocalText(`token ${aizaDash} end`)).toBe('token [REDACTED_API_KEY] end');
+    expect(redactLocalText(`token ${glpatDash} end`)).toBe('token [REDACTED_GITLAB_TOKEN] end');
+    expect(redactLocalText(`token ${xoxDash} end`)).toBe('token [REDACTED_SLACK_TOKEN] end');
+    expect(redactLocalText(`token ${skDash} end`)).toBe('token [REDACTED_API_KEY] end');
+    expect(redactLocalText(`token ${keyDash} end`)).toBe('token [REDACTED_API_KEY] end');
+    expect(redactLocalText(`token ${jwtDash} end`)).toBe('token [REDACTED_JWT] end');
+
+    // Area 7 Micro #4: redactPaymentCards anchors on final digit so trailing space/hyphen before adjacent words is preserved
+    const spacedCard = ['4111', '1111', '1111', '1111'].join(' ');
+    const dashedCard = ['4111', '1111', '1111', '1111'].join('-');
+    expect(redactLocalText(`Card ${spacedCard} exp 12/28`)).toBe('Card [REDACTED_CARD] exp 12/28');
+    expect(redactLocalText(`Card ${dashedCard}-cvv`)).toBe('Card [REDACTED_CARD]-cvv');
+
+    // Area 7 Closure R2 #3: cross-scheme & adjacent-header/assignment consumption bypass
+    const basicCred = ['dXNlcjp', 'wYXNzMTIz'].join('');
+    const crossScheme = redactLocalText(`Bearer ab/Basic ${basicCred}`);
+    expect(crossScheme).not.toContain(basicCred);
+    expect(crossScheme).toBe('Bearer ab/Basic [REDACTED_TOKEN]');
+
+    const adjAuth = redactLocalText('Bearer ab/Authorization: mysecretvalue999');
+    expect(adjAuth).not.toContain('mysecretvalue999');
+    expect(adjAuth).toBe('Bearer ab/Authorization: [REDACTED]');
+
+    const adjCookie = redactLocalText('Bearer ab/Cookie: session=mysecretvalue999');
+    expect(adjCookie).not.toContain('mysecretvalue999');
+    expect(adjCookie).toBe('Bearer ab/Cookie: [REDACTED]');
+
+    const adjPassword = redactLocalText('Bearer ab/password=mysecretvalue999');
+    expect(adjPassword).not.toContain('mysecretvalue999');
+    expect(adjPassword).toBe('Bearer ab/password=[REDACTED]');
+
+    const basicAdjPassword = redactLocalText('Basic ab/password=mysecretvalue999');
+    expect(basicAdjPassword).not.toContain('mysecretvalue999');
+    expect(basicAdjPassword).toBe('Basic ab/password=[REDACTED]');
+
+    const chainedBoth = redactLocalText(`Bearer realToken123/Basic ${basicCred}`);
+    expect(chainedBoth).not.toContain('realToken123');
+    expect(chainedBoth).not.toContain(basicCred);
+
+    // Trailing Base64 padding `=` on Bearer and Basic tokens still redacts cleanly
+    expect(redactLocalText('Bearer abcdefgh1234== end')).toBe('Bearer [REDACTED_TOKEN] end');
+    expect(redactLocalText('Basic YWJjZGU= end')).toBe('Basic [REDACTED_TOKEN] end');
+    expect(redactLocalText('Basic YWJjZA== end')).toBe('Basic [REDACTED_TOKEN] end');
+
+    // Area 7 R3 Finding 1: Bearer/Basic secret leakage before `=` while preserving short prefixes & plain English words
+    const basicSimple = ['dXNlcjp', 'wYXNz'].join('');
+    const leaked1 = redactLocalText('Bearer mysecret12345/password=supersecret');
+    expect(leaked1).not.toContain('mysecret12345');
+    expect(leaked1).not.toContain('supersecret');
+
+    const leaked2 = redactLocalText(`Basic ${basicSimple}/password=supersecret`);
+    expect(leaked2).not.toContain(basicSimple);
+    expect(leaked2).not.toContain('supersecret');
+
+    const leaked3 = redactLocalText(`Bearer abcdef123456=Basic ${basicSimple}`);
+    expect(leaked3).not.toContain('abcdef123456');
+    expect(leaked3).not.toContain(basicSimple);
+
+    const leaked4 = redactLocalText('Bearer abcdef123456==password=supersecret');
+    expect(leaked4).not.toContain('abcdef123456');
+    expect(leaked4).not.toContain('supersecret');
+
+    const leaked5 = redactLocalText('Bearer abcdef123456/secret=topsecretvalue');
+    expect(leaked5).not.toContain('abcdef123456');
+    expect(leaked5).not.toContain('topsecretvalue');
+
+    const leaked6 = redactLocalText('Bearer aaaaaaaa=bbbbbbbb');
+    expect(leaked6).not.toContain('aaaaaaaa');
+
+    // Short prefixes before `=password=...` and plain English words must not be over-redacted
+    const shortBearer = redactLocalText('Bearer ab/password=mysecretvalue999');
+    expect(shortBearer).toBe('Bearer ab/password=[REDACTED]');
+    const shortBasic = redactLocalText('Basic x1=password=mysecretvalue999');
+    expect(shortBasic).toBe('Basic x1=password=[REDACTED]');
+    expect(redactLocalText('Bearer token')).toBe('Bearer token');
+    expect(redactLocalText('Bearer something')).toBe('Bearer something');
+
+    // Area 7 R4 Finding 1: underscore-prefixed, camelCase, CVV/CVC/CSC/security_code/card_code rewinding (Bearer & Basic)
+    const r4LeakedCases: ReadonlyArray<{ readonly input: string; readonly mustHide: readonly string[] }> = [
+      { input: 'Bearer OPENAI_API_KEY=supersecret999', mustHide: ['supersecret999'] },
+      { input: 'Bearer database_password=supersecret999', mustHide: ['supersecret999'] },
+      { input: 'Bearer ab/my_password=supersecret999', mustHide: ['supersecret999'] },
+      { input: 'Bearer mysecret12345/OPENAI_API_KEY=supersecret999', mustHide: ['mysecret12345', 'supersecret999'] },
+      { input: 'Bearer ab/githubToken: supersecret999', mustHide: ['supersecret999'] },
+      { input: 'Basic mysecret12345/githubToken=supersecret999', mustHide: ['mysecret12345', 'supersecret999'] },
+      { input: 'Bearer mysecret12345/cvv=123', mustHide: ['mysecret12345', '123'] },
+      { input: 'Basic mysecret12345/cvv=123', mustHide: ['mysecret12345', '123'] },
+      { input: 'Bearer mysecret12345/security_code=123', mustHide: ['mysecret12345', '123'] },
+      { input: 'Basic mysecret12345/security_code=123', mustHide: ['mysecret12345', '123'] },
+      // Sibling-class Basic underscore/hyphen continuations & card_code / cvc / csc
+      { input: 'Basic mysecret12345/OPENAI_API_KEY=supersecret999', mustHide: ['mysecret12345', 'supersecret999'] },
+      { input: 'Basic mysecret12345/database_password=supersecret999', mustHide: ['mysecret12345', 'supersecret999'] },
+      { input: 'Basic mysecret12345/card_code=4567', mustHide: ['mysecret12345', '4567'] },
+      { input: 'Bearer mysecret12345/cvc2=789', mustHide: ['mysecret12345', '789'] },
+      { input: 'Basic mysecret12345/csc: 321', mustHide: ['mysecret12345', '321'] },
+      { input: 'Bearer mysecret12345/security code=987', mustHide: ['mysecret12345', '987'] },
+    ];
+    for (const { input, mustHide } of r4LeakedCases) {
+      const redacted = redactLocalText(input);
+      for (const secret of mustHide) {
+        expect(redacted, `expected "${secret}" redacted in "${input}" -> "${redacted}"`).not.toContain(secret);
+      }
+    }
+
+    // Area 7 R4 Finding 2: 8-char Base64-padded Bearer tokens redact cleanly while 7-char `=foo` stays unredacted
+    expect(redactLocalText('Bearer YWJjZGU= end')).toBe('Bearer [REDACTED_TOKEN] end');
+    expect(redactLocalText('Bearer YWJjZA== end')).toBe('Bearer [REDACTED_TOKEN] end');
+    expect(redactLocalText('Bearer abcdefg=foo')).toBe('Bearer abcdefg=foo');
+
+    // Area 7 R5 Finding 1: case-sensitive camelCase & trailing.index === 0 guard prevent random-token rewind bypasses
+    const r5TokenColonCases: ReadonlyArray<{ readonly input: string; readonly mustHide: string; readonly expected: string }> = [
+      {
+        input: 'Auth failed for Bearer a1b2c3d4e5f6csc: invalid signature',
+        mustHide: 'a1b2c3d4e5f6csc',
+        expected: 'Auth failed for Bearer [REDACTED_TOKEN]: invalid signature',
+      },
+      {
+        input: 'Auth failed for Bearer a1b2c3d4e5f6cvv: expired',
+        mustHide: 'a1b2c3d4e5f6cvv',
+        expected: 'Auth failed for Bearer [REDACTED_TOKEN]: expired',
+      },
+      {
+        input: 'Auth failed for Bearer a1b2c3d4e5f6token: invalid signature',
+        mustHide: 'a1b2c3d4e5f6token',
+        expected: 'Auth failed for Bearer [REDACTED_TOKEN]: invalid signature',
+      },
+      {
+        input: 'Auth failed for Basic YWJjZGVmZ2hjcsc: unauthorized',
+        mustHide: 'YWJjZGVmZ2hjcsc',
+        expected: 'Auth failed for Basic [REDACTED_TOKEN]: unauthorized',
+      },
+      {
+        input: 'Auth failed for Basic YWJjZGVmZ2hjcvv: unauthorized',
+        mustHide: 'YWJjZGVmZ2hjcvv',
+        expected: 'Auth failed for Basic [REDACTED_TOKEN]: unauthorized',
+      },
+      {
+        input: 'Auth failed for Bearer a1b2c3d4_token: invalid signature',
+        mustHide: 'a1b2c3d4_token',
+        expected: 'Auth failed for Bearer [REDACTED_TOKEN]: invalid signature',
+      },
+    ];
+    for (const tc of r5TokenColonCases) {
+      const redacted = redactLocalText(tc.input);
+      expect(redacted).not.toContain(tc.mustHide);
+      expect(redacted).toBe(tc.expected);
+    }
+    // Known HTTP header & assignment rewinding still work cleanly at index === 0
+    expect(redactLocalText('Bearer Authorization: supersecret999')).not.toContain('supersecret999');
+    expect(redactLocalText('Bearer mysecret12345/card_cvv=123')).toBe('Bearer [REDACTED_TOKEN]card_cvv=[REDACTED_CVV]');
+    expect(redactLocalText('Bearer mysecret12345/cardCvv=123')).toBe('Bearer [REDACTED_TOKEN]cardCvv=[REDACTED_CVV]');
+    expect(redactLocalText('Basic mysecret12345/card_cvv=123')).toBe('Basic [REDACTED_TOKEN]card_cvv=[REDACTED_CVV]');
+    expect(redactLocalText('Basic mysecret12345/cardCvv=123')).toBe('Basic [REDACTED_TOKEN]cardCvv=[REDACTED_CVV]');
+
+    // Area 7 R5 Finding 2: inline delimiter-prefixed and case-sensitive camelCase CVV/CVC/CSC/security_code/card_code
+    const r5CvvRedacted = redactLocalText([
+      'card_cvv=123',
+      'card-cvc2: "4567"',
+      'PAYMENT_CARD_CSC=890',
+      'card_security_code=321',
+      'payment_card_code: 654',
+      'cardCvv=123',
+      'cardCVV2: "789"',
+      'paymentCardSecurityCode: "456"',
+      'billingCardCode=987',
+    ].join('\n'));
+    for (const leaked of ['123', '4567', '890', '321', '654', '789', '456', '987']) {
+      expect(r5CvvRedacted).not.toContain(leaked);
+    }
+    // Benign words ending in `sc` / `code` or non-camelCase suffixes are NOT over-redacted
+    expect(redactLocalText('disc=123 misc=456 exit_code=200 status_code=404')).toBe(
+      'disc=123 misc=456 exit_code=200 status_code=404',
+    );
+
+    // Area 7 R5 additive: SECRET_KEY_TOKENS includes `cvv2` and `cvc2`
+    const cvv2Obj = redactValue({ cvv2: 123, cvc2: 456, status: 'ok' }, 'local') as Record<string, unknown>;
+    expect(cvv2Obj['cvv2']).toBe('[REDACTED]');
+    expect(cvv2Obj['cvc2']).toBe('[REDACTED]');
+    expect(cvv2Obj['status']).toBe('ok');
+
+    // Area 7 R5 multi-separator PAN sibling (`4111 - 1111 - 1111 - 1111`, `4111  1111  1111  1111`)
+    const wideDashCard = ['4111', '1111', '1111', '1111'].join(' - ');
+    const doubleSpaceCard = ['4111', '1111', '1111', '1111'].join('  ');
+    const tabCard = ['4111', '1111', '1111', '1111'].join('\t');
+    const nonLuhnWide = ['4111', '1111', '1111', '1112'].join(' - ');
+    expect(redactLocalText(`PAN ${wideDashCard} ok`)).toBe('PAN [REDACTED_CARD] ok');
+    expect(redactLocalText(`PAN ${doubleSpaceCard} ok`)).toBe('PAN [REDACTED_CARD] ok');
+    expect(redactLocalText(`PAN ${tabCard} ok`)).toBe('PAN [REDACTED_CARD] ok');
+    expect(redactLocalText(`ID ${nonLuhnWide} ok`)).toBe(`ID ${nonLuhnWide} ok`);
+
+    // Area 7 R6 Finding 3: `cardcode`, `cvv2`/`cvc2` card leaves, space-delimited keys, and PascalCase CVV/CVC/SecurityCode (keeping ALLCAPS `DISCCSC` excluded)
+    const r6Structured = redactValue(
+      {
+        card_code: '123',
+        cardCode: '456',
+        CardCode: '789',
+        'card code': '321',
+        'user password': 'topsecret_password_99',
+        'card cvv': '654',
+        'payment security code': '987',
+        card: { cvv2: '111', cvc2: '222', cardCode: '333', brand: 'visa' },
+        status: 'ok',
+      },
+      'local',
+    ) as Record<string, unknown>;
+    expect(r6Structured['card_code']).toBe('[REDACTED]');
+    expect(r6Structured['cardCode']).toBe('[REDACTED]');
+    expect(r6Structured['CardCode']).toBe('[REDACTED]');
+    expect(r6Structured['card code']).toBe('[REDACTED]');
+    expect(r6Structured['user password']).toBe('[REDACTED]');
+    expect(r6Structured['card cvv']).toBe('[REDACTED]');
+    expect(r6Structured['payment security code']).toBe('[REDACTED]');
+    expect((r6Structured['card'] as Record<string, unknown>)['cvv2']).toBe('[REDACTED]');
+    expect((r6Structured['card'] as Record<string, unknown>)['cvc2']).toBe('[REDACTED]');
+    expect((r6Structured['card'] as Record<string, unknown>)['cardCode']).toBe('[REDACTED]');
+    expect((r6Structured['card'] as Record<string, unknown>)['brand']).toBe('visa');
+    expect(r6Structured['status']).toBe('ok');
+
+    const r6PascalInline = redactLocalText([
+      'CardCvv=123',
+      'PaymentCardCvc=456',
+      'CardSecurityCode=789',
+      'PaymentCardCode="321"',
+      "CardCVV2='654'",
+    ].join('\n'));
+    for (const leaked of ['123', '456', '789', '321', '654']) {
+      expect(r6PascalInline).not.toContain(leaked);
+    }
+    expect(redactLocalText('Bearer mysecret12345/CardCvv=123')).toBe('Bearer [REDACTED_TOKEN]CardCvv=[REDACTED_CVV]');
+    expect(redactLocalText('Basic mysecret12345/PaymentCardCvc=456')).toBe('Basic [REDACTED_TOKEN]PaymentCardCvc=[REDACTED_CVV]');
+    expect(redactLocalText('Bearer mysecret12345/CardSecurityCode=789')).toBe('Bearer [REDACTED_TOKEN]CardSecurityCode=[REDACTED_CVV]');
+    // ALLCAPS tokens such as DISCCSC=123 remain excluded from Pass 2 camelCase/PascalCase CVV redaction
+    expect(redactLocalText('DISCCSC=123 ALLCAPSCVV=456')).toBe('DISCCSC=123 ALLCAPSCVV=456');
+
+    // Area 7 R7 Finding 7: snake+camel hybrids & numbered camelCase/PascalCase in Pass 2 CVV and Bearer/Basic rewind
+    const r7InlineCvv = redactLocalText([
+      'my_cardCvv=123',
+      'user_cardCvc: 456',
+      'card2Cvv=123',
+      'Card2Cvv=123',
+      'card1SecurityCode=789',
+    ].join('\n'));
+    for (const leaked of ['123', '456', '789']) {
+      expect(r7InlineCvv).not.toContain(leaked);
+    }
+    expect(r7InlineCvv).toContain('my_cardCvv=[REDACTED_CVV]');
+    expect(r7InlineCvv).toContain('user_cardCvc: [REDACTED_CVV]');
+    expect(r7InlineCvv).toContain('card2Cvv=[REDACTED_CVV]');
+    expect(r7InlineCvv).toContain('Card2Cvv=[REDACTED_CVV]');
+    expect(r7InlineCvv).toContain('card1SecurityCode=[REDACTED_CVV]');
+
+    const oauth2Assign = ['oauth2Token=', 'supersecret123'].join('');
+    const hybridCvvAssign = ['my_cardCvv=', '123'].join('');
+    const numCvvAssign = ['card2Cvv=', '123'].join('');
+    expect(redactLocalText(`Bearer ${oauth2Assign}`)).toBe('Bearer oauth2Token=[REDACTED]');
+    expect(redactLocalText(`Bearer mysecret12345/${oauth2Assign}`)).toBe('Bearer [REDACTED_TOKEN]oauth2Token=[REDACTED]');
+    expect(redactLocalText(`Basic mysecret12345/${oauth2Assign}`)).toBe('Basic [REDACTED_TOKEN]oauth2Token=[REDACTED]');
+    expect(redactLocalText(`Bearer ${hybridCvvAssign}`)).toBe('Bearer my_cardCvv=[REDACTED_CVV]');
+    expect(redactLocalText(`Bearer mysecret12345/${hybridCvvAssign}`)).toBe('Bearer [REDACTED_TOKEN]cardCvv=[REDACTED_CVV]');
+    expect(redactLocalText(`Basic mysecret12345/${hybridCvvAssign}`)).toBe('Basic [REDACTED_TOKEN]_cardCvv=[REDACTED_CVV]');
+    expect(redactLocalText(`Bearer ${numCvvAssign}`)).toBe('Bearer card2Cvv=[REDACTED_CVV]');
+    expect(redactLocalText(`Bearer mysecret12345/${numCvvAssign}`)).toBe('Bearer [REDACTED_TOKEN]card2Cvv=[REDACTED_CVV]');
+    expect(redactLocalText(`Basic mysecret12345/${numCvvAssign}`)).toBe('Basic [REDACTED_TOKEN]card2Cvv=[REDACTED_CVV]');
+
+    // ALLCAPS tokens (`DISCCSC`, `V2CSC`) stay excluded
+    expect(redactLocalText('DISCCSC=123 V2CSC=123')).toBe('DISCCSC=123 V2CSC=123');
+  });
+
+  test('Area 7 R12 Finding 5: redactValue preserves ALL sibling key prefixes regardless of property order', () => {
+    const orderedA = redactValue(
+      { name: 'display', key: 'card', value: { expiry: '12/28', cardholderName: 'Alice' } },
+      'local',
+    ) as { value: { expiry: string; cardholderName: string } };
+    expect(orderedA.value.expiry).toBe('[REDACTED]');
+    expect(orderedA.value.cardholderName).toBe('[REDACTED]');
+
+    const orderedB = redactValue(
+      { key: 'card', name: 'display', value: { expiry: '12/28', cardholderName: 'Alice' } },
+      'local',
+    ) as { value: { expiry: string; cardholderName: string } };
+    expect(orderedB.value.expiry).toBe('[REDACTED]');
+    expect(orderedB.value.cardholderName).toBe('[REDACTED]');
+
+    const orderedExport = redactValue(
+      { name: 'display', field: 'ui', key: 'card', value: { expiry: '12/28', cardholderName: 'Alice' } },
+      'export',
+    ) as { value: { expiry: string; cardholderName: string } };
+    expect(orderedExport.value.expiry).toBe('[REDACTED]');
+    expect(orderedExport.value.cardholderName).toBe('[REDACTED]');
+  });
+
+  test('Area 7 R13 Finding 7: ISSUER_PATTERNS redacts Stripe, Slack xapp/webhook, Telegram, and SendGrid credentials', () => {
+    const stripeLive = ['sk', 'live', 'aB12'.repeat(6)].join('_');
+    const stripeRestricted = ['rk', 'live', 'cD34'.repeat(6)].join('_');
+    const stripeTest = ['sk', 'test', 'eF56'.repeat(6)].join('_');
+    const slackApp = ['xapp', '1', 'A0123456789', '1234567890123', 'ab12'.repeat(8)].join('-');
+    const slackWebhook = ['https://hooks.slack.com/services/', 'T', 'A'.repeat(9), '/', 'B', 'B'.repeat(9), '/', 'c'.repeat(24)].join('');
+    const telegramBot = ['123456789', ':', 'AA', 'AbCdEf1234567890_-AbCdEf12345678-'].join('');
+    const sendgridKey = ['SG', 'a'.repeat(22), 'b'.repeat(43)].join('.');
+
+    const input = [
+      `stripe1=${stripeLive}`,
+      `stripe2=${stripeRestricted}`,
+      `stripe3=${stripeTest}`,
+      `slackApp=${slackApp}`,
+      `webhook=${slackWebhook}`,
+      `tg=${telegramBot}`,
+      `sg=${sendgridKey}`,
+      'benign=https://hooks.slack.com/docs/overview SG.short.token 12345:notabot',
+    ].join(' ');
+
+    const local = redactLocalText(input);
+    for (const secret of [stripeLive, stripeRestricted, stripeTest, slackApp, slackWebhook, telegramBot, sendgridKey]) {
+      expect(local).not.toContain(secret);
+    }
+    expect(local).toContain('[REDACTED_STRIPE_KEY]');
+    expect(local).toContain('[REDACTED_SLACK_TOKEN]');
+    expect(local).toContain('[REDACTED_SLACK_WEBHOOK]');
+    expect(local).toContain('[REDACTED_TELEGRAM_TOKEN]');
+    expect(local).toContain('[REDACTED_SENDGRID_KEY]');
+    expect(local).toContain('https://hooks.slack.com/docs/overview');
+    expect(local).toContain('SG.short.token');
+    expect(local).toContain('12345:notabot');
+
+    const exported = redactExportText(input, { homeDirectory: '/home/alice', userName: 'alice' });
+    for (const secret of [stripeLive, stripeRestricted, stripeTest, slackApp, slackWebhook, telegramBot, sendgridKey]) {
+      expect(exported).not.toContain(secret);
+    }
+  });
+
+  test('Area 7 R14 P2-3: redacts colon/equals Bearer tokens, 4-char Basic tokens, and extended URL credential schemes', () => {
+    const colonBearer = ['key1', 'supersecretvalue999'].join(':');
+    const eqBearer = ['tok12345', 'secret6789'].join('=');
+    const shortBasic = ['YT', 'pi'].join('');
+    const amqpUrl = ['amqp://', 'admin', ':', 's3cr3t', '@broker.internal:5672/vhost'].join('');
+    const amqpsUrl = ['amqps://', 'svc', ':', 'amqps_pw99', '@broker.internal:5671/vhost'].join('');
+    const socksUrl = ['socks5://', 'user', ':', 'pass9876', '@proxy.internal:1080'].join('');
+    const socks5hUrl = ['socks5h://', 'user2', ':', 'pass5432', '@proxy.internal:1080'].join('');
+    const ldapsUrl = ['ldaps://', 'cn_bind', ':', 'ldap_pw123', '@dir.internal:636'].join('');
+    const sshUrl = ['ssh://', 'deploy', ':', 'ssh_pw456', '@host.internal:22'].join('');
+    const natsUrl = ['nats://', 'pub', ':', 'nats_pw789', '@bus.internal:4222'].join('');
+
+    expect(redactLocalText(`Header Bearer ${colonBearer} end`)).toBe('Header Bearer [REDACTED_TOKEN] end');
+    expect(redactLocalText(`Header Bearer ${eqBearer} end`)).toBe('Header Bearer [REDACTED_TOKEN] end');
+    expect(redactLocalText(`Header Basic ${shortBasic} end`)).toBe('Header Basic [REDACTED_TOKEN] end');
+    // Plain English 4-char words after Basic stay unredacted
+    expect(redactLocalText('Basic auth mode')).toBe('Basic auth mode');
+
+    const urlsIn = [amqpUrl, amqpsUrl, socksUrl, socks5hUrl, ldapsUrl, sshUrl, natsUrl].join('\n');
+    const urlsOut = redactLocalText(urlsIn);
+    for (const secret of ['s3cr3t', 'amqps_pw99', 'pass9876', 'pass5432', 'ldap_pw123', 'ssh_pw456', 'nats_pw789']) {
+      expect(urlsOut).not.toContain(secret);
+    }
+    expect(urlsOut).toContain('amqp://admin:[REDACTED]@broker.internal:5672/vhost');
+    expect(urlsOut).toContain('socks5://user:[REDACTED]@proxy.internal:1080');
+    expect(urlsOut).toContain('nats://pub:[REDACTED]@bus.internal:4222');
+  });
+
+  test('Area 7 R15 P3-3: redacts 16-char key- credentials while preserving shorter identifiers', () => {
+    const key16 = ['key-', '12345678', 'abcdefgh'].join('');
+    const key19 = ['key-', 'AbCdEf12', '34567890_xy'].join('');
+    const key15 = ['key-', '12345678', 'abcdefg'].join('');
+
+    expect(redactLocalText(`using ${key16} ok`)).toBe('using [REDACTED_API_KEY] ok');
+    expect(redactLocalText(`using ${key19} ok`)).toBe('using [REDACTED_API_KEY] ok');
+    expect(redactLocalText(`using ${key15} ok`)).toBe(`using ${key15} ok`);
+    expect(redactExportText(`using ${key16}`, { homeDirectory: '/home/alice', userName: 'alice' })).not.toContain(key16);
   });
 });

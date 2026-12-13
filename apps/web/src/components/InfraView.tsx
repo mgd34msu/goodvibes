@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Cloud,
   Globe,
@@ -95,48 +95,86 @@ export function InfraView(props: {
   const [opItems, setOpItems] = useState<Array<{ id: string; title: string; category?: string }>>([]);
   const [opRef, setOpRef] = useState('');
   const [opRefStatus, setOpRefStatus] = useState('');
+  const loadGenRef = useRef(0);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const mountedRef = useRef(true);
+
+  const stopActiveAudio = (): void => {
+    if (activeAudioRef.current) {
+      try {
+        activeAudioRef.current.pause();
+        activeAudioRef.current.src = '';
+      } catch {
+        // ignore audio cleanup failures
+      }
+      activeAudioRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopActiveAudio();
+    };
+  }, []);
 
   const loadTab = async (): Promise<void> => {
     if (!client) return;
+    const targetTab = tab;
+    const reqGen = ++loadGenRef.current;
     setDisabledMod(null);
     try {
-      if (tab === 'browser') {
+      if (targetTab === 'browser') {
         const res = await client.call<{ pages: typeof pages }>('browser.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setPages(res.pages ?? []);
-      } else if (tab === 'voice') {
+      } else if (targetTab === 'voice') {
         const res = await client.call<{ providers: typeof voiceProviders }>('voice.providers', {});
+        if (reqGen !== loadGenRef.current) return;
         setVoiceProviders(res.providers ?? []);
-      } else if (tab === 'tailscale') {
+      } else if (targetTab === 'tailscale') {
         const st = await client.call<NonNullable<typeof tsStatus>>('tailscale.status', {});
+        if (reqGen !== loadGenRef.current) return;
         setTsStatus(st);
         const pr = await client.call<{ peers: typeof tsPeers }>('tailscale.peers', {}).catch(() => ({ peers: [] }));
+        if (reqGen !== loadGenRef.current) return;
         setTsPeers(pr.peers ?? []);
-      } else if (tab === 'cloudflare') {
+      } else if (targetTab === 'cloudflare') {
         const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        if (reqGen !== loadGenRef.current) return;
         if (!mods.modules.find((m) => m.id === 'mod-cloudflare')?.enabled) setDisabledMod('mod-cloudflare');
-      } else if (tab === 'ssh') {
+      } else if (targetTab === 'ssh') {
         const res = await client.call<{ hosts: typeof sshHosts }>('ssh.hosts.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setSshHosts(res.hosts ?? []);
         if (!sshCmdHostId && res.hosts?.[0]) setSshCmdHostId(res.hosts[0].id);
-      } else if (tab === 'peers') {
+      } else if (targetTab === 'peers') {
         const res = await client.call<{ links: typeof peers }>('peers.listLinks', {});
+        if (reqGen !== loadGenRef.current) return;
         setPeers(res.links ?? []);
-      } else if (tab === 'cluster') {
+      } else if (targetTab === 'cluster') {
         const res = await client.call<{ nodes: typeof nodes }>('cluster.listNodes', {});
+        if (reqGen !== loadGenRef.current) return;
         setNodes(res.nodes ?? []);
-      } else if (tab === 'onepassword') {
+      } else if (targetTab === 'onepassword') {
         const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        if (reqGen !== loadGenRef.current) return;
         if (!mods.modules.find((m) => m.id === 'secrets-1password')?.enabled) setDisabledMod('secrets-1password');
       }
     } catch (err) {
-      if (isRpcNotFound(err)) setDisabledMod(INFRA_MOD[tab]);
+      if (reqGen !== loadGenRef.current) return;
+      if (isRpcNotFound(err)) setDisabledMod(INFRA_MOD[targetTab]);
       else onNotify(errMsg(err), 'error');
     }
   };
 
   useEffect(() => {
     if (state.connection === 'connected') void loadTab();
-  }, [tab, state.connection]);
+    return () => {
+      loadGenRef.current += 1;
+    };
+  }, [tab, state.connection, client]);
 
   const enableMod = async (modId: string): Promise<void> => {
     if (!client) return;
@@ -255,10 +293,20 @@ export function InfraView(props: {
                         ...(ttsProvider ? { provider: ttsProvider } : {}),
                         ...(ttsVoice.trim() ? { voice: ttsVoice.trim() } : {}),
                       });
+                      if (!mountedRef.current) return;
+                      stopActiveAudio();
                       const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
+                      activeAudioRef.current = audio;
+                      audio.onended = () => {
+                        if (activeAudioRef.current === audio) activeAudioRef.current = null;
+                      };
                       await audio.play();
-                      onNotify('Played synthesized speech', 'success');
-                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                      if (mountedRef.current) {
+                        onNotify('Played synthesized speech', 'success');
+                      }
+                    } catch (err) {
+                      if (mountedRef.current) onNotify(errMsg(err), 'error');
+                    }
                   }}
                 >
                   Synthesize &amp; Play

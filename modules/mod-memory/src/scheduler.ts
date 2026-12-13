@@ -1,11 +1,16 @@
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { redactLocalText } from '@goodvibes/redaction';
 import { memoryUsageBattery } from './batteries.ts';
 import type { MemoryConsolidationReceipt, MemoryRecord, MemoryStore } from './index.ts';
 
 /**
  * Formats a concise one-line consolidation receipt suitable for session attach banners.
+ * Returns `null` when the scan produced no merges, stale marks, or proposals (no-op scan).
  */
-export function formatConsolidationReceipt(receipt: MemoryConsolidationReceipt): string {
+export function formatConsolidationReceipt(receipt: MemoryConsolidationReceipt): string | null {
+  if (receipt.merged === 0 && receipt.archived === 0 && receipt.proposalsCreated === 0) {
+    return null;
+  }
   const parts = [`Memory consolidation (${receipt.scope}): scanned ${receipt.scanned}`];
   if (receipt.merged > 0) parts.push(`merged ${receipt.merged}`);
   if (receipt.archived > 0) parts.push(`marked stale ${receipt.archived}`);
@@ -33,10 +38,23 @@ interface PendingTurnInjection {
 export class MemoryUsageTracker {
   private pending = new Map<string, PendingTurnInjection>();
   private latestTurnBySession = new Map<string, string>();
+  private disposed = false;
+  private readonly inflightControllers = new Set<AbortController>();
 
   constructor(private readonly options: MemoryUsageTrackerOptions) {}
 
+  dispose(): void {
+    this.disposed = true;
+    for (const ctrl of this.inflightControllers) {
+      ctrl.abort(new Error('MemoryUsageTracker disposed'));
+    }
+    this.inflightControllers.clear();
+    this.pending.clear();
+    this.latestTurnBySession.clear();
+  }
+
   onComposed(turnId: string, memoryIds: readonly string[], now = Date.now(), sessionId = 'default'): void {
+    if (this.disposed) return;
     const unique = [...new Set(memoryIds.filter(Boolean))];
     if (unique.length === 0) return;
     this.latestTurnBySession.delete(sessionId);
@@ -63,6 +81,9 @@ export class MemoryUsageTracker {
     assistantResponse: string,
     now = Date.now(),
   ): Promise<{ readonly assessed: readonly string[]; readonly referenced: readonly string[] }> {
+    if (this.disposed) {
+      return { assessed: [], referenced: [] };
+    }
     const entry = this.pending.get(turnId);
     this.pending.delete(turnId);
     if (!entry || entry.memoryIds.length === 0) {
@@ -84,19 +105,23 @@ export class MemoryUsageTracker {
     const port = this.options.judgmentPort?.();
     if (port) {
       const controller = new AbortController();
+      this.inflightControllers.add(controller);
       const timeoutMs = this.options.timeoutMs ?? 8_000;
       const timer = setTimeout(() => controller.abort(new Error('Memory usage check timed out')), timeoutMs);
       (timer as unknown as { unref?: () => void }).unref?.();
       try {
         const ranked = await memoryUsageBattery.rerank(
           port,
-          responseTrimmed.slice(0, 3000),
+          redactLocalText(responseTrimmed).slice(0, 3000),
           records.map((r) => ({
             id: r.id,
-            content: `${r.title}: ${r.content.slice(0, 400)}`,
+            content: `${redactLocalText(r.title)}: ${redactLocalText(r.content).slice(0, 400)}`,
           })),
           { site: 'mod-memory.usage-tracker', signal: controller.signal },
         );
+        if (this.disposed || controller.signal.aborted) {
+          return { assessed: [], referenced: [] };
+        }
         // Drop stale result only if a newer turn in the SAME session has already started composing
         const latestForSession = this.latestTurnBySession.get(entry.sessionId);
         if (latestForSession && latestForSession !== turnId) {
@@ -112,6 +137,7 @@ export class MemoryUsageTracker {
         return { assessed: [], referenced: [] };
       } finally {
         clearTimeout(timer);
+        this.inflightControllers.delete(controller);
       }
     } else {
       // Deterministic lexical fallback when no System One port is configured
@@ -137,6 +163,9 @@ export class MemoryUsageTracker {
       }
     }
 
+    if (this.disposed) {
+      return { assessed: [], referenced: [] };
+    }
     const assessedIds = records.map((r) => r.id);
     const refList = [...referencedIds];
     this.options.store.recordUsageOutcome(assessedIds, refList, now);
@@ -163,8 +192,12 @@ const DEFAULT_MIN_IDLE_MS = 2 * 60 * 1000; // 2 minutes
  */
 export class MemoryConsolidationScheduler {
   private timer: ReturnType<typeof setInterval> | null = null;
+  private startedAtMs: number | null = null;
   private idleSinceMs: number | null = null;
   private inFlight = false;
+  private stopped = false;
+  private runGeneration = 0;
+  private activeAbortController: AbortController | null = null;
   private lastReceipt: MemoryConsolidationReceipt | null = null;
 
   constructor(private readonly options: MemoryConsolidationSchedulerOptions) {}
@@ -184,28 +217,36 @@ export class MemoryConsolidationScheduler {
   }
 
   start(pollIntervalMs = 60_000): void {
+    this.stopped = false;
     if (this.timer) return;
     const interval = Math.max(1_000, pollIntervalMs);
     this.timer = setInterval(() => {
-      void this.tick();
+      void this.tick().catch(() => {});
     }, interval);
     (this.timer as unknown as { unref?: () => void }).unref?.();
   }
 
   stop(): void {
+    this.stopped = true;
+    this.runGeneration += 1;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.activeAbortController) {
+      this.activeAbortController.abort(new Error('Memory consolidation scheduler stopped'));
+      this.activeAbortController = null;
+    }
   }
 
   async tick(): Promise<MemoryConsolidationReceipt | null> {
-    if (this.inFlight) return null;
+    if (this.stopped || this.inFlight) return null;
     const now = this.now();
+    if (this.startedAtMs === null) this.startedAtMs = now;
     const intervalMs = this.options.intervalMs ?? DEFAULT_INTERVAL_MS;
     const minIdleMs = this.options.minIdleMs ?? DEFAULT_MIN_IDLE_MS;
     const lastRunAt = this.getLastRunAt();
-    const elapsed = lastRunAt > 0 ? now - lastRunAt : intervalMs;
+    const elapsed = lastRunAt > 0 ? now - lastRunAt : now - this.startedAtMs;
 
     const idle = this.options.isIdle ? this.options.isIdle() : true;
     if (idle) {
@@ -215,22 +256,40 @@ export class MemoryConsolidationScheduler {
     }
 
     const idleFor = this.idleSinceMs !== null ? now - this.idleSinceMs : 0;
-    const dueIdle = elapsed >= intervalMs && idle && idleFor >= minIdleMs;
+    const dueIdle = (lastRunAt === 0 || elapsed >= intervalMs) && idle && idleFor >= minIdleMs;
     const dueBusyFallback = elapsed >= intervalMs * 4;
 
     if (!dueIdle && !dueBusyFallback) return null;
 
+    const gen = this.runGeneration;
+    const controller = new AbortController();
+    this.activeAbortController = controller;
     this.inFlight = true;
     try {
       const result = await this.options.store.consolidateAsync({
         judgmentPort: this.options.judgmentPort?.(),
         now,
+        signal: controller.signal,
       });
+      if (this.stopped || this.runGeneration !== gen) {
+        return null;
+      }
       this.options.store.setMeta(CURSOR_META_KEY, String(now));
       this.lastReceipt = result.receipt;
-      this.options.onReceipt?.(result.receipt, formatConsolidationReceipt(result.receipt));
+      const formatted = formatConsolidationReceipt(result.receipt);
+      if (formatted !== null) {
+        this.options.onReceipt?.(result.receipt, formatted);
+      }
       return result.receipt;
+    } catch (err) {
+      if (this.stopped || this.runGeneration !== gen) {
+        return null;
+      }
+      throw err;
     } finally {
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
+      }
       this.inFlight = false;
     }
   }

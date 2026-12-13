@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -109,58 +109,75 @@ export function AutomationView(props: {
   const [jiraIssues, setJiraIssues] = useState<Array<{ id: string; key: string; summary: string; status: string }>>([]);
   const [jiraProj, setJiraProj] = useState('');
   const [jiraSummary, setJiraSummary] = useState('');
+  const loadGenRef = useRef(0);
 
   const loadTab = async (): Promise<void> => {
     if (!client) return;
+    const targetTab = tab;
+    const reqGen = ++loadGenRef.current;
     setDisabledMod(null);
     try {
-      if (tab === 'workflows') {
+      if (targetTab === 'workflows') {
         const [w, r] = await Promise.all([
           client.call<{ workflows: typeof workflows }>('workflows.list', {}),
           client.call<{ runs: typeof runs }>('workflows.runs', {}),
         ]);
+        if (reqGen !== loadGenRef.current) return;
         setWorkflows(w.workflows ?? []);
         setRuns(r.runs ?? []);
-      } else if (tab === 'triggers') {
+      } else if (targetTab === 'triggers') {
         const res = await client.call<{ triggers: typeof triggers }>('triggers.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setTriggers(res.triggers ?? []);
-      } else if (tab === 'watchers') {
+      } else if (targetTab === 'watchers') {
         const res = await client.call<{ watchers: typeof watchers }>('watchers.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setWatchers(res.watchers ?? []);
-      } else if (tab === 'ci') {
+      } else if (targetTab === 'ci') {
         const res = await client.call<{ targets: typeof ciTargets }>('ci.watch.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setCiTargets(res.targets ?? []);
-      } else if (tab === 'hooks') {
+      } else if (targetTab === 'hooks') {
         const res = await client.call<{ hooks: typeof hooks }>('hooks.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setHooks(res.hooks ?? []);
-      } else if (tab === 'gitlab') {
+      } else if (targetTab === 'gitlab') {
         if (glPath.trim()) {
           const res = await client.call<{ mergeRequests: typeof glMrs }>('gitlab.mrs.list', { projectPath: glPath.trim() });
+          if (reqGen !== loadGenRef.current) return;
           setGlMrs(res.mergeRequests ?? []);
         } else {
           // Probe enabled status via modules.list
           const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+          if (reqGen !== loadGenRef.current) return;
           if (!mods.modules.find((m) => m.id === 'forge-gitlab')?.enabled) setDisabledMod('forge-gitlab');
         }
-      } else if (tab === 'forgejo') {
+      } else if (targetTab === 'forgejo') {
         const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        if (reqGen !== loadGenRef.current) return;
         if (!mods.modules.find((m) => m.id === 'forge-forgejo')?.enabled) setDisabledMod('forge-forgejo');
-      } else if (tab === 'linear') {
+      } else if (targetTab === 'linear') {
         const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        if (reqGen !== loadGenRef.current) return;
         if (!mods.modules.find((m) => m.id === 'tracker-linear')?.enabled) setDisabledMod('tracker-linear');
-      } else if (tab === 'jira') {
+      } else if (targetTab === 'jira') {
         const mods = await client.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        if (reqGen !== loadGenRef.current) return;
         if (!mods.modules.find((m) => m.id === 'tracker-jira')?.enabled) setDisabledMod('tracker-jira');
       }
     } catch (err) {
-      if (isRpcNotFound(err)) setDisabledMod(AUTO_MOD[tab]);
+      if (reqGen !== loadGenRef.current) return;
+      if (isRpcNotFound(err)) setDisabledMod(AUTO_MOD[targetTab]);
       else onNotify(errMsg(err), 'error');
     }
   };
 
   useEffect(() => {
     if (state.connection === 'connected') void loadTab();
-  }, [tab, state.connection]);
+    return () => {
+      loadGenRef.current += 1;
+    };
+  }, [tab, state.connection, client]);
 
   const enableMod = async (modId: string): Promise<void> => {
     if (!client) return;

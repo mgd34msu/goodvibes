@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Cpu, KeyRound, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, Trash2, Upload, Volume2, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Cpu, KeyRound, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, ShieldAlert, Trash2, Upload, Volume2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
@@ -10,13 +10,17 @@ import {
   type ReasoningEffort,
 } from '@goodvibes/contracts';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-bridge.ts';
+import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
+import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import {
   getStoredWakePhrase,
   isWakeEnabledInStorage,
   setWakeSettingsInStorage,
 } from '../lib/voice/wake-runtime.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
+import { ConfirmDialog } from './Overlays.tsx';
 
 export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
 export type UiDensity = 'comfortable' | 'compact';
@@ -96,6 +100,8 @@ export function SettingsModal(props: {
   readonly onChangeReducedMotion: (v: boolean) => void;
   readonly onChangeReasoningEffort: (e: ReasoningEffort) => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  readonly onSignOut?: (() => void) | undefined;
+  readonly onOpenPhoneNode?: (() => void) | undefined;
 }) {
   const {
     open,
@@ -113,6 +119,8 @@ export function SettingsModal(props: {
     onChangeReducedMotion,
     onChangeReasoningEffort,
     onNotify,
+    onSignOut,
+    onOpenPhoneNode,
   } = props;
 
   const [section, setSection] = useState<SettingsSection>(props.initialSection ?? 'harnesses');
@@ -125,6 +133,7 @@ export function SettingsModal(props: {
   const [driverUsage, setDriverUsage] = useState<DriverUsageEntry[]>([]);
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
   const [importStatus, setImportStatus] = useState('');
+  const [confirmYoloMode, setConfirmYoloMode] = useState(false);
 
   // Inline provider API key form
   const [editingKeyEnv, setEditingKeyEnv] = useState<string | null>(null);
@@ -151,11 +160,50 @@ export function SettingsModal(props: {
   const [voicePrefName, setVoicePrefName] = useState('alloy');
   const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(isWakeEnabledInStorage);
   const [wakeWordPhrase, setWakeWordPhrase] = useState<string>(getStoredWakePhrase);
-  const [showMemProvenance, setShowMemProvenance] = useState<boolean>(() => window.localStorage.getItem('gv_show_memory_provenance') === '1');
+  const [showMemProvenance, setShowMemProvenance] = useState<boolean>(() => safeGetLocalStorage('gv_show_memory_provenance') === '1');
   const [copilotFlow, setCopilotFlow] = useState<{ deviceCode: string; userCode: string; verificationUri: string } | null>(null);
+  const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(getDefaultPairingOrigin);
   const [pairCode, setPairCode] = useState('');
   const [pairQrSvg, setPairQrSvg] = useState('');
   const [pairUrl, setPairUrl] = useState('');
+  const usageReqGenRef = useRef(0);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const pairingAssessment = useMemo(() => assessPairingOrigin(pairingBaseOrigin), [pairingBaseOrigin]);
+
+  const stopActiveAudio = (): void => {
+    if (activeAudioRef.current) {
+      try {
+        activeAudioRef.current.pause();
+        activeAudioRef.current.src = '';
+      } catch {
+        // ignore audio cleanup failures
+      }
+      activeAudioRef.current = null;
+    }
+  };
+
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopActiveAudio();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      stopActiveAudio();
+      setConfirmYoloMode(false);
+    }
+    return () => {
+      stopActiveAudio();
+    };
+  }, [open]);
 
   useEffect(() => {
     if (open && props.initialSection) setSection(props.initialSection);
@@ -163,32 +211,57 @@ export function SettingsModal(props: {
 
   const refreshUsage = async (): Promise<void> => {
     if (!client) return;
+    const reqGen = ++usageReqGenRef.current;
     try {
       const res = await client.call<{ usage: DriverUsageEntry[] }>('drivers.usage', {});
+      if (reqGen !== usageReqGenRef.current) return;
       setDriverUsage(res.usage ?? []);
     } catch { /* ignore */ }
   };
 
   useEffect(() => {
-    if (!open) return;
-    void getDesktopInfo().then(setDesktopInfo);
-    if (!client || state.connection !== 'connected') return;
-    void client.call<{ modules: ModuleEntry[] }>('modules.list', {}).then((r) => setModules(r.modules)).catch(() => {});
-    void client.call<{ providers: ProviderEntry[] }>('providers.list', {}).then((r) => setProviders(r.providers)).catch(() => {});
-    void client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {}).then((r) => setRules(r.rules)).catch(() => {});
-    void client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).then((r) => setNeverRunPatterns(r.patterns ?? [])).catch(() => {});
+    if (!open) return undefined;
+    let cancelled = false;
+    void getDesktopInfo().then((info) => {
+      if (!cancelled) setDesktopInfo(info);
+    });
+    if (!client || state.connection !== 'connected') {
+      return () => {
+        cancelled = true;
+      };
+    }
+    void client.call<{ modules: ModuleEntry[] }>('modules.list', {}).then((r) => {
+      if (!cancelled) setModules(r.modules);
+    }).catch(() => {});
+    void client.call<{ providers: ProviderEntry[] }>('providers.list', {}).then((r) => {
+      if (!cancelled) setProviders(r.providers);
+    }).catch(() => {});
+    void client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {}).then((r) => {
+      if (!cancelled) setRules(r.rules);
+    }).catch(() => {});
+    void client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).then((r) => {
+      if (!cancelled) setNeverRunPatterns(r.patterns ?? []);
+    }).catch(() => {});
     if (activeSessionId) {
       void client
         .call<{ sessionId: string; exposures: Array<{ surface: string; origin: string; at: number }> }>('exposure.list', { sessionId: activeSessionId })
-        .then((r) => setSessionExposures(r.exposures ?? []))
-        .catch(() => setSessionExposures([]));
+        .then((r) => {
+          if (!cancelled) setSessionExposures(r.exposures ?? []);
+        })
+        .catch(() => {
+          if (!cancelled) setSessionExposures([]);
+        });
     } else {
       setSessionExposures([]);
     }
-    void client.call<{ value: unknown }>('settings.get', { key: 'decision.baseUrl' }).then((r) => setJevEndpoint(typeof r.value === 'string' ? r.value : '')).catch(() => {});
-    void client.call<{ value: unknown }>('settings.get', { key: 'decision.model' }).then((r) => setJevModel(typeof r.value === 'string' ? r.value : '')).catch(() => {});
+    void client.call<{ value: unknown }>('settings.get', { key: 'decision.baseUrl' }).then((r) => {
+      if (!cancelled) setJevEndpoint(typeof r.value === 'string' ? r.value : '');
+    }).catch(() => {});
+    void client.call<{ value: unknown }>('settings.get', { key: 'decision.model' }).then((r) => {
+      if (!cancelled) setJevModel(typeof r.value === 'string' ? r.value : '');
+    }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'decision.fallbacks' }).then((r) => {
-      if (Array.isArray(r.value)) {
+      if (!cancelled && Array.isArray(r.value)) {
         setJevFallbacks(
           r.value
             .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && typeof (x as Record<string, unknown>)['baseUrl'] === 'string'))
@@ -197,11 +270,23 @@ export function SettingsModal(props: {
       }
     }).catch(() => {});
     void client.call<{ providers: Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }> }>('voice.providers', {})
-      .then((r) => setVoiceProviders(r.providers ?? []))
-      .catch(() => setVoiceProviders([]));
-    void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).then((r) => setVoicePrefProvider(typeof r.value === 'string' ? r.value : '')).catch(() => {});
-    void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => setVoicePrefName(typeof r.value === 'string' && r.value.trim() ? r.value : 'alloy')).catch(() => {});
+      .then((r) => {
+        if (!cancelled) setVoiceProviders(r.providers ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setVoiceProviders([]);
+      });
+    void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).then((r) => {
+      if (!cancelled) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
+    }).catch(() => {});
+    void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => {
+      if (!cancelled) setVoicePrefName(typeof r.value === 'string' && r.value.trim() ? r.value : 'alloy');
+    }).catch(() => {});
     void refreshUsage();
+    return () => {
+      cancelled = true;
+      usageReqGenRef.current += 1;
+    };
   }, [open, client, state.connection, activeSessionId]);
 
   if (!open) return null;
@@ -216,6 +301,7 @@ export function SettingsModal(props: {
   );
 
   return (
+    <>
     <div className="gv-modal-backdrop" onClick={onClose}>
       <div className="gv-modal gv-settings-modal" role="dialog" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
         <div className="gv-settings-head">
@@ -226,7 +312,18 @@ export function SettingsModal(props: {
               <input placeholder="Filter settings, providers, modules..." value={search} onChange={(e) => setSearch(e.target.value)} />
             </div>
           </div>
-          <button type="button" className="gv-icon-btn" onClick={onClose}><X size={16} /></button>
+          <div className="gv-row">
+            {onSignOut && (
+              <button
+                type="button"
+                className="gv-btn gv-btn-danger"
+                onClick={() => onSignOut()}
+              >
+                Sign Out
+              </button>
+            )}
+            <button type="button" className="gv-icon-btn" onClick={onClose}><X size={16} /></button>
+          </div>
         </div>
 
         <div className="gv-settings-body">
@@ -315,7 +412,7 @@ export function SettingsModal(props: {
                         onChange={(e) => {
                           const next = e.target.checked;
                           setShowMemProvenance(next);
-                          window.localStorage.setItem('gv_show_memory_provenance', next ? '1' : '0');
+                          safeSetLocalStorage('gv_show_memory_provenance', next ? '1' : '0');
                           window.dispatchEvent(new CustomEvent('gv-memory-provenance-changed', { detail: next }));
                         }}
                       />
@@ -535,9 +632,23 @@ export function SettingsModal(props: {
                   <div className="gv-row-between" style={{ marginTop: 4 }}>
                     <span className="gv-muted" style={{ fontSize: 12 }}>Underlying Permission Mode</span>
                     <select
+                      aria-label="Underlying Permission Mode"
                       className="gv-select"
                       value={state.permissionMode}
-                      onChange={(e) => void client?.call('permissions.setMode', { mode: e.target.value as PermissionMode }).catch((err) => onNotify(errMsg(err), 'error'))}
+                      disabled={state.connection !== 'connected'}
+                      onChange={(e) => {
+                        const nextMode = e.target.value as PermissionMode;
+                        dispatchPermissionModeChange(nextMode, {
+                          currentMode: state.permissionMode,
+                          onConfirmYolo: () => setConfirmYoloMode(true),
+                          onApply: (mode) => {
+                            void client
+                              ?.call('permissions.setMode', { mode })
+                              .then(() => onNotify(`Permission mode set to ${mode}`, 'success'))
+                              .catch((err) => onNotify(errMsg(err), 'error'));
+                          },
+                        });
+                      }}
                     >
                       {PERMISSION_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
                     </select>
@@ -870,10 +981,20 @@ export function SettingsModal(props: {
                             ...(voicePrefProvider ? { provider: voicePrefProvider } : {}),
                             ...(voicePrefName.trim() ? { voice: voicePrefName.trim() } : {}),
                           });
+                          if (!mountedRef.current || !openRef.current) return;
+                          stopActiveAudio();
                           const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
+                          activeAudioRef.current = audio;
+                          audio.onended = () => {
+                            if (activeAudioRef.current === audio) activeAudioRef.current = null;
+                          };
                           await audio.play();
-                          onNotify('Voice test succeeded', 'success');
-                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                          if (mountedRef.current && openRef.current) {
+                            onNotify('Voice test succeeded', 'success');
+                          }
+                        } catch (err) {
+                          if (mountedRef.current && openRef.current) onNotify(errMsg(err), 'error');
+                        }
                       }}
                     >
                       Test TTS
@@ -928,16 +1049,39 @@ export function SettingsModal(props: {
                   <div className="gv-muted" style={{ fontSize: 12 }}>
                     Generate a single-use 5-minute pairing code &amp; scannable ISO 18004 QR handoff link for mobile or remote browsers.
                   </div>
+                  <label className="gv-muted" style={{ fontSize: 11 }}>
+                    Reachable Daemon Origin (Tailscale HTTPS, Cloudflare Tunnel, or LAN URL)
+                    <input
+                      className="gv-input"
+                      style={{ marginTop: 4 }}
+                      aria-label="Settings pairing base origin URL"
+                      placeholder="https://my-box.tailnet.ts.net"
+                      value={pairingBaseOrigin}
+                      onChange={(e) => setPairingBaseOrigin(e.target.value)}
+                    />
+                  </label>
+                  {pairingAssessment.warning && (
+                    <div className="gv-banner-warn" style={{ fontSize: 11 }}>
+                      <ShieldAlert size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                      {pairingAssessment.warning}
+                    </div>
+                  )}
                   <div className="gv-row-wrap">
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
+                      disabled={pairingAssessment.posture === 'invalid'}
                       onClick={async () => {
                         if (!client) return;
+                        const assessment = assessPairingOrigin(pairingBaseOrigin);
+                        if (assessment.posture === 'invalid') {
+                          onNotify(assessment.warning ?? 'Enter a valid http:// or https:// pairing origin', 'error');
+                          return;
+                        }
+                        const effectiveOrigin = savePairingOrigin(assessment.origin) ?? assessment.origin;
                         try {
-                          const baseOrigin = window.location.origin.startsWith('http') ? window.location.origin : 'http://127.0.0.1:4878';
                           const qr = await client.call<{ code: string; url: string; svg: string }>('remote.pairingQr', {
-                            baseUrl: baseOrigin,
+                            baseUrl: effectiveOrigin,
                             ttlMs: 300_000,
                           });
                           setPairCode(qr.code);
@@ -953,7 +1097,11 @@ export function SettingsModal(props: {
                       type="button"
                       className="gv-btn"
                       onClick={() => {
-                        window.location.hash = '#/phone';
+                        if (onOpenPhoneNode) {
+                          onOpenPhoneNode();
+                        } else {
+                          window.location.hash = '#/phone';
+                        }
                         onClose();
                       }}
                     >
@@ -1048,5 +1196,21 @@ export function SettingsModal(props: {
         </div>
       </div>
     </div>
+    <ConfirmDialog
+      open={confirmYoloMode}
+      title="Enable YOLO! Permission Mode?"
+      message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. Continue?"
+      confirmLabel="Enable YOLO!"
+      danger
+      onCancel={() => setConfirmYoloMode(false)}
+      onConfirm={() => {
+        setConfirmYoloMode(false);
+        void client
+          ?.call('permissions.setMode', { mode: 'yolo' })
+          .then(() => onNotify('Permission mode set to yolo', 'success'))
+          .catch((err) => onNotify(errMsg(err), 'error'));
+      }}
+    />
+    </>
   );
 }

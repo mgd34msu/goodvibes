@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   EventDomain,
   EventEnvelope,
@@ -22,9 +23,11 @@ export interface ModuleToolBridge {
 export class ModuleRegistry {
   private readonly modules = new Map<string, GoodVibesModule>();
   private readonly pendingRegistrations = new Map<string, Promise<void>>();
+  private readonly pendingUnregistrations = new Map<string, Promise<void>>();
   private readonly moduleRpcNames = new Map<string, string[]>();
   private readonly moduleToolNames = new Map<string, string[]>();
   private readonly rpcMethods = new Map<string, RpcMethodRegistration>();
+  private readonly inFlightIdempotent = new Map<string, Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }>>();
   private readonly sink: EventSink;
   private readonly toolBridge?: ModuleToolBridge | undefined;
 
@@ -37,19 +40,31 @@ export class ModuleRegistry {
     return this.modules.has(moduleId);
   }
 
-  /** Idempotent concurrency-safe registration: concurrent callers await the same setup promise. */
+  /** Idempotent concurrency-safe registration: concurrent callers await any in-flight unregister/register. */
   async ensureRegistered(moduleId: string, factory: () => GoodVibesModule): Promise<void> {
-    if (this.modules.has(moduleId)) return;
-    const inflight = this.pendingRegistrations.get(moduleId);
-    if (inflight) {
-      await inflight;
+    while (true) {
+      const inflightUnreg = this.pendingUnregistrations.get(moduleId);
+      if (inflightUnreg) {
+        await inflightUnreg;
+        continue;
+      }
+      const inflightReg = this.pendingRegistrations.get(moduleId);
+      if (inflightReg) {
+        await inflightReg;
+        if (this.modules.has(moduleId) && !this.pendingUnregistrations.has(moduleId)) return;
+        continue;
+      }
+      if (this.modules.has(moduleId)) return;
+      await this.register(factory());
       return;
     }
-    await this.register(factory());
   }
 
   async register(mod: GoodVibesModule): Promise<void> {
     const id = mod.manifest.id;
+    while (this.pendingUnregistrations.has(id)) {
+      await this.pendingUnregistrations.get(id);
+    }
     if (this.modules.has(id) || this.pendingRegistrations.has(id)) {
       throw new Error(`Duplicate module id: ${id}`);
     }
@@ -96,19 +111,45 @@ export class ModuleRegistry {
   }
 
   async unregister(moduleId: string): Promise<boolean> {
-    const mod = this.modules.get(moduleId);
-    if (!mod) return false;
-    if (mod.dispose) await mod.dispose();
-    for (const method of this.moduleRpcNames.get(moduleId) ?? []) {
-      this.rpcMethods.delete(method);
+    const existingUnreg = this.pendingUnregistrations.get(moduleId);
+    if (existingUnreg) {
+      await existingUnreg;
+      return false;
     }
-    for (const toolName of this.moduleToolNames.get(moduleId) ?? []) {
-      this.toolBridge?.unregisterTool(toolName);
-    }
-    this.moduleRpcNames.delete(moduleId);
-    this.moduleToolNames.delete(moduleId);
-    this.modules.delete(moduleId);
-    return true;
+    let didUnregister = false;
+    const run = Promise.resolve().then(async () => {
+      try {
+        const inflightReg = this.pendingRegistrations.get(moduleId);
+        if (inflightReg) {
+          try {
+            await inflightReg;
+          } catch {
+            // Registration failed and rolled itself back; nothing to dispose.
+          }
+        }
+        const mod = this.modules.get(moduleId);
+        if (!mod) return;
+        try {
+          if (mod.dispose) await mod.dispose();
+        } finally {
+          for (const method of this.moduleRpcNames.get(moduleId) ?? []) {
+            this.rpcMethods.delete(method);
+          }
+          for (const toolName of this.moduleToolNames.get(moduleId) ?? []) {
+            this.toolBridge?.unregisterTool(toolName);
+          }
+          this.moduleRpcNames.delete(moduleId);
+          this.moduleToolNames.delete(moduleId);
+          this.modules.delete(moduleId);
+          didUnregister = true;
+        }
+      } finally {
+        this.pendingUnregistrations.delete(moduleId);
+      }
+    });
+    this.pendingUnregistrations.set(moduleId, run);
+    await run;
+    return didUnregister;
   }
 
   listManifests(): ModuleManifest[] {
@@ -128,6 +169,7 @@ export class ModuleRegistry {
     rawParams: unknown,
     idempotencyKey?: string,
     authorize?: (method: string, riskClass: RiskClass) => string | null,
+    principalScope = 'owner',
   ): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> {
     const reg = this.rpcMethods.get(method);
     if (!reg) {
@@ -139,10 +181,6 @@ export class ModuleRegistry {
         return { ok: false, code: 'FORBIDDEN', message: deniedMsg, status: 403 };
       }
     }
-    if (idempotencyKey) {
-      const cached = this.sink.getIdempotentResponse(idempotencyKey, method);
-      if (cached !== undefined) return { ok: true, result: cached };
-    }
     const parsed = reg.inputSchema.safeParse(rawParams ?? {});
     if (!parsed.success) {
       return {
@@ -152,20 +190,41 @@ export class ModuleRegistry {
         status: 400,
       };
     }
-    try {
-      const result = await reg.handler(parsed.data);
-      if (idempotencyKey) {
-        this.sink.saveIdempotentResponse(idempotencyKey, method, result);
-      }
-      return { ok: true, result };
-    } catch (error) {
-      return {
-        ok: false,
-        code: 'INTERNAL_ERROR',
-        message: error instanceof Error ? error.message : String(error),
-        status: 500,
-      };
+    const scopedIdemKey = idempotencyKey
+      ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${idempotencyKey}`
+      : undefined;
+    if (scopedIdemKey) {
+      const cached = this.sink.getIdempotentResponse(scopedIdemKey, method);
+      if (cached !== undefined) return { ok: true, result: cached };
+      const pending = this.inFlightIdempotent.get(`${method}\0${scopedIdemKey}`);
+      if (pending) return pending;
     }
+    const run = (async (): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> => {
+      try {
+        const result = await reg.handler(parsed.data);
+        if (scopedIdemKey) {
+          this.sink.saveIdempotentResponse(scopedIdemKey, method, result);
+        }
+        return { ok: true, result };
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'INTERNAL_ERROR',
+          message: error instanceof Error ? error.message : String(error),
+          status: 500,
+        };
+      }
+    })();
+    if (scopedIdemKey) {
+      const inflightKey = `${method}\0${scopedIdemKey}`;
+      this.inFlightIdempotent.set(inflightKey, run);
+      void run.finally(() => {
+        if (this.inFlightIdempotent.get(inflightKey) === run) {
+          this.inFlightIdempotent.delete(inflightKey);
+        }
+      });
+    }
+    return run;
   }
 
   async disposeAll(): Promise<void> {
@@ -182,6 +241,7 @@ export interface WsConnectionAdapter {
   close?: (() => void) | undefined;
   readonly deviceId?: string | undefined;
   readonly authorize?: ((method: string, riskClass: RiskClass) => string | null) | undefined;
+  readonly authorizeSubscribe?: ((domains?: readonly EventDomain[]) => string | null) | undefined;
 }
 
 interface ClientSubState {
@@ -299,13 +359,19 @@ export class KernelWsHub {
       try {
         rawJson = JSON.parse(raw);
       } catch {
+        state.assembler.reset();
         return;
       }
       let assembled: unknown;
       try {
         assembled = state.assembler.accept(rawJson);
-      } catch {
+      } catch (err) {
         state.assembler.reset();
+        state.adapter.send({
+          kind: 'error',
+          code: 'INVALID_FRAME',
+          message: err instanceof Error ? err.message : 'Invalid WebSocket chunk frame',
+        });
         return;
       }
       if (assembled === undefined) return;
@@ -337,6 +403,11 @@ export class KernelWsHub {
       case 'subscribe': {
         if (client.adapter.authorize?.('shell.snapshot', 'read')) {
           client.adapter.send({ kind: 'error', code: 'FORBIDDEN', message: 'Insufficient scope for subscription' });
+          return;
+        }
+        const subDenied = client.adapter.authorizeSubscribe?.(frame.domains);
+        if (subDenied) {
+          client.adapter.send({ kind: 'error', code: 'FORBIDDEN', message: subDenied });
           return;
         }
         // Keep subscribed=false while flushing/reading snapshot or replay so flushStreamingDeltas()
@@ -379,7 +450,14 @@ export class KernelWsHub {
         }
         break;
       case 'rpc.request': {
-        const res = await this.registry.invoke(frame.method, frame.params, frame.idempotencyKey, client.adapter.authorize);
+        const res = await this.registry.invoke(
+          frame.method,
+          frame.params,
+          frame.idempotencyKey,
+          client.adapter.authorize,
+          client.adapter.deviceId ? `device:${client.adapter.deviceId}` : 'owner',
+        );
+        if (!this.clients.has(client)) break;
         if (res.ok) {
           client.adapter.send({
             kind: 'rpc.response',

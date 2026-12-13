@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 
 export type TriggerValue =
@@ -35,8 +36,100 @@ export type TriggerRuleOperator =
   | 'lte';
 
 export const OBSERVATION_SAMPLE_CHARS = 512;
+export const MAX_TRIGGER_PAYLOAD_CHARS = 512_000;
 const MAX_OBSERVED_DEPTH = 32;
 const MAX_REGEX_INPUT_CHARS = 65_536;
+
+export function looksLikeJsonPayload(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.startsWith('{')
+    || trimmed.startsWith('[')
+    || (trimmed.startsWith('"') && (trimmed.endsWith('"') || /^"\s*(?:\\?"|[\[{])/.test(trimmed)))
+  );
+}
+
+export function redactJsonScalars(value: unknown, depth = 0, jsonUnwrapDepth = 0): unknown {
+  if (value === null || typeof value === 'boolean' || typeof value === 'undefined') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    const asStr = String(value);
+    const redacted = redactLocalText(asStr);
+    return redacted !== asStr ? redacted : value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const looksLikeJson = looksLikeJsonPayload(trimmed);
+    if (looksLikeJson) {
+      if (value.length > MAX_TRIGGER_PAYLOAD_CHARS || trimmed.length > MAX_TRIGGER_PAYLOAD_CHARS) {
+        return '[OVERSIZED_JSON_REDACTED]';
+      }
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (jsonUnwrapDepth >= 4) {
+          return '[NESTED_JSON_REDACTED]';
+        }
+        return JSON.stringify(redactJsonScalars(redactValue(parsed, 'local'), 0, jsonUnwrapDepth + 1));
+      } catch {
+        // Not valid JSON; fall through to text redaction
+      }
+    }
+    return redactLocalText(value);
+  }
+  if (depth >= 8) {
+    return '[...]';
+  }
+  if (Array.isArray(value)) {
+    return value.map((item: unknown) => redactJsonScalars(item, depth + 1, jsonUnwrapDepth));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, raw] of Object.entries(value as Record<string, unknown>)) {
+      let safeVal = redactJsonScalars(raw, depth + 1, jsonUnwrapDepth);
+      if (typeof safeVal === 'number' || (typeof safeVal === 'string' && !safeVal.startsWith('[REDACTED'))) {
+        const pair = `${k}:${String(safeVal)}`;
+        const redactedPair = redactLocalText(pair);
+        if (redactedPair !== pair) {
+          safeVal = redactedPair.startsWith(`${k}:`) ? redactedPair.slice(k.length + 1) : '[REDACTED]';
+        }
+      }
+      if (k === '__proto__') {
+        Object.defineProperty(out, k, {
+          value: safeVal,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        out[k] = safeVal;
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function redactPayloadForExtraction(payloadText: string): string {
+  const trimmed = payloadText.trim();
+  const looksLikeJson = looksLikeJsonPayload(trimmed);
+  if (looksLikeJson) {
+    if (payloadText.length > MAX_TRIGGER_PAYLOAD_CHARS || trimmed.length > MAX_TRIGGER_PAYLOAD_CHARS) {
+      return '[OVERSIZED_JSON_REDACTED]';
+    }
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return JSON.stringify(redactJsonScalars(redactValue(parsed, 'local')));
+    } catch {
+      // Not valid JSON; fall through to bounded text redaction
+    }
+  }
+  const bounded = payloadText.length > MAX_TRIGGER_PAYLOAD_CHARS
+    ? payloadText.slice(0, MAX_TRIGGER_PAYLOAD_CHARS)
+    : payloadText;
+  const redacted = redactValue(bounded, 'local');
+  return typeof redacted === 'string' ? redacted : redactLocalText(bounded);
+}
 
 export function stableText(value: TriggerValue): string {
   if (value === null) return 'null';
@@ -121,8 +214,9 @@ export function storedObservation(observation: TriggerObservation): TriggerObser
 
 function parseJsonIfPossible(input: TriggerValue): TriggerValue {
   if (typeof input !== 'string') return input;
+  if (input.length > MAX_TRIGGER_PAYLOAD_CHARS) return input;
   const trimmed = input.trim();
-  if (!trimmed) return input;
+  if (!trimmed || trimmed.length > MAX_TRIGGER_PAYLOAD_CHARS) return input;
   const first = trimmed[0];
   if (
     first !== '{'
@@ -192,6 +286,8 @@ function parseJsonPath(expr: string): PathStep[] {
   return steps;
 }
 
+const MAX_JSONPATH_FANOUT = 4_096;
+
 function applyPathSteps(root: TriggerValue, steps: readonly PathStep[]): TriggerValue {
   let current: TriggerValue[] = [root];
   let usedWildcard = false;
@@ -202,20 +298,30 @@ function applyPathSteps(root: TriggerValue, steps: readonly PathStep[]): Trigger
       if (item === null || typeof item !== 'object') continue;
       if (step.kind === 'wildcard') {
         usedWildcard = true;
-        if (Array.isArray(item)) {
-          next.push(...item);
-        } else {
-          next.push(...Object.values(item as Record<string, TriggerValue>));
+        const values = Array.isArray(item)
+          ? item
+          : Object.values(item as Record<string, TriggerValue>);
+        for (const v of values) {
+          if (next.length >= MAX_JSONPATH_FANOUT) {
+            throw new Error(`JSONPath wildcard expansion exceeded limit (${MAX_JSONPATH_FANOUT})`);
+          }
+          next.push(v);
         }
       } else if (step.kind === 'index') {
         if (Array.isArray(item)) {
           const idx = step.index! < 0 ? item.length + step.index! : step.index!;
           if (idx >= 0 && idx < item.length) {
+            if (next.length >= MAX_JSONPATH_FANOUT) {
+              throw new Error(`JSONPath expansion exceeded limit (${MAX_JSONPATH_FANOUT})`);
+            }
             next.push(item[idx]!);
           }
         }
       } else if (step.kind === 'key' && step.key !== undefined) {
         if (!Array.isArray(item) && Object.prototype.hasOwnProperty.call(item, step.key)) {
+          if (next.length >= MAX_JSONPATH_FANOUT) {
+            throw new Error(`JSONPath expansion exceeded limit (${MAX_JSONPATH_FANOUT})`);
+          }
           next.push((item as Record<string, TriggerValue>)[step.key]!);
         }
       }
@@ -226,6 +332,171 @@ function applyPathSteps(root: TriggerValue, steps: readonly PathStep[]): Trigger
 
   if (usedWildcard) return current;
   return current.length > 0 ? current[0]! : null;
+}
+
+function splitJqPipeline(expr: string): string[] {
+  const stages: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote !== null) {
+      current += ch;
+      if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      current += ch;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      current += ch;
+      continue;
+    }
+    if (ch === '|' && parenDepth === 0 && bracketDepth === 0) {
+      const trimmed = current.trim();
+      if (trimmed) stages.push(trimmed);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  const trailing = current.trim();
+  if (trailing) stages.push(trailing);
+  return stages;
+}
+
+const JQ_JOIN_RE = /^join\(\s*["']([^"']*)["']\s*\)$/;
+const JQ_SELECT_RE = /^select\(\s*(\.[A-Za-z0-9_.\[\]'"]+)\s*(==|!=|>|>=|<|<=)\s*([^)]+)\)$/;
+const JQ_BUILTIN_STAGES = new Set(['.', 'length', 'keys', 'first', 'last', 'tonumber', 'tostring']);
+
+function validateJqStage(stage: string): void {
+  const s = stage.trim();
+  if (!s) {
+    throw new Error('Empty jq pipeline stage');
+  }
+  if (JQ_BUILTIN_STAGES.has(s)) return;
+  if (JQ_JOIN_RE.test(s)) return;
+  const selectMatch = JQ_SELECT_RE.exec(s);
+  if (selectMatch) {
+    const [, fieldExpr, , rawRhs] = selectMatch;
+    if (!rawRhs || !rawRhs.trim()) {
+      throw new Error(`Invalid jq select() stage: ${s}`);
+    }
+    parseJsonPath(fieldExpr!);
+    return;
+  }
+  if (s.startsWith('.') || s.startsWith('$')) {
+    parseJsonPath(s);
+    return;
+  }
+  throw new Error(`Unsupported jq stage: ${s}`);
+}
+
+export function validateExtractorSpec(spec: ExtractorSpec): void {
+  switch (spec.kind) {
+    case 'raw':
+      return;
+    case 'regex':
+      compileSafeTriggerRegex(spec.pattern, 'Trigger extractor regex');
+      return;
+    case 'jsonpath':
+      parseJsonPath(spec.path);
+      return;
+    case 'jq': {
+      const trimmed = spec.expr.trim();
+      if (!trimmed) {
+        throw new Error('Trigger jq extractor expression cannot be empty');
+      }
+      let quote: '"' | "'" | null = null;
+      let escaped = false;
+      let parenDepth = 0;
+      let bracketDepth = 0;
+      let current = '';
+      for (let i = 0; i < trimmed.length; i += 1) {
+        const ch = trimmed[i]!;
+        if (escaped) {
+          current += ch;
+          escaped = false;
+          continue;
+        }
+        if (quote !== null) {
+          current += ch;
+          if (ch === '\\') escaped = true;
+          else if (ch === quote) quote = null;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          current += ch;
+        } else if (ch === '(') {
+          parenDepth += 1;
+          current += ch;
+        } else if (ch === ')') {
+          parenDepth -= 1;
+          if (parenDepth < 0) throw new Error(`Unbalanced parentheses in jq expression: ${spec.expr}`);
+          current += ch;
+        } else if (ch === '[') {
+          bracketDepth += 1;
+          current += ch;
+        } else if (ch === ']') {
+          bracketDepth -= 1;
+          if (bracketDepth < 0) throw new Error(`Unbalanced brackets in jq expression: ${spec.expr}`);
+          current += ch;
+        } else if (ch === '|' && parenDepth === 0 && bracketDepth === 0) {
+          if (!current.trim()) {
+            throw new Error(`Empty stage in jq pipeline: ${spec.expr}`);
+          }
+          current = '';
+        } else {
+          current += ch;
+        }
+      }
+      if (quote !== null) throw new Error(`Unterminated string in jq expression: ${spec.expr}`);
+      if (parenDepth !== 0) throw new Error(`Unbalanced parentheses in jq expression: ${spec.expr}`);
+      if (bracketDepth !== 0) throw new Error(`Unbalanced brackets in jq expression: ${spec.expr}`);
+      if (!current.trim()) throw new Error(`Empty stage in jq pipeline: ${spec.expr}`);
+
+      const stages = splitJqPipeline(trimmed);
+      if (stages.length === 0) {
+        throw new Error('Trigger jq extractor expression cannot be empty');
+      }
+      for (const stage of stages) {
+        validateJqStage(stage);
+      }
+      return;
+    }
+  }
 }
 
 function evalJqStage(value: TriggerValue, stage: string): TriggerValue {
@@ -253,12 +524,12 @@ function evalJqStage(value: TriggerValue, stage: string): TriggerValue {
   if (s === 'tostring') {
     return stableText(value);
   }
-  const joinMatch = /^join\(\s*["']([^"']*)["']\s*\)$/.exec(s);
+  const joinMatch = JQ_JOIN_RE.exec(s);
   if (joinMatch) {
     if (!Array.isArray(value)) return stableText(value);
     return value.map(stableText).join(joinMatch[1]!);
   }
-  const selectMatch = /^select\(\s*(\.[A-Za-z0-9_.\[\]'"]+)\s*(==|!=|>|>=|<|<=)\s*([^)]+)\)$/.exec(s);
+  const selectMatch = JQ_SELECT_RE.exec(s);
   if (selectMatch) {
     const [, fieldExpr, op, rawRhs] = selectMatch;
     const rhsTrim = rawRhs!.trim();
@@ -307,7 +578,7 @@ export function extractValue(rawPayload: string, spec?: ExtractorSpec): TriggerV
   }
   if (spec.kind === 'jq') {
     let current = parseJsonIfPossible(rawPayload);
-    const stages = spec.expr.split('|').map((p) => p.trim()).filter(Boolean);
+    const stages = splitJqPipeline(spec.expr);
     for (const stage of stages) {
       current = evalJqStage(current, stage);
     }

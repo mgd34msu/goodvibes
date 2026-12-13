@@ -2,14 +2,19 @@ import { randomUUID } from 'node:crypto';
 import type { DriverId, DriverStatusRecord } from '@goodvibes/contracts';
 import {
   buildAcpHarnessEnv,
+  buildClaudeHarnessEnv,
   createStderrRingBuffer,
   drainStream,
+  extractHarnessApprovalTargets,
   formatHandoffPrefix,
   isAntigravityBinaryPath,
+  isPausedAntigravityCommand,
   NdjsonLineBuffer,
+  redactLocalText,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
   type AgentDriver,
+  type DriverApprovalRequest,
   type DriverSession,
   type DriverSessionOptions,
   type DriverTurnCallbacks,
@@ -24,6 +29,7 @@ import {
   ACP_CHILD_GRACE_MS,
   ACP_HANDSHAKE_TIMEOUT_MS,
   ACP_PROTOCOL_VERSION,
+  extractAcpPlainText,
   mapAcpKindToRiskClass,
   mapAcpUsage,
   MAX_ACP_NDJSON_LINE_CHARS,
@@ -40,6 +46,7 @@ export {
   ACP_CHILD_GRACE_MS,
   ACP_HANDSHAKE_TIMEOUT_MS,
   ACP_PROTOCOL_VERSION,
+  extractAcpPlainText,
   mapAcpKindToRiskClass,
   mapAcpUsage,
   mapPermissionOutcome,
@@ -97,6 +104,7 @@ export {
 } from './manager.ts';
 
 export interface AcpSubprocessLike {
+  readonly pid?: number | undefined;
   readonly stdin: { write(data: string | Uint8Array): unknown; flush?: () => unknown; end?: () => unknown };
   readonly stdout: ReadableStream<Uint8Array>;
   readonly stderr?: ReadableStream<Uint8Array> | undefined;
@@ -115,6 +123,7 @@ export interface AcpDriverOptions {
   readonly command?: readonly string[] | undefined;
   readonly extraEnv?: Record<string, string> | undefined;
   readonly extraStripEnv?: readonly string[] | undefined;
+  readonly buildEnv?: ((baseEnv: NodeJS.ProcessEnv, partyEnv: Record<string, string>) => Record<string, string>) | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
   readonly runnerCeiling?: AcpRunnerCeilingTask | undefined;
@@ -128,6 +137,7 @@ interface PendingReq {
   readonly resolve: (val: unknown) => void;
   readonly reject: (err: Error) => void;
   readonly timer?: ReturnType<typeof setTimeout> | undefined;
+  readonly onSettle?: (() => void) | undefined;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -196,21 +206,28 @@ export class AcpAgentDriver implements AgentDriver {
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
     await this.options.beforeStart?.(sessionOpts);
     const cmd = this.resolveCommand();
-    if (!this.options.spawnImpl && cmd[0] && isAntigravityBinaryPath(cmd[0])) {
-      throw new AcpHostError(
-        'spawn',
-        `Refusing to spawn paused Antigravity binary "${cmd[0]}" via ACP until Google clarifies its Terms of Service and Acceptable Use Policy.`,
-      );
-    }
     const partyEnv = sessionOpts.turnInputParty
       ? acpChildEnvironment(sessionOpts.turnInputParty, this.options.extraEnv ?? {})
       : (this.options.extraEnv ?? {});
-    const baseEnv = buildAcpHarnessEnv(process.env, partyEnv);
+    const baseEnv = this.options.buildEnv
+      ? this.options.buildEnv(process.env, partyEnv)
+      : sessionOpts.claudeConfigDir?.trim()
+        ? buildClaudeHarnessEnv(process.env, {
+            claudeConfigDir: sessionOpts.claudeConfigDir,
+            extraOverrides: partyEnv,
+          })
+        : buildAcpHarnessEnv(process.env, partyEnv);
     if (this.options.extraStripEnv) {
       const stripUpper = new Set(this.options.extraStripEnv.map((k) => k.toUpperCase()));
       for (const k of Object.keys(baseEnv)) {
         if (stripUpper.has(k.toUpperCase())) delete baseEnv[k];
       }
+    }
+    if (!this.options.spawnImpl && cmd[0] && isPausedAntigravityCommand(cmd[0], baseEnv, sessionOpts.cwd)) {
+      throw new AcpHostError(
+        'spawn',
+        `Refusing to spawn paused Antigravity binary "${cmd[0]}" via ACP until Google clarifies its Terms of Service and Acceptable Use Policy.`,
+      );
     }
 
     let proc: AcpSubprocessLike;
@@ -218,7 +235,7 @@ export class AcpAgentDriver implements AgentDriver {
       if (this.options.spawnImpl) {
         proc = this.options.spawnImpl(cmd, { cwd: sessionOpts.cwd, env: baseEnv });
       } else {
-        const binds = resolveHarnessSandboxBinds(this.id);
+        const binds = resolveHarnessSandboxBinds(this.id, { env: baseEnv, claudeConfigDir: sessionOpts.claudeConfigDir });
         const handle = spawnContainedProcess(cmd, {
           cwd: sessionOpts.cwd,
           env: baseEnv,
@@ -229,9 +246,11 @@ export class AcpAgentDriver implements AgentDriver {
           extraRwBinds: binds.extraRwBinds,
         });
         if (!handle.stdin || !handle.stdout) {
+          try { handle.kill(); } catch { /* ignore */ }
           throw new Error(`ACP driver "${this.id}" failed to open stdio pipes`);
         }
         proc = {
+          pid: handle.pid,
           stdin: handle.stdin,
           stdout: handle.stdout,
           stderr: handle.stderr,
@@ -245,38 +264,88 @@ export class AcpAgentDriver implements AgentDriver {
 
     const handshakeTimeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? ACP_HANDSHAKE_TIMEOUT_MS);
     const permissionWire = new AcpPermissionWire();
+    const stderrRing = createStderrRingBuffer();
     let nextId = 1;
     let closed = false;
+    let stopping = false;
+    let disconnected = false;
     let acpSessionId = '';
     const pending = new Map<number, PendingReq>();
     let activeCallbacks: DriverTurnCallbacks | null = null;
+    let activeTurnSignal: AbortSignal | null = null;
     let activeOutput = '';
     let outputTruncated = false;
+    let pendingAbortedPrompts = 0;
 
-    const writeMsg = (payload: Record<string, unknown>): void => {
-      if (closed) return;
-      proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    const disconnectSuffix = (): string => {
+      const tail = stderrRing.tail();
+      return tail ? ` (stderr: ${tail})` : '';
     };
 
-    const request = (method: string, params: unknown, timeoutMs?: number): Promise<unknown> => {
+    const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
+      if (closed || disconnected) {
+        return {
+          ok: false,
+          error: disconnected && !closed && !stopping
+            ? new AcpHostError('session', `ACP driver "${this.id}" disconnected${disconnectSuffix()}`)
+            : new AcpHostError('session', `ACP session "${sessionOpts.sessionId}" is closed`),
+        };
+      }
+      try {
+        proc.stdin.write(`${JSON.stringify(payload)}\n`);
+        return { ok: true };
+      } catch (err) {
+        const writeErr = err instanceof Error ? err : new Error(String(err));
+        stderrRing.append(`stdin write failed: ${writeErr.message}`);
+        return { ok: false, error: writeErr };
+      }
+    };
+
+    const request = (
+      method: string,
+      params: unknown,
+      timeoutMs?: number,
+      onSettle?: () => void,
+      allowWhileStopping?: boolean,
+    ): Promise<unknown> => {
+      if (closed || disconnected || (stopping && !allowWhileStopping)) {
+        onSettle?.();
+        if (disconnected && !closed && !stopping) {
+          return Promise.reject(new AcpHostError('session', `ACP driver "${this.id}" disconnected${disconnectSuffix()}`));
+        }
+        return Promise.reject(new AcpHostError('session', `ACP session "${sessionOpts.sessionId}" is closed`));
+      }
       const id = nextId++;
       return new Promise<unknown>((resolve, reject) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         if (timeoutMs && timeoutMs > 0) {
           timer = setTimeout(() => {
             if (pending.delete(id)) {
+              onSettle?.();
               reject(new Error(`ACP request "${method}" timed out after ${timeoutMs}ms`));
             }
           }, timeoutMs);
           (timer as unknown as { unref?: () => void }).unref?.();
         }
-        pending.set(id, { resolve, reject, timer });
-        writeMsg({ jsonrpc: '2.0', id, method, params });
+        pending.set(id, { resolve, reject, timer, onSettle });
+        const writeRes = writeMsg({ jsonrpc: '2.0', id, method, params });
+        if (!writeRes.ok && pending.delete(id)) {
+          if (timer) clearTimeout(timer);
+          onSettle?.();
+          reject(writeRes.error);
+        }
       });
     };
 
     const handleServerRequest = async (id: number | string, method: string, params: Record<string, unknown>): Promise<void> => {
       if (method === 'session/request_permission' || method === 'request_permission') {
+        const reqSessionId = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
+          ? params['sessionId'].trim()
+          : undefined;
+        if (reqSessionId && acpSessionId && reqSessionId !== acpSessionId) {
+          writeMsg({ jsonrpc: '2.0', id, result: { outcome: { outcome: 'cancelled' } } });
+          return;
+        }
         const toolCall = asRecord(params['toolCall']);
         const toolCallId = typeof toolCall?.['toolCallId'] === 'string' && toolCall['toolCallId'].trim()
           ? toolCall['toolCallId'].trim()
@@ -284,119 +353,96 @@ export class AcpAgentDriver implements AgentDriver {
         // Observe synchronously BEFORE any await (AcpPermissionWire single-incarnation handle)
         const permHandle = permissionWire.observeIncoming(id, toolCallId);
 
-        const optionsList = wellFormedPermissionOptions(params['options']);
+        // Capture active turn callbacks & signal SYNCHRONOUSLY BEFORE any await so stale/replaced turns can never authorize late replies
+        const expectedCallbacks = activeCallbacks;
+        const turnSignal = activeTurnSignal;
+        const effectiveSignal = turnSignal ? AbortSignal.any([permHandle.signal, turnSignal]) : permHandle.signal;
+
         let response: AcpPermissionResponseResult;
-        if (!optionsList || permHandle.signal.aborted) {
-          response = { outcome: { outcome: 'cancelled' } };
-        } else {
-          const acpKind = typeof toolCall?.['kind'] === 'string' ? toolCall['kind'] : undefined;
-          const title = typeof toolCall?.['title'] === 'string' && toolCall['title'].trim()
-            ? toolCall['title'].trim()
-            : (acpKind ?? 'acp_tool');
-          // Pass raw `rawInput` and `locations` UNMODIFIED into `runnerCeilingRefusal` so non-plain
-          // rawInput / non-array locations fail closed instead of being silently coerced to undefined.
-          const rawInputUnknown = toolCall?.['rawInput'];
-          const locationsUnknown = toolCall?.['locations'];
-
-          // 1. Deterministic runner ceiling check (tools + canonicalized writeScope) BEFORE asking owner/Jev
-          const ceilingRefusal = this.options.runnerCeiling
-            ? runnerCeilingRefusal(this.options.runnerCeiling, {
-              kind: acpKind,
-              title,
-              locations: locationsUnknown as readonly unknown[] | undefined,
-              rawInput: rawInputUnknown,
-            })
-            : null;
-
-          if (ceilingRefusal) {
-            response = permissionOutcomeFor(optionsList, { approved: false, scope: 'once' });
-          } else if (!activeCallbacks) {
+        try {
+          const optionsList = wellFormedPermissionOptions(params['options']);
+          if (pendingAbortedPrompts > 0 || !expectedCallbacks || !optionsList || effectiveSignal.aborted) {
             response = { outcome: { outcome: 'cancelled' } };
           } else {
-            const rawInput = asRecord(rawInputUnknown) ?? undefined;
-            const locations = Array.isArray(locationsUnknown) ? locationsUnknown : undefined;
-            const callId = toolCallId ?? randomUUID();
-            const extractAcpCmd = (obj: Record<string, unknown> | undefined): { readonly cmd?: string | undefined; readonly malformed?: string | undefined; readonly sawField: boolean } => {
-              if (!obj) return { sawField: false };
-              let cmd: string | undefined;
-              let malformed: string | undefined;
-              let sawField = false;
-              for (const key of ['command', 'cmd', 'script'] as const) {
-                if (key in obj && obj[key] !== undefined) {
-                  sawField = true;
-                  const val = obj[key];
-                  if (typeof val === 'string' && val.trim()) {
-                    cmd = cmd ?? val.trim();
-                  } else if (
-                    (key === 'command' || key === 'cmd')
-                    && Array.isArray(val)
-                    && val.length > 0
-                    && val.every((el) => typeof el === 'string' && el.trim().length > 0)
-                  ) {
-                    cmd = cmd ?? (val as string[]).join(' ');
-                  } else {
-                    malformed = malformed ?? `ACP toolCall "${key}" payload is empty or malformed`;
+            const acpKind = typeof toolCall?.['kind'] === 'string' ? toolCall['kind'] : undefined;
+            const title = typeof toolCall?.['title'] === 'string' && toolCall['title'].trim()
+              ? toolCall['title'].trim()
+              : (acpKind ?? 'acp_tool');
+            // Pass raw `rawInput` and `locations` UNMODIFIED into `runnerCeilingRefusal` so non-plain
+            // rawInput / non-array locations fail closed instead of being silently coerced to undefined.
+            const rawInputUnknown = toolCall?.['rawInput'];
+            const locationsUnknown = toolCall?.['locations'];
+
+            // 1. Deterministic runner ceiling check (tools + canonicalized writeScope) BEFORE asking owner/Jev
+            const ceilingRefusal = this.options.runnerCeiling
+              ? runnerCeilingRefusal(this.options.runnerCeiling, {
+                kind: acpKind,
+                title,
+                locations: locationsUnknown as readonly unknown[] | undefined,
+                rawInput: rawInputUnknown,
+              })
+              : null;
+
+            if (ceilingRefusal) {
+              response = permissionOutcomeFor(optionsList, { approved: false, scope: 'once' });
+            } else if (!expectedCallbacks) {
+              response = { outcome: { outcome: 'cancelled' } };
+            } else {
+              const rawInput = asRecord(rawInputUnknown) ?? undefined;
+              const locations = Array.isArray(locationsUnknown) ? locationsUnknown : undefined;
+              const callId = toolCallId ?? randomUUID();
+              const baseRiskClass = mapAcpKindToRiskClass(acpKind);
+              const extracted = extractHarnessApprovalTargets({
+                toolName: title,
+                riskClass: baseRiskClass,
+                acpKind,
+                rawInput,
+              });
+              let unverifiableReason = extracted.unverifiableReason;
+              if (rawInputUnknown !== undefined && !rawInput) {
+                unverifiableReason = 'ACP toolCall.rawInput is not a plain object';
+              }
+              const targetPaths: string[] = [...extracted.targetPaths];
+              if (locations) {
+                for (const loc of locations) {
+                  if (typeof loc === 'string' && !targetPaths.includes(loc)) targetPaths.push(loc);
+                  else {
+                    const lr = asRecord(loc);
+                    if (typeof lr?.['path'] === 'string' && !targetPaths.includes(lr['path'])) targetPaths.push(lr['path']);
+                    if (typeof lr?.['uri'] === 'string' && !targetPaths.includes(lr['uri'])) targetPaths.push(lr['uri']);
                   }
                 }
               }
-              if ('commands' in obj && obj['commands'] !== undefined) {
-                sawField = true;
-                const val = obj['commands'];
-                if (Array.isArray(val) && val.length > 0 && val.every((el) => typeof el === 'string' && el.trim().length > 0)) {
-                  cmd = cmd ?? (val as string[]).join(' && ');
-                } else {
-                  malformed = malformed ?? 'ACP toolCall "commands" payload is empty or malformed';
-                }
-              }
-              return { cmd, malformed, sawField };
-            };
-            const topCmdRes = extractAcpCmd(rawInput);
-            const metaCmdRes = extractAcpCmd(asRecord(rawInput?.['metadata']) ?? undefined);
-            const command = topCmdRes.cmd ?? metaCmdRes.cmd;
-            const sawAnyCmdField = topCmdRes.sawField || metaCmdRes.sawField;
-            let unverifiableReason: string | undefined = topCmdRes.malformed ?? metaCmdRes.malformed;
-            if (rawInputUnknown !== undefined && !rawInput) {
-              unverifiableReason = 'ACP toolCall.rawInput is not a plain object';
-            }
-            const targetPaths: string[] = [];
-            if (locations) {
-              for (const loc of locations) {
-                if (typeof loc === 'string') targetPaths.push(loc);
-                else {
-                  const lr = asRecord(loc);
-                  if (typeof lr?.['path'] === 'string') targetPaths.push(lr['path']);
-                  if (typeof lr?.['uri'] === 'string') targetPaths.push(lr['uri']);
-                }
-              }
-            }
-            const baseRiskClass = mapAcpKindToRiskClass(acpKind);
-            const effectiveRiskClass = sawAnyCmdField ? 'exec' : baseRiskClass;
-            const approvalReq = {
-              callId,
-              toolName: title,
-              riskClass: effectiveRiskClass,
-              summary: `ACP ${title}`,
-              kind: (effectiveRiskClass === 'exec' ? 'command' : (acpKind === 'edit' || acpKind === 'delete' || acpKind === 'move') ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
-              acpKind,
-              command,
-              ...(targetPaths.length > 0 ? { targetPaths } : {}),
-              rawInput,
-              ...(unverifiableReason ? { unverifiableReason } : {}),
-            };
-            try {
-              const detailed = activeCallbacks.onApprovalDetailed
-                ? await activeCallbacks.onApprovalDetailed(approvalReq)
-                : { approved: await activeCallbacks.onApproval(approvalReq), scope: 'once' as const };
-              response = permHandle.signal.aborted
+              const effectiveRiskClass = extracted.commands.length > 0 ? 'exec' : baseRiskClass;
+              const approvalReq: DriverApprovalRequest = {
+                callId,
+                toolName: title,
+                riskClass: effectiveRiskClass,
+                summary: redactLocalText(`ACP ${title}`),
+                kind: (effectiveRiskClass === 'exec' ? 'command' : (acpKind === 'edit' || acpKind === 'delete' || acpKind === 'move') ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
+                acpKind,
+                command: extracted.primaryCommand,
+                ...(targetPaths.length > 0 ? { targetPaths } : {}),
+                rawInput,
+                ...(unverifiableReason ? { unverifiableReason } : {}),
+                signal: effectiveSignal,
+              };
+              const detailed = expectedCallbacks.onApprovalDetailed
+                ? await expectedCallbacks.onApprovalDetailed(approvalReq, effectiveSignal)
+                : { approved: await expectedCallbacks.onApproval(approvalReq, effectiveSignal), scope: 'once' as const };
+              response = effectiveSignal.aborted || closed || stopping || activeCallbacks !== expectedCallbacks
                 ? { outcome: { outcome: 'cancelled' } }
                 : permissionOutcomeFor(optionsList, detailed);
-            } catch {
-              response = { outcome: { outcome: 'cancelled' } };
             }
           }
+        } catch {
+          response = { outcome: { outcome: 'cancelled' } };
         }
 
-        permHandle.bindDecision(response);
+        permHandle.bindDecision(
+          response,
+          () => !closed && !stopping && !effectiveSignal.aborted && activeCallbacks === expectedCallbacks,
+        );
         permHandle.write(writeMsg, response);
         return;
       }
@@ -404,7 +450,11 @@ export class AcpAgentDriver implements AgentDriver {
     };
 
     const handleNotification = (method: string, params: Record<string, unknown>): void => {
-      if (method !== 'session/update' || !activeCallbacks) return;
+      if (pendingAbortedPrompts > 0 || method !== 'session/update' || !activeCallbacks) return;
+      const notifSessionId = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
+        ? params['sessionId'].trim()
+        : undefined;
+      if (notifSessionId && acpSessionId && notifSessionId !== acpSessionId) return;
       const update = asRecord(params['update']) ?? params;
       const kind = String(update['sessionUpdate'] ?? update['type'] ?? '');
       if (kind === 'agent_message_chunk') {
@@ -426,12 +476,21 @@ export class AcpAgentDriver implements AgentDriver {
         }
       } else if (kind === 'tool_call' || kind === 'tool_call_update') {
         const callId = String(update['toolCallId'] ?? randomUUID());
-        const title = String(update['title'] ?? 'Tool activity');
-        const status = String(update['status'] ?? 'in_progress');
+        const rawTitle = typeof update['title'] === 'string' && update['title'].trim()
+          ? update['title'].trim()
+          : 'Tool activity';
+        const title = redactLocalText(rawTitle).slice(0, 200);
+        const status = String(update['status'] ?? 'in_progress').trim().toLowerCase();
+        const extractedDetail = extractAcpPlainText(update['error'])
+          || extractAcpPlainText(update['content'])
+          || extractAcpPlainText(update['rawOutput']);
+        const detailText = extractedDetail ? redactLocalText(extractedDetail).slice(0, 200) : undefined;
         if (status === 'completed') {
-          activeCallbacks.onToolResult(callId, 'done', title);
+          activeCallbacks.onToolResult(callId, 'done', detailText ?? title);
         } else if (status === 'failed' || status === 'error') {
-          activeCallbacks.onToolResult(callId, 'error', title, String(update['error'] ?? 'Tool failed'));
+          activeCallbacks.onToolResult(callId, 'error', detailText ?? title, detailText ?? 'Tool failed');
+        } else if (status === 'cancelled' || status === 'canceled' || status === 'declined' || status === 'aborted') {
+          activeCallbacks.onToolResult(callId, 'cancelled', detailText ?? title);
         } else {
           activeCallbacks.onToolCall({
             callId,
@@ -448,52 +507,65 @@ export class AcpAgentDriver implements AgentDriver {
       const reader = proc.stdout.getReader();
       const decoder = new TextDecoder();
       const lineBuf = new NdjsonLineBuffer(MAX_ACP_NDJSON_LINE_CHARS);
+      const processLine = (line: string): void => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          return;
+        }
+        const msg = asRecord(parsed);
+        if (!msg) return;
+        const id = msg['id'];
+        const method = typeof msg['method'] === 'string' ? msg['method'] : undefined;
+        if (method && (typeof id === 'number' || typeof id === 'string')) {
+          void handleServerRequest(id, method, asRecord(msg['params']) ?? {});
+        } else if (method) {
+          handleNotification(method, asRecord(msg['params']) ?? {});
+        } else if (typeof id === 'number') {
+          const p = pending.get(id);
+          if (p) {
+            pending.delete(id);
+            if (p.timer) clearTimeout(p.timer);
+            const err = asRecord(msg['error']);
+            p.onSettle?.();
+            if (err) p.reject(new Error(String(err['message'] ?? 'ACP error')));
+            else p.resolve(msg['result']);
+          }
+        }
+      };
       try {
         while (!closed) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done) {
+            const tailText = decoder.decode();
+            if (tailText) {
+              for (const line of lineBuf.push(tailText)) processLine(line);
+            }
+            for (const line of lineBuf.flush()) processLine(line);
+            break;
+          }
           if (!value) continue;
           for (const line of lineBuf.push(decoder.decode(value, { stream: true }))) {
-            let msg: Record<string, unknown>;
-            try {
-              msg = JSON.parse(line) as Record<string, unknown>;
-            } catch {
-              continue;
-            }
-            const id = msg['id'];
-            const method = typeof msg['method'] === 'string' ? msg['method'] : undefined;
-            if (method && (typeof id === 'number' || typeof id === 'string')) {
-              void handleServerRequest(id, method, asRecord(msg['params']) ?? {});
-            } else if (method) {
-              handleNotification(method, asRecord(msg['params']) ?? {});
-            } else if (typeof id === 'number') {
-              const p = pending.get(id);
-              if (p) {
-                pending.delete(id);
-                if (p.timer) clearTimeout(p.timer);
-                const err = asRecord(msg['error']);
-                if (err) p.reject(new Error(String(err['message'] ?? 'ACP error')));
-                else p.resolve(msg['result']);
-              }
-            }
+            processLine(line);
           }
         }
       } catch (err) {
         stderrRing.append(err instanceof Error ? err.message : String(err));
       } finally {
+        disconnected = true;
         reader.releaseLock();
         permissionWire.dispose('ACP process stdout closed');
-        const tail = stderrRing.tail();
-        const suffix = tail ? ` (stderr: ${tail})` : '';
+        const suffix = disconnectSuffix();
         for (const p of pending.values()) {
           if (p.timer) clearTimeout(p.timer);
+          p.onSettle?.();
           p.reject(new Error(`ACP driver "${this.id}" exited${suffix}`));
         }
         pending.clear();
       }
     };
 
-    const stderrRing = createStderrRingBuffer();
     let handoffPrefix = formatHandoffPrefix(sessionOpts);
     void drainStream(proc.stderr, stderrRing);
     void readLoop();
@@ -512,13 +584,14 @@ export class AcpAgentDriver implements AgentDriver {
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       }, handshakeTimeoutMs));
 
-      // Authenticate if agent advertises authMethods
+      // Authenticate if agent advertises `oauth-personal` auth method (propagate auth errors)
       const authMethods = Array.isArray(initResult?.['authMethods']) ? initResult['authMethods'] : [];
       if (authMethods.length > 0) {
-        const firstAuth = asRecord(authMethods[0]);
-        const methodId = typeof firstAuth?.['id'] === 'string' ? firstAuth['id'] : undefined;
-        if (methodId) {
-          await request('authenticate', { methodId }, handshakeTimeoutMs).catch(() => {});
+        const oauthMethod = authMethods
+          .map((m) => asRecord(m))
+          .find((m) => m?.['id'] === 'oauth-personal');
+        if (oauthMethod) {
+          await request('authenticate', { methodId: 'oauth-personal' }, handshakeTimeoutMs);
         }
       }
     } catch (err) {
@@ -530,7 +603,12 @@ export class AcpAgentDriver implements AgentDriver {
       const acpMcpServers: Array<Record<string, unknown>> = [];
       for (const s of sessionOpts.mcpServers ?? []) {
         if (s.url) {
-          acpMcpServers.push({ name: s.id, type: 'http', url: s.url });
+          acpMcpServers.push({
+            name: s.id,
+            type: 'http',
+            url: s.url,
+            headers: Object.entries(s.headers ?? {}).map(([name, value]) => ({ name, value })),
+          });
         } else if (s.command && s.command.length > 0 && s.command[0]) {
           acpMcpServers.push({
             name: s.id,
@@ -550,7 +628,8 @@ export class AcpAgentDriver implements AgentDriver {
             cwd: sessionOpts.cwd,
             mcpServers: acpMcpServers,
           }, handshakeTimeoutMs));
-        } catch {
+        } catch (err) {
+          if (closed || stopping || disconnected) throw err;
           sessionCreated = null;
         }
       }
@@ -569,11 +648,14 @@ export class AcpAgentDriver implements AgentDriver {
             configId: 'model',
             value: sessionOpts.model,
           }, handshakeTimeoutMs);
-        } catch {
+        } catch (err) {
+          if (closed || stopping || disconnected) throw err;
           await request('session/set_model', {
             sessionId: acpSessionId,
             modelId: sessionOpts.model,
-          }, handshakeTimeoutMs).catch(() => {});
+          }, handshakeTimeoutMs).catch((fallbackErr) => {
+            if (closed || stopping || disconnected) throw fallbackErr;
+          });
         }
       }
 
@@ -582,30 +664,65 @@ export class AcpAgentDriver implements AgentDriver {
           sessionId: acpSessionId,
           configId: 'thought_level',
           value: sessionOpts.reasoningEffort,
-        }, handshakeTimeoutMs).catch(() => {});
+        }, handshakeTimeoutMs).catch((err) => {
+          if (closed || stopping || disconnected) throw err;
+        });
+      }
+
+      if (disconnected) {
+        throw new Error(`ACP driver "${this.id}" disconnected during startup${disconnectSuffix()}`);
       }
     } catch (err) {
       await cleanupOnStartupError();
       throw new AcpHostError('session', err instanceof Error ? err.message : String(err), err);
     }
 
+    let turnInFlight = false;
+    let turnsCompleted = 0;
+    let stopPromise: Promise<void> | null = null;
+
     return {
       driverId: this.id,
       sessionId: sessionOpts.sessionId,
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+        if (closed || stopping || disconnected) {
+          throw new AcpHostError(
+            'prompt',
+            disconnected && !closed && !stopping
+              ? `ACP driver "${this.id}" disconnected${disconnectSuffix()}`
+              : `ACP session "${sessionOpts.sessionId}" is already closed`,
+          );
+        }
+        if (turnInFlight) {
+          throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" already has a turn in flight`);
+        }
+        if (sessionOpts.maxTurns !== undefined && turnsCompleted >= sessionOpts.maxTurns) {
+          throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" reached maxTurns (${sessionOpts.maxTurns})`);
+        }
         if (signal.aborted) {
           return { content: '', cancelled: true };
         }
+        turnInFlight = true;
         activeCallbacks = callbacks;
+        activeTurnSignal = signal;
         activeOutput = '';
         outputTruncated = false;
         let cancelFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+        let promptSettled = false;
+        let countedAbortedPrompt = false;
+        let turnSettled = false;
         let resolveCancelFallback!: (res: DriverTurnResult) => void;
         const cancelFallbackPromise = new Promise<DriverTurnResult>((r) => { resolveCancelFallback = r; });
         const onAbort = (): void => {
+          permissionWire.cancelAllPending('ACP turn aborted');
           writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
           if (!cancelFallbackTimer) {
             cancelFallbackTimer = setTimeout(() => {
+              if (!promptSettled && !countedAbortedPrompt) {
+                countedAbortedPrompt = true;
+                pendingAbortedPrompts += 1;
+              }
+              turnSettled = true;
               resolveCancelFallback({ content: activeOutput, cancelled: true });
             }, 2_000);
             (cancelFallbackTimer as unknown as { unref?: () => void }).unref?.();
@@ -615,21 +732,37 @@ export class AcpAgentDriver implements AgentDriver {
         try {
           const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
           handoffPrefix = '';
-          const promptPromise = request('session/prompt', {
-            sessionId: acpSessionId,
-            prompt: [{ type: 'text', text: effectivePrompt }],
-          }).then((rawRes) => {
+          const promptPromise = request(
+            'session/prompt',
+            {
+              sessionId: acpSessionId,
+              prompt: [{ type: 'text', text: effectivePrompt }],
+            },
+            undefined,
+            () => {
+              promptSettled = true;
+              if (countedAbortedPrompt) {
+                countedAbortedPrompt = false;
+                pendingAbortedPrompts = Math.max(0, pendingAbortedPrompts - 1);
+              }
+            },
+          ).then((rawRes) => {
             const res = asRecord(rawRes);
             const stopReason = String(res?.['stopReason'] ?? 'end_turn');
             const usage = mapAcpUsage(res?.['usage']);
-            if (usage) callbacks.onUsage?.(usage);
+            if (usage && !turnSettled && !signal.aborted) callbacks.onUsage?.(usage);
+            turnSettled = true;
             return {
               content: activeOutput,
               cancelled: signal.aborted || stopReason === 'cancelled',
               ...(usage ? { usage } : {}),
             } as DriverTurnResult;
           });
-          return await Promise.race([promptPromise, cancelFallbackPromise]);
+          // Prevent unhandled rejection if `cancelFallbackPromise` wins the race and child disconnects later
+          promptPromise.catch(() => {});
+          const result = await Promise.race([promptPromise, cancelFallbackPromise]);
+          turnsCompleted += 1;
+          return result;
         } finally {
           if (cancelFallbackTimer) {
             clearTimeout(cancelFallbackTimer);
@@ -637,16 +770,27 @@ export class AcpAgentDriver implements AgentDriver {
           }
           signal.removeEventListener('abort', onAbort);
           activeCallbacks = null;
+          activeTurnSignal = null;
+          turnInFlight = false;
         }
       },
       setModel: async (model: string) => {
+        if (closed || stopping || disconnected) {
+          throw new AcpHostError(
+            'session',
+            disconnected && !closed && !stopping
+              ? `ACP driver "${this.id}" disconnected${disconnectSuffix()}`
+              : `ACP session "${sessionOpts.sessionId}" is closed`,
+          );
+        }
         try {
           await request('session/set_config_option', {
             sessionId: acpSessionId,
             configId: 'model',
             value: model,
           }, handshakeTimeoutMs);
-        } catch {
+        } catch (err) {
+          if (closed || stopping || disconnected) throw err;
           await request('session/set_model', {
             sessionId: acpSessionId,
             modelId: model,
@@ -657,22 +801,33 @@ export class AcpAgentDriver implements AgentDriver {
         writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
       },
       stop: async () => {
-        if (closed) return;
-        await stopChildGracefully(proc, {
-          cancel: async () => {
-            if (acpSessionId) {
-              try {
-                await request('session/close', { sessionId: acpSessionId }, ACP_CHILD_GRACE_MS);
-              } catch {
-                writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
+        if (stopPromise) return stopPromise;
+        stopPromise = (async () => {
+          if (closed) return;
+          stopping = true;
+          const sid = acpSessionId;
+          permissionWire.dispose('ACP session stopped');
+          await stopChildGracefully(proc, {
+            cancel: async () => {
+              if (sid && !disconnected) {
+                try {
+                  await request('session/close', { sessionId: sid }, ACP_CHILD_GRACE_MS, undefined, true);
+                } catch {
+                  writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } });
+                }
               }
-            }
-          },
-          graceMs: ACP_CHILD_GRACE_MS,
-          forcedExitMs: ACP_CHILD_FORCED_EXIT_MS,
-        });
-        closed = true;
-        permissionWire.dispose('ACP session stopped');
+            },
+            graceMs: ACP_CHILD_GRACE_MS,
+            forcedExitMs: ACP_CHILD_FORCED_EXIT_MS,
+          });
+          closed = true;
+          for (const p of pending.values()) {
+            if (p.timer) clearTimeout(p.timer);
+            p.reject(new AcpHostError('session', `ACP session "${sessionOpts.sessionId}" stopped`));
+          }
+          pending.clear();
+        })();
+        return stopPromise;
       },
     };
   }

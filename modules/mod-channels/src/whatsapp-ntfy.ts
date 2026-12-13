@@ -1,5 +1,12 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { assertSafePublicHttpUrlResolved, readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafePublicHttpUrl,
+  assertSafePublicHttpsUrl,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  resolveSafePublicDestination,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
 
 const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
 
@@ -8,6 +15,7 @@ export const NTFY_SELF_TAG = 'goodvibes-outbound';
 export interface WhatsAppInboundMessage {
   readonly id: string;
   readonly from: string;
+  readonly phoneNumberId?: string | undefined;
   readonly senderName?: string | undefined;
   readonly text: string;
   readonly timestampMs: number;
@@ -47,8 +55,17 @@ export function parseWhatsAppWebhookMessages(payload: unknown): WhatsAppInboundM
     const changes = (entry as { changes?: unknown[] }).changes;
     if (!Array.isArray(changes)) continue;
     for (const ch of changes) {
-      const value = (ch as { value?: { contacts?: Array<{ wa_id?: string; profile?: { name?: string } }>; messages?: Array<{ id?: string; from?: string; timestamp?: string; type?: string; text?: { body?: string } }> } }).value;
+      const value = (ch as {
+        value?: {
+          metadata?: { phone_number_id?: string };
+          contacts?: Array<{ wa_id?: string; profile?: { name?: string } }>;
+          messages?: Array<{ id?: string; from?: string; timestamp?: string; type?: string; text?: { body?: string } }>;
+        };
+      }).value;
       if (!value?.messages) continue;
+      const phoneNumberId = typeof value.metadata?.phone_number_id === 'string'
+        ? value.metadata.phone_number_id.trim() || undefined
+        : undefined;
       const contactMap = new Map<string, string>();
       for (const c of value.contacts ?? []) {
         if (c.wa_id && c.profile?.name) contactMap.set(c.wa_id, c.profile.name);
@@ -56,12 +73,15 @@ export function parseWhatsAppWebhookMessages(payload: unknown): WhatsAppInboundM
       for (const m of value.messages) {
         if (m.type !== 'text' || !m.id || !m.from || !m.text?.body) continue;
         const name = contactMap.get(m.from);
+        const parsedSec = m.timestamp ? Number.parseInt(m.timestamp, 10) : Number.NaN;
+        const timestampMs = Number.isFinite(parsedSec) && parsedSec > 0 ? parsedSec * 1000 : Date.now();
         out.push({
           id: m.id,
           from: m.from,
+          ...(phoneNumberId ? { phoneNumberId } : {}),
           ...(name ? { senderName: name } : {}),
           text: m.text.body,
-          timestampMs: m.timestamp ? Number.parseInt(m.timestamp, 10) * 1000 : Date.now(),
+          timestampMs,
         });
       }
     }
@@ -75,23 +95,42 @@ export async function sendWhatsAppMessage(params: {
   readonly text: string;
   readonly accessToken: string;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
 }): Promise<{ readonly delivered: boolean; readonly messageId?: string | undefined }> {
   const fetchImpl = params.fetchImpl ?? fetch;
-  const phoneId = encodeURIComponent(params.phoneNumberId.trim());
-  const resp = await fetchImpl(`https://graph.facebook.com/v20.0/${phoneId}/messages`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${params.accessToken}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({
-      messaging_product: 'whatsapp',
-      to: params.to.trim(),
-      type: 'text',
-      text: { body: params.text },
-    }),
-    signal: AbortSignal.timeout(15_000),
+  const phoneId = params.phoneNumberId.trim();
+  if (!/^\d{1,32}$/.test(phoneId)) {
+    throw new Error('Invalid WhatsApp phoneNumberId: expected 1-32 numeric digits');
+  }
+  const url = `https://graph.facebook.com/v20.0/${phoneId}/messages`;
+  const headers = {
+    authorization: `Bearer ${params.accessToken}`,
+    'content-type': 'application/json',
+  };
+  const body = JSON.stringify({
+    messaging_product: 'whatsapp',
+    to: params.to.trim(),
+    type: 'text',
+    text: { body: params.text },
   });
+  const signal = AbortSignal.timeout(15_000);
+  let resp: Response;
+  if (fetchImpl === fetch) {
+    const dest = await resolveSafePublicDestination(url, params.dnsLookupFn, { requireHttps: true });
+    resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal });
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`WhatsApp redirect rejected (HTTP ${resp.status})`);
+    }
+  } else {
+    resp = await fetchImpl(url, {
+      method: 'POST',
+      redirect: 'error',
+      headers,
+      body,
+      signal,
+    });
+  }
   if (!resp.ok) return { delivered: false };
   const data = (await readBoundedJsonStrict(resp, 64 * 1024, 'WhatsApp send')) as { messages?: Array<{ id?: string }> };
   const messageId = data.messages?.[0]?.id;
@@ -114,11 +153,16 @@ export async function publishNtfy(params: {
   readonly priority?: number | undefined;
   readonly accessToken?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
 }): Promise<{ readonly delivered: boolean }> {
   const fetchImpl = params.fetchImpl ?? fetch;
-  const safeUrl = fetchImpl === fetch
-    ? (await assertSafePublicHttpUrlResolved(params.topicUrl)).toString()
-    : params.topicUrl;
+  // Always enforce synchronous SSRF validation even with injected fetchImpl; add DNS check when live or dnsLookupFn supplied
+  // Require https: whenever Bearer accessToken is supplied so credentials never traverse cleartext HTTP.
+  const requireHttps = Boolean(params.accessToken);
+  const parsed = requireHttps ? assertSafePublicHttpsUrl(params.topicUrl) : assertSafePublicHttpUrl(params.topicUrl);
+  const dest = fetchImpl === fetch || params.dnsLookupFn
+    ? await resolveSafePublicDestination(parsed.toString(), params.dnsLookupFn, { requireHttps })
+    : { url: parsed, addresses: [] as readonly string[] };
   const headers: Record<string, string> = {
     'content-type': 'text/plain; charset=utf-8',
     'x-tags': NTFY_SELF_TAG,
@@ -126,13 +170,28 @@ export async function publishNtfy(params: {
   if (params.title) headers['x-title'] = params.title.replace(/[\r\n]/g, ' ');
   if (params.priority !== undefined) headers['x-priority'] = String(Math.max(1, Math.min(5, Math.round(params.priority))));
   if (params.accessToken) headers['authorization'] = `Bearer ${params.accessToken}`;
-  const resp = await fetchImpl(safeUrl, {
-    method: 'POST',
-    redirect: 'error',
-    headers,
-    body: params.message,
-    signal: AbortSignal.timeout(15_000),
-  });
+  const signal = AbortSignal.timeout(15_000);
+  let resp: Response;
+  if (fetchImpl === fetch && dest.addresses.length > 0) {
+    resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+      method: 'POST',
+      headers,
+      body: params.message,
+      signal,
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`ntfy publish redirect rejected (HTTP ${resp.status})`);
+    }
+  } else {
+    resp = await fetchImpl(dest.url.toString(), {
+      method: 'POST',
+      redirect: 'error',
+      headers,
+      body: params.message,
+      signal,
+    });
+  }
   await resp.body?.cancel().catch(() => {});
   return { delivered: resp.ok };
 }
@@ -164,38 +223,73 @@ export function parseNtfyNdjsonLine(line: string): NtfyInboundEvent | null {
 }
 
 /**
- * Long-lived ntfy NDJSON stream subscriber with clean AbortController teardown.
+ * Long-lived ntfy NDJSON stream subscriber with upfront connection/SSRF error propagation,
+ * clean AbortController teardown, and automatic reconnect on unexpected stream drop.
  */
 export class NtfySubscriber {
   private abort: AbortController | null = null;
+  private activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private stopped = false;
+  private startGen = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly options: {
       readonly topicUrl: string;
       readonly accessToken?: string | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
+      readonly dnsLookupFn?: DnsLookupFn | undefined;
+      readonly reconnectDelayMs?: number | undefined;
       readonly onMessage: (ev: NtfyInboundEvent) => void;
     },
   ) {}
 
-  async start(): Promise<void> {
-    this.stop();
+  private async openStream(gen: number): Promise<Response | null> {
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const base = this.options.topicUrl.replace(/\/$/, '');
-    const streamUrl = `${base}/json`;
-    const safeUrl = fetchImpl === fetch
-      ? (await assertSafePublicHttpUrlResolved(streamUrl)).toString()
-      : streamUrl;
-    this.abort = new AbortController();
+    const requireHttps = Boolean(this.options.accessToken);
+    const parsedTopic = requireHttps ? assertSafePublicHttpsUrl(this.options.topicUrl) : assertSafePublicHttpUrl(this.options.topicUrl);
+    if (!parsedTopic.pathname.endsWith('/json')) {
+      parsedTopic.pathname = `${parsedTopic.pathname.replace(/\/$/, '')}/json`;
+    }
+    const streamUrl = parsedTopic.toString();
+    const dest = fetchImpl === fetch || this.options.dnsLookupFn
+      ? await resolveSafePublicDestination(streamUrl, this.options.dnsLookupFn, { requireHttps })
+      : { url: parsedTopic, addresses: [] as readonly string[] };
+    if (this.stopped || gen !== this.startGen) return null;
+    const ac = new AbortController();
+    this.abort = ac;
     const headers: Record<string, string> = {};
     if (this.options.accessToken) headers['authorization'] = `Bearer ${this.options.accessToken}`;
-    const resp = await fetchImpl(safeUrl, { redirect: 'error', headers, signal: this.abort.signal });
+    let resp: Response;
+    if (fetchImpl === fetch && dest.addresses.length > 0) {
+      resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+        method: 'GET',
+        headers,
+        signal: ac.signal,
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`ntfy stream redirect rejected (HTTP ${resp.status})`);
+      }
+    } else {
+      resp = await fetchImpl(dest.url.toString(), { redirect: 'error', headers, signal: ac.signal });
+    }
+    if (this.stopped || gen !== this.startGen) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
     if (!resp.ok || !resp.body) throw new Error(`ntfy stream failed: HTTP ${resp.status}`);
+    return resp;
+  }
+
+  private async pumpStream(resp: Response): Promise<void> {
+    if (!resp.body) return;
     const reader = resp.body.getReader();
+    this.activeReader = reader;
     const decoder = new TextDecoder();
     let carry = '';
     try {
-      while (true) {
+      while (!this.stopped) {
         const { done, value } = await reader.read();
         if (done) break;
         carry += decoder.decode(value, { stream: true });
@@ -212,14 +306,68 @@ export class NtfySubscriber {
         }
       }
     } catch {
-      // Aborted or stream closed cleanly
+      // Stream closed or aborted
     } finally {
+      if (this.activeReader === reader) this.activeReader = null;
       reader.releaseLock();
+    }
+    if (!this.stopped) {
+      this.scheduleReconnect();
     }
   }
 
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer) return;
+    const gen = this.startGen;
+    const delay = Math.max(50, this.options.reconnectDelayMs ?? 3_000);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped || gen !== this.startGen) return;
+      void this.openStream(gen)
+        .then((resp) => {
+          if (!resp || this.stopped || gen !== this.startGen) {
+            void resp?.body?.cancel().catch(() => {});
+            return;
+          }
+          return this.pumpStream(resp);
+        })
+        .catch(() => {
+          if (!this.stopped && gen === this.startGen) this.scheduleReconnect();
+        });
+    }, delay);
+    (this.reconnectTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * Connect to the ntfy stream and validate SSRF/HTTP status synchronously BEFORE returning.
+   * Rejects immediately on SSRF, auth (401/403), or HTTP failure; then pumps NDJSON lines
+   * and auto-reconnects on stream drop until `stop()` is called.
+   */
+  async start(): Promise<void> {
+    this.stop();
+    this.stopped = false;
+    const gen = ++this.startGen;
+    const resp = await this.openStream(gen);
+    if (!resp || this.stopped || gen !== this.startGen) {
+      await resp?.body?.cancel().catch(() => {});
+      return;
+    }
+    void this.pumpStream(resp);
+  }
+
   stop(): void {
+    this.stopped = true;
+    this.startGen += 1;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     try { this.abort?.abort(); } catch { /* ignore */ }
     this.abort = null;
+    const reader = this.activeReader;
+    this.activeReader = null;
+    if (reader) {
+      void reader.cancel().catch(() => {});
+    }
   }
 }

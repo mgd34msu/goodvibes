@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
@@ -47,11 +48,16 @@ const CATALOG_AS_OF = '2026-04-01';
 
 const MODEL_CATALOG: readonly CatalogEntry[] = [
   // Anthropic
-  { provider: 'anthropic', match: /claude-opus-4(?:[-.](?:6|5|1|0))?/i, pricing: { inputPerMTok: 15, outputPerMTok: 75, cacheReadPerMTok: 1.5, cacheWritePerMTok: 18.75, contextWindow: 200_000, maxOutputTokens: 32_000, asOf: CATALOG_AS_OF } },
-  { provider: 'anthropic', match: /claude-sonnet-4(?:[-.](?:6|5|0))?/i, pricing: { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, contextWindow: 200_000, maxOutputTokens: 64_000, asOf: CATALOG_AS_OF } },
-  { provider: 'anthropic', match: /claude-haiku-4(?:[-.](?:5|0))?/i, pricing: { inputPerMTok: 1, outputPerMTok: 5, cacheReadPerMTok: 0.1, cacheWritePerMTok: 1.25, contextWindow: 200_000, maxOutputTokens: 8_192, asOf: CATALOG_AS_OF } },
-  { provider: 'anthropic', match: /claude-3-7-sonnet|claude-3-5-sonnet/i, pricing: { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, contextWindow: 200_000, maxOutputTokens: 8_192, asOf: CATALOG_AS_OF } },
-  { provider: 'anthropic', match: /claude-3-5-haiku/i, pricing: { inputPerMTok: 0.8, outputPerMTok: 4, cacheReadPerMTok: 0.08, cacheWritePerMTok: 1.0, contextWindow: 200_000, maxOutputTokens: 8_192, asOf: CATALOG_AS_OF } },
+  { provider: 'anthropic', match: /claude-opus-4[-.](?:8|7|6)/i, pricing: { inputPerMTok: 15, outputPerMTok: 75, cacheReadPerMTok: 1.5, cacheWritePerMTok: 18.75, contextWindow: 200_000, maxOutputTokens: 128_000, asOf: CATALOG_AS_OF } },
+  { provider: 'anthropic', match: /claude-opus-4[-.]5/i, pricing: { inputPerMTok: 15, outputPerMTok: 75, cacheReadPerMTok: 1.5, cacheWritePerMTok: 18.75, contextWindow: 200_000, maxOutputTokens: 64_000, asOf: CATALOG_AS_OF } },
+  { provider: 'anthropic', match: /claude-opus-4(?:[-.](?:1|0))?/i, pricing: { inputPerMTok: 15, outputPerMTok: 75, cacheReadPerMTok: 1.5, cacheWritePerMTok: 18.75, contextWindow: 200_000, maxOutputTokens: 32_000, asOf: CATALOG_AS_OF } },
+  { provider: 'anthropic', match: /claude-sonnet-4[-.]6/i, pricing: { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, contextWindow: 200_000, maxOutputTokens: 128_000, asOf: CATALOG_AS_OF } },
+  { provider: 'anthropic', match: /claude-sonnet-4(?:[-.](?:5|0))?/i, pricing: { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, contextWindow: 200_000, maxOutputTokens: 64_000, asOf: CATALOG_AS_OF } },
+  { provider: 'anthropic', match: /claude-haiku-4[-.]5/i, pricing: { inputPerMTok: 1, outputPerMTok: 5, cacheReadPerMTok: 0.1, cacheWritePerMTok: 1.25, contextWindow: 200_000, maxOutputTokens: 64_000, asOf: CATALOG_AS_OF } },
+  { provider: 'anthropic', match: /claude-haiku-4(?:[-.]0)?/i, pricing: { inputPerMTok: 1, outputPerMTok: 5, cacheReadPerMTok: 0.1, cacheWritePerMTok: 1.25, contextWindow: 200_000, maxOutputTokens: 8_192, asOf: CATALOG_AS_OF } },
+  { provider: 'anthropic', match: /claude-3[-.]7-sonnet/i, pricing: { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, contextWindow: 200_000, maxOutputTokens: 64_000, asOf: CATALOG_AS_OF } },
+  { provider: 'anthropic', match: /claude-3[-.]5-sonnet/i, pricing: { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, contextWindow: 200_000, maxOutputTokens: 8_192, asOf: CATALOG_AS_OF } },
+  { provider: 'anthropic', match: /claude-3[-.]5-haiku/i, pricing: { inputPerMTok: 0.8, outputPerMTok: 4, cacheReadPerMTok: 0.08, cacheWritePerMTok: 1.0, contextWindow: 200_000, maxOutputTokens: 8_192, asOf: CATALOG_AS_OF } },
   // OpenAI & Codex Subscription
   { provider: 'openai-codex', match: /.+/i, pricing: { inputPerMTok: 0, outputPerMTok: 0, contextWindow: 400_000, maxOutputTokens: 128_000, tier: 'subscription', asOf: CATALOG_AS_OF } },
   { provider: 'openai', match: /gpt-5(?:\.[0-9]+)?(?:-codex)?/i, pricing: { inputPerMTok: 2.5, outputPerMTok: 10, cacheReadPerMTok: 1.25, contextWindow: 400_000, maxOutputTokens: 128_000, asOf: CATALOG_AS_OF } },
@@ -61,7 +67,7 @@ const MODEL_CATALOG: readonly CatalogEntry[] = [
   { provider: 'openai', match: /gpt-4o-mini/i, pricing: { inputPerMTok: 0.15, outputPerMTok: 0.6, cacheReadPerMTok: 0.075, contextWindow: 128_000, maxOutputTokens: 16_384, asOf: CATALOG_AS_OF } },
   { provider: 'openai', match: /gpt-4o/i, pricing: { inputPerMTok: 2.5, outputPerMTok: 10, cacheReadPerMTok: 1.25, contextWindow: 128_000, maxOutputTokens: 16_384, asOf: CATALOG_AS_OF } },
   { provider: 'openai', match: /o3-mini|o4-mini/i, pricing: { inputPerMTok: 1.1, outputPerMTok: 4.4, cacheReadPerMTok: 0.55, contextWindow: 200_000, maxOutputTokens: 100_000, asOf: CATALOG_AS_OF } },
-  { provider: 'openai', match: /\bo3\b/i, pricing: { inputPerMTok: 2, outputPerMTok: 8, cacheReadPerMTok: 0.5, contextWindow: 200_000, maxOutputTokens: 100_000, asOf: CATALOG_AS_OF } },
+  { provider: 'openai', match: /\bo3\b(?!(?:-mini|-pro|-deep))/i, pricing: { inputPerMTok: 2, outputPerMTok: 8, cacheReadPerMTok: 0.5, contextWindow: 200_000, maxOutputTokens: 100_000, asOf: CATALOG_AS_OF } },
   // Google Gemini
   { provider: 'google', match: /gemini-2\.5-pro/i, pricing: { inputPerMTok: 1.25, outputPerMTok: 10, cacheReadPerMTok: 0.3125, contextWindow: 1_048_576, maxOutputTokens: 65_536, asOf: CATALOG_AS_OF } },
   { provider: 'google', match: /gemini-2\.5-flash-lite/i, pricing: { inputPerMTok: 0.075, outputPerMTok: 0.3, cacheReadPerMTok: 0.01875, contextWindow: 1_048_576, maxOutputTokens: 65_536, asOf: CATALOG_AS_OF } },
@@ -80,16 +86,110 @@ const MODEL_CATALOG: readonly CatalogEntry[] = [
   { provider: 'github-copilot', match: /.+/i, pricing: { inputPerMTok: 0, outputPerMTok: 0, contextWindow: 128_000, maxOutputTokens: 16_384, tier: 'subscription', asOf: CATALOG_AS_OF } },
 ];
 
+const LOCAL_UNPRICED_PROVIDERS: ReadonlySet<string> = new Set([
+  'ollama',
+  'lm-studio',
+  'lmstudio',
+  'llama-cpp',
+  'vllm',
+  'sglang',
+  'local',
+]);
+
+export const KNOWN_COLON_PROVIDER_PREFIXES: ReadonlySet<string> = new Set([
+  ...LOCAL_UNPRICED_PROVIDERS,
+  'openai',
+  'openai-codex',
+  'anthropic',
+  'google',
+  'gemini',
+  'openrouter',
+  'ollama-cloud',
+  'github-copilot',
+  'amazon-bedrock',
+  'amazon-bedrock-mantle',
+  'anthropic-vertex',
+  'deepseek',
+  'groq',
+  'cerebras',
+  'mistral',
+  'xai',
+  'together',
+  'fireworks',
+  'perplexity',
+  'deepinfra',
+  'cohere',
+  'sambanova',
+  'moonshot',
+  'kimi-code',
+  'qwen',
+  'qwen-token-plan',
+  'minimax',
+  'zai',
+  'zai-coding',
+  'venice',
+  'huggingface',
+  'nvidia',
+  'microsoft-foundry',
+  'litellm',
+  'cloudflare-ai-gateway',
+  'vercel-ai-gateway',
+  'copilot-proxy',
+  'opencode-zen',
+  'opencode-go',
+  'stepfun',
+  'volcengine',
+  'qianfan',
+  'inceptionlabs',
+  'aihubmix',
+  'llm7',
+  'synthetic',
+  'xiaomi',
+  'xiaomi-token-plan',
+  'zenmux',
+  'zenmux-anthropic',
+  'azure',
+  'azure-openai',
+  'bedrock',
+  'vertex',
+  'copilot',
+  'opencode',
+  'zhipu',
+  'dashscope',
+  'novita',
+  'nebius',
+  'baseten',
+  'chutes',
+  'hyperbolic',
+  'featherless',
+  'siliconflow',
+]);
+
+export const BARE_MODEL_TAG_SUFFIX_RE =
+  /^(?:latest|free|beta|extended|online|nitro|floor|exacto|thinking|preview|instruct|chat|base|code|vision|text|cloud|\d+(?:\.\d+)?[bm](?:-[a-z0-9._-]+)?|q\d[a-z0-9._-]*|fp\d+|bf\d+|f(?:16|32)|int\d+|v\d+(?:\.\d+)*|\d+)$/i;
+
 function splitModelKey(rawModel: string): { readonly provider?: string | undefined; readonly model: string } {
-  const idx = rawModel.indexOf('/');
+  const trimmed = rawModel.trim();
+  if (trimmed.toLowerCase().startsWith('hf:')) {
+    return { model: trimmed };
+  }
+  const idx = trimmed.indexOf('/');
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx > 0 && (idx === -1 || colonIdx < idx)) {
+    const candidate = trimmed.slice(0, colonIdx).toLowerCase();
+    const suffix = trimmed.slice(colonIdx + 1);
+    if (
+      suffix.length > 0
+      && KNOWN_COLON_PROVIDER_PREFIXES.has(candidate)
+      && !BARE_MODEL_TAG_SUFFIX_RE.test(suffix.toLowerCase())
+    ) {
+      return { provider: candidate, model: suffix };
+    }
+  }
   if (idx > 0) {
-    return { provider: rawModel.slice(0, idx).toLowerCase(), model: rawModel.slice(idx + 1) };
+    return { provider: trimmed.slice(0, idx).toLowerCase(), model: trimmed.slice(idx + 1) };
   }
-  const colonIdx = rawModel.indexOf(':');
-  if (colonIdx > 0 && !rawModel.startsWith('hf:')) {
-    return { provider: rawModel.slice(0, colonIdx).toLowerCase(), model: rawModel.slice(colonIdx + 1) };
-  }
-  return { model: rawModel };
+  return { model: trimmed };
 }
 
 export interface ResolvePricingOptions {
@@ -97,26 +197,57 @@ export interface ResolvePricingOptions {
   readonly providerServedPricing?: Readonly<Record<string, DetailedModelPricing>> | undefined;
 }
 
+function addProviderSeparatorKeys(keys: Set<string>, provider: string | undefined, model: string): void {
+  if (!provider) return;
+  keys.add(`${provider}/${model}`);
+  keys.add(`${provider}:${model}`);
+  if (provider === 'gemini') {
+    keys.add(`google/${model}`);
+    keys.add(`google:${model}`);
+  } else if (provider === 'google') {
+    keys.add(`gemini/${model}`);
+    keys.add(`gemini:${model}`);
+  }
+}
+
+function modelLookupKeys(rawModel: string): string[] {
+  const { provider, model } = splitModelKey(rawModel);
+  const keys = new Set<string>([rawModel]);
+  addProviderSeparatorKeys(keys, provider, model);
+  keys.add(model);
+  return [...keys];
+}
+
+function providerSeparatorKeys(rawModel: string): string[] {
+  const { provider, model } = splitModelKey(rawModel);
+  const keys = new Set<string>([rawModel]);
+  addProviderSeparatorKeys(keys, provider, model);
+  return [...keys];
+}
+
 export function resolveModelPricing(rawModel: string, options?: ResolvePricingOptions): PricingResolution {
   const { provider, model } = splitModelKey(rawModel);
-  const lookupKeys = [rawModel, provider ? `${provider}:${model}` : model, model];
+  const lookupKeys = modelLookupKeys(rawModel);
 
   // 1. User overrides
   if (options?.userOverrides) {
     for (const k of lookupKeys) {
-      const hit = options.userOverrides[k];
+      const hit = Object.hasOwn(options.userOverrides, k) ? options.userOverrides[k] : undefined;
       if (hit) return { status: 'priced', source: 'user', rates: hit, ...(provider ? { provider } : {}) };
     }
   }
   // 2. Provider-served API pricing (e.g. OpenRouter /v1/models)
   if (options?.providerServedPricing) {
     for (const k of lookupKeys) {
-      const hit = options.providerServedPricing[k];
+      const hit = Object.hasOwn(options.providerServedPricing, k) ? options.providerServedPricing[k] : undefined;
       if (hit) return { status: 'priced', source: 'provider', rates: hit, ...(provider ? { provider } : {}) };
     }
   }
   // 3. Own-provider catalog match
   if (provider) {
+    if (LOCAL_UNPRICED_PROVIDERS.has(provider)) {
+      return { status: 'unknown' };
+    }
     const normalizedProvider = provider === 'gemini' ? 'google' : provider;
     const own = MODEL_CATALOG.find((e) => e.provider === normalizedProvider && e.match.test(model));
     if (own) {
@@ -177,8 +308,7 @@ export function computeUsageCostUsd(
 ): number | null {
   const resolved = resolveModelPricing(rawModel, options);
   if (resolved.status !== 'priced') return null;
-  const { provider } = splitModelKey(rawModel);
-  const mult = defaultCacheMultipliers(provider ?? resolved.provider);
+  const mult = defaultCacheMultipliers(resolved.provider);
   const rates = resolved.rates;
 
   const freshInput = Math.max(0, usage.inputTokens);
@@ -282,7 +412,7 @@ export class ContextWindowRegistry {
       observed: Object.fromEntries(this.observed),
       accepted: Object.fromEntries(this.accepted),
     };
-    const tmp = `${this.persistPath}.tmp.${process.pid}.${Date.now()}`;
+    const tmp = `${this.persistPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`;
     try {
       writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
       renameSync(tmp, this.persistPath);
@@ -292,12 +422,18 @@ export class ContextWindowRegistry {
   }
 
   setOverride(modelKey: string, tokens: number | null): void {
+    const variantKeys = providerSeparatorKeys(modelKey);
     if (tokens === null) {
-      this.overrides.delete(modelKey);
+      for (const k of variantKeys) {
+        this.overrides.delete(k);
+      }
     } else {
       const clamped = clampContextWindow(tokens);
       if (clamped === null) {
         throw new Error(`Context window override must be between ${MIN_LEARNED_CONTEXT_WINDOW} and ${MAX_CONTEXT_WINDOW_OVERRIDE}`);
+      }
+      for (const k of variantKeys) {
+        if (k !== modelKey) this.overrides.delete(k);
       }
       this.overrides.set(modelKey, clamped);
     }
@@ -306,23 +442,39 @@ export class ContextWindowRegistry {
 
   recordProviderReportedWindow(modelKey: string, tokens: number): void {
     const clamped = clampContextWindow(tokens);
-    if (clamped !== null) this.providerApiReported.set(modelKey, clamped);
+    if (clamped !== null) {
+      for (const k of providerSeparatorKeys(modelKey)) {
+        if (k !== modelKey) this.providerApiReported.delete(k);
+      }
+      this.providerApiReported.set(modelKey, clamped);
+    }
   }
 
   /** Record a stated context-window limit learned from a provider HTTP 400/413/422 rejection. */
   recordContextWindowRejection(modelKey: string, statedLimit: number): boolean {
     const clamped = clampContextWindow(statedLimit);
     if (clamped === null) return false;
-    const prev = this.observed.get(modelKey);
-    const prevAccepted = this.accepted.get(modelKey);
+    const variantKeys = providerSeparatorKeys(modelKey);
+    let prev: number | undefined;
+    let prevAccepted: number | undefined;
+    for (const k of variantKeys) {
+      const obs = this.observed.get(k);
+      if (obs !== undefined && (prev === undefined || obs < prev)) prev = obs;
+      const acc = this.accepted.get(k);
+      if (acc !== undefined && (prevAccepted === undefined || acc > prevAccepted)) prevAccepted = acc;
+    }
     if (prev !== undefined && prev <= clamped && (prevAccepted === undefined || prevAccepted <= clamped)) {
       return false;
     }
-    this.observed.set(modelKey, clamped);
-    // Clear stale higher accepted floor so a newly lowered endpoint limit takes effect immediately
-    if (prevAccepted !== undefined && prevAccepted > clamped) {
-      this.accepted.delete(modelKey);
+    const effectiveCap = prev !== undefined ? Math.min(prev, clamped) : clamped;
+    for (const k of variantKeys) {
+      this.observed.delete(k);
+      const acc = this.accepted.get(k);
+      if (acc !== undefined && acc > effectiveCap) {
+        this.accepted.delete(k);
+      }
     }
+    this.observed.set(modelKey, effectiveCap);
     this.persist();
     return true;
   }
@@ -331,27 +483,44 @@ export class ContextWindowRegistry {
   recordAcceptedInputTokens(modelKey: string, inputTokens: number): void {
     const clamped = clampContextWindow(inputTokens);
     if (clamped === null) return;
-    const obs = this.observed.get(modelKey);
+    const variantKeys = providerSeparatorKeys(modelKey);
+    const lookupKeys = modelLookupKeys(modelKey);
+    let disprovesObserved = false;
+    let prevFloor = 0;
+    for (const k of lookupKeys) {
+      const obs = this.observed.get(k);
+      if (obs !== undefined && obs < clamped) disprovesObserved = true;
+    }
+    for (const k of variantKeys) {
+      const acc = this.accepted.get(k);
+      if (acc !== undefined && acc > prevFloor) prevFloor = acc;
+    }
     const baseline = this.resolveBaseline(modelKey).tokens;
-    const disprovesObserved = obs !== undefined && obs < clamped;
     const exceedsBaseline = clamped > baseline;
     if (!disprovesObserved && !exceedsBaseline) return;
-    const prevFloor = this.accepted.get(modelKey) ?? 0;
     let changed = false;
     if (clamped > prevFloor) {
+      for (const k of variantKeys) {
+        if (k !== modelKey) this.accepted.delete(k);
+      }
       this.accepted.set(modelKey, clamped);
       changed = true;
     }
     if (disprovesObserved) {
-      this.observed.delete(modelKey);
-      changed = true;
+      for (const k of variantKeys) {
+        const obs = this.observed.get(k);
+        if (obs !== undefined && obs < clamped) {
+          this.observed.delete(k);
+          changed = true;
+        }
+      }
     }
     if (changed) this.persist();
   }
 
   private resolveBaseline(rawModel: string): ResolvedContextWindow {
     const { provider, model } = splitModelKey(rawModel);
-    const keys = [rawModel, provider ? `${provider}:${model}` : model, model];
+    const keys = modelLookupKeys(rawModel);
     let baseline: ResolvedContextWindow = { tokens: FALLBACK_CONTEXT_WINDOW, provenance: 'fallback', origin: 'family_default' };
     for (const k of keys) {
       const rep = this.providerApiReported.get(k);
@@ -390,8 +559,7 @@ export class ContextWindowRegistry {
   }
 
   resolve(rawModel: string): ResolvedContextWindow {
-    const { provider, model } = splitModelKey(rawModel);
-    const keys = [rawModel, provider ? `${provider}:${model}` : model, model];
+    const keys = modelLookupKeys(rawModel);
 
     // 1. User configured override
     for (const k of keys) {
@@ -401,22 +569,35 @@ export class ContextWindowRegistry {
 
     const baseline = this.resolveBaseline(rawModel);
 
-    // 2. Learned observed limit (from provider context rejection) if smaller than baseline and >= accepted floor
-    let acceptedFloor = 0;
-    for (const k of keys) {
+    // 2. Learned observed limit (from provider context rejection) if smaller than baseline and >= applicable accepted floor
+    const providerKeys = providerSeparatorKeys(rawModel);
+    const providerKeySet = new Set(providerKeys);
+    const isProviderQualified = splitModelKey(rawModel).provider !== undefined;
+    let providerAcceptedFloor = 0;
+    for (const k of providerKeys) {
       const acc = this.accepted.get(k);
-      if (acc !== undefined && acc > acceptedFloor) acceptedFloor = acc;
+      if (acc !== undefined && acc > providerAcceptedFloor) providerAcceptedFloor = acc;
+    }
+    let allAcceptedFloor = providerAcceptedFloor;
+    for (const k of keys) {
+      if (providerKeySet.has(k)) continue;
+      const acc = this.accepted.get(k);
+      if (acc !== undefined && acc > allAcceptedFloor) allAcceptedFloor = acc;
     }
     for (const k of keys) {
       const obs = this.observed.get(k);
-      if (obs !== undefined && obs >= acceptedFloor && obs < baseline.tokens) {
+      if (obs === undefined) continue;
+      const applicableFloor = isProviderQualified && providerKeySet.has(k)
+        ? providerAcceptedFloor
+        : allAcceptedFloor;
+      if (obs >= applicableFloor && (obs < baseline.tokens || baseline.provenance === 'fallback')) {
         return { tokens: obs, provenance: 'observed_limit', origin: `observed:${k}` };
       }
     }
 
     // 3. Learned accepted floor (real billed input larger than stated catalog window)
-    if (acceptedFloor > baseline.tokens) {
-      return { tokens: acceptedFloor, provenance: 'accepted_floor', origin: 'accepted_floor' };
+    if (allAcceptedFloor > baseline.tokens) {
+      return { tokens: allAcceptedFloor, provenance: 'accepted_floor', origin: 'accepted_floor' };
     }
 
     return baseline;
@@ -433,4 +614,63 @@ export class ContextWindowRegistry {
       accepted: Object.fromEntries(this.accepted),
     };
   }
+}
+
+/**
+ * Documented Anthropic output token caps (lifted from `main:providers/anthropic-output-caps.ts`).
+ * Sending `max_tokens` above a model's real cap causes HTTP 400 on every request.
+ */
+const DOCUMENTED_ANTHROPIC_OUTPUT_CAPS: ReadonlyMap<string, number> = new Map([
+  ...['claude-fable-5', 'claude-mythos-5', 'claude-opus-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6',
+    'claude-sonnet-5', 'claude-sonnet-4-6'].map((id) => [id, 128_000] as const),
+  ...['claude-sonnet-4-5', 'claude-haiku-4-5', 'claude-opus-4-5', 'claude-sonnet-4', 'claude-sonnet-4-0', 'claude-3-7-sonnet'].map((id) => [id, 64_000] as const),
+  ...['claude-opus-4', 'claude-opus-4-0', 'claude-opus-4-1'].map((id) => [id, 32_000] as const),
+  ...['claude-3-5-sonnet', 'claude-3-5-haiku'].map((id) => [id, 8_192] as const),
+  ...['claude-3-opus', 'claude-3-sonnet', 'claude-3-haiku'].map((id) => [id, 4_096] as const),
+]);
+
+export const ANTHROPIC_SMALLEST_OUTPUT_CAP = 4_096;
+
+export function normalizedAnthropicCapKey(model: string): string {
+  const trimmed = (typeof model === 'string' ? model : '').trim().toLowerCase();
+  const withoutProvider = splitModelKey(trimmed).model;
+  return withoutProvider
+    .replace(/^anthropic\//, '')
+    .replace(/^(?:global|us-gov|us|eu|apac|ap|jp|au|ca)\.anthropic\./, '')
+    .replace(/^anthropic\./, '')
+    .replace(/@\d{8}$/, '')
+    .replace(/(?<!^claude)-v\d+(?::\d+)?$/, '')
+    .replace(/:\d+$/, '')
+    .replace(/-latest$/, '')
+    .replace(/-\d{8}$/, '')
+    .replace(/\./g, '-');
+}
+
+export function documentedAnthropicOutputCap(model: string): number | undefined {
+  return DOCUMENTED_ANTHROPIC_OUTPUT_CAPS.get(normalizedAnthropicCapKey(model));
+}
+
+export function documentedMaxOutput(model: string): number {
+  const documented = documentedAnthropicOutputCap(model);
+  if (documented !== undefined) return documented;
+  const { provider, model: bareModel } = splitModelKey(model);
+  const normalizedProvider = provider === 'gemini' ? 'google' : provider;
+  if (normalizedProvider) {
+    const own = MODEL_CATALOG.find(
+      (e) =>
+        e.provider === normalizedProvider
+        && !(e.pricing.tier === 'subscription' && e.match.source === '.+')
+        && e.match.test(bareModel)
+        && e.pricing.maxOutputTokens > 0,
+    );
+    if (own) return own.pricing.maxOutputTokens;
+  }
+  const cross = MODEL_CATALOG.find(
+    (e) =>
+      !(e.pricing.tier === 'subscription' && e.match.source === '.+')
+      && e.match.test(bareModel)
+      && e.pricing.maxOutputTokens > 0,
+  );
+  if (cross) return cross.pricing.maxOutputTokens;
+  return ANTHROPIC_SMALLEST_OUTPUT_CAP;
 }

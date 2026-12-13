@@ -47,6 +47,7 @@ interface PendingPermissionAsk {
   readonly scope: AcpWireScope;
   readonly abortController: AbortController;
   readonly overCapacity: boolean;
+  emitCancelledOnWrite?: boolean | undefined;
   invalidReason?: string | undefined;
   finished: boolean;
   boundResponse?: AcpPermissionResponseResult | undefined;
@@ -79,14 +80,20 @@ export class AcpPermissionWire {
     return this.byId.size;
   }
 
-  private invalidateAsk(ask: PendingPermissionAsk, reason: string): void {
+  private invalidateAsk(ask: PendingPermissionAsk, reason: string, emitCancelledOnWrite = false): void {
     if (!ask.invalidReason) {
       ask.invalidReason = reason;
+    }
+    if (emitCancelledOnWrite) {
+      ask.emitCancelledOnWrite = true;
     }
     try {
       ask.abortController.abort(new Error(reason));
     } catch {
       // ignore
+    }
+    if (this.byId.get(ask.idKey) === ask) {
+      this.byId.delete(ask.idKey);
     }
     if (ask.toolCallId && this.byToolCallId.get(ask.toolCallId) === ask) {
       this.byToolCallId.delete(ask.toolCallId);
@@ -115,10 +122,24 @@ export class AcpPermissionWire {
       return { sent: false, cancelledByFence: true, reason: 'Duplicate write attempt for ACP permission ask' };
     }
 
+    if (this.disposed) {
+      ask.finished = true;
+      const reason = ask.invalidReason ?? 'ACP permission wire disposed';
+      this.onRefused?.(reason, ask.rpcId);
+      return { sent: false, cancelledByFence: true, reason };
+    }
+
     // If this ask was rejected at admission due to capacity overflow, it never entered `byId`,
     // yet the remote ACP peer is still waiting for a JSON-RPC reply on `ask.rpcId`.
     // Emit exactly one `{ outcome: { outcome: 'cancelled' } }` frame so the peer never hangs.
-    if (ask.overCapacity) {
+    if (ask.overCapacity || ask.emitCancelledOnWrite) {
+      const currentOwner = this.byId.get(ask.idKey);
+      if (currentOwner && currentOwner !== ask) {
+        ask.finished = true;
+        const reason = ask.invalidReason ?? 'ACP permission ask superseded';
+        this.onRefused?.(reason, ask.rpcId);
+        return { sent: false, cancelledByFence: true, reason };
+      }
       ask.finished = true;
       const reason = ask.invalidReason ?? `ACP pending permission ask capacity (${this.maxPending}) exceeded`;
       this.onRefused?.(reason, ask.rpcId);
@@ -202,26 +223,30 @@ export class AcpPermissionWire {
     const idKey = rpcIdKey(rpcId);
     const ac = new AbortController();
 
+    let collisionReason: string | undefined;
     const priorById = this.byId.get(idKey);
     if (priorById) {
-      this.invalidateAsk(priorById, `Duplicate ACP permission JSON-RPC id ${String(rpcId)}`);
-      this.byId.delete(idKey);
+      collisionReason = `Duplicate ACP permission JSON-RPC id ${String(rpcId)}`;
+      this.invalidateAsk(priorById, collisionReason);
     }
     if (toolCallId) {
       const priorByTool = this.byToolCallId.get(toolCallId);
       if (priorByTool) {
-        this.invalidateAsk(priorByTool, `Duplicate ACP permission toolCallId ${toolCallId}`);
+        collisionReason ??= `Duplicate ACP permission toolCallId ${toolCallId}`;
+        // If `priorByTool` has a distinct rpcId, keep it in `byId` so its write emits a single `cancelled` reply instead of hanging the peer
+        const distinctRpcId = priorByTool.idKey !== idKey;
+        this.invalidateAsk(priorByTool, `Duplicate ACP permission toolCallId ${toolCallId}`, distinctRpcId);
       }
     }
 
-    const overCapacity = !this.disposed && this.byId.size >= this.maxPending;
+    const overCapacity = !this.disposed && !collisionReason && this.byId.size >= this.maxPending;
 
     const ask: PendingPermissionAsk = {
       idKey,
       rpcId,
       toolCallId,
       abortController: ac,
-      overCapacity,
+      overCapacity: overCapacity || Boolean(collisionReason),
       finished: false,
       scope: {
         signal: ac.signal,
@@ -248,6 +273,12 @@ export class AcpPermissionWire {
     if (this.disposed) {
       ask.invalidReason = 'ACP permission wire disposed';
       ac.abort(new Error(ask.invalidReason));
+      return handle;
+    }
+
+    if (collisionReason) {
+      ask.invalidReason = collisionReason;
+      ac.abort(new Error(collisionReason));
       return handle;
     }
 
@@ -290,6 +321,14 @@ export class AcpPermissionWire {
       return { sent: false, cancelledByFence: true, reason: 'Unknown or already-completed ACP permission ask' };
     }
     return this.writeAsk(ask, message.result, send);
+  }
+
+  /** Abort and invalidate all pending asks for an aborted turn without disposing the wire for subsequent turns. */
+  cancelAllPending(reason = 'ACP turn aborted'): void {
+    for (const ask of [...this.byId.values()]) {
+      this.invalidateAsk(ask, reason, true);
+    }
+    this.byToolCallId.clear();
   }
 
   /** Abort and invalidate all pending asks when the ACP connection shuts down. */

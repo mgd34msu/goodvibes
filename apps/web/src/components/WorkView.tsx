@@ -1,15 +1,26 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert, TrendingUp } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { AttemptComparison } from './AttemptComparison.tsx';
+import {
+  parseContractCriteria,
+  parseWorkApprovalParams,
+  resolveTabDeepLink,
+  type PendingApprovalDeepLink,
+  type TabDeepLinkRequest,
+  type WorkSubTab,
+} from '../lib/work-deeplink.ts';
+import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
+
+export { parseContractCriteria, parseWorkApprovalParams, type PendingApprovalDeepLink, type WorkSubTab };
 
 interface ContractRow {
   readonly id: string;
   readonly projectId: string;
   readonly title: string;
   readonly goal: string;
+  readonly criteria?: readonly string[] | undefined;
   readonly status: string;
   readonly createdAt: number;
 }
@@ -22,16 +33,7 @@ interface ContractTaskRow {
   readonly status: string;
 }
 
-interface AttemptRow {
-  readonly id: string;
-  readonly contractId: string;
-  readonly label: string;
-  readonly driverId: string;
-  readonly model?: string;
-  readonly summary: string;
-  readonly score?: number;
-  readonly winner: boolean;
-}
+type AttemptRow = ContractAttemptView;
 
 interface UsageSummaryView {
   readonly windowHours: number;
@@ -46,11 +48,14 @@ export function WorkView(props: {
   readonly state: ClientRuntimeState;
   readonly activeProjectId?: string | undefined;
   readonly activeCwd?: string | undefined;
+  readonly initialTab?: WorkSubTab | TabDeepLinkRequest<WorkSubTab> | undefined;
+  readonly focusApprovalId?: string | undefined;
   readonly onSelectSession: (id: string) => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, activeProjectId, activeCwd, onSelectSession, onNotify } = props;
-  const [subTab, setSubTab] = useState<'contracts' | 'automation' | 'approvals' | 'fleet' | 'usage'>('contracts');
+  const { client, state, activeProjectId, activeCwd, initialTab, focusApprovalId, onSelectSession, onNotify } = props;
+  const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
+  const [subTab, setSubTab] = useState<WorkSubTab>(() => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
   const [contractsEnabled, setContractsEnabled] = useState(true);
   const [observeEnabled, setObserveEnabled] = useState(true);
   const [contracts, setContracts] = useState<ContractRow[]>([]);
@@ -59,20 +64,43 @@ export function WorkView(props: {
   const [attempts, setAttempts] = useState<AttemptRow[]>([]);
   const [newTitle, setNewTitle] = useState('');
   const [newGoal, setNewGoal] = useState('');
+  const [newCriteria, setNewCriteria] = useState('');
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [newTaskDep, setNewTaskDep] = useState('');
   const [bestOfCount, setBestOfCount] = useState<number>(2);
   const [bestOfDrivers, setBestOfDrivers] = useState<string[]>(['native', 'native', 'native', 'native']);
   const [usage, setUsage] = useState<UsageSummaryView | null>(null);
 
+  const contractsGenRef = useRef(0);
+  const detailGenRef = useRef(0);
+  const usageGenRef = useRef(0);
+  const approvalCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    if (requestedTab) {
+      setSubTab(requestedTab);
+    } else if (focusApprovalId) {
+      setSubTab('approvals');
+    }
+  }, [requestedTab, requestedSeq, focusApprovalId]);
+
+  useEffect(() => {
+    if (subTab === 'approvals' && focusApprovalId) {
+      approvalCardRefs.current[focusApprovalId]?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    }
+  }, [subTab, focusApprovalId, state.approvals]);
+
   const loadContracts = async (): Promise<void> => {
     if (!client) return;
+    const reqGen = ++contractsGenRef.current;
     try {
       const res = await client.call<{ contracts: ContractRow[] }>('contracts.list', {});
+      if (reqGen !== contractsGenRef.current) return;
       setContractsEnabled(true);
       setContracts(res.contracts);
-      if (!selectedContractId && res.contracts[0]) setSelectedContractId(res.contracts[0].id);
+      setSelectedContractId((prev) => (prev && res.contracts.some((c) => c.id === prev) ? prev : (res.contracts[0]?.id ?? null)));
     } catch (err) {
+      if (reqGen !== contractsGenRef.current) return;
       if (isRpcNotFound(err)) setContractsEnabled(false);
       else onNotify(errMsg(err), 'error');
     }
@@ -80,39 +108,52 @@ export function WorkView(props: {
 
   const loadContractDetail = async (contractId: string): Promise<void> => {
     if (!client) return;
+    const reqGen = ++detailGenRef.current;
     try {
       const res = await client.call<{ contract: ContractRow; tasks: ContractTaskRow[]; attempts: AttemptRow[] }>(
         'contracts.detail',
         { contractId },
       );
+      if (reqGen !== detailGenRef.current) return;
       setTasks(res.tasks ?? []);
       setAttempts(res.attempts ?? []);
     } catch (err) {
+      if (reqGen !== detailGenRef.current) return;
       onNotify(errMsg(err), 'error');
     }
   };
 
   const loadUsage = async (): Promise<void> => {
     if (!client) return;
+    const reqGen = ++usageGenRef.current;
     try {
       const res = await client.call<UsageSummaryView>('observe.summary', { windowHours: 168 });
+      if (reqGen !== usageGenRef.current) return;
       setObserveEnabled(true);
       setUsage(res);
     } catch (err) {
+      if (reqGen !== usageGenRef.current) return;
       if (isRpcNotFound(err)) setObserveEnabled(false);
       else onNotify(errMsg(err), 'error');
     }
   };
 
   useEffect(() => {
-    if (state.connection !== 'connected') return;
+    if (state.connection !== 'connected') return undefined;
     if (subTab === 'contracts') void loadContracts();
     if (subTab === 'usage') void loadUsage();
-  }, [subTab, state.connection]);
+    return () => {
+      contractsGenRef.current += 1;
+      usageGenRef.current += 1;
+    };
+  }, [subTab, state.connection, client]);
 
   useEffect(() => {
     if (selectedContractId && contractsEnabled) void loadContractDetail(selectedContractId);
-  }, [selectedContractId, contractsEnabled]);
+    return () => {
+      detailGenRef.current += 1;
+    };
+  }, [selectedContractId, contractsEnabled, client]);
 
   const enableMod = async (moduleId: string): Promise<void> => {
     if (!client) return;
@@ -171,7 +212,14 @@ export function WorkView(props: {
             <div className="gv-card">
               <strong>Create Work Contract</strong>
               <input className="gv-input" placeholder="Contract title" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} />
-              <textarea className="gv-input" rows={2} placeholder="Goal & acceptance criteria..." value={newGoal} onChange={(e) => setNewGoal(e.target.value)} />
+              <textarea className="gv-input" rows={2} placeholder="Goal description..." value={newGoal} onChange={(e) => setNewGoal(e.target.value)} />
+              <textarea
+                className="gv-input"
+                rows={2}
+                placeholder="Acceptance criteria (one per line; defaults to goal)..."
+                value={newCriteria}
+                onChange={(e) => setNewCriteria(e.target.value)}
+              />
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"
@@ -179,13 +227,16 @@ export function WorkView(props: {
                 onClick={async () => {
                   if (!client) return;
                   try {
+                    const criteria = parseContractCriteria(newGoal, newCriteria);
                     const created = await client.call<ContractRow>('contracts.create', {
                       projectId,
                       title: newTitle.trim(),
                       goal: newGoal.trim(),
+                      criteria: criteria.length > 0 ? criteria : [newGoal.trim()],
                     });
                     setNewTitle('');
                     setNewGoal('');
+                    setNewCriteria('');
                     setSelectedContractId(created.id);
                     await loadContracts();
                     onNotify('Created work contract', 'success');
@@ -413,21 +464,34 @@ export function WorkView(props: {
           {state.approvals.length === 0 ? (
             <div className="gv-card gv-muted"><ShieldAlert size={15} /> No pending approvals.</div>
           ) : (
-            state.approvals.map((app) => (
-              <div key={app.id} className="gv-approval-card">
-                <div className="gv-row-between">
-                  <strong>{app.toolName} ({app.riskClass})</strong>
-                  <span className="gv-pill">{app.sessionId}</span>
+            state.approvals.map((app) => {
+              const isFocused = focusApprovalId === app.id;
+              return (
+                <div
+                  key={app.id}
+                  ref={(el) => { approvalCardRefs.current[app.id] = el; }}
+                  data-focused-approval={isFocused ? 'true' : undefined}
+                  className="gv-approval-card"
+                  style={isFocused ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent)' } : undefined}
+                >
+                  <div className="gv-row-between">
+                    <strong>{app.toolName} ({app.riskClass})</strong>
+                    <div className="gv-row">
+                      {isFocused && <span className="gv-pill gv-pill-warn">From notification</span>}
+                      <span className="gv-pill">{app.sessionId}</span>
+                    </div>
+                  </div>
+                  <div>{app.summary}</div>
+                  {app.detail && <pre className="gv-code">{app.detail}</pre>}
+                  <div className="gv-row-wrap">
+                    <button type="button" className="gv-btn gv-btn-accent" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'once' }).catch((e) => onNotify(errMsg(e), 'error'))}>Approve Once</button>
+                    <button type="button" className="gv-btn" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'session' }).catch((e) => onNotify(errMsg(e), 'error'))}>Approve Session</button>
+                    <button type="button" className="gv-btn" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'workspace' }).catch((e) => onNotify(errMsg(e), 'error'))}>Approve Workspace</button>
+                    <button type="button" className="gv-btn gv-btn-danger" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: false }).catch((e) => onNotify(errMsg(e), 'error'))}>Deny</button>
+                  </div>
                 </div>
-                <div>{app.summary}</div>
-                {app.detail && <pre className="gv-code">{app.detail}</pre>}
-                <div className="gv-row-wrap">
-                  <button type="button" className="gv-btn gv-btn-accent" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'once' }).catch((e) => onNotify(errMsg(e), 'error'))}>Approve Once</button>
-                  <button type="button" className="gv-btn" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'session' }).catch((e) => onNotify(errMsg(e), 'error'))}>Approve Session</button>
-                  <button type="button" className="gv-btn gv-btn-danger" onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: false }).catch((e) => onNotify(errMsg(e), 'error'))}>Deny</button>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}

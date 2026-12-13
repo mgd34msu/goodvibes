@@ -2,8 +2,9 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInteractiveTtyCommand } from '@goodvibes/sandbox';
+import { stripAllAnsi } from './ansi-sanitize.ts';
 import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
-import { charDisplayWidth, getDisplayWidth } from './width.ts';
+import { charDisplayWidth, expandTabs, getDisplayWidth } from './width.ts';
 
 /**
  * Sticky command-key burst guard lifted from v3 (`paste-flood-guard.ts`).
@@ -66,11 +67,14 @@ export interface WrappedComposerView {
   readonly cursorCol: number;
 }
 
-/** Word-wrap a single logical line into display rows <= `maxWidth` display columns, respecting UTF-8 code points and wide glyphs. */
-export function wordWrapLine(line: string, maxWidth: number): Array<{ readonly text: string; readonly start: number }> {
+/** Word-wrap a single logical line into display rows <= `maxWidth` display columns, respecting UTF-8 code points, tabs, and wide glyphs. */
+export function wordWrapLine(
+  line: string,
+  maxWidth: number,
+): Array<{ readonly text: string; readonly start: number; readonly end: number }> {
   const limit = Math.max(4, maxWidth);
-  if (getDisplayWidth(line) <= limit) return [{ text: line, start: 0 }];
-  const rows: Array<{ readonly text: string; readonly start: number }> = [];
+  if (getDisplayWidth(line) <= limit) return [{ text: expandTabs(line), start: 0, end: line.length }];
+  const rows: Array<{ readonly text: string; readonly start: number; readonly end: number }> = [];
   let rowStart = 0;
   let rowWidth = 0;
   let lastSpaceEnd = -1;
@@ -84,11 +88,11 @@ export function wordWrapLine(line: string, maxWidth: number): Array<{ readonly t
 
     if (rowWidth + cw > limit && i > rowStart) {
       if (lastSpaceEnd > rowStart && lastSpaceWidth > Math.floor(limit * 0.35)) {
-        rows.push({ text: line.slice(rowStart, lastSpaceEnd), start: rowStart });
+        rows.push({ text: expandTabs(line.slice(rowStart, lastSpaceEnd)), start: rowStart, end: lastSpaceEnd });
         rowStart = lastSpaceEnd;
         i = rowStart;
       } else {
-        rows.push({ text: line.slice(rowStart, i), start: rowStart });
+        rows.push({ text: expandTabs(line.slice(rowStart, i)), start: rowStart, end: i });
         rowStart = i;
       }
       rowWidth = 0;
@@ -99,13 +103,13 @@ export function wordWrapLine(line: string, maxWidth: number): Array<{ readonly t
 
     rowWidth += cw;
     i += ch.length;
-    if (ch === ' ') {
+    if (ch === ' ' || ch === '\t') {
       lastSpaceEnd = i;
       lastSpaceWidth = rowWidth;
     }
   }
   if (rowStart < line.length || rows.length === 0) {
-    rows.push({ text: line.slice(rowStart), start: rowStart });
+    rows.push({ text: expandTabs(line.slice(rowStart)), start: rowStart, end: line.length });
   }
   return rows;
 }
@@ -204,16 +208,20 @@ export class ComposerBuffer {
     this.redoStack.length = 0;
   }
 
-  setValue(nextText: string, cursor = nextText.length, now = Date.now()): void {
-    const safeCursor = snapToCodePointBoundary(nextText, cursor);
-    if (nextText === this.text && safeCursor === this.cursor) return;
+  setValue(nextText: string, cursor?: number, now = Date.now()): void {
+    this.killRing.clearYankState();
+    const sanitized = stripAllAnsi(nextText.replace(/\r\n?/g, '\n'));
+    const rawCursor = cursor === undefined ? sanitized.length : cursor;
+    const safeCursor = snapToCodePointBoundary(sanitized, rawCursor);
+    if (sanitized === this.text && safeCursor === this.cursor) return;
     this.pushUndo(now, false);
-    this.text = nextText;
+    this.text = sanitized;
     this.cursor = safeCursor;
     this.historyIdx = -1;
   }
 
   clear(): void {
+    this.killRing.clearYankState();
     this.text = '';
     this.cursor = 0;
     this.pasteBlocks.clear();
@@ -223,8 +231,9 @@ export class ComposerBuffer {
 
   insert(chars: string, now = Date.now()): void {
     if (!chars) return;
+    const normalized = stripAllAnsi(chars.replace(/\r\n?/g, '\n'));
+    if (!normalized) return;
     this.killRing.clearYankState();
-    const normalized = chars.replace(/\r\n?/g, '\n');
     this.pushUndo(now, normalized.length === 1 && normalized !== '\n');
     this.text = this.text.slice(0, this.cursor) + normalized + this.text.slice(this.cursor);
     this.cursor += normalized.length;
@@ -310,8 +319,9 @@ export class ComposerBuffer {
    * collapsed into a compact `[Pasted N lines #k]` token that expands cleanly on submit.
    */
   insertPaste(rawContent: string, now = Date.now()): void {
-    const normalized = rawContent.replace(/\r\n?/g, '\n');
+    const normalized = stripAllAnsi(rawContent.replace(/\r\n?/g, '\n'));
     if (!normalized) return;
+    this.killRing.clearYankState();
     const lineCount = normalized.split('\n').length;
     if (lineCount >= 4 || normalized.length >= 400) {
       const id = this.nextPasteId++;
@@ -334,6 +344,7 @@ export class ComposerBuffer {
   }
 
   backspace(now = Date.now()): void {
+    this.killRing.clearYankState();
     if (this.cursor <= 0) return;
     // If cursor sits right after a collapsed paste token, delete the whole token atomically
     // and retain pasteBlocks entry so Ctrl+Z restores full expandable content.
@@ -352,7 +363,17 @@ export class ComposerBuffer {
   }
 
   deleteForward(now = Date.now()): void {
+    this.killRing.clearYankState();
     if (this.cursor >= this.text.length) return;
+    // If cursor sits right before a collapsed paste token, delete the whole token atomically
+    // and retain pasteBlocks entry so Ctrl+Z restores full expandable content.
+    for (const token of this.pasteBlocks.keys()) {
+      if (this.text.startsWith(token, this.cursor)) {
+        this.pushUndo(now, false);
+        this.text = this.text.slice(0, this.cursor) + this.text.slice(this.cursor + token.length);
+        return;
+      }
+    }
     this.pushUndo(now, true);
     const next = nextCodePointIndex(this.text, this.cursor);
     this.text = this.text.slice(0, this.cursor) + this.text.slice(next);
@@ -363,39 +384,62 @@ export class ComposerBuffer {
   }
 
   moveLeft(): void {
+    this.killRing.clearYankState();
     this.cursor = prevCodePointIndex(this.text, this.cursor);
   }
 
   moveRight(): void {
+    this.killRing.clearYankState();
     this.cursor = nextCodePointIndex(this.text, this.cursor);
   }
 
   moveWordLeft(): void {
+    this.killRing.clearYankState();
     let idx = this.cursor;
-    while (idx > 0 && /\s/.test(this.text[idx - 1]!)) idx = prevCodePointIndex(this.text, idx);
-    while (idx > 0 && !/\s/.test(this.text[idx - 1]!)) idx = prevCodePointIndex(this.text, idx);
+    while (idx > 0) {
+      const prev = prevCodePointIndex(this.text, idx);
+      if (!/\s/.test(this.text.slice(prev, idx))) break;
+      idx = prev;
+    }
+    while (idx > 0) {
+      const prev = prevCodePointIndex(this.text, idx);
+      if (/\s/.test(this.text.slice(prev, idx))) break;
+      idx = prev;
+    }
     this.cursor = idx;
   }
 
   moveWordRight(): void {
+    this.killRing.clearYankState();
     let idx = this.cursor;
-    while (idx < this.text.length && /\s/.test(this.text[idx]!)) idx = nextCodePointIndex(this.text, idx);
-    while (idx < this.text.length && !/\s/.test(this.text[idx]!)) idx = nextCodePointIndex(this.text, idx);
+    while (idx < this.text.length) {
+      const next = nextCodePointIndex(this.text, idx);
+      if (!/\s/.test(this.text.slice(idx, next))) break;
+      idx = next;
+    }
+    while (idx < this.text.length) {
+      const next = nextCodePointIndex(this.text, idx);
+      if (/\s/.test(this.text.slice(idx, next))) break;
+      idx = next;
+    }
     this.cursor = idx;
   }
 
   moveLineStart(): void {
+    this.killRing.clearYankState();
     const nl = this.prevNewlineBefore(this.cursor);
     this.cursor = nl + 1;
   }
 
   moveLineEnd(): void {
+    this.killRing.clearYankState();
     const nl = this.text.indexOf('\n', this.cursor);
     this.cursor = nl === -1 ? this.text.length : nl;
   }
 
   /** Move cursor up a line, or step back in prompt history if already on the first line. */
   moveUpOrHistory(): void {
+    this.killRing.clearYankState();
     const prevNl = this.prevNewlineBefore(this.cursor);
     if (prevNl === -1) {
       this.historyPrev();
@@ -409,6 +453,7 @@ export class ComposerBuffer {
 
   /** Move cursor down a line, or step forward in prompt history if already on the last line. */
   moveDownOrHistory(): void {
+    this.killRing.clearYankState();
     const nextNl = this.text.indexOf('\n', this.cursor);
     if (nextNl === -1) {
       this.historyNext();
@@ -422,6 +467,7 @@ export class ComposerBuffer {
   }
 
   historyPrev(): void {
+    this.killRing.clearYankState();
     if (this.history.length === 0) return;
     if (this.historyIdx === -1) {
       this.historyDraft = this.text;
@@ -431,12 +477,14 @@ export class ComposerBuffer {
     }
     const entry = this.history[this.historyIdx];
     if (entry !== undefined) {
-      this.text = entry;
-      this.cursor = entry.length;
+      const sanitized = stripAllAnsi(entry.replace(/\r\n?/g, '\n'));
+      this.text = sanitized;
+      this.cursor = sanitized.length;
     }
   }
 
   historyNext(): void {
+    this.killRing.clearYankState();
     if (this.historyIdx === -1) return;
     if (this.historyIdx === 0) {
       this.historyIdx = -1;
@@ -447,12 +495,14 @@ export class ComposerBuffer {
     this.historyIdx -= 1;
     const entry = this.history[this.historyIdx];
     if (entry !== undefined) {
-      this.text = entry;
-      this.cursor = entry.length;
+      const sanitized = stripAllAnsi(entry.replace(/\r\n?/g, '\n'));
+      this.text = sanitized;
+      this.cursor = sanitized.length;
     }
   }
 
   undo(): boolean {
+    this.killRing.clearYankState();
     const prev = this.undoStack.pop();
     if (!prev) return false;
     this.redoStack.push({ text: this.text, cursor: this.cursor, at: Date.now() });
@@ -462,6 +512,7 @@ export class ComposerBuffer {
   }
 
   redo(): boolean {
+    this.killRing.clearYankState();
     const next = this.redoStack.pop();
     if (!next) return false;
     this.undoStack.push({ text: this.text, cursor: this.cursor, at: Date.now() });
@@ -486,11 +537,11 @@ export class ComposerBuffer {
       for (let wi = 0; wi < wrapped.length; wi += 1) {
         const seg = wrapped[wi]!;
         const segStart = offset + seg.start;
-        const segEnd = segStart + seg.text.length;
+        const segEnd = offset + seg.end;
         const isLastSeg = wi === wrapped.length - 1;
         if (!found && this.cursor >= segStart && (this.cursor < segEnd || (isLastSeg && this.cursor <= segEnd))) {
           cursorRow = outLines.length;
-          cursorCol = Math.min(width, getDisplayWidth(seg.text.slice(0, this.cursor - segStart)));
+          cursorCol = Math.min(width, getDisplayWidth(logical.slice(seg.start, this.cursor - offset)));
           found = true;
         }
         outLines.push(seg.text);
@@ -506,6 +557,58 @@ export class ComposerBuffer {
   }
 }
 
+/** Parse `$VISUAL`/`$EDITOR` honoring single/double quotes and backslash escapes (never `sh -c`). */
+export function parseEditorCommand(rawEditor: string): string[] {
+  const argv: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < rawEditor.length; i += 1) {
+    const ch = rawEditor[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < rawEditor.length && (rawEditor[i + 1] === '"' || rawEditor[i + 1] === '\\')) {
+        cur += rawEditor[i + 1]!;
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < rawEditor.length) {
+      cur += rawEditor[i + 1]!;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken || cur.length > 0) {
+        argv.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken || cur.length > 0) {
+    argv.push(cur);
+  }
+  return argv;
+}
+
 /**
  * Open the user's `$VISUAL` or `$EDITOR` on a mode-0600 temporary file to edit long prompts.
  * Uses argv-only execution via `@goodvibes/sandbox` (never `sh -c`).
@@ -515,7 +618,7 @@ export function openExternalEditor(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): { readonly ok: boolean; readonly text: string; readonly error?: string | undefined } {
   const rawEditor = (env['VISUAL'] || env['EDITOR'] || 'vi').trim();
-  const argv = rawEditor.split(/\s+/).filter(Boolean);
+  const argv = parseEditorCommand(rawEditor);
   if (argv.length === 0 || !argv[0]) {
     return { ok: false, text: initialText, error: 'No $VISUAL or $EDITOR configured' };
   }

@@ -1,4 +1,5 @@
 import type { ReasoningEffort } from '@goodvibes/contracts';
+import { computeUsageCostUsd, resolveModelPricing } from './catalog.ts';
 
 export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
 
@@ -44,9 +45,9 @@ export const BUILTIN_PROVIDERS: readonly BuiltinProviderSpec[] = [
   { id: 'lm-studio', displayName: 'LM Studio (Local)', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:1234/v1', baseUrlEnv: 'LM_STUDIO_BASE_URL', apiKeyEnv: 'LM_STUDIO_API_KEY', defaultModels: ['lm-studio/local-model'], localOnly: true },
   { id: 'llama-cpp', displayName: 'llama.cpp Server (Local)', protocol: 'openai', defaultBaseUrl: 'http://127.0.0.1:8080/v1', baseUrlEnv: 'LLAMA_CPP_BASE_URL', apiKeyEnv: 'LLAMA_CPP_API_KEY', defaultModels: ['llama-cpp/local-model'], localOnly: true },
   { id: 'github-copilot', displayName: 'GitHub Copilot', protocol: 'openai', defaultBaseUrl: 'https://api.githubcopilot.com', baseUrlEnv: 'GITHUB_COPILOT_BASE_URL', apiKeyEnv: 'GITHUB_COPILOT_TOKEN', altApiKeyEnv: 'COPILOT_GITHUB_TOKEN', defaultModels: ['github-copilot/gpt-4.1', 'github-copilot/claude-sonnet-4'] },
-  { id: 'amazon-bedrock', displayName: 'Amazon Bedrock (OpenAI Compat)', protocol: 'openai', defaultBaseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1', baseUrlEnv: 'BEDROCK_BASE_URL', apiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', defaultModels: ['amazon-bedrock/anthropic.claude-sonnet-4'] },
-  { id: 'amazon-bedrock-mantle', displayName: 'Amazon Bedrock Mantle', protocol: 'openai', defaultBaseUrl: 'https://bedrock-mantle.us-east-1.api.aws/v1', baseUrlEnv: 'BEDROCK_MANTLE_BASE_URL', apiKeyEnv: 'BEDROCK_MANTLE_API_KEY', defaultModels: ['amazon-bedrock-mantle/claude-sonnet-4'] },
-  { id: 'anthropic-vertex', displayName: 'Anthropic on Google Vertex', protocol: 'anthropic', defaultBaseUrl: 'https://us-east5-aiplatform.googleapis.com', baseUrlEnv: 'ANTHROPIC_VERTEX_BASE_URL', apiKeyEnv: 'GOOGLE_VERTEX_ACCESS_TOKEN', defaultModels: ['anthropic-vertex/claude-sonnet-4'] },
+  { id: 'amazon-bedrock', displayName: 'Amazon Bedrock (Anthropic Messages)', protocol: 'anthropic', defaultBaseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com', baseUrlEnv: 'BEDROCK_BASE_URL', apiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', defaultModels: ['amazon-bedrock/anthropic.claude-sonnet-4'] },
+  { id: 'amazon-bedrock-mantle', displayName: 'Amazon Bedrock Mantle', protocol: 'openai', defaultBaseUrl: 'https://bedrock-mantle.us-east-1.api.aws/v1', baseUrlEnv: 'BEDROCK_MANTLE_BASE_URL', apiKeyEnv: 'BEDROCK_MANTLE_API_KEY', altApiKeyEnv: 'AWS_BEARER_TOKEN_BEDROCK', defaultModels: ['amazon-bedrock-mantle/claude-sonnet-4'] },
+  { id: 'anthropic-vertex', displayName: 'Anthropic on Google Vertex', protocol: 'anthropic', defaultBaseUrl: 'https://aiplatform.googleapis.com/v1', baseUrlEnv: 'ANTHROPIC_VERTEX_BASE_URL', apiKeyEnv: 'GOOGLE_VERTEX_ACCESS_TOKEN', defaultModels: ['anthropic-vertex/claude-sonnet-4'] },
   { id: 'deepseek', displayName: 'DeepSeek', protocol: 'openai', defaultBaseUrl: 'https://api.deepseek.com/v1', baseUrlEnv: 'DEEPSEEK_BASE_URL', apiKeyEnv: 'DEEPSEEK_API_KEY', defaultModels: ['deepseek/deepseek-reasoner', 'deepseek/deepseek-chat'] },
   { id: 'groq', displayName: 'Groq', protocol: 'openai', defaultBaseUrl: 'https://api.groq.com/openai/v1', baseUrlEnv: 'GROQ_BASE_URL', apiKeyEnv: 'GROQ_API_KEY', defaultModels: ['groq/llama-3.3-70b-versatile'] },
   { id: 'cerebras', displayName: 'Cerebras', protocol: 'openai', defaultBaseUrl: 'https://api.cerebras.ai/v1', baseUrlEnv: 'CEREBRAS_BASE_URL', apiKeyEnv: 'CEREBRAS_API_KEY', defaultModels: ['cerebras/qwen-3-coder-480b'] },
@@ -95,31 +96,28 @@ if (_googleSpec) _providerEntries.push(['gemini', _googleSpec]);
 
 export const BUILTIN_PROVIDER_MAP: ReadonlyMap<string, BuiltinProviderSpec> = new Map(_providerEntries);
 
-const PRICING_TABLE: ReadonlyArray<{ readonly match: RegExp; readonly pricing: ModelPricing }> = [
-  { match: /claude-opus-4/i, pricing: { inputPerMillionUsd: 15, outputPerMillionUsd: 75, contextWindow: 200_000, maxOutputTokens: 16_384 } },
-  { match: /claude-sonnet-4/i, pricing: { inputPerMillionUsd: 3, outputPerMillionUsd: 15, contextWindow: 200_000, maxOutputTokens: 16_384 } },
-  { match: /claude-haiku-4|claude-3-5-haiku/i, pricing: { inputPerMillionUsd: 0.8, outputPerMillionUsd: 4, contextWindow: 200_000, maxOutputTokens: 8_192 } },
-  { match: /gpt-5/i, pricing: { inputPerMillionUsd: 2.5, outputPerMillionUsd: 10, contextWindow: 256_000, maxOutputTokens: 16_384 } },
-  { match: /gpt-4\.1|gpt-4o/i, pricing: { inputPerMillionUsd: 2, outputPerMillionUsd: 8, contextWindow: 128_000, maxOutputTokens: 16_384 } },
-  { match: /o3|o4-mini/i, pricing: { inputPerMillionUsd: 1.1, outputPerMillionUsd: 4.4, contextWindow: 200_000, maxOutputTokens: 16_384 } },
-  { match: /gemini-2\.5-pro/i, pricing: { inputPerMillionUsd: 1.25, outputPerMillionUsd: 10, contextWindow: 1_000_000, maxOutputTokens: 16_384 } },
-  { match: /gemini-2\.5-flash/i, pricing: { inputPerMillionUsd: 0.15, outputPerMillionUsd: 0.6, contextWindow: 1_000_000, maxOutputTokens: 8_192 } },
-  { match: /deepseek/i, pricing: { inputPerMillionUsd: 0.27, outputPerMillionUsd: 1.1, contextWindow: 128_000, maxOutputTokens: 8_192 } },
-];
-
-export function getModelPricing(model: string): ModelPricing {
-  for (const entry of PRICING_TABLE) {
-    if (entry.match.test(model)) return entry.pricing;
-  }
-  return { inputPerMillionUsd: 1, outputPerMillionUsd: 4, contextWindow: 128_000, maxOutputTokens: 8_192 };
+export function getModelPricing(model: string): ModelPricing | undefined {
+  const resolved = resolveModelPricing(model);
+  if (resolved.status !== 'priced') return undefined;
+  return {
+    inputPerMillionUsd: resolved.rates.inputPerMTok,
+    outputPerMillionUsd: resolved.rates.outputPerMTok,
+    contextWindow: resolved.rates.contextWindow,
+    maxOutputTokens: resolved.rates.maxOutputTokens,
+  };
 }
 
-export function estimateCostUsd(model: string, inputTokens: number, outputTokens: number, cacheReadTokens = 0): number {
-  const p = getModelPricing(model);
-  const billableInput = Math.max(0, inputTokens - cacheReadTokens);
-  const raw =
-    (billableInput / 1_000_000) * p.inputPerMillionUsd
-    + (cacheReadTokens / 1_000_000) * (p.inputPerMillionUsd * 0.1)
-    + (outputTokens / 1_000_000) * p.outputPerMillionUsd;
-  return Math.round(raw * 1_000_000) / 1_000_000;
+export function estimateCostUsd(
+  model: string,
+  inputTokens: number,
+  outputTokens: number,
+  cacheReadTokens = 0,
+): number | undefined {
+  const freshInput = Math.max(0, inputTokens - cacheReadTokens);
+  const cost = computeUsageCostUsd(model, {
+    inputTokens: freshInput,
+    outputTokens,
+    cacheReadTokens,
+  });
+  return cost === null ? undefined : cost;
 }

@@ -1,10 +1,21 @@
-import type { ApprovalRecord, FleetNodeRecord, PermissionMode, QueuedMessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
+import {
+  AUTONOMY_LEVEL_SPECS,
+  permissionModeToAutonomyLevel,
+  type ApprovalRecord,
+  type AutonomyLevel,
+  type FleetNodeRecord,
+  type PermissionMode,
+  type QueuedMessageRecord,
+  type ToolActivitySummary,
+} from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { renderInlineImage, type InlineImagePayload } from './inline-images.ts';
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+import { renderInlineImage, sanitizeImageAlt, type InlineImagePayload } from './inline-images.ts';
 import { renderMermaidBlock } from './mermaid.ts';
 import { type Line } from './cell-grid.ts';
 import { SyntaxHighlighter, syntaxRoleStyle, type RoleLine } from './syntax-highlighter.ts';
 import { ansiBold, ansiDim, ansiItalic, ansiWrap, isLightTuiTheme, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
+import { getDisplayWidth, truncateDisplay } from './width.ts';
 
 function lineCellsToAnsi(line: Line, colorOn: boolean): string {
   let out = '';
@@ -40,6 +51,10 @@ const DEFAULT_SYNTAX_HIGHLIGHTER = new SyntaxHighlighter();
 
 function hexToFgAnsi(hex: string, italic = false): string {
   const clean = hex.startsWith('#') ? hex.slice(1) : hex;
+  if (/^\d{1,3}$/.test(clean)) {
+    const idx = Math.max(0, Math.min(255, Number.parseInt(clean, 10)));
+    return `${italic ? '\x1b[3m' : ''}\x1b[38;5;${idx}m`;
+  }
   if (clean.length !== 6) return '';
   const r = Number.parseInt(clean.slice(0, 2), 16);
   const g = Number.parseInt(clean.slice(2, 4), 16);
@@ -49,14 +64,15 @@ function hexToFgAnsi(hex: string, italic = false): string {
 }
 
 function roleLineToAnsi(line: RoleLine, theme: TuiThemePalette): string {
-  if (!theme.accent) return line.map((t) => t.text).join('');
+  if (!theme.accent) return line.map((t) => stripAllAnsi(t.text)).join('');
   const light = isLightTuiTheme(theme);
   return line
     .map((tok) => {
-      if (!tok.text) return '';
+      const safeText = stripAllAnsi(tok.text);
+      if (!safeText) return '';
       const style = syntaxRoleStyle(tok.role, light);
       const code = hexToFgAnsi(style.fg, Boolean(style.italic));
-      return code ? `${code}${tok.text}\x1b[0m` : tok.text;
+      return code ? `${code}${safeText}\x1b[0m` : safeText;
     })
     .join('');
 }
@@ -67,6 +83,7 @@ export interface TuiStatusBarInfo {
   readonly driverId: string;
   readonly model?: string | undefined;
   readonly permissionMode: PermissionMode;
+  readonly autonomyLevel?: AutonomyLevel | undefined;
   readonly themeId: string;
   readonly gitBranch?: string | undefined;
   readonly activeFleetCount: number;
@@ -84,11 +101,19 @@ export function getTerminalWidth(explicitColumns?: number): number {
 export function renderStatusBar(info: TuiStatusBarInfo, theme: TuiThemePalette = resolveTuiTheme(info.themeId)): string {
   const colorOn = Boolean(theme.accent);
   const width = getTerminalWidth(info.columns);
+  const effectiveAutonomy = info.autonomyLevel ?? permissionModeToAutonomyLevel(info.permissionMode);
+  const autonomySpec = AUTONOMY_LEVEL_SPECS.find((s) => s.level === effectiveAutonomy);
+  const autonomyLabel = autonomySpec?.label ?? effectiveAutonomy;
+  const autonomyColor = effectiveAutonomy === 'yolo' ? theme.danger : effectiveAutonomy === 'high' || effectiveAutonomy === 'max' ? theme.warning : theme.accent;
+  const safeDriver = sanitizeDisplayText(info.driverId);
+  const safeModel = info.model ? sanitizeDisplayText(info.model) : '';
+  const safeBranch = info.gitBranch ? sanitizeDisplayText(info.gitBranch) : '';
   const parts = [
     ansiWrap(theme.accent, '◆ GoodVibes v4'),
-    ansiBold(`${info.driverId}${info.model ? `:${info.model}` : ''}`, colorOn),
-    `mode:${ansiWrap(theme.warning, info.permissionMode)}`,
-    ...(info.gitBranch ? [`git:${ansiWrap(theme.success, info.gitBranch)}`] : []),
+    ansiBold(`${safeDriver}${safeModel ? `:${safeModel}` : ''}`, colorOn),
+    `autonomy:${ansiWrap(autonomyColor, sanitizeDisplayText(autonomyLabel))}`,
+    `mode:${ansiWrap(theme.warning, sanitizeDisplayText(info.permissionMode))}`,
+    ...(safeBranch ? [`git:${ansiWrap(theme.success, safeBranch)}`] : []),
     ...(info.activeFleetCount > 0 ? [`fleet:${ansiWrap(theme.accent, String(info.activeFleetCount))}`] : []),
     ...(info.pendingApprovals > 0 ? [`approvals:${ansiWrap(theme.danger, String(info.pendingApprovals))}`] : []),
     ...(info.queuedCount > 0 ? [`queued:${ansiWrap(theme.accent, String(info.queuedCount))}`] : []),
@@ -109,9 +134,10 @@ export function renderToolCard(tool: ToolActivitySummary, theme: TuiThemePalette
         ? ansiWrap(theme.success, '✓')
         : ansiWrap(theme.danger, '✗');
   const duration = tool.finishedAt ? ansiWrap(theme.muted, ` (${Math.max(0, tool.finishedAt - tool.startedAt)}ms)`) : '';
-  const detail = tool.detail ? `\n    ${ansiWrap(theme.muted, redactLocalText(tool.detail).slice(0, 180))}` : '';
-  const error = tool.error ? `\n    ${ansiWrap(theme.danger, redactLocalText(tool.error).slice(0, 180))}` : '';
-  return `  ${glyph} ${ansiWrap(theme.code, tool.label)}${duration}${detail}${error}\n`;
+  const safeLabel = sanitizeDisplayText(tool.label);
+  const detail = tool.detail ? `\n    ${ansiWrap(theme.muted, sanitizeDisplayText(redactLocalText(tool.detail)).slice(0, 180))}` : '';
+  const error = tool.error ? `\n    ${ansiWrap(theme.danger, sanitizeDisplayText(redactLocalText(tool.error)).slice(0, 180))}` : '';
+  return `  ${glyph} ${ansiWrap(theme.code, safeLabel)}${duration}${detail}${error}\n`;
 }
 
 /** Render an inline terminal approval prompt with single-key shortcuts (`y`/`a`/`w`/`n`). */
@@ -120,16 +146,18 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const title = '─ Approval Required ';
   const border = ansiWrap(theme.warning, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`);
   const footer = ansiWrap(theme.warning, `└${'─'.repeat(Math.max(4, width - 2))}┘`);
-  const summary = redactLocalText(approval.summary);
-  const detail = approval.detail ? `│ ${ansiWrap(theme.muted, redactLocalText(approval.detail).slice(0, Math.max(40, width - 6)))}\n` : '';
+  const summary = sanitizeDisplayText(redactLocalText(approval.summary));
+  const safeToolName = sanitizeDisplayText(approval.toolName);
+  const safeRiskClass = sanitizeDisplayText(approval.riskClass);
+  const detail = approval.detail ? `│ ${ansiWrap(theme.muted, sanitizeDisplayText(redactLocalText(approval.detail)).slice(0, Math.max(40, width - 6)))}\n` : '';
   const keys = `│ [${ansiWrap(theme.success, 'y')}] once  [${ansiWrap(theme.accent, 'a')}] session  [${ansiWrap(theme.accent, 'w')}] workspace  [${ansiWrap(theme.danger, 'n')}] deny  (instant keypress)`;
-  return `\n${border}\n│ ${ansiWrap(theme.warning, approval.toolName)} (${approval.riskClass}) — ${summary}\n${detail}${keys}\n${footer}\n`;
+  return `\n${border}\n│ ${ansiWrap(theme.warning, safeToolName)} (${safeRiskClass}) — ${summary}\n${detail}${keys}\n${footer}\n`;
 }
 
 /** Render live queued follow-up messages visibly below the stream. */
 export function renderQueuedTray(items: readonly QueuedMessageRecord[], theme: TuiThemePalette = resolveTuiTheme()): string {
   if (items.length === 0) return '';
-  const lines = items.map((q, idx) => `  ${ansiWrap(theme.accent, `#${idx + 1}`)} ${q.content.slice(0, 100)}`);
+  const lines = items.map((q, idx) => `  ${ansiWrap(theme.accent, `#${idx + 1}`)} ${sanitizeDisplayText(q.content).slice(0, 100)}`);
   return `\n${ansiWrap(theme.accent, `▸ Queued Follow-Ups (${items.length})`)}\n${lines.join('\n')}\n`;
 }
 
@@ -142,17 +170,18 @@ const CODE_KEYWORDS = new Set([
 
 /** Lightweight ANSI syntax highlighter for fenced code lines (TS/JS/Rust/Python/Bash/JSON). */
 function highlightCodeLine(raw: string, lang: string, theme: TuiThemePalette): string {
-  if (!theme.accent) return raw;
-  const trimmed = raw.trimStart();
+  const safeRaw = stripAllAnsi(raw);
+  if (!theme.accent) return safeRaw;
+  const trimmed = safeRaw.trimStart();
   if (trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('-- ')) {
-    return ansiWrap(theme.muted, raw);
+    return ansiWrap(theme.muted, safeRaw);
   }
   const tokenRe = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
   let result = '';
   let last = 0;
   let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(raw)) !== null) {
-    if (m.index > last) result += ansiWrap(theme.code, raw.slice(last, m.index));
+  while ((m = tokenRe.exec(safeRaw)) !== null) {
+    if (m.index > last) result += ansiWrap(theme.code, safeRaw.slice(last, m.index));
     const tok = m[0];
     if (tok.startsWith('"') || tok.startsWith('\'') || tok.startsWith('`')) {
       result += ansiWrap(theme.success, tok);
@@ -165,8 +194,8 @@ function highlightCodeLine(raw: string, lang: string, theme: TuiThemePalette): s
     }
     last = m.index + tok.length;
   }
-  if (last < raw.length) result += ansiWrap(theme.code, raw.slice(last));
-  return result || ansiWrap(theme.code, raw);
+  if (last < safeRaw.length) result += ansiWrap(theme.code, safeRaw.slice(last));
+  return result || ansiWrap(theme.code, safeRaw);
 }
 
 function isTableRow(line: string): boolean {
@@ -180,7 +209,7 @@ function isTableSeparator(line: string): boolean {
 }
 
 function splitTableCells(line: string): string[] {
-  return line.trim().slice(1, -1).split('|').map((c) => c.trim());
+  return line.trim().slice(1, -1).split('|').map((c) => sanitizeDisplayText(c));
 }
 
 function renderMarkdownTable(rows: readonly string[], theme: TuiThemePalette): string[] {
@@ -188,7 +217,7 @@ function renderMarkdownTable(rows: readonly string[], theme: TuiThemePalette): s
   if (parsed.length === 0) return [];
   const colCount = Math.max(...parsed.map((r) => r.length));
   const widths = Array.from({ length: colCount }, (_, ci) =>
-    Math.min(36, Math.max(3, ...parsed.map((r) => (r[ci] ?? '').length))),
+    Math.min(36, Math.max(3, ...parsed.map((r) => getDisplayWidth(r[ci] ?? '')))),
   );
   const top = ansiWrap(theme.border, `┌${widths.map((w) => '─'.repeat(w + 2)).join('┬')}┐`);
   const sep = ansiWrap(theme.border, `├${widths.map((w) => '─'.repeat(w + 2)).join('┼')}┤`);
@@ -197,7 +226,10 @@ function renderMarkdownTable(rows: readonly string[], theme: TuiThemePalette): s
   const out = [top];
   parsed.forEach((cells, rowIdx) => {
     const rendered = widths.map((w, ci) => {
-      const cell = (cells[ci] ?? '').slice(0, w).padEnd(w);
+      const rawCell = cells[ci] ?? '';
+      const clipped = getDisplayWidth(rawCell) > w ? truncateDisplay(rawCell, w) : rawCell;
+      const pad = ' '.repeat(Math.max(0, w - getDisplayWidth(clipped)));
+      const cell = `${clipped}${pad}`;
       return rowIdx === 0 ? ` ${ansiBold(cell, colorOn)} ` : ` ${cell} `;
     });
     out.push(`${ansiWrap(theme.border, '│')}${rendered.join(ansiWrap(theme.border, '│'))}${ansiWrap(theme.border, '│')}`);
@@ -208,11 +240,12 @@ function renderMarkdownTable(rows: readonly string[], theme: TuiThemePalette): s
 }
 
 function formatMarkdownProseLine(raw: string, theme: TuiThemePalette, width: number): string {
+  const safeRaw = stripAllAnsi(raw);
   const colorOn = Boolean(theme.accent);
-  const headingMatch = /^(#{1,6})\s+(.*)$/.exec(raw);
+  const headingMatch = /^(#{1,6})\s+(.*)$/.exec(safeRaw);
   if (headingMatch) return ansiWrap(theme.heading, headingMatch[2]!);
-  if (/^[-*_]{3,}\s*$/.test(raw)) return ansiWrap(theme.border, '─'.repeat(Math.min(width, 72)));
-  let line = raw;
+  if (/^[-*_]{3,}\s*$/.test(safeRaw)) return ansiWrap(theme.border, '─'.repeat(Math.min(width, 72)));
+  let line = safeRaw;
   if (line.startsWith('> ')) {
     line = `${ansiWrap(theme.accent, '▎')} ${ansiDim(line.slice(2), colorOn)}`;
   } else if (/^\s*[-*]\s+/.test(line)) {
@@ -280,7 +313,7 @@ export function renderMarkdownAnsi(
       flushTable();
       if (!inCodeFence) {
         inCodeFence = true;
-        codeLang = (fenceMatch[1]?.trim().toLowerCase() || 'code').split(/\s+/)[0]!;
+        codeLang = sanitizeDisplayText(fenceMatch[1] ?? '').toLowerCase().split(/\s+/)[0] || 'code';
         codeBuf = [];
       } else {
         inCodeFence = false;
@@ -297,9 +330,9 @@ export function renderMarkdownAnsi(
       continue;
     }
     flushTable();
-    const imgMatch = DATA_IMAGE_RE.exec(raw.trim());
+    const imgMatch = DATA_IMAGE_RE.exec(sanitizeDisplayText(raw).trim());
     if (imgMatch) {
-      const alt = imgMatch[1] || 'image';
+      const alt = sanitizeImageAlt(imgMatch[1]);
       const payload: InlineImagePayload = { base64: imgMatch[3]!, mediaType: imgMatch[2]!, alt };
       if (!options?.accessible && options?.onInlineImage) {
         options.onInlineImage(payload);
@@ -354,7 +387,7 @@ export class StreamingMarkdownRenderer {
       const prefix = this.flushTable(theme, width);
       if (!this.inCodeFence) {
         this.inCodeFence = true;
-        this.codeLang = (fenceMatch[1]?.trim().toLowerCase() || 'code').split(/\s+/)[0]!;
+        this.codeLang = sanitizeDisplayText(fenceMatch[1] ?? '').toLowerCase().split(/\s+/)[0] || 'code';
         this.codeBuf = [];
         if (this.codeLang === 'mermaid') {
           this.mermaidBuf = [];
@@ -398,9 +431,9 @@ export class StreamingMarkdownRenderer {
       return '';
     }
     const prefix = this.flushTable(theme, width);
-    const imgMatch = DATA_IMAGE_RE.exec(raw.trim());
+    const imgMatch = DATA_IMAGE_RE.exec(sanitizeDisplayText(raw).trim());
     if (imgMatch) {
-      const alt = imgMatch[1] || 'image';
+      const alt = sanitizeImageAlt(imgMatch[1]);
       const payload: InlineImagePayload = { base64: imgMatch[3]!, mediaType: imgMatch[2]!, alt };
       if (!this.options?.accessible && this.options?.onInlineImage) {
         this.options.onInlineImage(payload);
@@ -472,7 +505,7 @@ export class StreamingMarkdownRenderer {
         const colorOn = Boolean(theme.accent);
         const body = rendered
           ? rendered.map((l) => `${ansiWrap(theme.border, '│')} ${lineCellsToAnsi(l, colorOn)}`).join('\n')
-          : lines.map((l) => `${ansiWrap(theme.border, '│')} ${l}`).join('\n');
+          : lines.map((l) => `${ansiWrap(theme.border, '│')} ${highlightCodeLine(l, 'mermaid', theme)}`).join('\n');
         output += `${ansiWrap(theme.border, `┌─ mermaid ${'─'.repeat(Math.max(4, width - 12))}`)}\n${body}\n${ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)}\n`;
       } else {
         output += `${ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)}\n`;
@@ -499,10 +532,10 @@ export function renderAgentCockpitPane(
   const header = `${ansiWrap(theme.accent, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`)}\n`;
   const body = nodes.length === 0
     ? '│ No active subagents or external harnesses running.\n'
-    : nodes.map((n) => `│ ${n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○')} ${n.label} [${n.status}] (${n.driverId ?? n.kind})`).join('\n') + '\n';
+    : nodes.map((n) => `│ ${n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○')} ${sanitizeDisplayText(n.label)} [${sanitizeDisplayText(n.status)}] (${sanitizeDisplayText(n.driverId ?? n.kind)})`).join('\n') + '\n';
   const approvals = extras?.approvals ?? [];
   const appBlock = approvals.length > 0
-    ? `│ ${ansiWrap(theme.warning, `Pending Approvals (${approvals.length}):`)} ${approvals.map((a) => `${a.id}:${a.toolName}`).join(', ')}\n`
+    ? `│ ${ansiWrap(theme.warning, `Pending Approvals (${approvals.length}):`)} ${approvals.map((a) => `${sanitizeDisplayText(a.id)}:${sanitizeDisplayText(a.toolName)}`).join(', ')}\n`
     : '';
   const footer = `${ansiWrap(theme.accent, `└${'─'.repeat(Math.max(4, width - 2))}┘`)}\n`;
   return `${header}${body}${appBlock}${footer}`;

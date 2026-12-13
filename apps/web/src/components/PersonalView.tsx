@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -72,59 +72,74 @@ export function PersonalView(props: {
   const [haDomain, setHaDomain] = useState('light');
   const [haService, setHaService] = useState('toggle');
   const [haEntityId, setHaEntityId] = useState('');
+  const loadGenRef = useRef(0);
 
   const loadTab = async (): Promise<void> => {
     if (!client) return;
+    const targetTab = tab;
+    const reqGen = ++loadGenRef.current;
     setDisabledMod(null);
     try {
-      if (tab === 'mail') {
+      if (targetTab === 'mail') {
         const res = await client.call<{ messages: typeof emails }>('email.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setEmails(res.messages ?? []);
-      } else if (tab === 'calendar') {
+      } else if (targetTab === 'calendar') {
         const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
         const toIso = new Date(Date.now() + 365 * 86_400_000).toISOString();
         const res = await client.call<{ events: typeof events }>('calendar.range', { fromIso, toIso });
+        if (reqGen !== loadGenRef.current) return;
         setEvents(res.events ?? []);
-      } else if (tab === 'occasions') {
+      } else if (targetTab === 'occasions') {
         const res = await client.call<{ occasions: typeof occasions }>('occasions.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setOccasions(res.occasions ?? []);
-      } else if (tab === 'checkins') {
+      } else if (targetTab === 'checkins') {
         const res = await client.call<{ checkins: typeof checkins }>('checkins.list', {});
+        if (reqGen !== loadGenRef.current) return;
         setCheckins(res.checkins ?? []);
-      } else if (tab === 'payments') {
+      } else if (targetTab === 'payments') {
         const [profRes, addrRes, ruleRes] = await Promise.all([
           client.call<{ profiles: typeof cards }>('payments.listProfiles', {}),
           client.call<{ addresses: typeof addresses }>('payments.addresses.list', {}).catch(() => ({ addresses: [] })),
           client.call<{ rules: typeof standingRules }>('payments.standing.list', {}).catch(() => ({ rules: [] })),
         ]);
+        if (reqGen !== loadGenRef.current) return;
         setCards(profRes.profiles ?? []);
         setAddresses(addrRes.addresses ?? []);
         setStandingRules(ruleRes.rules ?? []);
         if (!ruleProfileId && profRes.profiles?.[0]) setRuleProfileId(profRes.profiles[0].id);
-      } else if (tab === 'profile') {
+      } else if (targetTab === 'profile') {
         const res = await client.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {});
+        if (reqGen !== loadGenRef.current) return;
         setOwnerName(res.profile?.displayName ?? '');
         setOwnerEmail(res.profile?.email ?? '');
         setOwnerTz(res.profile?.timezone ?? '');
-      } else if (tab === 'home') {
+      } else if (targetTab === 'home') {
         try {
           const res = await client.call<{ states: typeof haStates }>('ha.states', {});
+          if (reqGen !== loadGenRef.current) return;
           setHaStates(res.states ?? []);
         } catch (err) {
+          if (reqGen !== loadGenRef.current) return;
           if (isRpcNotFound(err)) throw err;
           // Home Assistant not configured yet (module IS enabled)
           setHaStates([]);
         }
       }
     } catch (err) {
-      if (isRpcNotFound(err)) setDisabledMod(PERSONAL_MODS[tab]);
+      if (reqGen !== loadGenRef.current) return;
+      if (isRpcNotFound(err)) setDisabledMod(PERSONAL_MODS[targetTab]);
       else onNotify(errMsg(err), 'error');
     }
   };
 
   useEffect(() => {
     if (state.connection === 'connected') void loadTab();
-  }, [tab, state.connection]);
+    return () => {
+      loadGenRef.current += 1;
+    };
+  }, [tab, state.connection, client]);
 
   const enableMod = async (modId: string): Promise<void> => {
     if (!client) return;
@@ -223,7 +238,7 @@ export function PersonalView(props: {
                           a.href = url;
                           a.download = 'goodvibes-calendar.ics';
                           a.click();
-                          URL.revokeObjectURL(url);
+                          setTimeout(() => URL.revokeObjectURL(url), 1000);
                           onNotify('Exported calendar ICS', 'success');
                         } catch (err) { onNotify(errMsg(err), 'error'); }
                       }}

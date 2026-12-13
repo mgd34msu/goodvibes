@@ -6,6 +6,112 @@ import {
   type ParsedPairingPayload,
 } from '../lib/pairing-qr.ts';
 
+export interface PairingQrSessionOptions {
+  readonly isSecureContext: boolean;
+  readonly getUserMedia?: ((constraints: MediaStreamConstraints) => Promise<MediaStream>) | undefined;
+  readonly getVideo: () => HTMLVideoElement | null;
+  readonly getCanvas: () => HTMLCanvasElement | null;
+  readonly onError: (msg: string | null) => void;
+  readonly onStatus: (msg: string) => void;
+  readonly onDetected: (payload: ParsedPairingPayload) => void;
+  readonly detectFrame?: (video: HTMLVideoElement, canvas: HTMLCanvasElement) => Promise<string | null>;
+}
+
+export function startPairingQrSession(opts: PairingQrSessionOptions): {
+  readonly done: Promise<void>;
+  readonly cleanup: () => void;
+} {
+  let active = true;
+  let stream: MediaStream | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const detectFrame = opts.detectFrame ?? detectQrFromVideoFrame;
+
+  const cleanup = (): void => {
+    active = false;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        try { track.stop(); } catch { /* ignore */ }
+      }
+      stream = null;
+    }
+    const video = opts.getVideo();
+    if (video) {
+      video.srcObject = null;
+    }
+  };
+
+  const start = async (): Promise<void> => {
+    opts.onError(null);
+    if (!opts.isSecureContext) {
+      opts.onError('Camera QR scanning requires HTTPS or localhost (secure context). Paste the pairing code instead.');
+      return;
+    }
+    if (!opts.getUserMedia) {
+      opts.onError('Camera API is unavailable in this browser.');
+      return;
+    }
+    try {
+      stream = await opts.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      if (!active) {
+        cleanup();
+        return;
+      }
+      const video = opts.getVideo();
+      if (!video) {
+        // Always stop camera tracks if video ref is unavailable to avoid leaving camera LED active
+        cleanup();
+        return;
+      }
+      video.srcObject = stream;
+      await video.play();
+      if (!active) {
+        cleanup();
+        return;
+      }
+      opts.onStatus('Point camera at the GoodVibes pairing QR code…');
+
+      const scanLoop = async (): Promise<void> => {
+        const currentVideo = opts.getVideo();
+        const currentCanvas = opts.getCanvas();
+        if (!active || !currentVideo || !currentCanvas) return;
+        try {
+          const raw = await detectFrame(currentVideo, currentCanvas);
+          if (raw && active) {
+            const parsed = parsePairingPayload(raw);
+            if (parsed) {
+              cleanup();
+              opts.onDetected(parsed);
+              return;
+            }
+            opts.onStatus('QR detected, but it is not a GoodVibes pairing code.');
+          }
+        } catch {
+          // Keep scanning on transient frame errors
+        }
+        if (active) {
+          timer = setTimeout(() => void scanLoop(), 220);
+        }
+      };
+      timer = setTimeout(() => void scanLoop(), 250);
+    } catch (err) {
+      const wasActive = active;
+      cleanup();
+      if (wasActive) {
+        opts.onError(err instanceof Error ? err.message : 'Unable to access camera');
+      }
+    }
+  };
+
+  return { done: start(), cleanup };
+}
+
 export function PairingQrScanner(props: {
   readonly open: boolean;
   readonly onClose: () => void;
@@ -19,79 +125,34 @@ export function PairingQrScanner(props: {
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState('Starting camera…');
 
+  // Escape key dismissal (capture phase so keypress does not bubble to App.tsx)
   useEffect(() => {
-    if (!open) return;
-    let active = true;
-    let stream: MediaStream | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-
-    const cleanup = (): void => {
-      active = false;
-      if (timer) clearTimeout(timer);
-      if (stream) {
-        for (const track of stream.getTracks()) {
-          try { track.stop(); } catch { /* ignore */ }
-        }
-        stream = null;
-      }
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
+    if (!open) return undefined;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
       }
     };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open, onClose]);
 
-    const start = async (): Promise<void> => {
-      setError(null);
-      if (typeof window !== 'undefined' && !window.isSecureContext) {
-        setError('Camera QR scanning requires HTTPS or localhost (secure context). Paste the pairing code instead.');
-        return;
-      }
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setError('Camera API is unavailable in this browser.');
-        return;
-      }
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' } },
-          audio: false,
-        });
-        if (!active) {
-          cleanup();
-          return;
-        }
-        const video = videoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        await video.play();
-        setStatus('Point camera at the GoodVibes pairing QR code…');
-
-        const scanLoop = async (): Promise<void> => {
-          if (!active || !videoRef.current || !canvasRef.current) return;
-          try {
-            const raw = await detectQrFromVideoFrame(videoRef.current, canvasRef.current);
-            if (raw && active) {
-              const parsed = parsePairingPayload(raw);
-              if (parsed) {
-                cleanup();
-                onDetectedRef.current(parsed);
-                return;
-              }
-              setStatus('QR detected, but it is not a GoodVibes pairing code.');
-            }
-          } catch {
-            // Keep scanning on transient frame errors
-          }
-          if (active) {
-            timer = setTimeout(() => void scanLoop(), 220);
-          }
-        };
-        timer = setTimeout(() => void scanLoop(), 250);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to access camera');
-      }
-    };
-
-    void start();
-    return cleanup;
+  useEffect(() => {
+    if (!open) return undefined;
+    const session = startPairingQrSession({
+      isSecureContext: typeof window === 'undefined' ? true : Boolean(window.isSecureContext),
+      getUserMedia: navigator.mediaDevices?.getUserMedia
+        ? (constraints) => navigator.mediaDevices.getUserMedia(constraints)
+        : undefined,
+      getVideo: () => videoRef.current,
+      getCanvas: () => canvasRef.current,
+      onError: setError,
+      onStatus: setStatus,
+      onDetected: (payload) => onDetectedRef.current(payload),
+    });
+    return session.cleanup;
   }, [open]);
 
   if (!open) return null;

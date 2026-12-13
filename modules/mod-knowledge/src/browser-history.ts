@@ -1,5 +1,16 @@
 import { Database } from 'bun:sqlite';
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readSync,
+  rmSync,
+  writeSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -69,18 +80,95 @@ function safariTimestampToUnixMs(cocoaSeconds: number): number {
   return Math.max(0, Math.floor((cocoaSeconds + 978_307_200) * 1000));
 }
 
+export const MAX_BROWSER_DB_BYTES = 128 * 1024 * 1024; // 128 MiB
+export const MAX_BOOKMARKS_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB
+const COPY_CHUNK_BYTES = 65_536;
+const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+const O_NONBLOCK_FLAG = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
+
+function readBoundedFileBytes(filePath: string, maxBytes: number): Buffer {
+  const fd = openSync(filePath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Refusing to read non-regular file: ${filePath}`);
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`File exceeds maximum allowed size (${maxBytes} bytes): ${filePath}`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const scratch = Buffer.allocUnsafe(Math.min(COPY_CHUNK_BYTES, Math.max(1, maxBytes + 1)));
+    while (true) {
+      const n = readSync(fd, scratch, 0, scratch.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new Error(`File grew past maximum allowed size (${maxBytes} bytes): ${filePath}`);
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function copyBoundedFile(srcPath: string, destPath: string, maxBytes: number): number {
+  const srcFd = openSync(srcPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+  let destFd: number | undefined;
+  try {
+    const st = fstatSync(srcFd);
+    if (!st.isFile()) {
+      throw new Error(`Refusing to copy non-regular file: ${srcPath}`);
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`Browser database exceeds maximum allowed size (${maxBytes} bytes): ${srcPath}`);
+    }
+    destFd = openSync(destPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC, 0o600);
+    const buf = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
+    let total = 0;
+    while (true) {
+      const n = readSync(srcFd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new Error(`Browser database grew past maximum allowed size (${maxBytes} bytes): ${srcPath}`);
+      }
+      let offset = 0;
+      while (offset < n) {
+        const written = writeSync(destFd, buf, offset, n - offset);
+        if (written <= 0) throw new Error(`Short write while copying ${srcPath}`);
+        offset += written;
+      }
+    }
+    return total;
+  } finally {
+    closeSync(srcFd);
+    if (destFd !== undefined) closeSync(destFd);
+  }
+}
+
 /**
  * Copy a potentially-locked SQLite database (+ optional `-wal` and `-shm` sidecars)
- * to a temp dir, run `reader`, and always delete the temp dir.
+ * to a temp dir with strict regular-file and size caps, run `reader`, and always delete the temp dir.
  */
-export function withLockedSqliteCopy<T>(dbPath: string, reader: (db: Database) => T): T {
+export function withLockedSqliteCopy<T>(
+  dbPath: string,
+  reader: (db: Database) => T,
+  maxBytes = MAX_BROWSER_DB_BYTES,
+): T {
   const dir = mkdtempSync(join(tmpdir(), 'gv-browser-db-'));
   const target = join(dir, 'copy.sqlite');
   try {
-    copyFileSync(dbPath, target);
+    const dbBytes = copyBoundedFile(dbPath, target, maxBytes);
+    let remaining = Math.max(0, maxBytes - dbBytes);
     for (const suffix of ['-wal', '-shm']) {
-      if (existsSync(`${dbPath}${suffix}`)) {
-        try { copyFileSync(`${dbPath}${suffix}`, `${target}${suffix}`); } catch { /* ignore */ }
+      if (remaining > 0 && existsSync(`${dbPath}${suffix}`)) {
+        try {
+          const copied = copyBoundedFile(`${dbPath}${suffix}`, `${target}${suffix}`, remaining);
+          remaining = Math.max(0, remaining - copied);
+        } catch { /* ignore oversized or missing sidecar */ }
       }
     }
     const db = new Database(target, { readonly: true });
@@ -165,61 +253,369 @@ export function discoverBrowserProfiles(homeDir = homedir(), platform: NodeJS.Pl
     scanFirefoxRoot(join(appSup, 'Firefox', 'Profiles'), 'Firefox', out);
     scanFirefoxRoot(join(appSup, 'zen', 'Profiles'), 'Zen', out);
     const safariDb = join(homeDir, 'Library', 'Safari', 'History.db');
-    if (existsSync(safariDb)) {
+    const safariBm = join(homeDir, 'Library', 'Safari', 'Bookmarks.plist');
+    if (existsSync(safariDb) || existsSync(safariBm)) {
       out.push({
         id: 'safari:default',
         browser: 'Safari',
         family: 'safari',
         profile: 'Default',
-        historyDbPath: safariDb,
+        ...(existsSync(safariDb) ? { historyDbPath: safariDb } : {}),
+        ...(existsSync(safariBm) ? { bookmarksPath: safariBm } : {}),
       });
     }
+  } else if (platform === 'win32') {
+    const localAppData = join(homeDir, 'AppData', 'Local');
+    const roamingAppData = join(homeDir, 'AppData', 'Roaming');
+    scanChromiumRoot(join(localAppData, 'Google', 'Chrome', 'User Data'), 'Chrome', out);
+    scanChromiumRoot(join(localAppData, 'Chromium', 'User Data'), 'Chromium', out);
+    scanChromiumRoot(join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'), 'Brave', out);
+    scanChromiumRoot(join(localAppData, 'Microsoft', 'Edge', 'User Data'), 'Edge', out);
+    scanChromiumRoot(join(localAppData, 'Vivaldi', 'User Data'), 'Vivaldi', out);
+    scanFirefoxRoot(join(roamingAppData, 'Mozilla', 'Firefox', 'Profiles'), 'Firefox', out);
+    scanFirefoxRoot(join(roamingAppData, 'zen', 'Profiles'), 'Zen', out);
+    scanFirefoxRoot(join(roamingAppData, 'LibreWolf', 'Profiles'), 'LibreWolf', out);
   }
   return out;
 }
 
-function readChromiumBookmarks(bookmarksPath: string, browser: string, limit: number): BrowserHistoryEntry[] {
+const MAX_BOOKMARK_WALK_ENTRIES = 20_000;
+
+function readChromiumBookmarks(
+  bookmarksPath: string,
+  browser: string,
+  limit: number,
+  sinceMs = 0,
+  maxBytes = MAX_BOOKMARKS_FILE_BYTES,
+): BrowserHistoryEntry[] {
   const entries: BrowserHistoryEntry[] = [];
   try {
-    const parsed = JSON.parse(readFileSync(bookmarksPath, 'utf8')) as {
+    const raw = readBoundedFileBytes(bookmarksPath, maxBytes).toString('utf8');
+    const parsed = JSON.parse(raw) as {
       roots?: Record<string, unknown>;
     };
-    const walk = (node: unknown): void => {
-      if (!node || typeof node !== 'object' || entries.length >= limit) return;
+    const walk = (node: unknown, depth: number): void => {
+      if (!node || typeof node !== 'object' || entries.length >= MAX_BOOKMARK_WALK_ENTRIES || depth > 32) return;
       const obj = node as Record<string, unknown>;
       if (obj['type'] === 'url' && typeof obj['url'] === 'string') {
         const clean = sanitizeHistoryUrl(obj['url']);
         if (clean) {
-          entries.push({
-            url: clean.url,
-            domain: clean.domain,
-            title: redactLocalText(typeof obj['name'] === 'string' && obj['name'].trim() ? obj['name'].trim() : clean.domain),
-            visitCount: 1,
-            lastVisitAt: typeof obj['date_added'] === 'string' ? chromeTimestampToUnixMs(Number(obj['date_added'])) : Date.now(),
-            source: 'bookmark',
-            browser,
-          });
+          const lastVisitAt = typeof obj['date_added'] === 'string'
+            ? chromeTimestampToUnixMs(Number(obj['date_added']))
+            : typeof obj['date_added'] === 'number'
+              ? chromeTimestampToUnixMs(obj['date_added'])
+              : 0;
+          if (!(sinceMs > 0 && (lastVisitAt === 0 || lastVisitAt < sinceMs))) {
+            entries.push({
+              url: clean.url,
+              domain: clean.domain,
+              title: redactLocalText(typeof obj['name'] === 'string' && obj['name'].trim() ? obj['name'].trim() : clean.domain),
+              visitCount: 1,
+              lastVisitAt,
+              source: 'bookmark',
+              browser,
+            });
+          }
         }
       }
       if (Array.isArray(obj['children'])) {
-        for (const child of obj['children']) walk(child);
+        for (const child of obj['children']) walk(child, depth + 1);
       }
     };
     if (parsed.roots) {
-      for (const root of Object.values(parsed.roots)) walk(root);
+      for (const root of Object.values(parsed.roots)) walk(root, 0);
     }
   } catch {
-    // ignore unreadable bookmarks JSON
+    // ignore unreadable or oversized bookmarks JSON
   }
-  return entries;
+  return entries.sort((a, b) => b.lastVisitAt - a.lastVisitAt).slice(0, limit);
+}
+
+const XML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+};
+
+function decodeXmlEntities(text: string): string {
+  return text.replace(/&(amp|lt|gt|quot|apos);/g, (match, entity: string) => XML_ENTITIES[entity] ?? match);
+}
+
+function parseXmlPlist(xml: string): unknown {
+  const tagRe = /<(\/?)(dict|array|key|string|integer|real|date|true|false)\s*(\/?)>/gi;
+  type Frame =
+    | { readonly kind: 'dict'; readonly obj: Record<string, unknown>; currentKey: string | null }
+    | { readonly kind: 'array'; readonly arr: unknown[] };
+
+  const stack: Frame[] = [];
+  let root: unknown = undefined;
+
+  const pushValue = (val: unknown): void => {
+    const top = stack[stack.length - 1];
+    if (!top) {
+      root = val;
+      return;
+    }
+    if (top.kind === 'array') {
+      top.arr.push(val);
+    } else if (top.currentKey !== null) {
+      if (top.currentKey !== '__proto__' && top.currentKey !== 'constructor' && top.currentKey !== 'prototype') {
+        top.obj[top.currentKey] = val;
+      }
+      top.currentKey = null;
+    }
+  };
+
+  let match: RegExpExecArray | null;
+  let lastTag: { readonly name: string; readonly contentStart: number } | null = null;
+  while ((match = tagRe.exec(xml)) !== null) {
+    const isClose = match[1] === '/';
+    const name = match[2]!.toLowerCase();
+    const isSelfClose = match[3] === '/';
+    if (!isClose) {
+      if (isSelfClose) {
+        if (name === 'true') pushValue(true);
+        else if (name === 'false') pushValue(false);
+        else if (name === 'dict') pushValue({});
+        else if (name === 'array') pushValue([]);
+        else if (name === 'string') pushValue('');
+        continue;
+      }
+      if (name === 'dict') {
+        if (stack.length >= 32) break;
+        stack.push({ kind: 'dict', obj: {}, currentKey: null });
+      } else if (name === 'array') {
+        if (stack.length >= 32) break;
+        stack.push({ kind: 'array', arr: [] });
+      } else {
+        lastTag = { name, contentStart: match.index + match[0].length };
+      }
+    } else {
+      if (name === 'dict' || name === 'array') {
+        const frame = stack.pop();
+        if (frame) {
+          pushValue(frame.kind === 'dict' ? frame.obj : frame.arr);
+        }
+      } else if (lastTag && lastTag.name === name) {
+        const rawText = decodeXmlEntities(xml.slice(lastTag.contentStart, match.index));
+        lastTag = null;
+        if (name === 'key') {
+          const top = stack[stack.length - 1];
+          if (top && top.kind === 'dict') top.currentKey = rawText;
+        } else if (name === 'string' || name === 'date') {
+          pushValue(rawText);
+        } else if (name === 'integer' || name === 'real') {
+          const num = Number(rawText.trim());
+          pushValue(Number.isFinite(num) ? num : 0);
+        }
+      }
+    }
+  }
+  return root;
+}
+
+function readUIntBE(buf: Buffer, offset: number, size: number): number {
+  let val = 0;
+  for (let i = 0; i < size; i += 1) {
+    val = val * 256 + (buf[offset + i] ?? 0);
+  }
+  return val;
+}
+
+function parseBplist00(buf: Buffer): unknown {
+  if (buf.length < 40 || buf.subarray(0, 8).toString('ascii') !== 'bplist00') return undefined;
+  const trailer = buf.length - 32;
+  const offsetSize = buf[trailer + 6]!;
+  const objectRefSize = buf[trailer + 7]!;
+  const numObjects = readUIntBE(buf, trailer + 8, 8);
+  const topObject = readUIntBE(buf, trailer + 16, 8);
+  const offsetTableOffset = readUIntBE(buf, trailer + 24, 8);
+  if (
+    offsetSize < 1 || offsetSize > 8
+    || objectRefSize < 1 || objectRefSize > 8
+    || numObjects <= 0 || numObjects > 200_000
+    || topObject >= numObjects
+    || offsetTableOffset + numObjects * offsetSize > trailer
+  ) {
+    return undefined;
+  }
+
+  const offsets: number[] = new Array<number>(numObjects);
+  for (let i = 0; i < numObjects; i += 1) {
+    offsets[i] = readUIntBE(buf, offsetTableOffset + i * offsetSize, offsetSize);
+  }
+
+  const MAX_BPLIST_NODES = 200_000;
+  const MAX_BPLIST_STRING_BYTES = 32 * 1024 * 1024;
+  let visitedNodes = 0;
+  let decodedStringBytes = 0;
+  const parseObject = (objIdx: number, depth: number): unknown => {
+    if (++visitedNodes > MAX_BPLIST_NODES || depth > 32 || objIdx < 0 || objIdx >= numObjects) return undefined;
+    const off = offsets[objIdx]!;
+    if (off < 8 || off >= offsetTableOffset) return undefined;
+    const marker = buf[off]!;
+    const kind = marker & 0xf0;
+    const info = marker & 0x0f;
+
+    if (kind === 0x00) {
+      if (info === 0x08) return false;
+      if (info === 0x09) return true;
+      return null;
+    }
+    const readLen = (): { readonly len: number; readonly start: number } => {
+      if (info !== 0x0f) return { len: info, start: off + 1 };
+      if (off + 1 >= offsetTableOffset) return { len: 0, start: offsetTableOffset };
+      const intMarker = buf[off + 1]!;
+      if ((intMarker & 0xf0) !== 0x10) return { len: 0, start: offsetTableOffset };
+      const intExp = intMarker & 0x0f;
+      if (intExp > 3) return { len: 0, start: offsetTableOffset };
+      const byteCount = 1 << intExp;
+      if (off + 2 + byteCount > offsetTableOffset) return { len: 0, start: offsetTableOffset };
+      return { len: readUIntBE(buf, off + 2, byteCount), start: off + 2 + byteCount };
+    };
+    if (kind === 0x10) {
+      if (info > 3) return 0;
+      const byteCount = 1 << info;
+      if (off + 1 + byteCount > offsetTableOffset) return 0;
+      return readUIntBE(buf, off + 1, byteCount);
+    }
+    if (kind === 0x20) {
+      const byteCount = 1 << info;
+      if (byteCount === 4 && off + 5 <= offsetTableOffset) return buf.readFloatBE(off + 1);
+      if (byteCount === 8 && off + 9 <= offsetTableOffset) return buf.readDoubleBE(off + 1);
+      return 0;
+    }
+    if (kind === 0x30) {
+      if (off + 9 <= offsetTableOffset) return buf.readDoubleBE(off + 1);
+      return 0;
+    }
+    if (kind === 0x50) {
+      const { len, start } = readLen();
+      const end = Math.min(offsetTableOffset, start + len);
+      const byteLen = Math.max(0, end - start);
+      if (decodedStringBytes + byteLen > MAX_BPLIST_STRING_BYTES) return undefined;
+      decodedStringBytes += byteLen;
+      return buf.subarray(start, end).toString('ascii');
+    }
+    if (kind === 0x60) {
+      const { len, start } = readLen();
+      const end = Math.min(offsetTableOffset, start + len * 2);
+      const byteLen = Math.max(0, end - start);
+      if (decodedStringBytes + byteLen > MAX_BPLIST_STRING_BYTES) return undefined;
+      decodedStringBytes += byteLen;
+      const slice = buf.subarray(start, end);
+      const evenLen = slice.length & ~1;
+      const swapped = Buffer.alloc(evenLen);
+      for (let i = 0; i < evenLen; i += 2) {
+        swapped[i] = slice[i + 1]!;
+        swapped[i + 1] = slice[i]!;
+      }
+      return swapped.toString('utf16le');
+    }
+    if (kind === 0xa0) {
+      const { len, start } = readLen();
+      const maxItems = Math.min(len, Math.max(0, MAX_BPLIST_NODES - visitedNodes));
+      const out: unknown[] = [];
+      for (let i = 0; i < maxItems; i += 1) {
+        if (visitedNodes >= MAX_BPLIST_NODES) break;
+        const refOff = start + i * objectRefSize;
+        if (refOff + objectRefSize > offsetTableOffset) break;
+        out.push(parseObject(readUIntBE(buf, refOff, objectRefSize), depth + 1));
+      }
+      return out;
+    }
+    if (kind === 0xd0) {
+      const { len, start } = readLen();
+      const dict: Record<string, unknown> = {};
+      const valsStart = start + len * objectRefSize;
+      const maxItems = Math.min(len, Math.max(0, MAX_BPLIST_NODES - visitedNodes));
+      for (let i = 0; i < maxItems; i += 1) {
+        if (visitedNodes >= MAX_BPLIST_NODES) break;
+        const kRefOff = start + i * objectRefSize;
+        const vRefOff = valsStart + i * objectRefSize;
+        if (kRefOff + objectRefSize > offsetTableOffset || vRefOff + objectRefSize > offsetTableOffset) break;
+        const key = parseObject(readUIntBE(buf, kRefOff, objectRefSize), depth + 1);
+        if (visitedNodes >= MAX_BPLIST_NODES) break;
+        const val = parseObject(readUIntBE(buf, vRefOff, objectRefSize), depth + 1);
+        if (typeof key === 'string' && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
+          dict[key] = val;
+        }
+      }
+      return dict;
+    }
+    return undefined;
+  };
+  return parseObject(topObject, 0);
+}
+
+function readSafariBookmarks(
+  bookmarksPath: string,
+  browser: string,
+  limit: number,
+  sinceMs = 0,
+  maxBytes = MAX_BOOKMARKS_FILE_BYTES,
+): BrowserHistoryEntry[] {
+  const entries: BrowserHistoryEntry[] = [];
+  try {
+    const raw = readBoundedFileBytes(bookmarksPath, maxBytes);
+    const root = raw.length >= 8 && raw.subarray(0, 8).toString('ascii') === 'bplist00'
+      ? parseBplist00(raw)
+      : parseXmlPlist(raw.toString('utf8'));
+    const walk = (node: unknown, depth: number): void => {
+      if (!node || typeof node !== 'object' || entries.length >= MAX_BOOKMARK_WALK_ENTRIES || depth > 32) return;
+      const obj = node as Record<string, unknown>;
+      if (obj['WebBookmarkType'] === 'WebBookmarkTypeLeaf' && typeof obj['URLString'] === 'string') {
+        const clean = sanitizeHistoryUrl(obj['URLString']);
+        if (clean) {
+          const uriDict = obj['URIDictionary'] && typeof obj['URIDictionary'] === 'object'
+            ? (obj['URIDictionary'] as Record<string, unknown>)
+            : undefined;
+          const rawTitle = typeof uriDict?.['title'] === 'string' && uriDict['title'].trim()
+            ? uriDict['title'].trim()
+            : clean.domain;
+          let added = 0;
+          if (typeof obj['WebBookmarkDateAdded'] === 'number') {
+            added = safariTimestampToUnixMs(obj['WebBookmarkDateAdded']);
+          } else if (typeof obj['WebBookmarkDateAdded'] === 'string') {
+            const parsedMs = Date.parse(obj['WebBookmarkDateAdded'].trim());
+            if (Number.isFinite(parsedMs) && parsedMs > 0) {
+              added = Math.floor(parsedMs);
+            }
+          }
+          if (!(sinceMs > 0 && (added === 0 || added < sinceMs))) {
+            entries.push({
+              url: clean.url,
+              domain: clean.domain,
+              title: redactLocalText(rawTitle),
+              visitCount: 1,
+              lastVisitAt: added,
+              source: 'bookmark',
+              browser,
+            });
+          }
+        }
+      }
+      if (Array.isArray(obj['Children'])) {
+        for (const child of obj['Children']) walk(child, depth + 1);
+      }
+    };
+    walk(root, 0);
+  } catch {
+    // ignore unreadable or oversized plist
+  }
+  return entries.sort((a, b) => b.lastVisitAt - a.lastVisitAt).slice(0, limit);
 }
 
 export function readBrowserProfileEntries(
   profile: DiscoveredBrowserProfile,
-  opts?: { readonly limit?: number | undefined; readonly sinceMs?: number | undefined },
+  opts?: { readonly limit?: number | undefined; readonly sinceMs?: number | undefined; readonly maxFileBytes?: number | undefined },
 ): BrowserHistoryEntry[] {
   const limit = Math.max(1, Math.min(2000, opts?.limit ?? 200));
   const sinceMs = opts?.sinceMs ?? 0;
+  const maxDbBytes = opts?.maxFileBytes ?? MAX_BROWSER_DB_BYTES;
+  const maxBookmarksBytes = opts?.maxFileBytes ?? MAX_BOOKMARKS_FILE_BYTES;
   const results: BrowserHistoryEntry[] = [];
 
   if (profile.historyDbPath && existsSync(profile.historyDbPath)) {
@@ -229,7 +625,7 @@ export function readBrowserProfileEntries(
           const rows = db.query<
             { url: string; title: string | null; visit_count: number; last_visit_time: number },
             [number]
-          >('SELECT url, title, visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT ?').all(limit);
+          >('SELECT url, title, visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC, rowid DESC LIMIT ?').all(limit);
           return rows.flatMap((r) => {
             const ts = chromeTimestampToUnixMs(r.last_visit_time);
             if (sinceMs > 0 && ts < sinceMs) return [];
@@ -247,25 +643,59 @@ export function readBrowserProfileEntries(
           });
         }
         if (profile.family === 'firefox') {
+          const out: BrowserHistoryEntry[] = [];
           const rows = db.query<
             { url: string; title: string | null; visit_count: number | null; last_visit_date: number | null },
             [number]
-          >('SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE hidden = 0 ORDER BY last_visit_date DESC LIMIT ?').all(limit);
-          return rows.flatMap((r) => {
+          >('SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE hidden = 0 ORDER BY last_visit_date DESC, rowid DESC LIMIT ?').all(limit);
+          for (const r of rows) {
             const ts = r.last_visit_date ? Math.floor(r.last_visit_date / 1000) : 0;
-            if (sinceMs > 0 && ts < sinceMs) return [];
+            if (sinceMs > 0 && ts < sinceMs) continue;
             const clean = sanitizeHistoryUrl(r.url);
-            if (!clean) return [];
-            return [{
+            if (!clean) continue;
+            out.push({
               url: clean.url,
               domain: clean.domain,
               title: redactLocalText((r.title ?? '').trim() || clean.domain),
               visitCount: Math.max(1, r.visit_count ?? 1),
               lastVisitAt: ts,
-              source: 'history' as const,
+              source: 'history',
               browser: profile.browser,
-            }];
-          });
+            });
+          }
+          // Also extract Firefox bookmarks from `moz_bookmarks` when present in places.sqlite
+          try {
+            const bmRows = db.query<
+              { btitle: string | null; url: string | null; ptitle: string | null; date_added: number | null },
+              [number]
+            >(
+              `SELECT b.title AS btitle, p.url AS url, p.title AS ptitle, b.dateAdded AS date_added
+               FROM moz_bookmarks b
+               JOIN moz_places p ON p.id = b.fk
+               WHERE b.type = 1 AND p.url IS NOT NULL
+               ORDER BY b.dateAdded DESC, b.rowid DESC
+               LIMIT ?`,
+            ).all(limit);
+            for (const b of bmRows) {
+              if (!b.url) continue;
+              const ts = b.date_added ? Math.floor(b.date_added / 1000) : 0;
+              if (sinceMs > 0 && (ts === 0 || ts < sinceMs)) continue;
+              const clean = sanitizeHistoryUrl(b.url);
+              if (!clean) continue;
+              out.push({
+                url: clean.url,
+                domain: clean.domain,
+                title: redactLocalText((b.btitle ?? b.ptitle ?? '').trim() || clean.domain),
+                visitCount: 1,
+                lastVisitAt: ts,
+                source: 'bookmark',
+                browser: profile.browser,
+              });
+            }
+          } catch {
+            // Optional moz_bookmarks table absent in minimal DBs
+          }
+          return out;
         }
         // Safari / Orion `History.db`
         const rows = db.query<
@@ -276,7 +706,7 @@ export function readBrowserProfileEntries(
            FROM history_items i
            LEFT JOIN history_visits v ON v.history_item = i.id
            GROUP BY i.id
-           ORDER BY visit_time DESC
+           ORDER BY visit_time DESC, i.id DESC
            LIMIT ?`,
         ).all(limit);
         return rows.flatMap((r) => {
@@ -294,15 +724,19 @@ export function readBrowserProfileEntries(
             browser: profile.browser,
           }];
         });
-      });
+      }, maxDbBytes);
       results.push(...dbRows);
     } catch {
-      // Skip corrupted or schema-incompatible profile DB
+      // Skip corrupted, oversized, symlinked, or schema-incompatible profile DB
     }
   }
 
   if (profile.bookmarksPath && existsSync(profile.bookmarksPath)) {
-    results.push(...readChromiumBookmarks(profile.bookmarksPath, profile.browser, limit));
+    if (profile.family === 'safari') {
+      results.push(...readSafariBookmarks(profile.bookmarksPath, profile.browser, limit, sinceMs, maxBookmarksBytes));
+    } else if (profile.family === 'chromium') {
+      results.push(...readChromiumBookmarks(profile.bookmarksPath, profile.browser, limit, sinceMs, maxBookmarksBytes));
+    }
   }
 
   // Deduplicate by canonical URL keeping highest visitCount / latest timestamp

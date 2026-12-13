@@ -222,12 +222,6 @@ export class RemoteAccessService {
       'SELECT id, revoked_at FROM mod_paired_devices WHERE id = ?',
     ).get(input.deviceId);
     if (!dev || dev.revoked_at !== null) throw new Error(`Active paired device not found: ${input.deviceId}`);
-    const existingCount = this.db.query<{ c: number }, [string]>(
-      'SELECT COUNT(*) AS c FROM mod_push_subscriptions WHERE device_id = ?',
-    ).get(dev.id)?.c ?? 0;
-    if (existingCount >= 16) {
-      throw new Error(`Push subscription limit (16) reached for device ${dev.id}`);
-    }
     const endpoint = validatePushEndpoint(input.endpoint);
     const p256dh = input.p256dh?.trim();
     const auth = input.auth?.trim();
@@ -244,14 +238,49 @@ export class RemoteAccessService {
         throw new Error('Invalid Web Push auth secret (expected 16-byte secret in base64url)');
       }
     }
+    const existing = this.db.query<{ id: string; created_at: number }, [string, string]>(
+      'SELECT id, created_at FROM mod_push_subscriptions WHERE device_id = ? AND endpoint = ? LIMIT 1',
+    ).get(dev.id, endpoint);
+    const now = this.nowFn();
+    if (existing) {
+      this.db.query(
+        'UPDATE mod_push_subscriptions SET p256dh = ?, auth = ?, created_at = ? WHERE id = ?',
+      ).run(p256dh ?? null, auth ?? null, now, existing.id);
+      return { id: existing.id, deviceId: dev.id, endpoint, createdAt: now };
+    }
+    const existingCount = this.db.query<{ c: number }, [string]>(
+      'SELECT COUNT(*) AS c FROM mod_push_subscriptions WHERE device_id = ?',
+    ).get(dev.id)?.c ?? 0;
+    if (existingCount >= 16) {
+      throw new Error(`Push subscription limit (16) reached for device ${dev.id}`);
+    }
     const id = `push_${randomUUID().slice(0, 10)}`;
-    const createdAt = this.nowFn();
     this.db.query('INSERT INTO mod_push_subscriptions (id, device_id, endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, dev.id, endpoint, p256dh ?? null, auth ?? null, createdAt);
-    return { id, deviceId: dev.id, endpoint, createdAt };
+      .run(id, dev.id, endpoint, p256dh ?? null, auth ?? null, now);
+    return { id, deviceId: dev.id, endpoint, createdAt: now };
   }
 
-  async dispatchPush(input: { readonly deviceId: string; readonly title: string; readonly body: string }): Promise<{ readonly sent: number }> {
+  unregisterPushSubscription(input: {
+    readonly deviceId: string;
+    readonly endpoint?: string | undefined;
+  }): { readonly removed: number } {
+    if (input.endpoint?.trim()) {
+      const endpoint = validatePushEndpoint(input.endpoint);
+      const res = this.db.query(
+        'DELETE FROM mod_push_subscriptions WHERE device_id = ? AND endpoint = ?',
+      ).run(input.deviceId, endpoint);
+      return { removed: res.changes };
+    }
+    const res = this.db.query('DELETE FROM mod_push_subscriptions WHERE device_id = ?').run(input.deviceId);
+    return { removed: res.changes };
+  }
+
+  async dispatchPush(input: {
+    readonly deviceId: string;
+    readonly title: string;
+    readonly body: string;
+    readonly data?: Readonly<Record<string, unknown>> | undefined;
+  }): Promise<{ readonly sent: number }> {
     const dev = this.db.query<{ revoked_at: number | null }, [string]>('SELECT revoked_at FROM mod_paired_devices WHERE id = ?').get(input.deviceId);
     if (!dev || dev.revoked_at !== null) throw new Error(`Active paired device not found: ${input.deviceId}`);
     const subs = this.db.query<{ id: string; endpoint: string; p256dh: string | null; auth: string | null }, [string]>(
@@ -265,11 +294,19 @@ export class RemoteAccessService {
       try {
         const safeEndpoint = validatePushEndpoint(sub.endpoint);
         if (this.pushDispatcher) {
-          const res = await this.pushDispatcher(safeEndpoint, { title: safeTitle, body: safeBody });
+          const res = await this.pushDispatcher(safeEndpoint, {
+            title: safeTitle,
+            body: safeBody,
+            ...(input.data ? { data: input.data } : {}),
+          });
           if (res.delivered) sent++;
         } else {
           await assertSafePublicHttpUrlResolved(safeEndpoint);
-          const payloadJson = JSON.stringify({ title: safeTitle, body: safeBody });
+          const payloadJson = JSON.stringify({
+            title: safeTitle,
+            body: safeBody,
+            ...(input.data ? { data: input.data } : {}),
+          });
           let resp: Response;
           if (sub.p256dh && sub.auth) {
             const vapid = this.getOrCreateVapidKeys();
@@ -340,10 +377,19 @@ export class RemoteAccessService {
     return { valid: false };
   }
 
-  dispatchPushToAll(input: { readonly title: string; readonly body: string }): Promise<number> {
+  dispatchPushToAll(input: {
+    readonly title: string;
+    readonly body: string;
+    readonly data?: Readonly<Record<string, unknown>> | undefined;
+  }): Promise<number> {
     const devices = this.listDevices(100).filter((d) => !d.revokedAt);
     return Promise.all(
-      devices.map((d) => this.dispatchPush({ deviceId: d.id, title: input.title, body: input.body }).then((r) => r.sent).catch(() => 0)),
+      devices.map((d) => this.dispatchPush({
+        deviceId: d.id,
+        title: input.title,
+        body: input.body,
+        ...(input.data ? { data: input.data } : {}),
+      }).then((r) => r.sent).catch(() => 0)),
     ).then((counts) => counts.reduce((a, b) => a + b, 0));
   }
 }
@@ -659,16 +705,29 @@ export function signVapidJwt(input: { readonly audience: string; readonly subjec
   return { jwt: `${signingInput}.${sig}`, publicKeyPem: pair.publicKey };
 }
 
+export interface RemoteAccessCallerPrincipal {
+  readonly kind: 'owner' | 'device';
+  readonly deviceId?: string | undefined;
+}
+
 export function createRemoteAccessModule(
   db: Database,
   pushDispatcher?: PushDispatcherFn,
   onServiceReady?: (svc: RemoteAccessService | null) => void,
   onDeviceRevoked?: (deviceId: string) => void,
+  getCallerPrincipal?: () => RemoteAccessCallerPrincipal | undefined,
 ): GoodVibesModule {
   let service: RemoteAccessService | null = null;
   const getService = (): RemoteAccessService => {
     if (!service) service = new RemoteAccessService(db, undefined, pushDispatcher);
     return service;
+  };
+  const assertDeviceAccess = (targetDeviceId: string): RemoteAccessCallerPrincipal | undefined => {
+    const caller = getCallerPrincipal?.();
+    if (caller && caller.kind !== 'owner' && caller.deviceId !== targetDeviceId) {
+      throw new Error('Forbidden: paired devices may only manage push subscriptions for their own deviceId');
+    }
+    return caller;
   };
   return defineModule({
     manifest: {
@@ -684,6 +743,7 @@ export function createRemoteAccessModule(
         'remote.verifyDeviceToken',
         'remote.revokeDevice',
         'remote.registerPush',
+        'remote.unregisterPush',
         'remote.dispatchPush',
       ],
     },
@@ -752,21 +812,43 @@ export function createRemoteAccessModule(
       ctx.registerRpc({
         method: 'remote.registerPush',
         riskClass: 'write',
-        description: 'Register an HTTPS push notification subscription (optional RFC 8291 p256dh + auth keys) for an active paired device',
+        description: 'Register or update an HTTPS push notification subscription (RFC 8291 p256dh + auth keys) for an active paired device',
         inputSchema: z.object({
           deviceId: z.string().min(1),
           endpoint: z.string().min(1),
           p256dh: z.string().min(16).optional(),
           auth: z.string().min(8).optional(),
         }),
-        handler: async (p) => getService().registerPushSubscription(p),
+        handler: async (p) => {
+          const caller = assertDeviceAccess(p.deviceId);
+          if (caller && caller.kind !== 'owner' && (!p.p256dh?.trim() || !p.auth?.trim())) {
+            throw new Error('Paired devices must supply RFC 8291 p256dh and auth encryption keys when registering push subscriptions');
+          }
+          return getService().registerPushSubscription(p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'remote.unregisterPush',
+        riskClass: 'write',
+        description: 'Remove one or all Web Push subscriptions for a paired device',
+        inputSchema: z.object({
+          deviceId: z.string().min(1),
+          endpoint: z.string().min(1).optional(),
+        }),
+        handler: async (p) => {
+          assertDeviceAccess(p.deviceId);
+          return getService().unregisterPushSubscription(p);
+        },
       });
       ctx.registerRpc({
         method: 'remote.dispatchPush',
         riskClass: 'network',
         description: 'Dispatch a redacted push notification to a paired device',
         inputSchema: z.object({ deviceId: z.string().min(1), title: z.string().trim().min(1), body: z.string() }),
-        handler: async (p) => getService().dispatchPush(p),
+        handler: async (p) => {
+          assertDeviceAccess(p.deviceId);
+          return getService().dispatchPush(p);
+        },
       });
     },
     dispose() {

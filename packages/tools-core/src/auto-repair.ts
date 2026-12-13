@@ -107,7 +107,7 @@ function renameCaseAndAliases(
     const snake = toSnakeCase(key);
     const camel = toCamelCase(key);
     const target = declaredSet.has(snake) ? snake : (declaredSet.has(camel) ? camel : undefined);
-    if (target && obj[target] === undefined) {
+    if (target && (!Object.hasOwn(obj, target) || obj[target] === undefined)) {
       obj[target] = obj[key];
       delete obj[key];
       repairs.push(`Renamed '${key}' -> '${target}'`);
@@ -123,7 +123,7 @@ function renameCaseAndAliases(
       const matchingDeclared = declared.filter((d) => family.includes(toSnakeCase(d)));
       if (matchingDeclared.length === 1) {
         const target = matchingDeclared[0]!;
-        if (obj[target] === undefined) {
+        if (!Object.hasOwn(obj, target) || obj[target] === undefined) {
           obj[target] = obj[key];
           delete obj[key];
           repairs.push(`Aliased '${key}' -> '${target}'`);
@@ -135,7 +135,7 @@ function renameCaseAndAliases(
 
   // Recurse into nested objects and array items
   for (const [k, propSchema] of Object.entries(props)) {
-    const val = obj[k];
+    const val = Object.hasOwn(obj, k) ? obj[k] : undefined;
     if (isPlainObject(val)) {
       renameCaseAndAliases(val, propSchema, repairs);
     } else if (Array.isArray(val) && isPlainObject(propSchema['items'])) {
@@ -155,22 +155,22 @@ function relocateVerbosity(
   const props = getProperties(schema);
   if (!props) return;
 
-  const outputSchema = props['output'];
+  const outputSchema = Object.hasOwn(props, 'output') ? props['output'] : undefined;
   const outputProps = getProperties(outputSchema);
-  const outputFormatEnum = getEnumValues(outputProps?.['format']);
-  const topVerbosityEnum = getEnumValues(props['verbosity']);
+  const outputFormatEnum = outputProps && Object.hasOwn(outputProps, 'format') ? getEnumValues(outputProps['format']) : undefined;
+  const topVerbosityEnum = Object.hasOwn(props, 'verbosity') ? getEnumValues(props['verbosity']) : undefined;
 
   // Misplaced top-level `verbosity | view | detail` when schema expects `output.format`
   if (outputFormatEnum) {
     for (const srcKey of ['verbosity', 'view', 'detail'] as const) {
-      if (srcKey in props) continue;
-      const raw = obj[srcKey];
+      if (Object.hasOwn(props, srcKey)) continue;
+      const raw = Object.hasOwn(obj, srcKey) ? obj[srcKey] : undefined;
       if (typeof raw !== 'string') continue;
       const norm = normalizeEnumSpelling(raw);
       const hits = outputFormatEnum.filter((v) => normalizeEnumSpelling(v) === norm);
       if (hits.length === 1) {
-        const outObj = isPlainObject(obj['output']) ? (obj['output'] as Record<string, unknown>) : {};
-        if (outObj['format'] === undefined) {
+        const outObj = Object.hasOwn(obj, 'output') && isPlainObject(obj['output']) ? (obj['output'] as Record<string, unknown>) : {};
+        if (!Object.hasOwn(outObj, 'format') || outObj['format'] === undefined) {
           outObj['format'] = hits[0]!;
           obj['output'] = outObj;
           delete obj[srcKey];
@@ -181,10 +181,17 @@ function relocateVerbosity(
   }
 
   // Misplaced `output.format` when schema expects top-level `verbosity`
-  if (topVerbosityEnum && !('output' in props) && isPlainObject(obj['output']) && typeof obj['output']['format'] === 'string') {
+  if (
+    topVerbosityEnum
+    && !Object.hasOwn(props, 'output')
+    && Object.hasOwn(obj, 'output')
+    && isPlainObject(obj['output'])
+    && Object.hasOwn(obj['output'], 'format')
+    && typeof obj['output']['format'] === 'string'
+  ) {
     const norm = normalizeEnumSpelling(obj['output']['format']);
     const hits = topVerbosityEnum.filter((v) => normalizeEnumSpelling(v) === norm);
-    if (hits.length === 1 && obj['verbosity'] === undefined) {
+    if (hits.length === 1 && (!Object.hasOwn(obj, 'verbosity') || obj['verbosity'] === undefined)) {
       obj['verbosity'] = hits[0]!;
       delete obj['output'];
       repairs.push(`Relocated 'output.format' -> 'verbosity'`);
@@ -202,7 +209,7 @@ function repairShapesAndScalars(
   if (!props) return;
 
   for (const [k, propSchema] of Object.entries(props)) {
-    const val = obj[k];
+    const val = Object.hasOwn(obj, k) ? obj[k] : undefined;
     if (val === undefined || val === null) continue;
     const expected = getSchemaType(propSchema);
 
@@ -338,7 +345,7 @@ export function collectUnknownParameters(
 
   if (isClosed) {
     for (const key of Object.keys(args)) {
-      if (key in props || hostArgs.has(key)) continue;
+      if (Object.hasOwn(props, key) || hostArgs.has(key)) continue;
       let closest: string | undefined;
       let closestDist = Number.POSITIVE_INFINITY;
       for (const name of declared) {
@@ -359,12 +366,17 @@ export function collectUnknownParameters(
   }
 
   for (const [k, propSchema] of Object.entries(props)) {
-    const val = args[k];
+    const val = Object.hasOwn(args, k) ? args[k] : undefined;
     if (isPlainObject(val)) {
       hints.push(...collectUnknownParameters(toolName, val, propSchema, `${prefix}${k}.`));
     } else if (Array.isArray(val) && isPlainObject(propSchema['items'])) {
       const itemSchema = propSchema['items'] as JsonSchemaObject;
-      if ('oneOf' in itemSchema || 'anyOf' in itemSchema || 'allOf' in itemSchema || '$ref' in itemSchema) {
+      if (
+        Object.hasOwn(itemSchema, 'oneOf')
+        || Object.hasOwn(itemSchema, 'anyOf')
+        || Object.hasOwn(itemSchema, 'allOf')
+        || Object.hasOwn(itemSchema, '$ref')
+      ) {
         continue;
       }
       for (let i = 0; i < val.length; i += 1) {
@@ -450,8 +462,10 @@ export async function repairToolCall(
   const props = getProperties(schema);
   if (props && options?.judgmentPort) {
     const required = getRequired(schema);
-    const missingReqStrings = required.filter((r) => args[r] === undefined && getSchemaType(props[r]) === 'string');
-    const spareStrings = Object.keys(args).filter((k) => !(k in props) && typeof args[k] === 'string');
+    const missingReqStrings = required.filter(
+      (r) => (!Object.hasOwn(args, r) || args[r] === undefined) && Object.hasOwn(props, r) && getSchemaType(props[r]) === 'string',
+    );
+    const spareStrings = Object.keys(args).filter((k) => !Object.hasOwn(props, k) && typeof args[k] === 'string');
     if (missingReqStrings.length === 1 && spareStrings.length === 1) {
       const targetKey = missingReqStrings[0]!;
       const spareKey = spareStrings[0]!;

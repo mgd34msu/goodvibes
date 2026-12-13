@@ -9,11 +9,14 @@ import {
   buildConciseHarnessAppendPrompt,
   createStderrRingBuffer,
   drainStream,
+  extractHarnessApprovalTargets,
+  formatHandoffPrefix,
   isRateLimitOrQuotaError,
   NdjsonLineBuffer,
   redactLocalText,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
+  resolveSafeProbeCwd,
   type AgentDriver,
   type DriverAuthStatus,
   type DriverModelInfo,
@@ -21,12 +24,14 @@ import {
   type DriverSessionOptions,
   type DriverTurnCallbacks,
   type DriverTurnResult,
+  type DriverTurnUsage,
   type DriverUsageLimits,
   type DriverUsageWindow,
 } from '@goodvibes/driver-core';
 import { spawnContainedProcess, stopChildGracefully, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
 
 export interface CodexSubprocessLike {
+  readonly pid?: number | undefined;
   readonly stdin: { write(data: string | Uint8Array): unknown; flush?: () => unknown; end?: () => unknown };
   readonly stdout: ReadableStream<Uint8Array>;
   readonly stderr?: ReadableStream<Uint8Array> | undefined;
@@ -51,6 +56,8 @@ interface PendingReq {
   readonly resolve: (val: unknown) => void;
   readonly reject: (err: Error) => void;
   readonly timer?: ReturnType<typeof setTimeout> | undefined;
+  readonly onResolveSync?: ((val: unknown) => void) | undefined;
+  readonly onRejectSync?: (() => void) | undefined;
 }
 
 const CODEX_HANDSHAKE_TIMEOUT_MS = 15_000;
@@ -61,8 +68,30 @@ const DEFAULT_CODEX_MODELS: readonly DriverModelInfo[] = [
   { id: 'openai/gpt-4.1', displayName: 'GPT-4.1', providerId: 'openai' },
 ];
 
+/** Strip `openai/`, `openai:`, `openai-codex/`, or `openai-codex:` prefix before passing a model ID to Codex app-server. */
+export function normalizeCodexModelId(raw: string): string | undefined {
+  const cleaned = raw.trim().replace(/^(?:openai-codex|openai)[/:]/i, '').trim();
+  return cleaned || undefined;
+}
+
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function getEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  key: string,
+): string | undefined {
+  if (!env) return undefined;
+  const direct = Object.hasOwn(env, key) ? env[key] : undefined;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const target = key.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === target && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -93,7 +122,7 @@ export class CodexAgentDriver implements AgentDriver {
     if (this.options.spawnImpl) {
       return this.options.spawnImpl([bin, 'app-server'], { cwd, env });
     }
-    const binds = resolveHarnessSandboxBinds('codex');
+    const binds = resolveHarnessSandboxBinds('codex', { env });
     const handle = spawnContainedProcess([bin, 'app-server'], {
       cwd,
       env,
@@ -104,9 +133,11 @@ export class CodexAgentDriver implements AgentDriver {
       extraRwBinds: binds.extraRwBinds,
     });
     if (!handle.stdin || !handle.stdout) {
+      try { handle.kill(); } catch { /* ignore */ }
       throw new Error('Codex CLI failed to open stdio pipes');
     }
     return {
+      pid: handle.pid,
       stdin: handle.stdin,
       stdout: handle.stdout,
       stderr: handle.stderr,
@@ -122,15 +153,33 @@ export class CodexAgentDriver implements AgentDriver {
   ): Promise<T | null> {
     const bin = this.options.binaryPath ?? resolveHarnessBinary('codex', { env: this.options.env });
     if (!bin && !this.options.spawnImpl) return null;
-    const proc = this.spawnAppServer(process.cwd(), 'host');
+    let proc: CodexSubprocessLike;
+    try {
+      proc = this.spawnAppServer(resolveSafeProbeCwd(), this.options.sandboxPolicy ?? 'contain');
+    } catch {
+      return null;
+    }
     const pending = new Map<number, PendingReq>();
     let nextId = 1;
     let closed = false;
+    let disconnected = false;
+    const readerState: { current: ReadableStreamDefaultReader<Uint8Array> | null } = { current: null };
 
-    const writeMsg = (payload: Record<string, unknown>): void => {
-      if (!closed) proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
+      if (closed || disconnected) {
+        return { ok: false, error: new Error('Codex probe disconnected') };
+      }
+      try {
+        proc.stdin.write(`${JSON.stringify(payload)}\n`);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
+      }
     };
     const req = (m: string, p: unknown): Promise<unknown> => {
+      if (closed || disconnected) {
+        return Promise.reject(new Error('Codex probe disconnected'));
+      }
       const id = nextId++;
       return new Promise<unknown>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -138,38 +187,57 @@ export class CodexAgentDriver implements AgentDriver {
         }, timeoutMs);
         (timer as unknown as { unref?: () => void }).unref?.();
         pending.set(id, { resolve, reject, timer });
-        writeMsg({ jsonrpc: '2.0', id, method: m, params: p });
+        const writeRes = writeMsg({ jsonrpc: '2.0', id, method: m, params: p });
+        if (!writeRes.ok && pending.delete(id)) {
+          clearTimeout(timer);
+          reject(writeRes.error);
+        }
       });
     };
 
     const readOut = async (): Promise<void> => {
       const reader = proc.stdout.getReader();
+      readerState.current = reader;
       const decoder = new TextDecoder();
       const lineBuf = new NdjsonLineBuffer(MAX_CODEX_NDJSON_LINE_CHARS);
+      const processProbeLine = (line: string): void => {
+        let parsed: unknown;
+        try { parsed = JSON.parse(line); } catch { return; }
+        const msg = asRecord(parsed);
+        if (!msg) return;
+        const id = msg['id'];
+        if (typeof id === 'number') {
+          const p = pending.get(id);
+          if (p) {
+            pending.delete(id);
+            if (p.timer) clearTimeout(p.timer);
+            const err = asRecord(msg['error']);
+            if (err) p.reject(new Error(String(err['message'] ?? 'Codex probe RPC error')));
+            else p.resolve(msg['result']);
+          }
+        }
+      };
       try {
         while (!closed) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done) {
+            const tail = decoder.decode();
+            if (tail) {
+              for (const line of lineBuf.push(tail)) processProbeLine(line);
+            }
+            for (const line of lineBuf.flush()) processProbeLine(line);
+            break;
+          }
           if (!value) continue;
           for (const line of lineBuf.push(decoder.decode(value, { stream: true }))) {
-            let msg: Record<string, unknown>;
-            try { msg = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
-            const id = msg['id'];
-            if (typeof id === 'number') {
-              const p = pending.get(id);
-              if (p) {
-                pending.delete(id);
-                if (p.timer) clearTimeout(p.timer);
-                const err = asRecord(msg['error']);
-                if (err) p.reject(new Error(String(err['message'] ?? 'Codex probe RPC error')));
-                else p.resolve(msg['result']);
-              }
-            }
+            processProbeLine(line);
           }
         }
       } catch {
         // stream closed or errored during probe
       } finally {
+        disconnected = true;
+        if (readerState.current === reader) readerState.current = null;
         reader.releaseLock();
         for (const p of pending.values()) {
           if (p.timer) clearTimeout(p.timer);
@@ -178,10 +246,11 @@ export class CodexAgentDriver implements AgentDriver {
         pending.clear();
       }
     };
-    void drainStream(proc.stderr);
-    void readOut();
 
     try {
+      if (!proc.stdin || !proc.stdout) return null;
+      void drainStream(proc.stderr);
+      void readOut();
       await req('initialize', {
         clientInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
         capabilities: { experimentalApi: true },
@@ -192,6 +261,7 @@ export class CodexAgentDriver implements AgentDriver {
       return null;
     } finally {
       closed = true;
+      void readerState.current?.cancel().catch(() => {});
       await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 2_000 });
     }
   }
@@ -200,7 +270,9 @@ export class CodexAgentDriver implements AgentDriver {
     const res = await this.runShortAppServerProbe<Record<string, unknown>>('account/read', {});
     if (res) {
       const acc = asRecord(res['account']) ?? res;
-      const loggedIn = acc['loggedIn'] === true || typeof acc['email'] === 'string' || typeof acc['planType'] === 'string';
+      const loggedIn = typeof acc['loggedIn'] === 'boolean'
+        ? acc['loggedIn']
+        : typeof acc['email'] === 'string' && acc['email'].trim().length > 0;
       return {
         driverId: 'codex',
         loggedIn,
@@ -209,7 +281,7 @@ export class CodexAgentDriver implements AgentDriver {
         ...(typeof acc['planType'] === 'string' ? { subscriptionType: acc['planType'] } : {}),
       };
     }
-    const home = homedir();
+    const home = getEnvCaseInsensitive(this.options.env, 'HOME') || getEnvCaseInsensitive(this.options.env, 'USERPROFILE') || homedir();
     const present = Boolean(home && (existsSync(join(home, '.codex', 'auth.json')) || existsSync(join(home, '.codex', 'config.toml'))));
     return { driverId: 'codex', loggedIn: present, supported: false };
   }
@@ -244,17 +316,24 @@ export class CodexAgentDriver implements AgentDriver {
     for (const [key, label] of [['primary', 'session'], ['secondary', 'weekly']] as const) {
       const w = asRecord(limits[key]);
       if (!w) continue;
-      const usedPct = typeof w['usedPercent'] === 'number'
-        ? Math.round(w['usedPercent'])
-        : typeof w['used_percent'] === 'number'
-          ? Math.round(w['used_percent'])
-          : null;
-      if (usedPct === null) continue;
-      const resetsAt = typeof w['resetsAt'] === 'string'
-        ? w['resetsAt']
-        : typeof w['resetsAt'] === 'number'
-          ? new Date(w['resetsAt'] * (w['resetsAt'] < 1e12 ? 1000 : 1)).toISOString()
-          : undefined;
+      const rawUsed = w['usedPercent'] ?? w['used_percent'];
+      if (typeof rawUsed !== 'number' || !Number.isFinite(rawUsed)) continue;
+      const usedPct = Math.max(0, Math.min(100, Math.round(rawUsed)));
+      const rawReset = w['resetsAt'] ?? w['resets_at'];
+      let resetsAt: string | undefined;
+      if (typeof rawReset === 'string') {
+        const trimmed = rawReset.trim();
+        if (trimmed) resetsAt = trimmed;
+      } else if (typeof rawReset === 'number' && Number.isFinite(rawReset) && rawReset > 0) {
+        const ms = rawReset < 1e12 ? rawReset * 1000 : rawReset;
+        if (ms <= 8.64e15) {
+          try {
+            resetsAt = new Date(ms).toISOString();
+          } catch {
+            resetsAt = undefined;
+          }
+        }
+      }
       windows.push({ label, usedPct, ...(resetsAt ? { resetsAt } : {}) });
     }
     return {
@@ -268,7 +347,7 @@ export class CodexAgentDriver implements AgentDriver {
   async probeStatus(): Promise<DriverStatusRecord> {
     const bin = this.options.binaryPath ?? 'codex';
     const found = this.options.spawnImpl ? bin : resolveHarnessBinary(bin, { env: this.options.env });
-    const home = homedir();
+    const home = getEnvCaseInsensitive(this.options.env, 'HOME') || getEnvCaseInsensitive(this.options.env, 'USERPROFILE') || homedir();
     const hasAuthPresence = Boolean(
       this.options.spawnImpl
       || (home && (existsSync(join(home, '.codex', 'auth.json')) || existsSync(join(home, '.codex', 'config.toml')))),
@@ -291,40 +370,96 @@ export class CodexAgentDriver implements AgentDriver {
 
     let nextId = 1;
     let closed = false;
+    let stopping = false;
+    let disconnected = false;
+    const sessionAbort = new AbortController();
     let threadId = '';
     let activeTurnId: string | undefined;
+    let pendingAbortedTurnStarts = 0;
+    const abortedTurnIds = new Set<string>();
+    const markAbortedTurnId = (id: string | undefined): void => {
+      if (!id) return;
+      if (abortedTurnIds.size >= 64) {
+        const oldest = abortedTurnIds.values().next().value;
+        if (oldest !== undefined) abortedTurnIds.delete(oldest);
+      }
+      abortedTurnIds.add(id);
+    };
     let completedTurns = 0;
     const pending = new Map<number, PendingReq>();
 
     interface ActiveTurn {
       callbacks: DriverTurnCallbacks;
+      signal: AbortSignal;
       output: string;
       outputTruncated: boolean;
+      usage?: DriverTurnUsage | undefined;
       resolve: (res: DriverTurnResult) => void;
       reject: (err: Error) => void;
     }
     let activeTurn: ActiveTurn | null = null;
     const stderrRing = createStderrRingBuffer();
 
-    const writeMsg = (payload: Record<string, unknown>): void => {
-      if (closed) return;
-      proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    const disconnectSuffix = (): string => {
+      const tail = stderrRing.tail();
+      return tail ? ` (stderr: ${tail})` : '';
     };
 
-    const request = (method: string, params: unknown, timeoutMs?: number): Promise<unknown> => {
+    const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
+      if (closed || disconnected) {
+        return {
+          ok: false,
+          error: disconnected && !closed && !stopping
+            ? new Error(`Codex app-server disconnected${disconnectSuffix()}`)
+            : new Error(`Codex session "${sessionOpts.sessionId}" is closed`),
+        };
+      }
+      try {
+        proc.stdin.write(`${JSON.stringify(payload)}\n`);
+        return { ok: true };
+      } catch (err) {
+        const writeErr = err instanceof Error ? err : new Error(String(err));
+        stderrRing.append(`stdin write failed: ${writeErr.message}`);
+        return { ok: false, error: writeErr };
+      }
+    };
+
+    const request = (
+      method: string,
+      params: unknown,
+      timeoutMs?: number,
+      hooks?: {
+        readonly onResolveSync?: ((val: unknown) => void) | undefined;
+        readonly onRejectSync?: (() => void) | undefined;
+        readonly allowWhileStopping?: boolean | undefined;
+      },
+    ): Promise<unknown> => {
+      if (closed || disconnected || (stopping && !hooks?.allowWhileStopping)) {
+        hooks?.onRejectSync?.();
+        if (disconnected && !closed && !stopping) {
+          return Promise.reject(new Error(`Codex app-server disconnected${disconnectSuffix()}`));
+        }
+        return Promise.reject(new Error(`Codex session "${sessionOpts.sessionId}" is closed`));
+      }
       const id = nextId++;
       return new Promise<unknown>((resolve, reject) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         if (timeoutMs && timeoutMs > 0) {
           timer = setTimeout(() => {
             if (pending.delete(id)) {
+              hooks?.onRejectSync?.();
               reject(new Error(`Codex request "${method}" timed out after ${timeoutMs}ms`));
             }
           }, timeoutMs);
           (timer as unknown as { unref?: () => void }).unref?.();
         }
-        pending.set(id, { resolve, reject, timer });
-        writeMsg({ jsonrpc: '2.0', id, method, params });
+        pending.set(id, { resolve, reject, timer, onResolveSync: hooks?.onResolveSync, onRejectSync: hooks?.onRejectSync });
+        const writeRes = writeMsg({ jsonrpc: '2.0', id, method, params });
+        if (!writeRes.ok && pending.delete(id)) {
+          if (timer) clearTimeout(timer);
+          hooks?.onRejectSync?.();
+          reject(writeRes.error);
+        }
       });
     };
 
@@ -339,68 +474,86 @@ export class CodexAgentDriver implements AgentDriver {
       readonly rawInput: Record<string, unknown>;
       readonly unverifiableReason?: string | undefined;
     }): Promise<{ readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace' | 'always' }> => {
-      if (!activeTurn) return { approved: false, scope: 'once' };
+      const turnRef = activeTurn;
+      if (!turnRef || turnRef.signal.aborted || sessionAbort.signal.aborted || closed || stopping) {
+        return { approved: false, scope: 'once' };
+      }
+      const approvalSignal = AbortSignal.any([turnRef.signal, sessionAbort.signal]);
+      const reqWithSignal = { ...req, signal: approvalSignal };
       try {
-        if (activeTurn.callbacks.onApprovalDetailed) {
-          const d = await activeTurn.callbacks.onApprovalDetailed(req);
-          return { approved: d.approved, scope: d.scope ?? 'once' };
+        let outcome: { readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace' | 'always' };
+        if (turnRef.callbacks.onApprovalDetailed) {
+          const d = await turnRef.callbacks.onApprovalDetailed(reqWithSignal, approvalSignal);
+          outcome = { approved: d.approved, scope: d.scope ?? 'once' };
+        } else {
+          const approved = await turnRef.callbacks.onApproval(reqWithSignal, approvalSignal);
+          outcome = { approved, scope: 'once' };
         }
-        const approved = await activeTurn.callbacks.onApproval(req);
-        return { approved, scope: 'once' };
+        // Fence post-await allow against turn abort, turn replacement, or session close
+        if (closed || stopping || activeTurn !== turnRef || approvalSignal.aborted) {
+          return { approved: false, scope: 'once' };
+        }
+        return outcome;
       } catch {
         return { approved: false, scope: 'once' };
       }
     };
 
+    const extractParamThreadId = (params: Record<string, unknown>): string | undefined => {
+      const threadObj = asRecord(params['thread']);
+      const turnObj = asRecord(params['turn']);
+      const itemObj = asRecord(params['item']);
+      const raw = typeof params['threadId'] === 'string'
+        ? params['threadId']
+        : typeof threadObj?.['id'] === 'string'
+          ? threadObj['id']
+          : typeof turnObj?.['threadId'] === 'string'
+            ? turnObj['threadId']
+            : typeof itemObj?.['threadId'] === 'string'
+              ? itemObj['threadId']
+              : undefined;
+      return raw && raw.trim() ? raw.trim() : undefined;
+    };
+
     const handleServerRequest = async (id: number | string, method: string, params: Record<string, unknown>): Promise<void> => {
+      const reqThreadId = extractParamThreadId(params);
+      const isForeignThread = Boolean(reqThreadId && threadId && reqThreadId !== threadId);
+      const reqTurnObj = asRecord(params['turn']);
+      const reqTurnId = typeof reqTurnObj?.['id'] === 'string'
+        ? reqTurnObj['id']
+        : typeof params['turnId'] === 'string'
+          ? params['turnId']
+          : undefined;
+      const isStaleReqTurn = !activeTurn
+        || isForeignThread
+        || (pendingAbortedTurnStarts > 0 && !activeTurnId)
+        || Boolean(reqTurnId && (abortedTurnIds.has(reqTurnId) || (activeTurnId && reqTurnId !== activeTurnId)));
       if (
         method === 'item/commandExecution/requestApproval'
         || method === 'item/fileChange/requestApproval'
         || method === 'item/permissions/requestApproval'
       ) {
-        let command: string | undefined;
-        let unverifiableReason: string | undefined;
-        for (const key of ['command', 'cmd', 'script'] as const) {
-          if (key in params && params[key] !== undefined) {
-            const val = params[key];
-            if (typeof val === 'string') {
-              if (val.trim()) {
-                command = command ?? val.trim();
-              } else {
-                unverifiableReason = unverifiableReason ?? `Codex "${key}" string is empty or whitespace`;
-              }
-            } else if ((key === 'command' || key === 'cmd') && Array.isArray(val)) {
-              if (val.length > 0 && val.every((x) => typeof x === 'string' && x.trim().length > 0)) {
-                command = command ?? (val as string[]).join(' ');
-              } else {
-                unverifiableReason = unverifiableReason ?? `Codex "${key}" array is empty or contains non-string elements`;
-              }
-            } else {
-              unverifiableReason = unverifiableReason ?? `Codex "${key}" payload is not a string or argv array`;
-            }
-          }
-        }
-        if ('commands' in params && params['commands'] !== undefined) {
-          const cmds = params['commands'];
-          if (Array.isArray(cmds) && cmds.length > 0 && cmds.every((x) => typeof x === 'string' && x.trim().length > 0)) {
-            command = command ?? (cmds as string[]).join(' && ');
-          } else {
-            unverifiableReason = unverifiableReason ?? 'Codex commands array is empty or contains non-string elements';
-          }
-        }
-        const targetPaths: string[] = [];
-        if (typeof params['path'] === 'string') targetPaths.push(params['path']);
-        if (typeof params['filePath'] === 'string') targetPaths.push(params['filePath']);
-        if (Array.isArray(params['paths'])) {
-          for (const p of params['paths']) if (typeof p === 'string') targetPaths.push(p);
+        if (isStaleReqTurn) {
+          writeMsg({ jsonrpc: '2.0', id, result: { decision: 'decline' } });
+          return;
         }
         const isCmd = method.includes('command');
         const isPerm = method.includes('permissions');
         const toolName = isCmd ? 'exec' : isPerm ? 'permissions' : 'write';
+        const baseRiskClass: 'exec' | 'admin' | 'write' = isCmd ? 'exec' : isPerm ? 'admin' : 'write';
+        const extracted = extractHarnessApprovalTargets({
+          toolName,
+          riskClass: baseRiskClass,
+          kind: isCmd ? 'command' : isPerm ? 'permissions' : 'file-change',
+          rawInput: params,
+        });
+        const command = extracted.primaryCommand;
+        const targetPaths = [...extracted.targetPaths];
+        const unverifiableReason = extracted.unverifiableReason;
         const outcome = await evaluateCodexApproval({
           callId: String(params['itemId'] ?? params['approvalId'] ?? randomUUID()),
           toolName,
-          riskClass: isCmd ? 'exec' : isPerm ? 'admin' : 'write',
+          riskClass: extracted.commands.length > 0 ? 'exec' : baseRiskClass,
           kind: isCmd ? 'command' : isPerm ? 'permissions' : 'file-change',
           summary: command ? `Codex command: ${redactLocalText(command).slice(0, 80)}` : `Codex ${method}`,
           command,
@@ -419,6 +572,16 @@ export class CodexAgentDriver implements AgentDriver {
 
       if (method === 'item/tool/requestUserInput') {
         const questions = Array.isArray(params['questions']) ? params['questions'] : [];
+        if (isStaleReqTurn) {
+          const answers = Object.create(null) as Record<string, { readonly answers: readonly string[] }>;
+          for (let i = 0; i < questions.length; i += 1) {
+            const qr = asRecord(questions[i]);
+            const qId = typeof qr?.['id'] === 'string' && qr['id'].trim() ? qr['id'].trim() : `q_${i}`;
+            answers[qId] = { answers: ['no'] };
+          }
+          writeMsg({ jsonrpc: '2.0', id, result: { answers } });
+          return;
+        }
         const qTexts = questions
           .map((q) => {
             const qr = asRecord(q);
@@ -433,7 +596,7 @@ export class CodexAgentDriver implements AgentDriver {
           summary: redactLocalText(qTexts.join('; ') || 'Codex tool requested confirmation').slice(0, 120),
           rawInput: params,
         });
-        const answers: Record<string, { readonly answers: readonly string[] }> = {};
+        const answers = Object.create(null) as Record<string, { readonly answers: readonly string[] }>;
         for (let i = 0; i < questions.length; i += 1) {
           const qr = asRecord(questions[i]);
           const qId = typeof qr?.['id'] === 'string' && qr['id'].trim() ? qr['id'].trim() : `q_${i}`;
@@ -447,7 +610,21 @@ export class CodexAgentDriver implements AgentDriver {
     };
 
     const handleNotification = (method: string, params: Record<string, unknown>): void => {
+      const notifThreadId = extractParamThreadId(params);
+      if (notifThreadId && threadId && notifThreadId !== threadId) {
+        return;
+      }
       if (!activeTurn) return;
+      if (pendingAbortedTurnStarts > 0 && !activeTurnId) return;
+      const notifTurnObj = asRecord(params['turn']);
+      const notifTurnId = typeof notifTurnObj?.['id'] === 'string'
+        ? notifTurnObj['id']
+        : typeof params['turnId'] === 'string'
+          ? params['turnId']
+          : undefined;
+      if (notifTurnId && (abortedTurnIds.has(notifTurnId) || (activeTurnId && notifTurnId !== activeTurnId))) {
+        return;
+      }
       if (method === 'item/agentMessage/delta') {
         const delta = typeof params['delta'] === 'string' ? params['delta'] : '';
         if (delta) {
@@ -478,25 +655,60 @@ export class CodexAgentDriver implements AgentDriver {
         const callId = String(item['id'] ?? '');
         const type = String(item['type'] ?? 'tool');
         if (callId && type !== 'agentMessage') {
-          activeTurn.callbacks.onToolResult(callId, item['status'] === 'failed' ? 'error' : 'done');
+          activeTurn.callbacks.onToolResult(
+            callId,
+            item['status'] === 'failed' || item['status'] === 'declined' ? 'error' : 'done',
+          );
         }
       } else if (method === 'thread/tokenUsage/updated') {
-        const usage = asRecord(params['usage']) ?? params;
+        const tokenUsage = asRecord(params['tokenUsage']);
+        const usage = asRecord(tokenUsage?.['last']) ?? asRecord(tokenUsage?.['total']) ?? asRecord(params['usage']) ?? params;
         const inputTokens = typeof usage['inputTokens'] === 'number' ? usage['inputTokens'] : typeof usage['input_tokens'] === 'number' ? usage['input_tokens'] : 0;
         const outputTokens = typeof usage['outputTokens'] === 'number' ? usage['outputTokens'] : typeof usage['output_tokens'] === 'number' ? usage['output_tokens'] : 0;
-        activeTurn.callbacks.onUsage?.({ inputTokens, outputTokens });
+        const cacheReadTokens = typeof usage['cachedInputTokens'] === 'number'
+          ? usage['cachedInputTokens']
+          : typeof usage['cached_input_tokens'] === 'number'
+            ? usage['cached_input_tokens']
+            : undefined;
+        const turnUsage: DriverTurnUsage = {
+          inputTokens,
+          outputTokens,
+          ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+        };
+        activeTurn.usage = turnUsage;
+        activeTurn.callbacks.onUsage?.(turnUsage);
       } else if (method === 'turn/completed') {
+        const turnObj = asRecord(params['turn']) ?? params;
+        const completedTurnId = typeof turnObj['id'] === 'string'
+          ? turnObj['id']
+          : typeof params['turnId'] === 'string'
+            ? params['turnId']
+            : undefined;
+        // Ignore stale turn/completed from an earlier aborted turn so Turn 2 is never cancelled!
+        if (completedTurnId && activeTurnId && completedTurnId !== activeTurnId) {
+          return;
+        }
         const turn = activeTurn;
         activeTurn = null;
         activeTurnId = undefined;
-        completedTurns += 1;
-        const status = String(params['status'] ?? 'completed');
+        const status = String(turnObj['status'] ?? params['status'] ?? 'completed');
         if (status === 'failed') {
-          const errStr = String(params['error'] ?? 'Codex turn failed');
+          const rawErr = turnObj['error'] ?? params['error'];
+          const errRec = asRecord(rawErr);
+          const errStr = typeof rawErr === 'string'
+            ? rawErr
+            : typeof errRec?.['message'] === 'string'
+              ? errRec['message']
+              : 'Codex turn failed';
           const prefix = isRateLimitOrQuotaError(errStr) ? 'Codex rate/quota limit reached: ' : '';
           turn.reject(new Error(`${prefix}${errStr}`));
         } else {
-          turn.resolve({ content: turn.output, cancelled: status === 'interrupted' || status === 'cancelled' });
+          completedTurns += 1;
+          turn.resolve({
+            content: turn.output,
+            cancelled: status === 'interrupted' || status === 'cancelled',
+            ...(turn.usage ? { usage: turn.usage } : {}),
+          });
         }
       }
     };
@@ -505,40 +717,58 @@ export class CodexAgentDriver implements AgentDriver {
       const reader = proc.stdout.getReader();
       const decoder = new TextDecoder();
       const lineBuf = new NdjsonLineBuffer(MAX_CODEX_NDJSON_LINE_CHARS);
+      const processLine = (line: string): void => {
+        let parsed: unknown;
+        try { parsed = JSON.parse(line); } catch { return; }
+        const msg = asRecord(parsed);
+        if (!msg) return;
+        const id = msg['id'];
+        const method = typeof msg['method'] === 'string' ? msg['method'] : undefined;
+        if (method && (typeof id === 'number' || typeof id === 'string')) {
+          void handleServerRequest(id, method, asRecord(msg['params']) ?? {});
+        } else if (method) {
+          handleNotification(method, asRecord(msg['params']) ?? {});
+        } else if (typeof id === 'number') {
+          const p = pending.get(id);
+          if (p) {
+            pending.delete(id);
+            if (p.timer) clearTimeout(p.timer);
+            const err = asRecord(msg['error']);
+            if (err) {
+              p.onRejectSync?.();
+              p.reject(new Error(String(err['message'] ?? 'Codex RPC error')));
+            } else {
+              p.onResolveSync?.(msg['result']);
+              p.resolve(msg['result']);
+            }
+          }
+        }
+      };
       try {
         while (!closed) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done) {
+            const tail = decoder.decode();
+            if (tail) {
+              for (const line of lineBuf.push(tail)) processLine(line);
+            }
+            for (const line of lineBuf.flush()) processLine(line);
+            break;
+          }
           if (!value) continue;
           for (const line of lineBuf.push(decoder.decode(value, { stream: true }))) {
-            let msg: Record<string, unknown>;
-            try { msg = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
-            const id = msg['id'];
-            const method = typeof msg['method'] === 'string' ? msg['method'] : undefined;
-            if (method && (typeof id === 'number' || typeof id === 'string')) {
-              void handleServerRequest(id, method, asRecord(msg['params']) ?? {});
-            } else if (method) {
-              handleNotification(method, asRecord(msg['params']) ?? {});
-            } else if (typeof id === 'number') {
-              const p = pending.get(id);
-              if (p) {
-                pending.delete(id);
-                if (p.timer) clearTimeout(p.timer);
-                const err = asRecord(msg['error']);
-                if (err) p.reject(new Error(String(err['message'] ?? 'Codex RPC error')));
-                else p.resolve(msg['result']);
-              }
-            }
+            processLine(line);
           }
         }
       } catch (err) {
         stderrRing.append(err instanceof Error ? err.message : String(err));
       } finally {
+        disconnected = true;
         reader.releaseLock();
-        const tail = stderrRing.tail();
-        const suffix = tail ? ` (stderr: ${tail})` : '';
+        const suffix = disconnectSuffix();
         for (const p of pending.values()) {
           if (p.timer) clearTimeout(p.timer);
+          p.onRejectSync?.();
           p.reject(new Error(`Codex app-server disconnected${suffix}`));
         }
         pending.clear();
@@ -560,12 +790,15 @@ export class CodexAgentDriver implements AgentDriver {
       }, handshakeTimeoutMs);
       writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
 
-      const mcpServersCfg: Record<string, unknown> = {};
+      const forbiddenMcpKeys = new Set(['__proto__', 'constructor', 'prototype']);
+      const mcpServersCfg = Object.create(null) as Record<string, unknown>;
       for (const s of sessionOpts.mcpServers ?? []) {
+        const id = s.id.trim();
+        if (!id || forbiddenMcpKeys.has(id)) continue;
         if (s.command && s.command.length > 0 && s.command[0]) {
-          mcpServersCfg[s.id] = { command: s.command[0], args: s.command.slice(1), ...(s.env ? { env: s.env } : {}) };
+          mcpServersCfg[id] = { command: s.command[0], args: s.command.slice(1), ...(s.env ? { env: s.env } : {}) };
         } else if (s.url) {
-          mcpServersCfg[s.id] = { url: s.url, ...(s.headers ? { http_headers: s.headers } : {}) };
+          mcpServersCfg[id] = { url: s.url, ...(s.headers ? { http_headers: s.headers } : {}) };
         }
       }
       const developerInstructions = buildConciseHarnessAppendPrompt({
@@ -573,11 +806,12 @@ export class CodexAgentDriver implements AgentDriver {
         mcpServerIds: (sessionOpts.mcpServers ?? []).map((s) => s.id),
       });
       // ALWAYS enforce approvalPolicy: 'on-request' so Codex never bypasses GoodVibes policy
+      const normalizedStartModel = sessionOpts.model ? normalizeCodexModelId(sessionOpts.model) : undefined;
       const started = asRecord(await request('thread/start', {
         cwd: sessionOpts.cwd,
         approvalPolicy: 'on-request',
         developerInstructions,
-        ...(sessionOpts.model ? { model: sessionOpts.model.replace(/^openai\//i, '') } : {}),
+        ...(normalizedStartModel ? { model: normalizedStartModel } : {}),
         ...(Object.keys(mcpServersCfg).length > 0 ? { config: { mcp_servers: mcpServersCfg } } : {}),
       }, handshakeTimeoutMs));
       const threadObj = asRecord(started?.['thread']);
@@ -588,11 +822,23 @@ export class CodexAgentDriver implements AgentDriver {
       throw err;
     }
 
-    let sentFirstTurn = false;
+    let activeModel = sessionOpts.model;
+    let handoffPrefix = formatHandoffPrefix(sessionOpts);
+    let stopPromise: Promise<void> | null = null;
     return {
       driverId: 'codex',
       sessionId: sessionOpts.sessionId,
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+        if (closed || stopping || disconnected) {
+          throw new Error(
+            disconnected && !closed && !stopping
+              ? `Codex app-server disconnected${disconnectSuffix()}`
+              : `Codex session "${sessionOpts.sessionId}" is already closed`,
+          );
+        }
+        if (activeTurn) {
+          throw new Error(`Codex session "${sessionOpts.sessionId}" already has a turn in flight`);
+        }
         if (signal.aborted) {
           return { content: '', cancelled: true };
         }
@@ -600,13 +846,9 @@ export class CodexAgentDriver implements AgentDriver {
           throw new Error(`Codex session reached maxTurns limit (${sessionOpts.maxTurns})`);
         }
         const promptParts: string[] = [];
-        if (!sentFirstTurn) {
-          sentFirstTurn = true;
-          if (sessionOpts.systemPrompt) promptParts.push(`[System context]\n${sessionOpts.systemPrompt}`);
-          if (sessionOpts.history && sessionOpts.history.length > 0) {
-            const hist = sessionOpts.history.slice(-20).map((m) => `${m.role}: ${m.content}`).join('\n');
-            promptParts.push(`[Prior conversation]\n${hist}`);
-          }
+        if (handoffPrefix) {
+          promptParts.push(handoffPrefix.trimEnd());
+          handoffPrefix = '';
         }
         if (callbacks.attachments && callbacks.attachments.length > 0) {
           const attList = callbacks.attachments.map((a) => `- ${a.name} (${a.mimeType}${a.path ? `, path=${a.path}` : ''})`).join('\n');
@@ -617,6 +859,8 @@ export class CodexAgentDriver implements AgentDriver {
 
         return new Promise<DriverTurnResult>((resolve, reject) => {
           let abortRequested = false;
+          let turnStartSettled = false;
+          let countedAbortedStart = false;
           let cancelFallbackTimer: ReturnType<typeof setTimeout> | null = null;
           const cleanup = (): void => {
             signal.removeEventListener('abort', onAbort);
@@ -625,61 +869,101 @@ export class CodexAgentDriver implements AgentDriver {
               cancelFallbackTimer = null;
             }
           };
+          const myTurn: ActiveTurn = {
+            callbacks,
+            signal,
+            output: '',
+            outputTruncated: false,
+            resolve: (r) => { cleanup(); resolve(r); },
+            reject: (e) => { cleanup(); reject(e); },
+          };
           const armCancelFallback = (): void => {
             if (cancelFallbackTimer) return;
             cancelFallbackTimer = setTimeout(() => {
-              if (activeTurn) {
-                const t = activeTurn;
+              if (activeTurn === myTurn) {
+                markAbortedTurnId(activeTurnId);
                 activeTurn = null;
                 activeTurnId = undefined;
-                t.resolve({ content: t.output, cancelled: true });
+                myTurn.resolve({ content: myTurn.output, cancelled: true });
               }
             }, 2_000);
             (cancelFallbackTimer as unknown as { unref?: () => void }).unref?.();
           };
           const onAbort = (): void => {
             abortRequested = true;
-            if (activeTurnId) {
+            if (activeTurn === myTurn && activeTurnId) {
               void request('turn/interrupt', { threadId, turnId: activeTurnId }, 2_000).catch(() => {});
               armCancelFallback();
-            } else if (activeTurn) {
-              const t = activeTurn;
+            } else if (activeTurn === myTurn) {
+              if (!turnStartSettled && !countedAbortedStart) {
+                countedAbortedStart = true;
+                pendingAbortedTurnStarts += 1;
+              }
               activeTurn = null;
-              t.resolve({ content: t.output, cancelled: true });
+              myTurn.resolve({ content: myTurn.output, cancelled: true });
             }
           };
-          activeTurn = {
-            callbacks,
-            output: '',
-            outputTruncated: false,
-            resolve: (r) => { cleanup(); resolve(r); },
-            reject: (e) => { cleanup(); reject(e); },
-          };
+          activeTurn = myTurn;
           signal.addEventListener('abort', onAbort, { once: true });
-          void request('turn/start', {
-            threadId,
-            input: [{ type: 'text', text: fullPrompt }],
-            ...(sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none'
-              ? { effort: sessionOpts.reasoningEffort === 'max' ? 'high' : sessionOpts.reasoningEffort }
-              : {}),
-          }).then((res) => {
-            const r = asRecord(res);
-            const t = asRecord(r?.['turn']);
-            activeTurnId = typeof t?.['id'] === 'string' ? t['id'] : typeof r?.['turnId'] === 'string' ? r['turnId'] : undefined;
-            if (abortRequested && activeTurnId) {
-              void request('turn/interrupt', { threadId, turnId: activeTurnId }, 2_000).catch(() => {});
-              armCancelFallback();
+          const clearAbortedStartCounter = (): void => {
+            turnStartSettled = true;
+            if (countedAbortedStart) {
+              countedAbortedStart = false;
+              pendingAbortedTurnStarts = Math.max(0, pendingAbortedTurnStarts - 1);
             }
-          }).catch((err: unknown) => {
-            if (activeTurn) {
-              const t = activeTurn;
+          };
+          const normalizedTurnModel = activeModel ? normalizeCodexModelId(activeModel) : undefined;
+          void request(
+            'turn/start',
+            {
+              threadId,
+              input: [{ type: 'text', text: fullPrompt }],
+              ...(normalizedTurnModel ? { model: normalizedTurnModel } : {}),
+              ...(sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none'
+                ? { effort: sessionOpts.reasoningEffort === 'max' ? 'high' : sessionOpts.reasoningEffort }
+                : {}),
+            },
+            undefined,
+            {
+              onResolveSync: (res) => {
+                clearAbortedStartCounter();
+                const r = asRecord(res);
+                const t = asRecord(r?.['turn']);
+                const startedTurnId = typeof t?.['id'] === 'string' ? t['id'] : typeof r?.['turnId'] === 'string' ? r['turnId'] : undefined;
+                if (activeTurn !== myTurn) {
+                  if (abortRequested && startedTurnId) {
+                    markAbortedTurnId(startedTurnId);
+                    void request('turn/interrupt', { threadId, turnId: startedTurnId }, 2_000).catch(() => {});
+                  }
+                  return;
+                }
+                activeTurnId = startedTurnId;
+                if (abortRequested && activeTurnId) {
+                  markAbortedTurnId(activeTurnId);
+                  void request('turn/interrupt', { threadId, turnId: activeTurnId }, 2_000).catch(() => {});
+                  armCancelFallback();
+                }
+              },
+              onRejectSync: () => {
+                clearAbortedStartCounter();
+              },
+            },
+          ).catch((err: unknown) => {
+            if (activeTurn === myTurn) {
               activeTurn = null;
-              t.reject(err instanceof Error ? err : new Error(String(err)));
+              myTurn.reject(err instanceof Error ? err : new Error(String(err)));
             }
           });
         });
       },
       steer: async (prompt: string) => {
+        if (closed || stopping || disconnected) {
+          throw new Error(
+            disconnected && !closed && !stopping
+              ? `Codex app-server disconnected${disconnectSuffix()}`
+              : `Codex session "${sessionOpts.sessionId}" is closed`,
+          );
+        }
         if (activeTurnId) {
           await request('turn/steer', {
             threadId,
@@ -694,25 +978,70 @@ export class CodexAgentDriver implements AgentDriver {
         }
       },
       setModel: async (model: string) => {
+        if (closed || stopping || disconnected) {
+          throw new Error(
+            disconnected && !closed && !stopping
+              ? `Codex app-server disconnected${disconnectSuffix()}`
+              : `Codex session "${sessionOpts.sessionId}" is closed`,
+          );
+        }
         assertDriverModelCompatible('codex', model);
-        await request('thread/setModel', { threadId, model: model.replace(/^openai\//i, '') }).catch(() => {});
+        const normalizedModel = normalizeCodexModelId(model);
+        activeModel = model;
+        if (normalizedModel) {
+          await request('thread/setModel', { threadId, model: normalizedModel }).catch((err) => {
+            if (closed || stopping || disconnected) throw err;
+          });
+        }
       },
       rollback: async (turns: number) => {
-        await request('thread/rollback', { threadId, numTurns: turns });
+        if (closed || stopping || disconnected) {
+          throw new Error(
+            disconnected && !closed && !stopping
+              ? `Codex app-server disconnected${disconnectSuffix()}`
+              : `Codex session "${sessionOpts.sessionId}" is closed`,
+          );
+        }
+        if (activeTurn !== null) {
+          throw new Error(`Codex session "${sessionOpts.sessionId}" cannot roll back while a turn is in flight`);
+        }
+        if (!Number.isFinite(turns)) {
+          throw new Error(`Invalid rollback turn count: ${turns}`);
+        }
+        const count = Math.floor(turns);
+        if (count <= 0) return true;
+        await request('thread/rollback', { threadId, numTurns: count });
         return true;
       },
       stop: async () => {
-        if (closed) return;
-        await stopChildGracefully(proc, {
-          cancel: async () => {
-            if (activeTurnId) {
-              await request('turn/interrupt', { threadId, turnId: activeTurnId }, 2_000).catch(() => {});
-            }
-          },
-          graceMs: 250,
-          forcedExitMs: 5_000,
-        });
-        closed = true;
+        if (stopPromise) return stopPromise;
+        stopPromise = (async () => {
+          if (closed) return;
+          stopping = true;
+          sessionAbort.abort();
+          await stopChildGracefully(proc, {
+            cancel: async () => {
+              if (activeTurnId && !disconnected) {
+                await request('turn/interrupt', { threadId, turnId: activeTurnId }, 2_000, { allowWhileStopping: true }).catch(() => {});
+              }
+            },
+            graceMs: 250,
+            forcedExitMs: 5_000,
+          });
+          closed = true;
+          activeTurnId = undefined;
+          for (const p of pending.values()) {
+            if (p.timer) clearTimeout(p.timer);
+            p.reject(new Error('Codex session stopped'));
+          }
+          pending.clear();
+          if (activeTurn) {
+            const turn = activeTurn;
+            activeTurn = null;
+            turn.reject(new Error('Codex session stopped'));
+          }
+        })();
+        return stopPromise;
       },
     };
   }

@@ -1,4 +1,11 @@
-import { assertSafeServiceBaseUrlResolved, readBoundedTextStrict } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  pinnedHttpRequestAnyAddress,
+  readBoundedTextStrict,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+  type ResolvedDestination,
+} from '@goodvibes/sandbox';
 
 /**
  * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
@@ -14,6 +21,7 @@ export interface CaldavConfig {
   readonly username: string;
   readonly password: string;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
 
 export interface CaldavCollection {
@@ -55,7 +63,12 @@ function unescapeXml(raw: string): string {
 function extractXmlTag(block: string, localTag: string): string | undefined {
   const re = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${localTag}\\b[^>]*>([\\s\\S]*?)</(?:[a-zA-Z0-9_-]+:)?${localTag}>`, 'i');
   const m = re.exec(block);
-  return m ? unescapeXml(m[1]!.trim()) : undefined;
+  if (!m) return undefined;
+  const decoded = m[1]!.replace(
+    /<!\[CDATA\[([\s\S]*?)\]\]>|([\s\S]+?)(?=<!\[CDATA\[|$)/g,
+    (_seg, cdata: string | undefined, text: string | undefined) => (cdata !== undefined ? cdata : unescapeXml(text ?? '')),
+  );
+  return decoded.trim();
 }
 
 function splitXmlResponses(xml: string): string[] {
@@ -68,15 +81,57 @@ function splitXmlResponses(xml: string): string[] {
   return out;
 }
 
-async function resolveCaldavUrl(rawUrl: string, fetchImpl: typeof fetch): Promise<string> {
-  return fetchImpl === fetch
-    ? assertSafeServiceBaseUrlResolved(rawUrl, 'CalDAV URL', { preserveTrailingSlash: true })
-    : rawUrl;
+async function resolveCaldavDestination(
+  rawUrl: string,
+  fetchImpl: typeof fetch,
+  dnsLookupFn?: DnsLookupFn,
+): Promise<ResolvedDestination> {
+  // Always enforce synchronous metadata/scheme/credential validation even when fetchImpl is injected
+  const normalized = assertSafeServiceBaseUrl(rawUrl, 'CalDAV URL', { preserveTrailingSlash: true });
+  if (fetchImpl === fetch || dnsLookupFn) {
+    return resolveSafeServiceDestination(normalized, 'CalDAV URL', {
+      preserveTrailingSlash: true,
+      ...(dnsLookupFn ? { dnsLookupFn } : {}),
+    });
+  }
+  return { url: new URL(normalized), addresses: [] };
+}
+
+async function caldavRequest(
+  dest: ResolvedDestination,
+  fetchImpl: typeof fetch,
+  init: {
+    readonly method: string;
+    readonly headers: Record<string, string>;
+    readonly body?: string | undefined;
+    readonly signal: AbortSignal;
+  },
+): Promise<Response> {
+  if (fetchImpl === fetch && dest.addresses.length > 0) {
+    const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+      method: init.method,
+      headers: init.headers,
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      signal: init.signal,
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`CalDAV redirect rejected (HTTP ${resp.status})`);
+    }
+    return resp;
+  }
+  return fetchImpl(dest.url.toString(), {
+    method: init.method,
+    redirect: 'error',
+    headers: init.headers,
+    ...(init.body !== undefined ? { body: init.body } : {}),
+    signal: init.signal,
+  });
 }
 
 export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<CaldavCollection[]> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
-  const url = await resolveCaldavUrl(cfg.baseUrl, fetchImpl);
+  const dest = await resolveCaldavDestination(cfg.baseUrl, fetchImpl, cfg.dnsLookupFn);
   const body = `<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop>
@@ -85,9 +140,8 @@ export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<Caldav
   </d:prop>
 </d:propfind>`;
 
-  const resp = await fetchImpl(url, {
+  const resp = await caldavRequest(dest, fetchImpl, {
     method: 'PROPFIND',
-    redirect: 'error',
     headers: authHeaders(cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
     body,
     signal: AbortSignal.timeout(15_000),
@@ -112,10 +166,17 @@ export async function reportCaldavEvents(
   params?: { readonly fromIso?: string | undefined; readonly toIso?: string | undefined },
 ): Promise<CaldavResource[]> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
-  const url = await resolveCaldavUrl(cfg.baseUrl, fetchImpl);
-  const fmtIcsUtc = (iso: string): string => new Date(iso).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  const dest = await resolveCaldavDestination(cfg.baseUrl, fetchImpl, cfg.dnsLookupFn);
+  const url = dest.url.toString();
+  const fmtIcsUtc = (iso: string, label: string): string => {
+    const ms = Date.parse(iso);
+    if (Number.isNaN(ms)) {
+      throw new Error(`Invalid CalDAV ${label} ISO timestamp: "${iso}"`);
+    }
+    return new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  };
   const timeRangeAttr = params?.fromIso && params?.toIso
-    ? `<c:time-range start="${fmtIcsUtc(params.fromIso)}" end="${fmtIcsUtc(params.toIso)}"/>`
+    ? `<c:time-range start="${fmtIcsUtc(params.fromIso, 'fromIso')}" end="${fmtIcsUtc(params.toIso, 'toIso')}"/>`
     : '';
 
   const body = `<?xml version="1.0" encoding="utf-8"?>
@@ -131,9 +192,8 @@ export async function reportCaldavEvents(
   </c:filter>
 </c:calendar-query>`;
 
-  const resp = await fetchImpl(url, {
+  const resp = await caldavRequest(dest, fetchImpl, {
     method: 'REPORT',
-    redirect: 'error',
     headers: authHeaders(cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
     body,
     signal: AbortSignal.timeout(20_000),
@@ -157,6 +217,53 @@ export async function reportCaldavEvents(
   return out;
 }
 
+async function resolveSameOriginCaldavResourceDest(
+  baseUrl: string,
+  resourceUrl: string,
+  fetchImpl: typeof fetch,
+  dnsLookupFn?: DnsLookupFn,
+): Promise<ResolvedDestination> {
+  const safeBase = await resolveCaldavDestination(baseUrl, fetchImpl, dnsLookupFn);
+  const baseOrigin = safeBase.url.origin;
+  let candidate: URL;
+  try {
+    candidate = new URL(resourceUrl, safeBase.url);
+  } catch {
+    throw new Error(`Invalid CalDAV resource URL: "${resourceUrl}"`);
+  }
+  if (candidate.origin !== baseOrigin) {
+    throw new Error(
+      `Refused cross-origin CalDAV resource URL "${candidate.origin}" (expected origin "${baseOrigin}")`,
+    );
+  }
+  const safeResource = await resolveCaldavDestination(candidate.toString(), fetchImpl, dnsLookupFn);
+  if (safeResource.url.origin !== baseOrigin) {
+    throw new Error(
+      `Refused cross-origin CalDAV resource URL "${safeResource.url.origin}" (expected origin "${baseOrigin}")`,
+    );
+  }
+  return safeResource;
+}
+
+export async function getCaldavEvent(
+  cfg: CaldavConfig,
+  resourceUrl: string,
+): Promise<{ readonly icsData: string; readonly etag?: string | undefined }> {
+  const fetchImpl = cfg.fetchImpl ?? fetch;
+  const dest = await resolveSameOriginCaldavResourceDest(cfg.baseUrl, resourceUrl, fetchImpl, cfg.dnsLookupFn);
+  const resp = await caldavRequest(dest, fetchImpl, {
+    method: 'GET',
+    headers: authHeaders(cfg, { accept: 'text/calendar, */*' }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!resp.ok) {
+    throw new Error(`CalDAV GET failed: HTTP ${resp.status}`);
+  }
+  const icsData = await readBoundedTextStrict(resp, 2 * 1024 * 1024, 'CalDAV GET');
+  const etag = resp.headers.get('etag') ?? undefined;
+  return { icsData, ...(etag ? { etag } : {}) };
+}
+
 export async function putCaldavEvent(
   cfg: CaldavConfig,
   resourceUrl: string,
@@ -164,14 +271,13 @@ export async function putCaldavEvent(
   ifMatchEtag?: string,
 ): Promise<{ readonly ok: boolean; readonly etag?: string | undefined }> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
-  const url = await resolveCaldavUrl(resourceUrl, fetchImpl);
+  const dest = await resolveSameOriginCaldavResourceDest(cfg.baseUrl, resourceUrl, fetchImpl, cfg.dnsLookupFn);
   const headers = authHeaders(cfg, {
     'content-type': 'text/calendar; charset=utf-8',
     ...(ifMatchEtag ? { 'if-match': ifMatchEtag } : {}),
   });
-  const resp = await fetchImpl(url, {
+  const resp = await caldavRequest(dest, fetchImpl, {
     method: 'PUT',
-    redirect: 'error',
     headers,
     body: icsBody,
     signal: AbortSignal.timeout(15_000),
@@ -189,10 +295,9 @@ export async function deleteCaldavEvent(
   ifMatchEtag?: string,
 ): Promise<{ readonly deleted: boolean }> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
-  const url = await resolveCaldavUrl(resourceUrl, fetchImpl);
-  const resp = await fetchImpl(url, {
+  const dest = await resolveSameOriginCaldavResourceDest(cfg.baseUrl, resourceUrl, fetchImpl, cfg.dnsLookupFn);
+  const resp = await caldavRequest(dest, fetchImpl, {
     method: 'DELETE',
-    redirect: 'error',
     headers: authHeaders(cfg, ifMatchEtag ? { 'if-match': ifMatchEtag } : {}),
     signal: AbortSignal.timeout(15_000),
   });
@@ -204,27 +309,114 @@ export async function deleteCaldavEvent(
 
 export type RsvpStatus = 'ACCEPTED' | 'DECLINED' | 'TENTATIVE' | 'NEEDS-ACTION';
 
+export const SAFE_ATTENDEE_EMAIL_RE = /^[^\s\r\n\0;:,<>]+@[^\s\r\n\0;:,<>]+$/;
+
+export function isSafeAttendeeEmail(rawEmail: string): boolean {
+  if (/[\r\n\0]/.test(rawEmail)) return false;
+  const trimmed = rawEmail.trim();
+  return Boolean(trimmed) && SAFE_ATTENDEE_EMAIL_RE.test(trimmed);
+}
+
+/**
+ * Validate an attendee email string before interpolating into RFC 5545 `ATTENDEE:...mailto:<email>`
+ * properties or remote RSVP requests, rejecting CR/LF/NUL control characters and ICS parameter delimiters.
+ */
+export function assertSafeAttendeeEmail(rawEmail: string): string {
+  if (/[\r\n\0]/.test(rawEmail)) {
+    throw new Error('Invalid attendee email: control characters (CR/LF/NUL) are not allowed');
+  }
+  const trimmed = rawEmail.trim();
+  if (!trimmed || !SAFE_ATTENDEE_EMAIL_RE.test(trimmed)) {
+    throw new Error(`Invalid attendee email: "${trimmed}"`);
+  }
+  return trimmed;
+}
+
 /**
  * Update a specific attendee's `PARTSTAT` inside a VEVENT ICS payload cleanly (without duplicating lines).
  */
 export function patchAttendeePartstatInIcs(icsData: string, attendeeEmail: string, status: RsvpStatus): string {
-  const target = attendeeEmail.trim().toLowerCase();
+  const target = assertSafeAttendeeEmail(attendeeEmail).toLowerCase();
   const escapedTarget = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const exactMailtoRe = new RegExp(`:mailto:${escapedTarget}(?:$|\\s)`, 'i');
+  const exactMailtoRe = new RegExp(`^:mailto:${escapedTarget}(?:$|\\s)`, 'i');
   const lines = icsData.replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
   let found = false;
+  let inEvent = false;
+  let childDepth = 0;
   const updated = lines.map((line) => {
-    if (!/^ATTENDEE/i.test(line)) return line;
-    if (!exactMailtoRe.test(line.trim())) return line;
-    found = true;
-    if (/;PARTSTAT=[^;:]+/i.test(line)) {
-      return line.replace(/;PARTSTAT=[^;:]+/i, `;PARTSTAT=${status}`);
+    const trimmed = line.trim();
+    if (/^BEGIN:VEVENT$/i.test(trimmed)) {
+      inEvent = true;
+      childDepth = 0;
+      return line;
     }
-    const colon = line.indexOf(':');
-    return `${line.slice(0, colon)};PARTSTAT=${status}${line.slice(colon)}`;
+    if (/^END:VEVENT$/i.test(trimmed)) {
+      inEvent = false;
+      childDepth = 0;
+      return line;
+    }
+    if (!inEvent) return line;
+    if (/^BEGIN:/i.test(trimmed)) {
+      childDepth += 1;
+      return line;
+    }
+    if (/^END:/i.test(trimmed) && childDepth > 0) {
+      childDepth -= 1;
+      return line;
+    }
+    if (childDepth > 0) return line;
+    if (!/^ATTENDEE/i.test(line)) return line;
+    let colon = -1;
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+      } else if (ch === ':' && !inQuotes) {
+        colon = i;
+        break;
+      }
+    }
+    if (colon === -1) return line;
+    const header = line.slice(0, colon);
+    const value = line.slice(colon);
+    if (!exactMailtoRe.test(value.trim())) return line;
+    found = true;
+
+    const segments: string[] = [];
+    let segStart = 0;
+    inQuotes = false;
+    for (let i = 0; i < header.length; i += 1) {
+      const ch = header[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+      } else if (ch === ';' && !inQuotes) {
+        segments.push(header.slice(segStart, i));
+        segStart = i + 1;
+      }
+    }
+    segments.push(header.slice(segStart));
+
+    let replaced = false;
+    const nextSegments: string[] = [segments[0]!];
+    for (let i = 1; i < segments.length; i += 1) {
+      const seg = segments[i]!;
+      if (/^PARTSTAT=/i.test(seg)) {
+        if (!replaced) {
+          nextSegments.push(`PARTSTAT=${status}`);
+          replaced = true;
+        }
+      } else {
+        nextSegments.push(seg);
+      }
+    }
+    if (!replaced) {
+      nextSegments.push(`PARTSTAT=${status}`);
+    }
+    return `${nextSegments.join(';')}${value}`;
   });
   if (!found) {
-    const endIdx = updated.findIndex((l) => l.trim() === 'END:VEVENT');
+    const endIdx = updated.findIndex((l) => /^END:VEVENT$/i.test(l.trim()));
     const newLine = `ATTENDEE;PARTSTAT=${status}:mailto:${target}`;
     if (endIdx !== -1) updated.splice(endIdx, 0, newLine);
     else updated.push(newLine);

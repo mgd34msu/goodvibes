@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -131,19 +131,24 @@ export function InspectorPanels(props: {
   const [previewNonce, setPreviewNonce] = useState(0);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
 
+  const gitReqGenRef = useRef(0);
+
   const refreshGit = async (modeOverride?: 'head' | 'unstaged' | 'staged'): Promise<void> => {
     if (!activeCwd) return;
     const effectiveMode = modeOverride ?? diffMode;
+    const reqGen = ++gitReqGenRef.current;
     try {
       const [s, d, wt] = await Promise.all([
         client.call<GitStatusView>('git.status', { cwd: activeCwd }),
         client.call<{ diff: string }>('git.diff', { cwd: activeCwd, mode: effectiveMode }),
         client.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: activeCwd }),
       ]);
+      if (reqGen !== gitReqGenRef.current) return;
       setGitStatus(s);
       setGitDiff(d.diff);
       setWorktrees(wt.worktrees);
     } catch {
+      if (reqGen !== gitReqGenRef.current) return;
       setGitStatus(null);
       setGitDiff('');
       setWorktrees([]);
@@ -151,11 +156,13 @@ export function InspectorPanels(props: {
   };
 
   useEffect(() => {
-    if (state.connection !== 'connected') return;
+    if (state.connection !== 'connected') return undefined;
+    let cancelled = false;
     if (activeTab === 'git') void refreshGit();
     if (activeTab === 'terminal') {
       void client.call<{ sessions: Array<{ ptyId: string; shell: string; isNativePty: boolean }> }>('pty.list', {})
         .then((res) => {
+          if (cancelled) return;
           const mapped = res.sessions.map((s, i) => ({
             ptyId: s.ptyId,
             label: `Shell ${i + 1}`,
@@ -168,7 +175,11 @@ export function InspectorPanels(props: {
         })
         .catch(() => {});
     }
-  }, [activeTab, activeCwd, state.connection]);
+    return () => {
+      cancelled = true;
+      gitReqGenRef.current += 1;
+    };
+  }, [activeTab, activeCwd, state.connection, client]);
 
   const parsedDiffFiles = useMemo(() => parseUnifiedDiff(gitDiff), [gitDiff]);
   const visibleFleet = showBgServices ? state.fleet : state.fleet.filter((n) => !n.isBackgroundService);
@@ -877,6 +888,7 @@ export function InspectorPanels(props: {
                   key={activePtyId}
                   client={client}
                   ptyId={activePtyId}
+                  isNativePty={ptyTabs.find((t) => t.ptyId === activePtyId)?.isNativePty}
                   onNotify={onNotify}
                   onSendToChat={onSendToChat}
                   onKill={(id) => void killPtyTab(id)}

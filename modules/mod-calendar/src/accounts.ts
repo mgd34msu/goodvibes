@@ -1,8 +1,18 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafePublicHttpUrlResolved, readBoundedJsonStrict, readBoundedTextStrict } from '@goodvibes/sandbox';
-import type { RsvpStatus } from './caldav.ts';
+import {
+  assertSafePublicHttpUrl,
+  assertSafePublicHttpsUrl,
+  assertSafeServiceBaseUrl,
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  readBoundedTextStrict,
+  resolveSafePublicDestination,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
+import { assertSafeAttendeeEmail, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
+import { isValidCalendarDate, isValidIanaTimeZone, zonedWallClockToUtcMs } from './timezone.ts';
 
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
@@ -43,24 +53,75 @@ export interface CalendarSubscriptionRecord {
   readonly lastSyncedAt?: number | undefined;
 }
 
-function maskSubscriptionUrl(rawUrl: string): string {
+export function maskSubscriptionUrl(rawUrl: string, extraSecrets?: readonly string[]): string {
   try {
     const u = new URL(rawUrl);
+    const hadSearch = Boolean(u.search);
     u.username = '';
     u.password = '';
-    u.search = u.search ? '?[REDACTED]' : '';
+    u.pathname = u.pathname && u.pathname !== '/' ? '/[REDACTED]' : '';
+    u.search = hadSearch ? '?[REDACTED]' : '';
     u.hash = '';
-    return u.toString();
+    return redactLocalText(u.toString(), extraSecrets);
   } catch {
     return '[INVALID_URL]';
   }
 }
 
+function scrubSubscriptionErrorMessage(rawMessage: string, subscriptionUrl: string, extra?: readonly string[]): string {
+  const urlSecrets: string[] = [];
+  const trimmedUrl = subscriptionUrl.trim();
+  if (trimmedUrl.length >= 4) urlSecrets.push(trimmedUrl);
+  try {
+    const parsed = new URL(trimmedUrl);
+    if (parsed.pathname && parsed.pathname !== '/') {
+      const trimmedPath = parsed.pathname.replace(/^\/+/, '');
+      if (trimmedPath.length >= 4) urlSecrets.push(trimmedPath);
+      for (const seg of trimmedPath.split('/')) {
+        if (seg.length >= 4) urlSecrets.push(seg);
+      }
+    }
+    for (const [, val] of parsed.searchParams) {
+      if (val.length >= 4) urlSecrets.push(val);
+    }
+    if (parsed.search.length > 1) {
+      for (const part of parsed.search.slice(1).split('&')) {
+        const eqIdx = part.indexOf('=');
+        const rawVal = eqIdx === -1 ? part : part.slice(eqIdx + 1);
+        if (rawVal.length >= 4) urlSecrets.push(rawVal);
+      }
+    }
+    if (parsed.password && parsed.password.length >= 4) urlSecrets.push(parsed.password);
+  } catch {
+    // Best-effort token extraction
+  }
+  const maskedUrls = rawMessage.replace(/https?:\/\/[^\s"'<>)\]}]+/gi, (match) => {
+    const trailing = match.match(/[.,;:!?]+$/)?.[0] ?? '';
+    const candidate = trailing ? match.slice(0, -trailing.length) : match;
+    return `${maskSubscriptionUrl(candidate, extra)}${trailing}`;
+  });
+  return redactLocalText(maskedUrls, [...urlSecrets, ...(extra ?? [])]);
+}
+
+function normalizeUrlOrigin(raw?: string | null): string | null {
+  if (!raw) return null;
+  try {
+    return new URL(raw).origin.toLowerCase();
+  } catch {
+    return raw.trim().toLowerCase() || null;
+  }
+}
+
 export class CalendarAccountRegistry {
+  private readonly inflightRefresh = new Map<string, Promise<string>>();
+  private readonly accountGen = new Map<string, number>();
+
   constructor(
     private readonly db: Database,
     private readonly secretStore?: CalendarSecretStorePort,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly dnsLookupFn?: DnsLookupFn,
+    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_calendar_accounts (
@@ -97,7 +158,35 @@ export class CalendarAccountRegistry {
   }): CalendarAccountRecord {
     const id = input.id?.trim() || `cacc_${randomUUID().slice(0, 10)}`;
     if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id)) throw new Error('Invalid calendar account identifier');
+    if (input.credentials && !this.secretStore) {
+      throw new Error('Encrypted secret store is not configured; refusing to drop calendar account credentials.');
+    }
+    const trimmedCaldavUrl = input.caldavUrl?.trim();
+    const validatedCaldavUrl = trimmedCaldavUrl
+      ? assertSafeServiceBaseUrl(trimmedCaldavUrl, 'CalDAV URL', { preserveTrailingSlash: true })
+      : null;
+    const trimmedTokenEndpoint = input.tokenEndpoint?.trim();
+    const validatedTokenEndpoint = trimmedTokenEndpoint
+      ? assertSafePublicHttpsUrl(trimmedTokenEndpoint).toString()
+      : null;
+    const normalizedTenantId = input.tenantId?.trim() || null;
+
+    const existing = this.getAccount(id);
+    if (existing && input.credentials === undefined) {
+      const changed: string[] = [];
+      if (existing.provider !== input.provider) changed.push('provider');
+      if (normalizeUrlOrigin(existing.caldavUrl) !== normalizeUrlOrigin(validatedCaldavUrl)) changed.push('caldavUrl');
+      if ((existing.tokenEndpoint ?? null) !== validatedTokenEndpoint) changed.push('tokenEndpoint');
+      if ((existing.tenantId?.trim() || null) !== normalizedTenantId) changed.push('tenantId');
+      if (changed.length > 0) {
+        throw new Error(
+          `Refused updating calendar account "${id}": changing credential-bearing destination (${changed.join(', ')}) requires explicitly re-supplying credentials.`,
+        );
+      }
+    }
+
     const now = Date.now();
+    const extra = this.getExtraSecrets?.();
     this.db.query(
       `INSERT INTO mod_calendar_accounts
        (id, label, provider, email_or_user, caldav_url, token_endpoint, tenant_id, created_at, updated_at)
@@ -112,18 +201,20 @@ export class CalendarAccountRegistry {
          updated_at = excluded.updated_at`,
     ).run(
       id,
-      redactLocalText(input.label.trim()),
+      redactLocalText(input.label.trim(), extra),
       input.provider,
-      redactLocalText(input.emailOrUser.trim()),
-      input.caldavUrl?.trim() ?? null,
-      input.tokenEndpoint?.trim() ?? null,
-      input.tenantId?.trim() ?? null,
+      redactLocalText(input.emailOrUser.trim(), extra),
+      validatedCaldavUrl,
+      validatedTokenEndpoint,
+      normalizedTenantId,
       now,
       now,
     );
-    if (input.credentials && this.secretStore) {
-      this.secretStore.set(`calendar.account.${id}`, JSON.stringify(input.credentials));
+    if (input.credentials) {
+      this.secretStore!.set(`calendar.account.${id}`, JSON.stringify(input.credentials));
     }
+    this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
+    this.inflightRefresh.delete(id);
     return this.getAccount(id)!;
   }
 
@@ -158,6 +249,8 @@ export class CalendarAccountRegistry {
   }
 
   removeAccount(id: string): boolean {
+    this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
+    this.inflightRefresh.delete(id);
     this.secretStore?.delete(`calendar.account.${id}`);
     return this.db.query('DELETE FROM mod_calendar_accounts WHERE id = ?').run(id).changes > 0;
   }
@@ -173,11 +266,61 @@ export class CalendarAccountRegistry {
   }
 
   async resolveFreshAccessToken(accountId: string, nowMs = Date.now()): Promise<string> {
+    const existing = this.inflightRefresh.get(accountId);
+    if (existing) return existing;
+    const task = this.resolveFreshAccessTokenInner(accountId, nowMs).finally(() => {
+      if (this.inflightRefresh.get(accountId) === task) {
+        this.inflightRefresh.delete(accountId);
+      }
+    });
+    this.inflightRefresh.set(accountId, task);
+    return task;
+  }
+
+  private async publicRequest(
+    rawUrl: string,
+    init: {
+      readonly method?: string | undefined;
+      readonly headers?: Record<string, string> | undefined;
+      readonly body?: string | undefined;
+      readonly signal?: AbortSignal | undefined;
+      readonly requireHttps?: boolean | undefined;
+    },
+  ): Promise<Response> {
+    const parsed = init.requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
+    const shouldResolve = this.fetchImpl === fetch || this.dnsLookupFn !== undefined;
+    const dest = shouldResolve
+      ? await resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn, { requireHttps: init.requireHttps })
+      : { url: parsed, addresses: [] as readonly string[] };
+    if (this.fetchImpl === fetch && dest.addresses.length > 0) {
+      const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+        ...(init.method ? { method: init.method } : {}),
+        ...(init.headers ? { headers: init.headers } : {}),
+        ...(init.body !== undefined ? { body: init.body } : {}),
+        ...(init.signal ? { signal: init.signal } : {}),
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
+      }
+      return resp;
+    }
+    return this.fetchImpl(dest.url.toString(), {
+      ...(init.method ? { method: init.method } : {}),
+      redirect: 'error',
+      ...(init.headers ? { headers: init.headers } : {}),
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      ...(init.signal ? { signal: init.signal } : {}),
+    });
+  }
+
+  private async resolveFreshAccessTokenInner(accountId: string, nowMs: number): Promise<string> {
+    const gen = this.accountGen.get(accountId) ?? 0;
     const acc = this.getAccount(accountId);
     if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
     const creds = this.readCredentials(accountId);
     if (!creds) throw new Error(`No credentials stored for calendar account "${accountId}"`);
-    if (creds.accessToken && (!creds.expiresAt || creds.expiresAt - nowMs > 60_000)) {
+    if (creds.accessToken && (creds.expiresAt === undefined || creds.expiresAt - nowMs > 60_000)) {
       return creds.accessToken;
     }
     if (!creds.refreshToken || !creds.clientId) {
@@ -188,9 +331,6 @@ export class CalendarAccountRegistry {
       ?? (acc.provider === 'msgraph-oauth'
         ? `https://login.microsoftonline.com/${encodeURIComponent(acc.tenantId ?? 'common')}/oauth2/v2.0/token`
         : 'https://oauth2.googleapis.com/token');
-    const validatedUrl = this.fetchImpl === fetch
-      ? (await assertSafePublicHttpUrlResolved(tokenUrl)).toString()
-      : tokenUrl;
 
     const form = new URLSearchParams({
       grant_type: 'refresh_token',
@@ -198,9 +338,9 @@ export class CalendarAccountRegistry {
       client_id: creds.clientId,
     });
     if (creds.clientSecret) form.set('client_secret', creds.clientSecret);
-    const resp = await this.fetchImpl(validatedUrl, {
+    const resp = await this.publicRequest(tokenUrl, {
       method: 'POST',
-      redirect: 'error',
+      requireHttps: true,
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
       signal: AbortSignal.timeout(15_000),
@@ -210,6 +350,9 @@ export class CalendarAccountRegistry {
       access_token?: string; refresh_token?: string; expires_in?: number;
     };
     if (!payload.access_token) throw new Error('Calendar OAuth refresh returned no access_token');
+    if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
+      throw new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`);
+    }
     const updated: CalendarAccountCredentials = {
       ...creds,
       accessToken: payload.access_token,
@@ -223,7 +366,14 @@ export class CalendarAccountRegistry {
   /**
    * RSVP to a Google Calendar event via GET-then-PATCH so all other attendees are preserved intact.
    */
-  async rsvpGoogleEvent(accountId: string, eventId: string, attendeeEmail: string, status: RsvpStatus): Promise<{ readonly ok: boolean }> {
+  async rsvpGoogleEvent(
+    accountId: string,
+    eventId: string,
+    attendeeEmail: string,
+    status: RsvpStatus,
+    calendarId = 'primary',
+  ): Promise<{ readonly ok: boolean }> {
+    const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
     const token = await this.resolveFreshAccessToken(accountId);
     const mapStatus: Readonly<Record<RsvpStatus, string>> = {
       ACCEPTED: 'accepted',
@@ -231,9 +381,10 @@ export class CalendarAccountRegistry {
       TENTATIVE: 'tentative',
       'NEEDS-ACTION': 'needsAction',
     };
-    const eventUrl = `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`;
-    const getResp = await this.fetchImpl(eventUrl, {
-      redirect: 'error',
+    const cal = encodeURIComponent(calendarId.trim() || 'primary');
+    const eventUrl = `https://www.googleapis.com/calendar/v3/calendars/${cal}/events/${encodeURIComponent(eventId)}`;
+    const getResp = await this.publicRequest(eventUrl, {
+      requireHttps: true,
       headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
       signal: AbortSignal.timeout(15_000),
     });
@@ -244,16 +395,16 @@ export class CalendarAccountRegistry {
       attendees?: Array<Record<string, unknown>>;
     };
     const existingAttendees: Array<Record<string, unknown>> = Array.isArray(existing.attendees) ? [...existing.attendees] : [];
-    const targetLower = attendeeEmail.trim().toLowerCase();
+    const targetLower = safeEmail.toLowerCase();
     const idx = existingAttendees.findIndex((a) => typeof a['email'] === 'string' && a['email'].toLowerCase() === targetLower);
     if (idx !== -1) {
       existingAttendees[idx] = { ...existingAttendees[idx], responseStatus: mapStatus[status] };
     } else {
-      existingAttendees.push({ email: attendeeEmail.trim(), responseStatus: mapStatus[status] });
+      existingAttendees.push({ email: safeEmail, responseStatus: mapStatus[status] });
     }
-    const resp = await this.fetchImpl(eventUrl, {
+    const resp = await this.publicRequest(eventUrl, {
       method: 'PATCH',
-      redirect: 'error',
+      requireHttps: true,
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ attendees: existingAttendees }),
       signal: AbortSignal.timeout(15_000),
@@ -262,18 +413,191 @@ export class CalendarAccountRegistry {
     return { ok: true };
   }
 
+  async deleteGoogleEvent(accountId: string, eventId: string, calendarId = 'primary'): Promise<{ readonly deleted: boolean }> {
+    const token = await this.resolveFreshAccessToken(accountId);
+    const cal = encodeURIComponent(calendarId.trim() || 'primary');
+    const resp = await this.publicRequest(`https://www.googleapis.com/calendar/v3/calendars/${cal}/events/${encodeURIComponent(eventId)}`, {
+      method: 'DELETE',
+      requireHttps: true,
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    await resp.body?.cancel().catch(() => {});
+    if (!resp.ok && resp.status !== 404) throw new Error(`Google Calendar delete failed: HTTP ${resp.status}`);
+    return { deleted: resp.status !== 404 };
+  }
+
+  /** Fetch Microsoft Graph calendar events (`/v1.0/me/events`). */
+  async fetchMicrosoftGraphEvents(accountId: string, limit = 50): Promise<Array<{
+    readonly id: string;
+    readonly title: string;
+    readonly startIso: string;
+    readonly endIso: string;
+    readonly timeZone?: string | undefined;
+    readonly location?: string | undefined;
+    readonly notes?: string | undefined;
+    readonly organizer?: string | undefined;
+    readonly attendees?: ReadonlyArray<{ readonly email: string; readonly name?: string | undefined; readonly status: RsvpStatus }> | undefined;
+    readonly etag?: string | undefined;
+  }>> {
+    const token = await this.resolveFreshAccessToken(accountId);
+    const resp = await this.publicRequest(
+      `https://graph.microsoft.com/v1.0/me/events?$top=${Math.min(100, Math.max(1, limit))}&$select=id,subject,start,end,location,bodyPreview,organizer,attendees`,
+      {
+        requireHttps: true,
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/json',
+          prefer: 'outlook.timezone="UTC"',
+        },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (!resp.ok) throw new Error(`Microsoft Graph calendar sync failed: HTTP ${resp.status}`);
+    const data = (await readBoundedJsonStrict(resp, 1024 * 1024, 'Microsoft Graph calendar')) as {
+      value?: Array<{
+        id?: string;
+        '@odata.etag'?: string;
+        subject?: string;
+        start?: { dateTime?: string; timeZone?: string };
+        end?: { dateTime?: string; timeZone?: string };
+        location?: { displayName?: string };
+        bodyPreview?: string;
+        organizer?: { emailAddress?: { address?: string } };
+        attendees?: Array<{ emailAddress?: { address?: string; name?: string }; status?: { response?: string } }>;
+      }>;
+    };
+    const mapMsStatus = (s?: string): RsvpStatus => {
+      const low = (s ?? '').toLowerCase();
+      if (low === 'accepted' || low === 'organizer') return 'ACCEPTED';
+      if (low === 'declined') return 'DECLINED';
+      if (low === 'tentativelyaccepted' || low === 'tentative') return 'TENTATIVE';
+      return 'NEEDS-ACTION';
+    };
+    const normalizeGraphDt = (dt?: string, timeZone?: string): string => {
+      if (!dt) return '';
+      const trimmed = dt.trim();
+      if (/(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed)) {
+        const ms = Date.parse(trimmed);
+        return Number.isNaN(ms) ? '' : new Date(ms).toISOString();
+      }
+      const tz = timeZone?.trim();
+      if (tz && tz.toUpperCase() !== 'UTC' && tz.toUpperCase() !== 'ETC/UTC' && isValidIanaTimeZone(tz)) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/.exec(trimmed);
+        if (m) {
+          const year = Number.parseInt(m[1]!, 10);
+          const month = Number.parseInt(m[2]!, 10);
+          const day = Number.parseInt(m[3]!, 10);
+          const hour = Number.parseInt(m[4]!, 10);
+          const minute = Number.parseInt(m[5]!, 10);
+          const second = Number.parseInt(m[6] ?? '0', 10);
+          if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) return '';
+          const utcMs = zonedWallClockToUtcMs({ year, month, day, hour, minute, second }, tz);
+          return Number.isFinite(utcMs) ? new Date(utcMs).toISOString() : '';
+        }
+      }
+      const ms = Date.parse(`${trimmed}Z`);
+      return Number.isNaN(ms) ? '' : new Date(ms).toISOString();
+    };
+    const out: Array<{
+      id: string; title: string; startIso: string; endIso: string;
+      timeZone?: string | undefined; location?: string | undefined; notes?: string | undefined;
+      organizer?: string | undefined;
+      attendees?: ReadonlyArray<{ readonly email: string; readonly name?: string | undefined; readonly status: RsvpStatus }> | undefined;
+      etag?: string | undefined;
+    }> = [];
+    for (const ev of data.value ?? []) {
+      const startIso = normalizeGraphDt(ev.start?.dateTime, ev.start?.timeZone);
+      const endIso = normalizeGraphDt(ev.end?.dateTime, ev.end?.timeZone);
+      if (!ev.id || !ev.subject?.trim() || !startIso || !endIso || Date.parse(endIso) < Date.parse(startIso)) continue;
+      const attendees = (ev.attendees ?? [])
+        .filter((a) => typeof a.emailAddress?.address === 'string' && isSafeAttendeeEmail(a.emailAddress.address))
+        .map((a) => ({
+          email: a.emailAddress!.address!.trim(),
+          ...(a.emailAddress?.name ? { name: a.emailAddress.name } : {}),
+          status: mapMsStatus(a.status?.response),
+        }));
+      out.push({
+        id: ev.id,
+        title: ev.subject,
+        startIso,
+        endIso,
+        ...(ev.start?.timeZone ? { timeZone: ev.start.timeZone } : {}),
+        ...(ev.location?.displayName ? { location: ev.location.displayName } : {}),
+        ...(ev.bodyPreview ? { notes: ev.bodyPreview } : {}),
+        ...(ev.organizer?.emailAddress?.address ? { organizer: ev.organizer.emailAddress.address } : {}),
+        ...(attendees.length > 0 ? { attendees } : {}),
+        ...(ev['@odata.etag'] ? { etag: ev['@odata.etag'] } : {}),
+      });
+    }
+    return out;
+  }
+
+  /** RSVP to a Microsoft Graph calendar event (`/accept`, `/decline`, `/tentativelyAccept`). */
+  async rsvpMicrosoftGraphEvent(accountId: string, eventId: string, status: RsvpStatus): Promise<{ readonly ok: boolean }> {
+    if (status === 'NEEDS-ACTION') {
+      throw new Error('Microsoft Graph calendar RSVP does not support NEEDS-ACTION (use ACCEPTED, DECLINED, or TENTATIVE).');
+    }
+    const token = await this.resolveFreshAccessToken(accountId);
+    const action = status === 'ACCEPTED' ? 'accept' : status === 'DECLINED' ? 'decline' : 'tentativelyAccept';
+    const resp = await this.publicRequest(
+      `https://graph.microsoft.com/v1.0/me/events/${encodeURIComponent(eventId)}/${action}`,
+      {
+        method: 'POST',
+        requireHttps: true,
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ sendResponse: true }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    await resp.body?.cancel().catch(() => {});
+    if (!resp.ok) throw new Error(`Microsoft Graph RSVP failed: HTTP ${resp.status}`);
+    return { ok: true };
+  }
+
+  /** Delete a Microsoft Graph calendar event. */
+  async deleteMicrosoftGraphEvent(accountId: string, eventId: string): Promise<{ readonly deleted: boolean }> {
+    const token = await this.resolveFreshAccessToken(accountId);
+    const resp = await this.publicRequest(
+      `https://graph.microsoft.com/v1.0/me/events/${encodeURIComponent(eventId)}`,
+      {
+        method: 'DELETE',
+        requireHttps: true,
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    await resp.body?.cancel().catch(() => {});
+    if (!resp.ok && resp.status !== 404) throw new Error(`Microsoft Graph delete failed: HTTP ${resp.status}`);
+    return { deleted: resp.status !== 404 };
+  }
+
   /**
    * Subscribe to an external ICS feed (URL secret stored encrypted; only masked URL persisted in SQLite).
    */
   addSubscription(input: { readonly label: string; readonly url: string; readonly calendarId?: string | undefined }): CalendarSubscriptionRecord {
+    if (!this.secretStore) {
+      throw new Error('Encrypted secret store is not configured; refusing to drop calendar subscription URL.');
+    }
+    assertSafePublicHttpUrl(input.url);
     const id = `csub_${randomUUID().slice(0, 10)}`;
-    const maskedUrl = maskSubscriptionUrl(input.url);
-    const calendarId = redactLocalText(input.calendarId?.trim() || `sub_${id}`);
+    const extra = this.getExtraSecrets?.();
+    const maskedUrl = maskSubscriptionUrl(input.url, extra);
+    const calendarId = redactLocalText(input.calendarId?.trim() || `sub_${id}`, extra);
+    const label = redactLocalText(input.label.trim(), extra);
     this.db.query(
       'INSERT INTO mod_calendar_subscriptions (id, label, masked_url, calendar_id) VALUES (?, ?, ?, ?)',
-    ).run(id, redactLocalText(input.label.trim()), maskedUrl, calendarId);
-    this.secretStore?.set(`calendar.account.sub_${id}`, input.url.trim());
-    return { id, label: redactLocalText(input.label.trim()), maskedUrl, calendarId };
+    ).run(id, label, maskedUrl, calendarId);
+    this.secretStore.set(`calendar.subscription.${id}`, input.url.trim());
+    return { id, label, maskedUrl, calendarId };
+  }
+
+  removeSubscription(id: string): boolean {
+    const res = this.db.query('DELETE FROM mod_calendar_subscriptions WHERE id = ?').run(id);
+    if (res.changes > 0) {
+      this.secretStore?.delete(`calendar.subscription.${id}`);
+    }
+    return res.changes > 0;
   }
 
   listSubscriptions(): CalendarSubscriptionRecord[] {
@@ -301,22 +625,31 @@ export class CalendarAccountRegistry {
   }> {
     const sub = this.listSubscriptions().find((s) => s.id === subscriptionId);
     if (!sub) throw new Error(`Unknown calendar subscription: ${subscriptionId}`);
-    const rawUrl = this.secretStore?.get(`calendar.account.sub_${subscriptionId}`);
+    const rawUrl = this.secretStore?.get(`calendar.subscription.${subscriptionId}`)
+      ?? this.secretStore?.get(`calendar.account.sub_${subscriptionId}`);
     if (!rawUrl) throw new Error(`Subscription URL not available in secret store for "${subscriptionId}"`);
-    const url = this.fetchImpl === fetch
-      ? (await assertSafePublicHttpUrlResolved(rawUrl)).toString()
-      : rawUrl;
-    const resp = await this.fetchImpl(url, {
-      redirect: 'error',
-      headers: sub.etag ? { 'if-none-match': sub.etag } : {},
-      signal: AbortSignal.timeout(15_000),
-    });
+    let resp: Response;
+    try {
+      resp = await this.publicRequest(rawUrl, {
+        headers: sub.etag ? { 'if-none-match': sub.etag } : {},
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl, this.getExtraSecrets?.()));
+    }
     if (resp.status === 304) {
       this.db.query('UPDATE mod_calendar_subscriptions SET last_synced_at = ? WHERE id = ?').run(Date.now(), subscriptionId);
       return { notModified: true, calendarId: sub.calendarId, ...(sub.etag ? { etag: sub.etag } : {}) };
     }
     if (!resp.ok) throw new Error(`ICS subscription fetch failed: HTTP ${resp.status}`);
-    const icsText = await readBoundedTextStrict(resp, 2 * 1024 * 1024, 'ICS subscription');
+    let icsText: string;
+    try {
+      icsText = await readBoundedTextStrict(resp, 2 * 1024 * 1024, 'ICS subscription');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl, this.getExtraSecrets?.()));
+    }
     const etag = resp.headers.get('etag') ?? undefined;
     this.db.query('UPDATE mod_calendar_subscriptions SET etag = ?, last_synced_at = ? WHERE id = ?')
       .run(etag ?? null, Date.now(), subscriptionId);

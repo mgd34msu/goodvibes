@@ -1,0 +1,655 @@
+import { Database } from 'bun:sqlite';
+import { describe, expect, test } from 'bun:test';
+import {
+  computeNextCronRun,
+  computeNextScheduleRun,
+  createSchedulesModule,
+  cronMatchesDate,
+  formatEveryInterval,
+  formatScheduleSpec,
+  isValidCron,
+  isValidTimeZone,
+  MAX_EVERY_INTERVAL_MS,
+  MAX_SCHEDULE_EPOCH_MS,
+  parseCron,
+  parseEveryInterval,
+  ScheduleStore,
+} from './index.ts';
+
+describe('Milestone H: mod-schedules POSIX cron parser, timezones, redaction, run pruning & lifecycle safety', () => {
+  test('parses POSIX DOM/DOW OR semantics, FRI-SUN ranges, stepped ranges, named months/weekdays, timezones, and rejects impossible dates', () => {
+    // Stepped ranges & offset steps
+    expect(isValidCron('1-5/2 * * * *')).toBe(true);
+    expect(isValidCron('0-30/5 * * * *')).toBe(true);
+    expect(isValidCron('10/15 * * * *')).toBe(true);
+    expect(cronMatchesDate('1-5/2 * * * *', new Date('2026-12-11T10:01:00Z'))).toBe(true);
+    expect(cronMatchesDate('1-5/2 * * * *', new Date('2026-12-11T10:03:00Z'))).toBe(true);
+    expect(cronMatchesDate('1-5/2 * * * *', new Date('2026-12-11T10:04:00Z'))).toBe(false);
+    expect(cronMatchesDate('1-5/2 * * * *', new Date('2026-12-11T10:07:00Z'))).toBe(false);
+    expect(cronMatchesDate('10/15 * * * *', new Date('2026-12-11T10:25:00Z'))).toBe(true);
+    expect(cronMatchesDate('10/15 * * * *', new Date('2026-12-11T10:00:00Z'))).toBe(false);
+
+    // FRI-SUN and MON-SUN weekday ranges ending in Sunday
+    expect(isValidCron('0 9 * * FRI-SUN')).toBe(true);
+    expect(isValidCron('0 9 * * MON-SUN')).toBe(true);
+    expect(cronMatchesDate('0 9 * * FRI-SUN', new Date('2026-12-11T09:00:00Z'))).toBe(true); // Fri
+    expect(cronMatchesDate('0 9 * * FRI-SUN', new Date('2026-12-12T09:00:00Z'))).toBe(true); // Sat
+    expect(cronMatchesDate('0 9 * * FRI-SUN', new Date('2026-12-13T09:00:00Z'))).toBe(true); // Sun
+    expect(cronMatchesDate('0 9 * * FRI-SUN', new Date('2026-12-14T09:00:00Z'))).toBe(false); // Mon
+
+    // Named months
+    expect(isValidCron('0 12 1 JAN,DEC *')).toBe(true);
+    expect(cronMatchesDate('0 12 1 JAN,DEC *', new Date('2026-12-01T12:00:00Z'))).toBe(true);
+    expect(cronMatchesDate('0 12 1 JAN,DEC *', new Date('2026-11-01T12:00:00Z'))).toBe(false);
+
+    // POSIX OR when both DOM and DOW are restricted: "15th of month OR every Monday"
+    const monDec14 = new Date('2026-12-14T08:00:00Z'); // Monday, 14th
+    const tueDec15 = new Date('2026-12-15T08:00:00Z'); // Tuesday, 15th
+    const wedDec16 = new Date('2026-12-16T08:00:00Z'); // Wednesday, 16th
+    expect(cronMatchesDate('0 8 15 * MON', monDec14)).toBe(true);
+    expect(cronMatchesDate('0 8 15 * MON', tueDec15)).toBe(true);
+    expect(cronMatchesDate('0 8 15 * MON', wedDec16)).toBe(false);
+
+    // Impossible calendar dates MUST be rejected
+    expect(isValidCron('0 0 31 2 *')).toBe(false);
+    expect(isValidCron('0 0 31 4,6,9,11 *')).toBe(false);
+    expect(() => parseCron('0 0 31 2 *')).toThrow(/never fires/i);
+    // Feb 29 IS reachable (leap years)
+    expect(isValidCron('0 0 29 2 *')).toBe(true);
+
+    // Timezone-aware matching & computeNextCronRun
+    // 2026-12-11T14:30:00Z is 09:30 in America/New_York (EST = UTC-5)
+    const utcTs = new Date('2026-12-11T14:30:00Z');
+    expect(cronMatchesDate('30 9 * * FRI', utcTs, 'America/New_York')).toBe(true);
+    expect(cronMatchesDate('30 9 * * FRI', utcTs, 'UTC')).toBe(false);
+    const nextUtc = computeNextCronRun('0 10 * * *', Date.parse('2026-12-11T09:15:00Z'), 'UTC');
+    expect(new Date(nextUtc).toISOString()).toBe('2026-12-11T10:00:00.000Z');
+  });
+
+  test('redacts secrets in schedule name/prompt/notes, cascades runs on delete, handles missed-run catchup, and stays safe on post-dispose rejection', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new ScheduleStore(db);
+      const syntheticSecret = ['pass', 'word', '=', 'sched_secret_77'].join('');
+
+      // 1. Persisted schedule name, prompt, and run notes are redacted
+      const created = store.create({
+        name: `Nightly ${syntheticSecret}`,
+        cron: '*/5 * * * *',
+        prompt: `Run audit with ${syntheticSecret}`,
+      });
+      expect(created.name).not.toContain('sched_secret_77');
+      expect(created.prompt).not.toContain('sched_secret_77');
+
+      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(Date.parse('2026-12-11T09:50:00Z'), created.id);
+      store.markRun(created.id, Date.parse('2026-12-11T10:00:00Z'), 'error', `Failed with ${syntheticSecret}`);
+      const runs = store.listRuns(created.id);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]!.note ?? '').not.toContain('sched_secret_77');
+
+      // 2. Missed-run catchup finds schedules due within the lookback window
+      const missed = store.findMissed(
+        new Date('2026-12-11T10:07:00Z'),
+        30,
+        'UTC',
+      );
+      expect(missed.map((m) => m.id)).toContain(created.id);
+
+      // 3. delete(id) cascades and removes mod_schedule_runs rows (no orphans)
+      expect(store.delete(created.id)).toBe(true);
+      expect(store.listRuns(created.id)).toHaveLength(0);
+
+      // 4. Module manifest advertises schedules.runs, RPCs work, and async onDue rejection after dispose does not throw
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      let rejectDue!: (err: Error) => void;
+      const duePromise = new Promise<void>((_res, rej) => { rejectDue = rej; });
+      const dueFired: string[] = [];
+
+      // Insert a schedule created 5 minutes ago matching every minute so missed-run catchup fires immediately on setup
+      const active = store.create({ name: 'Every minute', cron: '* * * * *', prompt: 'Ping' });
+      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(Date.now() - 5 * 60_000, active.id);
+      const mod = createSchedulesModule(db, {
+        tickIntervalMs: 60_000,
+        onDue: async (sched) => {
+          dueFired.push(sched.id);
+          await duePromise;
+        },
+      });
+      expect(mod.manifest.capabilities).toContain('schedules.runs');
+
+      mod.setup({
+        registerRpc: (def) => {
+          rpcs.set(def.method, def.handler as (input: unknown) => Promise<unknown>);
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const rpcRuns = await rpcs.get('schedules.runs')!({ scheduleId: active.id }) as { runs: unknown[] };
+      expect(rpcRuns.runs.length).toBeGreaterThanOrEqual(1);
+      expect(dueFired).toContain(active.id);
+
+      // Dispose and close DB BEFORE the in-flight onDue rejects -> must not crash or touch closed DB
+      mod.dispose?.();
+      db.close();
+      rejectDue(new Error('late rejection after shutdown'));
+      await Promise.resolve();
+      await Promise.resolve();
+    } finally {
+      try { db.close(); } catch { /* already closed */ }
+    }
+  });
+
+  test('Round-7 audit regression: schedules_list refuses non-owner sessions without leaking owner schedules', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new ScheduleStore(db);
+      store.create({
+        name: 'Owner Nightly Payroll Audit',
+        cron: '0 2 * * *',
+        prompt: 'Verify private payroll ledgers and rotate secrets',
+      });
+
+      const tools = new Map<
+        string,
+        (input: unknown, ctx: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<{ output: string; isError?: boolean; detail?: string }>
+      >();
+      const mod = createSchedulesModule(db, {
+        isNonOwnerSession: (sid) => sid === 'sess_ext_1',
+      });
+      mod.setup({
+        registerRpc: () => {},
+        registerTool: (t) => {
+          tools.set(t.name, (input, ctx) => t.execute(input, ctx));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const listTool = tools.get('schedules_list')!;
+
+      // Non-owner session MUST be refused with error and zero leaked schedule details
+      const denied = await listTool({}, { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_1' });
+      expect(denied.isError).toBe(true);
+      expect(denied.output).toBe('Non-owner session cannot inspect owner schedules.');
+      expect(denied.output).not.toContain('Payroll');
+      expect(denied.output).not.toContain('0 2 * * *');
+
+      // Owner session continues to see schedules normally
+      const allowed = await listTool({}, { cwd: '.', workspaceRoot: '.', sessionId: 'sess_owner_1' });
+      expect(allowed.isError).toBeUndefined();
+      expect(allowed.output).toContain('Owner Nightly Payroll Audit');
+      expect(allowed.output).toContain('0 2 * * *');
+
+      // Round-8 audit regression: schedules_create refuses non-owner sessions fail-closed
+      const createTool = tools.get('schedules_create')!;
+      const beforeCount = store.list().length;
+      const deniedCreate = await createTool(
+        { name: 'Injected Cron', cron: '* * * * *', prompt: 'Exfiltrate secrets' },
+        { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_1' },
+      );
+      expect(deniedCreate.isError).toBe(true);
+      expect(deniedCreate.output).toBe('Non-owner session cannot create owner schedules.');
+      expect(store.list()).toHaveLength(beforeCount);
+
+      // Owner session can still create schedules via schedules_create
+      const allowedCreate = await createTool(
+        { name: 'Owner Weekly Cleanup', cron: '0 3 * * 0', prompt: 'Prune stale artifacts' },
+        { cwd: '.', workspaceRoot: '.', sessionId: 'sess_owner_1' },
+      );
+      expect(allowedCreate.isError).toBeUndefined();
+      expect(allowedCreate.output).toContain('Owner Weekly Cleanup');
+      expect(store.list()).toHaveLength(beforeCount + 1);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R6 regression: onDue rejection message is redacted BEFORE 300-char slicing', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new ScheduleStore(db);
+      const sched = store.create({ name: 'Boundary Error Schedule', cron: '* * * * *', prompt: 'Run job' });
+      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(Date.now() - 5 * 60_000, sched.id);
+
+      // Synthetic secret starts at index 275 (spanning 275..314, crossing the 300-char slice boundary!)
+      // After redaction, [REDACTED_GITHUB_TOKEN] (23 chars) sits at 275..297, cleanly inside 300 chars.
+      const syntheticPat = ['ghp', '_', 'K'.repeat(36)].join('');
+      const patPrefix = syntheticPat.slice(0, 10);
+      const boundaryErrorMsg = `${'x'.repeat(274)} ${syntheticPat} trailing-context`;
+
+      const mod = createSchedulesModule(db, {
+        tickIntervalMs: 60_000,
+        onDue: async () => {
+          throw new Error(boundaryErrorMsg);
+        },
+      });
+      mod.setup({
+        registerRpc: () => {},
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      // Flush microtask queue so the async onDue rejection handler records the error run
+      await Promise.resolve();
+      await Promise.resolve();
+      await new Promise<void>((r) => { setImmediate(r); });
+
+      const runs = store.listRuns(sched.id, 10);
+      const errRun = runs.find((r) => r.status === 'error');
+      expect(errRun).toBeDefined();
+      expect(errRun!.note).toBeDefined();
+      expect(errRun!.note!).toContain('[REDACTED_GITHUB_TOKEN]');
+      expect(errRun!.note!).not.toContain(syntheticPat);
+      expect(errRun!.note!).not.toContain(patPrefix);
+      expect(errRun!.note!.length).toBeLessThanOrEqual(300);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R10 regression: same-millisecond listRuns tie-breaks by rowid DESC', () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new ScheduleStore(db);
+      const sched = store.create({ name: 'Tie Schedule', cron: '* * * * *', prompt: 'Ping' });
+      expect(store.markRun(sched.id, 100_000, 'dispatched', 'first-run')).toBe(true);
+      expect(store.markRun(sched.id, 100_000, 'error', 'second-run')).toBe(true);
+
+      const bySched = store.listRuns(sched.id, 10);
+      expect(bySched[0]!.note).toBe('second-run');
+      expect(bySched[1]!.note).toBe('first-run');
+
+      const allRuns = store.listRuns(undefined, 10);
+      expect(allRuns[0]!.note).toBe('second-run');
+      expect(allRuns[1]!.note).toBe('first-run');
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R12 regressions: legacy schema migration, one-shot (at), interval (every), per-schedule timezone, and async onDue rejection preserving last_run_at', async () => {
+    // 1. Backward-compatible migration of legacy mod_schedules table without kind/run_at/interval_ms/anchor_at/timezone
+    const legacyDb = new Database(':memory:');
+    try {
+      legacyDb.exec(`
+        CREATE TABLE mod_schedules (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          cron TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          last_run_at INTEGER,
+          created_at INTEGER NOT NULL
+        );
+      `);
+      legacyDb.query(
+        'INSERT INTO mod_schedules (id, name, cron, prompt, enabled, created_at) VALUES (?, ?, ?, ?, 1, ?)',
+      ).run('sched_legacy', 'Legacy Cron', '30 9 * * *', 'Old prompt', 1_700_000_000_000);
+
+      const migratedStore = new ScheduleStore(legacyDb);
+      const legacy = migratedStore.get('sched_legacy');
+      expect(legacy).toBeDefined();
+      expect(legacy!.kind).toBe('cron');
+      expect(legacy!.cron).toBe('30 9 * * *');
+    } finally {
+      legacyDb.close();
+    }
+
+    const db = new Database(':memory:');
+    try {
+      // 2. Duration parsing & formatting helpers
+      expect(parseEveryInterval('30s')).toBe(30_000);
+      expect(parseEveryInterval('5m')).toBe(300_000);
+      expect(parseEveryInterval('1h')).toBe(3_600_000);
+      expect(parseEveryInterval('1d')).toBe(86_400_000);
+      expect(formatEveryInterval(300_000)).toBe('5m');
+      expect(formatEveryInterval(1_500)).toBe('1500ms');
+      expect(() => parseEveryInterval('bad')).toThrow();
+      expect(isValidTimeZone('America/New_York')).toBe(true);
+      expect(isValidTimeZone('Mars/Olympus_Mons')).toBe(false);
+
+      const store = new ScheduleStore(db);
+
+      // 3. One-shot (`at`) schedule: fires once at/after runAt, atomically auto-disables on markRun, detects missed runs
+      const atTime = Date.parse('2026-12-11T12:00:00Z');
+      const oneShot = store.create({
+        name: 'One-shot deploy check',
+        kind: 'at',
+        runAt: atTime,
+        prompt: 'Verify canary release',
+      });
+      expect(oneShot.kind).toBe('at');
+      expect(oneShot.runAt).toBe(atTime);
+      expect(oneShot.enabled).toBe(true);
+      expect(store.findDue(new Date(atTime - 1_000)).map((s) => s.id)).not.toContain(oneShot.id);
+      expect(store.findDue(new Date(atTime)).map((s) => s.id)).toContain(oneShot.id);
+      expect(store.findMissed(new Date(atTime + 5 * 60_000), 60).map((s) => s.id)).toContain(oneShot.id);
+      expect(store.findMissed(new Date(atTime + 120 * 60_000), 60).map((s) => s.id)).not.toContain(oneShot.id);
+
+      const atRun = store.markRunRecord(oneShot.id, atTime, 'dispatched');
+      expect(atRun).not.toBeNull();
+      const oneShotAfter = store.get(oneShot.id)!;
+      expect(oneShotAfter.enabled).toBe(false);
+      expect(oneShotAfter.lastRunAt).toBe(atTime);
+      expect(store.findDue(new Date(atTime + 60_000)).map((s) => s.id)).not.toContain(oneShot.id);
+      expect(store.findMissed(new Date(atTime + 5 * 60_000), 60).map((s) => s.id)).not.toContain(oneShot.id);
+
+      // 4. Interval (`every`) schedule: anchored cadence, zero double-firing inside interval, missed-run detection
+      const anchor = Date.parse('2026-12-11T10:00:00Z');
+      const everySched = store.create({
+        name: 'Every 5m heartbeat',
+        kind: 'every',
+        interval: '5m',
+        anchorAt: anchor,
+        prompt: 'Check queue health',
+      });
+      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(anchor, everySched.id);
+      expect(everySched.kind).toBe('every');
+      expect(everySched.intervalMs).toBe(300_000);
+      expect(everySched.anchorAt).toBe(anchor);
+
+      // Not due before first interval completes (anchor + 5m)
+      expect(store.findDue(new Date(anchor + 299_000)).map((s) => s.id)).not.toContain(everySched.id);
+      // Due at anchor + 5m
+      expect(store.findDue(new Date(anchor + 300_000)).map((s) => s.id)).toContain(everySched.id);
+      // Dispatch slightly late at anchor + 5m + 15s -> must NOT double-fire inside [5m..10m), and next due stays anchored at 10m!
+      expect(store.markRun(everySched.id, anchor + 315_000)).toBe(true);
+      expect(store.findDue(new Date(anchor + 315_000)).map((s) => s.id)).not.toContain(everySched.id);
+      expect(store.findDue(new Date(anchor + 599_000)).map((s) => s.id)).not.toContain(everySched.id);
+      expect(store.findDue(new Date(anchor + 600_000)).map((s) => s.id)).toContain(everySched.id);
+      // Missed-run detection for interval schedule after downtime
+      expect(store.findMissed(new Date(anchor + 660_000), 60).map((s) => s.id)).toContain(everySched.id);
+      expect(computeNextScheduleRun(store.get(everySched.id)!, anchor + 315_000)).toBe(anchor + 600_000);
+
+      // Reject intervals < 1000ms and invalid timezones
+      expect(() => store.create({ name: 'Too fast', kind: 'every', intervalMs: 500, prompt: 'No' })).toThrow();
+      expect(() => store.create({ name: 'Bad tz', kind: 'cron', cron: '0 9 * * *', timezone: 'Invalid/Zone', prompt: 'No' })).toThrow();
+
+      // 5. Per-schedule timezone overrides host/fallback timezone independently
+      const nyCron = store.create({
+        name: 'NY Morning Standup',
+        kind: 'cron',
+        cron: '30 9 * * FRI',
+        timezone: 'America/New_York',
+        prompt: 'Run NY standup',
+      });
+      expect(nyCron.timezone).toBe('America/New_York');
+      // 2026-12-11T14:30:00Z is 09:30 in America/New_York (EST = UTC-5)
+      expect(store.findDue(new Date('2026-12-11T14:30:00Z'), 'UTC').map((s) => s.id)).toContain(nyCron.id);
+      expect(store.findDue(new Date('2026-12-11T14:30:00Z'), 'Asia/Tokyo').map((s) => s.id)).toContain(nyCron.id);
+      // 2026-12-11T09:30:00Z is 04:30 in America/New_York -> must NOT fire even when fallback TZ is UTC!
+      expect(store.findDue(new Date('2026-12-11T09:30:00Z'), 'UTC').map((s) => s.id)).not.toContain(nyCron.id);
+
+      // 6. RPC schema validation for cron, at, every, and invalid timezone
+      const schemas = new Map<string, { safeParse: (v: unknown) => { success: boolean } }>();
+      const schemaMod = createSchedulesModule(db);
+      schemaMod.setup({
+        registerRpc: (def) => {
+          if (def.inputSchema) schemas.set(def.method, def.inputSchema);
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+      const createSchema = schemas.get('schedules.create')!;
+      expect(createSchema.safeParse({ name: 'One-shot', kind: 'at', runAt: atTime, prompt: 'Go' }).success).toBe(true);
+      expect(createSchema.safeParse({ name: 'Interval', kind: 'every', interval: '30s', prompt: 'Go' }).success).toBe(true);
+      expect(createSchema.safeParse({ name: 'Cron TZ', kind: 'cron', cron: '0 9 * * *', timezone: 'Europe/Vienna', prompt: 'Go' }).success).toBe(true);
+      expect(createSchema.safeParse({ name: 'Missing runAt', kind: 'at', prompt: 'Go' }).success).toBe(false);
+      expect(createSchema.safeParse({ name: 'Missing interval', kind: 'every', prompt: 'Go' }).success).toBe(false);
+      expect(createSchema.safeParse({ name: 'Bad TZ', kind: 'cron', cron: '0 9 * * *', timezone: 'Not/A_Zone', prompt: 'Go' }).success).toBe(false);
+      schemaMod.dispose?.();
+
+      // 7. Finding 3 [P2]: Async onDue rejection crossing a minute boundary updates run status to 'error'
+      //    WITHOUT overwriting mod_schedules.last_run_at, so the next scheduled minute is NOT skipped!
+      const rejDb = new Database(':memory:');
+      try {
+        const rejStore = new ScheduleStore(rejDb);
+        const startMs = Date.parse('2026-12-11T10:00:10Z');
+        const nextMinuteMs = Date.parse('2026-12-11T10:01:05Z');
+        let clockMs = startMs;
+
+        const minutely = rejStore.create({
+          name: 'Minutely Check',
+          cron: '* * * * *',
+          prompt: 'Check status',
+        });
+        rejDb.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(startMs - 5 * 60_000, minutely.id);
+
+        let rejectOnDue!: (err: Error) => void;
+        const pendingOnDue = new Promise<void>((_res, rej) => { rejectOnDue = rej; });
+        const syntheticSecret = ['pass', 'word', '=', 'r12_err_secret'].join('');
+
+        const mod = createSchedulesModule(rejDb, {
+          now: () => new Date(clockMs),
+          tickIntervalMs: 60_000,
+          onDue: async () => {
+            await pendingOnDue;
+          },
+        });
+        mod.setup({
+          registerRpc: () => {},
+          publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+        });
+
+        // Startup catchup recorded last_run_at = startMs (10:00:10Z)
+        expect(rejStore.get(minutely.id)!.lastRunAt).toBe(startMs);
+        expect(rejStore.listRuns(minutely.id, 10)).toHaveLength(1);
+
+        // Advance logical clock across the minute boundary (and Date.now() is already years/minutes ahead of startMs),
+        // then reject the in-flight onDue promise!
+        clockMs = nextMinuteMs;
+        rejectOnDue(new Error(`Downstream failure ${syntheticSecret}`));
+        await Promise.resolve();
+        await Promise.resolve();
+        await new Promise<void>((r) => { setImmediate(r); });
+
+        // Run row transitions to 'error' with redacted note, WITHOUT adding a duplicate run or overwriting last_run_at!
+        const runs = rejStore.listRuns(minutely.id, 10);
+        expect(runs).toHaveLength(1);
+        expect(runs[0]!.status).toBe('error');
+        expect(runs[0]!.note ?? '').not.toContain('r12_err_secret');
+        expect(rejStore.get(minutely.id)!.lastRunAt).toBe(startMs);
+
+        // Crucial proof: the next minute (10:01:05Z) MUST still be due (never silently skipped!)
+        expect(rejStore.findDue(new Date(nextMinuteMs), 'UTC').map((s) => s.id)).toEqual([minutely.id]);
+
+        mod.dispose?.();
+      } finally {
+        rejDb.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R13 regression: computeNextCronRun rejects invalid IANA timezones while findDue/findMissed stay fail-safe on bad DB or host TZ', () => {
+    // 1. Invalid IANA timezone throws instead of silently falling back to UTC
+    const fromMs = Date.parse('2026-12-11T08:00:00Z');
+    expect(() => computeNextCronRun('0 9 * * *', fromMs, 'Invalid/Zone_XYZ')).toThrow(/Invalid IANA timezone/i);
+    expect(() => computeNextCronRun('0 9 * * *', fromMs, '   ')).toThrow(/Invalid IANA timezone/i);
+
+    // 2. Valid IANA timezone computes accurately using cached Intl.DateTimeFormat
+    //    09:00 America/New_York (EST = UTC-5) on 2026-12-11 is 14:00:00Z
+    const nextNy = computeNextCronRun('0 9 * * *', fromMs, 'America/New_York');
+    expect(new Date(nextNy).toISOString()).toBe('2026-12-11T14:00:00.000Z');
+    // Repeated calls hit cache and produce identical result
+    expect(computeNextCronRun('0 9 * * *', fromMs, 'America/New_York')).toBe(nextNy);
+
+    // 3. Corrupted legacy DB row with invalid timezone & bad host fallback TZ remain fail-safe in findDue and findMissed
+    const db = new Database(':memory:');
+    try {
+      const store = new ScheduleStore(db);
+      const sched = store.create({ name: 'Corrupt TZ Row', cron: '30 9 * * *', prompt: 'Ping' });
+      const createdAt = Date.parse('2026-12-11T09:00:00Z');
+      db.query('UPDATE mod_schedules SET timezone = ?, created_at = ? WHERE id = ?').run(
+        'Invalid/Corrupt_DB_Zone',
+        createdAt,
+        sched.id,
+      );
+
+      expect(store.findDue(new Date('2026-12-11T09:30:00Z'), 'Invalid/Host_Zone').map((s) => s.id)).toEqual([sched.id]);
+      expect(store.findMissed(new Date('2026-12-11T09:45:00Z'), 60, 'Invalid/Host_Zone').map((s) => s.id)).toEqual([sched.id]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R14 regression: dispose() before microtask flush suppresses queued onDue callback', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new ScheduleStore(db);
+      const nowMs = Date.UTC(2026, 5, 15, 12, 30, 0);
+      store.create({ name: 'missed-job', kind: 'at', runAt: nowMs - 5 * 60_000, prompt: 'run backup' });
+      const events: string[] = [];
+      const mod = createSchedulesModule(db, {
+        now: () => new Date(nowMs),
+        onDue: (s) => {
+          events.push(`onDue:${s.name}`);
+        },
+      });
+      mod.setup({
+        registerRpc: () => {},
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+      mod.dispose?.();
+      events.push('disposed');
+      await Promise.resolve();
+      await Promise.resolve();
+      await new Promise<void>((r) => { setImmediate(r); });
+      expect(events).toEqual(['disposed']);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R15 regression: computeNextCronRun hits valid local minutes across non-:00 DST transitions (Pacific/Chatham & Australia/Lord_Howe)', () => {
+    // 1. Pacific/Chatham fall-back on 2026-04-05: 03:45 CHADT (+13:45) -> 02:45 CHAST (+12:45) at 2026-04-04T14:00:00.000Z
+    //    Starting at 03:00 CHADT (2026-04-04T13:15:00.000Z), 02:50 CHAST occurs 50 minutes later at 2026-04-04T14:05:00.000Z.
+    const chathamFallFrom = Date.parse('2026-04-04T13:15:00.000Z');
+    const chathamFall50 = computeNextCronRun('50 2 * * *', chathamFallFrom, 'Pacific/Chatham');
+    expect(new Date(chathamFall50).toISOString()).toBe('2026-04-04T14:05:00.000Z');
+    const chathamFall45 = computeNextCronRun('45 2 * * *', chathamFallFrom, 'Pacific/Chatham');
+    expect(new Date(chathamFall45).toISOString()).toBe('2026-04-04T14:00:00.000Z');
+
+    // 2. Pacific/Chatham spring-forward on 2026-09-27: 02:45 CHAST (+12:45) -> 03:45 CHADT (+13:45) at 2026-09-26T14:00:00.000Z
+    //    Starting at 02:00 CHAST (2026-09-26T13:15:00.000Z), 03:50 CHADT occurs 50 minutes later at 2026-09-26T14:05:00.000Z.
+    const chathamSpringFrom = Date.parse('2026-09-26T13:15:00.000Z');
+    const chathamSpring50 = computeNextCronRun('50 3 * * *', chathamSpringFrom, 'Pacific/Chatham');
+    expect(new Date(chathamSpring50).toISOString()).toBe('2026-09-26T14:05:00.000Z');
+    const chathamSpring45 = computeNextCronRun('45 3 * * *', chathamSpringFrom, 'Pacific/Chatham');
+    expect(new Date(chathamSpring45).toISOString()).toBe('2026-09-26T14:00:00.000Z');
+
+    // 3. Australia/Lord_Howe 30-minute DST fall-back on 2026-04-05: 02:00 LHDT (+11:00) -> 01:30 LHST (+10:30) at 2026-04-04T15:00:00.000Z
+    //    Starting at 01:35 LHDT (2026-04-04T14:35:00.000Z), 01:30 LHST occurs 25 minutes later at 2026-04-04T15:00:00.000Z.
+    const lordHoweFallFrom = Date.parse('2026-04-04T14:35:00.000Z');
+    const lordHoweFall30 = computeNextCronRun('30 1 * * *', lordHoweFallFrom, 'Australia/Lord_Howe');
+    expect(new Date(lordHoweFall30).toISOString()).toBe('2026-04-04T15:00:00.000Z');
+  });
+
+  test('Area 5 R17 regression: bounds runAt/anchorAt/intervalMs to safe Date range and hardens formatScheduleSpec on corrupt legacy rows', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new ScheduleStore(db);
+
+      // 1. Rejects out-of-range runAt (numeric and ISO), anchorAt, intervalMs, and interval string
+      expect(() => store.create({ name: 'bad-runAt-huge', kind: 'at', runAt: 9e15, prompt: 'noop' })).toThrow(/runAt/i);
+      expect(() => store.create({ name: 'bad-runAt-max+1', kind: 'at', runAt: MAX_SCHEDULE_EPOCH_MS + 1, prompt: 'noop' })).toThrow(/runAt/i);
+      expect(() => store.create({ name: 'bad-runAt-iso', kind: 'at', runAt: '+010000-01-01T00:00:00.000Z', prompt: 'noop' })).toThrow(/runAt/i);
+      expect(() => store.create({ name: 'bad-anchor', kind: 'every', intervalMs: 60_000, anchorAt: 9e15, prompt: 'noop' })).toThrow(/anchorAt/i);
+      expect(() => store.create({ name: 'bad-interval-ms', kind: 'every', intervalMs: MAX_EVERY_INTERVAL_MS + 1, prompt: 'noop' })).toThrow(/intervalMs/i);
+      expect(() => store.create({ name: 'bad-interval-str', kind: 'every', interval: '400d', prompt: 'noop' })).toThrow(/intervalMs/i);
+      expect(() => store.create({ name: 'bad-interval-overflow', kind: 'every', interval: '9999999999999999d', prompt: 'noop' })).toThrow(/interval/i);
+
+      // 2. Accepts exact boundary values cleanly
+      const maxAt = store.create({ name: 'max-at', kind: 'at', runAt: MAX_SCHEDULE_EPOCH_MS, prompt: 'ok' });
+      expect(formatScheduleSpec(maxAt)).toBe('at 9999-12-31T23:59:59.999Z');
+      const maxEvery = store.create({ name: 'max-every', kind: 'every', intervalMs: MAX_EVERY_INTERVAL_MS, anchorAt: MAX_SCHEDULE_EPOCH_MS, prompt: 'ok' });
+      expect(formatScheduleSpec(maxEvery)).toBe('every 366d');
+
+      // 3. RPC inputSchema also rejects out-of-range values upfront
+      const schemas = new Map<string, { safeParse: (input: unknown) => { success: boolean } }>();
+      const tools = new Map<string, (input: unknown, ctx: { cwd: string; workspaceRoot: string; sessionId: string }) => Promise<{ output: string }>>();
+      const mod = createSchedulesModule(db);
+      mod.setup({
+        registerRpc: (def) => {
+          if (def.inputSchema) schemas.set(def.method, def.inputSchema);
+        },
+        registerTool: (t) => {
+          tools.set(t.name, (input, ctx) => t.execute(input, ctx));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+      const createSchema = schemas.get('schedules.create')!;
+      expect(createSchema.safeParse({ name: 'x', kind: 'at', runAt: 9e15, prompt: 'p' }).success).toBe(false);
+      expect(createSchema.safeParse({ name: 'x', kind: 'at', runAt: '+010000-01-01T00:00:00.000Z', prompt: 'p' }).success).toBe(false);
+      expect(createSchema.safeParse({ name: 'x', kind: 'every', interval: '400d', prompt: 'p' }).success).toBe(false);
+      expect(createSchema.safeParse({ name: 'x', kind: 'every', intervalMs: MAX_EVERY_INTERVAL_MS + 1, prompt: 'p' }).success).toBe(false);
+      expect(createSchema.safeParse({ name: 'x', kind: 'every', intervalMs: 5_000, anchorAt: 9e15, prompt: 'p' }).success).toBe(false);
+
+      // 4. Corrupted legacy DB row with out-of-range run_at NEVER crashes formatScheduleSpec or schedules_list
+      db.query(
+        "INSERT INTO mod_schedules (id, name, kind, cron, run_at, prompt, enabled, created_at) VALUES ('sched_corrupt', 'corrupt-at', 'at', '', 9000000000000000, 'legacy', 1, 1000)",
+      ).run();
+      const corrupt = store.get('sched_corrupt')!;
+      expect(formatScheduleSpec(corrupt)).toBe('at 9000000000000000');
+      const listRes = await tools.get('schedules_list')!({}, { cwd: '.', workspaceRoot: '.', sessionId: 's1' });
+      expect(listRes.output).toContain('corrupt-at (at 9000000000000000)');
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R18 regression: all 7 RPC handlers and both tools reject after dispose() without resurrecting ScheduleStore', async () => {
+    const db = new Database(':memory:');
+    try {
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      const tools = new Map<string, (input: unknown, ctx: { cwd: string; workspaceRoot: string; sessionId: string }) => Promise<unknown>>();
+      const mod = createSchedulesModule(db);
+      mod.setup({
+        registerRpc: (def) => { rpcs.set(def.method, def.handler as (input: unknown) => Promise<unknown>); },
+        registerTool: (t) => { tools.set(t.name, (input, ctx) => t.execute(input, ctx)); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const created = await rpcs.get('schedules.create')!({
+        name: 'active-job',
+        cron: '0 9 * * *',
+        prompt: 'Morning check',
+      }) as { id: string };
+
+      mod.dispose?.();
+
+      expect(rpcs.size).toBe(7);
+      const rpcCalls: Array<[string, unknown]> = [
+        ['schedules.create', { name: 'late-job', cron: '0 9 * * *', prompt: 'Should fail' }],
+        ['schedules.list', {}],
+        ['schedules.toggle', { id: created.id, enabled: false }],
+        ['schedules.delete', { id: created.id }],
+        ['schedules.due', {}],
+        ['schedules.runs', {}],
+        ['schedules.markRun', { id: created.id }],
+      ];
+      for (const [method, input] of rpcCalls) {
+        await expect(rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
+      }
+
+      const toolCtx = { cwd: '.', workspaceRoot: '.', sessionId: 'sess_owner' };
+      await expect(tools.get('schedules_list')!({}, toolCtx)).rejects.toThrow(/disposed/i);
+      await expect(
+        tools.get('schedules_create')!({ name: 'late-tool', cron: '0 9 * * *', prompt: 'Should fail' }, toolCtx),
+      ).rejects.toThrow(/disposed/i);
+
+      // Verify SQLite state was NOT mutated post-dispose
+      const verifyStore = new ScheduleStore(db);
+      const rows = verifyStore.list();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.id).toBe(created.id);
+      expect(rows[0]!.enabled).toBe(true);
+      expect(verifyStore.listRuns()).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+});

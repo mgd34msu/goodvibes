@@ -54,7 +54,7 @@ export function validateBackendInput(endpoint: JudgmentEndpoint, model: string, 
     throw new JudgmentError('invalid-request', 'the complete judgment input exceeds this target deployment capability', { reason: 'target-capability' });
   }
   if (adapter === 'cloudflare-workers-ai') {
-    if (!['clef', 'clef-flash'].includes(model) || !new URL(endpoint.baseURL).pathname.replace(/\/$/, '').endsWith(`/${model}`)) {
+    if (!['clef', 'clef-flash'].includes(model) || !new URL(endpoint.baseURL).pathname.replace(/\/+$/, '').endsWith(`/${model}`)) {
       throw new JudgmentError('invalid-request', 'the Cloudflare decision model must match its configured run endpoint', { reason: 'target-configuration' });
     }
     if (questions.length > 64 || questions.some(name => !/^[A-Za-z0-9_.-]{1,100}$/.test(name))) {
@@ -80,27 +80,28 @@ const record = (value: unknown): value is Record<string, unknown> => value !== n
 export async function askBackend<Q extends Questions>(
   config: JudgmentConfig, request: SystemOneRequest<Q> | PreparedBody, signal: AbortSignal,
   headers?: Readonly<Record<string, string>>,
+  onDispatch?: () => void,
 ): Promise<SystemOneResult<Q>> {
   const adapter = judgmentAdapter(config.endpoint);
-  if (adapter === 'openai-logprobs') {
-    return await askOpenAiLogprobs(config, request, signal, headers);
-  }
   const cloudflareHeaders = headers
     ? Object.fromEntries(Object.entries(headers).filter(([k]) => {
       const lower = k.toLowerCase();
       return lower === 'traceparent' || lower === 'tracestate';
     }))
     : undefined;
-  let raw: unknown = adapter === 'cloudflare-workers-ai'
-    ? await requestWithoutDeadline(
-        config,
-        'POST',
-        '',
-        signal,
-        request,
-        cloudflareHeaders && Object.keys(cloudflareHeaders).length > 0 ? cloudflareHeaders : undefined,
-      )
-    : await systemOneWithoutDeadline(config, request, signal, headers);
+  let raw: unknown = adapter === 'openai-logprobs'
+    ? await askOpenAiLogprobs(config, request, signal, headers, onDispatch)
+    : adapter === 'cloudflare-workers-ai'
+      ? await requestWithoutDeadline(
+          config,
+          'POST',
+          '',
+          signal,
+          request,
+          cloudflareHeaders && Object.keys(cloudflareHeaders).length > 0 ? cloudflareHeaders : undefined,
+          onDispatch,
+        )
+      : await systemOneWithoutDeadline(config, request, signal, headers, onDispatch);
   if (adapter === 'cloudflare-workers-ai') {
     if (!record(raw) || raw.success !== true || !record(raw.result)) {
       throw new JudgmentError('invalid-response', 'Cloudflare did not return a successful decision envelope', { reason: 'malformed-response' });

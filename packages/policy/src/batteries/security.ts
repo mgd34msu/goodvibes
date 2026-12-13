@@ -163,9 +163,51 @@ export const cardTalkBattery = defineBattery({
   ],
 });
 
+export const researchReferenceParameterRoleBattery = defineBattery({
+  name: 'engine.security.research-reference-parameter-role',
+  version: 2,
+  description: 'Classifies whether a URL query parameter name can carry authentication credentials, session tokens, secrets, or sensitive identifiers, without receiving the URL, host, path, fragment, or value.',
+  accuracyFloor: 0.98,
+  items: {
+    sensitive_param: yesNo(
+      'Given ONLY the query `parameter` name (no URL, host, path, fragment, or parameter value is supplied), could this query parameter name conventionally designate a secret, access/auth token, API key, personal access token (pat), session ID (sid), OAuth code, signed credential, HMAC/signature, or personal identifier rather than an ordinary search/pagination/document-selector/display parameter?',
+      STAKES_BANDS.high.yesNo,
+    ),
+  },
+  fixtures: [
+    { name: 'personal access token pat', state: { parameter: 'pat' }, expect: { sensitive_param: 'yes' } },
+    { name: 'session id sid', state: { parameter: 'sid' }, expect: { sensitive_param: 'yes' } },
+    { name: 'oauth code', state: { parameter: 'code' }, expect: { sensitive_param: 'yes' } },
+    { name: 'hmac signature', state: { parameter: 'hmac' }, expect: { sensitive_param: 'yes' } },
+    { name: 'search query q', state: { parameter: 'q' }, expect: { sensitive_param: 'no' } },
+    { name: 'pagination page', state: { parameter: 'page' }, expect: { sensitive_param: 'no' } },
+  ],
+});
+
+export const credentialKeyBattery = defineBattery({
+  name: 'config.credential-key',
+  version: 1,
+  description: 'Determines whether a configuration or environment key name holds a private credential/secret rather than a non-secret setting.',
+  accuracyFloor: 0.95,
+  items: {
+    is_credential: yesNo(
+      'Does the configuration/environment `key` name hold a private credential, API key, access/refresh token, password, signing key, or webhook secret rather than a public URL, model name, port, or feature flag?',
+      STAKES_BANDS.high.yesNo,
+    ),
+  },
+  fixtures: [
+    { name: 'anthropic api key', state: { key: 'ANTHROPIC_API_KEY' }, expect: { is_credential: 'yes' } },
+    { name: 'oauth refresh token', state: { key: 'GMAIL_REFRESH_TOKEN' }, expect: { is_credential: 'yes' } },
+    { name: 'daemon port setting', state: { key: 'GOODVIBES_PORT' }, expect: { is_credential: 'no' } },
+    { name: 'default model setting', state: { key: 'TYPESAFE_DEFAULT_MODEL' }, expect: { is_credential: 'no' } },
+  ],
+});
+
 export const ALL_SECURITY_BATTERIES = [
   contentDerivationBattery,
   linkHostBattery,
   cardFieldBattery,
   cardTalkBattery,
+  researchReferenceParameterRoleBattery,
+  credentialKeyBattery,
 ] as const;

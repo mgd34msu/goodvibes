@@ -94,6 +94,15 @@ export class OscPaletteFilter {
     return this.replyCount;
   }
 
+  hasPendingEscape(): boolean {
+    return this.inOsc === null && (this.pending === '\x1b' || this.pending === '\x1b]');
+  }
+
+  /** True whenever the filter is holding ANY buffered state (in-flight OSC, trailing ESC, or partial introducer). */
+  hasPendingState(): boolean {
+    return this.inOsc !== null || this.pending.length > 0;
+  }
+
   getPalette(): TerminalPalette {
     return {
       mode: classifyLuminance(this.background),
@@ -132,6 +141,24 @@ export class OscPaletteFilter {
           endIdx = stIdx;
           termLen = 2;
         }
+        const scanLimit = endIdx === -1 ? data.length : endIdx;
+        let abortIdx = -1;
+        for (let i = 0; i < scanLimit; i += 1) {
+          const ch = data[i]!;
+          if (ch === '\x03' || ch === '\x04' || ch === '\x18' || ch === '\x1a') {
+            abortIdx = i;
+            break;
+          }
+          if (ch === '\x1b' && i + 1 < data.length && data[i + 1] !== '\\') {
+            abortIdx = i;
+            break;
+          }
+        }
+        if (abortIdx !== -1) {
+          this.inOsc = null;
+          data = data.slice(abortIdx);
+          continue;
+        }
         if (endIdx === -1) {
           // Hold trailing lone ESC in case ST (`\x1b\\`) spans chunk boundary
           if (data.endsWith('\x1b')) {
@@ -141,8 +168,9 @@ export class OscPaletteFilter {
             this.inOsc.buf += data;
           }
           if (this.inOsc.buf.length > 128) {
-            // Abort runaway malformed OSC sequence
+            // Abort runaway malformed OSC sequence AND discard any held trailing ESC
             this.inOsc = null;
+            this.pending = '';
           }
           break;
         }
@@ -184,18 +212,89 @@ export class OscPaletteFilter {
   }
 
   /**
-   * Flush on probe timeout: discards incomplete OSC garbage, EXCEPT preserves bare `Esc` (`\x1b`)
-   * or `Alt+]` (`\x1b]`) so an early user Escape keypress is never swallowed.
+   * Flush on probe timeout: discards incomplete OSC garbage (including partial introducers
+   * with `pending.length > 2`), EXCEPT preserves a held standalone `Esc` (`\x1b`, even if
+   * buffered at the tail of an unterminated OSC body) or bare `Alt+]` (`\x1b]`).
    */
   flushOnTimeout(): string {
+    const wasInOsc = this.inOsc !== null;
     this.inOsc = null;
     const held = this.pending;
     this.pending = '';
-    if (held === '\x1b' || held === '\x1b]') {
+    if (held === '\x1b') {
+      return held;
+    }
+    if (!wasInOsc && held === '\x1b]') {
       return held;
     }
     return '';
   }
+
+  /** Flush all remaining buffered bytes unconditionally (used when all 18 probe replies have arrived). */
+  flushAllPending(): string {
+    this.inOsc = null;
+    const held = this.pending;
+    this.pending = '';
+    return held;
+  }
+}
+
+/**
+ * Statelessly strip and report any complete OSC 4 / 10 / 11 terminal palette replies
+ * arriving outside an active probe window (parity with `main@0793f5bee:sweepPaletteReplies`).
+ * Never buffers bytes across chunks so lone `Esc`, `Alt+]`, `Alt+]` + digit, and truncated
+ * replies can never wedge or swallow user input.
+ */
+export function sweepPaletteReplies(
+  chunk: string,
+  onReply?: (reply: OscReplyEvent) => void,
+): { readonly passthrough: string; readonly replies: readonly OscReplyEvent[] } {
+  if (!chunk.includes('\x1b]')) return { passthrough: chunk, replies: [] };
+  const replies: OscReplyEvent[] = [];
+  let rest = chunk;
+  let passthrough = '';
+
+  for (;;) {
+    const match = OSC_INTRO_RE.exec(rest);
+    if (!match) break;
+    const bodyStart = match.index + match[0].length;
+    const bellIdx = rest.indexOf('\x07', bodyStart);
+    const stIdx = rest.indexOf('\x1b\\', bodyStart);
+    let endIdx = -1;
+    let termLen = 0;
+    if (bellIdx !== -1 && (stIdx === -1 || bellIdx < stIdx)) {
+      endIdx = bellIdx;
+      termLen = 1;
+    } else if (stIdx !== -1) {
+      endIdx = stIdx;
+      termLen = 2;
+    }
+    if (endIdx === -1) break;
+
+    const body = rest.slice(bodyStart, endIdx);
+    if (/[\x03\x04\x18\x1a\x1b]/.test(body)) {
+      passthrough += rest.slice(0, bodyStart);
+      rest = rest.slice(bodyStart);
+      continue;
+    }
+
+    const hex = parseOscColorToHex(body);
+    if (hex) {
+      const ansiIdxStr = match[1];
+      const fgBgStr = match[2];
+      const reply: OscReplyEvent = ansiIdxStr !== undefined
+        ? { kind: 'ansi', ansiIndex: Number.parseInt(ansiIdxStr, 10), hex }
+        : { kind: fgBgStr === '11' ? 'bg' : 'fg', hex };
+      if (reply.kind !== 'ansi' || (reply.ansiIndex !== undefined && reply.ansiIndex >= 0 && reply.ansiIndex <= 255)) {
+        replies.push(reply);
+        onReply?.(reply);
+      }
+    }
+    passthrough += rest.slice(0, match.index);
+    rest = rest.slice(endIdx + termLen);
+  }
+
+  return { passthrough: passthrough + rest, replies };
 }
 
 /**
@@ -214,26 +313,29 @@ export async function probeTerminalPalette(options: {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unsubscribe: (() => void) | undefined;
 
-    const finish = (): void => {
+    const finish = (flushAll = false): void => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       unsubscribe?.();
-      const flushed = filter.flushOnTimeout();
+      const flushed = flushAll ? filter.flushAllPending() : filter.flushOnTimeout();
       if (flushed) options.onPassthrough?.(flushed);
       resolve(filter.getPalette());
     };
 
-    const filter = new OscPaletteFilter(() => {
-      if (filter.getReplyCount() >= 18) finish();
-    });
+    const filter = new OscPaletteFilter();
 
     unsubscribe = options.subscribeInput((chunk) => {
       const pass = filter.feed(chunk);
       if (pass) options.onPassthrough?.(pass);
+      if (filter.getReplyCount() >= 18) finish(true);
     });
+    if (settled) {
+      unsubscribe();
+      return;
+    }
 
-    timer = setTimeout(finish, timeoutMs);
+    timer = setTimeout(() => finish(false), timeoutMs);
     (timer as unknown as { unref?: () => void }).unref?.();
 
     try {

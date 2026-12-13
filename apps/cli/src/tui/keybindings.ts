@@ -256,7 +256,7 @@ export class KeybindingsManager {
 
     for (const ctx of ordered) {
       for (const action of ctx.actions) {
-        if (action.scope && activeScope && action.scope !== activeScope) continue;
+        if (action.scope && action.scope !== activeScope) continue;
         const bindings = this.getBindings(action.id);
         for (const raw of bindings) {
           const parsed = parseKeyText(raw);
@@ -323,17 +323,67 @@ export class KeybindingsManager {
 export const KILL_RING_MAX = 32;
 const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
 
+function snapCodePointStart(text: string, pos: number): number {
+  let idx = Math.max(0, Math.min(text.length, pos));
+  if (idx > 0 && idx < text.length) {
+    const lo = text.charCodeAt(idx);
+    const hi = text.charCodeAt(idx - 1);
+    if (lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff) {
+      idx -= 1;
+    }
+  }
+  return idx;
+}
+
+function prevCodePointStart(text: string, pos: number): number {
+  if (pos <= 0) return 0;
+  if (pos >= 2) {
+    const lo = text.charCodeAt(pos - 1);
+    const hi = text.charCodeAt(pos - 2);
+    if (lo >= 0xdc00 && lo <= 0xdfff && hi >= 0xd800 && hi <= 0xdbff) {
+      return pos - 2;
+    }
+  }
+  return pos - 1;
+}
+
+function nextCodePointEnd(text: string, pos: number): number {
+  if (pos >= text.length) return text.length;
+  const cp = text.codePointAt(pos);
+  return pos + (cp !== undefined && cp > 0xffff ? 2 : 1);
+}
+
 export function wordBoundaryBack(text: string, cursor: number): number {
-  let pos = Math.max(0, Math.min(text.length, cursor));
-  while (pos > 0 && !WORD_CHAR_RE.test(text[pos - 1]!)) pos -= 1;
-  while (pos > 0 && WORD_CHAR_RE.test(text[pos - 1]!)) pos -= 1;
+  let pos = snapCodePointStart(text, cursor);
+  while (pos > 0) {
+    const prev = prevCodePointStart(text, pos);
+    const ch = text.slice(prev, pos);
+    if (WORD_CHAR_RE.test(ch)) break;
+    pos = prev;
+  }
+  while (pos > 0) {
+    const prev = prevCodePointStart(text, pos);
+    const ch = text.slice(prev, pos);
+    if (!WORD_CHAR_RE.test(ch)) break;
+    pos = prev;
+  }
   return pos;
 }
 
 export function wordBoundaryForward(text: string, cursor: number): number {
-  let pos = Math.max(0, Math.min(text.length, cursor));
-  while (pos < text.length && !WORD_CHAR_RE.test(text[pos]!)) pos += 1;
-  while (pos < text.length && WORD_CHAR_RE.test(text[pos]!)) pos += 1;
+  let pos = snapCodePointStart(text, cursor);
+  while (pos < text.length) {
+    const next = nextCodePointEnd(text, pos);
+    const ch = text.slice(pos, next);
+    if (WORD_CHAR_RE.test(ch)) break;
+    pos = next;
+  }
+  while (pos < text.length) {
+    const next = nextCodePointEnd(text, pos);
+    const ch = text.slice(pos, next);
+    if (!WORD_CHAR_RE.test(ch)) break;
+    pos = next;
+  }
   return pos;
 }
 

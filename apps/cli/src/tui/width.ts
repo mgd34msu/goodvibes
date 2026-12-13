@@ -1,18 +1,31 @@
 /**
  * ANSI-aware terminal display width, centering, truncation, and wrapping utilities.
- * Handles full-width CJK / vaporwave full-width Latin glyphs so splash art and
- * bordered panes align cleanly across terminals.
+ * Uses the unified fixed-point VT500 sanitizer so non-SGR CSI, DCS/PM/SOS/APC,
+ * unterminated sequences, C1 controls, and bidi overrides are stripped rather than leaked.
  */
 
-const ANSI_SGR_OR_CSI_RE = /\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|[\]_P^][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+import { isSafeOsc8Sequence, isSafeSgrSequence, sanitizeStyledAnsi, stripAllAnsi } from './ansi-sanitize.ts';
+
+const SAFE_TOKEN_RE = /\x1b(?:\[[0-9;:]*m|\]8;[^\x00-\x1f;\x7f-\x9f\u202a-\u202e\u2066-\u2069]*;[^\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]*(?:\x07|\x1b\\))/g;
+const OSC8_CLOSE_RE = /^\x1b\]8;[^;]*;(?:\x07|\x1b\\)$/;
+
+/** Match `main@0793f5bee` `BODY_TAB_WIDTH` so width measurement, wrapping, and cell rendering agree on tabs. */
+export const TAB_WIDTH = 2;
+const TAB_SPACES = ' '.repeat(TAB_WIDTH);
+
+/** Replace literal `\t` characters with `TAB_WIDTH` spaces so width math and drawing agree. */
+export function expandTabs(text: string): string {
+  return text.includes('\t') ? text.replace(/\t/g, TAB_SPACES) : text;
+}
 
 export function stripAnsi(text: string): string {
-  return text.replace(ANSI_SGR_OR_CSI_RE, '');
+  return stripAllAnsi(text);
 }
 
 /** Return terminal display column width for a single Unicode code point (0, 1, or 2). */
 export function charDisplayWidth(cp: number): number {
   if (cp === 0) return 0;
+  if (cp === 0x09) return TAB_WIDTH;
   // Control characters
   if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
   // Combining diacritical marks & zero-width joiners/variation selectors
@@ -63,31 +76,35 @@ export function getDisplayWidth(text: string): number {
 /** Truncate plain or ANSI-styled text to fit within `maxWidth` columns, appending `…` if truncated. */
 export function truncateDisplay(text: string, maxWidth: number): string {
   if (maxWidth <= 0) return '';
-  if (getDisplayWidth(text) <= maxWidth) return text;
+  const safeText = expandTabs(sanitizeStyledAnsi(text));
+  if (getDisplayWidth(safeText) <= maxWidth) return safeText;
   const budget = Math.max(0, maxWidth - 1);
   let out = '';
   let width = 0;
   let hasAnsi = false;
   let activeOsc8 = '';
   let i = 0;
-  while (i < text.length) {
-    if (text[i] === '\x1b') {
-      ANSI_SGR_OR_CSI_RE.lastIndex = i;
-      const m = ANSI_SGR_OR_CSI_RE.exec(text);
+  while (i < safeText.length) {
+    if (safeText[i] === '\x1b') {
+      SAFE_TOKEN_RE.lastIndex = i;
+      const m = SAFE_TOKEN_RE.exec(safeText);
       if (m && m.index === i) {
         const seq = m[0];
-        out += seq;
-        if (seq.startsWith('\x1b]8;')) {
-          const isClose = seq === '\x1b]8;;\x07' || seq === '\x1b]8;;\x1b\\';
+        if (isSafeOsc8Sequence(seq)) {
+          out += seq;
+          const isClose = OSC8_CLOSE_RE.test(seq);
           activeOsc8 = isClose ? '' : seq;
-        } else {
+        } else if (isSafeSgrSequence(seq)) {
+          out += seq;
           hasAnsi = true;
         }
         i += seq.length;
         continue;
       }
+      i += 1;
+      continue;
     }
-    const cp = text.codePointAt(i);
+    const cp = safeText.codePointAt(i);
     if (cp === undefined) break;
     const ch = String.fromCodePoint(cp);
     const cw = charDisplayWidth(cp);
@@ -102,14 +119,15 @@ export function truncateDisplay(text: string, maxWidth: number): string {
 /** Pad or truncate an ANSI-styled line to an exact terminal column width. */
 export function fitDisplayWidth(text: string, width: number): string {
   if (width <= 0) return '';
-  const w = getDisplayWidth(text);
+  const safeText = expandTabs(sanitizeStyledAnsi(text));
+  const w = getDisplayWidth(safeText);
   if (w > width) {
-    const truncated = truncateDisplay(text, width);
+    const truncated = truncateDisplay(safeText, width);
     const tw = getDisplayWidth(truncated);
     return tw < width ? `${truncated}${' '.repeat(width - tw)}` : truncated;
   }
-  if (w < width) return `${text}${' '.repeat(width - w)}`;
-  return text;
+  if (w < width) return `${safeText}${' '.repeat(width - w)}`;
+  return safeText;
 }
 
 /** Center plain text inside `columns` columns (does not pad right). */
@@ -120,44 +138,61 @@ export function centerDisplay(text: string, columns: number): string {
   return `${' '.repeat(pad)}${text}`;
 }
 
+export interface WrappedAnsiSegment {
+  readonly text: string;
+  /** Separator consumed at wrap boundary (`' '` for word-wrap at space, `''` for hard break, `undefined` for first segment). */
+  readonly wrapJoin?: '' | ' ' | undefined;
+}
+
 /**
- * Wrap a single (possibly ANSI-styled) line into display lines each <= `maxWidth` columns.
- * Preserves active SGR escape sequences across wrapped segments.
+ * Wrap a single (possibly ANSI-styled) line into display segments each <= `maxWidth` columns.
+ * Strips dangerous ANSI sequences first, preserves safe SGR & OSC 8 across wrapped segments,
+ * and records exact `wrapJoin` metadata (`''` for hard char breaks) so SelectionManager copy
+ * reconstructs URLs, words, and code lines without corruption.
  */
-export function wrapAnsiLine(line: string, maxWidth: number): string[] {
+export function wrapAnsiLineDetailed(line: string, maxWidth: number): WrappedAnsiSegment[] {
+  const safeLine = expandTabs(sanitizeStyledAnsi(line));
   const widthLimit = Math.max(4, maxWidth);
-  if (getDisplayWidth(line) <= widthLimit) return [line];
-  const rows: string[] = [];
+  if (getDisplayWidth(safeLine) <= widthLimit) return [{ text: safeLine }];
+  const rows: WrappedAnsiSegment[] = [];
   let cur = '';
   let curWidth = 0;
   let activeSgr = '';
   let activeOsc8 = '';
   let i = 0;
-  while (i < line.length) {
-    if (line[i] === '\x1b') {
-      ANSI_SGR_OR_CSI_RE.lastIndex = i;
-      const m = ANSI_SGR_OR_CSI_RE.exec(line);
+  while (i < safeLine.length) {
+    if (safeLine[i] === '\x1b') {
+      SAFE_TOKEN_RE.lastIndex = i;
+      const m = SAFE_TOKEN_RE.exec(safeLine);
       if (m && m.index === i) {
         const seq = m[0];
-        cur += seq;
-        if (seq.startsWith('\x1b]8;')) {
-          const isClose = seq === '\x1b]8;;\x07' || seq === '\x1b]8;;\x1b\\';
+        if (isSafeOsc8Sequence(seq)) {
+          cur += seq;
+          const isClose = OSC8_CLOSE_RE.test(seq);
           activeOsc8 = isClose ? '' : seq;
-        } else if (seq === '\x1b[0m' || seq === '\x1b[m') {
-          activeSgr = '';
-        } else if (seq.endsWith('m')) {
-          activeSgr += seq;
+        } else if (isSafeSgrSequence(seq)) {
+          cur += seq;
+          if (seq === '\x1b[0m' || seq === '\x1b[m') {
+            activeSgr = '';
+          } else {
+            activeSgr += seq;
+          }
         }
         i += seq.length;
         continue;
       }
+      i += 1;
+      continue;
     }
-    const cp = line.codePointAt(i);
+    const cp = safeLine.codePointAt(i);
     if (cp === undefined) break;
     const ch = String.fromCodePoint(cp);
     const cw = charDisplayWidth(cp);
     if (curWidth + cw > widthLimit && curWidth > 0) {
-      rows.push(`${cur}${activeOsc8 ? '\x1b]8;;\x1b\\' : ''}${activeSgr ? '\x1b[0m' : ''}`);
+      rows.push({
+        text: `${cur}${activeOsc8 ? '\x1b]8;;\x1b\\' : ''}${activeSgr ? '\x1b[0m' : ''}`,
+        ...(rows.length > 0 ? { wrapJoin: '' as const } : {}),
+      });
       cur = `${activeSgr}${activeOsc8}${ch}`;
       curWidth = cw;
     } else {
@@ -167,7 +202,18 @@ export function wrapAnsiLine(line: string, maxWidth: number): string[] {
     i += ch.length;
   }
   if (cur.length > 0 || rows.length === 0) {
-    rows.push(`${cur}${activeOsc8 ? '\x1b]8;;\x1b\\' : ''}${activeSgr ? '\x1b[0m' : ''}`);
+    rows.push({
+      text: `${cur}${activeOsc8 ? '\x1b]8;;\x1b\\' : ''}${activeSgr ? '\x1b[0m' : ''}`,
+      ...(rows.length > 0 ? { wrapJoin: '' as const } : {}),
+    });
   }
   return rows;
+}
+
+/**
+ * Wrap a single (possibly ANSI-styled) line into display lines each <= `maxWidth` columns.
+ * Preserves active safe SGR and OSC 8 sequences across wrapped segments.
+ */
+export function wrapAnsiLine(line: string, maxWidth: number): string[] {
+  return wrapAnsiLineDetailed(line, maxWidth).map((s) => s.text);
 }

@@ -69,36 +69,267 @@ const WorkView = lazy(() =>
 );
 import {
   consumePairingFragment,
+  discoverLocalDaemon,
   isTauriDesktop,
   openNewDesktopWindow,
   resolveDaemonConnection,
   sendDesktopNotification,
   takePendingDeepLink,
+  validateDaemonWsUrl,
+  type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
+import { dispatchPermissionModeChange } from './lib/permission-mode-guard.ts';
+import { reconcilePushSubscriptionOnOpen, syncPushSubscriptionChange } from './lib/push-client.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
+import {
+  isMobileViewport,
+  safeGetLocalStorage,
+  safeRemoveSessionStorage,
+  safeSetLocalStorage,
+  safeSetSessionStorage,
+} from './lib/safe-browser.ts';
+import { clearPersistedTurnFailures } from './lib/turn-failure.ts';
+import {
+  normalizeDeepLinkPath,
+  parseWorkApprovalParams,
+  type PendingApprovalDeepLink,
+  type TabDeepLinkRequest,
+  type WorkSubTab,
+} from './lib/work-deeplink.ts';
 
 type Destination = 'chat' | 'work' | 'library' | 'personal' | 'places';
 
 function readHashDestination(): Destination {
-  const hash = window.location.hash.replace(/^#\/?/, '').split('?')[0];
+  const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
+  const hash = normalizeDeepLinkPath(rawHash).split('?')[0];
   if (hash === 'phone') return 'places';
   if (hash === 'work' || hash === 'library' || hash === 'personal' || hash === 'places') return hash;
   return 'chat';
+}
+
+export interface SignedOutGateProps {
+  readonly connection: string;
+  readonly lastError?: string | undefined;
+  readonly initialPairCode?: string | undefined;
+  readonly initialDaemonUrl?: string | undefined;
+  readonly crossOriginWarning?: boolean | undefined;
+  readonly blockedExternalNotice?: ResolvedDaemonConnection['blockedExternalWs'];
+  readonly onDismissBlockedExternal: () => void;
+  readonly onReconnect: (wsUrl: string, token: string) => void;
+}
+
+/**
+ * Isolated signed-out surface rendered instead of the workspace shell so no
+ * sidebar, chats, approvals, projects, or inspector remain visible behind ConnectionGate.
+ */
+export function SignedOutGate(props: SignedOutGateProps) {
+  return (
+    <div className="gv-shell sidebar-collapsed" data-signed-out="true">
+      <main className="gv-main">
+        <header className="gv-topbar">
+          <div className="gv-topbar-group">
+            <span><span className="gv-brand-dot">◆</span><strong>GoodVibes</strong></span>
+            <span className="gv-pill">signed out</span>
+          </div>
+        </header>
+        <ConnectionGate
+          connection={props.connection}
+          lastError={props.lastError}
+          initialPairCode={props.initialPairCode}
+          initialDaemonUrl={props.initialDaemonUrl}
+          crossOriginWarning={props.crossOriginWarning}
+          blockedExternalNotice={props.blockedExternalNotice}
+          onDismissBlockedExternal={props.onDismissBlockedExternal}
+          onReconnect={props.onReconnect}
+        />
+        <div className="gv-empty-hero">
+          <div className="gv-hero-gem">◆</div>
+          <h2>Signed out of GoodVibes</h2>
+          <p className="gv-muted">
+            Your browser session has been revoked and local workspace state has been cleared. Reconnect with a bearer token or pairing code above.
+          </p>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+export interface SignOutResetHooks {
+  readonly detachClient: () => GoodVibesClient | null;
+  readonly resetUiState: () => void;
+  readonly onLogoutDone?: (() => void) | undefined;
+}
+
+/**
+ * Shared sign-out wipe routine used by `App.tsx`: detaches the active client
+ * subscription before `logout()` (preventing `disconnect()` from re-hydrating
+ * stale state), resets projected UI state, and removes auth/failure storage.
+ */
+export function performSignOutReset(hooks: SignOutResetHooks): void {
+  const prevClient = hooks.detachClient();
+  hooks.resetUiState();
+  safeRemoveSessionStorage('gv_ws_token');
+  clearPersistedTurnFailures();
+  void prevClient?.logout().then(() => {
+    hooks.onLogoutDone?.();
+  });
+}
+
+export interface AppSlashCommandContext {
+  readonly client: Pick<GoodVibesClient, 'call'> | null;
+  readonly activeSessionId?: string | undefined;
+  readonly ensureSession: () => Promise<string | undefined>;
+  readonly setActiveSessionId: (id: string) => void;
+  readonly handleNewChat: () => Promise<void>;
+  readonly navigate: (dest: Destination) => void;
+  readonly openInspector: (tab: InspectorTab) => void;
+  readonly openSettingsTab: (tab?: SettingsSection) => void;
+  readonly requestAutonomyChange: (level: AutonomyLevel) => void;
+  readonly requestPermissionModeChange: (mode: PermissionMode) => void;
+  readonly notify: (message: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandContext): Promise<boolean> {
+  const [cmd, ...rest] = raw.trim().split(/\s+/);
+  const arg = rest.join(' ').trim();
+  const { client } = ctx;
+  if (cmd === '/new') { await ctx.handleNewChat(); return true; }
+  if (cmd === '/work') { ctx.navigate('work'); return true; }
+  if (cmd === '/library') { ctx.navigate('library'); return true; }
+  if (cmd === '/personal') { ctx.navigate('personal'); return true; }
+  if (cmd === '/places') { ctx.navigate('places'); return true; }
+  if (cmd === '/settings') { ctx.openSettingsTab(); return true; }
+  if (cmd === '/diff' || cmd === '/git') { ctx.openInspector('git'); return true; }
+  if (cmd === '/terminal') { ctx.openInspector('terminal'); return true; }
+  if (cmd === '/preview') { ctx.openInspector('preview'); return true; }
+  if (cmd === '/fleet') { ctx.openInspector('fleet'); return true; }
+  if (cmd === '/autonomy') {
+    if (!arg) {
+      ctx.openSettingsTab('permissions');
+      ctx.notify(`Autonomy levels: ${AUTONOMY_LEVELS.join(', ')}`, 'info');
+      return true;
+    }
+    if (!AUTONOMY_LEVELS.includes(arg as AutonomyLevel)) {
+      ctx.notify(`Invalid autonomy level "${arg}". Expected one of: ${AUTONOMY_LEVELS.join(', ')}`, 'error');
+      return true;
+    }
+    ctx.requestAutonomyChange(arg as AutonomyLevel);
+    return true;
+  }
+  if (cmd === '/mode') {
+    if (!arg) {
+      ctx.openSettingsTab('permissions');
+      ctx.notify(`Permission modes: ${PERMISSION_MODES.join(', ')}`, 'info');
+      return true;
+    }
+    if (!PERMISSION_MODES.includes(arg as PermissionMode)) {
+      ctx.notify(`Invalid mode "${arg}". Expected one of: ${PERMISSION_MODES.join(', ')}`, 'error');
+      return true;
+    }
+    ctx.requestPermissionModeChange(arg as PermissionMode);
+    return true;
+  }
+  if (cmd === '/model' && arg && client) {
+    const sid = ctx.activeSessionId ?? await ctx.ensureSession();
+    if (sid) {
+      await client.call('session.update', { sessionId: sid, model: arg });
+      ctx.notify(`Session model set to ${arg}`, 'success');
+    }
+    return true;
+  }
+  if (cmd === '/fork' && client && ctx.activeSessionId) {
+    const forked = await client.call<SessionRecord>('session.fork', { sessionId: ctx.activeSessionId });
+    ctx.setActiveSessionId(forked.id);
+    ctx.notify('Forked active session', 'success');
+    return true;
+  }
+  return false;
+}
+
+export interface AppPaletteContext {
+  readonly activeSessionId?: string | undefined;
+  readonly forkCurrentSession: () => void;
+  readonly handleNewChat: () => void;
+  readonly toggleInspector: () => void;
+  readonly openArtifacts: () => void;
+  readonly requestAutonomyChange: (level: AutonomyLevel) => void;
+  readonly requestPermissionModeChange: (mode: PermissionMode) => void;
+  readonly setTheme: (t: UiTheme) => void;
+  readonly navigate: (dest: Destination) => void;
+  readonly openPhoneNode: () => void;
+  readonly openInspector: (tab: InspectorTab) => void;
+  readonly openSettingsTab: (tab?: SettingsSection) => void;
+  readonly openShortcuts: () => void;
+  readonly notify: (message: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] {
+  return [
+    { id: 'new-chat', label: 'New Chat', group: 'Chat', shortcut: 'Alt+N', run: ctx.handleNewChat },
+    { id: 'toggle-cockpit', label: 'Toggle Developer Cockpit', group: 'Cockpit', shortcut: 'Ctrl+J', run: ctx.toggleInspector },
+    { id: 'open-artifacts', label: 'Open Session Artifacts Panel', group: 'Chat', shortcut: 'Ctrl+Shift+A', run: ctx.openArtifacts },
+    { id: 'fork-session', label: 'Fork Current Session', group: 'Chat', run: ctx.forkCurrentSession },
+    ...AUTONOMY_LEVELS.map((lvl) => ({
+      id: `autonomy-${lvl}`,
+      label: `Set Autonomy → ${lvl === 'yolo' ? 'YOLO!' : lvl}`,
+      group: 'Autonomy',
+      run: () => ctx.requestAutonomyChange(lvl),
+    })),
+    ...PERMISSION_MODES.map((m) => ({
+      id: `mode-${m}`,
+      label: `Switch Permission Mode → ${m}`,
+      group: 'Permissions',
+      run: () => ctx.requestPermissionModeChange(m),
+    })),
+    ...(['dark', 'light', 'neon', 'auto'] as const).map((t) => ({
+      id: `theme-${t}`,
+      label: `Switch Theme → ${t}`,
+      group: 'Appearance',
+      run: () => { ctx.setTheme(t); ctx.notify(`Theme set to ${t}`, 'info'); },
+    })),
+    { id: 'go-chat', label: 'Go to Chat', group: 'Navigate', run: () => ctx.navigate('chat') },
+    { id: 'go-work', label: 'Go to Work & Contracts', group: 'Navigate', run: () => ctx.navigate('work') },
+    { id: 'go-library', label: 'Go to Library (Memory, Knowledge, Skills)', group: 'Navigate', run: () => ctx.navigate('library') },
+    { id: 'go-personal', label: 'Go to Personal Ops (Email, Calendar, Payments)', group: 'Navigate', run: () => ctx.navigate('personal') },
+    { id: 'go-places', label: 'Go to Places & Infrastructure (MCP, Channels, Secrets)', group: 'Navigate', run: () => ctx.navigate('places') },
+    { id: 'go-phone', label: 'Go to Mobile / Phone Node (Web Push & Capabilities)', group: 'Navigate', run: ctx.openPhoneNode },
+    { id: 'open-diff', label: 'Open Diff & Git Multibuffer', group: 'Cockpit', run: () => ctx.openInspector('git') },
+    { id: 'open-term', label: 'Open Integrated Terminal (PTY)', group: 'Cockpit', run: () => ctx.openInspector('terminal') },
+    { id: 'open-preview', label: 'Open Live Preview', group: 'Cockpit', run: () => ctx.openInspector('preview') },
+    { id: 'open-fleet', label: 'Open Agent Fleet', group: 'Cockpit', run: () => ctx.openInspector('fleet') },
+    { id: 'set-harnesses', label: 'Settings: Harnesses & Routing', group: 'Modals', shortcut: 'Ctrl+,', run: () => ctx.openSettingsTab('harnesses') },
+    { id: 'set-providers', label: 'Settings: Providers & API Keys', group: 'Modals', run: () => ctx.openSettingsTab('providers') },
+    { id: 'set-permissions', label: 'Settings: Permissions, Jev & Fallbacks', group: 'Modals', run: () => ctx.openSettingsTab('permissions') },
+    { id: 'set-voice', label: 'Settings: Voice (TTS / STT)', group: 'Modals', run: () => ctx.openSettingsTab('voice') },
+    { id: 'set-remote', label: 'Settings: Remote Pairing & QR Code', group: 'Modals', run: () => ctx.openSettingsTab('remote') },
+    { id: 'set-modules', label: 'Settings: Enable / Disable Modules', group: 'Modals', run: () => ctx.openSettingsTab('modules') },
+    { id: 'set-appearance', label: 'Settings: Theme & Density', group: 'Modals', run: () => ctx.openSettingsTab('appearance') },
+    { id: 'set-migration', label: 'Settings: Import from GoodVibes v3', group: 'Modals', run: () => ctx.openSettingsTab('migration') },
+    { id: 'open-shortcuts', label: 'Show Keyboard Shortcuts', group: 'App', shortcut: '?', run: ctx.openShortcuts },
+  ];
 }
 
 export function App() {
   const clientRef = useRef<GoodVibesClient | null>(null);
   const clientUnsubRef = useRef<(() => void) | null>(null);
   const prevApprovalsRef = useRef<number>(0);
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const manualRemoteOverrideRef = useRef<boolean>(false);
+  const reconciledPushRef = useRef<boolean>(false);
+  const deepLinkSeqRef = useRef<number>(1);
 
   const [state, setState] = useState<ClientRuntimeState>(createInitialClientState);
   const [destination, setDestination] = useState<Destination>(readHashDestination);
-  const [placesInitialTab, setPlacesInitialTab] = useState<'mcp' | 'phone' | undefined>(() =>
-    window.location.hash.replace(/^#\/?/, '').split('?')[0] === 'phone' ? 'phone' : undefined,
-  );
+  const [placesInitialTab, setPlacesInitialTab] = useState<TabDeepLinkRequest<'mcp' | 'phone'> | undefined>(() => {
+    const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
+    return normalizeDeepLinkPath(rawHash).split('?')[0] === 'phone' ? { tab: 'phone', seq: 1 } : undefined;
+  });
+  const [workInitialTab, setWorkInitialTab] = useState<TabDeepLinkRequest<WorkSubTab> | undefined>(undefined);
+  const [focusApprovalId, setFocusApprovalId] = useState<string | undefined>(undefined);
+  const [pendingApprovalAction, setPendingApprovalAction] = useState<PendingApprovalDeepLink | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !isMobileViewport(960));
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => !isMobileViewport(960));
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('fleet');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('harnesses');
@@ -106,32 +337,35 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [pendingPair, setPendingPair] = useState<{ readonly code: string; readonly daemonUrl?: string; readonly crossOriginWarning?: boolean } | null>(() => consumePairingFragment());
+  const [blockedExternalNotice, setBlockedExternalNotice] = useState<ResolvedDaemonConnection['blockedExternalWs']>(undefined);
+  const [discoveryPending, setDiscoveryPending] = useState(false);
+  const [signedOut, setSignedOut] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState('');
   const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
   const [filterText, setFilterText] = useState('');
   const [showArchived, setShowArchived] = useState(false);
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => {
-    try { return JSON.parse(window.localStorage.getItem('gv_pinned_sessions') ?? '[]') as string[]; } catch { return []; }
+    try { return JSON.parse(safeGetLocalStorage('gv_pinned_sessions') ?? '[]') as string[]; } catch { return []; }
   });
   const [archivedIds, setArchivedIds] = useState<string[]>(() => {
-    try { return JSON.parse(window.localStorage.getItem('gv_archived_sessions') ?? '[]') as string[]; } catch { return []; }
+    try { return JSON.parse(safeGetLocalStorage('gv_archived_sessions') ?? '[]') as string[]; } catch { return []; }
   });
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [confirmYoloPending, setConfirmYoloPending] = useState(false);
+  const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // Persisted UI preferences
-  const [theme, setTheme] = useState<UiTheme>(() => (window.localStorage.getItem('gv_theme') as UiTheme) || 'dark');
-  const [density, setDensity] = useState<UiDensity>(() => (window.localStorage.getItem('gv_density') as UiDensity) || 'comfortable');
-  const [reducedMotion, setReducedMotion] = useState<boolean>(() => window.localStorage.getItem('gv_reduced_motion') === '1');
+  const [theme, setTheme] = useState<UiTheme>(() => (safeGetLocalStorage('gv_theme') as UiTheme) || 'dark');
+  const [density, setDensity] = useState<UiDensity>(() => (safeGetLocalStorage('gv_density') as UiDensity) || 'comfortable');
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() => safeGetLocalStorage('gv_reduced_motion') === '1');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
 
   const togglePin = (id: string): void => {
     setPinnedIds((prev) => {
       const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
-      window.localStorage.setItem('gv_pinned_sessions', JSON.stringify(next));
+      safeSetLocalStorage('gv_pinned_sessions', JSON.stringify(next));
       return next;
     });
   };
@@ -139,52 +373,138 @@ export function App() {
   const toggleArchive = (id: string): void => {
     setArchivedIds((prev) => {
       const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
-      window.localStorage.setItem('gv_archived_sessions', JSON.stringify(next));
+      safeSetLocalStorage('gv_archived_sessions', JSON.stringify(next));
       return next;
     });
   };
 
+  const dismissToast = useCallback((id: string) => {
+    const t = toastTimersRef.current.get(id);
+    if (t !== undefined) {
+      clearTimeout(t);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3500);
+    toastTimersRef.current.set(id, timer);
   }, []);
 
-  // Apply theme, density, and reduced-motion attributes on document root
   useEffect(() => {
-    const resolvedTheme =
-      theme === 'auto'
-        ? (window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
-        : theme;
-    document.documentElement.setAttribute('data-theme', resolvedTheme);
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+
+  // Apply theme, density, and reduced-motion attributes on document root (and track OS changes for 'auto')
+  useEffect(() => {
+    const applyTheme = (): void => {
+      const resolvedTheme =
+        theme === 'auto'
+          ? (window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+          : theme;
+      document.documentElement.setAttribute('data-theme', resolvedTheme);
+    };
+    applyTheme();
     document.documentElement.setAttribute('data-density', density);
     document.documentElement.setAttribute('data-reduced-motion', reducedMotion ? 'true' : 'false');
-    window.localStorage.setItem('gv_theme', theme);
-    window.localStorage.setItem('gv_density', density);
-    window.localStorage.setItem('gv_reduced_motion', reducedMotion ? '1' : '0');
+    safeSetLocalStorage('gv_theme', theme);
+    safeSetLocalStorage('gv_density', density);
+    safeSetLocalStorage('gv_reduced_motion', reducedMotion ? '1' : '0');
+
+    if (theme === 'auto' && typeof window.matchMedia === 'function') {
+      const mql = window.matchMedia('(prefers-color-scheme: light)');
+      const onChange = (): void => applyTheme();
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', onChange);
+        return () => mql.removeEventListener('change', onChange);
+      }
+    }
+    return undefined;
   }, [theme, density, reducedMotion]);
 
-  // Sync destination with URL hash
+  // Sync destination with URL hash using pushState so browser Back/Forward works
   const navigate = useCallback((dest: Destination) => {
     setDestination(dest);
+    if (dest === 'work') {
+      setWorkInitialTab(undefined);
+      setFocusApprovalId(undefined);
+    } else if (dest === 'places') {
+      setPlacesInitialTab(undefined);
+    }
+    if (isMobileViewport(960)) {
+      setSidebarOpen(false);
+    }
     const targetHash = `#/${dest}`;
     if (window.location.hash !== targetHash) {
-      window.history.replaceState(null, '', targetHash);
+      try {
+        window.history.pushState(null, '', targetHash);
+      } catch {
+        window.location.hash = targetHash;
+      }
     }
   }, []);
 
-  const openSettingsTab = useCallback((tab: SettingsSection) => {
-    setSettingsSection(tab);
+  const toggleSidebar = useCallback(() => {
+    setSidebarOpen((v) => {
+      const next = !v;
+      if (next && isMobileViewport(960)) setInspectorOpen(false);
+      return next;
+    });
+  }, []);
+
+  const toggleInspector = useCallback(() => {
+    setInspectorOpen((v) => {
+      const next = !v;
+      if (next && isMobileViewport(960)) setSidebarOpen(false);
+      return next;
+    });
+  }, []);
+
+  const openInspector = useCallback((tab?: InspectorTab) => {
+    if (tab) setInspectorTab(tab);
+    if (isMobileViewport(960)) setSidebarOpen(false);
+    setInspectorOpen(true);
+  }, []);
+
+  const openSettingsTab = useCallback((tab?: SettingsSection) => {
+    if (tab) setSettingsSection(tab);
+    if (isMobileViewport(960)) setSidebarOpen(false);
     setSettingsOpen(true);
   }, []);
 
-  // Apply cold-start / runtime `goodvibes://` deep links in Tauri desktop
+  const openPhoneNode = useCallback(() => {
+    const seq = ++deepLinkSeqRef.current;
+    setPlacesInitialTab({ tab: 'phone', seq });
+    setDestination('places');
+    if (isMobileViewport(960)) setSidebarOpen(false);
+    if (window.location.hash !== '#/phone') {
+      try {
+        window.history.pushState(null, '', '#/phone');
+      } catch {
+        window.location.hash = '#/phone';
+      }
+    }
+  }, []);
+
+  // Apply cold-start / runtime `goodvibes://` deep links, Back/Forward history, and SW notification routing
   useEffect(() => {
+    let cancelled = false;
     const applyDeepLinkHash = (rawHash: string): void => {
-      const clean = rawHash.replace(/^#\/?/, '').trim();
-      if (!clean) return;
+      const stripped = normalizeDeepLinkPath(rawHash);
+      if (!stripped) return;
+      const [cleanPath, queryStr] = stripped.split('?');
+      const clean = (cleanPath ?? '').trim();
+      const params = new URLSearchParams(queryStr ?? '');
       if (clean === 'settings') {
         openSettingsTab('harnesses');
         return;
@@ -193,28 +513,73 @@ export function App() {
         const sid = clean.slice('session/'.length);
         if (sid) {
           setActiveSessionId(sid);
-          navigate('chat');
+          setDestination('chat');
+          if (isMobileViewport(960)) setSidebarOpen(false);
         }
         return;
       }
       if (clean === 'phone') {
-        setPlacesInitialTab('phone');
+        const seq = ++deepLinkSeqRef.current;
+        setPlacesInitialTab({ tab: 'phone', seq });
         setDestination('places');
+        if (isMobileViewport(960)) setSidebarOpen(false);
         return;
       }
-      if (clean === 'work' || clean === 'library' || clean === 'personal' || clean === 'places' || clean === 'chat') {
+      if (clean === 'work') {
+        setDestination('work');
+        if (isMobileViewport(960)) setSidebarOpen(false);
+        const parsed = parseWorkApprovalParams(params);
+        if (parsed.initialTab) {
+          const seq = ++deepLinkSeqRef.current;
+          setWorkInitialTab({ tab: parsed.initialTab, seq });
+        }
+        if (parsed.pendingApproval) {
+          setFocusApprovalId(parsed.pendingApproval.approvalId);
+          if (parsed.pendingApproval.action === 'deny') {
+            setPendingApprovalAction(parsed.pendingApproval);
+          }
+        }
+        if (params.has('approvalId') || params.has('approvalAction')) {
+          try {
+            window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/work`);
+          } catch {
+            // Restricted history API
+          }
+        }
+        return;
+      }
+      if (clean === 'chat') {
+        const sid = params.get('sessionId');
+        if (sid) setActiveSessionId(sid);
+        if (params.get('fleetNode') || params.get('inspector') === 'fleet') {
+          openInspector('fleet');
+        }
+        setDestination('chat');
+        if (isMobileViewport(960)) setSidebarOpen(false);
+        return;
+      }
+      if (clean === 'library' || clean === 'personal' || clean === 'places') {
         if (clean === 'places') setPlacesInitialTab(undefined);
-        navigate(clean);
+        setDestination(clean);
+        if (isMobileViewport(960)) setSidebarOpen(false);
       }
     };
     if (window.location.hash) {
       applyDeepLinkHash(window.location.hash);
     }
     void takePendingDeepLink().then((route) => {
-      if (route) applyDeepLinkHash(route);
+      if (!cancelled && route) applyDeepLinkHash(route);
     });
-    const onHash = (): void => applyDeepLinkHash(window.location.hash);
-    window.addEventListener('hashchange', onHash);
+    const onHashOrPop = (): void => applyDeepLinkHash(window.location.hash || '#/chat');
+    const onDesktopDeepLink = (ev: Event): void => {
+      const detail = (ev as CustomEvent<unknown>).detail;
+      if (typeof detail === 'string' && detail) {
+        applyDeepLinkHash(detail);
+      }
+    };
+    window.addEventListener('hashchange', onHashOrPop);
+    window.addEventListener('popstate', onHashOrPop);
+    window.addEventListener('goodvibes:deep-link', onDesktopDeepLink);
     // Reconcile SW push subscription rotations & notification click deep-links globally across all routes
     const onSwMessage = (ev: MessageEvent): void => {
       const data = ev.data as {
@@ -227,35 +592,42 @@ export function App() {
         return;
       }
       if (data?.type === 'goodvibes-push-subscription-changed' && data.subscription?.endpoint && clientRef.current) {
-        let deviceId = '';
-        try { deviceId = window.localStorage.getItem('gv_push_device_id') ?? ''; } catch { /* ignore */ }
-        if (!deviceId) return;
-        const p256dh = data.subscription.keys?.p256dh;
-        const auth = data.subscription.keys?.auth;
-        void clientRef.current.call('remote.registerPush', {
-          deviceId,
-          endpoint: data.subscription.endpoint,
-          ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
-          ...(auth && auth.length >= 8 ? { auth } : {}),
-        }).catch(() => {});
+        void syncPushSubscriptionChange(clientRef.current, data.subscription).catch(() => {});
       }
     };
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', onSwMessage);
     }
     return () => {
-      window.removeEventListener('hashchange', onHash);
+      cancelled = true;
+      window.removeEventListener('hashchange', onHashOrPop);
+      window.removeEventListener('popstate', onHashOrPop);
+      window.removeEventListener('goodvibes:deep-link', onDesktopDeepLink);
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', onSwMessage);
       }
     };
-  }, [navigate, openSettingsTab]);
+  }, [notify, openInspector, openSettingsTab]);
+
+  // Execute queued notification approval 'deny' action once daemon connection is established
+  useEffect(() => {
+    if (!pendingApprovalAction || state.connection !== 'connected' || !clientRef.current) return;
+    const queued = pendingApprovalAction;
+    setPendingApprovalAction(null);
+    if (queued.action === 'deny') {
+      void clientRef.current
+        .call('approval.resolve', { approvalId: queued.approvalId, approved: false })
+        .then(() => notify('Denied approval from notification action', 'info'))
+        .catch((err) => notify(errMsg(err), 'error'));
+    }
+  }, [pendingApprovalAction, state.connection, notify]);
 
   const connectClient = useCallback((wsUrl: string, token?: string) => {
+    reconciledPushRef.current = false;
     clientUnsubRef.current?.();
     clientUnsubRef.current = null;
     clientRef.current?.disconnect();
-    const client = new GoodVibesClient({ wsUrl, token, reconnect: true });
+    const client = new GoodVibesClient({ wsUrl, token, reconnect: true, transport: 'auto' });
     clientRef.current = client;
     clientUnsubRef.current = client.subscribeState((next) => {
       if (clientRef.current === client) setState(next);
@@ -267,6 +639,10 @@ export function App() {
     let active = true;
     void resolveDaemonConnection().then((cfg) => {
       if (!active) return;
+      if (cfg.blockedExternalWs) {
+        setBlockedExternalNotice(cfg.blockedExternalWs);
+      }
+      setDiscoveryPending(Boolean(cfg.discoveryPending));
       connectClient(cfg.wsUrl, cfg.token);
     });
     return () => {
@@ -277,6 +653,39 @@ export function App() {
       clientRef.current = null;
     };
   }, [connectClient]);
+
+  // Cold-boot / reconnect desktop daemon re-discovery: if local daemon boots slowly (>4s)
+  // or rotates token on restart, keep polling discover_daemon until connected.
+  useEffect(() => {
+    if (!isTauriDesktop() || state.connection === 'connected' || manualRemoteOverrideRef.current || signedOut) {
+      return undefined;
+    }
+    let cancelled = false;
+    const poll = async (): Promise<void> => {
+      const info = await discoverLocalDaemon();
+      if (cancelled || !info?.wsUrl) return;
+      setDiscoveryPending(false);
+      connectClient(info.wsUrl, info.token);
+    };
+    const interval = setInterval(() => {
+      void poll();
+    }, discoveryPending ? 1000 : 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [connectClient, discoveryPending, signedOut, state.connection]);
+
+  // Reconcile Web Push subscription on app startup / reconnect to heal offline endpoint rotations
+  useEffect(() => {
+    if (state.connection !== 'connected') {
+      reconciledPushRef.current = false;
+      return;
+    }
+    if (!clientRef.current || reconciledPushRef.current) return;
+    reconciledPushRef.current = true;
+    void reconcilePushSubscriptionOnOpen(clientRef.current).catch(() => {});
+  }, [state.connection]);
 
   // Trigger desktop notification when a new approval arrives
   useEffect(() => {
@@ -296,10 +705,12 @@ export function App() {
   }, [activeSessionId, state.sessions]);
 
   useEffect(() => {
-    if (state.connection !== 'connected' || !clientRef.current) return;
+    if (state.connection !== 'connected' || !clientRef.current) return undefined;
+    let cancelled = false;
     void clientRef.current
       .call<{ value: unknown }>('settings.get', { key: 'model.reasoningEffort' })
       .then((res) => {
+        if (cancelled) return;
         if (
           res.value === 'none'
           || res.value === 'low'
@@ -311,6 +722,9 @@ export function App() {
         }
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [state.connection]);
 
   useEffect(() => {
@@ -386,75 +800,51 @@ export function App() {
 
   const requestAutonomyChange = useCallback((level: AutonomyLevel): void => {
     if (level === 'yolo' && state.autonomyLevel !== 'yolo') {
-      setConfirmYoloPending(true);
+      setConfirmYoloPending('autonomy');
       return;
     }
     void handleAutonomyChange(level);
   }, [handleAutonomyChange, state.autonomyLevel]);
 
-  const handleSlashCommand = useCallback(async (raw: string): Promise<boolean> => {
-    const [cmd, ...rest] = raw.trim().split(/\s+/);
-    const arg = rest.join(' ').trim();
+  const handlePermissionModeChange = useCallback(async (mode: PermissionMode): Promise<void> => {
     const client = clientRef.current;
-    if (cmd === '/new') { await handleNewChat(); return true; }
-    if (cmd === '/work') { navigate('work'); return true; }
-    if (cmd === '/library') { navigate('library'); return true; }
-    if (cmd === '/personal') { navigate('personal'); return true; }
-    if (cmd === '/places') { navigate('places'); return true; }
-    if (cmd === '/settings') { setSettingsOpen(true); return true; }
-    if (cmd === '/diff' || cmd === '/git') { setInspectorTab('git'); setInspectorOpen(true); return true; }
-    if (cmd === '/terminal') { setInspectorTab('terminal'); setInspectorOpen(true); return true; }
-    if (cmd === '/preview') { setInspectorTab('preview'); setInspectorOpen(true); return true; }
-    if (cmd === '/fleet') { setInspectorTab('fleet'); setInspectorOpen(true); return true; }
-    if (cmd === '/autonomy') {
-      if (!arg) {
-        openSettingsTab('permissions');
-        notify(`Autonomy levels: ${AUTONOMY_LEVELS.join(', ')}`, 'info');
-        return true;
-      }
-      if (!AUTONOMY_LEVELS.includes(arg as AutonomyLevel)) {
-        notify(`Invalid autonomy level "${arg}". Expected one of: ${AUTONOMY_LEVELS.join(', ')}`, 'error');
-        return true;
-      }
-      requestAutonomyChange(arg as AutonomyLevel);
-      return true;
+    if (!client) return;
+    try {
+      await client.call('permissions.setMode', { mode });
+      notify(`Permission mode set to ${mode}`, 'success');
+    } catch (err) {
+      notify(errMsg(err), 'error');
     }
-    if (cmd === '/mode') {
-      if (!arg) {
-        openSettingsTab('permissions');
-        notify(`Permission modes: ${PERMISSION_MODES.join(', ')}`, 'info');
-        return true;
-      }
-      if (!PERMISSION_MODES.includes(arg as PermissionMode)) {
-        notify(`Invalid mode "${arg}". Expected one of: ${PERMISSION_MODES.join(', ')}`, 'error');
-        return true;
-      }
-      if (client) {
-        await client.call('permissions.setMode', { mode: arg as PermissionMode });
-        notify(`Permission mode set to ${arg}`, 'success');
-      }
-      return true;
-    }
-    if (cmd === '/model' && arg && client) {
-      const sid = activeSessionId ?? await ensureSession();
-      if (sid) {
-        await client.call('session.update', { sessionId: sid, model: arg });
-        notify(`Session model set to ${arg}`, 'success');
-      }
-      return true;
-    }
-    if (cmd === '/fork' && client && activeSessionId) {
-      const forked = await client.call<SessionRecord>('session.fork', { sessionId: activeSessionId });
-      setActiveSessionId(forked.id);
-      notify('Forked active session', 'success');
-      return true;
-    }
-    return false;
-  }, [activeSessionId, ensureSession, handleNewChat, navigate, notify, openSettingsTab, requestAutonomyChange]);
+  }, [notify]);
+
+  const requestPermissionModeChange = useCallback((mode: PermissionMode): void => {
+    dispatchPermissionModeChange(mode, {
+      currentMode: state.permissionMode,
+      onConfirmYolo: () => setConfirmYoloPending('permission-mode'),
+      onApply: handlePermissionModeChange,
+    });
+  }, [handlePermissionModeChange, state.permissionMode]);
+
+  const handleSlashCommand = useCallback(async (raw: string): Promise<boolean> => {
+    return executeAppSlashCommand(raw, {
+      client: clientRef.current,
+      activeSessionId,
+      ensureSession,
+      setActiveSessionId,
+      handleNewChat,
+      navigate,
+      openInspector,
+      openSettingsTab,
+      requestAutonomyChange,
+      requestPermissionModeChange,
+      notify,
+    });
+  }, [activeSessionId, ensureSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange]);
 
   // Global keyboard shortcuts (Ctrl/Cmd+K/P, Ctrl/Cmd+J, Alt+N, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
+      if (signedOut) return;
       const target = e.target as HTMLElement | null;
       const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')) {
@@ -464,7 +854,7 @@ export function App() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault();
-        setInspectorOpen((v) => !v);
+        toggleInspector();
         return;
       }
       if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
@@ -479,12 +869,16 @@ export function App() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
-        setSidebarOpen((v) => !v);
+        toggleSidebar();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key === ',') {
         e.preventDefault();
-        setSettingsOpen((v) => !v);
+        setSettingsOpen((v) => {
+          const next = !v;
+          if (next && isMobileViewport(960)) setSidebarOpen(false);
+          return next;
+        });
         return;
       }
       if (e.key === '?' && !inInput) {
@@ -506,65 +900,86 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeSession?.status, activeSessionId, artifactsOpen, confirmDeleteId, handleNewChat, notify, paletteOpen, renamingSessionId, settingsOpen, shortcutsOpen]);
+  }, [activeSession?.status, activeSessionId, artifactsOpen, confirmDeleteId, handleNewChat, notify, paletteOpen, renamingSessionId, settingsOpen, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
-  const paletteActions: PaletteAction[] = useMemo(() => [
-    { id: 'new-chat', label: 'New Chat', group: 'Chat', shortcut: 'Alt+N', run: () => void handleNewChat() },
-    { id: 'toggle-cockpit', label: 'Toggle Developer Cockpit', group: 'Cockpit', shortcut: 'Ctrl+J', run: () => setInspectorOpen((v) => !v) },
-    { id: 'open-artifacts', label: 'Open Session Artifacts Panel', group: 'Chat', shortcut: 'Ctrl+Shift+A', run: () => setArtifactsOpen(true) },
-    {
-      id: 'fork-session',
-      label: 'Fork Current Session',
-      group: 'Chat',
-      run: () => {
-        if (!activeSessionId) return;
-        void clientRef.current?.call<SessionRecord>('session.fork', { sessionId: activeSessionId })
-          .then((f) => { setActiveSessionId(f.id); notify('Forked active session', 'success'); })
-          .catch((err) => notify(errMsg(err), 'error'));
-      },
+  const paletteActions: PaletteAction[] = useMemo(() => buildAppPaletteActions({
+    activeSessionId,
+    forkCurrentSession: () => {
+      if (!activeSessionId) return;
+      void clientRef.current?.call<SessionRecord>('session.fork', { sessionId: activeSessionId })
+        .then((f) => { setActiveSessionId(f.id); notify('Forked active session', 'success'); })
+        .catch((err) => notify(errMsg(err), 'error'));
     },
-    ...AUTONOMY_LEVELS.map((lvl) => ({
-      id: `autonomy-${lvl}`,
-      label: `Set Autonomy → ${lvl === 'yolo' ? 'YOLO!' : lvl}`,
-      group: 'Autonomy',
-      run: () => requestAutonomyChange(lvl),
-    })),
-    ...PERMISSION_MODES.map((m) => ({
-      id: `mode-${m}`,
-      label: `Switch Permission Mode → ${m}`,
-      group: 'Permissions',
-      run: () => {
-        void clientRef.current?.call('permissions.setMode', { mode: m })
-          .then(() => notify(`Permission mode set to ${m}`, 'success'))
-          .catch((err) => notify(errMsg(err), 'error'));
+    handleNewChat: () => void handleNewChat(),
+    toggleInspector,
+    openArtifacts: () => setArtifactsOpen(true),
+    requestAutonomyChange,
+    requestPermissionModeChange,
+    setTheme,
+    navigate,
+    openPhoneNode,
+    openInspector,
+    openSettingsTab,
+    openShortcuts: () => setShortcutsOpen(true),
+    notify,
+  }), [activeSessionId, handleNewChat, navigate, notify, openInspector, openPhoneNode, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, toggleInspector]);
+
+  const handleReconnect = useCallback((wsUrl: string, token: string) => {
+    const validated = validateDaemonWsUrl(wsUrl);
+    if (!validated.ok) {
+      notify(validated.error, 'error');
+      return;
+    }
+    setSignedOut(false);
+    setPendingPair(null);
+    setBlockedExternalNotice(undefined);
+    setActiveSessionId(undefined);
+    setSelectedProjectId('all');
+    setFocusApprovalId(undefined);
+    setState(createInitialClientState());
+    clearPersistedTurnFailures();
+    manualRemoteOverrideRef.current = !validated.isLoopback;
+    safeSetSessionStorage('gv_ws_url', validated.wsUrl);
+    if (token) safeSetSessionStorage('gv_ws_token', token);
+    else safeRemoveSessionStorage('gv_ws_token');
+    connectClient(validated.wsUrl, token || undefined);
+  }, [connectClient, notify]);
+
+  const handleSignOut = useCallback(() => {
+    performSignOutReset({
+      detachClient: () => {
+        clientUnsubRef.current?.();
+        clientUnsubRef.current = null;
+        const prevClient = clientRef.current;
+        clientRef.current = null;
+        prevApprovalsRef.current = 0;
+        reconciledPushRef.current = false;
+        return prevClient;
       },
-    })),
-    ...(['dark', 'light', 'neon', 'auto'] as const).map((t) => ({
-      id: `theme-${t}`,
-      label: `Switch Theme → ${t}`,
-      group: 'Appearance',
-      run: () => { setTheme(t); notify(`Theme set to ${t}`, 'info'); },
-    })),
-    { id: 'go-chat', label: 'Go to Chat', group: 'Navigate', run: () => navigate('chat') },
-    { id: 'go-work', label: 'Go to Work & Contracts', group: 'Navigate', run: () => navigate('work') },
-    { id: 'go-library', label: 'Go to Library (Memory, Knowledge, Skills)', group: 'Navigate', run: () => navigate('library') },
-    { id: 'go-personal', label: 'Go to Personal Ops (Email, Calendar, Payments)', group: 'Navigate', run: () => navigate('personal') },
-    { id: 'go-places', label: 'Go to Places & Infrastructure (MCP, Channels, Secrets)', group: 'Navigate', run: () => navigate('places') },
-    { id: 'go-phone', label: 'Go to Mobile / Phone Node (Web Push & Capabilities)', group: 'Navigate', run: () => { setPlacesInitialTab('phone'); setDestination('places'); window.history.replaceState(null, '', '#/phone'); } },
-    { id: 'open-diff', label: 'Open Diff & Git Multibuffer', group: 'Cockpit', run: () => { setInspectorTab('git'); setInspectorOpen(true); } },
-    { id: 'open-term', label: 'Open Integrated Terminal (PTY)', group: 'Cockpit', run: () => { setInspectorTab('terminal'); setInspectorOpen(true); } },
-    { id: 'open-preview', label: 'Open Live Preview', group: 'Cockpit', run: () => { setInspectorTab('preview'); setInspectorOpen(true); } },
-    { id: 'open-fleet', label: 'Open Agent Fleet', group: 'Cockpit', run: () => { setInspectorTab('fleet'); setInspectorOpen(true); } },
-    { id: 'set-harnesses', label: 'Settings: Harnesses & Routing', group: 'Modals', shortcut: 'Ctrl+,', run: () => openSettingsTab('harnesses') },
-    { id: 'set-providers', label: 'Settings: Providers & API Keys', group: 'Modals', run: () => openSettingsTab('providers') },
-    { id: 'set-permissions', label: 'Settings: Permissions, Jev & Fallbacks', group: 'Modals', run: () => openSettingsTab('permissions') },
-    { id: 'set-voice', label: 'Settings: Voice (TTS / STT)', group: 'Modals', run: () => openSettingsTab('voice') },
-    { id: 'set-remote', label: 'Settings: Remote Pairing & QR Code', group: 'Modals', run: () => openSettingsTab('remote') },
-    { id: 'set-modules', label: 'Settings: Enable / Disable Modules', group: 'Modals', run: () => openSettingsTab('modules') },
-    { id: 'set-appearance', label: 'Settings: Theme & Density', group: 'Modals', run: () => openSettingsTab('appearance') },
-    { id: 'set-migration', label: 'Settings: Import from GoodVibes v3', group: 'Modals', run: () => openSettingsTab('migration') },
-    { id: 'open-shortcuts', label: 'Show Keyboard Shortcuts', group: 'App', shortcut: '?', run: () => setShortcutsOpen(true) },
-  ], [activeSessionId, handleNewChat, navigate, notify, openSettingsTab, requestAutonomyChange]);
+      resetUiState: () => {
+        setSignedOut(true);
+        setSettingsOpen(false);
+        setInspectorOpen(false);
+        setArtifactsOpen(false);
+        setPaletteOpen(false);
+        setShortcutsOpen(false);
+        setConfirmDeleteId(null);
+        setConfirmYoloPending(null);
+        setRenamingSessionId(null);
+        setActiveSessionId(undefined);
+        setSelectedProjectId('all');
+        setFilterText('');
+        setPlacesInitialTab(undefined);
+        setWorkInitialTab(undefined);
+        setFocusApprovalId(undefined);
+        setPendingApprovalAction(null);
+        setState(createInitialClientState());
+      },
+      onLogoutDone: () => {
+        notify('Signed out and revoked browser session', 'info');
+      },
+    });
+  }, [notify]);
 
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
@@ -578,9 +993,38 @@ export function App() {
   const recentSessions = useMemo(() => filteredSessions.slice(0, 5), [filteredSessions]);
   const activeFleetCount = state.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
 
+  if (signedOut) {
+    return (
+      <ErrorBoundary>
+        <SignedOutGate
+          connection={state.connection}
+          lastError={state.lastError}
+          initialPairCode={pendingPair?.code}
+          initialDaemonUrl={pendingPair?.daemonUrl}
+          crossOriginWarning={pendingPair?.crossOriginWarning}
+          blockedExternalNotice={blockedExternalNotice}
+          onDismissBlockedExternal={() => setBlockedExternalNotice(undefined)}
+          onReconnect={handleReconnect}
+        />
+        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary>
       <div className={`gv-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
+        {(sidebarOpen || inspectorOpen) && (
+          <button
+            type="button"
+            className="gv-mobile-backdrop"
+            aria-label="Close navigation drawer"
+            onClick={() => {
+              setSidebarOpen(false);
+              setInspectorOpen(false);
+            }}
+          />
+        )}
         {sidebarOpen && (
           <aside className="gv-sidebar" aria-label="Primary Navigation">
             <div className="gv-brand">
@@ -775,7 +1219,7 @@ export function App() {
             </div>
 
             <div className="gv-sidebar-footer">
-              <button type="button" className="gv-nav-item" onClick={() => setSettingsOpen(true)}>
+              <button type="button" className="gv-nav-item" onClick={() => openSettingsTab()}>
                 <span className="gv-row"><Settings size={15} /> Settings &amp; Harnesses</span>
                 <kbd className="gv-kbd">Ctrl+,</kbd>
               </button>
@@ -786,7 +1230,7 @@ export function App() {
         <main className="gv-main">
           <header className="gv-topbar">
             <div className="gv-topbar-group">
-              <button type="button" className="gv-icon-btn" title="Toggle sidebar (Ctrl+B)" onClick={() => setSidebarOpen((v) => !v)}>
+              <button type="button" className="gv-icon-btn" title="Toggle sidebar (Ctrl+B)" onClick={toggleSidebar}>
                 <PanelLeft size={16} />
               </button>
               <strong className="gv-truncate">{destination === 'chat' ? (activeSession?.title ?? 'GoodVibes') : destination[0]!.toUpperCase() + destination.slice(1)}</strong>
@@ -815,10 +1259,7 @@ export function App() {
               <button
                 type="button"
                 className="gv-btn"
-                onClick={() => {
-                  setInspectorTab('fleet');
-                  setInspectorOpen(true);
-                }}
+                onClick={() => openInspector('fleet')}
               >
                 Fleet {activeFleetCount > 0 ? `· ${activeFleetCount}` : ''}
               </button>
@@ -827,7 +1268,7 @@ export function App() {
                   <SquarePlus size={15} />
                 </button>
               )}
-              <button type="button" className="gv-icon-btn" title="Toggle Developer Cockpit" onClick={() => setInspectorOpen((v) => !v)}>
+              <button type="button" className="gv-icon-btn" title="Toggle Developer Cockpit" onClick={toggleInspector}>
                 <PanelRight size={16} />
               </button>
             </div>
@@ -839,13 +1280,9 @@ export function App() {
             initialPairCode={pendingPair?.code}
             initialDaemonUrl={pendingPair?.daemonUrl}
             crossOriginWarning={pendingPair?.crossOriginWarning}
-            onReconnect={(wsUrl, token) => {
-              setPendingPair(null);
-              window.sessionStorage.setItem('gv_ws_url', wsUrl);
-              if (token) window.sessionStorage.setItem('gv_ws_token', token);
-              else window.sessionStorage.removeItem('gv_ws_token');
-              connectClient(wsUrl, token || undefined);
-            }}
+            blockedExternalNotice={blockedExternalNotice}
+            onDismissBlockedExternal={() => setBlockedExternalNotice(undefined)}
+            onReconnect={handleReconnect}
           />
 
           {destination === 'chat' && (
@@ -864,8 +1301,8 @@ export function App() {
               onNotify={notify}
               onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
               onEnsureSession={ensureSession}
-              onOpenSettings={() => setSettingsOpen(true)}
-              onOpenInspectorTab={(tab) => { setInspectorTab(tab); setInspectorOpen(true); }}
+              onOpenSettings={(section) => openSettingsTab(section ?? 'harnesses')}
+              onOpenInspectorTab={(tab) => openInspector(tab)}
             />
           )}
 
@@ -876,6 +1313,8 @@ export function App() {
                 state={state}
                 activeProjectId={activeProject?.id}
                 activeCwd={activeCwd}
+                initialTab={workInitialTab}
+                focusApprovalId={focusApprovalId}
                 onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
                 onNotify={notify}
               />
@@ -958,6 +1397,8 @@ export function App() {
               void clientRef.current?.call('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => notify(errMsg(err), 'error'));
             }}
             onNotify={notify}
+            onOpenPhoneNode={openPhoneNode}
+            onSignOut={handleSignOut}
           />
         </Suspense>
       )}
@@ -1006,19 +1447,24 @@ export function App() {
       />
 
       <ConfirmDialog
-        open={confirmYoloPending}
-        title="Enable YOLO! Autonomy Mode?"
+        open={confirmYoloPending !== null}
+        title={confirmYoloPending === 'permission-mode' ? 'Enable YOLO! Permission Mode?' : 'Enable YOLO! Autonomy Mode?'}
         message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. Continue?"
         confirmLabel="Enable YOLO!"
         danger
-        onCancel={() => setConfirmYoloPending(false)}
+        onCancel={() => setConfirmYoloPending(null)}
         onConfirm={() => {
-          setConfirmYoloPending(false);
-          void handleAutonomyChange('yolo');
+          const target = confirmYoloPending;
+          setConfirmYoloPending(null);
+          if (target === 'permission-mode') {
+            void handlePermissionModeChange('yolo');
+          } else {
+            void handleAutonomyChange('yolo');
+          }
         }}
       />
 
-      <ToastStack toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </ErrorBoundary>
   );
 }

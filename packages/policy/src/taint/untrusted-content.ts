@@ -103,6 +103,7 @@ const MAX_RETAINED_SOURCE_CHARS = 40_000;
 export class UntrustedContentLedger {
   private readonly bySession = new Map<string, RetainedTaintSource[]>();
   private readonly revisions = new Map<string, number>();
+  private readonly incomplete = new Set<string>();
 
   private bumpRevision(sessionId: string): void {
     this.revisions.set(sessionId, (this.revisions.get(sessionId) ?? 0) + 1);
@@ -112,12 +113,19 @@ export class UntrustedContentLedger {
     return this.revisions.get(sessionId) ?? 0;
   }
 
+  /** True when any retained source was truncated past MAX_RETAINED_SOURCE_CHARS or evicted past MAX_SOURCES_PER_SESSION. */
+  isIncomplete(sessionId: string): boolean {
+    return this.incomplete.has(sessionId);
+  }
+
   recordRead(sessionId: string, surface: string, origin: string, text: string): RetainedTaintSource | null {
     const trimmed = text.trim();
     if (!trimmed) return null;
-    const bounded = trimmed.length > MAX_RETAINED_SOURCE_CHARS
-      ? trimmed.slice(0, MAX_RETAINED_SOURCE_CHARS)
-      : trimmed;
+    let bounded = trimmed;
+    if (trimmed.length > MAX_RETAINED_SOURCE_CHARS) {
+      bounded = trimmed.slice(0, MAX_RETAINED_SOURCE_CHARS);
+      this.incomplete.add(sessionId);
+    }
     const list = this.bySession.get(sessionId) ?? [];
     const entry: RetainedTaintSource = {
       id: randomUUID(),
@@ -129,6 +137,7 @@ export class UntrustedContentLedger {
     list.push(entry);
     if (list.length > MAX_SOURCES_PER_SESSION) {
       list.splice(0, list.length - MAX_SOURCES_PER_SESSION);
+      this.incomplete.add(sessionId);
     }
     this.bySession.set(sessionId, list);
     this.bumpRevision(sessionId);
@@ -152,21 +161,28 @@ export class UntrustedContentLedger {
 
   inherit(fromSessionId: string, toSessionId: string): void {
     const src = this.bySession.get(fromSessionId);
-    if (!src || src.length === 0) return;
-    const dst = this.bySession.get(toSessionId) ?? [];
-    const existingIds = new Set(dst.map((e) => e.id));
-    for (const item of src) {
-      if (!existingIds.has(item.id)) dst.push(item);
+    if (src && src.length > 0) {
+      const dst = this.bySession.get(toSessionId) ?? [];
+      const existingIds = new Set(dst.map((e) => e.id));
+      for (const item of src) {
+        if (!existingIds.has(item.id)) dst.push(item);
+      }
+      if (dst.length > MAX_SOURCES_PER_SESSION) {
+        dst.splice(0, dst.length - MAX_SOURCES_PER_SESSION);
+        this.incomplete.add(toSessionId);
+      }
+      this.bySession.set(toSessionId, dst);
+      this.bumpRevision(toSessionId);
     }
-    if (dst.length > MAX_SOURCES_PER_SESSION) {
-      dst.splice(0, dst.length - MAX_SOURCES_PER_SESSION);
+    if (this.incomplete.has(fromSessionId)) {
+      this.incomplete.add(toSessionId);
+      this.bumpRevision(toSessionId);
     }
-    this.bySession.set(toSessionId, dst);
-    this.bumpRevision(toSessionId);
   }
 
   clear(sessionId: string): void {
     this.bySession.delete(sessionId);
+    this.incomplete.delete(sessionId);
     this.bumpRevision(sessionId);
   }
 }

@@ -46,6 +46,7 @@ export class InboundMailSupervisor {
   constructor(
     private readonly db: Database,
     private readonly onNotice?: (notice: InboundTriageNotice) => void,
+    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_email_cursors (
@@ -89,21 +90,34 @@ export class InboundMailSupervisor {
   saveCursor(input: {
     readonly accountId: string;
     readonly mailbox?: string | undefined;
-    readonly historyId?: string | undefined;
-    readonly uidValidity?: number | undefined;
-    readonly lastUid?: number | undefined;
+    readonly historyId?: string | null | undefined;
+    readonly uidValidity?: number | null | undefined;
+    readonly lastUid?: number | null | undefined;
   }): EmailSyncCursor {
     const mailbox = input.mailbox ?? 'INBOX';
     const now = Date.now();
+    const hasHistoryId = input.historyId !== undefined ? 1 : 0;
+    const hasUidValidity = input.uidValidity !== undefined ? 1 : 0;
+    const hasLastUid = input.lastUid !== undefined ? 1 : 0;
     this.db.query(
       `INSERT INTO mod_email_cursors (account_id, mailbox, history_id, uid_validity, last_uid, updated_at)
        VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(account_id, mailbox) DO UPDATE SET
-         history_id = COALESCE(excluded.history_id, mod_email_cursors.history_id),
-         uid_validity = COALESCE(excluded.uid_validity, mod_email_cursors.uid_validity),
-         last_uid = COALESCE(excluded.last_uid, mod_email_cursors.last_uid),
+         history_id = CASE WHEN ? THEN excluded.history_id ELSE mod_email_cursors.history_id END,
+         uid_validity = CASE WHEN ? THEN excluded.uid_validity ELSE mod_email_cursors.uid_validity END,
+         last_uid = CASE WHEN ? THEN excluded.last_uid ELSE mod_email_cursors.last_uid END,
          updated_at = excluded.updated_at`,
-    ).run(input.accountId, mailbox, input.historyId ?? null, input.uidValidity ?? null, input.lastUid ?? null, now);
+    ).run(
+      input.accountId,
+      mailbox,
+      input.historyId ?? null,
+      input.uidValidity ?? null,
+      input.lastUid ?? null,
+      now,
+      hasHistoryId,
+      hasUidValidity,
+      hasLastUid,
+    );
     return this.getCursor(input.accountId, mailbox)!;
   }
 
@@ -116,7 +130,7 @@ export class InboundMailSupervisor {
     const id = `eexp_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
     const expiresAt = now + Math.max(60_000, Math.min(input.ttlMs ?? 7 * 24 * 3600_000, 30 * 24 * 3600_000));
-    const label = redactLocalText(input.label.trim());
+    const label = redactLocalText(input.label.trim(), this.getExtraSecrets?.());
     const fromPattern = input.fromPattern?.trim().toLowerCase() || null;
     const subjectPattern = input.subjectPattern?.trim().toLowerCase() || null;
     this.db.query(
@@ -196,8 +210,19 @@ export class InboundMailSupervisor {
   startPolling(intervalMs: number, tick: () => Promise<void>): void {
     this.stop();
     const clamped = Math.max(15_000, intervalMs);
+    let inFlight = false;
     this.pollTimer = setInterval(() => {
-      void tick().catch(() => { /* resilient background poll */ });
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        void Promise.resolve(tick())
+          .catch(() => { /* resilient background poll */ })
+          .finally(() => {
+            inFlight = false;
+          });
+      } catch {
+        inFlight = false;
+      }
     }, clamped);
     (this.pollTimer as unknown as { unref?: () => void }).unref?.();
   }

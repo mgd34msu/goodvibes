@@ -1,5 +1,6 @@
 import type { ApprovalRecord, AutonomyLevel, FleetNodeRecord, PermissionMode, QueuedMessageRecord } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
   composeLayers,
   DiffEngine,
@@ -30,7 +31,7 @@ import {
 } from './selection-clipboard.ts';
 import { renderSplashAnsi, type SplashOptions } from './splash.ts';
 import { ansiBold, ansiWrap, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
-import { fitDisplayWidth, getDisplayWidth, stripAnsi, truncateDisplay, wrapAnsiLine } from './width.ts';
+import { fitDisplayWidth, getDisplayWidth, stripAnsi, truncateDisplay, wrapAnsiLineDetailed } from './width.ts';
 
 export const SYNC_OUTPUT_START = '\x1b[?2026h';
 export const SYNC_OUTPUT_END = '\x1b[?2026l';
@@ -60,14 +61,180 @@ export type TerminalEvent =
       readonly shift?: boolean | undefined;
     };
 
+function isPrintableCodePoint(cp: number): boolean {
+  return (
+    Number.isInteger(cp)
+    && cp >= 32
+    && !(cp >= 0x7f && cp <= 0x9f)
+    && cp <= 0x10ffff
+    && !(cp >= 0xd800 && cp <= 0xdfff)
+    && !(cp >= 0xe000 && cp <= 0xf8ff)
+  );
+}
+
+function makeKeyEvent(
+  name: string,
+  opts?: { readonly char?: string | undefined; readonly ctrl?: boolean | undefined; readonly alt?: boolean | undefined; readonly shift?: boolean | undefined },
+): Extract<TerminalEvent, { kind: 'key' }> {
+  return {
+    kind: 'key',
+    name,
+    ...(opts?.char !== undefined ? { char: opts.char } : {}),
+    ...(opts?.ctrl ? { ctrl: true } : {}),
+    ...(opts?.alt ? { alt: true } : {}),
+    ...(opts?.shift ? { shift: true } : {}),
+  };
+}
+
+function parseCsiModifierFlags(modToken: string | undefined): {
+  readonly modValue: number;
+  readonly eventType: string | undefined;
+  readonly shift: boolean;
+  readonly alt: boolean;
+  readonly ctrl: boolean;
+  readonly capsLock: boolean;
+} {
+  const parts = (modToken && modToken.length > 0 ? modToken : '1').split(':');
+  const modValue = Number.parseInt(parts[0] || '1', 10);
+  const bits = Number.isFinite(modValue) && modValue > 0 ? modValue - 1 : 0;
+  return {
+    modValue: Number.isFinite(modValue) && modValue > 0 ? modValue : 1,
+    eventType: parts[1],
+    shift: (bits & 1) !== 0,
+    alt: (bits & 2) !== 0,
+    ctrl: (bits & 4) !== 0,
+    capsLock: (bits & 64) !== 0,
+  };
+}
+
+const KITTY_PUA_KEY_MAP: Readonly<Record<number, string>> = {
+  57348: 'insert',
+  57349: 'delete',
+  57350: 'left',
+  57351: 'right',
+  57352: 'up',
+  57353: 'down',
+  57354: 'pageup',
+  57355: 'pagedown',
+  57356: 'home',
+  57357: 'end',
+  57364: 'f1',
+  57365: 'f2',
+  57366: 'f3',
+  57367: 'f4',
+  57368: 'f5',
+  57369: 'f6',
+  57370: 'f7',
+  57371: 'f8',
+  57372: 'f9',
+  57373: 'f10',
+  57374: 'f11',
+  57375: 'f12',
+  57414: 'return',
+};
+
+const TILDE_KEY_MAP: Readonly<Record<number, string>> = {
+  1: 'home',
+  2: 'insert',
+  3: 'delete',
+  4: 'end',
+  5: 'pageup',
+  6: 'pagedown',
+  7: 'home',
+  8: 'end',
+  11: 'f1',
+  12: 'f2',
+  13: 'f3',
+  14: 'f4',
+  15: 'f5',
+  17: 'f6',
+  18: 'f7',
+  19: 'f8',
+  20: 'f9',
+  21: 'f10',
+  23: 'f11',
+  24: 'f12',
+};
+
 /**
  * Stateful raw-stdin ANSI sequence & bracketed-paste decoder.
- * Correctly handles paste chunks split across multiple `data` events.
+ * Decodes legacy VT/xterm sequences, Kitty keyboard protocol (CSI-u), xterm
+ * `modifyOtherKeys=2` (`CSI 27;mod;code~`), SGR mouse, and split chunk boundaries
+ * (including lone trailing `\x1b` buffered until follow-up bytes or `flushEscape()`).
  */
+const CONTROL_STRING_INTRODUCERS = new Set([']', 'P', '_', '^', 'X']);
+const AMBIGUOUS_ESC_PREFIXES = new Set([']', 'P', '_', '^', 'X', '[', 'O']);
+
+function decodeAltPrefixKey(ch: string): Extract<TerminalEvent, { kind: 'key' }> {
+  const isUpper = ch >= 'A' && ch <= 'Z';
+  return makeKeyEvent(isUpper ? ch.toLowerCase() : ch, { alt: true, shift: isUpper });
+}
+
+function looksLikeControlStringPayload(introducer: string, rest: string): boolean {
+  if (introducer === 'P') {
+    return /^(?:>\||[01][+$]r|tmux;|\$q|\+q)/.test(rest);
+  }
+  if (introducer === '_') {
+    return /^(?:G[a-zA-Z]=|pi:)/.test(rest);
+  }
+  return false;
+}
+
 export class TerminalInputDecoder {
   private pending = '';
   private inPaste = false;
   private pasteBuf = '';
+
+  hasPendingEscape(): boolean {
+    if (this.inPaste || this.pending.length === 0) return false;
+    if (this.pending === '\x1b') return true;
+    if (this.pending.startsWith('\x1b') && this.pending.length >= 2) {
+      const ch = this.pending[1]!;
+      if (CONTROL_STRING_INTRODUCERS.has(ch)) return true;
+      if (ch === '[') return true;
+      if (this.pending.length === 2 && ch === 'O') return true;
+    }
+    return false;
+  }
+
+  /**
+   * Flush a buffered standalone `\x1b`, bare 2-byte ambiguous Alt prefix (`\x1b]`, `\x1bP`, `\x1b_`,
+   * `\x1b^`, `\x1bX`, `\x1b[`, `\x1bO`), stale unterminated control string (preserving any trailing
+   * standalone `\x1b`), or stale incomplete CSI sequence after disambiguation delay.
+   */
+  flushEscape(): TerminalEvent[] {
+    if (this.inPaste || this.pending.length === 0) return [];
+    if (this.pending === '\x1b') {
+      this.pending = '';
+      return [{ kind: 'key', name: 'escape' }];
+    }
+    if (this.pending.startsWith('\x1b') && this.pending.length === 2 && AMBIGUOUS_ESC_PREFIXES.has(this.pending[1]!)) {
+      const ch = this.pending[1]!;
+      this.pending = '';
+      return [decodeAltPrefixKey(ch)];
+    }
+    if (this.pending.startsWith('\x1b') && this.pending.length > 2 && CONTROL_STRING_INTRODUCERS.has(this.pending[1]!)) {
+      const ch = this.pending[1]!;
+      const buffered = this.pending;
+      this.pending = '';
+      if (buffered.length === 3 && buffered[2] === '\x1b') {
+        return [decodeAltPrefixKey(ch), { kind: 'key', name: 'escape' }];
+      }
+      if (buffered.length > 3 && buffered.endsWith('\x1b')) {
+        return [{ kind: 'key', name: 'escape' }];
+      }
+      const rest = buffered.slice(2);
+      if (ch !== ']' && rest.length <= 16 && /^[\x20-\x7e]+$/.test(rest) && !looksLikeControlStringPayload(ch, rest)) {
+        return [decodeAltPrefixKey(ch), ...this.feed(rest)];
+      }
+      return [];
+    }
+    if (this.pending.startsWith('\x1b[') && this.pending.length > 2) {
+      this.pending = '';
+      return [];
+    }
+    return [];
+  }
 
   feed(chunk: string): TerminalEvent[] {
     const events: TerminalEvent[] = [];
@@ -100,6 +267,74 @@ export class TerminalInputDecoder {
       }
 
       if (data[0] === '\x1b') {
+        // Consume/buffer OSC (`\x1b]...(\x07|\x1b\\)`), DCS (`\x1bP...\x1b\\`), APC (`\x1b_...\x1b\\`),
+        // PM (`\x1b^...\x1b\\`), and SOS (`\x1bX...\x1b\\`) terminal response sequences across chunks
+        // so late replies never leak into the composer as `Alt+]` + raw text.
+        if (
+          data.length >= 2
+          && (data[1] === ']' || data[1] === 'P' || data[1] === '_' || data[1] === '^' || data[1] === 'X')
+        ) {
+          const isOsc = data[1] === ']';
+          const bellIdx = isOsc ? data.indexOf('\x07', 2) : -1;
+          const stIdx = data.indexOf('\x1b\\', 2);
+          let endIdx = -1;
+          let termLen = 0;
+          if (bellIdx !== -1 && (stIdx === -1 || bellIdx < stIdx)) {
+            endIdx = bellIdx;
+            termLen = 1;
+          } else if (stIdx !== -1) {
+            endIdx = stIdx;
+            termLen = 2;
+          }
+          const scanLimit = endIdx === -1 ? data.length : endIdx;
+          let abortIdx = -1;
+          for (let i = 2; i < scanLimit; i += 1) {
+            const ch = data[i]!;
+            if (ch === '\x03' || ch === '\x04' || ch === '\x18' || ch === '\x1a') {
+              abortIdx = i;
+              break;
+            }
+            if (ch === '\x1b' && i + 1 < data.length && data[i + 1] !== '\\') {
+              abortIdx = i;
+              break;
+            }
+          }
+          if (abortIdx !== -1) {
+            if (abortIdx === 2) {
+              events.push(decodeAltPrefixKey(data[1]!));
+            }
+            data = data.slice(abortIdx);
+            continue;
+          }
+          if (endIdx !== -1) {
+            data = data.slice(endIdx + termLen);
+            continue;
+          }
+          // Valid OSC sequences always have optional numeric parameter digits followed by `;`.
+          // If a non-digit (other than `;` or a trailing `\x1b` awaiting ST) appears before `;`,
+          // this is user `Alt+]` + typing (e.g. `Alt+]` + `1` + `a`), not a control string.
+          if (isOsc && data.length > 2) {
+            let nonOsc = false;
+            for (let i = 2; i < data.length; i += 1) {
+              const c = data[i]!;
+              if (c === ';') break;
+              if (c >= '0' && c <= '9') continue;
+              if (c === '\x1b' && i === data.length - 1) break;
+              nonOsc = true;
+              break;
+            }
+            if (nonOsc) {
+              events.push(decodeAltPrefixKey(']'));
+              data = data.slice(2);
+              continue;
+            }
+          }
+          // Incomplete control string at chunk boundary: buffer up to 4 KiB, discard runaway payloads
+          if (data.length <= 4096) {
+            this.pending = data;
+          }
+          break;
+        }
         // SGR mouse event: \x1b[<btn;col;row[Mm]
         const mouseMatch = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(data);
         if (mouseMatch) {
@@ -128,44 +363,112 @@ export class TerminalInputDecoder {
           data = data.slice(mouseMatch[0].length);
           continue;
         }
-        // Standard or private CSI sequence (allows optional ?, >, = prefix bytes)
-        const csiMatch = /^\x1b\[([0-9;?=>]*)([A-Za-z~])/.exec(data);
+        // Standard, Kitty CSI-u, modifyOtherKeys, or private CSI sequence (allows `:` subparams and ?, >, =, < prefixes)
+        const csiMatch = /^\x1b\[([0-9:;<=>?]*)([A-Za-z~])/.exec(data);
         if (csiMatch) {
           const params = csiMatch[1] ?? '';
           const final = csiMatch[2]!;
           data = data.slice(csiMatch[0].length);
+
+          // Ignore private terminal responses / focus events (\x1b[I, \x1b[O, \x1b[?1;2c, etc.)
+          if (params.startsWith('?') || params.startsWith('>') || params.startsWith('=') || params.startsWith('<')) {
+            continue;
+          }
+          if (final === 'I' || final === 'O') {
+            continue;
+          }
+
           if (final === 'Z') {
-            events.push({ kind: 'key', name: 'tab', shift: true });
-          } else if (final === 'A') {
-            events.push({ kind: 'key', name: 'up', alt: params.includes(';3'), ctrl: params.includes(';5'), shift: params.includes(';2') });
-          } else if (final === 'B') {
-            events.push({ kind: 'key', name: 'down', alt: params.includes(';3'), ctrl: params.includes(';5'), shift: params.includes(';2') });
-          } else if (final === 'C') {
-            events.push({ kind: 'key', name: 'right', alt: params.includes(';3'), ctrl: params.includes(';5'), shift: params.includes(';2') });
-          } else if (final === 'D') {
-            events.push({ kind: 'key', name: 'left', alt: params.includes(';3'), ctrl: params.includes(';5'), shift: params.includes(';2') });
-          } else if (final === 'H') {
-            events.push({ kind: 'key', name: 'home', ctrl: params.includes(';5') });
-          } else if (final === 'F') {
-            events.push({ kind: 'key', name: 'end', ctrl: params.includes(';5') });
-          } else if (final === '~') {
-            if (params === '3') events.push({ kind: 'key', name: 'delete' });
-            else if (params === '5') events.push({ kind: 'key', name: 'pageup' });
-            else if (params === '6') events.push({ kind: 'key', name: 'pagedown' });
-            else if (params === '1' || params === '7') events.push({ kind: 'key', name: 'home' });
-            else if (params === '4' || params === '8') events.push({ kind: 'key', name: 'end' });
-            else if (params === '12') events.push({ kind: 'key', name: 'f2' });
-            else if (params === '27;2;13') events.push({ kind: 'key', name: 'return', shift: true });
-            else if (params === '27;3;13') events.push({ kind: 'key', name: 'return', alt: true });
-          } else if (final === 'u' && params === '13;2') {
-            // Kitty keyboard protocol Shift+Enter
-            events.push({ kind: 'key', name: 'return', shift: true });
-          } else if (final === 'u' && params === '13;3') {
-            events.push({ kind: 'key', name: 'return', alt: true });
+            events.push(makeKeyEvent('tab', { shift: true }));
+            continue;
+          }
+
+          const parts = params.length > 0 ? params.split(';') : [];
+          const modifyOtherKeys = final === '~' && params.startsWith('27;') && parts.length >= 3;
+
+          if (final === 'u' || modifyOtherKeys) {
+            const keyCodes = (parts[0] ?? '0').split(':');
+            const mod = parseCsiModifierFlags(parts[1]);
+            // Ignore Kitty key-release events (eventType === '3')
+            if (!modifyOtherKeys && mod.eventType === '3') {
+              continue;
+            }
+            const charCode = modifyOtherKeys
+              ? Number.parseInt(parts[2] ?? '0', 10)
+              : Number.parseInt(keyCodes[0] ?? '0', 10);
+
+            // Normalize printable CSI-u / modifyOtherKeys text when only Shift / Lock modifiers are set
+            if (((mod.modValue - 1) & 0b111110) === 0) {
+              let text: string | undefined;
+              const associatedText = final === 'u' ? parts[2] : undefined;
+              if (associatedText) {
+                const cps = associatedText.split(':').map((s) => Number.parseInt(s, 10));
+                if (cps.length > 0 && cps.every(isPrintableCodePoint)) {
+                  text = String.fromCodePoint(...cps);
+                }
+              } else if (isPrintableCodePoint(charCode)) {
+                text = String.fromCodePoint(charCode);
+                if (final === 'u') {
+                  const shiftedCode = keyCodes[1] ? Number.parseInt(keyCodes[1], 10) : NaN;
+                  if (mod.shift && isPrintableCodePoint(shiftedCode)) {
+                    text = String.fromCodePoint(shiftedCode);
+                  } else if (mod.shift !== mod.capsLock && charCode >= 97 && charCode <= 122) {
+                    text = text.toUpperCase();
+                  }
+                }
+              }
+              if (text !== undefined) {
+                for (const ch of text) {
+                  events.push(makeKeyEvent(ch, { char: ch }));
+                }
+                continue;
+              }
+            }
+
+            let logicalName: string | undefined;
+            if (charCode === 13 || charCode === 10) logicalName = 'return';
+            else if (charCode === 9) logicalName = 'tab';
+            else if (charCode === 27) logicalName = 'escape';
+            else if (charCode === 127 || charCode === 8) logicalName = 'backspace';
+            else if (charCode === 32) logicalName = 'space';
+            else if (final === 'u' && KITTY_PUA_KEY_MAP[charCode]) logicalName = KITTY_PUA_KEY_MAP[charCode];
+            else if (charCode >= 32 && charCode <= 126) {
+              const rawCh = String.fromCharCode(charCode);
+              logicalName = charCode >= 65 && charCode <= 90 ? rawCh.toLowerCase() : rawCh;
+            }
+            if (logicalName) {
+              events.push(makeKeyEvent(logicalName, { ctrl: mod.ctrl, alt: mod.alt, shift: mod.shift }));
+            }
+            continue;
+          }
+
+          const navMod = parseCsiModifierFlags(parts[1]);
+          if (navMod.eventType === '3') continue;
+          const modOpts = { ctrl: navMod.ctrl, alt: navMod.alt, shift: navMod.shift };
+
+          if (final === 'A') events.push(makeKeyEvent('up', modOpts));
+          else if (final === 'B') events.push(makeKeyEvent('down', modOpts));
+          else if (final === 'C') events.push(makeKeyEvent('right', modOpts));
+          else if (final === 'D') events.push(makeKeyEvent('left', modOpts));
+          else if (final === 'H') events.push(makeKeyEvent('home', modOpts));
+          else if (final === 'F') events.push(makeKeyEvent('end', modOpts));
+          else if (final === 'P') events.push(makeKeyEvent('f1', modOpts));
+          else if (final === 'Q') events.push(makeKeyEvent('f2', modOpts));
+          else if (final === 'R') events.push(makeKeyEvent('f3', modOpts));
+          else if (final === 'S') events.push(makeKeyEvent('f4', modOpts));
+          else if (final === '~') {
+            const code = Number.parseInt(parts[0] ?? '0', 10);
+            const mapped = TILDE_KEY_MAP[code];
+            if (mapped) events.push(makeKeyEvent(mapped, modOpts));
           }
           continue;
         }
-        // SS3 sequences (\x1bO<ch>: application-mode arrows, F2, Home, End, or split \x1bO)
+        // Incomplete CSI sequence at end of chunk — buffer for next chunk
+        if (data.startsWith('\x1b[') && data.length < 32 && /^\x1b\[[0-9:;<=>?]*$/.test(data)) {
+          this.pending = data;
+          break;
+        }
+        // SS3 sequences (\x1bO<ch>: application-mode arrows, F1-F4, Home, End, or split \x1bO)
         if (data.startsWith('\x1bO')) {
           if (data.length < 3) {
             this.pending = data;
@@ -176,33 +479,47 @@ export class TerminalInputDecoder {
           else if (ch === 'B') events.push({ kind: 'key', name: 'down' });
           else if (ch === 'C') events.push({ kind: 'key', name: 'right' });
           else if (ch === 'D') events.push({ kind: 'key', name: 'left' });
+          else if (ch === 'P') events.push({ kind: 'key', name: 'f1' });
           else if (ch === 'Q') events.push({ kind: 'key', name: 'f2' });
+          else if (ch === 'R') events.push({ kind: 'key', name: 'f3' });
+          else if (ch === 'S') events.push({ kind: 'key', name: 'f4' });
           else if (ch === 'H') events.push({ kind: 'key', name: 'home' });
           else if (ch === 'F') events.push({ kind: 'key', name: 'end' });
           data = data.slice(3);
           continue;
         }
-        // Alt+Enter (\x1b\r or \x1b\n)
-        if (data.length >= 2 && (data[1] === '\r' || data[1] === '\n')) {
-          events.push({ kind: 'key', name: 'return', alt: true });
-          data = data.slice(2);
-          continue;
-        }
-        // Alt+<letter>
-        if (data.length >= 2 && /^[a-zA-Z]$/.test(data[1]!)) {
-          events.push({ kind: 'key', name: data[1]!.toLowerCase(), alt: true });
-          data = data.slice(2);
-          continue;
-        }
-        // Standalone Escape
+        // Standalone trailing ESC at chunk boundary — buffer so split CSI/SS3 sequences (`\x1b` + `[A`) stay intact.
+        // Call `flushEscape()` after a short disambiguation timeout to emit a real Escape press.
         if (data.length === 1) {
-          events.push({ kind: 'key', name: 'escape' });
-          break;
-        }
-        // Incomplete CSI sequence at end of chunk — buffer for next chunk
-        if (data.startsWith('\x1b[') && data.length < 16) {
           this.pending = data;
           break;
+        }
+        // Alt+Enter (\x1b\r or \x1b\n)
+        if (data[1] === '\r' || data[1] === '\n') {
+          events.push(makeKeyEvent('return', { alt: true }));
+          data = data.slice(2);
+          continue;
+        }
+        // Alt+Backspace (\x1b\x7f or \x1b\x08)
+        if (data[1] === '\x7f' || data[1] === '\x08') {
+          events.push(makeKeyEvent('backspace', { alt: true }));
+          data = data.slice(2);
+          continue;
+        }
+        // Alt+<letter> (preserve shift for uppercase letters)
+        if (/^[a-zA-Z]$/.test(data[1]!)) {
+          const ch = data[1]!;
+          const isUpper = ch >= 'A' && ch <= 'Z';
+          events.push(makeKeyEvent(ch.toLowerCase(), { alt: true, shift: isUpper }));
+          data = data.slice(2);
+          continue;
+        }
+        // Alt+<digit or printable punctuation> (excluding `[` and `O` handled above)
+        const nextCode = data.charCodeAt(1);
+        if (nextCode >= 0x20 && nextCode <= 0x7e && data[1] !== '[' && data[1] !== 'O') {
+          events.push(makeKeyEvent(data[1]!, { alt: true }));
+          data = data.slice(2);
+          continue;
         }
         events.push({ kind: 'key', name: 'escape' });
         data = data.slice(1);
@@ -210,7 +527,10 @@ export class TerminalInputDecoder {
       }
 
       const code = data.charCodeAt(0);
-      if (code === 13) {
+      if (code === 0) {
+        events.push(makeKeyEvent('space', { ctrl: true }));
+        data = data.slice(1);
+      } else if (code === 13) {
         events.push({ kind: 'key', name: 'return' });
         data = data.slice(1);
       } else if (code === 10) {
@@ -230,7 +550,9 @@ export class TerminalInputDecoder {
       } else {
         const cp = data.codePointAt(0)!;
         const ch = String.fromCodePoint(cp);
-        events.push({ kind: 'key', name: ch, char: ch });
+        if (isPrintableCodePoint(cp)) {
+          events.push({ kind: 'key', name: ch, char: ch });
+        }
         data = data.slice(ch.length);
       }
     }
@@ -345,7 +667,11 @@ function highlightSearchRow(line: string, query: string, isCurrentMatch: boolean
 }
 
 function singleLine(text: string): string {
-  return text.replace(/[\r\n]+/g, ' ');
+  return sanitizeDisplayText(text);
+}
+
+function sanitizeInputPreview(text: string): string {
+  return stripAllAnsi(text).replace(/[\r\n\t]+/g, ' ');
 }
 
 /**
@@ -381,11 +707,14 @@ export function buildScreenFrame(
   const spinGlyph = state.header.turnRunning
     ? ansiWrap(theme.accent, `${SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]} `)
     : ansiWrap(theme.accent, '◆ ');
+  const safeDriver = sanitizeDisplayText(state.header.driverId);
+  const safeModel = state.header.model ? sanitizeDisplayText(state.header.model) : '';
+  const safeBranch = state.header.gitBranch ? sanitizeDisplayText(state.header.gitBranch) : '';
   const headerParts = [
     `${spinGlyph}${ansiBold('GoodVibes v4', colorOn)}`,
-    ansiBold(`${state.header.driverId}${state.header.model ? `:${state.header.model}` : ''}`, colorOn),
+    ansiBold(`${safeDriver}${safeModel ? `:${safeModel}` : ''}`, colorOn),
     renderAutonomyDial(state.header.autonomyLevel),
-    ...(state.header.gitBranch ? [`git:${ansiWrap(theme.success, state.header.gitBranch)}`] : []),
+    ...(safeBranch ? [`git:${ansiWrap(theme.success, safeBranch)}`] : []),
     ...(state.header.activeFleetCount > 0 ? [`fleet:${ansiWrap(theme.accent, String(state.header.activeFleetCount))}`] : []),
     ...(state.header.pendingApprovals > 0 ? [`approvals:${ansiWrap(theme.danger, String(state.header.pendingApprovals))}`] : []),
     ...(state.header.queuedCount > 0 ? [`queued:${ansiWrap(theme.accent, String(state.header.queuedCount))}`] : []),
@@ -395,21 +724,35 @@ export function buildScreenFrame(
   const headerRows = [headerRow1, headerRule];
 
   // 2. Build Pinned Footer (approval bar + queued tray + fleet drawer + search bar + composer box + hints)
+  const searchBarHeight = state.search?.active ? 1 : 0;
+  const reservedNonFleetFooterPre = (state.pendingApproval ? 2 : 0) + (state.queued.length > 0 ? 1 : 0);
   const footerPreRows: string[] = [];
 
   if (state.fleetPaneOpen) {
-    const title = '─ Agent / Autonomy & Fleet Cockpit ';
-    footerPreRows.push(ansiWrap(theme.accent, `┌${title}${'─'.repeat(Math.max(2, cols - title.length - 2))}┐`));
-    if (state.fleetNodes.length === 0) {
-      footerPreRows.push(fitDisplayWidth(`${ansiWrap(theme.accent, '│')} ${ansiWrap(theme.muted, 'No active subagents or external harnesses running.')}`, cols));
-    } else {
-      for (const n of state.fleetNodes.slice(0, 4)) {
-        const dot = n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○');
-        const line = `${ansiWrap(theme.accent, '│')} ${dot} ${singleLine(n.label)} [${n.status}] (${n.driverId ?? n.kind})`;
-        footerPreRows.push(fitDisplayWidth(line, cols));
+    // Guarantee room for header (2) + min viewport (1) + non-fleet footerPre + search + min composer (3) + hint (1)
+    const fleetBudget = height - headerRows.length - 1 - reservedNonFleetFooterPre - searchBarHeight - 3 - 1;
+    if (fleetBudget >= 3) {
+      const title = '─ Agent / Autonomy & Fleet Cockpit ';
+      footerPreRows.push(ansiWrap(theme.accent, `┌${title}${'─'.repeat(Math.max(2, cols - title.length - 2))}┐`));
+      if (state.fleetNodes.length === 0) {
+        footerPreRows.push(fitDisplayWidth(`${ansiWrap(theme.accent, '│')} ${ansiWrap(theme.muted, 'No active subagents or external harnesses running.')}`, cols));
+      } else {
+        const maxFleetRows = Math.min(4, fleetBudget - 2);
+        for (const n of state.fleetNodes.slice(0, maxFleetRows)) {
+          const dot = n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○');
+          const line = `${ansiWrap(theme.accent, '│')} ${dot} ${singleLine(n.label)} [${singleLine(n.status)}] (${singleLine(n.driverId ?? n.kind)})`;
+          footerPreRows.push(fitDisplayWidth(line, cols));
+        }
       }
+      footerPreRows.push(ansiWrap(theme.accent, `└${'─'.repeat(Math.max(2, cols - 2))}┘`));
+    } else if (fleetBudget >= 1) {
+      footerPreRows.push(
+        fitDisplayWidth(
+          ` ${ansiWrap(theme.accent, `▸ Fleet (${state.fleetNodes.length}):`)} ${ansiWrap(theme.muted, 'expand terminal height to view details')}`,
+          cols,
+        ),
+      );
     }
-    footerPreRows.push(ansiWrap(theme.accent, `└${'─'.repeat(Math.max(2, cols - 2))}┘`));
   }
 
   if (state.pendingApproval) {
@@ -417,7 +760,7 @@ export function buildScreenFrame(
     const summary = truncateDisplay(singleLine(redactLocalText(a.summary)), Math.max(16, cols - 32));
     footerPreRows.push(
       fitDisplayWidth(
-        ` ${ansiWrap(theme.warning, '▲ Approval:')} ${ansiBold(a.toolName, colorOn)} (${a.riskClass}) — ${summary}`,
+        ` ${ansiWrap(theme.warning, '▲ Approval:')} ${ansiBold(singleLine(a.toolName), colorOn)} (${singleLine(a.riskClass)}) — ${summary}`,
         cols,
       ),
     );
@@ -432,7 +775,7 @@ export function buildScreenFrame(
   if (state.queued.length > 0) {
     const preview = state.queued
       .slice(0, 2)
-      .map((q, i) => `#${i + 1} ${truncateDisplay(q.content.replace(/\s+/g, ' '), 36)}`)
+      .map((q, i) => `#${i + 1} ${truncateDisplay(singleLine(q.content), 36)}`)
       .join(' · ');
     footerPreRows.push(
       fitDisplayWidth(` ${ansiWrap(theme.accent, `▸ Queued (${state.queued.length}):`)} ${preview}`, cols),
@@ -442,7 +785,7 @@ export function buildScreenFrame(
   // Composer box (up to 4 visible lines inside border)
   const composerInnerWidth = Math.max(12, cols - 6);
   const wrappedComposer = state.composer.renderWrappedLines(composerInnerWidth);
-  const maxComposerLines = Math.min(4, Math.max(1, height - headerRows.length - footerPreRows.length - 6));
+  const maxComposerLines = Math.min(4, Math.max(1, height - headerRows.length - footerPreRows.length - searchBarHeight - 4));
   let visibleStart = 0;
   if (wrappedComposer.cursorRow >= maxComposerLines) {
     visibleStart = wrappedComposer.cursorRow - maxComposerLines + 1;
@@ -457,7 +800,7 @@ export function buildScreenFrame(
     const prefix = idx === 0 && visibleStart === 0 ? ansiWrap(theme.accent, '❯') : ansiWrap(theme.muted, '·');
     const content = line.length === 0 && idx === 0 && state.composer.isEmpty()
       ? ansiWrap(theme.muted, 'Ask GoodVibes anything, @file to attach, or Ctrl+K for commands...')
-      : line;
+      : stripAllAnsi(line);
     const inner = fitDisplayWidth(content, composerInnerWidth);
     composerBoxRows.push(`${ansiWrap(theme.border, '│')} ${prefix} ${inner} ${ansiWrap(theme.border, '│')}`);
   });
@@ -470,11 +813,10 @@ export function buildScreenFrame(
     : ansiWrap(theme.muted, 'Ctrl+K Palette · Ctrl+R History · Ctrl+F Search · Shift+Tab Mode · F2 Fleet · ? Help');
   const hintRow = fitDisplayWidth(`${statusNotice}${defaultHint}`, cols);
 
-  const searchBarHeight = state.search?.active ? 1 : 0;
   const footerTotalHeight = footerPreRows.length + searchBarHeight + composerBoxRows.length + 1;
 
   // 3. Build Scrollable Viewport (either centered vaporwave splash OR transcript + search + scrollback)
-  const viewportHeight = Math.max(3, height - headerRows.length - footerTotalHeight);
+  const viewportHeight = Math.max(1, height - headerRows.length - footerTotalHeight);
   const viewportRows: string[] = [];
   const viewportCellLines: Line[] = [];
   const historyLines: Line[] = [];
@@ -486,7 +828,7 @@ export function buildScreenFrame(
   const hasTranscript = state.transcriptLines.length > 0 || (state.workTreeLines?.length ?? 0) > 0;
 
   if (!hasTranscript) {
-    const splashRows = renderSplashAnsi(cols, { ...state.splash, noColor });
+    const splashRows = renderSplashAnsi(cols, { ...state.splash, noColor, isLightTheme: state.isLightTheme });
     const topPad = Math.max(0, Math.floor((viewportHeight - splashRows.length) / 2));
     for (let i = 0; i < topPad && viewportRows.length < viewportHeight; i += 1) {
       viewportRows.push(' '.repeat(cols));
@@ -513,17 +855,23 @@ export function buildScreenFrame(
       const plainRaw = stripAnsi(rawLine);
       const isCodeBorder = /^[┌└]─/.test(plainRaw);
       const isCodeBody = plainRaw.startsWith('│ ');
-      const segs = wrapAnsiLine(rawLine, innerCols);
+      const segs = wrapAnsiLineDetailed(rawLine, innerCols);
       segs.forEach((seg, segIdx) => {
-        const text = ` ${seg}`;
+        const text = ` ${seg.text}`;
+        const joinMeta = segIdx > 0 && !isCodeBorder
+          ? { wrapJoin: seg.wrapJoin ?? ('' as const) }
+          : {};
         const cellLine = stringToLine(text, {
           width: cols,
           chrome: isCodeBorder,
+          padChrome: true,
           verbatim: isCodeBody,
-          ...(segIdx > 0 && !isCodeBody && !isCodeBorder ? { wrapJoin: ' ' as const } : {}),
+          ...joinMeta,
         });
         if (cellLine[0]) cellLine[0].chrome = true;
-        if (isCodeBody) {
+        // Only the first segment of a code-block line carries the leading `│ ` gutter;
+        // wrapped continuation segments have code content starting at column 1.
+        if (isCodeBody && segIdx === 0) {
           if (cellLine[1]) cellLine[1].chrome = true;
           if (cellLine[2]) cellLine[2].chrome = true;
         }
@@ -554,7 +902,10 @@ export function buildScreenFrame(
       searchMatchCount = matchLineIndices.length;
     }
 
-    maxScroll = Math.max(0, wrappedTranscript.length - viewportHeight);
+    const scrolledSliceHeight = viewportHeight > 1 ? viewportHeight - 1 : viewportHeight;
+    maxScroll = wrappedTranscript.length > viewportHeight
+      ? wrappedTranscript.length - scrolledSliceHeight
+      : 0;
     clampedScroll = Math.max(0, Math.min(maxScroll, scrollOffsetRaw));
 
     const activeMatchLine = searchMatchCount > 0 && state.search
@@ -562,12 +913,17 @@ export function buildScreenFrame(
       : undefined;
 
     if (activeMatchLine !== undefined) {
-      const targetOffsetFromBottom = Math.max(0, Math.min(maxScroll, wrappedTranscript.length - 1 - activeMatchLine - Math.floor(viewportHeight / 2)));
+      const targetOffsetFromBottom = Math.max(
+        0,
+        Math.min(maxScroll, wrappedTranscript.length - 1 - activeMatchLine - Math.floor(scrolledSliceHeight / 2)),
+      );
       clampedScroll = targetOffsetFromBottom;
     }
 
+    const hasScrollPill = clampedScroll > 0 && viewportHeight > 1;
+    const transcriptSliceHeight = hasScrollPill ? viewportHeight - 1 : viewportHeight;
     const endIndex = wrappedTranscript.length - clampedScroll;
-    const startIndex = Math.max(0, endIndex - viewportHeight);
+    const startIndex = Math.max(0, endIndex - transcriptSliceHeight);
     scrollTop = startIndex;
     const slice = wrappedTranscript.slice(startIndex, endIndex);
 
@@ -583,18 +939,18 @@ export function buildScreenFrame(
         viewportCellLines.push(item.line);
       }
     }
-    while (viewportRows.length < viewportHeight) {
+    while (viewportRows.length < transcriptSliceHeight) {
       viewportRows.push(' '.repeat(cols));
       viewportCellLines.push(stringToLine('', { width: cols, chrome: true }));
     }
 
-    if (clampedScroll > 0 && viewportRows.length > 0) {
+    if (hasScrollPill) {
       const pillPlain = ` ↓ Back to bottom (${clampedScroll} line${clampedScroll === 1 ? '' : 's'} below · End) `;
       const pill = noColor ? pillPlain : `\x1b[1;30;46m${pillPlain}\x1b[0m`;
       const padLeft = Math.max(0, cols - getDisplayWidth(pillPlain) - 1);
       const pillRow = fitDisplayWidth(`${' '.repeat(padLeft)}${pill}`, cols);
-      viewportRows[viewportRows.length - 1] = pillRow;
-      viewportCellLines[viewportCellLines.length - 1] = stringToLine(pillRow, { width: cols, chrome: true });
+      viewportRows.push(pillRow);
+      viewportCellLines.push(stringToLine(pillRow, { width: cols, chrome: true }));
     }
   }
 
@@ -605,7 +961,7 @@ export function buildScreenFrame(
         : '0/0'
       : 'type to search';
     searchStatusRow = fitDisplayWidth(
-      ` ${ansiWrap(theme.accent, 'Search (Ctrl+F):')} ${state.search.query}  ${ansiWrap(theme.muted, `[${matchInfo} · Enter next · Esc close]`)}`,
+      ` ${ansiWrap(theme.accent, 'Search (Ctrl+F):')} ${sanitizeInputPreview(state.search.query)}  ${ansiWrap(theme.muted, `[${matchInfo} · Enter next · Esc close]`)}`,
       cols,
     );
   }
@@ -634,9 +990,11 @@ export function buildScreenFrame(
   // Populate 2D typed Cell-grid from base screen rows (before modal overlay so dimming works cleanly!)
   const grid = new TerminalBuffer(cols, height);
   const transcriptStartRow = headerRows.length;
-  const transcriptHeight = viewportRows.length;
+  // Exclude the non-transcript "Back to bottom" pill row from SelectionManager's selectable height
+  const hasBottomPill = hasTranscript && clampedScroll > 0 && viewportHeight > 1;
+  const transcriptHeight = hasBottomPill ? viewportRows.length - 1 : viewportRows.length;
   for (let y = 0; y < height; y += 1) {
-    if (y >= transcriptStartRow && y < transcriptStartRow + transcriptHeight) {
+    if (y >= transcriptStartRow && y < transcriptStartRow + viewportRows.length) {
       const vpLine = viewportCellLines[y - transcriptStartRow];
       grid.blitLine(y, vpLine ?? stringToLine(rows[y] ?? '', { width: cols }));
     } else {
@@ -667,9 +1025,10 @@ export function buildScreenFrame(
       modalRows.push(ansiWrap(theme.accent, `╭${titleStr}${'─'.repeat(Math.max(0, modalWidth - 2 - getDisplayWidth(titleStr)))}╮`));
 
       if (modal.kind === 'picker') {
-        const searchText = modal.query
-          ? `${ansiWrap(theme.accent, '>')} ${modal.query}`
-          : `${ansiWrap(theme.accent, '>')} ${ansiWrap(theme.muted, modal.placeholder ?? 'Type to filter...')}`;
+        const safeQuery = sanitizeInputPreview(modal.query);
+        const searchText = safeQuery
+          ? `${ansiWrap(theme.accent, '>')} ${safeQuery}`
+          : `${ansiWrap(theme.accent, '>')} ${ansiWrap(theme.muted, singleLine(modal.placeholder ?? 'Type to filter...'))}`;
         modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(searchText, innerWidth)} ${ansiWrap(theme.accent, '│')}`);
         modalRows.push(ansiWrap(theme.border, `├${'─'.repeat(modalWidth - 2)}┤`));
         const filtered = filterPickerItems(modal.items, modal.query);
@@ -787,9 +1146,7 @@ export class TuiCompositor {
       cols: process.stdout.columns ?? 100,
       rows: process.stdout.rows ?? 30,
     }),
-    caps: TerminalCapabilities = process.stdout.isTTY
-      ? probeTermCaps(process.stdout)
-      : { capability: process.env['NO_COLOR'] ? 'none' : 'truecolor', syncedOutput: true },
+    caps: TerminalCapabilities = probeTermCaps(process.stdout.isTTY ? process.stdout : undefined, process.env),
   ) {
     this.diffEngine = new DiffEngine(caps);
     this.lifecycle = createTerminalLifecycle({
@@ -835,7 +1192,12 @@ export class TuiCompositor {
     const frame = this.lastFrame;
     if (!frame) return;
     const total = frame.historyLines.length;
-    const offset = Math.max(0, Math.min(frame.maxScrollOffset, total - 1 - row - Math.floor(frame.transcriptHeight / 2)));
+    // When currently at bottom (`scrollOffset === 0`), `frame.transcriptHeight` is the full viewport
+    // height; scrolling up reserves 1 row for the "Back to bottom" pill when height > 1.
+    const scrolledSliceHeight = frame.scrollOffset > 0
+      ? frame.transcriptHeight
+      : (frame.transcriptHeight > 1 ? frame.transcriptHeight - 1 : frame.transcriptHeight);
+    const offset = Math.max(0, Math.min(frame.maxScrollOffset, total - 1 - row - Math.floor(scrolledSliceHeight / 2)));
     this.scrollOffset = offset;
   }
 

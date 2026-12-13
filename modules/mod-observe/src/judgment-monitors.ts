@@ -444,17 +444,33 @@ export function evaluateVolumeBreaches(
 ): JudgmentVolumeBreach[] {
   const breaches: JudgmentVolumeBreach[] = [];
   for (const budget of budgets) {
+    const seenIdentities = new Set<string>();
     let total = 0;
     for (const entry of entries) {
       if (budget.scope === 'battery' && entry.context.battery !== budget.match) continue;
       if (budget.scope === 'site' && entry.context.site !== budget.match) continue;
+      const identity = ('status' in entry ? entry.lineage?.logicalRequestId : entry.volume.logicalRequestId) ?? entry.id;
+      if (seenIdentities.has(identity)) continue;
+      seenIdentities.add(identity);
       if (budget.kind === 'decisions') {
         total += 1;
       } else if ('volume' in entry && entry.volume) {
-        if (budget.kind === 'wireAttempts') total += entry.volume.wireAttempts;
-        else if (budget.kind === 'unknownDispatchAttempts') total += entry.volume.unknownDispatchAttempts;
-      } else if (budget.kind === 'wireAttempts') {
-        total += 1;
+        if (budget.kind === 'wireAttempts') {
+          total += entry.volume.wireAttempts;
+        } else if (budget.kind === 'unknownDispatchAttempts') {
+          total += entry.volume.unknownDispatchAttempts + entry.volume.callsWithoutAttemptEvidence;
+        }
+      } else if ('status' in entry) {
+        const lineage = entry.lineage;
+        if (!lineage || (lineage.attempts.length === 0 && !lineage.omittedAttempts)) {
+          if (budget.kind === 'unknownDispatchAttempts') {
+            total += 1;
+          }
+        } else if (budget.kind === 'wireAttempts') {
+          total += lineage.attempts.filter((a) => a.dispatched === true).length;
+        } else if (budget.kind === 'unknownDispatchAttempts') {
+          total += lineage.attempts.filter((a) => a.dispatched === undefined).length + (lineage.omittedAttempts ?? 0);
+        }
       }
     }
     if (total > budget.maximum) {
@@ -475,6 +491,14 @@ function failureReason(error: unknown): string {
   if (!(error instanceof Error)) return 'non-error failure';
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' && /^[A-Z0-9_]{3,40}$/.test(code) ? code : error.name;
+}
+
+export function validateVolumeBudgets(budgets: readonly JudgmentVolumeBudget[]): void {
+  for (const b of budgets) {
+    if ((b.scope === 'battery' || b.scope === 'site') && (!b.match || b.match.trim().length === 0)) {
+      throw new Error(`Volume budget "${b.name}" with scope "${b.scope}" requires a non-empty match value`);
+    }
+  }
 }
 
 export class JudgmentVolumeMonitor {
@@ -498,6 +522,9 @@ export class JudgmentVolumeMonitor {
     this.log = options.log;
     this.notify = options.notify;
     this.now = options.now ?? (() => Date.now());
+    if (options.settings?.budgets) {
+      validateVolumeBudgets(options.settings.budgets);
+    }
     this.settings = {
       enabled: options.settings?.enabled ?? false,
       budgets: options.settings?.budgets ?? [],
@@ -508,6 +535,9 @@ export class JudgmentVolumeMonitor {
   }
 
   configure(settings: JudgmentVolumeMonitorSettingsPatch): JudgmentVolumeMonitorSettings {
+    if (settings.budgets) {
+      validateVolumeBudgets(settings.budgets);
+    }
     this.settings = {
       enabled: settings.enabled ?? this.settings.enabled,
       budgets: settings.budgets ?? this.settings.budgets,
@@ -558,7 +588,12 @@ export class JudgmentVolumeMonitor {
           this.latestAlert = alert;
           // Do not emit an initial 'recovered' alert on first healthy check
           if (!(previous === undefined && alert.kind === 'recovered')) {
-            this.notify?.(alert);
+            try {
+              this.notify?.(alert);
+            } catch {
+              // Restore previous signature so a transient listener failure retries on the next check
+              this.lastSignature = previous;
+            }
           }
         }
       }

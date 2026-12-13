@@ -4,6 +4,8 @@
  * lifted from `main@0793f5bee:terminal-shell/src/renderer/inline-images.ts`.
  */
 
+import { sanitizeDisplayText } from './ansi-sanitize.ts';
+
 export type InlineImageProtocol = 'kitty' | 'iterm2' | 'none';
 
 export const KITTY_CHUNK_SIZE = 4096;
@@ -24,11 +26,7 @@ export interface InlineImageRenderOptions {
 }
 
 export function sanitizeImageAlt(raw: string | undefined): string {
-  const clean = (raw ?? 'image')
-    .replace(/\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g, '')
-    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
-    .trim()
-    .slice(0, 120);
+  const clean = sanitizeDisplayText(raw ?? 'image').slice(0, 120);
   return clean || 'image';
 }
 
@@ -68,8 +66,8 @@ export function encodeKittyGraphics(
 ): string {
   const b64 = cleanBase64(base64Raw);
   if (!b64 || b64.length > MAX_INLINE_IMAGE_BASE64_BYTES) return '';
-  const colsPart = opts?.columns && opts.columns > 0 ? `,c=${Math.floor(opts.columns)}` : '';
-  const rowsPart = opts?.rows && opts.rows > 0 ? `,r=${Math.floor(opts.rows)}` : '';
+  const colsPart = opts?.columns !== undefined && Number.isFinite(opts.columns) && opts.columns > 0 ? `,c=${Math.floor(opts.columns)}` : '';
+  const rowsPart = opts?.rows !== undefined && Number.isFinite(opts.rows) && opts.rows > 0 ? `,r=${Math.floor(opts.rows)}` : '';
 
   const chunks: string[] = [];
   for (let i = 0; i < b64.length; i += KITTY_CHUNK_SIZE) {
@@ -93,8 +91,8 @@ export function encodeITerm2Image(
 ): string {
   const b64 = cleanBase64(base64Raw);
   if (!b64 || b64.length > MAX_INLINE_IMAGE_BASE64_BYTES) return '';
-  const widthPart = opts?.columns && opts.columns > 0 ? `;width=${Math.floor(opts.columns)}` : '';
-  const heightPart = opts?.rows && opts.rows > 0 ? `;height=${Math.floor(opts.rows)}` : '';
+  const widthPart = opts?.columns !== undefined && Number.isFinite(opts.columns) && opts.columns > 0 ? `;width=${Math.floor(opts.columns)}` : '';
+  const heightPart = opts?.rows !== undefined && Number.isFinite(opts.rows) && opts.rows > 0 ? `;height=${Math.floor(opts.rows)}` : '';
   return `\x1b]1337;File=inline=1;preserveAspectRatio=1${widthPart}${heightPart}:${b64}\x07`;
 }
 
@@ -123,7 +121,7 @@ export function renderInlineImage(
   }
   const columns = opts?.columns ?? 48;
   const rows = opts?.rows;
-  const media = (payload.mediaType ?? 'image/png').toLowerCase();
+  const media = (payload.mediaType ?? 'image/png').split(';', 1)[0]!.trim().toLowerCase();
 
   if (protocol === 'kitty') {
     if (media === 'image/png') {

@@ -35,7 +35,7 @@ export function createJudgmentPolicyEvaluator(
         verdict: summary.verdict,
         reason: summary.reason,
         ...(summary.decisionId !== undefined ? { decisionId: summary.decisionId } : {}),
-        ...(summary.verdict === 'ask' && summary.stakes === 'critical' ? { hardBoundary: true } : {}),
+        ...(summary.verdict === 'ask' && (summary.stakes === 'critical' || summary.stakes === 'high') ? { hardBoundary: true } : {}),
       };
     },
   };

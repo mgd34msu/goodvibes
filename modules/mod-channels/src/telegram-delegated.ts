@@ -10,6 +10,47 @@ import { redactLocalText } from '@goodvibes/redaction';
  *   explicitly approves (`release`) or denies (`discard`) them.
  */
 
+const RAW_PAN_GLOBAL_RE = /\d(?:[\s\u00A0.\-\u2010-\u2015\u2212_]{0,3}\d){11,18}/g;
+const IPV4_QUAD_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const STANDALONE_CVV_RE = /^\d{3,4}[.!?]*$/;
+const LABELED_CVV_RE =
+  /\b(?:cvv2?|cvc2?|csc|cid|security\s*code)\b[\s\S]*\b\d{3,4}\b|\b\d{3,4}\b[\s\S]*\b(?:cvv2?|cvc2?|csc|cid|security\s*code)\b/i;
+
+function hasRawPan(text: string): boolean {
+  for (const m of text.matchAll(RAW_PAN_GLOBAL_RE)) {
+    if (!IPV4_QUAD_RE.test(m[0])) return true;
+  }
+  return false;
+}
+
+/** Detect raw 12–19 digit PANs (excluding IPv4 dotted quads), standalone 3–4 digit security codes, or labeled CVV/CVC/CSC/CID patterns. */
+export function containsSensitivePaymentMaterial(text: string): boolean {
+  const trimmed = text.trim();
+  return STANDALONE_CVV_RE.test(trimmed) || LABELED_CVV_RE.test(trimmed) || hasRawPan(trimmed);
+}
+
+/**
+ * Scrub raw 12–19 digit PANs (excluding IPv4 dotted quads) and labeled CVV/CVC/CSC/CID/security-code
+ * patterns across general remote messaging channels, while preserving benign standalone 3–4 digit
+ * numbers (e.g. years, ports) that carry no CVV label.
+ */
+export function scrubLabeledPaymentMaterial(text: string): string {
+  let out = text.replace(RAW_PAN_GLOBAL_RE, (m) => (IPV4_QUAD_RE.test(m) ? m : '[REDACTED_CARD]'));
+  if (LABELED_CVV_RE.test(out)) {
+    out = out
+      .replace(/\b(?:cvv2?|cvc2?|csc|cid|security\s*code)\b/gi, '[REDACTED_CODE]')
+      .replace(/\b\d{3,4}\b/g, '[REDACTED_CODE]');
+  }
+  return out;
+}
+
+/** Scrub raw 12–19 digit PANs (excluding IPv4 dotted quads) and standalone/labeled CVV patterns before SQLite persistence. */
+export function scrubSensitivePaymentMaterial(text: string): string {
+  const trimmed = text.trim();
+  if (STANDALONE_CVV_RE.test(trimmed)) return '[REDACTED_CODE]';
+  return scrubLabeledPaymentMaterial(text);
+}
+
 export type DelegatedReviewState = 'pending' | 'approved' | 'denied';
 
 export interface DelegatedReviewRecord {
@@ -52,7 +93,10 @@ export class DurableChannelOffsetStore {
 }
 
 export class DelegatedTelegramReviewQueue {
-  constructor(private readonly db: Database) {
+  constructor(
+    private readonly db: Database,
+    private readonly getExtraSecrets?: () => readonly string[],
+  ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_channel_delegated_reviews (
         id TEXT PRIMARY KEY,
@@ -69,8 +113,9 @@ export class DelegatedTelegramReviewQueue {
 
   enqueue(input: { readonly channelId: string; readonly sender: string; readonly content: string }): DelegatedReviewRecord {
     const id = `drev_${randomUUID().slice(0, 10)}`;
-    const sender = redactLocalText(input.sender.trim());
-    const content = redactLocalText(input.content);
+    const extra = this.getExtraSecrets?.();
+    const sender = redactLocalText(input.sender.trim(), extra);
+    const content = scrubSensitivePaymentMaterial(redactLocalText(input.content, extra));
     const createdAt = Date.now();
     this.db.query(
       "INSERT INTO mod_channel_delegated_reviews (id, channel_id, sender, content, state, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
@@ -97,6 +142,23 @@ export class DelegatedTelegramReviewQueue {
       createdAt: r.created_at,
       ...(r.resolved_at !== null ? { resolvedAt: r.resolved_at } : {}),
     }));
+  }
+
+  get(id: string): DelegatedReviewRecord | null {
+    const row = this.db.query<
+      { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
+      [string]
+    >('SELECT * FROM mod_channel_delegated_reviews WHERE id = ?').get(id);
+    if (!row) return null;
+    return {
+      id: row.id,
+      channelId: row.channel_id,
+      sender: row.sender,
+      content: row.content,
+      state: row.state as DelegatedReviewState,
+      createdAt: row.created_at,
+      ...(row.resolved_at !== null ? { resolvedAt: row.resolved_at } : {}),
+    };
   }
 
   resolve(id: string, decision: 'approved' | 'denied'): DelegatedReviewRecord {

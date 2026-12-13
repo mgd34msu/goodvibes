@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 
 /** Consecutive failed starts within the crash-loop window that arm automatic rollback. */
 export const CRASH_LOOP_FAILED_START_THRESHOLD = 3;
@@ -31,13 +32,13 @@ export function parseSemver(raw: string): ParsedSemver | null {
   return { major, minor, patch, prerelease };
 }
 
-/** Compare two semver strings (`-1` if a < b, `0` if equal, `1` if a > b). */
+/** Compare two semver strings (`-1` if a < b, `0` if equal, `1` if a > b). Invalid semver never beats valid semver. */
 export function compareVersions(a: string, b: string): number {
   const pa = parseSemver(a);
   const pb = parseSemver(b);
-  if (!pa || !pb) {
-    return normalizeVersion(a).localeCompare(normalizeVersion(b));
-  }
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
   if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
   if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
   if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
@@ -220,7 +221,7 @@ function readPreviousVersionSidecar(targetPath: string): string | undefined {
 export function writePreviousVersionSidecar(targetPath: string, version: string): void {
   const sidecarPath = `${targetPath}.previous.version`;
   try {
-    writeFileSync(sidecarPath, `${normalizeVersion(version)}\n`, { encoding: 'utf8', mode: 0o600 });
+    writeFileAtomic(sidecarPath, `${normalizeVersion(version)}\n`, { mode: 0o600, ensurePrivateParent: false });
   } catch {
     // Best-effort sidecar; lifecycle.json also records previousVersion
   }
@@ -279,24 +280,18 @@ export class BootRollbackCoordinator {
   }
 
   private writeMarker(marker: LifecycleMarker): void {
-    mkdirSync(dirname(this.markerPath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.markerPath}.tmp.${process.pid}.${this.now()}`;
-    try {
-      writeFileSync(tmp, JSON.stringify(marker, null, 2), { encoding: 'utf8', mode: 0o600 });
-      renameSync(tmp, this.markerPath);
-    } catch (err) {
-      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
-      throw err;
-    }
+    writeFileAtomic(this.markerPath, JSON.stringify(marker, null, 2), { mode: 0o600, ensurePrivateParent: true });
   }
 
-  /** Record the version preserved in `.previous` right after an update swaps binaries. */
+  /** Record the version preserved in `.previous` right after an update swaps binaries, resetting crash-loop counters. */
   recordPreviousVersion(previousVersion: string, installedVersion?: string): void {
     const prev = this.readMarker();
+    const { autoRollbackAt: _clearedRollback, ...rest } = prev;
     this.writeMarker({
-      ...prev,
+      ...rest,
       ...(installedVersion !== undefined ? { version: installedVersion } : {}),
       previousVersion: normalizeVersion(previousVersion),
+      failedStartTimestamps: [],
     });
   }
 
@@ -309,8 +304,9 @@ export class BootRollbackCoordinator {
     const ts = this.now();
     const prev = this.readMarker();
     const sameVersion = normalizeVersion(prev.version) === normalizeVersion(this.currentVersion);
+    // Reject future timestamps (e.g. backwards NTP clock step) so stale failures don't stay pinned forever
     const recentFailures = sameVersion
-      ? prev.failedStartTimestamps.filter((t) => ts - t <= this.windowMs)
+      ? prev.failedStartTimestamps.filter((t) => t <= ts && ts - t <= this.windowMs)
       : [];
 
     const restorable = this.targets.filter((t) => existsSync(`${t.path}.previous`));
@@ -345,6 +341,7 @@ export class BootRollbackCoordinator {
               renameSync(previousPath, target.path);
             }
             swapped.push({ target, hadLive });
+            syncDirectoryBestEffort(dirname(target.path));
           } catch (err) {
             if (existsSync(swapPath)) {
               if (!existsSync(target.path)) {

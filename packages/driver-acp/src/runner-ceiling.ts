@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 
@@ -52,6 +52,12 @@ export const ACP_PATH_INPUT_KEYS: readonly string[] = [
   'uri',
   'fileUri',
   'file_uri',
+  'directory',
+  'dir',
+  'folder',
+  'root',
+  'basePath',
+  'base_path',
 ];
 
 export interface AcpRunnerCeilingTask {
@@ -107,7 +113,7 @@ function parseCeilingPath(raw: string, baseDir: string): { readonly ok: true; re
 function withinAnyRoot(target: string, canonicalRoots: readonly string[]): boolean {
   for (const root of canonicalRoots) {
     const rel = relative(root, target);
-    if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
+    if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
       return true;
     }
   }
@@ -123,7 +129,7 @@ export function runnerCeilingRefusal(
   toolCall: AcpToolCallCeilingInput,
 ): string | null {
   const normalizedKind = (toolCall.kind ?? '').trim().toLowerCase();
-  const needs = normalizedKind in ACP_KIND_TOOLS ? ACP_KIND_TOOLS[normalizedKind]! : ['exec'];
+  const needs = Object.hasOwn(ACP_KIND_TOOLS, normalizedKind) ? ACP_KIND_TOOLS[normalizedKind]! : ['exec'];
 
   // 1. Tool family ceiling
   if (task.tools && task.tools.length > 0 && needs.length > 0) {
@@ -158,8 +164,34 @@ export function runnerCeilingRefusal(
     return `ACP runner ceiling refused "${toolCall.kind ?? 'unknown'}" under active writeScope (arbitrary execution cannot be write-scoped)`;
   }
 
-  // For edit | delete | move: collect and verify ALL target paths
+  // For edit | delete | move: collect and verify ALL target paths across ALL declared base directories
+  // (`task.workingDirectory` + EVERY `working_dir` / `cwd` / `workingDirectory` in `rawInput`)!
   const extractedPaths: Array<{ readonly raw: string; readonly baseDir: string }> = [];
+  const allBaseDirs: string[] = [task.workingDirectory];
+  const rawLocationEntries: string[] = [];
+
+  const collectBaseDirs = (
+    obj: Record<string, unknown>,
+    parentBases: readonly string[],
+  ): { readonly ok: true; readonly bases: readonly string[] } | { readonly ok: false; readonly err: string } => {
+    const found: string[] = [];
+    for (const dirKey of ['working_dir', 'cwd', 'workingDirectory'] as const) {
+      if (!Object.hasOwn(obj, dirKey) || obj[dirKey] === undefined) continue;
+      const val = obj[dirKey];
+      if (typeof val !== 'string' || !val.trim()) {
+        return { ok: false, err: `ACP runner ceiling failed closed: non-string ${dirKey} in toolCall.rawInput` };
+      }
+      for (const parentBase of parentBases) {
+        const parsedBase = parseCeilingPath(val, parentBase);
+        if (!parsedBase.ok) {
+          return { ok: false, err: `ACP runner ceiling failed closed: ${parsedBase.reason}` };
+        }
+        if (!found.includes(parsedBase.resolved)) found.push(parsedBase.resolved);
+        if (!allBaseDirs.includes(parsedBase.resolved)) allBaseDirs.push(parsedBase.resolved);
+      }
+    }
+    return { ok: true, bases: found.length > 0 ? [...new Set([...parentBases, ...found])] : parentBases };
+  };
 
   if (toolCall.locations !== undefined) {
     if (!Array.isArray(toolCall.locations)) {
@@ -167,23 +199,23 @@ export function runnerCeilingRefusal(
     }
     for (const loc of toolCall.locations) {
       if (typeof loc === 'string' && loc.trim()) {
-        extractedPaths.push({ raw: loc, baseDir: task.workingDirectory });
+        rawLocationEntries.push(loc);
       } else if (isPlainObject(loc)) {
-        const hasPath = loc['path'] !== undefined;
-        const hasUri = loc['uri'] !== undefined;
+        const hasPath = Object.hasOwn(loc, 'path') && loc['path'] !== undefined;
+        const hasUri = Object.hasOwn(loc, 'uri') && loc['uri'] !== undefined;
         let foundAny = false;
         if (hasPath) {
           if (typeof loc['path'] !== 'string' || !loc['path'].trim()) {
             return 'ACP runner ceiling failed closed: invalid location.path';
           }
-          extractedPaths.push({ raw: loc['path'], baseDir: task.workingDirectory });
+          rawLocationEntries.push(loc['path']);
           foundAny = true;
         }
         if (hasUri) {
           if (typeof loc['uri'] !== 'string' || !loc['uri'].trim()) {
             return 'ACP runner ceiling failed closed: invalid location.uri';
           }
-          extractedPaths.push({ raw: loc['uri'], baseDir: task.workingDirectory });
+          rawLocationEntries.push(loc['uri']);
           foundAny = true;
         }
         if (!foundAny) {
@@ -195,77 +227,146 @@ export function runnerCeilingRefusal(
     }
   }
 
+  const STRUCTURED_PATH_LIST_KEYS = new Set([
+    'edits',
+    'file_ops',
+    'notebook_operations',
+    'locations',
+    'files',
+    'paths',
+    'targets',
+    'targetPaths',
+    'target_paths',
+    'directories',
+    'dirs',
+  ]);
+
   if (toolCall.rawInput !== undefined) {
     if (!isPlainObject(toolCall.rawInput)) {
       return 'ACP runner ceiling failed closed: toolCall.rawInput must be a plain object';
     }
 
-    const resolveEffectiveBase = (obj: Record<string, unknown>, parentBase: string): { readonly ok: true; readonly base: string } | { readonly ok: false; readonly err: string } => {
-      const rawCwd = obj['cwd'] ?? obj['working_dir'] ?? obj['workingDirectory'];
-      if (rawCwd === undefined) return { ok: true, base: parentBase };
-      if (typeof rawCwd !== 'string' || !rawCwd.trim()) {
-        return { ok: false, err: 'ACP runner ceiling failed closed: non-string working_dir/cwd in toolCall.rawInput' };
-      }
-      const parsedBase = parseCeilingPath(rawCwd, parentBase);
-      if (!parsedBase.ok) {
-        return { ok: false, err: `ACP runner ceiling failed closed: ${parsedBase.reason}` };
-      }
-      return { ok: true, base: parsedBase.resolved };
-    };
-
-    const inspectArray = (arr: readonly unknown[], baseDir: string, depth: number): string | null => {
+    const inspectArray = (
+      arr: readonly unknown[],
+      baseDirs: readonly string[],
+      depth: number,
+      requireAtLeastOne: boolean,
+      listKey: string,
+    ): { readonly err: string | null; readonly count: number } => {
       if (depth > 4) {
-        return 'ACP runner ceiling failed closed: toolCall.rawInput nesting depth exceeded';
+        return { err: 'ACP runner ceiling failed closed: toolCall.rawInput nesting depth exceeded', count: 0 };
       }
+      let total = 0;
       for (const item of arr) {
-        if (isPlainObject(item)) {
-          const subErr = inspectObject(item, baseDir, depth + 1);
-          if (subErr) return subErr;
+        if (typeof item === 'string') {
+          if (requireAtLeastOne) {
+            if (!item.trim()) {
+              return { err: `ACP runner ceiling failed closed: empty path entry in "${listKey}"`, count: total };
+            }
+            for (const b of baseDirs) extractedPaths.push({ raw: item, baseDir: b });
+            total += 1;
+          }
+        } else if (isPlainObject(item)) {
+          const sub = inspectObject(item, baseDirs, depth + 1);
+          if (sub.err) return sub;
+          if (requireAtLeastOne && sub.count === 0) {
+            return { err: `ACP runner ceiling failed closed: unverifiable entry lacking path in "${listKey}"`, count: total };
+          }
+          total += sub.count;
         } else if (Array.isArray(item)) {
-          const subErr = inspectArray(item, baseDir, depth + 1);
-          if (subErr) return subErr;
+          const sub = inspectArray(item, baseDirs, depth + 1, requireAtLeastOne, listKey);
+          if (sub.err) return sub;
+          total += sub.count;
+        } else if (requireAtLeastOne) {
+          return { err: `ACP runner ceiling failed closed: unverifiable non-object entry in "${listKey}"`, count: total };
         }
       }
-      return null;
+      return { err: null, count: total };
     };
 
-    const inspectObject = (obj: Record<string, unknown>, parentBase: string, depth: number): string | null => {
+    const inspectObject = (
+      obj: Record<string, unknown>,
+      parentBases: readonly string[],
+      depth: number,
+    ): { readonly err: string | null; readonly count: number } => {
       if (depth > 4) {
-        return 'ACP runner ceiling failed closed: toolCall.rawInput nesting depth exceeded';
+        return { err: 'ACP runner ceiling failed closed: toolCall.rawInput nesting depth exceeded', count: 0 };
       }
-      const baseRes = resolveEffectiveBase(obj, parentBase);
-      if (!baseRes.ok) return baseRes.err;
-      const baseDir = baseRes.base;
+      const baseRes = collectBaseDirs(obj, parentBases);
+      if (!baseRes.ok) return { err: baseRes.err, count: 0 };
+      const baseDirs = baseRes.bases;
+      let count = 0;
       for (const [key, value] of Object.entries(obj)) {
+        if (key === 'working_dir' || key === 'cwd' || key === 'workingDirectory') continue;
         if (ACP_PATH_INPUT_KEYS.includes(key)) {
           if (typeof value === 'string' && value.trim()) {
-            extractedPaths.push({ raw: value, baseDir });
+            for (const b of baseDirs) extractedPaths.push({ raw: value, baseDir: b });
+            count += 1;
           } else if (value !== undefined && value !== null) {
-            return `ACP runner ceiling failed closed: non-string path field "${key}"`;
+            return { err: `ACP runner ceiling failed closed: non-string path field "${key}"`, count };
           }
         } else if (Array.isArray(value)) {
-          if (key === 'paths' || key === 'files' || key === 'targets') {
+          if (
+            key === 'paths'
+            || key === 'files'
+            || key === 'targets'
+            || key === 'targetPaths'
+            || key === 'target_paths'
+            || key === 'directories'
+            || key === 'dirs'
+          ) {
             for (const item of value) {
               if (typeof item === 'string' && item.trim()) {
-                extractedPaths.push({ raw: item, baseDir });
+                for (const b of baseDirs) extractedPaths.push({ raw: item, baseDir: b });
+                count += 1;
+              } else if (isPlainObject(item)) {
+                const sub = inspectObject(item, baseDirs, depth + 1);
+                if (sub.err) return sub;
+                if (sub.count === 0) {
+                  return { err: `ACP runner ceiling failed closed: unverifiable entry lacking path in "${key}"`, count };
+                }
+                count += sub.count;
               } else {
-                return `ACP runner ceiling failed closed: non-string entry in "${key}"`;
+                return { err: `ACP runner ceiling failed closed: unverifiable entry in "${key}"`, count };
               }
             }
           } else {
-            const subErr = inspectArray(value, baseDir, depth + 1);
-            if (subErr) return subErr;
+            const sub = inspectArray(value, baseDirs, depth + 1, STRUCTURED_PATH_LIST_KEYS.has(key), key);
+            if (sub.err) return sub;
+            count += sub.count;
           }
         } else if (isPlainObject(value)) {
-          const subErr = inspectObject(value, baseDir, depth + 1);
-          if (subErr) return subErr;
+          if (key === 'notebook_operations') {
+            const sub = inspectObject(value, baseDirs, depth + 1);
+            if (sub.err) return sub;
+            if (sub.count === 0) {
+              return { err: 'ACP runner ceiling failed closed: unverifiable entry lacking path in "notebook_operations"', count };
+            }
+            count += sub.count;
+            continue;
+          }
+          if (STRUCTURED_PATH_LIST_KEYS.has(key)) {
+            return { err: `ACP runner ceiling failed closed: non-array structured path field "${key}"`, count };
+          }
+          const sub = inspectObject(value, baseDirs, depth + 1);
+          if (sub.err) return sub;
+          count += sub.count;
+        } else if (STRUCTURED_PATH_LIST_KEYS.has(key) && value !== undefined && value !== null) {
+          return { err: `ACP runner ceiling failed closed: non-array structured path field "${key}"`, count };
         }
       }
-      return null;
+      return { err: null, count };
     };
 
-    const rawErr = inspectObject(toolCall.rawInput, task.workingDirectory, 0);
-    if (rawErr) return rawErr;
+    const rawRes = inspectObject(toolCall.rawInput, [task.workingDirectory], 0);
+    if (rawRes.err) return rawRes.err;
+  }
+
+  // Resolve EVERY `toolCall.locations` entry against EVERY collected baseDir (task.workingDirectory + all rawInput working_dir/cwd)!
+  for (const locRaw of rawLocationEntries) {
+    for (const baseDir of allBaseDirs) {
+      extractedPaths.push({ raw: locRaw, baseDir });
+    }
   }
 
   if (extractedPaths.length === 0) {

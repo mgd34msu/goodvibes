@@ -1,13 +1,54 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertWithinWorkspace, runContained } from '@goodvibes/sandbox';
+import { assertWithinWorkspace } from '@goodvibes/sandbox';
 import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts';
+import { stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { copyToClipboard as copyToClipboardUnified, type CopyOutcome } from './tui/selection-clipboard.ts';
 
 export const MAX_HISTORY_ENTRIES = 500;
 export const MAX_AT_FILE_TOTAL_BYTES = 400 * 1024;
 const MAX_SINGLE_AT_FILE_BYTES = 128 * 1024;
+export const UNSAFE_COMPLETION_CHARS_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
+const UNSAFE_COMPLETION_CHARS_GLOBAL_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/g;
+
+/**
+ * Safely list workspace `@file` tab-completion candidates inside `cwd`, rejecting
+ * (by default) or stripping terminal escape, C0/C1 control, and Unicode BiDi override
+ * bytes and sanitizing with `stripAllAnsi(...)` as defense-in-depth.
+ */
+export function completeAtFileCandidates(
+  partial: string,
+  cwd: string,
+  options?: { readonly rejectUnsafe?: boolean | undefined },
+): string[] {
+  const rejectUnsafe = options?.rejectUnsafe ?? true;
+  try {
+    const lastSlash = partial.lastIndexOf('/');
+    const dirPart = lastSlash >= 0 ? partial.slice(0, lastSlash) : '';
+    const basePart = lastSlash >= 0 ? partial.slice(lastSlash + 1) : partial;
+    const scanDir = dirPart ? assertWithinWorkspace(cwd, dirPart) : cwd;
+    return readdirSync(scanDir)
+      .filter((f) => {
+        if (f.startsWith('.') || f === 'node_modules' || !f.startsWith(basePart)) return false;
+        if (rejectUnsafe && UNSAFE_COMPLETION_CHARS_RE.test(f)) return false;
+        return true;
+      })
+      .slice(0, 25)
+      .map((f) => {
+        const fullEntry = join(scanDir, f);
+        let isDir = false;
+        try { isDir = lstatSync(fullEntry).isDirectory(); } catch { /* ignore */ }
+        const sanitizedName = stripAllAnsi(f).replace(UNSAFE_COMPLETION_CHARS_GLOBAL_RE, '');
+        if (!sanitizedName) return '';
+        return stripAllAnsi(`${dirPart ? `${dirPart}/` : ''}${sanitizedName}${isDir ? '/' : ''}`)
+          .replace(UNSAFE_COMPLETION_CHARS_GLOBAL_RE, '');
+      })
+      .filter((entry) => entry.length > 0 && !UNSAFE_COMPLETION_CHARS_RE.test(entry));
+  } catch {
+    return [];
+  }
+}
 
 /**
  * Expand `@relative/path` mentions in a TUI prompt by safely reading regular files strictly
@@ -105,46 +146,20 @@ export function saveCliHistory(
 }
 
 /**
- * Copy text to the local OS clipboard using contained utilities and a 0600 temp file
- * (avoiding Linux `E2BIG` env/argv limits, X11 `xclip` stdout-FD hangs, and Windows POSIX `sh` failures).
+ * Unified clipboard copy delegating to `selection-clipboard.ts` (native OS utilities
+ * with SSH-aware OSC 52 fallback and zero `sh -c` shell spawning).
  */
-export async function copyToClipboard(text: string, cwd: string): Promise<{ readonly ok: boolean; readonly backend: string }> {
+export async function copyToClipboard(
+  text: string,
+  cwd: string,
+  options?: { readonly writeTerminal?: ((seq: string) => void) | undefined },
+): Promise<{ readonly ok: boolean; readonly outcome: CopyOutcome; readonly backend: string }> {
   const payload = text.slice(0, 256 * 1024);
-  const tmpFile = join(tmpdir(), `gv-clip-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
-  writeFileSync(tmpFile, payload, { mode: 0o600 });
-
-  try {
-    if (process.platform === 'win32') {
-      const res = await runContained(
-        ['powershell', '-NoProfile', '-NonInteractive', '-Command', 'Get-Content -Raw -LiteralPath $env:GV_CLIP_FILE | Set-Clipboard'],
-        { cwd, env: { GV_CLIP_FILE: tmpFile }, timeoutMs: 5_000, useBubblewrap: false },
-      ).catch(() => null);
-      return res && res.exitCode === 0 ? { ok: true, backend: 'powershell' } : { ok: false, backend: 'none' };
-    }
-
-    const candidates: ReadonlyArray<readonly [string, string, string]> =
-      process.platform === 'darwin'
-        ? [['pbcopy', 'pbcopy', 'pbcopy < "$GV_CLIP_FILE" >/dev/null 2>&1']]
-        : [
-            ['wl-copy', 'wl-copy', 'wl-copy < "$GV_CLIP_FILE" >/dev/null 2>&1'],
-            ['xclip', 'xclip', 'xclip -selection clipboard < "$GV_CLIP_FILE" >/dev/null 2>&1'],
-            ['xsel', 'xsel', 'xsel --clipboard --input < "$GV_CLIP_FILE" >/dev/null 2>&1'],
-          ];
-
-    for (const [name, bin, shCmd] of candidates) {
-      if (!Bun.which(bin)) continue;
-      const res = await runContained(['sh', '-c', shCmd], {
-        cwd,
-        env: { GV_CLIP_FILE: tmpFile },
-        timeoutMs: 5_000,
-        useBubblewrap: false,
-      }).catch(() => null);
-      if (res && res.exitCode === 0) {
-        return { ok: true, backend: name };
-      }
-    }
-    return { ok: false, backend: 'none' };
-  } finally {
-    try { rmSync(tmpFile, { force: true }); } catch { /* ignore */ }
-  }
+  const writeTerminal = options?.writeTerminal ?? (process.stdout.isTTY ? (seq: string) => { process.stdout.write(seq); } : undefined);
+  const outcome = await copyToClipboardUnified(payload, { cwd, writeTerminal });
+  return {
+    ok: outcome !== 'failed',
+    outcome,
+    backend: outcome === 'copied' ? 'native' : outcome === 'sent' ? 'osc52' : 'none',
+  };
 }

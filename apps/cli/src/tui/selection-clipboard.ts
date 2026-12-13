@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { redactLocalText } from '@goodvibes/redaction';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
 import type { Line, TerminalBuffer } from './cell-grid.ts';
+import { getDisplayWidth } from './width.ts';
 
 /**
  * In-TUI mouse & keyboard text selection (chrome-stripped, soft-wrap-rejoining),
@@ -114,15 +116,31 @@ export class SelectionManager {
     anchor: 'top' | 'bottom' = 'top',
   ): void {
     if (!this.hasSelection() || historyLength <= 0) return;
+    const bottomPad = anchor === 'bottom' ? Math.max(0, viewportHeight - historyLength) : 0;
     for (let vr = 0; vr < viewportHeight; vr += 1) {
       const y = viewportTopRow + vr;
       if (y < 0 || y >= grid.height) continue;
-      if (anchor === 'top' && scrollTop + vr >= historyLength) continue;
-      const histRow = SelectionManager.viewportRowToHistoryRow(vr, scrollTop, viewportHeight, historyLength, anchor);
+      const rawHistRow = scrollTop + (vr - bottomPad);
+      if (rawHistRow < 0 || rawHistRow >= historyLength) continue;
       for (let x = 0; x < grid.width; x += 1) {
-        if (!this.isCellSelected(x, histRow)) continue;
+        if (!this.isCellSelected(x, rawHistRow)) continue;
         const c = grid.getCell(x, y);
         if (!c || c.chrome) continue;
+        // If selection lands on a wide-glyph continuation cell (`char === ''`), highlight the lead cell too
+        // so DiffEngine.diff() redraws the entire wide glyph with the selection highlight.
+        if (c.char === '' && x > 0) {
+          const lead = grid.getCell(x - 1, y);
+          if (lead && !lead.chrome && lead.char !== '' && getDisplayWidth(lead.char) > 1) {
+            grid.setCell(x - 1, y, {
+              ...lead,
+              bg: selectedBg,
+              fg: selectedFg,
+              bold: false,
+              dim: false,
+            });
+            continue;
+          }
+        }
         grid.setCell(x, y, {
           ...c,
           bg: selectedBg,
@@ -154,8 +172,14 @@ export class SelectionManager {
       // Skip rows made exclusively of layout chrome (code-block frames, borders)
       if (line.every((c) => c.chrome === true)) continue;
 
-      const colStart = r === startRow ? Math.max(0, norm.start.col) : 0;
+      let colStart = r === startRow ? Math.max(0, norm.start.col) : 0;
       const colEnd = r === endRow ? Math.min(line.length, norm.end.col) : line.length;
+      if (colStart > 0 && colStart < colEnd && line[colStart]?.char === '') {
+        const prev = line[colStart - 1];
+        if (prev && prev.chrome !== true && prev.char !== '' && getDisplayWidth(prev.char) > 1) {
+          colStart -= 1;
+        }
+      }
       let raw = '';
       for (let c = colStart; c < colEnd; c += 1) {
         const cell = line[c]!;
@@ -166,13 +190,22 @@ export class SelectionManager {
       const head = line[0];
       const isVerbatim = head?.verbatim === true;
       const wrapJoin = head?.wrapJoin;
+      const nextLine = r < endRow ? history[r + 1] : undefined;
+      const nextContinuesRaw = nextLine?.[0]?.wrapJoin === '';
 
       if (r > startRow && wrapJoin !== undefined && outLines.length > 0) {
         const prev = outLines[outLines.length - 1]!;
-        outLines[outLines.length - 1] =
-          prevVerbatim && isVerbatim
-            ? `${prev}${wrapJoin}${raw}`
-            : `${prev.trimEnd()}${wrapJoin}${raw.trimStart()}`;
+        if (wrapJoin === '') {
+          const joined = `${prev}${raw}`;
+          outLines[outLines.length - 1] = nextContinuesRaw ? joined : joined.trimEnd();
+        } else {
+          outLines[outLines.length - 1] =
+            prevVerbatim && isVerbatim
+              ? `${prev}${wrapJoin}${raw}`
+              : `${prev.trimEnd()}${wrapJoin}${raw.trimStart()}`;
+        }
+      } else if (nextContinuesRaw) {
+        outLines.push(isVerbatim ? raw : raw.trimStart());
       } else {
         const cleaned = isVerbatim ? raw.trimEnd() : raw.trim();
         outLines.push(cleaned);
@@ -222,14 +255,16 @@ export async function copyToClipboard(
     readonly cwd?: string | undefined;
   },
 ): Promise<CopyOutcome> {
+  if (!text) return 'failed';
   const env = options?.env ?? process.env;
   const which = options?.whichImpl ?? ((bin: string) => Bun.which(bin));
   const programs = clipboardWritePrograms(options?.platform ?? process.platform, env);
 
   for (const argv of programs) {
-    if (!which(argv[0]!)) continue;
+    const resolvedBin = which(argv[0]!);
+    if (!resolvedBin) continue;
     try {
-      const child = spawnContainedProcess(argv, {
+      const child = spawnContainedProcess([resolvedBin, ...argv.slice(1)], {
         cwd: options?.cwd ?? process.cwd(),
         sandboxPolicy: 'host',
         stdin: 'pipe',
@@ -238,16 +273,21 @@ export async function copyToClipboard(
       });
       child.stdin?.write(text);
       child.stdin?.end?.();
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       const exitCode = await Promise.race([
         child.exited,
         new Promise<number>((resolve) => {
-          const t = setTimeout(() => {
+          timeoutHandle = setTimeout(() => {
             child.kill('SIGTERM');
             resolve(124);
           }, 3_000);
-          (t as unknown as { unref?: () => void }).unref?.();
+          (timeoutHandle as unknown as { unref?: () => void }).unref?.();
         }),
-      ]);
+      ]).finally(() => {
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+        }
+      });
       if (exitCode === 0) return 'copied';
     } catch {
       // Try next backend
@@ -359,10 +399,13 @@ export class BookmarkStore {
 
   saveToFile(rawContent: string, ext = 'txt', key?: string): string {
     const safeExt = /^[a-z0-9]{1,8}$/i.test(ext) ? ext.toLowerCase() : 'txt';
-    const slug = createHash('sha256').update(key ?? rawContent).digest('hex').slice(0, 12);
+    const sanitized = redactLocalText(rawContent);
+    const slug = createHash('sha256').update(key ?? sanitized).digest('hex').slice(0, 12);
     mkdirSync(this.savedDir, { recursive: true, mode: 0o700 });
     const outPath = join(this.savedDir, `block-${slug}.${safeExt}`);
-    writeFileSync(outPath, rawContent, { mode: 0o600 });
+    const tmpPath = `${outPath}.tmp.${process.pid}.${randomUUID()}`;
+    writeFileSync(tmpPath, sanitized, { mode: 0o600 });
+    renameSync(tmpPath, outPath);
     if (key) {
       const data = this.load();
       const idx = data.items.findIndex((i) => i.key === key);
@@ -371,7 +414,7 @@ export class BookmarkStore {
       } else {
         data.items.unshift({
           key,
-          label: rawContent.trim().split('\n', 1)[0]?.slice(0, 80) || key,
+          label: sanitized.trim().split('\n', 1)[0]?.slice(0, 80) || key,
           savedPath: outPath,
           createdAt: new Date().toISOString(),
         });

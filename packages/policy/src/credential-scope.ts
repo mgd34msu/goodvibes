@@ -115,9 +115,15 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'CALDAV_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs CalDAV calendars.' },
   { key: 'GOOGLE_CALENDAR_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs Google Calendar.' },
   { key: 'HOME_ASSISTANT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
+  { key: 'HOMEASSISTANT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Home Assistant long-lived access token alias.' },
   { key: 'HA_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
+  { key: 'HOME_ASSISTANT_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Home Assistant long-lived access token alias.' },
+  { key: 'HOMEASSISTANT_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Home Assistant long-lived access token alias.' },
+  { key: 'HA_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Home Assistant long-lived access token alias.' },
   { key: 'ELEVENLABS_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice synthesizes speech via ElevenLabs.' },
   { key: 'DEEPGRAM_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice transcribes audio via Deepgram.' },
+  { key: 'GOOGLE_CLOUD_SPEECH_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice synthesizes and transcribes speech via Google Cloud Speech.' },
+  { key: 'AZURE_SPEECH_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice synthesizes and transcribes speech via Azure Speech.' },
 
   // Remote, infrastructure & external vaults
   { key: 'CLOUDFLARE_API_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon manages Cloudflare tunnels.' },
@@ -129,6 +135,9 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'payments.card.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted payment card material used exclusively by isolated checkout autofill in mod-payments.' },
   { key: 'email.account.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted per-account IMAP/SMTP/OAuth email credentials managed by mod-email.' },
   { key: 'calendar.account.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted per-account Google/Graph/CalDAV calendar credentials managed by mod-calendar.' },
+  { key: 'calendar.subscription.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted external ICS subscription feed URLs managed by mod-calendar.' },
+  { key: 'channels.target.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted Slack/Discord/ntfy/webhook channel target URLs managed by mod-channels.' },
+  { key: 'hooks.url.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted HTTP lifecycle hook URLs (may carry query tokens) managed by mod-hooks.' },
   { key: 'OTEL_EXPORTER_OTLP_AUTH_HEADER', match: 'exact', scope: 'daemon-needed', why: 'Live OTLP telemetry exporter in mod-observe sends this Authorization header to the configured OTLP collector.' },
 ];
 

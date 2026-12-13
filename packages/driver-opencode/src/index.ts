@@ -6,22 +6,29 @@ import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
 import { AcpAgentDriver, type AcpSpawnFn } from '@goodvibes/driver-acp';
 import {
+  buildConciseHarnessAppendPrompt,
+  buildOpenCodeAcpHarnessEnv,
   buildOpenCodeHarnessEnv,
   createStderrRingBuffer,
   drainStream,
+  extractHarnessApprovalTargets,
   formatHandoffPrefix,
+  isRateLimitOrQuotaError,
   redactLocalText,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
+  resolveSafeProbeCwd,
   type AgentDriver,
   type DriverModelInfo,
   type DriverSession,
   type DriverSessionOptions,
   type DriverTurnCallbacks,
   type DriverTurnResult,
+  type DriverTurnUsage,
 } from '@goodvibes/driver-core';
 import {
   readBoundedJsonStrict,
+  readBoundedTextStrict,
   spawnContainedProcess,
   stopChildGracefully,
   type ContainedProcessHandle,
@@ -47,6 +54,64 @@ const MAX_SEEN_PART_TEXT_ENTRIES = 128;
 const MAX_HANDLED_PERMISSIONS = 2_048;
 const MAX_OPENCODE_OUTPUT_BYTES = 64 * 1024;
 const MAX_RESPONSE_JSON_BYTES = 8 * 1024 * 1024;
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function encodeSafePathSegment(raw: string, label: string): string {
+  const trimmed = raw.trim();
+  if (
+    !trimmed
+    || trimmed === '.'
+    || trimmed === '..'
+    || trimmed.includes('/')
+    || trimmed.includes('\\')
+    || /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    throw new Error(`Invalid OpenCode ${label}: unsafe path segment`);
+  }
+  return encodeURIComponent(trimmed);
+}
+
+export interface OpenCodeSseStreamState {
+  sawExplicitDelta: boolean;
+  readonly seenPartText: Map<string, string>;
+  readonly seenPartLen?: Map<string, number> | undefined;
+}
+
+/**
+ * Compute any incremental delta from a cumulative `message.part.updated` text frame
+ * while capping stored prefix strings in `seenPartText` at `MAX_OPENCODE_OUTPUT_BYTES`
+ * and tracking true lengths in `seenPartLen`.
+ */
+export function updateOpenCodePartTextState(
+  state: OpenCodeSseStreamState,
+  seenPartLen: Map<string, number>,
+  partId: string,
+  nextText: string,
+  hasExplicitDelta: boolean,
+): string {
+  const prevPrefix = state.seenPartText.get(partId) ?? '';
+  const prevLen = seenPartLen.get(partId) ?? prevPrefix.length;
+  let delta = '';
+  if (!hasExplicitDelta && !state.sawExplicitDelta && nextText.startsWith(prevPrefix) && nextText.length > prevLen) {
+    delta = nextText.slice(prevLen);
+  }
+  if (state.seenPartText.size >= MAX_SEEN_PART_TEXT_ENTRIES && !state.seenPartText.has(partId)) {
+    const oldest = state.seenPartText.keys().next().value;
+    if (oldest !== undefined) {
+      state.seenPartText.delete(oldest);
+      seenPartLen.delete(oldest);
+    }
+  }
+  state.seenPartText.set(
+    partId,
+    nextText.length <= MAX_OPENCODE_OUTPUT_BYTES ? nextText : nextText.slice(0, MAX_OPENCODE_OUTPUT_BYTES),
+  );
+  seenPartLen.set(partId, nextText.length);
+  return delta;
+}
 
 /** Strictly enforce loopback origin (`http://127.0.0.1` / `http://localhost` / `http://[::1]`) for OpenCode HTTP servers. */
 export function assertLoopbackBaseUrl(rawUrl: string): string {
@@ -129,59 +194,130 @@ export class OpenCodeAgentDriver implements AgentDriver {
   }
 
   async probeModels(): Promise<readonly DriverModelInfo[]> {
-    if (!this.options.baseUrl) return [];
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const baseClean = assertLoopbackBaseUrl(this.options.baseUrl);
-    const headers: Record<string, string> = {
-      accept: 'application/json',
-      'user-agent': 'GoodVibes/4.0.0',
-      'x-goodvibes-client': 'goodvibes',
-    };
-    if (this.options.password) {
-      headers['authorization'] = `Basic ${Buffer.from(`opencode:${this.options.password}`).toString('base64')}`;
-    }
-    for (const endpoint of ['/config/providers', '/provider']) {
-      try {
-        const res = await fetchImpl(`${baseClean}${endpoint}`, {
-          method: 'GET',
-          redirect: 'error',
-          headers,
-          signal: AbortSignal.timeout(5_000),
-        });
-        if (!res.ok) {
-          await res.body?.cancel().catch(() => {});
-          continue;
+    let baseClean: string;
+    let password = this.options.password;
+    let ephemeralProc: ContainedProcessHandle | null = null;
+    try {
+      if (this.options.baseUrl) {
+        baseClean = assertLoopbackBaseUrl(this.options.baseUrl);
+      } else {
+        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode');
+        if (!bin || this.options.acpSpawnImpl) return [];
+        try {
+          const port = await allocateLoopbackPort();
+          baseClean = `http://127.0.0.1:${port}`;
+          password = password && password.length >= 16 ? password : randomBytes(24).toString('base64url');
+          const env = buildOpenCodeHarnessEnv(process.env, password);
+          const binds = resolveHarnessSandboxBinds('opencode', { env });
+          ephemeralProc = spawnContainedProcess([bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)], {
+            cwd: resolveSafeProbeCwd(),
+            env,
+            sandboxPolicy: this.options.sandboxPolicy ?? 'contain',
+            boundary: 'host-allowed',
+            isolateNetwork: false,
+            extraRoBinds: binds.extraRoBinds,
+            extraRwBinds: binds.extraRwBinds,
+          });
+        } catch {
+          return [];
         }
-        const json = (await readBoundedJsonStrict(res, MAX_RESPONSE_JSON_BYTES, 'OpenCode providers')) as {
-          providers?: Array<{ id?: string; models?: Record<string, { name?: string }> | Array<{ id?: string; name?: string }> }>;
-        };
-        const models: DriverModelInfo[] = [];
-        for (const prov of json.providers ?? []) {
-          const provId = prov.id?.trim() || 'opencode';
-          if (Array.isArray(prov.models)) {
-            for (const m of prov.models) {
-              if (m.id) models.push({ id: `${provId}/${m.id}`, displayName: m.name ?? m.id, providerId: provId });
-            }
-          } else if (prov.models && typeof prov.models === 'object') {
-            for (const [mId, meta] of Object.entries(prov.models)) {
-              models.push({ id: `${provId}/${mId}`, displayName: meta?.name ?? mId, providerId: provId });
+        void drainStream(ephemeralProc.stdout);
+        void drainStream(ephemeralProc.stderr);
+        let childExited = false;
+        void ephemeralProc.exited.then(() => { childExited = true; }).catch(() => { childExited = true; });
+        const deadline = Date.now() + 5_000;
+        const probeAuth = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+        while (Date.now() < deadline && !childExited) {
+          let ready = false;
+          try {
+            const h = await fetchImpl(`${baseClean}/global/health`, {
+              method: 'GET',
+              redirect: 'error',
+              headers: { authorization: probeAuth, accept: 'application/json' },
+              signal: AbortSignal.timeout(500),
+            });
+            await h.body?.cancel().catch(() => {});
+            ready = h.ok;
+          } catch {
+            ready = false;
+          }
+          if (ready) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        if (childExited) return [];
+      }
+      const headers: Record<string, string> = {
+        accept: 'application/json',
+        'user-agent': 'GoodVibes/4.0.0',
+        'x-goodvibes-client': 'goodvibes',
+      };
+      if (password) {
+        headers['authorization'] = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+      }
+      for (const endpoint of ['/config/providers', '/provider']) {
+        try {
+          const res = await fetchImpl(`${baseClean}${endpoint}`, {
+            method: 'GET',
+            redirect: 'error',
+            headers,
+            signal: AbortSignal.timeout(5_000),
+          });
+          if (!res.ok) {
+            await res.body?.cancel().catch(() => {});
+            continue;
+          }
+          const rawJson = await readBoundedJsonStrict(res, MAX_RESPONSE_JSON_BYTES, 'OpenCode providers');
+          const json = asRecord(rawJson);
+          if (!json) continue;
+          const providersRaw = json['providers'];
+          if (!Array.isArray(providersRaw)) continue;
+          const models: DriverModelInfo[] = [];
+          for (const rawProv of providersRaw) {
+            const prov = asRecord(rawProv);
+            if (!prov) continue;
+            const provId = typeof prov['id'] === 'string' && prov['id'].trim() ? prov['id'].trim() : 'opencode';
+            const provModels = prov['models'];
+            if (Array.isArray(provModels)) {
+              for (const rawModel of provModels) {
+                const m = asRecord(rawModel);
+                const mId = typeof m?.['id'] === 'string' ? m['id'] : '';
+                if (mId) {
+                  const displayName = typeof m?.['name'] === 'string' ? m['name'] : mId;
+                  models.push({ id: `${provId}/${mId}`, displayName, providerId: provId });
+                }
+              }
+            } else {
+              const modelsObj = asRecord(provModels);
+              if (modelsObj) {
+                for (const [mId, rawMeta] of Object.entries(modelsObj)) {
+                  const meta = asRecord(rawMeta);
+                  const displayName = typeof meta?.['name'] === 'string' ? meta['name'] : mId;
+                  models.push({ id: `${provId}/${mId}`, displayName, providerId: provId });
+                }
+              }
             }
           }
+          if (models.length > 0) return models;
+        } catch {
+          // Try next endpoint
         }
-        if (models.length > 0) return models;
-      } catch {
-        // Try next endpoint
+      }
+      return [];
+    } finally {
+      if (ephemeralProc) {
+        await stopChildGracefully(ephemeralProc, { graceMs: 250, forcedExitMs: 2_000 }).catch(() => {});
       }
     }
-    return [];
   }
 
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
-    if (this.options.transport === 'acp' || (!this.options.baseUrl && this.options.acpSpawnImpl)) {
+    if (this.options.transport === 'acp' || (this.options.transport !== 'http' && !this.options.baseUrl && this.options.acpSpawnImpl)) {
       const acp = new AcpAgentDriver({
         id: 'opencode',
         displayName: this.displayName,
         command: [this.options.binaryPath ?? resolveHarnessBinary('opencode') ?? 'opencode', 'acp'],
+        buildEnv: (hostEnv, partyEnv) => buildOpenCodeAcpHarnessEnv(hostEnv, partyEnv),
         spawnImpl: this.options.acpSpawnImpl,
         sandboxPolicy: sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy,
       });
@@ -198,31 +334,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let childExitedCode: number | null = null;
     const stderrRing = createStderrRingBuffer();
     let baseUrl = this.options.baseUrl ? assertLoopbackBaseUrl(this.options.baseUrl) : undefined;
-
-    if (!baseUrl) {
-      const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode') ?? 'opencode';
-      const port = await allocateLoopbackPort();
-      baseUrl = `http://127.0.0.1:${port}`;
-      const env = buildOpenCodeHarnessEnv(process.env, password);
-      const binds = resolveHarnessSandboxBinds('opencode');
-      proc = spawnContainedProcess([bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)], {
-        cwd: sessionOpts.cwd,
-        env,
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
-        sandboxPolicy: sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy ?? 'contain',
-        boundary: 'host-allowed',
-        isolateNetwork: false,
-        extraRoBinds: binds.extraRoBinds,
-        extraRwBinds: binds.extraRwBinds,
-      });
-      void proc.exited.then((code) => { childExitedCode = code; }, () => { childExitedCode = -1; });
-      void drainStream(proc.stdout);
-      void drainStream(proc.stderr, stderrRing);
-    }
-
-    const baseClean = assertLoopbackBaseUrl(baseUrl);
+    let baseClean = '';
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       authorization: authHeader,
@@ -238,8 +350,33 @@ export class OpenCodeAgentDriver implements AgentDriver {
       }
     };
 
-    let created: { id?: string };
+    let remoteSessionId: string;
+    let encodedRemoteSessionId: string;
     try {
+      if (!baseUrl) {
+        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode') ?? 'opencode';
+        const port = await allocateLoopbackPort();
+        baseUrl = `http://127.0.0.1:${port}`;
+        const env = buildOpenCodeHarnessEnv(process.env, password);
+        const binds = resolveHarnessSandboxBinds('opencode', { env });
+        proc = spawnContainedProcess([bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)], {
+          cwd: sessionOpts.cwd,
+          env,
+          stdin: 'ignore',
+          stdout: 'pipe',
+          stderr: 'pipe',
+          sandboxPolicy: sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy ?? 'contain',
+          boundary: 'host-allowed',
+          isolateNetwork: false,
+          extraRoBinds: binds.extraRoBinds,
+          extraRwBinds: binds.extraRwBinds,
+        });
+        void proc.exited.then((code) => { childExitedCode = code; }, () => { childExitedCode = -1; });
+        void drainStream(proc.stdout);
+        void drainStream(proc.stderr, stderrRing);
+      }
+
+      baseClean = assertLoopbackBaseUrl(baseUrl);
       // When we spawned `opencode serve`, poll GET /global/health with early child-exit detection before POST /session
       if (proc) {
         let healthy = false;
@@ -282,18 +419,34 @@ export class OpenCodeAgentDriver implements AgentDriver {
         await createResp.body?.cancel().catch(() => {});
         throw new Error(`OpenCode session create failed: HTTP ${createResp.status}`);
       }
-      created = (await readBoundedJsonStrict(createResp, MAX_RESPONSE_JSON_BYTES, 'OpenCode session create')) as { id?: string };
+      const rawCreated = await readBoundedJsonStrict(createResp, MAX_RESPONSE_JSON_BYTES, 'OpenCode session create');
+      const createdRec = asRecord(rawCreated);
+      if (!createdRec) {
+        throw new Error('OpenCode session create returned a non-object JSON response');
+      }
+      const createdDataRec = asRecord(createdRec['data']);
+      const rawCreatedId = createdRec['id'];
+      if (rawCreatedId !== undefined && typeof rawCreatedId !== 'string') {
+        throw new Error('OpenCode session create returned a non-string session id');
+      }
+      const rawDataId = createdDataRec?.['id'];
+      if (rawDataId !== undefined && typeof rawDataId !== 'string') {
+        throw new Error('OpenCode session create returned a non-string session id');
+      }
+      remoteSessionId = rawCreatedId ?? rawDataId ?? sessionOpts.sessionId;
+      encodedRemoteSessionId = encodeSafePathSegment(remoteSessionId, 'sessionId');
     } catch (err) {
       if (proc) {
         await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 3_000 });
         proc = null;
       }
-      // Automatic fallback to `opencode acp` when local `opencode serve` fails to boot
-      if (!this.options.baseUrl && !this.options.fetchImpl) {
+      // Automatic fallback to `opencode acp` when local `opencode serve` fails to boot (unless HTTP transport was explicitly requested)
+      if (this.options.transport !== 'http' && !this.options.baseUrl && !this.options.fetchImpl) {
         const acp = new AcpAgentDriver({
           id: 'opencode',
           displayName: this.displayName,
           command: [this.options.binaryPath ?? resolveHarnessBinary('opencode') ?? 'opencode', 'acp'],
+          buildEnv: (hostEnv, partyEnv) => buildOpenCodeAcpHarnessEnv(hostEnv, partyEnv),
           spawnImpl: this.options.acpSpawnImpl,
           sandboxPolicy: sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy,
         });
@@ -302,7 +455,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
       throw err;
     }
 
-    const remoteSessionId = created.id ?? sessionOpts.sessionId;
     let activeModel = sessionOpts.model;
     let completedTurns = 0;
     const handledPermissions = new Set<string>();
@@ -313,7 +465,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
       signal: AbortSignal,
       filterSessionId?: string,
       suppressDeltas?: () => boolean,
-    ): Promise<{ readonly text: string; readonly sawTerminal: boolean }> => {
+      approvalSignal?: AbortSignal,
+      streamState?: OpenCodeSseStreamState,
+    ): Promise<{ readonly text: string; readonly sawTerminal: boolean; readonly truncated: boolean }> => {
       const reader = body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
@@ -321,7 +475,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
       let full = '';
       let sawTerminal = false;
       let outputTruncated = false;
-      const seenPartText = new Map<string, string>();
+      const state: OpenCodeSseStreamState = streamState ?? {
+        sawExplicitDelta: false,
+        seenPartText: new Map<string, string>(),
+        seenPartLen: new Map<string, number>(),
+      };
+      const seenPartLen = state.seenPartLen ?? new Map<string, number>();
       const onAbort = (): void => {
         void reader.cancel().catch(() => {});
       };
@@ -340,6 +499,28 @@ export class OpenCodeAgentDriver implements AgentDriver {
 
       const asRec = (v: unknown): Record<string, unknown> | null =>
         v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+      const firstString = (...vals: readonly unknown[]): string | undefined => {
+        for (const v of vals) {
+          if (typeof v === 'string') return v;
+        }
+        return undefined;
+      };
+      const firstNonEmptyString = (...vals: readonly unknown[]): string | undefined => {
+        for (const v of vals) {
+          if (typeof v === 'string' && v.length > 0) return v;
+        }
+        return undefined;
+      };
+      const stringifySafeText = (v: unknown): string | undefined => {
+        if (v === undefined || v === null) return undefined;
+        if (typeof v === 'string') return v;
+        if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+        try {
+          return JSON.stringify(v);
+        } catch {
+          return String(v);
+        }
+      };
 
       try {
         while (!signal.aborted) {
@@ -385,83 +566,89 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (!parsedObj) continue;
             // Support OpenCode `/global/event` `{ payload: { type, properties } }` wrapper as well as direct `/event` envelopes
             const unwrapped = asRec(parsedObj['payload']) ?? parsedObj;
-            const ev = unwrapped as {
-              type?: string;
-              sessionId?: string;
-              sessionID?: string;
-              properties?: {
-                id?: string;
-                requestID?: string;
-                permission?: string;
-                sessionID?: string;
-                sessionId?: string;
-                title?: string;
-                type?: string;
-                tool?: string;
-                toolName?: string;
-                command?: string;
-                path?: string;
-                pattern?: string;
-                patterns?: readonly string[];
-                metadata?: Record<string, unknown>;
-                delta?: string;
-                info?: { sessionID?: string; role?: string };
-                part?: { id?: string; sessionID?: string; type?: string; text?: string; role?: string };
-              };
-              delta?: string;
-              text?: string;
-              tool?: { id?: string; name?: string; status?: string; detail?: string; error?: string };
-              permission?: { id?: string; toolName?: string; summary?: string; command?: string; path?: string };
-            };
-            const evSession = ev.sessionId
-              ?? ev.sessionID
-              ?? ev.properties?.sessionID
-              ?? ev.properties?.sessionId
-              ?? ev.properties?.part?.sessionID
-              ?? ev.properties?.info?.sessionID;
+            const evType = firstString(unwrapped['type']);
+            const propsRec = asRec(unwrapped['properties']);
+            const partRec = asRec(propsRec?.['part']);
+            const infoRec = asRec(propsRec?.['info']);
+            const stateRec = asRec(partRec?.['state']);
+            const toolRec = asRec(unwrapped['tool']);
+            const permRec = asRec(unwrapped['permission']);
+
+            const evSession = firstString(
+              unwrapped['sessionId'],
+              unwrapped['sessionID'],
+              propsRec?.['sessionID'],
+              propsRec?.['sessionId'],
+              partRec?.['sessionID'],
+              infoRec?.['sessionID'],
+            );
             // Fail closed on shared /event bus: require exact matching sessionID
             if (filterSessionId && evSession !== filterSessionId) continue;
-            if (ev.type === 'session.idle' || ev.type === 'message.completed') {
+            if (evType === 'session.idle' || evType === 'message.completed') {
               sawTerminal = true;
-              return { text: full, sawTerminal: true };
+              return { text: full, sawTerminal: true, truncated: outputTruncated };
             }
-            if (ev.properties?.info?.role === 'user' || ev.properties?.part?.role === 'user') continue;
+            if (infoRec?.['role'] === 'user' || partRec?.['role'] === 'user') continue;
 
-            let delta = ev.delta ?? ev.text ?? ev.properties?.delta ?? '';
-            if (ev.properties?.part?.type === 'text' && typeof ev.properties.part.text === 'string') {
-              const partId = ev.properties.part.id ?? '__default__';
-              const prevText = seenPartText.get(partId) ?? '';
-              const nextText = ev.properties.part.text;
-              if (!delta) {
-                if (nextText.startsWith(prevText)) {
-                  delta = nextText.slice(prevText.length);
-                } else if (nextText !== prevText) {
-                  delta = nextText;
-                }
+            const propField = firstString(propsRec?.['field']);
+            if (evType === 'message.part.delta' && propField && propField !== 'text') continue;
+            const explicitDelta = firstString(unwrapped['delta'], unwrapped['text'], propsRec?.['delta']) ?? '';
+            let delta = explicitDelta;
+            if (evType === 'message.part.delta' || explicitDelta.length > 0) {
+              state.sawExplicitDelta = true;
+            }
+            if (partRec?.['type'] === 'text' && typeof partRec['text'] === 'string') {
+              const partId = firstString(partRec['id']) ?? '__default__';
+              const partDelta = updateOpenCodePartTextState(state, seenPartLen, partId, partRec['text'], Boolean(delta));
+              if (!delta && partDelta) {
+                delta = partDelta;
               }
-              if (seenPartText.size >= MAX_SEEN_PART_TEXT_ENTRIES && !seenPartText.has(partId)) {
-                const oldest = seenPartText.keys().next().value;
-                if (oldest !== undefined) seenPartText.delete(oldest);
-              }
-              seenPartText.set(partId, nextText);
             }
             if (delta && !suppressDeltas?.()) {
               appendFull(delta);
               callbacks.onDelta(delta);
             }
-            if (ev.tool) {
-              const callId = ev.tool.id ?? (ev.tool.name ? `oc_${Date.now()}` : undefined);
-              const redactedDetail = ev.tool.detail !== undefined ? redactLocalText(ev.tool.detail) : undefined;
-              if (callId && (ev.tool.status === 'done' || ev.tool.status === 'error')) {
-                const errText = ev.tool.status === 'error'
-                  ? redactLocalText(ev.tool.error ?? ev.tool.detail ?? 'Tool error')
+            if (partRec?.['type'] === 'tool') {
+              const callId = firstNonEmptyString(partRec['callID'], partRec['id']);
+              const toolName = firstNonEmptyString(partRec['tool']) ?? 'opencode_tool';
+              const st = firstNonEmptyString(stateRec?.['status']) ?? 'running';
+              if (callId) {
+                if (st === 'completed' || st === 'done') {
+                  const rawOutput = stringifySafeText(stateRec?.['output']);
+                  const detail = rawOutput !== undefined ? redactLocalText(rawOutput).slice(0, 200) : undefined;
+                  callbacks.onToolResult(callId, 'done', detail);
+                } else if (st === 'error' || st === 'failed') {
+                  const rawErr = stringifySafeText(stateRec?.['error']) ?? stringifySafeText(stateRec?.['output']) ?? 'Tool error';
+                  const errText = redactLocalText(rawErr).slice(0, 200);
+                  callbacks.onToolResult(callId, 'error', errText, errText);
+                } else {
+                  const rawTitle = firstNonEmptyString(stateRec?.['title']) ?? `OpenCode ${toolName}`;
+                  callbacks.onToolCall({
+                    callId,
+                    toolName,
+                    label: redactLocalText(rawTitle),
+                    status: 'running',
+                    startedAt: Date.now(),
+                  });
+                }
+              }
+            }
+            if (toolRec) {
+              const toolName = firstNonEmptyString(toolRec['name']);
+              const callId = firstNonEmptyString(toolRec['id']) ?? (toolName ? `oc_${Date.now()}` : undefined);
+              const rawDetail = stringifySafeText(toolRec['detail']);
+              const redactedDetail = rawDetail !== undefined ? redactLocalText(rawDetail) : undefined;
+              const toolStatus = firstString(toolRec['status']);
+              if (callId && (toolStatus === 'done' || toolStatus === 'error')) {
+                const errText = toolStatus === 'error'
+                  ? redactLocalText(stringifySafeText(toolRec['error']) ?? rawDetail ?? 'Tool error')
                   : undefined;
-                callbacks.onToolResult(callId, ev.tool.status, redactedDetail, errText);
-              } else if (callId && ev.tool.name) {
+                callbacks.onToolResult(callId, toolStatus, redactedDetail, errText);
+              } else if (callId && toolName) {
                 callbacks.onToolCall({
                   callId,
-                  toolName: ev.tool.name,
-                  label: `OpenCode ${ev.tool.name}`,
+                  toolName,
+                  label: `OpenCode ${toolName}`,
                   status: 'running',
                   startedAt: Date.now(),
                 });
@@ -469,126 +656,125 @@ export class OpenCodeAgentDriver implements AgentDriver {
             }
 
             // Support real OpenCode `permission.updated` / `permission.asked` events AND legacy `ev.permission` envelopes
-            const isPropPerm = ev.type === 'permission.updated' || ev.type === 'permission.asked';
-            const props = ev.properties;
+            const isPropPerm = evType === 'permission.updated' || evType === 'permission.asked';
             const permId = isPropPerm
-              ? (props?.id ?? props?.requestID)
-              : ev.permission?.id;
+              ? firstNonEmptyString(propsRec?.['id'], propsRec?.['permissionID'], propsRec?.['requestID'])
+              : firstNonEmptyString(permRec?.['id']);
             if (permId && !handledPermissions.has(permId)) {
               if (handledPermissions.size >= MAX_HANDLED_PERMISSIONS) {
                 const oldest = handledPermissions.values().next().value;
                 if (oldest !== undefined) handledPermissions.delete(oldest);
               }
               handledPermissions.add(permId);
-              const extractCmdFromObj = (obj: Record<string, unknown> | undefined): { readonly cmd?: string | undefined; readonly malformed?: string | undefined; readonly sawField: boolean } => {
-                if (!obj) return { sawField: false };
-                let cmd: string | undefined;
-                let malformed: string | undefined;
-                let sawField = false;
-                for (const key of ['command', 'cmd', 'script'] as const) {
-                  if (key in obj && obj[key] !== undefined) {
-                    sawField = true;
-                    const val = obj[key];
-                    if (typeof val === 'string' && val.trim()) {
-                      cmd = cmd ?? val.trim();
-                    } else if (
-                      (key === 'command' || key === 'cmd')
-                      && Array.isArray(val)
-                      && val.length > 0
-                      && val.every((el) => typeof el === 'string' && el.trim().length > 0)
-                    ) {
-                      cmd = cmd ?? (val as string[]).join(' ');
-                    } else {
-                      malformed = malformed ?? `OpenCode permission "${key}" field is empty or malformed`;
-                    }
-                  }
-                }
-                if ('commands' in obj && obj['commands'] !== undefined) {
-                  sawField = true;
-                  const arr = obj['commands'];
-                  if (Array.isArray(arr) && arr.length > 0 && arr.every((el) => typeof el === 'string' && el.trim().length > 0)) {
-                    cmd = cmd ?? (arr as string[]).join(' && ');
-                  } else {
-                    malformed = malformed ?? 'OpenCode permission "commands" array is empty or malformed';
-                  }
-                }
-                return { cmd, malformed, sawField };
-              };
-
-              const permSourceObj = (isPropPerm ? (props ?? {}) : (ev.permission ?? {})) as Record<string, unknown>;
-              const meta = asRec(permSourceObj['metadata']) ?? undefined;
-              const topCmdRes = extractCmdFromObj(permSourceObj);
-              const metaCmdRes = extractCmdFromObj(meta);
-              const metaPath = typeof meta?.['path'] === 'string'
-                ? meta['path']
-                : typeof meta?.['filePath'] === 'string'
-                  ? meta['filePath']
-                  : undefined;
+              const permSourceObj = isPropPerm ? (propsRec ?? {}) : (permRec ?? {});
               const permToolName = isPropPerm
-                ? (props?.toolName ?? props?.tool ?? props?.permission ?? props?.type ?? 'opencode_action')
-                : (ev.permission?.toolName ?? 'opencode_action');
-              const permCommand = topCmdRes.cmd
-                ?? metaCmdRes.cmd
-                ?? (isPropPerm && (permToolName === 'bash' || permToolName === 'exec') && typeof props?.pattern === 'string' && props.pattern.trim()
-                  ? props.pattern.trim()
-                  : undefined);
-              const unverifiableReason = topCmdRes.malformed ?? metaCmdRes.malformed;
-              const sawAnyCmdField = topCmdRes.sawField || metaCmdRes.sawField || permCommand !== undefined;
-              const permPaths: string[] = [];
-              if (isPropPerm) {
-                if (props?.path) permPaths.push(props.path);
-                if (metaPath) permPaths.push(metaPath);
-                if (Array.isArray(props?.patterns)) {
-                  for (const pat of props.patterns) {
-                    if (typeof pat === 'string' && pat.trim() && permToolName !== 'bash' && permToolName !== 'exec') {
-                      permPaths.push(pat.trim());
-                    }
-                  }
-                }
-              } else if (ev.permission?.path) {
-                permPaths.push(ev.permission.path);
-              }
-              const permSummary = isPropPerm
-                ? (props?.title ?? (permCommand ? `OpenCode ${permToolName}: ${permCommand}` : `OpenCode ${permToolName}`))
-                : (ev.permission?.summary ?? 'OpenCode permission request');
+                ? (firstNonEmptyString(propsRec?.['toolName'], propsRec?.['tool'], propsRec?.['permission'], propsRec?.['type']) ?? 'opencode_action')
+                : (firstNonEmptyString(permRec?.['toolName']) ?? 'opencode_action');
               const lowerTool = permToolName.toLowerCase();
-              const riskClass: 'exec' | 'write' | 'network' | 'read' =
-                sawAnyCmdField || lowerTool.includes('bash') || lowerTool.includes('exec') || lowerTool.includes('shell')
+              const typeField = isPropPerm
+                ? [propsRec?.['permission'], propsRec?.['type']].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).join(' ')
+                : '';
+              const combinedTool = `${permToolName} ${typeField}`.toLowerCase();
+              const isShellTool =
+                combinedTool.includes('bash')
+                || combinedTool.includes('exec')
+                || combinedTool.includes('shell')
+                || combinedTool.includes('command');
+              const isPermissionsKind = combinedTool.includes('external_directory') || combinedTool.includes('permission');
+              const isReadOnlyTool = /^(?:read|read_file|glob|grep|ls|list|list_dir|find)$/.test(lowerTool);
+              const isReadOnlyType = !typeField || /^(?:read|read_file|glob|grep|ls|list|list_dir|find)(?:\s+(?:read|read_file|glob|grep|ls|list|list_dir|find))*$/.test(typeField.toLowerCase());
+              const isReadOnly = isReadOnlyTool && isReadOnlyType;
+              const baseRiskClass: 'exec' | 'write' | 'network' | 'read' =
+                isShellTool
                   ? 'exec'
-                  : lowerTool.includes('fetch') || lowerTool.includes('web')
+                  : combinedTool.includes('fetch') || combinedTool.includes('web')
                     ? 'network'
-                    : lowerTool.includes('read') || lowerTool.includes('glob') || lowerTool.includes('grep')
+                    : isReadOnly
                       ? 'read'
                       : 'write';
+              const pluralPatterns = isPropPerm && Array.isArray(propsRec?.['patterns'])
+                ? propsRec['patterns'].filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim())
+                : [];
+              const singularPattern = isPropPerm && typeof propsRec?.['pattern'] === 'string' && propsRec['pattern'].trim()
+                ? propsRec['pattern'].trim()
+                : undefined;
+              const allShellPatterns: string[] = [];
+              if (singularPattern) allShellPatterns.push(singularPattern);
+              for (const pat of pluralPatterns) {
+                if (!allShellPatterns.includes(pat)) allShellPatterns.push(pat);
+              }
+              const patternCmd = isPropPerm && isShellTool && allShellPatterns.length > 0
+                ? allShellPatterns.join(' && ')
+                : undefined;
+              const shellPatternSet = new Set<string>(allShellPatterns);
+              const extracted = extractHarnessApprovalTargets({
+                toolName: permToolName,
+                riskClass: baseRiskClass,
+                command: patternCmd,
+                rawInput: permSourceObj,
+              });
+              const permCommand = extracted.primaryCommand;
+              const unverifiableReason = extracted.unverifiableReason;
+              const permPaths = extracted.targetPaths.filter((p) => !isShellTool || !shellPatternSet.has(p));
+              const permSummary = isPropPerm
+                ? (firstNonEmptyString(propsRec?.['title']) ?? (permCommand ? `OpenCode ${permToolName}: ${permCommand}` : `OpenCode ${permToolName}`))
+                : (firstNonEmptyString(permRec?.['summary']) ?? 'OpenCode permission request');
+              const riskClass: 'exec' | 'write' | 'network' | 'read' =
+                extracted.commands.length > 0 ? 'exec' : baseRiskClass;
+              const permAbortSignal = approvalSignal ?? signal;
+              const approvalKind: 'command' | 'file-change' | 'permissions' | 'tool' =
+                riskClass === 'exec'
+                  ? 'command'
+                  : isPermissionsKind
+                    ? 'permissions'
+                    : (riskClass === 'write' && permPaths.length > 0)
+                      ? 'file-change'
+                      : 'tool';
               const approvalReq = {
                 callId: permId,
                 toolName: permToolName,
                 riskClass,
-                kind: (riskClass === 'exec' ? 'command' : permPaths.length > 0 ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
+                kind: approvalKind,
                 summary: redactLocalText(permSummary),
                 ...(permCommand ? { command: permCommand } : {}),
                 ...(permPaths.length > 0 ? { targetPaths: permPaths } : {}),
                 rawInput: permSourceObj,
                 ...(unverifiableReason ? { unverifiableReason } : {}),
+                signal: permAbortSignal,
               };
-              let decision: 'once' | 'always' | 'reject' = 'reject';
-              try {
-                if (callbacks.onApprovalDetailed) {
-                  const res = await callbacks.onApprovalDetailed(approvalReq);
-                  decision = !res.approved ? 'reject' : (res.scope && res.scope !== 'once') ? 'always' : 'once';
-                } else {
-                  const approved = await callbacks.onApproval(approvalReq);
-                  decision = approved ? 'once' : 'reject';
+              // Dispatch permission approval & response asynchronously so SSE `readLoop` NEVER stalls!
+              void (async () => {
+                let decision: 'once' | 'always' | 'reject' = 'reject';
+                if (!permAbortSignal.aborted && !closed) {
+                  try {
+                    if (callbacks.onApprovalDetailed) {
+                      const res = await callbacks.onApprovalDetailed(approvalReq, permAbortSignal);
+                      decision = !res.approved ? 'reject' : (res.scope && res.scope !== 'once') ? 'always' : 'once';
+                    } else {
+                      const approved = await callbacks.onApproval(approvalReq, permAbortSignal);
+                      decision = approved ? 'once' : 'reject';
+                    }
+                  } catch {
+                    decision = 'reject';
+                  }
                 }
-              } catch {
-                decision = 'reject';
-              }
-              await fetchImpl(`${baseClean}/session/${encodeURIComponent(remoteSessionId)}/permissions/${encodeURIComponent(permId)}`, {
-                method: 'POST',
-                redirect: 'error',
-                headers,
-                body: JSON.stringify({ response: decision }),
-              }).catch(() => {});
+                // Fence post-await allow against turn completion/abort or session close
+                if (permAbortSignal.aborted || closed) {
+                  decision = 'reject';
+                }
+                let encodedPermId: string;
+                try {
+                  encodedPermId = encodeSafePathSegment(permId, 'permissionId');
+                } catch {
+                  return;
+                }
+                await fetchImpl(`${baseClean}/session/${encodedRemoteSessionId}/permissions/${encodedPermId}`, {
+                  method: 'POST',
+                  redirect: 'error',
+                  headers,
+                  body: JSON.stringify({ response: decision }),
+                }).then((r) => r.body?.cancel().catch(() => {})).catch(() => {});
+              })();
             }
           }
         }
@@ -597,139 +783,244 @@ export class OpenCodeAgentDriver implements AgentDriver {
         await reader.cancel().catch(() => {});
         reader.releaseLock();
       }
-      return { text: full, sawTerminal };
+      return { text: full, sawTerminal, truncated: outputTruncated };
     };
 
     let handoffPrefix = formatHandoffPrefix(sessionOpts);
+    let turnInFlight = false;
+    let closed = false;
+    const sessionAbort = new AbortController();
+    let stopPromise: Promise<void> | null = null;
 
     return {
       driverId: 'opencode',
       sessionId: sessionOpts.sessionId,
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+        if (closed) {
+          throw new Error(`OpenCode session "${sessionOpts.sessionId}" is already closed`);
+        }
+        if (turnInFlight) {
+          throw new Error(`OpenCode session "${sessionOpts.sessionId}" already has a turn in flight`);
+        }
         if (signal.aborted) {
           return { content: '', cancelled: true };
         }
         if (typeof sessionOpts.maxTurns === 'number' && sessionOpts.maxTurns > 0 && completedTurns >= sessionOpts.maxTurns) {
           throw new Error(`OpenCode session reached maxTurns limit (${sessionOpts.maxTurns})`);
         }
+        turnInFlight = true;
+        const turnDoneAbort = new AbortController();
         const eventStreamAbort = new AbortController();
+        const combinedSignal = AbortSignal.any([signal, sessionAbort.signal]);
         const onOuterAbort = (): void => {
+          turnDoneAbort.abort();
           eventStreamAbort.abort();
-          void fetchImpl(`${baseClean}/session/${encodeURIComponent(remoteSessionId)}/abort`, {
+          void fetchImpl(`${baseClean}/session/${encodedRemoteSessionId}/abort`, {
             method: 'POST',
             redirect: 'error',
             headers,
-          }).catch(() => {});
+          }).then((r) => r.body?.cancel().catch(() => {})).catch(() => {});
         };
-        signal.addEventListener('abort', onOuterAbort, { once: true });
+        if (combinedSignal.aborted) {
+          onOuterAbort();
+        } else {
+          combinedSignal.addEventListener('abort', onOuterAbort, { once: true });
+        }
         let streamedFromEventBus = '';
+        let eventBusOutputTruncated = false;
         let postSseActive = false;
+        let eventBusReadySettled = false;
+        let resolveEventBusReady!: () => void;
+        const eventBusReady = new Promise<void>((r) => {
+          resolveEventBusReady = r;
+        });
+        let eventBusReadyTimer: ReturnType<typeof setTimeout> | null = null;
+        const markEventBusReady = (): void => {
+          if (eventBusReadySettled) return;
+          eventBusReadySettled = true;
+          if (eventBusReadyTimer) {
+            clearTimeout(eventBusReadyTimer);
+            eventBusReadyTimer = null;
+          }
+          resolveEventBusReady();
+        };
+        eventBusReadyTimer = setTimeout(markEventBusReady, 2_000);
+        (eventBusReadyTimer as unknown as { unref?: () => void }).unref?.();
+        if (combinedSignal.aborted) {
+          markEventBusReady();
+        } else {
+          combinedSignal.addEventListener('abort', markEventBusReady, { once: true });
+        }
+        const eventBusStreamState: {
+          sawExplicitDelta: boolean;
+          readonly seenPartText: Map<string, string>;
+          readonly seenPartLen: Map<string, number>;
+        } = {
+          sawExplicitDelta: false,
+          seenPartText: new Map<string, string>(),
+          seenPartLen: new Map<string, number>(),
+        };
         const startEventBus = async (): Promise<void> => {
-          for (let attempt = 0; attempt < MAX_SSE_RECONNECT_ATTEMPTS && !eventStreamAbort.signal.aborted; attempt += 1) {
-            try {
-              const evResp = await fetchImpl(`${baseClean}/event`, {
-                method: 'GET',
-                redirect: 'error',
-                headers: {
-                  authorization: authHeader,
-                  accept: 'text/event-stream',
-                  'x-opencode-directory': sessionOpts.cwd,
-                  'user-agent': 'GoodVibes/4.0.0',
-                  'x-goodvibes-client': 'goodvibes',
-                },
-                signal: eventStreamAbort.signal,
-              });
-              if (evResp.ok && evResp.body && (evResp.headers.get('content-type') ?? '').includes('text/event-stream')) {
-                const streamRes = await parseOpenCodeSseStream(
-                  evResp.body,
-                  callbacks,
-                  eventStreamAbort.signal,
-                  remoteSessionId,
-                  () => postSseActive,
-                );
-                if (streamRes.text) streamedFromEventBus += streamRes.text;
-                if (streamRes.sawTerminal || eventStreamAbort.signal.aborted) {
-                  return;
-                }
-                // Premature EOF before session.idle -> reconnect up to MAX_SSE_RECONNECT_ATTEMPTS
-                continue;
+          try {
+            for (let attempt = 0; attempt < MAX_SSE_RECONNECT_ATTEMPTS && !eventStreamAbort.signal.aborted; attempt += 1) {
+              if (attempt > 0) {
+                const delayMs = Math.min(500, 50 * (2 ** (attempt - 1)));
+                await new Promise<void>((r) => {
+                  const t = setTimeout(r, delayMs);
+                  (t as unknown as { unref?: () => void }).unref?.();
+                  eventStreamAbort.signal.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true });
+                });
+                if (eventStreamAbort.signal.aborted) return;
               }
-              await evResp.body?.cancel().catch(() => {});
-              return;
-            } catch {
-              if (eventStreamAbort.signal.aborted) return;
-              // Retry transient /event drop up to MAX_SSE_RECONNECT_ATTEMPTS
+              try {
+                const evResp = await fetchImpl(`${baseClean}/event`, {
+                  method: 'GET',
+                  redirect: 'error',
+                  headers: {
+                    authorization: authHeader,
+                    accept: 'text/event-stream',
+                    'x-opencode-directory': sessionOpts.cwd,
+                    'user-agent': 'GoodVibes/4.0.0',
+                    'x-goodvibes-client': 'goodvibes',
+                  },
+                  signal: eventStreamAbort.signal,
+                });
+                if (attempt === 0) markEventBusReady();
+                if (evResp.ok && evResp.body && (evResp.headers.get('content-type') ?? '').includes('text/event-stream')) {
+                  const streamRes = await parseOpenCodeSseStream(
+                    evResp.body,
+                    callbacks,
+                    eventStreamAbort.signal,
+                    remoteSessionId,
+                    () => postSseActive,
+                    turnDoneAbort.signal,
+                    eventBusStreamState,
+                  );
+                  if (streamRes.truncated) eventBusOutputTruncated = true;
+                  if (streamRes.text) {
+                    if (streamedFromEventBus.length + streamRes.text.length <= MAX_OPENCODE_OUTPUT_BYTES) {
+                      streamedFromEventBus += streamRes.text;
+                    } else {
+                      const rem = Math.max(0, MAX_OPENCODE_OUTPUT_BYTES - streamedFromEventBus.length);
+                      if (rem > 0) streamedFromEventBus += streamRes.text.slice(0, rem);
+                      eventBusOutputTruncated = true;
+                    }
+                  }
+                  if (streamRes.sawTerminal || eventStreamAbort.signal.aborted) {
+                    return;
+                  }
+                  continue;
+                }
+                await evResp.body?.cancel().catch(() => {});
+                return;
+              } catch {
+                if (attempt === 0) markEventBusReady();
+                if (eventStreamAbort.signal.aborted) return;
+              }
             }
+          } finally {
+            markEventBusReady();
           }
         };
         const eventBusPromise = startEventBus();
 
-        const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
-        handoffPrefix = '';
-        let resp: Response;
         try {
-          resp = await fetchImpl(
-            `${baseClean}/session/${encodeURIComponent(remoteSessionId)}/message`,
-            {
-              method: 'POST',
-              redirect: 'error',
-              headers,
-              signal,
-              body: JSON.stringify({
-                parts: [{ type: 'text', text: effectivePrompt }],
-                ...(activeModel ? { model: activeModel } : {}),
-              }),
-            },
-          );
-        } catch (err) {
-          eventStreamAbort.abort();
-          await eventBusPromise.catch(() => {});
-          signal.removeEventListener('abort', onOuterAbort);
-          if (signal.aborted) return { content: streamedFromEventBus, cancelled: true };
-          throw err;
-        }
-        if (!resp.ok) {
-          eventStreamAbort.abort();
-          await eventBusPromise.catch(() => {});
-          signal.removeEventListener('abort', onOuterAbort);
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`OpenCode message failed: HTTP ${resp.status}`);
-        }
-        const contentType = resp.headers.get('content-type') ?? '';
-        if (contentType.includes('text/event-stream') && resp.body) {
-          postSseActive = true;
-          eventStreamAbort.abort();
-          await eventBusPromise.catch(() => {});
+          await eventBusReady;
+          if (combinedSignal.aborted) {
+            eventStreamAbort.abort();
+            await eventBusPromise.catch(() => {});
+            return { content: streamedFromEventBus, cancelled: true };
+          }
+          const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
+          handoffPrefix = '';
+          const appendSystem = buildConciseHarnessAppendPrompt({
+            cwd: sessionOpts.cwd,
+            ...(sessionOpts.mcpServers && sessionOpts.mcpServers.length > 0
+              ? { mcpServerIds: sessionOpts.mcpServers.map((s) => s.id) }
+              : {}),
+          });
+          let resp: Response;
           try {
+            resp = await fetchImpl(
+              `${baseClean}/session/${encodedRemoteSessionId}/message`,
+              {
+                method: 'POST',
+                redirect: 'error',
+                headers,
+                signal: combinedSignal,
+                body: JSON.stringify({
+                  parts: [{ type: 'text', text: effectivePrompt }],
+                  system: appendSystem,
+                  ...(activeModel ? { model: activeModel } : {}),
+                }),
+              },
+            );
+          } catch (err) {
+            eventStreamAbort.abort();
+            await eventBusPromise.catch(() => {});
+            if (combinedSignal.aborted) return { content: streamedFromEventBus, cancelled: true };
+            throw err;
+          }
+          if (!resp.ok) {
+            eventStreamAbort.abort();
+            await eventBusPromise.catch(() => {});
+            const errBody = await readBoundedTextStrict(resp, 8 * 1024, 'OpenCode error').catch(() => '');
+            const detail = errBody ? redactLocalText(errBody).slice(0, 300) : '';
+            const prefix = resp.status === 429 || isRateLimitOrQuotaError(detail)
+              ? 'OpenCode rate/quota limit reached: '
+              : '';
+            throw new Error(`${prefix}OpenCode message failed: HTTP ${resp.status}${detail ? ` (${detail})` : ''}`);
+          }
+          const contentType = resp.headers.get('content-type') ?? '';
+          if (contentType.includes('text/event-stream') && resp.body) {
+            postSseActive = true;
+            eventStreamAbort.abort();
+            await eventBusPromise.catch(() => {});
             let postAccum = '';
-            let emittedUpTo = 0;
             let diverged = false;
+            let prefixMatched = false;
+            let truncatedPrefixMatched = false;
             const dedupCallbacks: DriverTurnCallbacks = {
               ...callbacks,
               onDelta(chunk) {
-                postAccum += chunk;
-                if (!streamedFromEventBus || diverged) {
-                  emittedUpTo = postAccum.length;
+                if (!streamedFromEventBus || diverged || prefixMatched) {
                   callbacks.onDelta(chunk);
                   return;
                 }
-                if (streamedFromEventBus.startsWith(postAccum)) return;
-                if (postAccum.startsWith(streamedFromEventBus)) {
-                  const start = Math.max(streamedFromEventBus.length, emittedUpTo);
-                  if (postAccum.length > start) {
-                    const tail = postAccum.slice(start);
-                    emittedUpTo = postAccum.length;
-                    callbacks.onDelta(tail);
+                if (truncatedPrefixMatched) {
+                  return;
+                }
+                postAccum += chunk;
+                if (streamedFromEventBus.startsWith(postAccum)) {
+                  if (postAccum.length === streamedFromEventBus.length) {
+                    if (eventBusOutputTruncated) {
+                      truncatedPrefixMatched = true;
+                    } else {
+                      prefixMatched = true;
+                    }
+                    postAccum = '';
                   }
                   return;
                 }
+                if (postAccum.startsWith(streamedFromEventBus)) {
+                  if (eventBusOutputTruncated) {
+                    truncatedPrefixMatched = true;
+                    postAccum = '';
+                    return;
+                  }
+                  const tail = postAccum.slice(streamedFromEventBus.length);
+                  prefixMatched = true;
+                  postAccum = '';
+                  if (tail) callbacks.onDelta(tail);
+                  return;
+                }
                 diverged = true;
-                const tail = postAccum.slice(emittedUpTo);
-                emittedUpTo = postAccum.length;
+                const tail = postAccum;
+                postAccum = '';
                 if (tail) callbacks.onDelta(tail);
               },
             };
-            const postRes = await parseOpenCodeSseStream(resp.body, dedupCallbacks, signal);
+            const postRes = await parseOpenCodeSseStream(resp.body, dedupCallbacks, turnDoneAbort.signal, undefined, undefined, turnDoneAbort.signal);
             const full = postRes.text;
             completedTurns += 1;
             const content = diverged
@@ -737,55 +1028,91 @@ export class OpenCodeAgentDriver implements AgentDriver {
               : full.length >= streamedFromEventBus.length
                 ? full
                 : streamedFromEventBus;
-            return { content, cancelled: signal.aborted };
-          } finally {
-            signal.removeEventListener('abort', onOuterAbort);
+            return { content, cancelled: combinedSignal.aborted };
           }
-        }
-        let json: {
-          parts?: Array<{ type?: string; text?: string }>;
-          text?: string;
-        };
-        try {
-          json = (await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode message')) as typeof json;
-        } catch (err) {
+          let msgRec: Record<string, unknown>;
+          try {
+            const rawJson = await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode message');
+            const parsedRec = asRecord(rawJson);
+            if (!parsedRec) {
+              throw new Error('OpenCode message returned a non-object JSON response');
+            }
+            msgRec = parsedRec;
+          } catch (err) {
+            eventStreamAbort.abort();
+            await eventBusPromise.catch(() => {});
+            if (combinedSignal.aborted) return { content: streamedFromEventBus, cancelled: true };
+            throw err;
+          }
           eventStreamAbort.abort();
           await eventBusPromise.catch(() => {});
-          signal.removeEventListener('abort', onOuterAbort);
-          if (signal.aborted) return { content: streamedFromEventBus, cancelled: true };
-          throw err;
-        }
-        eventStreamAbort.abort();
-        await eventBusPromise.catch(() => {});
-        signal.removeEventListener('abort', onOuterAbort);
-        completedTurns += 1;
-        const text = json.text
-          ?? (json.parts ?? []).filter((p) => p.type === 'text' && p.text).map((p) => p.text!).join('');
-        if (text) {
-          if (!streamedFromEventBus) {
-            callbacks.onDelta(text);
-          } else if (text.startsWith(streamedFromEventBus) && text.length > streamedFromEventBus.length) {
-            callbacks.onDelta(text.slice(streamedFromEventBus.length));
+          completedTurns += 1;
+          let usage: DriverTurnUsage | undefined;
+          const infoRec = asRecord(msgRec['info']);
+          const tokensRec = asRecord(infoRec?.['tokens']);
+          const cacheRec = asRecord(tokensRec?.['cache']);
+          const costNum = typeof infoRec?.['cost'] === 'number' && Number.isFinite(infoRec['cost']) ? infoRec['cost'] : undefined;
+          if (tokensRec || costNum !== undefined) {
+            usage = {
+              inputTokens: typeof tokensRec?.['input'] === 'number' && Number.isFinite(tokensRec['input']) ? tokensRec['input'] : 0,
+              outputTokens: typeof tokensRec?.['output'] === 'number' && Number.isFinite(tokensRec['output']) ? tokensRec['output'] : 0,
+              ...(typeof cacheRec?.['read'] === 'number' && Number.isFinite(cacheRec['read']) ? { cacheReadTokens: cacheRec['read'] } : {}),
+              ...(costNum !== undefined ? { costUsd: costNum } : {}),
+            };
+            callbacks.onUsage?.(usage);
           }
+          const rawParts = Array.isArray(msgRec['parts']) ? msgRec['parts'] : [];
+          const partsText = rawParts
+            .map((p) => {
+              const pr = asRecord(p);
+              return pr && pr['type'] === 'text' && typeof pr['text'] === 'string' ? pr['text'] : '';
+            })
+            .join('');
+          const text = (typeof msgRec['text'] === 'string' && msgRec['text'].length > 0)
+            ? msgRec['text']
+            : partsText;
+          if (text) {
+            if (!streamedFromEventBus) {
+              callbacks.onDelta(text);
+            } else if (!eventBusOutputTruncated && text.startsWith(streamedFromEventBus) && text.length > streamedFromEventBus.length) {
+              callbacks.onDelta(text.slice(streamedFromEventBus.length));
+            }
+          }
+          return { content: text || streamedFromEventBus, cancelled: combinedSignal.aborted, ...(usage ? { usage } : {}) };
+        } finally {
+          markEventBusReady();
+          combinedSignal.removeEventListener('abort', markEventBusReady);
+          turnDoneAbort.abort();
+          eventStreamAbort.abort();
+          combinedSignal.removeEventListener('abort', onOuterAbort);
+          turnInFlight = false;
         }
-        return { content: text || streamedFromEventBus, cancelled: signal.aborted };
       },
       setModel: async (model: string) => {
+        if (closed) {
+          throw new Error(`OpenCode session "${sessionOpts.sessionId}" is already closed`);
+        }
         activeModel = model;
       },
       interrupt: async () => {
-        await fetchImpl(`${baseClean}/session/${encodeURIComponent(remoteSessionId)}/abort`, {
+        await fetchImpl(`${baseClean}/session/${encodedRemoteSessionId}/abort`, {
           method: 'POST',
           redirect: 'error',
           headers,
-        }).catch(() => {});
+        }).then((r) => r.body?.cancel().catch(() => {})).catch(() => {});
       },
       stop: async () => {
-        if (proc) {
-          const target = proc;
-          proc = null;
-          await stopChildGracefully(target, { graceMs: 250, forcedExitMs: 5_000 });
-        }
+        if (stopPromise) return stopPromise;
+        stopPromise = (async () => {
+          closed = true;
+          sessionAbort.abort();
+          if (proc) {
+            const target = proc;
+            proc = null;
+            await stopChildGracefully(target, { graceMs: 250, forcedExitMs: 5_000 });
+          }
+        })();
+        return stopPromise;
       },
     };
   }

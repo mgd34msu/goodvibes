@@ -1,6 +1,7 @@
 import { openSync, readSync, closeSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
+import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import {
   parseCommandASTBounded,
   type CommandNode,
@@ -48,6 +49,10 @@ export interface WalkedProgram {
   readonly cwd: string;
   /** Full reconstructed command text of this walked simple command. */
   readonly commandText: string;
+  /** True when dynamic or conditional directory changes (`cd "$D"`, `cd -`, `if ...; then cd ...; fi`) made `cwd` opaque. */
+  readonly cwdOpaque?: boolean | undefined;
+  /** Prefix environment assignments (`VAR=val`) attached directly to this command invocation. */
+  readonly assignments?: readonly string[] | undefined;
 }
 
 export interface CommandWalkVisitor {
@@ -72,10 +77,16 @@ export interface CommandWalkSummary {
   readonly tooDeep: boolean;
   readonly scriptTooLarge: boolean;
   readonly reconstructedCommands: readonly string[];
+  readonly assignments: readonly string[];
+  readonly binaryExecutables: readonly string[];
 }
 
 interface WrapperSpec {
   readonly valueFlags?: ReadonlySet<string> | undefined;
+  /** Known-safe boolean long options (`--flag`, no `=val`). Any unrecognized/abbreviated `--...` option fails closed. */
+  readonly boolLongFlags?: ReadonlySet<string> | undefined;
+  /** Known-safe long options that take an optional `=value` (`--flag` or `--flag=val`, e.g. `xargs --replace[=STR]`). */
+  readonly optionalLongFlags?: ReadonlySet<string> | undefined;
   /** Short flags whose optional argument is attached-only (e.g. GNU `xargs -i`/`-e`/`-l`, `watch -d`): remainder of token is the value, not more clustered flags. */
   readonly attachedOptionalFlags?: ReadonlySet<string> | undefined;
   readonly commandFlags?: ReadonlySet<string> | undefined;
@@ -93,7 +104,13 @@ const flags = (...names: string[]): ReadonlySet<string> => new Set(names);
 
 const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
   sudo: {
-    valueFlags: flags('-u', '--user', '-g', '--group', '-C', '--close-from', '-h', '--host', '-p', '--prompt', '-r', '--role', '-t', '--type', '-T', '--command-timeout', '-U', '--other-user'),
+    valueFlags: flags('-u', '--user', '-g', '--group', '-C', '--close-from', '-h', '--host', '-p', '--prompt', '-r', '--role', '-t', '--type', '-T', '--command-timeout', '-U', '--other-user', '-R', '--chroot'),
+    boolLongFlags: flags(
+      '--askpass', '--background', '--bell', '--edit', '--help', '--invalid-timestamp', '--kill', '--list',
+      '--login', '--non-interactive', '--remove-timestamp', '--reset-timestamp', '--set-home', '--shell',
+      '--stdin', '--validate', '--version',
+    ),
+    optionalLongFlags: flags('--preserve-env'),
     chdirFlags: flags('-D', '--chdir'),
   },
   doas: {
@@ -101,15 +118,21 @@ const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
   },
   env: {
     valueFlags: flags('-u', '--unset', '-a', '--argv0'),
+    boolLongFlags: flags('--ignore-environment', '--null', '--debug', '--list-signal-handling', '--help', '--version'),
+    optionalLongFlags: flags('--default-signal', '--ignore-signal', '--block-signal'),
     commandFlags: flags('-S', '--split-string'),
     chdirFlags: flags('-C', '--chdir'),
   },
-  nohup: {},
+  nohup: {
+    boolLongFlags: flags('--help', '--version'),
+  },
   nice: {
     valueFlags: flags('-n', '--adjustment'),
+    boolLongFlags: flags('--help', '--version'),
   },
   time: {
     valueFlags: flags('-f', '--format', '-o', '--output'),
+    boolLongFlags: flags('--portability', '--verbose', '--append', '--quiet', '--help', '--version'),
     sameShell: true,
   },
   command: {
@@ -123,65 +146,181 @@ const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
   exec: {
     valueFlags: flags('-a'),
   },
-  setsid: {},
+  setsid: {
+    boolLongFlags: flags('--ctty', '--fork', '--wait', '--help', '--version'),
+  },
+  chronic: {},
+  unbuffer: {},
+  caffeinate: {
+    valueFlags: flags('-w', '-t'),
+  },
   timeout: {
     valueFlags: flags('-k', '--kill-after', '-s', '--signal'),
+    boolLongFlags: flags('--preserve-status', '--foreground', '--verbose', '--help', '--version'),
     positionals: 1,
   },
   flock: {
-    valueFlags: flags('-w', '--wait', '--timeout', '-E', '--conflict-exit-code'),
-    commandFlags: flags('-c'),
+    valueFlags: flags('-w', '--wait', '--timeout', '-E', '--conflict-exit-code', '--start', '--length'),
+    boolLongFlags: flags('--shared', '--exclusive', '--unlock', '--nonblock', '--nb', '--no-fork', '--close', '--verbose', '--help', '--version'),
+    commandFlags: flags('-c', '--command'),
     positionals: 1,
   },
   watch: {
-    valueFlags: flags('-n', '--interval'),
+    valueFlags: flags('-n', '--interval', '-q', '--equexit', '-s', '--shotsdir'),
+    boolLongFlags: flags('--beep', '--color', '--errexit', '--chgexit', '--exec', '--precise', '--no-title', '--no-wrap', '--no-rerun', '--help', '--version'),
+    optionalLongFlags: flags('--differences'),
     attachedOptionalFlags: flags('-d'),
   },
   'systemd-run': {
-    valueFlags: flags('-p', '--property', '-u', '--unit', '-E', '--setenv', '--uid', '--gid', '--slice', '--description'),
+    valueFlags: flags(
+      '-p', '--property', '-u', '--unit', '-E', '--setenv', '--uid', '--gid', '--slice', '--description',
+      '-H', '--host', '-M', '--machine', '-C', '--capsule', '--expand-environment', '--service-type',
+      '--nice', '--root-directory', '--output', '--json', '--job-mode', '--background',
+      '--path-property', '--socket-property', '--timer-property',
+      '--on-active', '--on-boot', '--on-startup', '--on-unit-active', '--on-unit-inactive', '--on-calendar',
+    ),
+    boolLongFlags: flags(
+      '--user', '--system', '--scope', '--service', '--remain-after-exit', '--send-sighup', '--quiet',
+      '--no-block', '--wait', '--pipe', '--pty', '--shell', '--collect', '--same-dir', '--slice-inherit',
+      '--no-ask-password', '--help', '--version',
+    ),
     chdirFlags: flags('--working-directory'),
   },
   script: {
+    valueFlags: flags('-T', '--log-timing', '-I', '--log-in', '-O', '--log-out', '-B', '--log-io', '-E', '--echo', '-m', '--logging-format', '-o', '--output-limit'),
+    boolLongFlags: flags('--append', '--return', '--flush', '--force', '--quiet', '--help', '--version'),
+    optionalLongFlags: flags('--timing'),
+    attachedOptionalFlags: flags('-t'),
     commandFlags: flags('-c', '--command'),
     runsRest: false,
   },
   xargs: {
-    valueFlags: flags('-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '-L', '-n', '--max-args', '-P', '--max-procs', '-s', '--max-chars'),
+    valueFlags: flags('-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '-L', '-n', '--max-args', '-P', '--max-procs', '-s', '--max-chars', '--process-slot-var'),
+    boolLongFlags: flags('--null', '--no-run-if-empty', '--interactive', '--verbose', '--exit', '--open-tty', '--show-limits', '--help', '--version'),
+    optionalLongFlags: flags('--replace', '--eof', '--max-lines'),
     attachedOptionalFlags: flags('-i', '-e', '-l'),
   },
   taskset: {
-    valueFlags: flags('-c', '--cpu-list'),
+    boolLongFlags: flags('--pid', '--cpu-list', '--all-tasks', '--help', '--version'),
+    positionals: 1,
     positionalPattern: /^(?:0x)?[0-9a-fA-F]+$/,
   },
   chrt: {
+    valueFlags: flags('-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline'),
+    boolLongFlags: flags('--batch', '--deadline', '--fifo', '--idle', '--other', '--rr', '--reset-on-fork', '--all-tasks', '--pid', '--verbose', '--max', '--help', '--version'),
+    positionals: 1,
     positionalPattern: /^\d+$/,
   },
   ionice: {
-    valueFlags: flags('-c', '--class', '-n', '--classdata', '-p', '--pid'),
+    valueFlags: flags('-c', '--class', '-n', '--classdata', '-p', '--pid', '-P', '--pgid', '-u', '--uid'),
+    boolLongFlags: flags('--ignore', '--help', '--version'),
   },
   stdbuf: {
     valueFlags: flags('-i', '--input', '-o', '--output', '-e', '--error'),
+    boolLongFlags: flags('--help', '--version'),
   },
   strace: {
-    valueFlags: flags('-e', '-o', '-p', '-s', '-u', '-P', '-E'),
+    valueFlags: flags(
+      '-e', '-o', '-p', '-s', '-u', '-P', '-E', '--env',
+      '-a', '-b', '-I', '-O', '-S', '-U', '-X',
+      '--argv0', '--columns', '--detach-on', '--interruptible', '--overhead', '--output', '--pid',
+      '--sort-by', '--string-limit', '--summary-columns', '--trace', '--trace-path', '--user',
+      '--signal', '--status', '--decode-pids', '--syscall-limit',
+      '--const-print-style', '--summary-sort-by', '--summary-syscall-overhead', '--trace-fds',
+      '--read', '--write', '--fault', '--inject', '--raw', '--abbrev', '--silence', '--quiet', '--verbose', '--kvm',
+    ),
+    boolLongFlags: flags(
+      '--follow-forks', '--output-separately', '--instruction-pointer', '--syscall-number',
+      '--relative-timestamps', '--syscall-times', '--summary-only', '--summary', '--no-abbrev',
+      '--successful-only', '--failed-only', '--seccomp-bpf', '--debug', '--help', '--version',
+    ),
+    optionalLongFlags: flags(
+      '--timestamps', '--decode-fds', '--absolute-timestamps', '--always-show-pid',
+      '--daemonize', '--stack-traces', '--strings-in-hex',
+    ),
   },
   ltrace: {
-    valueFlags: flags('-e', '-o', '-p', '-s', '-u', '-l'),
+    valueFlags: flags(
+      '-e', '-o', '-p', '-s', '-u', '-l',
+      '-a', '-A', '-D', '--debug', '-F', '-n', '--indent', '-w', '--where', '-x',
+      '--config', '--align', '--library', '--output',
+    ),
+    boolLongFlags: flags('--demangle', '--follow', '--count', '--syscalls', '--no-signals', '--help', '--version'),
   },
   su: {
-    valueFlags: flags('-s', '--shell', '-g', '--group', '-G', '--supp-group'),
-    commandFlags: flags('-c', '--command'),
+    valueFlags: flags('-s', '--shell', '-g', '--group', '-G', '--supp-group', '-w', '--whitelist-environment'),
+    boolLongFlags: flags('--login', '--fast', '--preserve-environment', '--pty', '--help', '--version'),
+    commandFlags: flags('-c', '--command', '--session-command'),
     runsRest: false,
   },
   runuser: {
-    valueFlags: flags('-u', '--user', '-g', '--group', '-s', '--shell'),
-    commandFlags: flags('-c', '--command'),
+    valueFlags: flags('-u', '--user', '-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment'),
+    boolLongFlags: flags('--login', '--fast', '--preserve-environment', '--pty', '--help', '--version'),
+    commandFlags: flags('-c', '--command', '--session-command'),
     runsRest: false,
   },
 };
 
+/**
+ * Returns the canonical value-taking option flags (`valueFlags` + `chdirFlags`) for a known
+ * command wrapper so downstream analyzers (`product-reach.ts`, etc.) share a single source of truth.
+ */
+export function getWrapperValueFlags(wrapper: string): ReadonlySet<string> {
+  const spec = WRAPPER_SPECS[wrapper];
+  if (!spec) return new Set();
+  const out = new Set<string>();
+  if (spec.valueFlags) {
+    for (const f of spec.valueFlags) out.add(f);
+  }
+  if (spec.chdirFlags) {
+    for (const f of spec.chdirFlags) out.add(f);
+  }
+  return out;
+}
+
+/**
+ * Returns the canonical known-safe boolean long options for a known command wrapper.
+ */
+export function getWrapperBoolLongFlags(wrapper: string): ReadonlySet<string> {
+  return WRAPPER_SPECS[wrapper]?.boolLongFlags ?? new Set();
+}
+
+/**
+ * Returns the canonical known-safe optional-value long options (`--flag` or `--flag=val`) for a known command wrapper.
+ */
+export function getWrapperOptionalLongFlags(wrapper: string): ReadonlySet<string> {
+  return WRAPPER_SPECS[wrapper]?.optionalLongFlags ?? new Set();
+}
+
+const SYSTEMD_OPAQUE_TARGET_FLAGS = flags('--root-directory', '-H', '--host', '-M', '--machine', '-C', '--capsule');
+
 const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'mksh', 'fish']);
 const SHELL_VALUE_FLAGS = flags('-o', '+o', '-O', '+O', '--rcfile', '--init-file');
+const BUN_VALUE_FLAGS = flags(
+  '--cwd', '--env-file', '--config', '-F', '--filter', '--shell', '--port',
+  '--conditions', '--define', '-d', '--loader', '-l', '--tsconfig-override',
+  '--title', '--import-map', '--lock', '--ext', '--cert', '--location', '--seed',
+  '--log-level', '--main-fields', '--extension-order', '--jsx-factory',
+  '--jsx-fragment', '--jsx-import-source', '--jsx-runtime', '--console-depth',
+  '--drop', '--feature', '--install', '--unhandled-rejections',
+  '--dns-result-order', '--max-http-header-size', '--cpu-prof-interval',
+  '--cpu-prof-name', '--cpu-prof-dir', '--heap-prof-name', '--heap-prof-dir',
+  '--cron-title', '--cron-period', '--v8-flags', '--node-modules-dir',
+  '--ca-file', '--tls-cipher-list',
+);
+const BUNX_BOOL_FLAGS = flags(
+  '--bun', '-b', '--yes', '-y', '--no-install', '--silent',
+  '--prefer-offline', '--prefer-latest', '-h', '--help', '-v', '-V', '--version',
+);
+const BUNX_SHORT_BOOL_CHARS = new Set(['b', 'y', 'h', 'v', 'V']);
+const NPX_BOOL_FLAGS = flags(
+  '-y', '--yes', '-q', '--quiet', '--no-install', '--no',
+  '--prefer-online', '--prefer-offline', '--offline', '--ignore-existing',
+  '-h', '--help', '-v', '-V', '--version',
+);
+const NPX_SHORT_BOOL_CHARS = new Set(['y', 'q', 'h', 'v', 'V']);
+const NPX_VALUE_FLAGS = flags('--cache', '--userconfig', '--prefix', '--workspace', '-w', '--shell', '--node-arg', '-n');
+const BUSYBOX_QUERY_FLAGS = flags('--help', '-h', '--version', '-v', '-V', '--list', '--list-full', '--list-modules');
 
 const PARALLEL_SHORT_VALUE_FLAGS = ['-a', '-C', '-d', '-E', '-I', '-j', '-J', '-P', '-s', '-S'] as const;
 const PARALLEL_BOOLEAN_SHORT_CHARS = new Set(['0', 'k', 'q', 'r', 't', 'u', 'v']);
@@ -393,11 +532,28 @@ function detectScriptLanguage(filePath: string, content: string): 'shell' | stri
     if (/\b(?:node|bun|deno)\b/.test(shebang)) return 'javascript';
     if (/\bperl\b/.test(shebang)) return 'perl';
     if (/\bruby\b/.test(shebang)) return 'ruby';
+    if (/\bphp\d*(?:\.\d+)?\b/.test(shebang)) return 'php';
+    if (/\blua(?:jit)?\b/.test(shebang)) return 'lua';
   }
   const lower = filePath.toLowerCase();
   if (lower.endsWith('.sh') || lower.endsWith('.bash') || lower.endsWith('.zsh')) return 'shell';
   if (lower.endsWith('.py')) return 'python';
-  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.ts')) return 'javascript';
+  if (
+    lower.endsWith('.js')
+    || lower.endsWith('.mjs')
+    || lower.endsWith('.cjs')
+    || lower.endsWith('.jsx')
+    || lower.endsWith('.ts')
+    || lower.endsWith('.mts')
+    || lower.endsWith('.cts')
+    || lower.endsWith('.tsx')
+  ) {
+    return 'javascript';
+  }
+  if (lower.endsWith('.rb')) return 'ruby';
+  if (lower.endsWith('.pl') || lower.endsWith('.pm')) return 'perl';
+  if (lower.endsWith('.php')) return 'php';
+  if (lower.endsWith('.lua')) return 'lua';
   return 'shell';
 }
 
@@ -419,6 +575,8 @@ export function walkShellCommand(
   const programs: WalkedProgram[] = [];
   const unreadReasons: string[] = [];
   const reconstructedCommands: string[] = [];
+  const allAssignments: string[] = [];
+  const binaryExecutables: string[] = [];
   const visitedScripts = new Set<string>();
   const activeScripts = new Set<string>();
   let totalScriptReads = 0;
@@ -439,6 +597,11 @@ export function walkShellCommand(
     readonly opaque: boolean;
   }
 
+  interface StoredFunction {
+    readonly body: readonly ShellNode[];
+    readonly redirects: readonly ShellRedirect[];
+  }
+
   interface WalkState {
     cwd: string;
     cwdOpaque: boolean;
@@ -457,7 +620,7 @@ export function walkShellCommand(
     cwdFnMutations: number;
     /** Monotonic per-function mutation counter (defeats net-zero create+unset on arbitrary functions `f`). */
     fnMutationSeq: Map<string, number>;
-    functions: Map<string, readonly ShellNode[]>;
+    functions: Map<string, StoredFunction>;
     /** Functions defined/modified inside conditional branches; calling any marks `cwd` & `cwdBuiltins` opaque. */
     opaqueFunctions: Set<string>;
     /** Functions mutated on the RHS of `&&` (possibly nested inside `{ ... }` / `g()` / `eval` / `source`); flushed into `opaqueFunctions` at `;`/`\n`/`||`. */
@@ -471,6 +634,12 @@ export function walkShellCommand(
     pathMutated: boolean;
     /** Startup script paths set via `BASH_ENV` or `ENV` (append-only so `ENV=` never clobbers `BASH_ENV`). */
     bashEnvWords: ShellWord[];
+    /** Variables declared with the integer attribute (`declare -i` / `typeset -i` / `local -i`) whose assignment RHS is arithmetic-evaluated. */
+    integers: Set<string>;
+    /** Canonical/lexical paths written earlier in this command so `inspectScriptFile` never trusts stale disk content. */
+    writtenPaths: Set<string>;
+    /** True when an earlier command/redirect wrote to a dynamic, globbed, archive-extracted, or unresolvable path. */
+    opaqueWrite: boolean;
   }
 
   const cloneWalkState = (state: WalkState): WalkState => ({
@@ -493,6 +662,9 @@ export function walkShellCommand(
     lastpipeEnabled: state.lastpipeEnabled,
     pathMutated: state.pathMutated,
     bashEnvWords: [...state.bashEnvWords],
+    integers: new Set(state.integers),
+    writtenPaths: new Set(state.writtenPaths),
+    opaqueWrite: state.opaqueWrite,
   });
 
   /**
@@ -520,7 +692,15 @@ export function walkShellCommand(
     lastpipeEnabled: false,
     pathMutated: state.pathMutated,
     bashEnvWords: [...state.bashEnvWords],
+    integers: new Set(),
+    writtenPaths: new Set(state.writtenPaths),
+    opaqueWrite: state.opaqueWrite,
   });
+
+  const mergeFilesystemWrites = (parent: WalkState, child: WalkState): void => {
+    if (child.opaqueWrite) parent.opaqueWrite = true;
+    for (const wp of child.writtenPaths) parent.writtenPaths.add(wp);
+  };
 
   const markOpaqueControlFlow = (state: WalkState): void => {
     state.cwdOpaque = true;
@@ -614,6 +794,8 @@ export function walkShellCommand(
       const cur = parent.fnMutationSeq.get(fnName) ?? 0;
       if (seq > cur) parent.fnMutationSeq.set(fnName, seq);
     }
+    for (const iv of branch.integers) parent.integers.add(iv);
+    mergeFilesystemWrites(parent, branch);
   };
 
   const didStateChange = (before: WalkState, after: WalkState): boolean =>
@@ -640,10 +822,32 @@ export function walkShellCommand(
     return /^[A-Za-z_][A-Za-z0-9_]*$/.test(base) ? base : '';
   };
 
+  /** Find the index of the assignment `=` outside any balanced `[...]` array subscript. */
+  const findAssignmentEquals = (token: string): number => {
+    let bDepth = 0;
+    for (let i = 0; i < token.length; i += 1) {
+      const ch = token[i]!;
+      if (ch === '[') bDepth += 1;
+      else if (ch === ']') {
+        if (bDepth > 0) bDepth -= 1;
+      } else if (ch === '=' && bDepth === 0) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  const hasDynamicArithmeticAssignment = (expr: string): boolean =>
+    (expr.includes('$') || expr.includes('`'))
+    && /(?:\+\+|--|(?<![=!<>])(?:[+\-*/%&|^]|<<|>>)?=(?!=))/.test(expr);
+
   const recordArithmeticAssignments = (text: string, targetState: WalkState): void => {
     const isIdentStart = (ch: string): boolean => /[A-Za-z_]/.test(ch);
     const isIdentCont = (ch: string): boolean => /[A-Za-z0-9_]/.test(ch);
     const recordVar = (v: string): void => {
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) {
+        allAssignments.push(`${v}=`);
+      }
       if (v === 'CDPATH') {
         targetState.cdpathSet = true;
         targetState.mutations += 1;
@@ -739,16 +943,333 @@ export function walkShellCommand(
         for (const r of node.redirects) wordsOut.push(r.target);
         return;
       case 'compound':
+        if (node.headerWords) {
+          for (const w of node.headerWords) wordsOut.push(w);
+        }
         for (const b of node.body) collectAllNodeWords(b, wordsOut, assignsOut);
         for (const r of node.redirects) wordsOut.push(r.target);
         return;
     }
   };
 
+  const scanArraySubscripts = (token: string, rawToken: string | undefined, targetState: WalkState): void => {
+    const scanText = (text: string, recordArith: boolean): void => {
+      let pos = text.indexOf('[');
+      while (pos >= 0) {
+        let bDepth = 0;
+        let end = -1;
+        for (let idx = pos; idx < text.length; idx += 1) {
+          if (text[idx] === '[') bDepth += 1;
+          else if (text[idx] === ']') {
+            bDepth -= 1;
+            if (bDepth === 0) {
+              end = idx;
+              break;
+            }
+          }
+        }
+        const inner = end >= 0 ? text.slice(pos + 1, end) : text.slice(pos + 1);
+        if (end < 0) {
+          markDynamicVarMutation(targetState);
+          noteUnread(`Unclosed array subscript in "${text}"`);
+        }
+        if (recordArith) {
+          recordArithmeticAssignments(inner, targetState);
+        }
+        if (inner.includes('$') || inner.includes('`')) {
+          markDynamicVarMutation(targetState);
+          noteUnread(`Dynamic array subscript in "${text}"`);
+        }
+        if (end < 0) break;
+        pos = text.indexOf('[', end + 1);
+      }
+    };
+    if (token.includes('[')) {
+      scanText(token, true);
+    }
+    if (rawToken && rawToken !== token && rawToken.includes('[')) {
+      scanText(rawToken, false);
+    }
+  };
+
+  const recordWriteWord = (word: ShellWord | undefined, targetState: WalkState): void => {
+    if (!word) {
+      targetState.opaqueWrite = true;
+      return;
+    }
+    if (word.built || /[*?[{]/.test(word.value) || /[*?[{]/.test(word.raw)) {
+      targetState.opaqueWrite = true;
+      return;
+    }
+    if (
+      word.value === '/dev/null'
+      || word.value === '/dev/stdout'
+      || word.value === '/dev/stderr'
+      || word.value === '/dev/tty'
+    ) {
+      return;
+    }
+    const classified = classifyShellPath(word, homeDir);
+    if (classified.kind === 'opaque-tilde') {
+      targetState.opaqueWrite = true;
+      return;
+    }
+    if (classified.kind === 'home' && targetState.homeMutated) {
+      targetState.opaqueWrite = true;
+      return;
+    }
+    if (classified.kind === 'relative' && targetState.cwdOpaque) {
+      targetState.opaqueWrite = true;
+      return;
+    }
+    const resolved =
+      classified.kind === 'home' || classified.kind === 'absolute'
+        ? classified.resolved
+        : resolve(targetState.cwd, classified.value);
+    targetState.writtenPaths.add(resolved);
+    try {
+      targetState.writtenPaths.add(resolvePathThroughSymlinks(resolved));
+    } catch {
+      // keep lexical path when target or parent cannot be resolved
+    }
+  };
+
+  const recordWritePathString = (rawPath: string, targetState: WalkState): void => {
+    recordWriteWord({ raw: rawPath, value: rawPath, built: false, substitutions: [] }, targetState);
+  };
+
+  const recordWriteRedirects = (redirects: readonly ShellRedirect[], targetState: WalkState): void => {
+    for (const r of redirects) {
+      const op = r.operator.replace(/^\d+/, '');
+      const isFileWrite =
+        op === '>' || op === '>>' || op === '>|' || op === '&>' || op === '&>>' || op === '<>'
+        || (op === '>&' && !/^\d/.test(r.operator) && !/^(?:\d+-?|-)$/.test(r.target.value));
+      if (isFileWrite) {
+        recordWriteWord(r.target, targetState);
+      }
+    }
+  };
+
+  const recordFileWritingProgram = (prog: string, rest: readonly ShellWord[], targetState: WalkState): void => {
+    if (prog === 'tee') {
+      let afterDash = false;
+      for (const w of rest) {
+        if (!afterDash && w.value === '--') { afterDash = true; continue; }
+        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+          if (w.built) targetState.opaqueWrite = true;
+          continue;
+        }
+        if (w.value === '-') continue;
+        recordWriteWord(w, targetState);
+      }
+      return;
+    }
+    if (prog === 'dd') {
+      for (const w of rest) {
+        if (w.built) {
+          targetState.opaqueWrite = true;
+          continue;
+        }
+        if (w.value.startsWith('of=')) {
+          const rawEq = w.raw.indexOf('=');
+          recordWriteWord(
+            {
+              raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(3),
+              value: w.value.slice(3),
+              built: w.built,
+              substitutions: w.substitutions,
+            },
+            targetState,
+          );
+        }
+      }
+      return;
+    }
+    if (prog === 'cp' || prog === 'mv' || prog === 'install') {
+      const CP_VALUE_FLAGS = new Set(['-t', '--target-directory', '-S', '--suffix', '-Z', '-m', '-o', '-g', '-b']);
+      let afterDash = false;
+      let targetDirWord: ShellWord | undefined;
+      const positionals: ShellWord[] = [];
+      for (let idx = 0; idx < rest.length; idx += 1) {
+        const w = rest[idx]!;
+        if (!afterDash && w.value === '--') { afterDash = true; continue; }
+        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+          if (w.built) {
+            targetState.opaqueWrite = true;
+            continue;
+          }
+          if (w.value === '-t' || w.value === '--target-directory') {
+            targetDirWord = rest[idx + 1];
+            if (targetDirWord) idx += 1;
+            else targetState.opaqueWrite = true;
+            continue;
+          }
+          if (w.value.startsWith('--target-directory=')) {
+            const rawEq = w.raw.indexOf('=');
+            targetDirWord = {
+              raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice('--target-directory='.length),
+              value: w.value.slice('--target-directory='.length),
+              built: w.built,
+              substitutions: w.substitutions,
+            };
+            continue;
+          }
+          if (!w.value.startsWith('--') && w.value.startsWith('-t') && w.value.length > 2) {
+            targetDirWord = {
+              raw: w.raw.slice(2),
+              value: w.value.slice(2),
+              built: w.built,
+              substitutions: w.substitutions,
+            };
+            continue;
+          }
+          if (CP_VALUE_FLAGS.has(w.value)) {
+            if (idx + 1 < rest.length) idx += 1;
+          }
+          continue;
+        }
+        positionals.push(w);
+      }
+      if (targetDirWord) {
+        if (targetDirWord.built || targetState.cwdOpaque) {
+          targetState.opaqueWrite = true;
+          return;
+        }
+        const classifiedDir = classifyShellPath(targetDirWord, homeDir);
+        if (classifiedDir.kind === 'opaque-tilde' || (classifiedDir.kind === 'home' && targetState.homeMutated)) {
+          targetState.opaqueWrite = true;
+          return;
+        }
+        const resolvedDir =
+          classifiedDir.kind === 'home' || classifiedDir.kind === 'absolute'
+            ? classifiedDir.resolved
+            : resolve(targetState.cwd, classifiedDir.value);
+        for (const src of positionals) {
+          if (src.built || /[*?[{]/.test(src.value)) {
+            targetState.opaqueWrite = true;
+          } else {
+            recordWritePathString(join(resolvedDir, basename(src.value)), targetState);
+          }
+        }
+      } else if (positionals.length >= 2) {
+        const dest = positionals[positionals.length - 1]!;
+        recordWriteWord(dest, targetState);
+        if (!dest.built && !targetState.cwdOpaque) {
+          const classifiedDest = classifyShellPath(dest, homeDir);
+          if (classifiedDest.kind !== 'opaque-tilde' && !(classifiedDest.kind === 'home' && targetState.homeMutated)) {
+            const resolvedDest =
+              classifiedDest.kind === 'home' || classifiedDest.kind === 'absolute'
+                ? classifiedDest.resolved
+                : resolve(targetState.cwd, classifiedDest.value);
+            let destIsDir = dest.value.endsWith('/') || dest.value === '.' || dest.value === '..' || positionals.length > 2;
+            if (!destIsDir) {
+              try {
+                destIsDir = statSync(resolvedDest).isDirectory();
+              } catch {
+                // ignore
+              }
+            }
+            if (destIsDir) {
+              for (const src of positionals.slice(0, -1)) {
+                if (src.built || /[*?[{]/.test(src.value)) {
+                  targetState.opaqueWrite = true;
+                } else {
+                  recordWritePathString(join(resolvedDest, basename(src.value)), targetState);
+                }
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (prog === 'sed') {
+      let isInPlace = false;
+      let sawScriptOpt = false;
+      let afterDash = false;
+      const positionals: ShellWord[] = [];
+      for (let idx = 0; idx < rest.length; idx += 1) {
+        const w = rest[idx]!;
+        if (!afterDash && w.value === '--') { afterDash = true; continue; }
+        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+          if (w.built) {
+            targetState.opaqueWrite = true;
+            continue;
+          }
+          if (w.value === '--in-place' || w.value.startsWith('--in-place=')) {
+            isInPlace = true;
+            continue;
+          }
+          if (w.value === '--expression' || w.value === '--file') {
+            sawScriptOpt = true;
+            if (w.value === '--file') targetState.opaqueWrite = true;
+            if (idx + 1 < rest.length) idx += 1;
+            continue;
+          }
+          if (w.value.startsWith('--expression=') || w.value.startsWith('--file=')) {
+            sawScriptOpt = true;
+            if (w.value.startsWith('--file=')) targetState.opaqueWrite = true;
+            continue;
+          }
+          if (!w.value.startsWith('--')) {
+            for (let j = 1; j < w.value.length; j += 1) {
+              const ch = w.value[j]!;
+              if (ch === 'i') {
+                isInPlace = true;
+                break;
+              }
+              if (ch === 'e' || ch === 'f') {
+                sawScriptOpt = true;
+                if (ch === 'f') targetState.opaqueWrite = true;
+                if (j === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+                break;
+              }
+            }
+          }
+          continue;
+        }
+        positionals.push(w);
+      }
+      if (isInPlace) {
+        const fileOperands = sawScriptOpt ? positionals : positionals.slice(1);
+        for (const f of fileOperands) {
+          recordWriteWord(f, targetState);
+        }
+      }
+      return;
+    }
+    if (prog === 'tar' || prog === 'gtar' || prog === 'bsdtar') {
+      const first = rest[0];
+      if (
+        rest.some((w) => w.built)
+        || (first && !first.value.startsWith('-') && first.value.includes('x'))
+        || rest.some((w) => w.value === '--extract' || w.value === '--get' || (w.value.startsWith('-') && !w.value.startsWith('--') && w.value.includes('x')))
+      ) {
+        targetState.opaqueWrite = true;
+      }
+      return;
+    }
+    if (prog === 'unzip') {
+      const isReadOnlyUnzip = rest.some((w) => !w.built && (w.value === '-l' || w.value === '-t' || w.value === '-v' || w.value === '-p' || w.value === '-Z'));
+      if (!isReadOnlyUnzip) {
+        targetState.opaqueWrite = true;
+      }
+      return;
+    }
+    if (prog === 'patch') {
+      const isDryRun = rest.some((w) => !w.built && (w.value === '--dry-run' || w.value === '-C'));
+      if (!isDryRun) {
+        targetState.opaqueWrite = true;
+      }
+    }
+  };
+
   const applyEnvAssignments = (assignments: readonly ShellWord[], targetState: WalkState): void => {
     for (const a of assignments) {
-      const eq = a.value.indexOf('=');
+      const eq = findAssignmentEquals(a.value);
+      const rawEq = findAssignmentEquals(a.raw);
       if (eq <= 0) {
+        scanArraySubscripts(a.value, a.raw, targetState);
         // Dynamic `export "$X"` / `declare "$X"` could assign `CDPATH`, `HOME`, `DIRSTACK`, `PATH`, or `BASH_ENV`.
         if (a.built) {
           markDynamicVarMutation(targetState);
@@ -757,12 +1278,22 @@ export function walkShellCommand(
       }
       // Support `VAR=val`, `VAR+=val`, and array-element `VAR[idx]=val` / `VAR[idx]+=val`.
       const rawName = a.value.slice(0, eq).replace(/\+$/, '');
+      const rawLhs = rawEq >= 0 ? a.raw.slice(0, rawEq).replace(/\+$/, '') : a.raw;
+      scanArraySubscripts(rawName, rawLhs, targetState);
       const name = stripArraySubscript(rawName);
       const val = a.value.slice(eq + 1);
       // Dynamic LHS (`export "$V=$ws"`, `export "$V=1"`) cannot be statically identified -> mark conservatively.
       if (a.built && !name) {
         markDynamicVarMutation(targetState);
         continue;
+      }
+      if (name && targetState.integers.has(name)) {
+        recordArithmeticAssignments(val, targetState);
+        const rawRhs = rawEq >= 0 ? a.raw.slice(rawEq + 1) : '';
+        if (a.built && (rawEq < 0 || rawRhs.includes('$') || rawRhs.includes('`') || a.substitutions.length > 0)) {
+          markDynamicVarMutation(targetState);
+          noteUnread(`Dynamic arithmetic assignment to integer variable "${name}"`);
+        }
       }
       if (name === 'CDPATH') {
         targetState.cdpathSet = val.length > 0 || a.built || a.value.slice(0, eq).endsWith('+');
@@ -778,7 +1309,6 @@ export function walkShellCommand(
         targetState.mutations += 1;
       } else if (name === 'BASH_ENV' || name === 'ENV') {
         if (val.length > 0 || a.built) {
-          const rawEq = a.raw.indexOf('=');
           targetState.bashEnvWords.push({
             raw: rawEq >= 0 ? a.raw.slice(rawEq + 1) : val,
             value: val,
@@ -909,6 +1439,27 @@ export function walkShellCommand(
     }
   };
 
+  const emitRedirectOnlyProgram = (redirects: readonly ShellRedirect[], state: WalkState): void => {
+    if (redirects.length === 0) return;
+    const colonWord: ShellWord = { raw: ':', value: ':', built: false, substitutions: [] };
+    const redirText = redirects.map((r) => `${r.operator} ${r.target.value}`).join(' ');
+    const commandText = `: ${redirText}`;
+    const walkedProg: WalkedProgram = {
+      program: ':',
+      rawProgram: ':',
+      programBuilt: false,
+      args: [],
+      words: [colonWord],
+      redirects,
+      cwd: state.cwd,
+      commandText,
+      ...(state.cwdOpaque ? { cwdOpaque: true } : {}),
+    };
+    programs.push(walkedProg);
+    reconstructedCommands.push(commandText);
+    visitor?.onProgram?.(walkedProg);
+  };
+
   const walkNode = (node: ShellNode, state: WalkState, depth: number, pipedStdin = false): void => {
     if (depth > maxDepth) {
       noteTooDeep(`Shell AST walk depth exceeded ${maxDepth}`);
@@ -933,6 +1484,7 @@ export function walkShellCommand(
             // Background lists execute asynchronously in a subshell (still inherit piped/redirected stdin if any).
             const bgState = cloneWalkState(state);
             walkAndOrChain(chain, bgState, depth, pipedStdin);
+            mergeFilesystemWrites(state, bgState);
             continue;
           }
           const before = cloneWalkState(state);
@@ -978,6 +1530,9 @@ export function walkShellCommand(
             ? cloneWalkState(state)
             : state;
           walkNode(sub, pipeState, depth, idx > 0 || pipedStdin);
+          if (node.commands.length > 1) {
+            mergeFilesystemWrites(state, pipeState);
+          }
           if (node.commands.length > 1 && idx === node.commands.length - 1 && state.lastpipeEnabled) {
             if (pipeState.exitedEarly) state.exitedEarly = true;
             mergeConservativeBranchFlags(state, pipeState);
@@ -991,6 +1546,8 @@ export function walkShellCommand(
       }
       case 'subshell': {
         inspectRedirectsForSubstitutions(node.redirects, state, depth);
+        recordWriteRedirects(node.redirects, state);
+        emitRedirectOnlyProgram(node.redirects, state);
         // Bash arithmetic evaluation `(( cd = 1 ))`, `(( ++cd ))`, `(( (cd = 1) ))`, `(( cd = 1 | 2 ))`
         // parses as nested `subshell` (`( ( ... ) )`), yet mutates variables in the CURRENT shell!
         if (node.body.kind === 'subshell') {
@@ -1003,14 +1560,21 @@ export function walkShellCommand(
           recordArithmeticAssignments(arithWords.map((w) => w.value).join(' '), state);
           if (arithWords.some((w) => w.built)) {
             markDynamicVarMutation(state);
+            const arithRaw = [...arithAssigns, ...arithWords].map((w) => w.raw).join(' ');
+            if (hasDynamicArithmeticAssignment(arithRaw)) {
+              noteUnread(`Dynamic arithmetic assignment "${arithRaw}"`);
+            }
           }
         }
         const subState = cloneWalkState(state);
         walkNode(node.body, subState, depth + 1, pipedStdin || hasInputRedirect(node.redirects));
+        mergeFilesystemWrites(state, subState);
         return;
       }
       case 'brace-group': {
         inspectRedirectsForSubstitutions(node.redirects, state, depth);
+        recordWriteRedirects(node.redirects, state);
+        emitRedirectOnlyProgram(node.redirects, state);
         walkNode(node.body, state, depth + 1, pipedStdin || hasInputRedirect(node.redirects));
         return;
       }
@@ -1020,18 +1584,24 @@ export function walkShellCommand(
         if (node.headerWords && node.headerWords.length > 0) {
           inspectWordsForSubstitutions(node.headerWords, state, depth);
           // For C-style `for (( i=0, CDPATH=1; ... ))`, scan arithmetic assignments across header clauses;
-          // for `for <var> in ...`, record `CDPATH` / `HOME` mutations.
-          if (node.keyword === 'for') {
+          // for `for`/`select <var> in ...`, record variable assignments & `CDPATH`/`HOME`/`PATH` mutations.
+          if (node.keyword === 'for' || node.keyword === 'select') {
             if (node.arithmeticHeader) {
               recordArithmeticAssignments(node.headerWords.map((w) => w.value).join(' '), state);
               if (node.headerWords.some((w) => w.built)) {
                 markDynamicVarMutation(state);
+                const headerRaw = node.headerWords.map((w) => w.raw).join(' ');
+                if (hasDynamicArithmeticAssignment(headerRaw)) {
+                  noteUnread(`Dynamic arithmetic assignment in for-loop header "${headerRaw}"`);
+                }
               }
             } else {
               const loopVar = node.headerWords[0]!;
               if (loopVar.built) {
                 markDynamicVarMutation(state);
+                noteUnread(`Dynamic variable assignment target "${loopVar.value}"`);
               } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(loopVar.value)) {
+                allAssignments.push(`${loopVar.value}=`);
                 if (loopVar.value === 'CDPATH') {
                   state.cdpathSet = true;
                   state.mutations += 1;
@@ -1049,6 +1619,25 @@ export function walkShellCommand(
             }
           }
         }
+        if (node.keyword === '[[') {
+          const bracketWord: ShellWord = { raw: '[[', value: '[[', built: false, substitutions: [] };
+          const headerWords = node.headerWords ?? [];
+          const walkedProg: WalkedProgram = {
+            program: '[[',
+            rawProgram: '[[',
+            programBuilt: false,
+            args: headerWords.map((w) => w.value),
+            words: [bracketWord, ...headerWords],
+            redirects: node.redirects,
+            cwd: state.cwd,
+            commandText: ['[[', ...headerWords.map((w) => w.value), ']]'].join(' '),
+            ...(state.cwdOpaque ? { cwdOpaque: true } : {}),
+          };
+          programs.push(walkedProg);
+          reconstructedCommands.push(walkedProg.commandText);
+          visitor?.onProgram?.(walkedProg);
+          return;
+        }
         if (node.keyword === 'function') {
           // Record function definition on current `state` (so subshells / `sh -c` / untaken branches stay isolated!)
           // and walk body on a clone so uncalled bodies are still inspected.
@@ -1056,7 +1645,7 @@ export function walkShellCommand(
           // permanently marks `cwdBuiltinsOpaque = true` for the rest of this shell so no `unset`/`readonly`/arithmetic
           // trick can ever claim `cd` was cleanly restored.
           if (node.name) {
-            state.functions.set(node.name, node.body);
+            state.functions.set(node.name, { body: node.body, redirects: node.redirects });
             state.mutations += 1;
             bumpFnMutation(state, node.name);
             if (CWD_BUILTIN_FN_NAMES.has(node.name)) {
@@ -1064,14 +1653,19 @@ export function walkShellCommand(
             }
           }
           const fnState = cloneWalkState(state);
+          emitRedirectOnlyProgram(node.redirects, fnState);
+          const fnPiped = hasInputRedirect(node.redirects);
           for (const child of node.body) {
-            walkNode(child, fnState, depth + 1);
+            walkNode(child, fnState, depth + 1, fnPiped);
           }
           return;
         }
         // Conditional / looping compound commands (`if`/`while`/`until`/`for`/`case`):
+        // emit compound-level redirections in the outer `state` before walking branches, then
         // walk each branch on a cloned state; if any branch mutates `cwd`/`dirStack`/`functions`, mark subsequent
         // branches and the parent `state` opaque so unexecuted branches cannot poison parent `cwd`.
+        recordWriteRedirects(node.redirects, state);
+        emitRedirectOnlyProgram(node.redirects, state);
         let anyMutated = false;
         let cwdBuiltinsChanged = false;
         let anyExitedEarly = false;
@@ -1092,9 +1686,9 @@ export function walkShellCommand(
           state.exitedEarly = true;
         }
         if (anyMutated) {
-          // For loops (`for`/`while`/`until`), iteration 2+ runs the condition and earlier body
+          // For loops (`for`/`select`/`while`/`until`), iteration 2+ runs the condition and earlier body
           // statements in the mutated directory from iteration 1: re-walk with `cwdOpaque = true`.
-          if (node.keyword === 'for' || node.keyword === 'while' || node.keyword === 'until') {
+          if (node.keyword === 'for' || node.keyword === 'select' || node.keyword === 'while' || node.keyword === 'until') {
             for (const child of node.body) {
               const iterState = cloneWalkState(state);
               markOpaqueControlFlow(iterState);
@@ -1122,6 +1716,7 @@ export function walkShellCommand(
         let m: RegExpExecArray | null;
         while ((m = paramAssignRe.exec(w.raw)) !== null) {
           const varName = m[1]!;
+          allAssignments.push(`${varName}=`);
           if (varName === 'CDPATH') {
             state.cdpathSet = true;
             state.mutations += 1;
@@ -1149,13 +1744,18 @@ export function walkShellCommand(
           recordArithmeticAssignments(arithBody, state);
           if (arithBody.includes('$') || arithBody.includes('`')) {
             markDynamicVarMutation(state);
+            if (hasDynamicArithmeticAssignment(arithBody)) {
+              noteUnread(`Dynamic arithmetic assignment in "$(( ${arithBody.trim()} ))"`);
+            }
           }
           searchFrom = close + 1;
         }
       }
+      const isWriteProcSub = w.raw.startsWith('>(') || /\s>\(/.test(w.raw);
       for (const sub of w.substitutions) {
         const subState = cloneWalkState(state);
-        walkText(sub, subState, depth + 1);
+        walkText(sub, subState, depth + 1, isWriteProcSub);
+        mergeFilesystemWrites(state, subState);
       }
     }
   };
@@ -1173,6 +1773,7 @@ export function walkShellCommand(
     propagateCwd = false,
     pipedStdin = false,
     forceShell = false,
+    forcedLanguage?: string,
   ): void => {
     if (word.built) {
       noteUnread(`Dynamic shell script path "${word.value}" is built at runtime`);
@@ -1203,6 +1804,22 @@ export function walkShellCommand(
       classified.kind === 'home' || classified.kind === 'absolute'
         ? classified.resolved
         : resolve(state.cwd, classified.value);
+    if (state.opaqueWrite) {
+      noteUnread(`Script "${word.value}" executed after opaque file write in the same command`);
+      if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
+      return;
+    }
+    let realResolved = resolved;
+    try {
+      realResolved = resolvePathThroughSymlinks(resolved);
+    } catch {
+      // keep lexical path if not yet resolvable
+    }
+    if (state.writtenPaths.has(resolved) || state.writtenPaths.has(realResolved)) {
+      noteUnread(`Script "${word.value}" was modified earlier in the same command`);
+      if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
+      return;
+    }
     if (totalScriptReads >= 64) {
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       noteTooDeep(`Local script inspection cap (64) reached at "${resolved}"`);
@@ -1228,13 +1845,19 @@ export function walkShellCommand(
       if (readRes.tooLarge !== undefined) {
         scriptTooLarge = true;
         visitor?.onScriptTooLarge?.(resolved, readRes.tooLarge);
-      } else if (!readRes.reason.startsWith('Binary executable:')) {
+      } else if (readRes.reason.startsWith('Binary executable:')) {
+        if (!binaryExecutables.includes(resolved)) {
+          binaryExecutables.push(resolved);
+        }
+      } else {
         noteUnread(readRes.reason);
       }
       return;
     }
     // `source`/`.` and shell interpreter invocations (`sh`/`bash`/`--rcfile`) ALWAYS execute the file as shell commands regardless of extension (`.py`, `.js`, `.ts`, etc.).
-    const lang = propagateCwd || forceShell ? 'shell' : detectScriptLanguage(resolved, readRes.content);
+    const lang = propagateCwd || forceShell
+      ? 'shell'
+      : (forcedLanguage ?? detectScriptLanguage(resolved, readRes.content));
     if (lang === 'shell') {
       activeScripts.add(resolved);
       try {
@@ -1249,25 +1872,156 @@ export function walkShellCommand(
     }
   };
 
+  const splitSystemdEnvValues = (raw: string): string[] => {
+    const out: string[] = [];
+    let buf = '';
+    let hasToken = false;
+    let quote: '' | "'" | '"' = '';
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i]!;
+      if (quote) {
+        if (quote === '"' && ch === '\\' && i + 1 < raw.length) {
+          buf += raw[i + 1]!;
+          i += 1;
+          continue;
+        }
+        if (ch === quote) {
+          quote = '';
+          continue;
+        }
+        buf += ch;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < raw.length) {
+        buf += raw[i + 1]!;
+        hasToken = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        hasToken = true;
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        if (hasToken) {
+          out.push(buf);
+          buf = '';
+          hasToken = false;
+        }
+        continue;
+      }
+      buf += ch;
+      hasToken = true;
+    }
+    if (hasToken) out.push(buf);
+    return out;
+  };
+
+  const recordWrapperEnvWord = (envWord: ShellWord, targetState: WalkState): void => {
+    if (envWord.value.includes('=')) {
+      allAssignments.push(envWord.value);
+    }
+    applyEnvAssignments([envWord], targetState);
+  };
+
+  const SYSTEMD_DANGEROUS_PROPERTIES: ReadonlySet<string> = new Set([
+    'environmentfile',
+    'rootdirectory',
+    'rootimage',
+    'execstart',
+    'execstartpre',
+    'execstartpost',
+    'execcondition',
+    'execstop',
+    'execstoppost',
+    'execreload',
+    'execsearchpath',
+    'loadcredential',
+    'loadcredentialencrypted',
+    'importcredential',
+    'mountimages',
+    'extensionimages',
+    'extensiondirectories',
+    'temporaryfilesystem',
+    'execpaths',
+  ]);
+  const SYSTEMD_PATH_PROPERTIES: ReadonlySet<string> = new Set([
+    'bindpaths',
+    'bindreadonlypaths',
+    'readwritepaths',
+    'readonlypaths',
+  ]);
+
+  const normalizeSystemdWorkingDirWord = (word: ShellWord): ShellWord => {
+    const strippedVal = word.value.startsWith('-') ? word.value.slice(1) : word.value;
+    const strippedRaw = word.raw.startsWith('-') ? word.raw.slice(1) : word.raw;
+    // systemd itself expands leading `~` in `WorkingDirectory=` / `--working-directory` even inside shell quotes.
+    if (strippedVal.startsWith('~')) {
+      return {
+        raw: strippedVal,
+        value: strippedVal,
+        built: word.built,
+        substitutions: word.substitutions,
+      };
+    }
+    return {
+      raw: strippedRaw,
+      value: strippedVal,
+      built: word.built,
+      substitutions: word.substitutions,
+    };
+  };
+
   const inspectSystemdProperty = (propWord: ShellWord, targetState: WalkState): void => {
+    const eqIdx = propWord.value.indexOf('=');
+    const propName = eqIdx >= 0 ? propWord.value.slice(0, eqIdx) : '';
+    const propKey = propName.toLowerCase();
+    const propVal = eqIdx >= 0 ? propWord.value.slice(eqIdx + 1) : '';
+    if (propKey === 'environment') {
+      for (const token of splitSystemdEnvValues(propVal)) {
+        if (token.includes('=')) {
+          allAssignments.push(token);
+        }
+        applyEnvAssignments(
+          [{ raw: token, value: token, built: propWord.built, substitutions: propWord.substitutions }],
+          targetState,
+        );
+      }
+      if (propWord.built) {
+        targetState.cwdOpaque = true;
+        targetState.mutations += 1;
+      }
+      return;
+    }
+    if (SYSTEMD_DANGEROUS_PROPERTIES.has(propKey)) {
+      noteUnread(`systemd-run uses restricted unit property "${propName}"`);
+      targetState.cwdOpaque = true;
+      targetState.mutations += 1;
+      return;
+    }
+    if (SYSTEMD_PATH_PROPERTIES.has(propKey)) {
+      if (propWord.built) {
+        noteUnread(`systemd-run uses dynamic path property "${propWord.value}"`);
+        targetState.cwdOpaque = true;
+        targetState.mutations += 1;
+      }
+      return;
+    }
     if (propWord.built) {
       targetState.cwdOpaque = true;
       targetState.mutations += 1;
       return;
     }
-    if (!propWord.value.startsWith('WorkingDirectory=')) return;
-    const val = propWord.value.slice('WorkingDirectory='.length);
+    if (propKey !== 'workingdirectory') return;
     const rawIdx = propWord.raw.indexOf('=');
-    applyDirectoryChange(
-      targetState,
-      {
-        raw: rawIdx >= 0 ? propWord.raw.slice(rawIdx + 1) : val,
-        value: val,
-        built: propWord.built,
-        substitutions: propWord.substitutions,
-      },
-      true,
-    );
+    const dirWord = normalizeSystemdWorkingDirWord({
+      raw: rawIdx >= 0 ? propWord.raw.slice(rawIdx + 1) : propVal,
+      value: propVal,
+      built: propWord.built,
+      substitutions: propWord.substitutions,
+    });
+    applyDirectoryChange(targetState, dirWord, false);
   };
 
   /**
@@ -1275,13 +2029,16 @@ export function walkShellCommand(
    * handles `\_` (space), `\c` (stop), `\t`/`\n`/`\r`/`\f`/`\v`, `'...'`, `"..."`, and literal
    * backslash escapes (`\'`, `\"`, `\#`, `\$`, `\\`) without feeding decoded quotes back through shell syntax parsing.
    */
-  const splitGnuEnvString = (raw: string): ShellWord[] => {
+  const splitGnuEnvString = (
+    raw: string,
+  ): { readonly words: ShellWord[]; readonly dynamic: boolean; readonly unclosed: boolean } => {
     const out: ShellWord[] = [];
     let buf = '';
     let hasToken = false;
     let tokenBuilt = false;
-    let inSingle = false;
-    let inDouble = false;
+    let dynamic = false;
+    let quote: '' | "'" | '"' = '';
+    let stoppedByBackslashC = false;
     const flush = (): void => {
       if (hasToken) {
         out.push({ raw: buf, value: buf, built: tokenBuilt, substitutions: [] });
@@ -1292,27 +2049,65 @@ export function walkShellCommand(
     };
     for (let i = 0; i < raw.length; i += 1) {
       const ch = raw[i]!;
-      if (!inSingle && !inDouble && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r')) {
+      if (quote === "'") {
+        if (ch === '\\' && i + 1 < raw.length && (raw[i + 1] === "'" || raw[i + 1] === '\\')) {
+          buf += raw[i + 1]!;
+          i += 1;
+          continue;
+        }
+        if (ch === "'") {
+          quote = '';
+          continue;
+        }
+        buf += ch;
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === '\\' && i + 1 < raw.length) {
+          const next = raw[i + 1]!;
+          if (next === 'c') {
+            stoppedByBackslashC = true;
+            break;
+          }
+          if (next === '_' || next === 's') buf += ' ';
+          else if (next === 't') buf += '\t';
+          else if (next === 'n') buf += '\n';
+          else if (next === 'r') buf += '\r';
+          else if (next === 'f') buf += '\f';
+          else if (next === 'v') buf += '\v';
+          else buf += next;
+          i += 1;
+          continue;
+        }
+        if (ch === '$' && raw[i + 1] === '{') {
+          dynamic = true;
+          tokenBuilt = true;
+        }
+        if (ch === '"') {
+          quote = '';
+          continue;
+        }
+        buf += ch;
+        continue;
+      }
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') {
         flush();
         continue;
       }
-      if (!inSingle && !inDouble && ch === '#' && !hasToken) {
+      if (ch === '#' && !hasToken) {
         break;
       }
-      if (!inDouble && ch === "'") {
-        inSingle = !inSingle;
-        hasToken = true;
-        continue;
-      }
-      if (!inSingle && ch === '"') {
-        inDouble = !inDouble;
-        hasToken = true;
-        continue;
-      }
-      if (!inSingle && ch === '\\' && i + 1 < raw.length) {
+      if (ch === '\\' && i + 1 < raw.length) {
         const next = raw[i + 1]!;
-        if (next === 'c') break;
-        if (!inDouble && next === '_') { flush(); i += 1; continue; }
+        if (next === 'c') {
+          stoppedByBackslashC = true;
+          break;
+        }
+        if (next === '_' || next === 's') {
+          flush();
+          i += 1;
+          continue;
+        }
         hasToken = true;
         if (next === 't') buf += '\t';
         else if (next === 'n') buf += '\n';
@@ -1323,14 +2118,20 @@ export function walkShellCommand(
         i += 1;
         continue;
       }
-      if (!inSingle && ch === '$' && raw[i + 1] === '{') {
+      if (ch === "'" || ch === '"') {
+        hasToken = true;
+        quote = ch;
+        continue;
+      }
+      if (ch === '$' && raw[i + 1] === '{') {
+        dynamic = true;
         tokenBuilt = true;
       }
       hasToken = true;
       buf += ch;
     }
     flush();
-    return out;
+    return { words: out, dynamic, unclosed: !stoppedByBackslashC && quote !== '' };
   };
 
   const runWrapperCommandFlag = (
@@ -1346,16 +2147,24 @@ export function walkShellCommand(
     }
     // `env -S` / `--split-string` splits `env` options & VAR=val assignments, NOT a bare shell command.
     if (prog === 'env' && (flagName === '-S' || flagName === '--split-string')) {
-      const splitWords = splitGnuEnvString(cmdWord.value);
-      if (splitWords.length > 0) {
-        walkProgramWords(
-          [{ raw: 'env', value: 'env', built: false, substitutions: [] }, ...splitWords],
-          [],
-          targetState,
-          depth + 1,
-          pipedStdin ? { pipedStdin: true } : undefined,
-        );
+      const split = splitGnuEnvString(cmdWord.value);
+      if (split.unclosed) {
+        noteUnread('env -S split-string has an unclosed quote');
       }
+      if (split.dynamic) {
+        noteUnread('env -S split-string contains dynamic variable expansion');
+      }
+      if (split.words.length === 0) {
+        noteUnread('env -S command has empty split-string');
+        return;
+      }
+      walkProgramWords(
+        [{ raw: 'env', value: 'env', built: false, substitutions: [] }, ...split.words],
+        [],
+        targetState,
+        depth + 1,
+        pipedStdin ? { pipedStdin: true } : undefined,
+      );
       return;
     }
     walkText(cmdWord.value, targetState, depth + 1, pipedStdin);
@@ -1405,8 +2214,8 @@ export function walkShellCommand(
 
     // Check defined shell functions FIRST (before builtin side-effect handlers like `unset`/`export`/`cd`)
     // so overriding `unset() { :; }` or `cd() { :; }` behaves identically to bash/POSIX shells!
-    const definedFnBody = !bypassFunctions && !head.built ? state.functions.get(rawProgram) : undefined;
-    if (definedFnBody) {
+    const definedFn = !bypassFunctions && !head.built ? state.functions.get(rawProgram) : undefined;
+    if (definedFn) {
       const walkedFn: WalkedProgram = {
         program: prog,
         rawProgram,
@@ -1416,6 +2225,7 @@ export function walkShellCommand(
         redirects,
         cwd: state.cwd,
         commandText,
+        ...(state.cwdOpaque ? { cwdOpaque: true } : {}),
       };
       programs.push(walkedFn);
       reconstructedCommands.push(commandText);
@@ -1445,8 +2255,16 @@ export function walkShellCommand(
           prefixAddedBashEnv = added.length;
         }
       }
-      const fnPipedStdin = optionsWalk?.pipedStdin === true || hasInputRedirect(redirects);
-      for (const child of definedFnBody) {
+      if (definedFn.redirects.length > 0) {
+        inspectRedirectsForSubstitutions(definedFn.redirects, state, depth + 1);
+        recordWriteRedirects(definedFn.redirects, state);
+        emitRedirectOnlyProgram(definedFn.redirects, state);
+      }
+      const fnPipedStdin =
+        optionsWalk?.pipedStdin === true
+        || hasInputRedirect(redirects)
+        || hasInputRedirect(definedFn.redirects);
+      for (const child of definedFn.body) {
         walkNode(child, state, depth + 1, fnPipedStdin);
       }
       state.exitedEarly = prevExited;
@@ -1471,14 +2289,21 @@ export function walkShellCommand(
       return;
     }
 
-    // Track `export`/`declare`/`typeset`/`local`/`readonly`/`unset`/`printf -v`/`read`/`mapfile`/`readarray` mutations
+    recordFileWritingProgram(prog, rest, state);
+
+    // Track `export`/`declare`/`typeset`/`local`/`readonly`/`unset`/`printf -v`/`read`/`mapfile`/`readarray`/`getopts` mutations
     const recordTargetVar = (w: ShellWord | undefined): void => {
       if (!w) return;
       if (w.built) {
         markDynamicVarMutation(state);
+        noteUnread(`Dynamic variable assignment target "${w.value}"`);
         return;
       }
+      scanArraySubscripts(w.value, w.raw, state);
       const baseName = stripArraySubscript(w.value);
+      if (baseName) {
+        allAssignments.push(`${baseName}=`);
+      }
       if (baseName === 'CDPATH') {
         state.cdpathSet = true;
         state.mutations += 1;
@@ -1497,13 +2322,16 @@ export function walkShellCommand(
       let hasF = false;
       let hasX = false;
       let hasN = false;
+      let hasI = false;
       let hasDynamicOpt = false;
       let afterOpts = false;
       const acceptsPlusOpts = prog === 'declare' || prog === 'typeset' || prog === 'local';
+      const operandWords: ShellWord[] = [];
       for (const w of rest) {
         if (!afterOpts && (w.value === '--' || w.value === '-')) { afterOpts = true; continue; }
         if (!afterOpts && w.built) {
           hasDynamicOpt = true;
+          operandWords.push(w);
           continue;
         }
         if (!afterOpts && (acceptsPlusOpts ? /^[+-][A-Za-z]+$/ : /^-[A-Za-z]+$/).test(w.value)) {
@@ -1511,10 +2339,14 @@ export function walkShellCommand(
             if (w.value.includes('f')) hasF = true;
             if (w.value.includes('x')) hasX = true;
             if (w.value.includes('n')) hasN = true;
+            if (w.value.includes('i')) hasI = true;
+          } else if (w.value.includes('i')) {
+            hasI = false;
           }
           continue;
         }
         afterOpts = true;
+        operandWords.push(w);
       }
       if ((prog === 'export' && (hasF || hasDynamicOpt)) || ((prog === 'declare' || prog === 'typeset') && ((hasF && hasX) || hasDynamicOpt))) {
         state.exportedFunctions = true;
@@ -1523,11 +2355,23 @@ export function walkShellCommand(
       if ((prog === 'declare' || prog === 'typeset' || prog === 'local') && (hasN || hasDynamicOpt)) {
         markDynamicVarMutation(state);
       }
-      applyEnvAssignments(rest, state);
+      if (acceptsPlusOpts && hasI) {
+        for (const w of operandWords) {
+          const eq = findAssignmentEquals(w.value);
+          const lhs = (eq >= 0 ? w.value.slice(0, eq) : w.value).replace(/\+$/, '');
+          const varName = stripArraySubscript(lhs);
+          if (varName) {
+            state.integers.add(varName);
+            state.mutations += 1;
+          }
+        }
+      }
+      applyEnvAssignments(operandWords, state);
     } else if (prog === 'let') {
       for (const w of rest) {
         if (w.built) {
           markDynamicVarMutation(state);
+          noteUnread(`let evaluates dynamic arithmetic expression "${w.value}"`);
         }
         recordArithmeticAssignments(w.value, state);
       }
@@ -1541,6 +2385,7 @@ export function walkShellCommand(
         if (w.built) {
           sawDynamicReadOpt = true;
           markDynamicVarMutation(state);
+          noteUnread(`Dynamic variable assignment target "${w.value}"`);
           ri += 1;
           continue;
         }
@@ -1666,21 +2511,37 @@ export function walkShellCommand(
         }
       }
     } else if (prog === 'printf') {
-      if (rest[0]?.built) {
-        markDynamicVarMutation(state);
-      }
       for (let pi = 0; pi < rest.length; pi += 1) {
         const w = rest[pi]!;
         if (w.value === '--') break;
+        if (w.built) {
+          markDynamicVarMutation(state);
+          noteUnread(`printf uses dynamic option "${w.value}"`);
+          continue;
+        }
         if (w.value === '-v' || (w.value.startsWith('-v') && w.value.length > 2)) {
-          const varWord = w.value === '-v' ? rest[pi + 1] : { ...w, value: w.value.slice(2), raw: w.raw.slice(2) };
+          const isSeparate = w.value === '-v';
+          const varWord = isSeparate ? rest[pi + 1] : { ...w, value: w.value.slice(2), raw: w.raw.slice(2) };
           if (!varWord) {
             markDynamicVarMutation(state);
+            noteUnread('printf -v missing variable target');
           } else {
             recordTargetVar(varWord);
+            if (isSeparate) pi += 1;
           }
-          break;
+          continue;
         }
+        if (w.value.startsWith('-') && w.value.length > 1) {
+          continue;
+        }
+        break;
+      }
+    } else if (prog === 'getopts') {
+      let gi = 0;
+      if (rest[gi]?.value === '--') gi += 1;
+      const targetWord = rest[gi + 1];
+      if (targetWord) {
+        recordTargetVar(targetWord);
       }
     } else if (prog === 'unset') {
       // Monotonic fail-closed rule: `unset` NEVER clears `cdpathSet` or `cwdBuiltinsOpaque`, and any
@@ -1697,6 +2558,7 @@ export function walkShellCommand(
           continue;
         }
         afterOpts = true;
+        scanArraySubscripts(w.value, w.raw, state);
         const baseName = stripArraySubscript(w.value) || w.value;
         if (baseName === 'HOME') {
           state.homeMutated = true;
@@ -1863,6 +2725,10 @@ export function walkShellCommand(
     // Track `alias name='cmd...'` definitions and expand alias invocations
     if (prog === 'alias') {
       for (const w of rest) {
+        if (w.built) {
+          noteUnread('alias uses dynamic definition');
+          state.mutations += 1;
+        }
         const eq = w.value.indexOf('=');
         if (eq > 0) {
           const name = w.value.slice(0, eq).trim();
@@ -1898,13 +2764,17 @@ export function walkShellCommand(
       redirects,
       cwd: state.cwd,
       commandText,
+      ...(state.cwdOpaque ? { cwdOpaque: true } : {}),
+      ...(optionsWalk?.prefixAssignments?.length
+        ? { assignments: optionsWalk.prefixAssignments.map((w) => w.value) }
+        : {}),
     };
     programs.push(walked);
     reconstructedCommands.push(commandText);
     visitor?.onProgram?.(walked);
 
-    // If the program word itself is built dynamically (e.g. `"$CMD"`), mark unread
-    if (head.built && !rawProgram.startsWith('/') && !/^[A-Za-z0-9_.-]+$/.test(rawProgram)) {
+    // If the program word itself is built dynamically (e.g. `"$CMD"` or `/${X}/sh`), ALWAYS mark unread BEFORE early returns!
+    if (head.built) {
       noteUnread(`Dynamic program name "${rawProgram}" is built at runtime`);
     }
 
@@ -1919,6 +2789,8 @@ export function walkShellCommand(
           noteUnread(`eval executes dynamic text "${joined}"`);
         }
         walkText(joined, state, depth + 1, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
+      } else if (optionsWalk?.pipedStdin || state.stdinRedirected || hasInputRedirect(redirects)) {
+        noteUnread('eval receives dynamic command arguments from stdin/wrapper');
       }
       return;
     }
@@ -1967,10 +2839,23 @@ export function walkShellCommand(
       let i = 0;
       let sawCommandFlag = false;
       let sawStdinFlag = false;
+      let fishRanCommand = false;
+      const runFishCommandWord = (flagLabel: string, cmdWord: ShellWord | undefined, isMainCommand: boolean): void => {
+        if (isMainCommand) fishRanCommand = true;
+        if (!cmdWord) {
+          noteUnread(`fish ${flagLabel} option has no command text`);
+          return;
+        }
+        if (cmdWord.built) {
+          noteUnread(`fish ${flagLabel} executes dynamic command "${cmdWord.value}"`);
+        }
+        walkText(cmdWord.value, subShellState, depth + 1, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
+      };
       while (i < rest.length) {
         const w = rest[i]!;
         // In POSIX `sh` and `bash`, BOTH `--` and standalone `-` terminate option processing!
         if (w.value === '--' || w.value === '-') {
+          if (w.value === '-') sawStdinFlag = true;
           i += 1;
           break;
         }
@@ -1978,6 +2863,62 @@ export function walkShellCommand(
         if (w.value === '+') {
           i += 1;
           continue;
+        }
+        // Handle `fish` `--command`, `--command=...`, `--init-command`, `--init-command=...`, `-C`, `-c`
+        if (prog === 'fish') {
+          if (w.value === '--init-command' || w.value === '--command') {
+            const isMain = w.value === '--command';
+            const cmdWord = rest[i + 1];
+            runFishCommandWord(w.value, cmdWord, isMain);
+            i += cmdWord ? 2 : 1;
+            continue;
+          }
+          if (w.value.startsWith('--init-command=') || w.value.startsWith('--command=')) {
+            const eq = w.value.indexOf('=');
+            const rawEq = w.raw.indexOf('=');
+            const flagLabel = w.value.slice(0, eq);
+            runFishCommandWord(
+              flagLabel,
+              {
+                raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(eq + 1),
+                value: w.value.slice(eq + 1),
+                built: w.built,
+                substitutions: w.substitutions,
+              },
+              flagLabel === '--command',
+            );
+            i += 1;
+            continue;
+          }
+          if (w.value.startsWith('-') && !w.value.startsWith('--') && w.value.length > 1) {
+            let handledFishShort = false;
+            for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+              const ch = w.value[cIdx]!;
+              if (ch === 'C' || ch === 'c') {
+                const rem = w.value.slice(cIdx + 1);
+                if (rem.length > 0) {
+                  runFishCommandWord(
+                    `-${ch}`,
+                    {
+                      raw: w.raw.slice(cIdx + 1),
+                      value: rem,
+                      built: w.built,
+                      substitutions: w.substitutions,
+                    },
+                    ch === 'c',
+                  );
+                  i += 1;
+                } else {
+                  const cmdWord = rest[i + 1];
+                  runFishCommandWord(`-${ch}`, cmdWord, ch === 'c');
+                  i += cmdWord ? 2 : 1;
+                }
+                handledFishShort = true;
+                break;
+              }
+            }
+            if (handledFishShort) continue;
+          }
         }
         if (w.built) {
           noteUnread(`${prog} uses dynamic option/argument "${w.value}"`);
@@ -2040,7 +2981,12 @@ export function walkShellCommand(
             noteUnread(`${prog} -c executes dynamic command "${cmdWord.value}"`);
           }
           walkText(cmdWord.value, subShellState, depth + 1, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
+        } else if (optionsWalk?.pipedStdin || state.stdinRedirected || hasInputRedirect(redirects)) {
+          noteUnread(`${prog} -c receives command argument dynamically from stdin/wrapper`);
         }
+      } else if (fishRanCommand && !sawStdinFlag) {
+        mergeFilesystemWrites(state, subShellState);
+        return;
       } else {
         // Under `-s`, positional operands are `$1..$N` (NOT a script file!) — commands come from stdin / `<` redirects.
         const scriptWord = sawStdinFlag ? undefined : rest[i];
@@ -2055,28 +3001,436 @@ export function walkShellCommand(
             const op = redir.operator.replace(/^\d+/, '');
             if (op === '<' || op === '<>') {
               inspectScriptFile(redir.target, subShellState, depth, false, false, true);
+            } else if (op === '<<<') {
+              if (redir.target.built) {
+                noteUnread(`${prog} reads commands from dynamic here-string (<<<)`);
+              }
+              if (redir.target.value.trim()) {
+                walkText(redir.target.value, subShellState, depth + 1);
+              }
             } else if (op.startsWith('<<') || op === '<&') {
               noteUnread(`${prog} reads commands from here-document/here-string/fd redirect (${redir.operator})`);
             }
           }
         }
       }
+      mergeFilesystemWrites(state, subShellState);
       return;
     }
 
     // 4. `busybox <applet> ...` (separate child process -> isolated child state with prefix assignments & pipedStdin)
     if (prog === 'busybox' && rest.length > 0) {
+      if (rest.every((w) => !w.built && BUSYBOX_QUERY_FLAGS.has(w.value))) {
+        return;
+      }
       const busyboxState = cloneChildProcessState(state);
       if (optionsWalk?.prefixAssignments?.length) {
         applyEnvAssignments(optionsWalk.prefixAssignments, busyboxState);
       }
-      walkProgramWords(
-        rest,
-        redirects,
-        busyboxState,
-        depth + 1,
-        optionsWalk?.pipedStdin ? { pipedStdin: true } : undefined,
-      );
+      let appletIdx = 0;
+      while (appletIdx < rest.length) {
+        const w = rest[appletIdx]!;
+        if (w.built) break;
+        if (w.value === '--') {
+          appletIdx += 1;
+          break;
+        }
+        if (!w.value.startsWith('-') || w.value === '-') break;
+        noteUnread(`busybox uses unrecognized leading option "${w.value}"`);
+        appletIdx += 1;
+      }
+      const appletTail = rest.slice(appletIdx);
+      if (appletTail.length > 0) {
+        walkProgramWords(
+          appletTail,
+          redirects,
+          busyboxState,
+          depth + 1,
+          optionsWalk?.pipedStdin ? { pipedStdin: true } : undefined,
+        );
+      }
+      return;
+    }
+
+    // 4b. `bunx` / `bun exec` / `bun x` / `bun run` unwrapping (honoring `--cwd` and skipping JS/TS file targets)
+    if (prog === 'bunx' || prog === 'bun') {
+      const scanBunOptions = (
+        args: readonly ShellWord[],
+        targetState: WalkState,
+        mode: 'bun' | 'bunx',
+      ): {
+        readonly index: number;
+        readonly sawEvalFlag: boolean;
+        readonly sawPackageFlag: boolean;
+        readonly unknownOption: string | undefined;
+        readonly sawDynamicOption: boolean;
+      } => {
+        let at = 0;
+        let sawPackageFlag = false;
+        let unknownOption: string | undefined;
+        let sawDynamicOption = false;
+        while (at < args.length) {
+          const arg = args[at]!;
+          if (arg.value.startsWith('--cwd=')) {
+            const rawEq = arg.raw.indexOf('=');
+            applyDirectoryChange(
+              targetState,
+              {
+                raw: rawEq >= 0 ? arg.raw.slice(rawEq + 1) : arg.value.slice('--cwd='.length),
+                value: arg.value.slice('--cwd='.length),
+                built: arg.built,
+                substitutions: arg.substitutions,
+              },
+              true,
+            );
+            at += 1;
+            continue;
+          }
+          if (arg.built) {
+            if (mode === 'bunx') sawDynamicOption = true;
+            break;
+          }
+          if (arg.value === '--') {
+            at += 1;
+            break;
+          }
+          if (!arg.value.startsWith('-') || arg.value === '-') break;
+          if (arg.value === '--cwd') {
+            const target = args[at + 1];
+            if (target) {
+              applyDirectoryChange(targetState, target);
+            } else {
+              targetState.cwdOpaque = true;
+            }
+            at += target ? 2 : 1;
+            continue;
+          }
+          if (mode === 'bunx') {
+            if (arg.value === '-p' || arg.value === '--package') {
+              sawPackageFlag = true;
+              at += at + 1 < args.length ? 2 : 1;
+              continue;
+            }
+            if (arg.value.startsWith('--package=') || /^-p./.test(arg.value)) {
+              sawPackageFlag = true;
+              at += 1;
+              continue;
+            }
+            if (!arg.value.startsWith('--') && arg.value.length > 2) {
+              let matchedCluster = false;
+              let clusterUnknown = false;
+              for (let k = 1; k < arg.value.length; k += 1) {
+                const ch = arg.value[k]!;
+                if (ch === 'p') {
+                  sawPackageFlag = true;
+                  matchedCluster = true;
+                  at += k === arg.value.length - 1 && at + 1 < args.length ? 2 : 1;
+                  break;
+                }
+                if (!BUNX_SHORT_BOOL_CHARS.has(ch)) {
+                  clusterUnknown = true;
+                  unknownOption ??= arg.value;
+                  break;
+                }
+              }
+              if (matchedCluster) continue;
+              if (clusterUnknown) {
+                at += 1;
+                continue;
+              }
+              at += 1;
+              continue;
+            }
+            if (!arg.value.includes('=') && BUN_VALUE_FLAGS.has(arg.value)) {
+              at += at + 1 < args.length ? 2 : 1;
+              continue;
+            }
+            if (arg.value.startsWith('--') && arg.value.includes('=')) {
+              at += 1;
+              continue;
+            }
+            if (BUNX_BOOL_FLAGS.has(arg.value)) {
+              at += 1;
+              continue;
+            }
+            unknownOption ??= arg.value;
+            at += 1;
+            continue;
+          }
+          if (
+            arg.value === '-e'
+            || arg.value === '-p'
+            || arg.value === '-r'
+            || arg.value === '--eval'
+            || arg.value === '--print'
+            || arg.value === '--require'
+            || arg.value === '--import'
+            || arg.value === '--preload'
+            || arg.value === '--loader'
+            || arg.value === '--experimental-loader'
+            || arg.value.startsWith('--eval=')
+            || arg.value.startsWith('--print=')
+            || arg.value.startsWith('--require=')
+            || arg.value.startsWith('--import=')
+            || arg.value.startsWith('--preload=')
+            || arg.value.startsWith('--loader=')
+            || arg.value.startsWith('--experimental-loader=')
+            || (!arg.value.startsWith('--') && /^-[A-Za-z]*[epr]/.test(arg.value))
+          ) {
+            return { index: at, sawEvalFlag: true, sawPackageFlag: false, unknownOption, sawDynamicOption };
+          }
+          if (!arg.value.includes('=') && BUN_VALUE_FLAGS.has(arg.value)) {
+            at += at + 1 < args.length ? 2 : 1;
+            continue;
+          }
+          at += 1;
+        }
+        return { index: at, sawEvalFlag: false, sawPackageFlag, unknownOption, sawDynamicOption };
+      };
+
+      const bunState = cloneChildProcessState(state);
+      if (optionsWalk?.prefixAssignments?.length) {
+        applyEnvAssignments(optionsWalk.prefixAssignments, bunState);
+      }
+      const bunPiped = optionsWalk?.pipedStdin === true || state.stdinRedirected || hasInputRedirect(redirects);
+      if (prog === 'bunx') {
+        const scanned = scanBunOptions(rest, bunState, 'bunx');
+        if (scanned.unknownOption) {
+          noteUnread(`bunx uses unrecognized option "${scanned.unknownOption}"`);
+        }
+        if (scanned.sawDynamicOption) {
+          noteUnread('bunx uses dynamic option before command');
+        }
+        const tail = rest.slice(scanned.index);
+        if (tail.length === 0) {
+          if (bunPiped) noteUnread('bunx receives command from standard input');
+          return;
+        }
+        walkProgramWords(tail, redirects, bunState, depth + 1, {
+          externalExec: true,
+          ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}),
+        });
+        return;
+      }
+      const beforeVerb = scanBunOptions(rest, bunState, 'bun');
+      const verbWord = beforeVerb.sawEvalFlag ? undefined : rest[beforeVerb.index];
+      if (verbWord && !verbWord.built) {
+        const verb = verbWord.value;
+        const afterVerb = rest.slice(beforeVerb.index + 1);
+        if (verb === 'exec') {
+          const afterExec = scanBunOptions(afterVerb, bunState, 'bun');
+          if (afterExec.sawEvalFlag) {
+            noteUnread('bun exec uses inline evaluation or preload option');
+            return;
+          }
+          const tail = afterVerb.slice(afterExec.index);
+          if (tail.length === 0) {
+            if (bunPiped) noteUnread('bun exec receives command from standard input');
+            return;
+          }
+          if (tail.some((w) => w.built)) {
+            noteUnread('bun exec executes dynamic command');
+          }
+          walkText(tail.map((w) => w.value).join(' '), bunState, depth + 1, bunPiped);
+          return;
+        }
+        if (verb === 'x') {
+          const afterX = scanBunOptions(afterVerb, bunState, 'bunx');
+          if (afterX.unknownOption) {
+            noteUnread(`bun x uses unrecognized option "${afterX.unknownOption}"`);
+          }
+          if (afterX.sawDynamicOption) {
+            noteUnread('bun x uses dynamic option before command');
+          }
+          const tail = afterVerb.slice(afterX.index);
+          if (tail.length === 0) {
+            if (bunPiped) noteUnread('bun x receives command from standard input');
+            return;
+          }
+          walkProgramWords(tail, redirects, bunState, depth + 1, {
+            externalExec: true,
+            ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}),
+          });
+          return;
+        }
+        if (verb === 'run') {
+          const afterRun = scanBunOptions(afterVerb, bunState, 'bun');
+          if (afterRun.sawEvalFlag) {
+            noteUnread('bun run uses inline evaluation or preload option');
+            return;
+          }
+          const tail = afterVerb.slice(afterRun.index);
+          if (tail.length === 0) {
+            if (bunPiped) noteUnread('bun run receives command from standard input');
+            return;
+          }
+          const target = tail[0]!;
+          if (target.built || /\.[cm]?[jt]sx?$/.test(target.value) || target.value.includes('/')) {
+            inspectScriptFile(target, bunState, depth, false, bunPiped, false, 'javascript');
+            return;
+          }
+          walkProgramWords(tail, redirects, bunState, depth + 1, {
+            externalExec: true,
+            ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}),
+          });
+          return;
+        }
+      }
+    }
+
+    // 4c. `npx` unwrapping (supporting `-c`/`--call`, `-p`/`--package`, `-y`/`--yes`, `-q`/`--quiet`, `--no-install`, `--`)
+    if (prog === 'npx') {
+      const npxState = cloneChildProcessState(state);
+      if (optionsWalk?.prefixAssignments?.length) {
+        applyEnvAssignments(optionsWalk.prefixAssignments, npxState);
+      }
+      const npxPiped = optionsWalk?.pipedStdin === true || state.stdinRedirected || hasInputRedirect(redirects);
+      const callCommands: ShellWord[] = [];
+      let at = 0;
+      while (at < rest.length) {
+        const arg = rest[at]!;
+        if (arg.built) {
+          noteUnread(`npx uses dynamic option "${arg.value}"`);
+          break;
+        }
+        if (arg.value === '--') {
+          at += 1;
+          break;
+        }
+        if (!arg.value.startsWith('-') || arg.value === '-') break;
+        if (arg.value === '-c' || arg.value === '--call') {
+          const cmdWord = rest[at + 1];
+          if (cmdWord) {
+            callCommands.push(cmdWord);
+          } else {
+            noteUnread(`npx ${arg.value} option has no command text`);
+          }
+          at += cmdWord ? 2 : 1;
+          continue;
+        }
+        if (arg.value.startsWith('--call=')) {
+          const rawEq = arg.raw.indexOf('=');
+          callCommands.push({
+            raw: rawEq >= 0 ? arg.raw.slice(rawEq + 1) : arg.value.slice('--call='.length),
+            value: arg.value.slice('--call='.length),
+            built: arg.built,
+            substitutions: arg.substitutions,
+          });
+          at += 1;
+          continue;
+        }
+        if (arg.value === '-p' || arg.value === '--package') {
+          at += at + 1 < rest.length ? 2 : 1;
+          continue;
+        }
+        if (arg.value.startsWith('--package=') || /^-p./.test(arg.value)) {
+          at += 1;
+          continue;
+        }
+        if (arg.value === '--prefix') {
+          const target = rest[at + 1];
+          if (target) {
+            applyDirectoryChange(npxState, target);
+          } else {
+            npxState.cwdOpaque = true;
+          }
+          at += target ? 2 : 1;
+          continue;
+        }
+        if (arg.value.startsWith('--prefix=')) {
+          const rawEq = arg.raw.indexOf('=');
+          applyDirectoryChange(
+            npxState,
+            {
+              raw: rawEq >= 0 ? arg.raw.slice(rawEq + 1) : arg.value.slice('--prefix='.length),
+              value: arg.value.slice('--prefix='.length),
+              built: arg.built,
+              substitutions: arg.substitutions,
+            },
+            true,
+          );
+          at += 1;
+          continue;
+        }
+        if (!arg.value.startsWith('--') && arg.value.length > 2) {
+          let handledCluster = false;
+          let clusterUnknown = false;
+          for (let k = 1; k < arg.value.length; k += 1) {
+            const ch = arg.value[k]!;
+            if (ch === 'c') {
+              const rem = arg.value.slice(k + 1);
+              if (rem.length > 0) {
+                callCommands.push({
+                  raw: arg.raw.slice(k + 1),
+                  value: rem,
+                  built: arg.built,
+                  substitutions: arg.substitutions,
+                });
+                at += 1;
+              } else {
+                const cmdWord = rest[at + 1];
+                if (cmdWord) {
+                  callCommands.push(cmdWord);
+                } else {
+                  noteUnread('npx -c option has no command text');
+                }
+                at += cmdWord ? 2 : 1;
+              }
+              handledCluster = true;
+              break;
+            }
+            if (ch === 'p') {
+              at += k === arg.value.length - 1 && at + 1 < rest.length ? 2 : 1;
+              handledCluster = true;
+              break;
+            }
+            if (!NPX_SHORT_BOOL_CHARS.has(ch)) {
+              clusterUnknown = true;
+              noteUnread(`npx uses unrecognized option "${arg.value}"`);
+              break;
+            }
+          }
+          if (handledCluster) continue;
+          if (clusterUnknown) {
+            at += 1;
+            continue;
+          }
+          at += 1;
+          continue;
+        }
+        if (!arg.value.includes('=') && NPX_VALUE_FLAGS.has(arg.value)) {
+          at += at + 1 < rest.length ? 2 : 1;
+          continue;
+        }
+        if (arg.value.startsWith('--') && arg.value.includes('=')) {
+          at += 1;
+          continue;
+        }
+        if (NPX_BOOL_FLAGS.has(arg.value)) {
+          at += 1;
+          continue;
+        }
+        noteUnread(`npx uses unrecognized option "${arg.value}"`);
+        at += 1;
+      }
+      if (callCommands.length > 0) {
+        for (const cmdWord of callCommands) {
+          if (cmdWord.built) {
+            noteUnread(`npx -c executes dynamic command "${cmdWord.value}"`);
+          }
+          walkText(cmdWord.value, npxState, depth + 1, npxPiped);
+        }
+        return;
+      }
+      const tail = rest.slice(at);
+      if (tail.length === 0) {
+        if (npxPiped) noteUnread('npx receives command from standard input');
+        return;
+      }
+      walkProgramWords(tail, redirects, npxState, depth + 1, {
+        externalExec: true,
+        ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}),
+      });
       return;
     }
 
@@ -2309,9 +3663,17 @@ export function walkShellCommand(
           noteTooDeep('env -S recursion exceeded limit');
           return;
         }
-        const splitWords = splitGnuEnvString(cmdWord.value);
-        if (splitWords.length > 0) {
-          workRest.splice(insertAt, 0, ...splitWords);
+        const split = splitGnuEnvString(cmdWord.value);
+        if (split.unclosed) {
+          noteUnread('env -S split-string has an unclosed quote');
+        }
+        if (split.dynamic) {
+          noteUnread('env -S split-string contains dynamic variable expansion');
+        }
+        if (split.words.length === 0) {
+          noteUnread('env -S command has empty split-string');
+        } else {
+          workRest.splice(insertAt, 0, ...split.words);
         }
         if (cmdWord.value.includes("$'") || /[;&|<>`]|\$\(/.test(cmdWord.value)) {
           walkText(cmdWord.value, cloneWalkState(childState), depth + 1);
@@ -2319,15 +3681,77 @@ export function walkShellCommand(
       };
       let i = 0;
       let consumedPos = 0;
+      let activePositionalPattern = spec.positionalPattern;
       let watchExecMode = false;
+      let wrapperShellMode = false;
+      let systemdOpaqueTarget = false;
+      let runuserDirectUser = false;
+      let ranCommandFlag = false;
+      let sawDoubleDash = false;
+      let sawPositionalBeforeDash = false;
       while (i < workRest.length) {
         const w = workRest[i]!;
         if (w.value === '--') {
+          sawDoubleDash = true;
           i += 1;
-          // GNU `env` still treats `NAME=VALUE` operands AFTER `--` as environment assignments!
-          if (prog === 'env') {
-            while (i < workRest.length && workRest[i]!.value.includes('=')) {
-              applyEnvAssignments([workRest[i]!], childState);
+          // GNU `env` and `sudo` still treat `NAME=VALUE` operands AFTER `--` as environment assignments!
+          if (prog === 'env' || prog === 'sudo') {
+            while (
+              i < workRest.length
+              && (isEnvAssignmentToken(workRest[i]!.value) || (prog === 'env' && workRest[i]!.value.includes('=')))
+            ) {
+              recordWrapperEnvWord(workRest[i]!, childState);
+              i += 1;
+            }
+          } else if (prog === 'flock' && spec.positionals && consumedPos < spec.positionals && i < workRest.length) {
+            if (workRest[i]!.built) {
+              noteUnread(`${prog} uses dynamic positional/option "${workRest[i]!.value}"`);
+            }
+            consumedPos += 1;
+            i += 1;
+            // `flock -- /tmp/lock -c 'cmd'` or `flock -- /tmp/lock --command='cmd'`
+            if (i < workRest.length && spec.commandFlags) {
+              const afterLock = workRest[i]!;
+              if (spec.commandFlags.has(afterLock.value)) {
+                const cmdWord = workRest[i + 1];
+                i += cmdWord ? 2 : 1;
+                if (cmdWord) {
+                  ranCommandFlag = true;
+                  runWrapperCommandFlag(prog, afterLock.value, cmdWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
+                }
+                return;
+              }
+              const eq = afterLock.value.indexOf('=');
+              if (eq > 0 && spec.commandFlags.has(afterLock.value.slice(0, eq))) {
+                const flagName = afterLock.value.slice(0, eq);
+                const rawEq = afterLock.raw.indexOf('=');
+                ranCommandFlag = true;
+                runWrapperCommandFlag(
+                  prog,
+                  flagName,
+                  {
+                    raw: rawEq >= 0 ? afterLock.raw.slice(rawEq + 1) : afterLock.value.slice(eq + 1),
+                    value: afterLock.value.slice(eq + 1),
+                    built: afterLock.built,
+                    substitutions: afterLock.substitutions,
+                  },
+                  childState,
+                  depth,
+                  optionsWalk?.pipedStdin === true || hasInputRedirect(redirects),
+                );
+                return;
+              }
+            }
+          } else if (spec.positionals && consumedPos < spec.positionals) {
+            while (consumedPos < spec.positionals && i < workRest.length) {
+              const afterDash = workRest[i]!;
+              if (activePositionalPattern && (afterDash.built || !activePositionalPattern.test(afterDash.value))) {
+                break;
+              }
+              if (afterDash.built) {
+                noteUnread(`${prog} uses dynamic positional/option "${afterDash.value}"`);
+              }
+              consumedPos += 1;
               i += 1;
             }
           }
@@ -2344,18 +3768,38 @@ export function walkShellCommand(
           i += 1;
           continue;
         }
+        if (prog === 'taskset' && !w.built && (w.value === '-c' || w.value === '--cpu-list')) {
+          activePositionalPattern = /^[0-9,:-]+$/;
+          i += 1;
+          continue;
+        }
+        if (
+          !w.built
+          && (
+            (prog === 'sudo' && (w.value === '-s' || w.value === '--shell' || w.value === '-i' || w.value === '--login'))
+            || (prog === 'doas' && w.value === '-s')
+            || (prog === 'systemd-run' && (w.value === '-S' || w.value === '--shell'))
+          )
+        ) {
+          wrapperShellMode = true;
+          i += 1;
+          continue;
+        }
         if (
           (prog === 'env' || prog === 'sudo')
           && (isEnvAssignmentToken(w.value) || (prog === 'env' && !w.value.startsWith('-') && w.value.includes('=')))
         ) {
-          applyEnvAssignments([w], childState);
+          recordWrapperEnvWord(w, childState);
           i += 1;
           continue;
         }
         if (spec.chdirFlags?.has(w.value)) {
           const dirWord = workRest[i + 1];
           if (dirWord) {
-            applyDirectoryChange(childState, dirWord);
+            applyDirectoryChange(
+              childState,
+              prog === 'systemd-run' ? normalizeSystemdWorkingDirWord(dirWord) : dirWord,
+            );
           } else {
             childState.cwdOpaque = true;
           }
@@ -2366,18 +3810,59 @@ export function walkShellCommand(
           const cmdWord = workRest[i + 1];
           i += cmdWord ? 2 : 1;
           if (cmdWord) {
+            ranCommandFlag = true;
             if (prog === 'env' && (w.value === '-S' || w.value === '--split-string')) {
               spliceEnvSplit(w.value, cmdWord, i);
             } else {
               runWrapperCommandFlag(prog, w.value, cmdWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
             }
+          } else if (prog === 'env' && (w.value === '-S' || w.value === '--split-string')) {
+            noteUnread(`env ${w.value} missing split-string argument`);
           }
+          continue;
+        }
+        if (prog === 'env' && (w.value === '-' || w.value === '-i' || w.value === '--ignore-environment')) {
+          childState.homeMutated = true;
+          childState.pathMutated = true;
+          childState.mutations += 1;
+          i += 1;
           continue;
         }
         if (spec.valueFlags?.has(w.value)) {
           const valWord = workRest[i + 1];
+          if (prog === 'env' && (w.value === '-u' || w.value === '--unset')) {
+            if (!valWord || valWord.built) {
+              childState.homeMutated = true;
+              childState.pathMutated = true;
+              childState.mutations += 1;
+            } else if (valWord.value === 'HOME') {
+              childState.homeMutated = true;
+              childState.mutations += 1;
+            } else if (valWord.value === 'PATH') {
+              childState.pathMutated = true;
+              childState.mutations += 1;
+            }
+          }
+          if (prog === 'runuser' && (w.value === '-u' || w.value === '--user')) {
+            runuserDirectUser = true;
+          }
+          if (prog === 'systemd-run' && SYSTEMD_OPAQUE_TARGET_FLAGS.has(w.value)) {
+            noteUnread(`systemd-run uses restricted target option "${w.value}"`);
+            childState.cwdOpaque = true;
+            childState.mutations += 1;
+            systemdOpaqueTarget = true;
+          }
           if (prog === 'systemd-run' && valWord && (w.value === '-p' || w.value === '--property')) {
             inspectSystemdProperty(valWord, childState);
+          }
+          if (
+            valWord
+            && (
+              (prog === 'systemd-run' && (w.value === '-E' || w.value === '--setenv'))
+              || (prog === 'strace' && (w.value === '-E' || w.value === '--env'))
+            )
+          ) {
+            recordWrapperEnvWord(valWord, childState);
           }
           i += valWord ? 2 : 1;
           continue;
@@ -2393,6 +3878,22 @@ export function walkShellCommand(
             for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
               const shortFlag = `-${w.value[cIdx]!}`;
               const remVal = w.value.slice(cIdx + 1);
+              if (prog === 'env' && shortFlag === '-i') {
+                childState.homeMutated = true;
+                childState.pathMutated = true;
+                childState.mutations += 1;
+                continue;
+              }
+              if (prog === 'taskset' && shortFlag === '-c') {
+                activePositionalPattern = /^[0-9,:-]+$/;
+              }
+              if (
+                (prog === 'sudo' && (shortFlag === '-s' || shortFlag === '-i'))
+                || (prog === 'doas' && shortFlag === '-s')
+                || (prog === 'systemd-run' && shortFlag === '-S')
+              ) {
+                wrapperShellMode = true;
+              }
               if (spec.attachedOptionalFlags?.has(shortFlag)) {
                 // Remainder of this token is the optional attached argument (e.g. `xargs -iI`), NOT more flags!
                 break;
@@ -2432,34 +3933,76 @@ export function walkShellCommand(
                     : workRest[i + 1];
                 if (remVal.length === 0 && cmdWord) consumedNext = true;
                 if (cmdWord) {
+                  ranCommandFlag = true;
                   if (prog === 'env' && shortFlag === '-S') {
                     pendingEnvSplit = { flag: shortFlag, word: cmdWord };
                   } else {
                     runWrapperCommandFlag(prog, shortFlag, cmdWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
                   }
+                } else if (prog === 'env' && shortFlag === '-S') {
+                  noteUnread('env -S missing split-string argument');
                 }
                 break;
               }
               if (spec.valueFlags?.has(shortFlag)) {
+                if (prog === 'runuser' && shortFlag === '-u') {
+                  runuserDirectUser = true;
+                }
+                if (prog === 'systemd-run' && SYSTEMD_OPAQUE_TARGET_FLAGS.has(shortFlag)) {
+                  noteUnread(`systemd-run uses restricted target option "${shortFlag}"`);
+                  childState.cwdOpaque = true;
+                  childState.mutations += 1;
+                  systemdOpaqueTarget = true;
+                }
                 if (remVal.length > 0) {
+                  const attachedWord: ShellWord = {
+                    raw: w.raw.slice(cIdx + 1),
+                    value: remVal,
+                    built: w.built,
+                    substitutions: w.substitutions,
+                  };
                   if (prog === 'systemd-run' && shortFlag === '-p') {
-                    inspectSystemdProperty(
-                      {
-                        raw: w.raw.slice(cIdx + 1),
-                        value: remVal,
-                        built: w.built,
-                        substitutions: w.substitutions,
-                      },
-                      childState,
-                    );
+                    inspectSystemdProperty(attachedWord, childState);
+                  } else if ((prog === 'systemd-run' || prog === 'strace') && shortFlag === '-E') {
+                    recordWrapperEnvWord(attachedWord, childState);
+                  } else if (prog === 'env' && shortFlag === '-u') {
+                    if (attachedWord.built) {
+                      childState.homeMutated = true;
+                      childState.pathMutated = true;
+                      childState.mutations += 1;
+                    } else if (attachedWord.value === 'HOME') {
+                      childState.homeMutated = true;
+                      childState.mutations += 1;
+                    } else if (attachedWord.value === 'PATH') {
+                      childState.pathMutated = true;
+                      childState.mutations += 1;
+                    }
                   }
                 } else {
                   const valWord = workRest[i + 1];
                   if (valWord) {
                     if (prog === 'systemd-run' && shortFlag === '-p') {
                       inspectSystemdProperty(valWord, childState);
+                    } else if ((prog === 'systemd-run' || prog === 'strace') && shortFlag === '-E') {
+                      recordWrapperEnvWord(valWord, childState);
+                    } else if (prog === 'env' && shortFlag === '-u') {
+                      if (valWord.built) {
+                        childState.homeMutated = true;
+                        childState.pathMutated = true;
+                        childState.mutations += 1;
+                      } else if (valWord.value === 'HOME') {
+                        childState.homeMutated = true;
+                        childState.mutations += 1;
+                      } else if (valWord.value === 'PATH') {
+                        childState.pathMutated = true;
+                        childState.mutations += 1;
+                      }
                     }
                     consumedNext = true;
+                  } else if (prog === 'env' && shortFlag === '-u') {
+                    childState.homeMutated = true;
+                    childState.pathMutated = true;
+                    childState.mutations += 1;
                   }
                 }
                 break;
@@ -2471,41 +4014,94 @@ export function walkShellCommand(
             }
             continue;
           }
-          // Handle `--flag=val` for chdir, systemd-run property, & command flags
-          const eq = w.value.indexOf('=');
-          if (eq > 0) {
-            const flagName = w.value.slice(0, eq);
-            const rawEq = w.raw.indexOf('=');
-            const valWord: ShellWord = {
-              raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(eq + 1),
-              value: w.value.slice(eq + 1),
-              built: w.built,
-              substitutions: w.substitutions,
-            };
-            if (spec.chdirFlags?.has(flagName)) {
-              applyDirectoryChange(childState, valWord, true);
-              i += 1;
-              continue;
-            }
-            if (prog === 'systemd-run' && flagName === '--property') {
-              inspectSystemdProperty(valWord, childState);
-              i += 1;
-              continue;
-            }
-            if (spec.commandFlags?.has(flagName)) {
-              i += 1;
-              if (prog === 'env' && flagName === '--split-string') {
-                spliceEnvSplit(flagName, valWord, i);
-              } else {
-                runWrapperCommandFlag(prog, flagName, valWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
+          // Handle `--flag=val` and bare `--flag` strictly via explicit allowlists (fail closed on GNU getopt_long abbreviations!)
+          if (w.value.startsWith('--')) {
+            const eq = w.value.indexOf('=');
+            if (eq > 0) {
+              const flagName = w.value.slice(0, eq);
+              const rawEq = w.raw.indexOf('=');
+              const valWord: ShellWord = {
+                raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(eq + 1),
+                value: w.value.slice(eq + 1),
+                built: w.built,
+                substitutions: w.substitutions,
+              };
+              if (prog === 'runuser' && flagName === '--user') {
+                runuserDirectUser = true;
+                i += 1;
+                continue;
               }
+              if (spec.chdirFlags?.has(flagName)) {
+                if (prog === 'systemd-run') {
+                  applyDirectoryChange(childState, normalizeSystemdWorkingDirWord(valWord), false);
+                } else {
+                  applyDirectoryChange(childState, valWord, true);
+                }
+                i += 1;
+                continue;
+              }
+              if (prog === 'systemd-run' && SYSTEMD_OPAQUE_TARGET_FLAGS.has(flagName)) {
+                noteUnread(`systemd-run uses restricted target option "${flagName}"`);
+                childState.cwdOpaque = true;
+                childState.mutations += 1;
+                systemdOpaqueTarget = true;
+                i += 1;
+                continue;
+              }
+              if (prog === 'systemd-run' && flagName === '--property') {
+                inspectSystemdProperty(valWord, childState);
+                i += 1;
+                continue;
+              }
+              if ((prog === 'systemd-run' && flagName === '--setenv') || (prog === 'strace' && flagName === '--env')) {
+                recordWrapperEnvWord(valWord, childState);
+                i += 1;
+                continue;
+              }
+              if (spec.commandFlags?.has(flagName)) {
+                i += 1;
+                ranCommandFlag = true;
+                if (prog === 'env' && flagName === '--split-string') {
+                  spliceEnvSplit(flagName, valWord, i);
+                } else {
+                  runWrapperCommandFlag(prog, flagName, valWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
+                }
+                continue;
+              }
+              if (spec.valueFlags?.has(flagName) || spec.optionalLongFlags?.has(flagName)) {
+                if (prog === 'env' && flagName === '--unset') {
+                  if (valWord.built) {
+                    childState.homeMutated = true;
+                    childState.pathMutated = true;
+                    childState.mutations += 1;
+                  } else if (valWord.value === 'HOME') {
+                    childState.homeMutated = true;
+                    childState.mutations += 1;
+                  } else if (valWord.value === 'PATH') {
+                    childState.pathMutated = true;
+                    childState.mutations += 1;
+                  }
+                }
+                i += 1;
+                continue;
+              }
+              noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
+              return;
+            }
+            if (spec.boolLongFlags?.has(w.value) || spec.optionalLongFlags?.has(w.value)) {
+              i += 1;
               continue;
             }
+            noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
+            return;
           }
           i += 1;
           continue;
         }
         if (spec.positionals && consumedPos < spec.positionals) {
+          if (activePositionalPattern && (w.built || !activePositionalPattern.test(w.value))) {
+            break;
+          }
           if (w.built) {
             noteUnread(`${prog} uses dynamic positional/option "${w.value}"`);
           }
@@ -2513,14 +4109,19 @@ export function walkShellCommand(
           i += 1;
           continue;
         }
-        if (spec.positionalPattern && consumedPos === 0 && spec.positionalPattern.test(w.value)) {
+        if (activePositionalPattern && consumedPos === 0 && activePositionalPattern.test(w.value)) {
           consumedPos += 1;
           i += 1;
           continue;
         }
+        // `runuser -u <user> <cmd...>` executes `<cmd...>` directly instead of taking a positional user!
+        if (prog === 'runuser' && runuserDirectUser) {
+          break;
+        }
         // GNU `getopt_long` permutes flags after positionals for `runsRest: false` wrappers (e.g. `script -q /dev/null -c '...'`):
         // keep scanning for `commandFlags` instead of stopping at `/dev/null`!
         if (spec.runsRest === false) {
+          sawPositionalBeforeDash = true;
           if (w.built) {
             noteUnread(`${prog} uses dynamic argument/option "${w.value}"`);
           }
@@ -2529,13 +4130,102 @@ export function walkShellCommand(
         }
         break;
       }
+      if (systemdOpaqueTarget) {
+        childState.cwdOpaque = true;
+      }
+      const inspectWrapperStdinShell = (wrapperName: string, unreadMessage?: string): void => {
+        for (const redir of redirects) {
+          const op = redir.operator.replace(/^\d+/, '');
+          if (op === '<' || op === '<>') {
+            inspectScriptFile(redir.target, childState, depth, false, false, true);
+          } else if (op === '<<<') {
+            if (redir.target.built) {
+              noteUnread(`${wrapperName} shell session reads commands from dynamic here-string (<<<)`);
+            }
+            if (redir.target.value.trim()) {
+              walkText(redir.target.value, childState, depth + 1);
+            }
+          } else if (op.startsWith('<<') || op === '<&') {
+            noteUnread(`${wrapperName} shell session reads commands from here-document/fd redirect (${redir.operator})`);
+          }
+        }
+        noteUnread(unreadMessage ?? `${wrapperName} shell session reads commands from standard input`);
+      };
       if (prog === 'exec' && i >= workRest.length && hasInputRedirect(redirects)) {
         // Bare `exec < file` / `exec <<< "..."` persistently redirects stdin for the rest of the current shell!
         state.stdinRedirected = true;
         state.mutations += 1;
         return;
       }
-      if (spec.runsRest !== false && i < workRest.length) {
+      if ((prog === 'sudo' || prog === 'doas' || prog === 'systemd-run') && wrapperShellMode) {
+        const tail = workRest.slice(i);
+        if (tail.length === 0) {
+          inspectWrapperStdinShell(prog);
+          return;
+        }
+        if (tail.some((w) => w.built)) {
+          noteUnread(`${prog} shell session executes dynamic command`);
+        }
+        const shellPiped = optionsWalk?.pipedStdin === true || hasInputRedirect(redirects);
+        if (tail.length === 1) {
+          walkText(tail[0]!.value, childState, depth + 1, shellPiped);
+        } else {
+          walkText(
+            tail.map((w) => w.value).join(' '),
+            cloneWalkState(childState),
+            depth + 1,
+            shellPiped,
+          );
+          walkProgramWords(
+            tail,
+            redirects,
+            childState,
+            depth + 1,
+            { externalExec: true, ...(shellPiped ? { pipedStdin: true } : {}) },
+          );
+        }
+        return;
+      }
+      // `su root -- -c '...'` / `su -- root -c '...'` passes post-`--` arguments to the user's shell
+      if ((prog === 'su' || (prog === 'runuser' && !runuserDirectUser)) && sawDoubleDash && i < workRest.length) {
+        let shellArgs = workRest.slice(i);
+        if (!sawPositionalBeforeDash && shellArgs.length > 0 && shellArgs[0]!.value === '-') {
+          shellArgs = shellArgs.slice(1);
+        }
+        if (!sawPositionalBeforeDash && shellArgs.length > 0 && !shellArgs[0]!.value.startsWith('-')) {
+          shellArgs = shellArgs.slice(1);
+        }
+        if (shellArgs.length > 0) {
+          walkProgramWords(
+            [{ raw: 'sh', value: 'sh', built: false, substitutions: [] }, ...shellArgs],
+            redirects,
+            childState,
+            depth + 1,
+            { externalExec: true, ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}) },
+          );
+          return;
+        }
+      }
+      if ((prog === 'su' || (prog === 'runuser' && !runuserDirectUser)) && !ranCommandFlag) {
+        inspectWrapperStdinShell(prog);
+        return;
+      }
+      if (prog === 'script' && !ranCommandFlag && sawDoubleDash && i < workRest.length) {
+        walkProgramWords(
+          workRest.slice(i),
+          redirects,
+          childState,
+          depth + 1,
+          { externalExec: true, ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}) },
+        );
+        return;
+      }
+      if (prog === 'script' && !ranCommandFlag) {
+        inspectWrapperStdinShell('script', 'script session without -c reads commands from standard input');
+        return;
+      }
+      const effectiveRunsRest = spec.runsRest !== false || (prog === 'runuser' && runuserDirectUser);
+      if (effectiveRunsRest && i < workRest.length) {
         // `watch` executes its command string via `sh -c` unless `-x`/`--exec` is passed
         if (prog === 'watch' && !watchExecMode) {
           const restSlice = workRest.slice(i);
@@ -2544,6 +4234,92 @@ export function walkShellCommand(
           }
           walkText(restSlice.map((w) => w.value).join(' '), childState, depth + 1);
         } else {
+          let forwardedWords: ShellWord[] = workRest.slice(i);
+          let xargsForcedPiped = false;
+          if (prog === 'xargs') {
+            xargsForcedPiped = true;
+            // Detect `-I <tok>`, `-I<tok>`, clustered `-0I{}`, `-0I {}`, `-i`, `-i<tok>`, `-0i`, `--replace`, `--replace=<tok>`
+            let replaceToken: string | null = null;
+            let dynamicReplace = false;
+            for (let xi = 0; xi < i; xi += 1) {
+              const xw = workRest[xi]!;
+              if (xw.value === '--') break;
+              if (xw.built) {
+                dynamicReplace = true;
+                noteUnread('xargs uses dynamic option');
+              }
+              if (xw.value === '--replace') {
+                replaceToken = '{}';
+                continue;
+              }
+              if (xw.value.startsWith('--replace=')) {
+                replaceToken = xw.value.slice('--replace='.length) || '{}';
+                continue;
+              }
+              if (xw.value.startsWith('--')) {
+                const eq = xw.value.indexOf('=');
+                if (eq > 0) {
+                  const flagName = xw.value.slice(0, eq);
+                  if (!spec.valueFlags?.has(flagName) && !spec.optionalLongFlags?.has(flagName)) {
+                    dynamicReplace = true;
+                    noteUnread(`xargs uses unrecognized or abbreviated long option "${xw.value}"`);
+                  }
+                } else if (spec.valueFlags?.has(xw.value)) {
+                  if (xi + 1 < i) xi += 1;
+                } else if (!spec.boolLongFlags?.has(xw.value) && !spec.optionalLongFlags?.has(xw.value)) {
+                  dynamicReplace = true;
+                  noteUnread(`xargs uses unrecognized or abbreviated long option "${xw.value}"`);
+                }
+                continue;
+              }
+              if (xw.value.startsWith('-') && xw.value.length > 1) {
+                for (let ci = 1; ci < xw.value.length; ci += 1) {
+                  const sf = `-${xw.value[ci]!}`;
+                  const rem = xw.value.slice(ci + 1);
+                  if (sf === '-I') {
+                    if (rem.length > 0) {
+                      replaceToken = rem;
+                    } else if (xi + 1 < i) {
+                      const tokWord = workRest[xi + 1]!;
+                      if (tokWord.built) {
+                        dynamicReplace = true;
+                        noteUnread('xargs -I uses dynamic replace token');
+                      }
+                      replaceToken = tokWord.value;
+                      xi += 1;
+                    }
+                    break;
+                  }
+                  if (sf === '-i') {
+                    replaceToken = rem.length > 0 ? rem : '{}';
+                    break;
+                  }
+                  if (spec.attachedOptionalFlags?.has(sf)) {
+                    break;
+                  }
+                  if (spec.valueFlags?.has(sf)) {
+                    if (rem.length === 0 && xi + 1 < i) xi += 1;
+                    break;
+                  }
+                }
+              }
+            }
+            if (dynamicReplace) {
+              forwardedWords = forwardedWords.map((fw) => ({ ...fw, built: true }));
+            } else if (replaceToken) {
+              forwardedWords = forwardedWords.map((fw) =>
+                fw.value.includes(replaceToken!)
+                  ? { ...fw, built: true }
+                  : fw,
+              );
+            } else {
+              // Standard `xargs cmd [args...]` appends dynamic stdin tokens as arguments to `cmd`
+              forwardedWords = [
+                ...forwardedWords,
+                { raw: '<xargs-stdin>', value: '', built: true, substitutions: [] },
+              ];
+            }
+          }
           const nextOpts: {
             readonly bypassFunctions?: boolean | undefined;
             readonly prefixAssignments?: readonly ShellWord[] | undefined;
@@ -2552,11 +4328,11 @@ export function walkShellCommand(
           } = {
             ...(spec.bypassFunctions ? { bypassFunctions: true } : {}),
             ...(runInSameShell && optionsWalk?.prefixAssignments ? { prefixAssignments: optionsWalk.prefixAssignments } : {}),
-            ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}),
+            ...(optionsWalk?.pipedStdin || xargsForcedPiped ? { pipedStdin: true } : {}),
             ...(!runInSameShell ? { externalExec: true } : {}),
           };
           walkProgramWords(
-            workRest.slice(i),
+            forwardedWords,
             redirects,
             childState,
             depth + 1,
@@ -2564,7 +4340,580 @@ export function walkShellCommand(
           );
         }
       }
+      if (!runInSameShell) {
+        mergeFilesystemWrites(state, childState);
+      }
       return;
+    }
+
+    // 7b. Inline non-shell interpreter code & local interpreter script files
+    //     (`python3 -c '...'`, `node -e '...'`, `bun -e '...'`, `deno --config ... eval '...'`,
+    //     `ruby -ne '...'`, `perl -pe '...'`, `php -r/-B/-E/-F/-R '...'`, plus positional scripts
+    //     like `python3 ./evil.py`, `node ./evil.js`, `bun ./evil.ts`, `deno run ./evil.ts`)
+    const isPythonProg =
+      prog === 'python'
+      || prog === 'pypy'
+      || /^python\d+(?:\.\d+)?t?$/.test(prog)
+      || /^pypy\d*(?:\.\d+)?$/.test(prog);
+    const isRubyProg = prog === 'ruby' || /^ruby\d+(?:\.\d+)?$/.test(prog);
+    const isPerlProg = prog === 'perl' || /^perl\d+(?:\.\d+)?$/.test(prog);
+    const isLuaProg = /^lua(?:jit)?\d*(?:\.\d+)?$/.test(prog);
+    const isPhpProg = prog === 'php' || /^php\d+(?:\.\d+)?$/.test(prog);
+    const isBunOrDenoProg = prog === 'bun' || prog === 'deno';
+    const isNodeProg =
+      prog === 'node'
+      || prog === 'nodejs'
+      || prog === 'tsx'
+      || prog === 'ts-node'
+      || /^node(?:js)?\d+(?:\.\d+)?$/.test(prog);
+    const isPwshProg = prog === 'pwsh' || prog === 'powershell';
+    const isOsascriptProg = prog === 'osascript';
+    const isTclProg = prog === 'tclsh' || prog === 'wish';
+    const isRscriptProg = prog === 'rscript';
+    const isJuliaProg = prog === 'julia';
+    const isGroovyProg = prog === 'groovy';
+    const isElixirProg = prog === 'elixir';
+    const isErlProg = prog === 'erl';
+    const isGuileProg = prog === 'guile';
+    const isRacketProg = prog === 'racket';
+    const isSwiftProg = prog === 'swift';
+    const inlineCodeSpec: {
+      readonly lang: string;
+      readonly shortChars: ReadonlySet<string>;
+      readonly longFlags: ReadonlySet<string>;
+      readonly otherValueShorts: ReadonlySet<string>;
+      readonly otherValueLongs: ReadonlySet<string>;
+      readonly attachedOptionalShorts?: ReadonlySet<string> | undefined;
+    } | undefined =
+      isPythonProg
+        ? {
+            lang: 'python',
+            shortChars: new Set(['c']),
+            longFlags: new Set<string>(),
+            otherValueShorts: new Set(['W', 'X', 'm', 'Q']),
+            otherValueLongs: new Set<string>(),
+          }
+        : isNodeProg
+          ? {
+              lang: 'javascript',
+              shortChars: new Set(['e', 'p']),
+              longFlags: new Set(['--eval', '--print']),
+              otherValueShorts: new Set(['r', 'C']),
+              otherValueLongs: new Set([
+                '--conditions', '--inspect-port', '--require', '--import', '--loader', '--experimental-loader',
+                '--env-file', '--env-file-if-exists', '--input-type', '--title', '--redirect-warnings',
+                '--diagnostic-dir', '--max-old-space-size', '--v8-pool-size', '--unhandled-rejections',
+                '--dns-result-order', '--cpu-prof-dir', '--cpu-prof-name', '--cpu-prof-interval',
+                '--heap-prof-dir', '--heap-prof-name', '--heap-prof-interval',
+              ]),
+            }
+          : isBunOrDenoProg
+            ? {
+                lang: 'javascript',
+                shortChars: new Set(['e', 'p']),
+                longFlags: new Set(['--eval', '--print']),
+                otherValueShorts: new Set(['r', 'F', 'd', 'l']),
+                otherValueLongs: new Set([
+                  ...BUN_VALUE_FLAGS,
+                  '--require', '--import', '--preload', '--experimental-loader',
+                ]),
+              }
+            : isRubyProg
+              ? {
+                  lang: 'ruby',
+                  shortChars: new Set(['e']),
+                  longFlags: new Set<string>(),
+                  otherValueShorts: new Set(['I', 'r', 'C', 'E', 'F', 'K']),
+                  otherValueLongs: new Set(['--encoding', '--external-encoding', '--internal-encoding']),
+                  attachedOptionalShorts: new Set(['x', 'i']),
+                }
+              : isPerlProg
+                ? {
+                    lang: 'perl',
+                    shortChars: new Set(['e', 'E']),
+                    longFlags: new Set<string>(),
+                    otherValueShorts: new Set(['I', 'M', 'm', 'F']),
+                    otherValueLongs: new Set<string>(),
+                    attachedOptionalShorts: new Set(['i', 'x']),
+                  }
+                : isLuaProg
+                  ? {
+                      lang: 'lua',
+                      shortChars: new Set(['e']),
+                      longFlags: new Set<string>(),
+                      otherValueShorts: new Set(['l']),
+                      otherValueLongs: new Set<string>(),
+                    }
+                  : isPhpProg
+                    ? {
+                        lang: 'php',
+                        shortChars: new Set(['r', 'B', 'E', 'F', 'R']),
+                        longFlags: new Set<string>(),
+                        otherValueShorts: new Set(['c', 'd', 'f', 'z']),
+                        otherValueLongs: new Set(['--define', '--file', '--php-ini', '--zend-extension']),
+                      }
+                    : isOsascriptProg
+                      ? {
+                          lang: 'applescript',
+                          shortChars: new Set(['e']),
+                          longFlags: new Set<string>(),
+                          otherValueShorts: new Set(['l', 's']),
+                          otherValueLongs: new Set<string>(),
+                        }
+                      : isPwshProg
+                        ? {
+                            lang: 'powershell',
+                            shortChars: new Set(['c', 'e']),
+                            longFlags: new Set(['--command', '--encodedcommand']),
+                            otherValueShorts: new Set(['f']),
+                            otherValueLongs: new Set(['--file', '--executionpolicy', '--workingdirectory']),
+                          }
+                        : isTclProg
+                          ? {
+                              lang: 'tcl',
+                              shortChars: new Set<string>(),
+                              longFlags: new Set<string>(),
+                              otherValueShorts: new Set<string>(),
+                              otherValueLongs: new Set(['--encoding']),
+                            }
+                          : isRscriptProg
+                            ? {
+                                lang: 'r',
+                                shortChars: new Set(['e']),
+                                longFlags: new Set<string>(),
+                                otherValueShorts: new Set<string>(),
+                                otherValueLongs: new Set<string>(),
+                              }
+                            : isJuliaProg
+                              ? {
+                                  lang: 'julia',
+                                  shortChars: new Set(['e', 'E']),
+                                  longFlags: new Set(['--eval']),
+                                  otherValueShorts: new Set(['L', 'p', 't', 'O']),
+                                  otherValueLongs: new Set(['--load', '--project', '--procs', '--threads']),
+                                }
+                              : isGroovyProg
+                                ? {
+                                    lang: 'groovy',
+                                    shortChars: new Set(['e']),
+                                    longFlags: new Set<string>(),
+                                    otherValueShorts: new Set(['c', 'd', 'l']),
+                                    otherValueLongs: new Set(['--encoding', '--classpath']),
+                                  }
+                                : isElixirProg
+                                  ? {
+                                      lang: 'elixir',
+                                      shortChars: new Set(['e']),
+                                      longFlags: new Set(['--eval', '--rpc-eval']),
+                                      otherValueShorts: new Set(['r', 'S']),
+                                      otherValueLongs: new Set(['--name', '--sname', '--cookie']),
+                                    }
+                                  : isErlProg
+                                    ? {
+                                        lang: 'erlang',
+                                        shortChars: new Set<string>(),
+                                        longFlags: new Set(['--eval']),
+                                        otherValueShorts: new Set<string>(),
+                                        otherValueLongs: new Set<string>(),
+                                      }
+                                    : isGuileProg
+                                      ? {
+                                          lang: 'scheme',
+                                          shortChars: new Set(['c']),
+                                          longFlags: new Set<string>(),
+                                          otherValueShorts: new Set(['e', 'l', 's', 'L']),
+                                          otherValueLongs: new Set(['--use-srfi']),
+                                        }
+                                      : isRacketProg
+                                        ? {
+                                            lang: 'racket',
+                                            shortChars: new Set(['e']),
+                                            longFlags: new Set(['--eval']),
+                                            otherValueShorts: new Set(['f', 't', 'r', 'l']),
+                                            otherValueLongs: new Set(['--load', '--require']),
+                                          }
+                                        : isSwiftProg
+                                          ? {
+                                              lang: 'swift',
+                                              shortChars: new Set(['e']),
+                                              longFlags: new Set<string>(),
+                                              otherValueShorts: new Set(['I', 'L', 'F', 'O']),
+                                              otherValueLongs: new Set(['--package-path']),
+                                            }
+                                          : undefined;
+    if (inlineCodeSpec) {
+      const interpState = cloneChildProcessState(state);
+      if (optionsWalk?.prefixAssignments?.length) {
+        applyEnvAssignments(optionsWalk.prefixAssignments, interpState);
+      }
+      const interpPiped = optionsWalk?.pipedStdin === true || state.stdinRedirected || hasInputRedirect(redirects);
+      let sawInlineCode = false;
+      let sawModuleFlag = false;
+      let firstPositionalIdx = -1;
+      const phpFileWords: ShellWord[] = [];
+
+      for (let ci = 0; ci < rest.length; ci += 1) {
+        const w = rest[ci]!;
+        if (w.value === '--') {
+          firstPositionalIdx = ci + 1;
+          break;
+        }
+        if (!w.value.startsWith('-') || w.value === '-') {
+          firstPositionalIdx = ci;
+          break;
+        }
+        if (isBunOrDenoProg && w.value === '--cwd') {
+          const dirWord = rest[ci + 1];
+          if (dirWord) {
+            applyDirectoryChange(interpState, dirWord);
+            ci += 1;
+          } else {
+            interpState.cwdOpaque = true;
+          }
+          continue;
+        }
+        if (isBunOrDenoProg && w.value.startsWith('--cwd=')) {
+          const rawEq = w.raw.indexOf('=');
+          applyDirectoryChange(
+            interpState,
+            {
+              raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice('--cwd='.length),
+              value: w.value.slice('--cwd='.length),
+              built: w.built,
+              substitutions: w.substitutions,
+            },
+            true,
+          );
+          continue;
+        }
+        if (isPwshProg && /^--?(?:c|command|e|ec|enc|encodedcommand)(?:=|:|$)/i.test(w.value)) {
+          sawInlineCode = true;
+          const sepIdx = w.value.search(/[=:]/);
+          if (sepIdx > 0) {
+            const code = w.value.slice(sepIdx + 1);
+            if (w.built) noteUnread(`${prog} ${w.value.slice(0, sepIdx)} executes dynamic code`);
+            if (code.trim()) visitor?.onCode?.({ language: 'powershell', code });
+          } else if (ci + 1 < rest.length) {
+            const codeWord = rest[ci + 1]!;
+            if (codeWord.built) noteUnread(`${prog} ${w.value} executes dynamic code`);
+            if (codeWord.value.trim()) visitor?.onCode?.({ language: 'powershell', code: codeWord.value });
+            ci += 1;
+          }
+          continue;
+        }
+        if (isPwshProg && /^--?(?:f|file)(?:=|:|$)/i.test(w.value)) {
+          const sepIdx = w.value.search(/[=:]/);
+          if (sepIdx > 0) {
+            const rawSep = w.raw.search(/[=:]/);
+            const fileVal = w.value.slice(sepIdx + 1);
+            inspectScriptFile(
+              {
+                raw: rawSep >= 0 ? w.raw.slice(rawSep + 1) : fileVal,
+                value: fileVal,
+                built: w.built,
+                substitutions: w.substitutions,
+              },
+              interpState,
+              depth,
+              false,
+              interpPiped,
+              false,
+              'powershell',
+            );
+          } else if (ci + 1 < rest.length) {
+            inspectScriptFile(rest[ci + 1]!, interpState, depth, false, interpPiped, false, 'powershell');
+            ci += 1;
+          }
+          continue;
+        }
+        if (isErlProg && (w.value === '-eval' || w.value === '-s' || w.value === '-run')) {
+          sawInlineCode = true;
+          if (ci + 1 < rest.length) {
+            const codeWord = rest[ci + 1]!;
+            if (codeWord.built) noteUnread(`erl ${w.value} executes dynamic code`);
+            if (codeWord.value.trim()) visitor?.onCode?.({ language: 'erlang', code: codeWord.value });
+            ci += 1;
+          }
+          continue;
+        }
+        if (w.value.startsWith('--')) {
+          const eq = w.value.indexOf('=');
+          const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
+          if (inlineCodeSpec.longFlags.has(flagName)) {
+            sawInlineCode = true;
+            if (eq > 0) {
+              const code = w.value.slice(eq + 1);
+              if (w.built) noteUnread(`${prog} ${flagName} executes dynamic code`);
+              if (code.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code });
+            } else if (ci + 1 < rest.length) {
+              const codeWord = rest[ci + 1]!;
+              if (codeWord.built) noteUnread(`${prog} ${flagName} executes dynamic code`);
+              if (codeWord.value.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code: codeWord.value });
+              ci += 1;
+            }
+          } else if (isPhpProg && flagName === '--file') {
+            if (eq > 0) {
+              const rawEq = w.raw.indexOf('=');
+              phpFileWords.push({
+                raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(eq + 1),
+                value: w.value.slice(eq + 1),
+                built: w.built,
+                substitutions: w.substitutions,
+              });
+            } else if (ci + 1 < rest.length) {
+              phpFileWords.push(rest[ci + 1]!);
+              ci += 1;
+            }
+          } else if (eq < 0 && inlineCodeSpec.otherValueLongs.has(flagName)) {
+            if (ci + 1 < rest.length) ci += 1;
+          }
+          continue;
+        }
+        if (w.value.startsWith('-') && w.value.length > 1) {
+          for (let k = 1; k < w.value.length; k += 1) {
+            const ch = w.value[k]!;
+            if (inlineCodeSpec.shortChars.has(ch)) {
+              sawInlineCode = true;
+              const attached = w.value.slice(k + 1);
+              if (attached.length > 0) {
+                if (w.built) noteUnread(`${prog} -${ch} executes dynamic code`);
+                if (attached.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code: attached });
+              } else if (ci + 1 < rest.length) {
+                const codeWord = rest[ci + 1]!;
+                if (codeWord.built) noteUnread(`${prog} -${ch} executes dynamic code`);
+                if (codeWord.value.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code: codeWord.value });
+                ci += 1;
+              }
+              break;
+            }
+            if (isPythonProg && ch === 'm') {
+              sawModuleFlag = true;
+              if (k + 1 === w.value.length && ci + 1 < rest.length) ci += 1;
+              break;
+            }
+            if (isRubyProg && ch === 'C') {
+              const attached = w.value.slice(k + 1);
+              if (attached.length > 0) {
+                applyDirectoryChange(interpState, { raw: attached, value: attached, built: w.built, substitutions: w.substitutions }, true);
+              } else if (ci + 1 < rest.length) {
+                applyDirectoryChange(interpState, rest[ci + 1]!);
+                ci += 1;
+              }
+              break;
+            }
+            if (isPhpProg && ch === 'f') {
+              const attached = w.value.slice(k + 1);
+              if (attached.length > 0) {
+                phpFileWords.push({ raw: attached, value: attached, built: w.built, substitutions: w.substitutions });
+              } else if (ci + 1 < rest.length) {
+                phpFileWords.push(rest[ci + 1]!);
+                ci += 1;
+              }
+              break;
+            }
+            if (isPerlProg && (ch === '0' || ch === 'l')) {
+              if (
+                ch === '0'
+                && k + 2 < w.value.length
+                && (w.value[k + 1] === 'x' || w.value[k + 1] === 'X')
+                && /[0-9a-fA-F]/.test(w.value[k + 2]!)
+              ) {
+                k += 2;
+                while (k + 1 < w.value.length && /[0-9a-fA-F]/.test(w.value[k + 1]!)) {
+                  k += 1;
+                }
+              } else {
+                while (k + 1 < w.value.length && /[0-7]/.test(w.value[k + 1]!)) {
+                  k += 1;
+                }
+              }
+              continue;
+            }
+            if (inlineCodeSpec.attachedOptionalShorts?.has(ch)) {
+              const attached = w.value.slice(k + 1);
+              if (ch === 'x' && (isPerlProg || isRubyProg) && attached.length > 0) {
+                applyDirectoryChange(
+                  interpState,
+                  { raw: attached, value: attached, built: w.built, substitutions: w.substitutions },
+                  true,
+                );
+              }
+              break;
+            }
+            if (inlineCodeSpec.otherValueShorts.has(ch)) {
+              if (k + 1 === w.value.length && ci + 1 < rest.length) {
+                ci += 1;
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      for (const phpFile of phpFileWords) {
+        inspectScriptFile(phpFile, interpState, depth, false, interpPiped, false, 'php');
+      }
+
+      const isPipedOrInheritedStdin = optionsWalk?.pipedStdin === true || state.stdinRedirected;
+      const inputRedirects = redirects.filter((r) => {
+        const op = r.operator.replace(/^\d+/, '');
+        return op === '<' || op === '<>' || op === '<&' || op.startsWith('<<');
+      });
+      const isBenignQuery =
+        rest.length > 0
+        && rest.every(
+          (w) =>
+            !w.built
+            && (
+              w.value === '-V'
+              || w.value === '--version'
+              || w.value === '-h'
+              || w.value === '--help'
+              || (!isPythonProg && w.value === '-v')
+            ),
+        );
+      const inspectStdinCode = (label: string): void => {
+        if (isPipedOrInheritedStdin) {
+          noteUnread(`${label} reads code from standard input`);
+          return;
+        }
+        if (inputRedirects.length > 0) {
+          for (const redir of inputRedirects) {
+            const op = redir.operator.replace(/^\d+/, '');
+            if (op === '<' || op === '<>') {
+              if (!readScripts) {
+                noteUnread(`${label} reads code from redirected file "${redir.target.value}"`);
+              } else {
+                inspectScriptFile(redir.target, interpState, depth, false, false, false, inlineCodeSpec.lang);
+              }
+            } else if (op === '<<<') {
+              if (redir.target.value.trim()) {
+                visitor?.onCode?.({ language: inlineCodeSpec.lang, code: redir.target.value });
+              }
+              noteUnread(`${label} reads code from here-string (${redir.operator})`);
+            } else {
+              noteUnread(`${label} reads code from here-document/fd redirect (${redir.operator})`);
+            }
+          }
+          return;
+        }
+        noteUnread(`${label} reads code from standard input`);
+      };
+
+      if (firstPositionalIdx >= 0 && firstPositionalIdx < rest.length) {
+        const firstPos = rest[firstPositionalIdx]!;
+        if (prog === 'deno') {
+          if (firstPos.value === 'eval') {
+            for (let di = firstPositionalIdx + 1; di < rest.length; di += 1) {
+              const dw = rest[di]!;
+              if (dw.value === '--') {
+                if (di + 1 < rest.length) {
+                  const codeWord = rest[di + 1]!;
+                  if (codeWord.built) noteUnread('deno eval executes dynamic code');
+                  if (codeWord.value.trim()) visitor?.onCode?.({ language: 'javascript', code: codeWord.value });
+                }
+                break;
+              }
+              if (dw.value.startsWith('-')) {
+                if (!dw.value.includes('=') && inlineCodeSpec.otherValueLongs.has(dw.value) && di + 1 < rest.length) {
+                  di += 1;
+                }
+                continue;
+              }
+              if (dw.built) noteUnread('deno eval executes dynamic code');
+              if (dw.value.trim()) visitor?.onCode?.({ language: 'javascript', code: dw.value });
+              break;
+            }
+          } else if (firstPos.value === 'run') {
+            let runTarget: ShellWord | undefined;
+            for (let di = firstPositionalIdx + 1; di < rest.length; di += 1) {
+              const dw = rest[di]!;
+              if (dw.value === '--') {
+                runTarget = rest[di + 1];
+                break;
+              }
+              if (dw.value === '--cwd' && di + 1 < rest.length) {
+                applyDirectoryChange(interpState, rest[di + 1]!);
+                di += 1;
+                continue;
+              }
+              if (dw.value.startsWith('--cwd=')) {
+                const rawEq = dw.raw.indexOf('=');
+                applyDirectoryChange(
+                  interpState,
+                  {
+                    raw: rawEq >= 0 ? dw.raw.slice(rawEq + 1) : dw.value.slice('--cwd='.length),
+                    value: dw.value.slice('--cwd='.length),
+                    built: dw.built,
+                    substitutions: dw.substitutions,
+                  },
+                  true,
+                );
+                continue;
+              }
+              if (dw.value.startsWith('-') && dw.value !== '-') {
+                if (!dw.value.includes('=') && inlineCodeSpec.otherValueLongs.has(dw.value) && di + 1 < rest.length) {
+                  di += 1;
+                }
+                continue;
+              }
+              runTarget = dw;
+              break;
+            }
+            if (runTarget && runTarget.value === '-') {
+              if (!sawInlineCode) inspectStdinCode('deno run');
+            } else if (runTarget && !runTarget.value.includes(':')) {
+              inspectScriptFile(runTarget, interpState, depth, false, interpPiped, false, 'javascript');
+            }
+          } else if (!sawInlineCode && firstPos.value === '-') {
+            inspectStdinCode(prog);
+          } else if (
+            !sawInlineCode
+            && firstPos.value !== '-'
+            && firstPos.value !== 'repl'
+            && !firstPos.value.includes(':')
+            && (firstPos.built || firstPos.value.includes('/') || /\.[cm]?[jt]sx?$/.test(firstPos.value))
+          ) {
+            inspectScriptFile(firstPos, interpState, depth, false, interpPiped, false, 'javascript');
+          }
+        } else if (prog === 'bun') {
+          if (!sawInlineCode && firstPos.value === '-') {
+            inspectStdinCode(prog);
+          } else if (
+            !sawInlineCode
+            && firstPos.value !== '-'
+            && firstPos.value !== 'repl'
+            && (firstPos.built || firstPos.value.includes('/') || /\.[cm]?[jt]sx?$/.test(firstPos.value))
+          ) {
+            inspectScriptFile(firstPos, interpState, depth, false, interpPiped, false, 'javascript');
+          }
+        } else if (prog === 'swift') {
+          if (!sawInlineCode && firstPos.value === '-') {
+            inspectStdinCode(prog);
+          } else if (
+            !sawInlineCode
+            && firstPos.value !== '-'
+            && firstPos.value !== 'repl'
+            && (firstPos.built || firstPos.value.includes('/') || firstPos.value.endsWith('.swift'))
+          ) {
+            inspectScriptFile(firstPos, interpState, depth, false, interpPiped, false, 'swift');
+          }
+        } else if (!sawInlineCode && !sawModuleFlag && phpFileWords.length === 0) {
+          if (firstPos.value === '-') {
+            inspectStdinCode(prog);
+          } else {
+            inspectScriptFile(firstPos, interpState, depth, false, interpPiped, false, inlineCodeSpec.lang);
+          }
+        }
+      } else if (
+        !sawInlineCode
+        && !sawModuleFlag
+        && phpFileWords.length === 0
+        && !isBenignQuery
+        && (interpPiped || inputRedirects.length > 0)
+      ) {
+        inspectStdinCode(prog);
+      }
     }
 
     // 8. Direct local script execution (`./tidy.sh`, `./deploy`, `scripts/evil`, `../run`, `/path/to/script`, `~/bin/tool`)
@@ -2588,12 +4937,35 @@ export function walkShellCommand(
   };
 
   const walkSimpleCommand = (node: CommandNode, state: WalkState, depth: number, pipedStdin = false): void => {
+    for (const a of node.assignments) {
+      allAssignments.push(a.value);
+    }
     inspectWordsForSubstitutions(node.assignments, state, depth);
     inspectWordsForSubstitutions(node.words, state, depth);
     for (const r of node.redirects) {
       inspectWordsForSubstitutions([r.target], state, depth);
     }
     if (node.words.length > 0) {
+      if (node.assignments.length > 0) {
+        for (const a of node.assignments) {
+          const eq = findAssignmentEquals(a.value);
+          const rawEq = findAssignmentEquals(a.raw);
+          const lhs = (eq >= 0 ? a.value.slice(0, eq) : a.value).replace(/\+$/, '');
+          const rawLhs = (rawEq >= 0 ? a.raw.slice(0, rawEq) : a.raw).replace(/\+$/, '');
+          scanArraySubscripts(lhs, rawLhs, state);
+          const varName = stripArraySubscript(lhs);
+          if (eq > 0 && varName && state.integers.has(varName)) {
+            const val = a.value.slice(eq + 1);
+            recordArithmeticAssignments(val, state);
+            const rawRhs = rawEq >= 0 ? a.raw.slice(rawEq + 1) : '';
+            if (a.built && (rawEq < 0 || rawRhs.includes('$') || rawRhs.includes('`') || a.substitutions.length > 0)) {
+              markDynamicVarMutation(state);
+              noteUnread(`Dynamic arithmetic assignment to integer variable "${varName}"`);
+            }
+          }
+        }
+      }
+      recordWriteRedirects(node.redirects, state);
       const opts: {
         readonly prefixAssignments?: readonly ShellWord[] | undefined;
         readonly pipedStdin?: boolean | undefined;
@@ -2608,9 +4980,15 @@ export function walkShellCommand(
         depth,
         Object.keys(opts).length > 0 ? opts : undefined,
       );
-    } else if (node.assignments.length > 0) {
-      // Bare variable assignment (`CDPATH=/foo`, `HOME=/bar`) persists in the current shell.
-      applyEnvAssignments(node.assignments, state);
+    } else {
+      if (node.assignments.length > 0) {
+        // Bare variable assignment (`CDPATH=/foo`, `HOME=/bar`) persists in the current shell.
+        applyEnvAssignments(node.assignments, state);
+      }
+      if (node.redirects.length > 0) {
+        recordWriteRedirects(node.redirects, state);
+        emitRedirectOnlyProgram(node.redirects, state);
+      }
     }
   };
 
@@ -2636,6 +5014,9 @@ export function walkShellCommand(
       lastpipeEnabled: false,
       pathMutated: false,
       bashEnvWords: [],
+      integers: new Set(),
+      writtenPaths: new Set(),
+      opaqueWrite: false,
     },
     0,
   );
@@ -2646,5 +5027,7 @@ export function walkShellCommand(
     tooDeep,
     scriptTooLarge,
     reconstructedCommands: [...new Set(reconstructedCommands)],
+    assignments: [...new Set(allAssignments)],
+    binaryExecutables,
   };
 }

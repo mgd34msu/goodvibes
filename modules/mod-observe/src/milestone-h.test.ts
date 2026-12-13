@@ -1,9 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import type { AnsweredEntry, DecisionEntry, DecisionLog } from '@goodvibes/judgment';
+import { homedir, userInfo } from 'node:os';
+import type { AnsweredEntry, DecisionEntry, DecisionId, DecisionLog, DecisionVolumeEntry } from '@goodvibes/judgment';
 import {
+  buildOtlpDeltaMetricsPayload,
+  buildOtlpTracesPayload,
   computeJudgmentAccuracy,
   computeJudgmentDrift,
+  createObserveModule,
+  evaluateVolumeBreaches,
   JudgmentVolumeMonitor,
   ObserveService,
   OtlpExporter,
@@ -259,5 +264,850 @@ describe('Milestone H: mod-observe live OTLP exporter, spans, and judgment accur
     expect(svc2.checkJudgmentVolume().settings.budgets).toHaveLength(1);
     svc2.dispose();
     db.close();
+  });
+
+  test('enforces DELTA OTLP temporality, cancels response bodies without buffering, rejects missing budget match, survives bad persisted OTLP URL, and guards malformed span JSON', async () => {
+    const db = new Database(':memory:');
+    try {
+      // 1. OTLP exporter cancels response body instead of buffering via arrayBuffer()
+      let cancelCalled = false;
+      let arrayBufferCalled = false;
+      const sentBodies: unknown[] = [];
+      const fakeFetch = (async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        if (typeof init?.body === 'string') {
+          sentBodies.push(JSON.parse(init.body));
+        }
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            cancel: async () => { cancelCalled = true; },
+          },
+          arrayBuffer: async () => {
+            arrayBufferCalled = true;
+            return new ArrayBuffer(0);
+          },
+        } as unknown as Response;
+      }) as unknown as typeof fetch;
+
+      const svc = new ObserveService(db, { fetchImpl: fakeFetch });
+      svc.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318', serviceName: 'gv-delta' });
+      svc.recordUsage({ sessionId: 's1', driverId: 'native', model: 'm1', inputTokens: 120, outputTokens: 45, costUsd: 0.02 });
+      const flushRes = await svc.flushOtlp();
+      expect(flushRes.exported).toBe(1);
+      expect(cancelCalled).toBe(true);
+      expect(arrayBufferCalled).toBe(false);
+
+      // 2. Enqueued OTLP sum metrics use AGGREGATION_TEMPORALITY_DELTA (1) with startTimeUnixNano + timeUnixNano
+      const payload = sentBodies[0] as {
+        resourceMetrics: Array<{
+          scopeMetrics: Array<{
+            metrics: Array<{
+              name: string;
+              sum?: { aggregationTemporality: number; isMonotonic: boolean; dataPoints: Array<{ startTimeUnixNano?: string; timeUnixNano: string; asInt: string }> };
+            }>;
+          }>;
+        }>;
+      };
+      const metrics = payload.resourceMetrics[0]!.scopeMetrics[0]!.metrics;
+      const inMetric = metrics.find((m) => m.name === 'goodvibes.tokens.input')!;
+      const outMetric = metrics.find((m) => m.name === 'goodvibes.tokens.output')!;
+      expect(inMetric.sum?.aggregationTemporality).toBe(1);
+      expect(inMetric.sum?.isMonotonic).toBe(true);
+      expect(inMetric.sum?.dataPoints[0]?.asInt).toBe('120');
+      expect(inMetric.sum?.dataPoints[0]?.startTimeUnixNano).toBeDefined();
+      expect(outMetric.sum?.aggregationTemporality).toBe(1);
+      expect(outMetric.sum?.dataPoints[0]?.asInt).toBe('45');
+
+      const snapshot = svc.exportOtlpPayload(1) as typeof payload;
+      const snapIn = snapshot.resourceMetrics[0]!.scopeMetrics[0]!.metrics.find((m) => m.name === 'goodvibes.tokens.input')!;
+      expect(snapIn.sum?.aggregationTemporality).toBe(1);
+
+      // 3. Volume budget validation requires non-empty `match` for scope: 'battery' | 'site' (service + RPC schema)
+      expect(() =>
+        svc.configureVolumeMonitor({
+          enabled: true,
+          budgets: [{ name: 'missing-match', scope: 'battery', kind: 'decisions', maximum: 10 }],
+        }),
+      ).toThrow(/match/i);
+      expect(() =>
+        svc.configureVolumeMonitor({
+          enabled: true,
+          budgets: [{ name: 'blank-site', scope: 'site', match: '   ', kind: 'decisions', maximum: 10 }],
+        }),
+      ).toThrow(/match/i);
+
+      const schemas = new Map<string, { parse: (v: unknown) => unknown }>();
+      const mod = createObserveModule(db);
+      mod.setup({
+        registerRpc: (def) => {
+          if (def.inputSchema) schemas.set(def.method, def.inputSchema);
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+      expect(() =>
+        schemas.get('observe.judgment.volume.configure')!.parse({
+          budgets: [{ name: 'bad-rpc', scope: 'site', kind: 'decisions', maximum: 5 }],
+        }),
+      ).toThrow();
+      mod.dispose?.();
+
+      // 4. Malformed attributes_json in mod_observe_spans does not crash listSpans
+      svc.recordSpan({ name: 'ok.span', kind: 'turn', startTimeMs: 100, endTimeMs: 200 });
+      db.query('UPDATE mod_observe_spans SET attributes_json = ?').run('{broken-json');
+      const spans = svc.listSpans(10);
+      expect(spans).toHaveLength(1);
+      expect(spans[0]!.attributes).toEqual({});
+      svc.dispose();
+
+      // 5. Corrupted / disallowed persisted OTLP URL does not crash ObserveService startup
+      db.query('INSERT OR REPLACE INTO mod_observe_otlp_config (id, enabled, endpoint, service_name) VALUES (1, 1, ?, ?)').run(
+        'http://169.254.169.254/latest/meta-data',
+        'bad',
+      );
+      const recovered = new ObserveService(db);
+      expect(recovered.getOtlpStatus().enabled).toBe(false);
+      expect(recovered.getOtlpStatus().endpoint).toBe('');
+      recovered.dispose();
+
+      // 6. Corrupted persisted mod_observe_volume_budgets rows never crash ObserveService startup
+      const emptyLog: DecisionLog = {
+        append: () => {},
+        query: () => [],
+        queryVolume: () => [],
+      } as unknown as DecisionLog;
+
+      // a) Non-array JSON object in budgets_json
+      db.query(`
+        INSERT OR REPLACE INTO mod_observe_volume_budgets
+        (id, enabled, budgets_json, interval_ms, window_ms, row_limit)
+        VALUES (1, 1, '{"bad":true}', 60000, 3600000, 10000)
+      `).run();
+      const nonArrSvc = new ObserveService(db, { decisionLog: () => emptyLog });
+      const nonArrStatus = nonArrSvc.checkJudgmentVolume();
+      expect(nonArrStatus.settings.enabled).toBe(false);
+      expect(nonArrStatus.settings.budgets).toEqual([]);
+      nonArrSvc.dispose();
+
+      // b) Invalid budget entry (battery scope missing required match) fails safe instead of crashing constructor
+      db.query(`
+        INSERT OR REPLACE INTO mod_observe_volume_budgets
+        (id, enabled, budgets_json, interval_ms, window_ms, row_limit)
+        VALUES (1, 1, '[{"name":"broken","scope":"battery","kind":"decisions","maximum":5}]', 60000, 3600000, 10000)
+      `).run();
+      const invalidBudgetSvc = new ObserveService(db, { decisionLog: () => emptyLog });
+      const invalidStatus = invalidBudgetSvc.checkJudgmentVolume();
+      expect(invalidStatus.settings.enabled).toBe(false);
+      expect(invalidStatus.settings.budgets).toEqual([]);
+      invalidBudgetSvc.dispose();
+
+      // c) Malformed JSON in budgets_json fails safe cleanly
+      db.query(`
+        INSERT OR REPLACE INTO mod_observe_volume_budgets
+        (id, enabled, budgets_json, interval_ms, window_ms, row_limit)
+        VALUES (1, 1, '[{not-json', 60000, 3600000, 10000)
+      `).run();
+      const malformedSvc = new ObserveService(db, { decisionLog: () => emptyLog });
+      expect(malformedSvc.checkJudgmentVolume().settings.enabled).toBe(false);
+      malformedSvc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Round-3 audit regressions: recordSpan validates/normalizes W3C traceId, spanId, and parentSpanId', () => {
+    const db = new Database(':memory:');
+    try {
+      const svc = new ObserveService(db);
+
+      // Non-hex traceId (e.g., turn_abc) is replaced with a valid 32-hex lowercase non-zero OTLP traceId
+      const nonHex = svc.recordSpan({
+        name: 'turn.run',
+        kind: 'turn',
+        startTimeMs: 1000,
+        endTimeMs: 1100,
+        traceId: 'turn_abc',
+        parentSpanId: 'not-a-span-id',
+      });
+      expect(nonHex.traceId).toMatch(/^[0-9a-f]{32}$/);
+      expect(nonHex.traceId).not.toBe('0'.repeat(32));
+      expect(nonHex.spanId).toMatch(/^[0-9a-f]{16}$/);
+      expect(nonHex.spanId).not.toBe('0'.repeat(16));
+      expect(nonHex.parentSpanId).toBeUndefined();
+
+      // All-zero W3C traceId / spanId / parentSpanId are rejected per W3C Trace Context spec
+      const allZero = svc.recordSpan({
+        name: 'turn.zero',
+        kind: 'turn',
+        startTimeMs: 2000,
+        endTimeMs: 2100,
+        traceId: '0'.repeat(32),
+        spanId: '0'.repeat(16),
+        parentSpanId: '0'.repeat(16),
+      });
+      expect(allZero.traceId).toMatch(/^[0-9a-f]{32}$/);
+      expect(allZero.traceId).not.toBe('0'.repeat(32));
+      expect(allZero.spanId).toMatch(/^[0-9a-f]{16}$/);
+      expect(allZero.spanId).not.toBe('0'.repeat(16));
+      expect(allZero.parentSpanId).toBeUndefined();
+
+      // Valid 32-hex traceId and 16-hex spanId/parentSpanId are preserved and normalized to lowercase
+      const validTrace = '0123456789ABCDEF0123456789ABCDEF';
+      const validSpan = 'FEDCBA9876543210';
+      const validParent = '0011223344556677';
+      const preserved = svc.recordSpan({
+        name: 'tool.exec',
+        kind: 'tool',
+        startTimeMs: 3000,
+        endTimeMs: 3050,
+        traceId: validTrace,
+        spanId: validSpan,
+        parentSpanId: validParent,
+      });
+      expect(preserved.traceId).toBe(validTrace.toLowerCase());
+      expect(preserved.spanId).toBe(validSpan.toLowerCase());
+      expect(preserved.parentSpanId).toBe(validParent);
+
+      svc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Round-6 audit regression: JudgmentVolumeMonitor.check retries alert notification after a transient notify throw', () => {
+    let entriesCount = 7;
+    let throwNext = true;
+    let notifyAttempts = 0;
+    const delivered: JudgmentVolumeAlert[] = [];
+
+    const fakeLog: Pick<DecisionLog, 'query' | 'queryVolume'> = {
+      query: () => [],
+      queryVolume: () => Array.from({ length: entriesCount }, (_, i) => ({
+        id: `vr6_${i}` as AnsweredEntry['id'],
+        context: { battery: 'policy.gate', site: 'daemon' },
+        volume: { targetAttempts: 1, wireAttempts: 2, unknownDispatchAttempts: 0, callsWithoutAttemptEvidence: 0 },
+      })),
+    };
+
+    const monitor = new JudgmentVolumeMonitor({
+      log: fakeLog,
+      settings: {
+        enabled: true,
+        budgets: [{ name: 'gate-hourly', scope: 'battery', match: 'policy.gate', kind: 'wireAttempts', maximum: 10 }],
+        limit: 20,
+      },
+      notify: (alert) => {
+        notifyAttempts += 1;
+        if (throwNext) {
+          throwNext = false;
+          throw new Error('transient sink failure');
+        }
+        delivered.push(alert);
+      },
+    });
+
+    // Check #1: breach detected, notify throws -> monitor survives without suppressing future retries
+    expect(monitor.check().kind).toBe('budget-exceeded');
+    expect(notifyAttempts).toBe(1);
+    expect(delivered).toHaveLength(0);
+
+    // Check #2: breach persists -> retried and delivered!
+    expect(monitor.check().kind).toBe('budget-exceeded');
+    expect(notifyAttempts).toBe(2);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.kind).toBe('budget-exceeded');
+
+    // Check #3: same breach persists after successful delivery -> deduplicated
+    expect(monitor.check().kind).toBe('budget-exceeded');
+    expect(notifyAttempts).toBe(2);
+    expect(delivered).toHaveLength(1);
+
+    // Check #4 & #5: transient throw on recovery also retries cleanly
+    entriesCount = 1;
+    throwNext = true;
+    expect(monitor.check().kind).toBe('recovered');
+    expect(notifyAttempts).toBe(3);
+    expect(delivered).toHaveLength(1);
+
+    expect(monitor.check().kind).toBe('recovered');
+    expect(notifyAttempts).toBe(4);
+    expect(delivered).toHaveLength(2);
+    expect(delivered[1]!.kind).toBe('recovered');
+
+    monitor.dispose();
+  });
+
+  test('Area 5 R4 regressions: OtlpExporter pins validated IPs on default transport, refuses 3xx redirects, and blocks DNS rebinding to metadata IPs', async () => {
+    const received: Array<{ path: string; host: string | null; auth: string | null }> = [];
+    let redirectHits = 0;
+    let rebindHits = 0;
+
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req): Response {
+        const url = new URL(req.url);
+        received.push({
+          path: url.pathname,
+          host: req.headers.get('host'),
+          auth: req.headers.get('authorization'),
+        });
+        if (url.pathname === '/redirect/v1/metrics') {
+          redirectHits += 1;
+          return new Response('', {
+            status: 302,
+            headers: { Location: `http://127.0.0.1:${url.port}/ok/v1/metrics` },
+          });
+        }
+        if (url.pathname === '/rebind/v1/metrics') {
+          rebindHits += 1;
+          return new Response('temporary overload', { status: 503 });
+        }
+        return new Response('{}', { status: 200 });
+      },
+    });
+
+    try {
+      // 1. Default transport (fetchImpl omitted -> uses pinnedHttpRequestAnyAddress) delivers to pinned loopback
+      //    while preserving the logical Host header and Authorization header
+      const pinnedExporter = new OtlpExporter({
+        config: {
+          enabled: true,
+          endpoint: `http://localhost:${server.port}/ok`,
+          maxRetries: 0,
+        },
+        getAuthHeader: () => 'Bearer pinned-otlp-token',
+      });
+      expect(pinnedExporter.enqueue('metrics', { resourceMetrics: [] })).toBe(true);
+      const okRes = await pinnedExporter.flush();
+      expect(okRes).toEqual({ exported: 1, failed: 0 });
+      expect(received).toHaveLength(1);
+      expect(received[0]!.path).toBe('/ok/v1/metrics');
+      expect(received[0]!.host).toBe(`localhost:${server.port}`);
+      expect(received[0]!.auth).toBe('Bearer pinned-otlp-token');
+
+      // 2. Explicit 3xx redirect refusal on real pinned transport (never follows redirect and does not retry;
+      //    note global fetch with redirect:'error' throws TypeError instead of returning a 3xx status, so
+      //    receiving the exact error string proves pinnedHttpRequestAnyAddress ran and explicitly refused 3xx)
+      const redirectExporter = new OtlpExporter({
+        config: {
+          enabled: true,
+          endpoint: `http://127.0.0.1:${server.port}/redirect`,
+          maxRetries: 2,
+        },
+        sleepImpl: async () => {},
+      });
+      redirectExporter.enqueue('metrics', { resourceMetrics: [] });
+      const redirRes = await redirectExporter.flush();
+      expect(redirRes).toEqual({ exported: 0, failed: 1 });
+      expect(redirectExporter.status().lastError).toBe('OTLP collector redirects are not allowed');
+      expect(redirectHits).toBe(1);
+      expect(received.filter((r) => r.path === '/ok/v1/metrics')).toHaveLength(1);
+
+      // 3. DNS rebinding to cloud metadata IP on retry #2 is rejected fail-closed before any second request
+      let lookupCount = 0;
+      const rebindExporter = new OtlpExporter({
+        config: {
+          enabled: true,
+          endpoint: `http://rebind.example.test:${server.port}/rebind`,
+          maxRetries: 2,
+        },
+        fetchImpl: (async (): Promise<Response> => {
+          rebindHits += 1;
+          return new Response('temporary overload', { status: 503 });
+        }) as unknown as typeof fetch,
+        dnsLookupFn: async () => {
+          lookupCount += 1;
+          return lookupCount === 1
+            ? [{ address: '127.0.0.1' }]
+            : [{ address: '169.254.169.254' }];
+        },
+        sleepImpl: async () => {},
+      });
+      rebindExporter.enqueue('metrics', { resourceMetrics: [] });
+      const rebindRes = await rebindExporter.flush();
+      expect(rebindRes).toEqual({ exported: 0, failed: 1 });
+      expect(lookupCount).toBe(2);
+      expect(rebindHits).toBe(1);
+      expect(rebindExporter.status().lastError).toMatch(/metadata|blocked/i);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test('Area 5 R6 regression: recordSpan export-redacts input.name (including getExtraSecrets) BEFORE 128-char slice and buildOtlpTracesPayload scrubs span/service strings', async () => {
+    const db = new Database(':memory:');
+    try {
+      const syntheticPat = ['ghp', '_', 'M'.repeat(36)].join('');
+      const patPrefix = syntheticPat.slice(0, 10);
+      const extraSecret = ['gv', '_', 'extra', '_', '998877665544'].join('');
+      const extraPrefix = extraSecret.slice(0, 9);
+
+      const exportedBodies: string[] = [];
+      const fakeFetch = (async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        if (typeof init?.body === 'string') exportedBodies.push(init.body);
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const svc = new ObserveService(db, {
+        getExtraSecrets: () => [extraSecret],
+        fetchImpl: fakeFetch,
+      });
+      svc.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318', serviceName: 'gv-r6-observe' });
+
+      // 1. Issuer secret straddling offset 128 (starts at 101, spans 101..140; redacted token fits inside 128)
+      const boundaryPatName = `span.${'a'.repeat(95)} ${syntheticPat} tail`;
+      const sp1 = svc.recordSpan({
+        name: boundaryPatName,
+        kind: 'tool',
+        startTimeMs: 1_000,
+        endTimeMs: 1_050,
+      });
+      expect(sp1.name).toContain('[REDACTED_GITHUB_TOKEN]');
+      expect(sp1.name).not.toContain(syntheticPat);
+      expect(sp1.name).not.toContain(patPrefix);
+      expect(sp1.name.length).toBeLessThanOrEqual(128);
+
+      // 2. Extra secret from getExtraSecrets straddling offset 128 (starts at 115, spans 115..135)
+      const boundaryExtraName = `span.${'b'.repeat(109)} ${extraSecret} tail`;
+      const sp2 = svc.recordSpan({
+        name: boundaryExtraName,
+        kind: 'turn',
+        startTimeMs: 2_000,
+        endTimeMs: 2_050,
+      });
+      expect(sp2.name).toContain('[REDACTED]');
+      expect(sp2.name).not.toContain(extraSecret);
+      expect(sp2.name).not.toContain(extraPrefix);
+      expect(sp2.name.length).toBeLessThanOrEqual(128);
+
+      // Verify persisted SQLite spans and flushed OTLP payloads contain zero leaked secrets/prefixes
+      const listed = svc.listSpans(10);
+      expect(listed).toHaveLength(2);
+      const serializedListed = JSON.stringify(listed);
+      expect(serializedListed).not.toContain(syntheticPat);
+      expect(serializedListed).not.toContain(patPrefix);
+      expect(serializedListed).not.toContain(extraSecret);
+      expect(serializedListed).not.toContain(extraPrefix);
+
+      const flushRes = await svc.flushOtlp();
+      expect(flushRes.exported).toBe(2);
+      const serializedExported = exportedBodies.join('\n');
+      expect(serializedExported).toContain('[REDACTED_GITHUB_TOKEN]');
+      expect(serializedExported).toContain('[REDACTED]');
+      expect(serializedExported).not.toContain(syntheticPat);
+      expect(serializedExported).not.toContain(patPrefix);
+      expect(serializedExported).not.toContain(extraSecret);
+      expect(serializedExported).not.toContain(extraPrefix);
+
+      // 3. Direct buildOtlpTracesPayload call also export-redacts span name & serviceName
+      const directPayload = JSON.stringify(
+        buildOtlpTracesPayload(
+          [
+            {
+              id: 'spn_direct',
+              traceId: '0123456789abcdef0123456789abcdef',
+              spanId: '0123456789abcdef',
+              name: `direct ${syntheticPat}`,
+              kind: 'system',
+              startTimeMs: 100,
+              endTimeMs: 200,
+              status: 'ok',
+              attributes: { 'tool.name': `tool ${syntheticPat}` },
+            },
+          ],
+          `svc-${syntheticPat}`,
+        ),
+      );
+      expect(directPayload).toContain('[REDACTED_GITHUB_TOKEN]');
+      expect(directPayload).not.toContain(syntheticPat);
+      expect(directPayload).not.toContain(patPrefix);
+
+      svc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R7 regression: full ExportRedactionContext (homeDirectory, userName, secretValues) scrubs ALL OTLP trace, span, and metric paths', async () => {
+    const db = new Database(':memory:');
+    try {
+      const home = homedir();
+      let currentUser = '';
+      try { currentUser = userInfo().username; } catch { /* ignore */ }
+      const extraSecret = ['otlp', 'r7', 'secret', '445566'].join('_');
+
+      const exportedBodies: string[] = [];
+      const fakeFetch = (async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        if (typeof init?.body === 'string') exportedBodies.push(init.body);
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const svc = new ObserveService(db, {
+        getExtraSecrets: () => [extraSecret],
+        fetchImpl: fakeFetch,
+      });
+      const sensitiveServiceName = `svc ${home}/proj ${currentUser} ${extraSecret}`;
+      svc.configureOtlp({
+        enabled: true,
+        endpoint: 'http://127.0.0.1:4318',
+        serviceName: sensitiveServiceName,
+      });
+
+      // 1. recordSpan scrubs homeDirectory, userName, and extraSecrets from span name, attributes, and enqueued OTLP trace payload
+      const sp = svc.recordSpan({
+        name: `read ${home}/notes by ${currentUser} ${extraSecret}`,
+        kind: 'tool',
+        startTimeMs: 1_000,
+        endTimeMs: 1_020,
+        attributes: {
+          'tool.name': `tool ${home}/file ${currentUser} ${extraSecret}`,
+        },
+      });
+      expect(sp.name).not.toContain(home);
+      if (currentUser) expect(sp.name).not.toContain(currentUser);
+      expect(sp.name).not.toContain(extraSecret);
+      expect(String(sp.attributes['tool.name'])).not.toContain(home);
+      if (currentUser) expect(String(sp.attributes['tool.name'])).not.toContain(currentUser);
+      expect(String(sp.attributes['tool.name'])).not.toContain(extraSecret);
+
+      // 2. recordUsage + exportOtlpPayload scrub homeDirectory, userName, and extraSecrets from metrics service.name
+      svc.recordUsage({
+        sessionId: 'sess_r7',
+        driverId: 'native',
+        model: 'm1',
+        inputTokens: 10,
+        outputTokens: 5,
+        costUsd: 0.01,
+      });
+      const metricsSnapshot = JSON.stringify(svc.exportOtlpPayload(1));
+      expect(metricsSnapshot).not.toContain(home);
+      if (currentUser) expect(metricsSnapshot).not.toContain(currentUser);
+      expect(metricsSnapshot).not.toContain(extraSecret);
+
+      const flushed = await svc.flushOtlp();
+      expect(flushed.exported).toBe(2); // 1 trace + 1 metric
+      const flushedAll = exportedBodies.join('\n');
+      expect(flushedAll).not.toContain(home);
+      if (currentUser) expect(flushedAll).not.toContain(currentUser);
+      expect(flushedAll).not.toContain(extraSecret);
+
+      // 3. Direct otlp.ts helpers accept and apply ExportRedactionContext across serviceName, serviceVersion, span name, and attributes
+      const ctx = {
+        homeDirectory: '/home/owner_r7',
+        userName: 'owner_r7',
+        secretValues: [extraSecret],
+      };
+      const san = sanitizeTelemetryAttributes({
+        'tool.name': `/home/owner_r7/repo owner_r7 ${extraSecret}`,
+      }, ctx);
+      expect(String(san['tool.name'])).not.toContain('/home/owner_r7');
+      expect(String(san['tool.name'])).not.toContain('owner_r7');
+      expect(String(san['tool.name'])).not.toContain(extraSecret);
+
+      const traceJson = JSON.stringify(
+        buildOtlpTracesPayload(
+          [
+            {
+              id: 'spn_ctx',
+              traceId: '0123456789abcdef0123456789abcdef',
+              spanId: '0123456789abcdef',
+              name: `/home/owner_r7/span owner_r7 ${extraSecret}`,
+              kind: 'system',
+              startTimeMs: 10,
+              endTimeMs: 20,
+              status: 'ok',
+              attributes: { 'tool.name': `/home/owner_r7/attr owner_r7 ${extraSecret}` },
+            },
+          ],
+          `svc /home/owner_r7 ${extraSecret}`,
+          `ver owner_r7 ${extraSecret}`,
+          ctx,
+        ),
+      );
+      expect(traceJson).not.toContain('/home/owner_r7');
+      expect(traceJson).not.toContain('owner_r7');
+      expect(traceJson).not.toContain(extraSecret);
+
+      const deltaJson = JSON.stringify(
+        buildOtlpDeltaMetricsPayload(
+          { startMs: 10, endMs: 20, inputTokens: 1, outputTokens: 2, costUsd: 0.001 },
+          `svc /home/owner_r7 ${extraSecret}`,
+          `ver owner_r7 ${extraSecret}`,
+          ctx,
+        ),
+      );
+      expect(deltaJson).not.toContain('/home/owner_r7');
+      expect(deltaJson).not.toContain('owner_r7');
+      expect(deltaJson).not.toContain(extraSecret);
+
+      svc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R10 regression: same-millisecond listSpans tie-breaks by rowid DESC', () => {
+    const db = new Database(':memory:');
+    try {
+      const svc = new ObserveService(db);
+      const first = svc.recordSpan({
+        name: 'span.first',
+        kind: 'tool',
+        startTimeMs: 50_000,
+        endTimeMs: 50_010,
+      });
+      const second = svc.recordSpan({
+        name: 'span.second',
+        kind: 'tool',
+        startTimeMs: 50_000,
+        endTimeMs: 50_020,
+      });
+
+      const spans = svc.listSpans(10);
+      expect(spans[0]!.id).toBe(second.id);
+      expect(spans[0]!.name).toBe('span.second');
+      expect(spans[1]!.id).toBe(first.id);
+      expect(spans[1]!.name).toBe('span.first');
+      svc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R12 regression: summary() deterministically tie-breaks equal-cost models by model ASC', () => {
+    const db = new Database(':memory:');
+    try {
+      const svc = new ObserveService(db);
+      svc.recordUsage({ sessionId: 's1', driverId: 'native', model: 'model-zeta', inputTokens: 10, outputTokens: 10, costUsd: 0.25 });
+      svc.recordUsage({ sessionId: 's1', driverId: 'native', model: 'model-alpha', inputTokens: 10, outputTokens: 10, costUsd: 0.25 });
+      svc.recordUsage({ sessionId: 's1', driverId: 'native', model: 'model-mid', inputTokens: 10, outputTokens: 10, costUsd: 0.25 });
+      svc.recordUsage({ sessionId: 's1', driverId: 'native', model: 'model-top', inputTokens: 10, outputTokens: 10, costUsd: 0.5 });
+
+      const sum = svc.summary(24);
+      expect(sum.byModel.map((m) => m.model)).toEqual(['model-top', 'model-alpha', 'model-mid', 'model-zeta']);
+      svc.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Area 5 R16 regression: evaluateVolumeBreaches deduplicates logicalRequestId and tallies lineage/callsWithoutAttemptEvidence accurately', () => {
+    const vol1: DecisionVolumeEntry = {
+      id: 'dec_v1' as DecisionId,
+      context: { battery: 'bat_a', site: 'site_1' },
+      volume: {
+        logicalRequestId: 'req_dup',
+        targetAttempts: 2,
+        wireAttempts: 2,
+        unknownDispatchAttempts: 1,
+        callsWithoutAttemptEvidence: 1,
+      },
+    };
+    const volDup: DecisionVolumeEntry = {
+      id: 'dec_v2' as DecisionId,
+      context: { battery: 'bat_a', site: 'site_1' },
+      volume: {
+        logicalRequestId: 'req_dup',
+        targetAttempts: 5,
+        wireAttempts: 5,
+        unknownDispatchAttempts: 5,
+        callsWithoutAttemptEvidence: 1,
+      },
+    };
+    const entryNoLineage: DecisionEntry = makeAnsweredEntry({
+      id: 'dec_no_lineage',
+      battery: 'bat_a',
+      model: 'm1',
+      at: '2026-01-01T00:00:00.000Z',
+      outcome: 'act',
+      probability: 0.9,
+      action: 'go',
+    });
+    const entryWithLineage: DecisionEntry = {
+      ...makeAnsweredEntry({
+        id: 'dec_lineage',
+        battery: 'bat_a',
+        model: 'm1',
+        at: '2026-01-01T00:01:00.000Z',
+        outcome: 'act',
+        probability: 0.9,
+        action: 'go',
+      }),
+      lineage: {
+        logicalRequestId: 'req_lineage',
+        attempts: [
+          { attempt: 1, endpointIndex: 0, endpointKind: 'local', requestedModel: 'm1', latencyMs: 5, dispatched: true, outcome: 'answered' },
+          { attempt: 2, endpointIndex: 1, endpointKind: 'local', requestedModel: 'm1', latencyMs: 1, dispatched: false, outcome: 'unavailable' },
+          { attempt: 3, endpointIndex: 2, endpointKind: 'local', requestedModel: 'm1', latencyMs: 10, outcome: 'unavailable' },
+        ],
+        omittedAttempts: 2,
+      },
+    };
+    const entryWithLineageDup: DecisionEntry = {
+      ...entryWithLineage,
+      id: 'dec_lineage_dup' as DecisionId,
+    };
+
+    const entries: readonly (DecisionVolumeEntry | DecisionEntry)[] = [
+      vol1,
+      volDup,
+      entryNoLineage,
+      entryWithLineage,
+      entryWithLineageDup,
+    ];
+
+    // Unique logical decisions: req_dup (1) + dec_no_lineage (1) + req_lineage (1) = 3
+    // Wire attempts: vol1 (2) + entryNoLineage (0) + entryWithLineage (1 dispatched:true) = 3
+    // Unknown dispatch: vol1 (1 + 1 callsWithoutAttemptEvidence = 2) + entryNoLineage (1) + entryWithLineage (1 undefined + 2 omitted = 3) = 6
+    const breaches = evaluateVolumeBreaches(entries, [
+      { name: 'decisions-cap', scope: 'battery', match: 'bat_a', kind: 'decisions', maximum: 2 },
+      { name: 'wire-cap', scope: 'battery', match: 'bat_a', kind: 'wireAttempts', maximum: 2 },
+      { name: 'unknown-cap', scope: 'battery', match: 'bat_a', kind: 'unknownDispatchAttempts', maximum: 5 },
+      { name: 'decisions-ok', scope: 'battery', match: 'bat_a', kind: 'decisions', maximum: 3 },
+      { name: 'wire-ok', scope: 'battery', match: 'bat_a', kind: 'wireAttempts', maximum: 3 },
+      { name: 'unknown-ok', scope: 'battery', match: 'bat_a', kind: 'unknownDispatchAttempts', maximum: 6 },
+    ]);
+
+    expect(breaches).toEqual([
+      { budget: 'decisions-cap', kind: 'decisions', actual: 3, maximum: 2 },
+      { budget: 'wire-cap', kind: 'wireAttempts', actual: 3, maximum: 2 },
+      { budget: 'unknown-cap', kind: 'unknownDispatchAttempts', actual: 6, maximum: 5 },
+    ]);
+  });
+
+  test('Area 5 R16 regression: ObserveService.dispose() prevents OTLP/volume timer resurrection and post-dispose enqueues', () => {
+    const db = new Database(':memory:');
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    let intervalsCreatedAfterDispose = 0;
+    let disposedFlag = false;
+    try {
+      globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
+        if (disposedFlag) intervalsCreatedAfterDispose += 1;
+        return { unref: () => {} } as unknown as ReturnType<typeof setInterval>;
+      }) as typeof setInterval;
+      globalThis.clearInterval = (() => {}) as typeof clearInterval;
+
+      const stubLog: Pick<DecisionLog, 'query' | 'queryVolume'> = {
+        query: () => [],
+        queryVolume: () => [],
+      };
+      const svc = new ObserveService(db, {
+        decisionLog: () => stubLog as DecisionLog,
+        fetchImpl: (async () => new Response('', { status: 200 })) as unknown as typeof fetch,
+      });
+
+      svc.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318', exportIntervalMs: 5_000 });
+      svc.configureVolumeMonitor({
+        enabled: true,
+        intervalMs: 5_000,
+        budgets: [{ name: 'b1', scope: 'total', kind: 'decisions', maximum: 10 }],
+      });
+
+      svc.dispose();
+      disposedFlag = true;
+
+      expect(() => svc.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318' })).toThrow(/disposed/i);
+      expect(() => svc.configureVolumeMonitor({ enabled: true })).toThrow(/disposed/i);
+
+      const volCheck = svc.checkJudgmentVolume();
+      expect(volCheck.alert).toEqual({ kind: 'unavailable', reason: 'ObserveServiceDisposed' });
+
+      const statusBefore = svc.getOtlpStatus();
+      svc.recordUsage({ sessionId: 's_post', driverId: 'native', model: 'm1', inputTokens: 5, outputTokens: 5 });
+      svc.recordSpan({ name: 'span_post', kind: 'tool', startTimeMs: 1, endTimeMs: 2 });
+      const statusAfter = svc.getOtlpStatus();
+      expect(statusAfter.queuedItems).toBe(statusBefore.queuedItems);
+      expect(statusAfter.enqueuedTotal).toBe(statusBefore.enqueuedTotal);
+      expect(intervalsCreatedAfterDispose).toBe(0);
+    } finally {
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+      db.close();
+    }
+  });
+
+  test('Area 5 R17 regression: OtlpExporter.dispose(), ObserveService post-dispose flushOtlp/recordUsage/recordSpan no-ops, and createObserveModule no-resurrection', async () => {
+    const db = new Database(':memory:');
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    let fetchCalls = 0;
+    let intervalsAfterDispose = 0;
+    let moduleDisposed = false;
+    try {
+      globalThis.setInterval = ((..._args: Parameters<typeof setInterval>) => {
+        if (moduleDisposed) intervalsAfterDispose += 1;
+        return { unref: () => {} } as unknown as ReturnType<typeof setInterval>;
+      }) as typeof setInterval;
+      globalThis.clearInterval = (() => {}) as typeof clearInterval;
+
+      const fakeFetch = (async () => {
+        fetchCalls += 1;
+        return new Response('{}', { status: 200 });
+      }) as unknown as typeof fetch;
+
+      // 1. OtlpExporter.dispose() clears queue and disables start()/enqueue()/flush()
+      const exp = new OtlpExporter({
+        config: { enabled: true, endpoint: 'http://127.0.0.1:4318', exportIntervalMs: 5_000 },
+        fetchImpl: fakeFetch,
+      });
+      expect(exp.enqueue('metrics', { resourceMetrics: [] })).toBe(true);
+      expect(exp.status().queuedItems).toBe(1);
+      exp.dispose();
+      expect(exp.status().queuedItems).toBe(0);
+      expect(exp.enqueue('metrics', { resourceMetrics: [] })).toBe(false);
+      exp.start();
+      expect(await exp.flush()).toEqual({ exported: 0, failed: 0 });
+      expect(fetchCalls).toBe(0);
+
+      // 2. ObserveService post-dispose flushOtlp() makes zero fetches and recordUsage/recordSpan do not write DB
+      const svc = new ObserveService(db, { fetchImpl: fakeFetch });
+      svc.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318', exportIntervalMs: 5_000 });
+      svc.recordUsage({ sessionId: 's_pre', driverId: 'native', model: 'm1', inputTokens: 10, outputTokens: 20 });
+      svc.recordSpan({ name: 'span_pre', kind: 'tool', startTimeMs: 10, endTimeMs: 20 });
+      expect(svc.getOtlpStatus().queuedItems).toBe(2);
+
+      svc.dispose();
+      const flushRes = await svc.flushOtlp();
+      expect(flushRes.exported).toBe(0);
+      expect(flushRes.failed).toBe(0);
+      expect(flushRes.status.queuedItems).toBe(0);
+      expect(fetchCalls).toBe(0);
+
+      const usageBefore = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_usage_ledger').get()!.c;
+      const spansBefore = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_observe_spans').get()!.c;
+      const noOpUsage = svc.recordUsage({ sessionId: 's_post', driverId: 'native', model: 'm1', inputTokens: 99, outputTokens: 99 });
+      const noOpSpan = svc.recordSpan({ name: 'span_post', kind: 'tool', startTimeMs: 30, endTimeMs: 40 });
+      expect(noOpUsage.id).toBe('');
+      expect(noOpSpan.id).toBe('');
+      expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_usage_ledger').get()!.c).toBe(usageBefore);
+      expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_observe_spans').get()!.c).toBe(spansBefore);
+
+      // 3. createObserveModule RPC handlers never lazily resurrect ObserveService or timers after dispose()
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      const mod = createObserveModule(db, { fetchImpl: fakeFetch });
+      mod.setup({
+        registerRpc: (def) => { rpcs.set(def.method, def.handler as (input: unknown) => Promise<unknown>); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+      mod.dispose?.();
+      moduleDisposed = true;
+
+      await expect(rpcs.get('observe.summary')!({})).rejects.toThrow(/disposed/i);
+      await expect(rpcs.get('observe.otlp.flush')!({})).rejects.toThrow(/disposed/i);
+      await expect(rpcs.get('observe.recordUsage')!({
+        sessionId: 's_resurrect',
+        driverId: 'native',
+        model: 'm1',
+        inputTokens: 1,
+        outputTokens: 1,
+      })).rejects.toThrow(/disposed/i);
+      expect(intervalsAfterDispose).toBe(0);
+    } finally {
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+      db.close();
+    }
   });
 });

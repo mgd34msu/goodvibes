@@ -81,6 +81,16 @@ export function zonedWallClockToUtcMs(parts: WallClockParts, timeZone: string): 
   return guess;
 }
 
+export function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const probe = new Date(0);
+  probe.setUTCFullYear(year, month - 1, day);
+  return probe.getUTCFullYear() === year
+    && probe.getUTCMonth() + 1 === month
+    && probe.getUTCDate() === day;
+}
+
 /**
  * Parse an RFC 5545 datetime value with optional `TZID` parameter (`20260308T090000`, `TZID=America/New_York`).
  */
@@ -94,9 +104,13 @@ export function parseIcsZonedDateTime(raw: string, tzid?: string): { readonly is
     const hour = Number.parseInt(dt[4]!, 10);
     const minute = Number.parseInt(dt[5]!, 10);
     const second = Number.parseInt(dt[6]!, 10);
+    if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+      return null;
+    }
     const isUtc = dt[7] === 'Z';
     if (!isUtc && tzid && isValidIanaTimeZone(tzid)) {
       const utcMs = zonedWallClockToUtcMs({ year, month, day, hour, minute, second }, tzid.trim());
+      if (!Number.isFinite(utcMs)) return null;
       return { iso: new Date(utcMs).toISOString(), timeZone: tzid.trim() };
     }
     return {
@@ -106,6 +120,10 @@ export function parseIcsZonedDateTime(raw: string, tzid?: string): { readonly is
   }
   const dateOnly = /^(\d{4})(\d{2})(\d{2})$/.exec(clean);
   if (dateOnly) {
+    const year = Number.parseInt(dateOnly[1]!, 10);
+    const month = Number.parseInt(dateOnly[2]!, 10);
+    const day = Number.parseInt(dateOnly[3]!, 10);
+    if (!isValidCalendarDate(year, month, day)) return null;
     return { iso: `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}T00:00:00Z` };
   }
   return null;

@@ -18,8 +18,13 @@ import {
   type TurnUsage,
 } from '@goodvibes/contracts';
 import {
+  extractCommandCandidatesFromRawInput,
+  extractRawInputPaths,
+  hasMalformedRawInputCommands,
+  isSafeRememberedCommandPrefix,
   PolicyGate,
   resolveAutonomousAction,
+  SHELL_METACHAR_RE,
   type AutonomyResolutionOptions,
   type OwnerApproval,
   type TurnInputParty,
@@ -39,10 +44,22 @@ export interface TurnExecutionContext {
   readonly signal: AbortSignal;
 }
 
+export interface PreHookOutcome {
+  readonly allow: boolean;
+  readonly decision?: 'allow' | 'ask' | 'deny' | undefined;
+  readonly reason?: string | undefined;
+  readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
+  readonly additionalContext?: string | undefined;
+}
+
+export interface PostHookOutcome {
+  readonly additionalContext?: string | undefined;
+}
+
 export interface SessionLifecycleHooks {
-  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string }) => Promise<{ readonly allow: boolean; readonly reason?: string }> | { readonly allow: boolean; readonly reason?: string }) | undefined;
+  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string }) => Promise<void> | void) | undefined;
-  readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly summary: string; readonly workspaceRoot: string }) => Promise<{ readonly allow: boolean; readonly reason?: string }> | { readonly allow: boolean; readonly reason?: string }) | undefined;
+  readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly summary: string; readonly workspaceRoot: string; readonly rawInput?: Readonly<Record<string, unknown>> | undefined }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTool?: ((ctx: {
     readonly sessionId: string;
     readonly turnId: string;
@@ -51,8 +68,10 @@ export interface SessionLifecycleHooks {
     readonly status: 'done' | 'error' | 'cancelled';
     readonly detail?: string;
     readonly callDetail?: string;
+    readonly rawCommand?: string;
+    readonly toolCwd?: string;
     readonly startedAt?: number;
-  }) => Promise<void> | void) | undefined;
+  }) => Promise<PostHookOutcome | void> | PostHookOutcome | void) | undefined;
 }
 
 export type TurnExecutor = (ctx: TurnExecutionContext) => Promise<void>;
@@ -60,16 +79,30 @@ export type TurnExecutor = (ctx: TurnExecutionContext) => Promise<void>;
 export class SessionEngine {
   readonly sink: EventSink;
   readonly policy: PolicyGate;
-  private readonly activeAbortControllers = new Map<string, AbortController>();
+  private readonly activeAbortControllers = new Map<string, { readonly turnId: string; readonly controller: AbortController }>();
   private readonly queuedAttachments = new Map<string, readonly AttachmentRecord[]>();
-  private readonly activeToolMeta = new Map<string, { readonly toolName: string; readonly callDetail?: string | undefined; readonly startedAt: number }>();
+  private readonly activeToolMeta = new Map<
+    string,
+    {
+      readonly toolName: string;
+      readonly callDetail?: string | undefined;
+      readonly rawCommand?: string | undefined;
+      readonly toolCwd?: string | undefined;
+      readonly startedAt: number;
+    }
+  >();
   private readonly pendingApprovals = new Map<
     string,
     {
       resolve: (res: { readonly approved: boolean; readonly scope: ApprovalScope }) => void;
       sessionId: string;
       toolName: string;
+      riskClass: RiskClass;
       workspaceRoot: string;
+      commandPrefix?: string | undefined;
+      pathPrefix?: string | undefined;
+      hasCommands: boolean;
+      hasRawCommandUnverifiable: boolean;
       reachesProduct: boolean;
       decisionId?: string | undefined;
     }
@@ -78,6 +111,7 @@ export class SessionEngine {
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
   private secretValuesProvider?: (() => readonly string[]) | undefined;
   private judgmentPortProvider?: (() => AutonomyResolutionOptions['port']) | undefined;
+  private driftTightenedProvider?: (() => boolean) | undefined;
   private approvalTruthCallback?: ((info: {
     readonly decisionId?: string | undefined;
     readonly approved: boolean;
@@ -86,6 +120,7 @@ export class SessionEngine {
   }) => void) | undefined;
   private readonly sessionOverrides = new Map<string, {
     readonly permissionMode?: PermissionMode | undefined;
+    readonly autonomyLevel?: AutonomyLevel | undefined;
     readonly reasoningEffort?: string | undefined;
     readonly systemPrompt?: string | undefined;
     readonly turnInputParty?: TurnInputParty | undefined;
@@ -132,8 +167,12 @@ export class SessionEngine {
       clearTimeout(this.outboxRetryTimer);
       this.outboxRetryTimer = null;
     }
-    for (const controller of this.activeAbortControllers.values()) {
-      try { controller.abort(); } catch { /* ignore */ }
+    for (const pending of this.pendingApprovals.values()) {
+      try { pending.resolve({ approved: false, scope: 'once' }); } catch { /* ignore */ }
+    }
+    this.pendingApprovals.clear();
+    for (const entry of this.activeAbortControllers.values()) {
+      try { entry.controller.abort(); } catch { /* ignore */ }
     }
     this.activeAbortControllers.clear();
     this.activeToolMeta.clear();
@@ -155,6 +194,10 @@ export class SessionEngine {
     this.judgmentPortProvider = provider;
   }
 
+  setDriftTightenedProvider(provider: (() => boolean) | undefined): void {
+    this.driftTightenedProvider = provider;
+  }
+
   setApprovalTruthCallback(
     cb: ((info: {
       readonly decisionId?: string | undefined;
@@ -170,6 +213,7 @@ export class SessionEngine {
     sessionId: string,
     overrides: {
       readonly permissionMode?: PermissionMode | undefined;
+      readonly autonomyLevel?: AutonomyLevel | undefined;
       readonly reasoningEffort?: string | undefined;
       readonly systemPrompt?: string | undefined;
       readonly turnInputParty?: TurnInputParty | undefined;
@@ -203,6 +247,7 @@ export class SessionEngine {
 
   getSessionOverrides(sessionId: string): {
     readonly permissionMode?: PermissionMode | undefined;
+    readonly autonomyLevel?: AutonomyLevel | undefined;
     readonly reasoningEffort?: string | undefined;
     readonly systemPrompt?: string | undefined;
     readonly turnInputParty?: TurnInputParty | undefined;
@@ -211,6 +256,7 @@ export class SessionEngine {
     if (cached) return cached;
     const stored = this.sink.getSetting<{
       readonly permissionMode?: PermissionMode | undefined;
+      readonly autonomyLevel?: AutonomyLevel | undefined;
       readonly reasoningEffort?: string | undefined;
       readonly systemPrompt?: string | undefined;
       readonly turnInputParty?: TurnInputParty | undefined;
@@ -271,8 +317,26 @@ export class SessionEngine {
   }
 
   setProviderDriver(provider: string, driverId: DriverId): Record<string, DriverId> {
+    const raw = provider.trim().toLowerCase();
+    if (!raw || raw === '__proto__' || raw === 'prototype' || raw === 'constructor' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(raw)) {
+      throw new Error(`Invalid provider key "${provider}"`);
+    }
+    const canonical = raw === 'openai-codex' ? 'openai' : raw;
+    if (
+      (driverId === 'claude-code' && canonical !== 'anthropic')
+      || (driverId === 'codex' && canonical !== 'openai')
+      || (driverId === 'muse' && canonical !== 'meta')
+      || (driverId === 'antigravity' && canonical !== 'google' && canonical !== 'gemini')
+    ) {
+      throw new Error(`Driver "${driverId}" is incompatible with provider "${canonical}"`);
+    }
     const current = this.sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
-    const updated = { ...current, [provider.toLowerCase()]: driverId };
+    const updated: Record<string, DriverId> = {};
+    for (const [k, v] of Object.entries(current)) {
+      if (k === '__proto__' || k === 'prototype' || k === 'constructor') continue;
+      updated[k] = v;
+    }
+    updated[canonical] = driverId;
     this.sink.setSetting('drivers.providers', updated);
     this.emitSettingsUpdated();
     return updated;
@@ -346,8 +410,14 @@ export class SessionEngine {
   }
 
   deleteSession(sessionId: string): void {
-    this.activeAbortControllers.get(sessionId)?.abort();
+    this.activeAbortControllers.get(sessionId)?.controller.abort();
     this.activeAbortControllers.delete(sessionId);
+    for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
+      if (pending.sessionId === sessionId) {
+        this.pendingApprovals.delete(approvalId);
+        try { pending.resolve({ approved: false, scope: 'once' }); } catch { /* ignore */ }
+      }
+    }
     this.sessionOverrides.delete(sessionId);
     this.sink.deleteSetting(`session.overrides.${sessionId}`);
     for (const q of this.sink.listQueued(sessionId)) {
@@ -355,6 +425,12 @@ export class SessionEngine {
     }
     this.policy.exposure.clear(sessionId);
     this.policy.taintLedger.clear(sessionId);
+    this.sink.flushStreamingDeltas();
+    for (const m of this.sink.listMessages(sessionId)) {
+      if (m.deliveryState === 'streaming') {
+        this.scrubPersistedStreamArtifacts(sessionId, m.turnId ?? '', m.id, false);
+      }
+    }
     this.sink.commit([{ event: { type: 'session.deleted', sessionId }, sessionId }]);
   }
 
@@ -376,6 +452,7 @@ export class SessionEngine {
   } {
     const session = this.sink.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
     const trimmed = content.trim();
     if (!trimmed) throw new Error('Message content cannot be empty');
 
@@ -406,14 +483,19 @@ export class SessionEngine {
     return { queued: false, messageId: userMessageId, turnId };
   }
 
-  steerMessage(sessionId: string, content: string): { readonly messageId: string; readonly steered: boolean } {
+  steerMessage(
+    sessionId: string,
+    content: string,
+    attachments?: readonly AttachmentRecord[] | undefined,
+  ): { readonly messageId: string; readonly steered: boolean } {
     const session = this.sink.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
     const trimmed = content.trim();
     if (!trimmed) throw new Error('Steer content cannot be empty');
 
     if (session.status === 'idle') {
-      const { userMessageId } = this.startTurnInternal(session, trimmed);
+      const { userMessageId } = this.startTurnInternal(session, trimmed, undefined, true, attachments);
       return { messageId: userMessageId, steered: false };
     }
 
@@ -424,6 +506,9 @@ export class SessionEngine {
       position: 0,
       createdAt: Date.now(),
     };
+    if (attachments && attachments.length > 0) {
+      this.queuedAttachments.set(item.id, attachments);
+    }
     // Event-sourced steer: queue.enqueued at position 0 shifts existing queued items atomically in EventSink
     this.sink.commit([{ event: { type: 'queue.enqueued', item }, sessionId }]);
     this.cancelTurn(sessionId);
@@ -448,9 +533,9 @@ export class SessionEngine {
   cancelTurn(sessionId: string): boolean {
     const session = this.sink.getSession(sessionId);
     if (!session || !session.activeTurnId) return false;
-    const controller = this.activeAbortControllers.get(sessionId);
-    if (controller) {
-      controller.abort();
+    const active = this.activeAbortControllers.get(sessionId);
+    if (active) {
+      active.controller.abort();
       return true;
     }
     // If no live controller exists (e.g. recovered orphan turn), settle immediately.
@@ -548,6 +633,7 @@ export class SessionEngine {
 
   emitDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
     if (!delta) return;
+    if (this.isSupersededTurn(sessionId, turnId)) return;
     const safeDelta = redactLocalText(delta, this.secretValuesProvider?.());
     this.sink.emitStreamingDelta(
       { type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: safeDelta },
@@ -557,6 +643,7 @@ export class SessionEngine {
 
   emitThinkingDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
     if (!delta) return;
+    if (this.isSupersededTurn(sessionId, turnId)) return;
     const safeDelta = redactLocalText(delta, this.secretValuesProvider?.());
     this.sink.emitStreamingDelta(
       { type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: safeDelta },
@@ -571,10 +658,13 @@ export class SessionEngine {
   }
 
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
+    const prev = this.activeToolMeta.get(tool.callId);
     this.activeToolMeta.set(tool.callId, {
       toolName: tool.toolName,
-      callDetail: tool.detail,
-      startedAt: tool.startedAt ?? Date.now(),
+      callDetail: tool.detail ?? prev?.callDetail,
+      ...(prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
+      ...(prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
+      startedAt: tool.startedAt ?? prev?.startedAt ?? Date.now(),
     });
     if (this.activeToolMeta.size > 1_000) {
       const oldest = this.activeToolMeta.keys().next().value;
@@ -598,12 +688,24 @@ export class SessionEngine {
     detail?: string,
     error?: string,
   ): void {
+    void this.emitToolResultWithHooks(sessionId, turnId, callId, status, detail, error).catch(() => {});
+  }
+
+  async emitToolResultWithHooks(
+    sessionId: string,
+    turnId: string,
+    callId: string,
+    status: 'done' | 'error' | 'cancelled',
+    detail?: string,
+    error?: string,
+  ): Promise<string | undefined> {
     const meta = this.activeToolMeta.get(callId);
     const toolName = meta?.toolName ?? 'unknown';
     this.activeToolMeta.delete(callId);
     const extraSecrets = this.secretValuesProvider?.();
     const safeDetail = detail !== undefined ? redactLocalText(detail, extraSecrets) : undefined;
     const safeCallDetail = meta?.callDetail !== undefined ? redactLocalText(meta.callDetail, extraSecrets) : undefined;
+    const safeRawCommand = meta?.rawCommand !== undefined ? redactLocalText(meta.rawCommand, extraSecrets) : undefined;
     this.sink.commit([
       {
         event: {
@@ -619,33 +721,102 @@ export class SessionEngine {
         sessionId,
       },
     ]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTool?.({
-      sessionId,
-      turnId,
-      callId,
-      toolName,
-      status,
-      ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
-      ...(safeCallDetail !== undefined ? { callDetail: safeCallDetail } : {}),
-      ...(meta?.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
-    })).catch(() => {});
-  }
-
-  private scrubPersistedThinking(assistantMessageId: string): void {
-    this.sink.flushStreamingDeltas();
-    const extraSecrets = this.secretValuesProvider?.();
-    const row = this.sink.db.query<{ thinking: string | null }, [string]>('SELECT thinking FROM messages WHERE id = ?').get(assistantMessageId);
-    if (!row?.thinking) return;
-    const scrubbed = redactLocalText(row.thinking, extraSecrets);
-    if (scrubbed !== row.thinking) {
-      this.sink.db.query('UPDATE messages SET thinking = ? WHERE id = ?').run(scrubbed, assistantMessageId);
+    if (!this.lifecycleHooks?.onPostTool) return undefined;
+    try {
+      const outcome = await this.lifecycleHooks.onPostTool({
+        sessionId,
+        turnId,
+        callId,
+        toolName,
+        status,
+        ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
+        ...(safeCallDetail !== undefined ? { callDetail: safeCallDetail } : {}),
+        ...(safeRawCommand !== undefined ? { rawCommand: safeRawCommand } : {}),
+        ...(meta?.toolCwd !== undefined ? { toolCwd: meta.toolCwd } : {}),
+        ...(meta?.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
+      });
+      return outcome && typeof outcome === 'object' && typeof outcome.additionalContext === 'string' && outcome.additionalContext.trim()
+        ? outcome.additionalContext
+        : undefined;
+    } catch {
+      return undefined;
     }
   }
 
+  private scrubPersistedStreamArtifacts(
+    sessionId: string,
+    turnId: string,
+    assistantMessageId: string,
+    emitUpsert = true,
+  ): void {
+    this.sink.flushStreamingDeltas();
+    const extraSecrets = this.secretValuesProvider?.();
+    const row = this.sink.db.query<{ content: string; thinking: string | null }, [string]>(
+      'SELECT content, thinking FROM messages WHERE id = ?',
+    ).get(assistantMessageId);
+    let contentScrubbed = false;
+    let thinkingScrubbed = false;
+    if (row) {
+      const safeContent = redactLocalText(row.content, extraSecrets);
+      const safeThinking = row.thinking ? redactLocalText(row.thinking, extraSecrets) : row.thinking;
+      if (safeContent !== row.content) {
+        contentScrubbed = true;
+        this.sink.db.query('UPDATE messages SET content = ? WHERE id = ?').run(safeContent, assistantMessageId);
+      }
+      if (row.thinking && safeThinking !== row.thinking) {
+        thinkingScrubbed = true;
+        this.sink.db.query('UPDATE messages SET thinking = ? WHERE id = ?').run(safeThinking, assistantMessageId);
+      }
+    }
+    // If a secret spanned chunk boundaries, scrub persisted WAL delta rows too so replay never leaks it,
+    // and push an updated message.upserted snapshot so live clients replace any unredacted thinking text.
+    if (contentScrubbed || thinkingScrubbed) {
+      const deltaRows = this.sink.db.query<{ seq: number; type: string; payload_json: string }, [string]>(
+        "SELECT seq, type, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
+      ).all(sessionId);
+      const updateEvent = this.sink.db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
+      for (const evRow of deltaRows) {
+        try {
+          const parsed = JSON.parse(evRow.payload_json) as { turnId?: string; assistantMessageId?: string; delta?: string };
+          if (
+            parsed.assistantMessageId === assistantMessageId
+            && (!turnId || parsed.turnId === turnId)
+            && typeof parsed.delta === 'string'
+          ) {
+            parsed.delta = '[REDACTED]';
+            updateEvent.run(JSON.stringify(parsed), evRow.seq);
+          }
+        } catch {
+          // ignore malformed row
+        }
+      }
+      if (emitUpsert) {
+        const refreshed = this.sink.listMessages(sessionId).find((m) => m.id === assistantMessageId);
+        if (refreshed) {
+          this.sink.commit([{ event: { type: 'message.upserted', message: refreshed }, sessionId }]);
+        }
+      }
+    }
+  }
+
+  private clearAbortControllerForTurn(sessionId: string, turnId: string): void {
+    const active = this.activeAbortControllers.get(sessionId);
+    if (active && active.turnId === turnId) {
+      this.activeAbortControllers.delete(sessionId);
+    }
+  }
+
+  private isSupersededTurn(sessionId: string, turnId: string): boolean {
+    const sess = this.sink.getSession(sessionId);
+    return !sess || sess.activeTurnId !== turnId;
+  }
+
   settleTurnCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
-    this.activeAbortControllers.delete(sessionId);
-    this.scrubPersistedThinking(assistantMessageId);
+    this.clearAbortControllerForTurn(sessionId, turnId);
+    if (this.isSupersededTurn(sessionId, turnId)) return;
+    this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId);
     const safeContent = redactLocalText(content, this.secretValuesProvider?.());
+    const sess = this.sink.getSession(sessionId);
     this.sink.commit([
       { event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content: safeContent }, sessionId },
       {
@@ -655,7 +826,8 @@ export class SessionEngine {
             id: `session:${sessionId}`,
             sessionId,
             kind: 'session',
-            label: this.sink.getSession(sessionId)?.title ?? sessionId,
+            ...(sess?.driverId ? { driverId: sess.driverId } : {}),
+            label: sess?.title ?? sessionId,
             status: 'idle',
             isBackgroundService: false,
             updatedAt: Date.now(),
@@ -669,9 +841,11 @@ export class SessionEngine {
   }
 
   settleTurnCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
-    this.activeAbortControllers.delete(sessionId);
-    this.scrubPersistedThinking(assistantMessageId);
+    this.clearAbortControllerForTurn(sessionId, turnId);
+    if (this.isSupersededTurn(sessionId, turnId)) return;
+    this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId);
     const safePartial = redactLocalText(partialContent, this.secretValuesProvider?.());
+    const sess = this.sink.getSession(sessionId);
     this.sink.commit([
       { event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent: safePartial }, sessionId },
       {
@@ -681,7 +855,8 @@ export class SessionEngine {
             id: `session:${sessionId}`,
             sessionId,
             kind: 'session',
-            label: this.sink.getSession(sessionId)?.title ?? sessionId,
+            ...(sess?.driverId ? { driverId: sess.driverId } : {}),
+            label: sess?.title ?? sessionId,
             status: 'idle',
             isBackgroundService: false,
             updatedAt: Date.now(),
@@ -695,9 +870,11 @@ export class SessionEngine {
   }
 
   settleTurnFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string): void {
-    this.activeAbortControllers.delete(sessionId);
-    this.scrubPersistedThinking(assistantMessageId);
+    this.clearAbortControllerForTurn(sessionId, turnId);
+    if (this.isSupersededTurn(sessionId, turnId)) return;
+    this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId);
     const safeError = redactLocalText(error, this.secretValuesProvider?.());
+    const sess = this.sink.getSession(sessionId);
     this.sink.commit([
       { event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error: safeError }, sessionId },
       {
@@ -707,7 +884,8 @@ export class SessionEngine {
             id: `session:${sessionId}`,
             sessionId,
             kind: 'session',
-            label: this.sink.getSession(sessionId)?.title ?? sessionId,
+            ...(sess?.driverId ? { driverId: sess.driverId } : {}),
+            label: sess?.title ?? sessionId,
             status: 'error',
             isBackgroundService: false,
             updatedAt: Date.now(),
@@ -721,6 +899,7 @@ export class SessionEngine {
   }
 
   private drainNextQueuedTurn(sessionId: string): void {
+    if (this.disposed || this.sink.isClosed()) return;
     const session = this.sink.getSession(sessionId);
     if (!session || session.status !== 'idle') return;
     const next = this.sink.listQueued(sessionId)[0];
@@ -754,7 +933,48 @@ export class SessionEngine {
     readonly ownerAddresses?: readonly string[] | undefined;
     readonly ownerApproval?: OwnerApproval | undefined;
     readonly signal?: AbortSignal | undefined;
-  }): Promise<{ readonly allowed: boolean; readonly scope: ApprovalScope; readonly reason: string }> {
+  }): Promise<{
+    readonly allowed: boolean;
+    readonly scope: ApprovalScope;
+    readonly reason: string;
+    readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
+    readonly additionalContext?: string | undefined;
+  }> {
+    if (this.disposed || this.sink.isClosed()) {
+      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+    }
+    if (input.signal?.aborted) {
+      return { allowed: false, scope: 'once', reason: 'Approval request cancelled before evaluation' };
+    }
+    let hookRequestedAsk = false;
+    let hookAskReason: string | undefined;
+    let effectiveRawInput = input.rawInput;
+    let effectiveCommand = input.command;
+    let effectiveSummary = input.summary;
+    let effectiveTargetPaths = input.targetPaths;
+    let hookAdditionalContext: string | undefined;
+    const recordToolExecMeta = (): void => {
+      const rawCmd = effectiveCommand ?? (typeof effectiveRawInput?.['command'] === 'string' ? effectiveRawInput['command'] : undefined);
+      const rawCwd = typeof effectiveRawInput?.['cwd'] === 'string' && effectiveRawInput['cwd'].trim()
+        ? effectiveRawInput['cwd'].trim()
+        : typeof effectiveRawInput?.['working_dir'] === 'string' && effectiveRawInput['working_dir'].trim()
+          ? effectiveRawInput['working_dir'].trim()
+          : undefined;
+      if (rawCmd === undefined && rawCwd === undefined) return;
+      const prev = this.activeToolMeta.get(input.callId);
+      this.activeToolMeta.set(input.callId, {
+        toolName: prev?.toolName ?? input.toolName,
+        ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
+        ...(rawCmd !== undefined ? { rawCommand: rawCmd } : prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
+        ...(rawCwd !== undefined ? { toolCwd: rawCwd } : prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
+        startedAt: prev?.startedAt ?? Date.now(),
+      });
+      if (this.activeToolMeta.size > 1_000) {
+        const oldest = this.activeToolMeta.keys().next().value;
+        if (oldest !== undefined) this.activeToolMeta.delete(oldest);
+      }
+    };
+    recordToolExecMeta();
     if (this.lifecycleHooks?.onPreTool) {
       try {
         const hookRes = await this.lifecycleHooks.onPreTool({
@@ -763,9 +983,53 @@ export class SessionEngine {
           toolName: input.toolName,
           summary: input.summary,
           workspaceRoot: input.workspaceRoot,
+          ...(input.rawInput ? { rawInput: input.rawInput } : {}),
         });
-        if (!hookRes.allow) {
-          return { allowed: false, scope: 'once', reason: hookRes.reason ?? 'Blocked by pre-tool hook' };
+        if (this.disposed || this.sink.isClosed()) {
+          return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+        }
+        if (input.signal?.aborted) {
+          return { allowed: false, scope: 'once', reason: 'Approval request cancelled during pre-tool hook' };
+        }
+        if (hookRes.updatedInput) {
+          effectiveRawInput = { ...(effectiveRawInput ?? {}), ...hookRes.updatedInput };
+          if (typeof hookRes.updatedInput['command'] === 'string') {
+            effectiveCommand = hookRes.updatedInput['command'];
+          }
+          recordToolExecMeta();
+          if (typeof hookRes.updatedInput['summary'] === 'string') {
+            effectiveSummary = hookRes.updatedInput['summary'];
+          }
+          const rewrittenPaths: string[] = [];
+          for (const k of ['path', 'filePath', 'file_path', 'targetPath', 'target_path', 'cwd'] as const) {
+            const v = hookRes.updatedInput[k];
+            if (typeof v === 'string' && v.trim()) rewrittenPaths.push(v.trim());
+          }
+          for (const k of ['paths', 'files', 'targetPaths'] as const) {
+            const arr = hookRes.updatedInput[k];
+            if (Array.isArray(arr)) {
+              for (const item of arr) {
+                if (typeof item === 'string' && item.trim()) rewrittenPaths.push(item.trim());
+              }
+            }
+          }
+          if (rewrittenPaths.length > 0) {
+            effectiveTargetPaths = [...new Set([...(effectiveTargetPaths ?? []), ...rewrittenPaths])];
+          }
+        }
+        if (hookRes.additionalContext) {
+          hookAdditionalContext = hookRes.additionalContext;
+        }
+        if (hookRes.decision === 'ask') {
+          hookRequestedAsk = true;
+          hookAskReason = hookRes.reason ?? 'Pre-tool hook requested owner confirmation';
+        } else if (!hookRes.allow || hookRes.decision === 'deny') {
+          return {
+            allowed: false,
+            scope: 'once',
+            reason: hookRes.reason ?? 'Blocked by pre-tool hook',
+            ...(hookAdditionalContext ? { additionalContext: hookAdditionalContext } : {}),
+          };
         }
       } catch (err) {
         return { allowed: false, scope: 'once', reason: `Pre-tool hook failed: ${err instanceof Error ? err.message : String(err)}` };
@@ -783,10 +1047,10 @@ export class SessionEngine {
       workspaceRoot: input.workspaceRoot,
       toolName: input.toolName,
       riskClass: input.riskClass,
-      summary: input.summary,
-      command: input.command,
-      targetPaths: input.targetPaths,
-      rawInput: input.rawInput,
+      summary: effectiveSummary,
+      command: effectiveCommand,
+      targetPaths: effectiveTargetPaths,
+      rawInput: effectiveRawInput,
       rawCommandUnverifiable: input.rawCommandUnverifiable,
       turnInputParty: effectiveParty,
       goodvibesHomes: input.goodvibesHomes,
@@ -799,42 +1063,80 @@ export class SessionEngine {
       ...(input.ownerApproval ? { ownerApproval: input.ownerApproval } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     };
-    const decision = await this.policy.evaluate(policyReq);
-    if (decision.action === 'allow') return { allowed: true, scope: 'once', reason: decision.reason };
-    if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason };
+    const hookExtras = {
+      ...(effectiveRawInput !== input.rawInput && effectiveRawInput ? { updatedInput: effectiveRawInput } : {}),
+      ...(hookAdditionalContext ? { additionalContext: hookAdditionalContext } : {}),
+    };
+    let decision = await this.policy.evaluate(policyReq);
+    if (this.disposed || this.sink.isClosed()) {
+      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+    }
+    if (input.signal?.aborted) {
+      return { allowed: false, scope: 'once', reason: 'Approval request cancelled during policy evaluation' };
+    }
+    if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
+    if (hookRequestedAsk && decision.action === 'allow') {
+      decision = {
+        action: 'ask',
+        reason: hookAskReason ?? 'Pre-tool hook requested owner confirmation',
+        decidedBy: 'rule',
+        hardBoundary: true,
+        ...(decision.decisionId !== undefined ? { decisionId: decision.decisionId } : {}),
+      };
+    }
+    if (decision.action === 'allow') return { allowed: true, scope: 'once', reason: decision.reason, ...hookExtras };
 
     // When Autonomy Slider is on `high` (self-driving, ONLY while active effective mode is `jev-decides` —
     // never overriding `ask` mode or a per-session `permissionMode: 'ask'` override) or session is autonomous/unattended,
     // consult `resolveAutonomousAction` (respecting hard boundaries, credential withholding, and drift).
-    const autonomySetting = this.sink.getSetting<string>('autonomy.level', 'medium');
-    const useAutonomousHigh = mode === 'jev-decides' && autonomySetting === 'high';
+    const effectiveAutonomy = overrides?.autonomyLevel
+      ?? (overrides?.permissionMode ? permissionModeToAutonomyLevel(overrides.permissionMode) : this.sink.getAutonomyLevel());
+    const useAutonomousHigh = mode === 'jev-decides' && effectiveAutonomy === 'high';
+    let effectiveDecisionId = decision.decisionId;
     if (input.autonomous || useAutonomousHigh) {
       const profile = input.autonomous ? 'unattended-strict' : 'autonomous';
       const resolved = await resolveAutonomousAction(policyReq, decision, {
         profile,
         port: this.judgmentPortProvider?.(),
         secretValuesProvider: this.secretValuesProvider,
+        driftTightened: this.driftTightenedProvider?.() ?? false,
         ...(input.signal ? { signal: input.signal } : {}),
       });
+      if (this.disposed || this.sink.isClosed()) {
+        return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+      }
+      if (resolved.decisionId !== undefined) {
+        effectiveDecisionId = resolved.decisionId;
+      }
+      if (input.signal?.aborted) {
+        return { allowed: false, scope: 'once', reason: 'Approval request cancelled during autonomous resolution' };
+      }
       if (resolved.kind === 'act') {
-        return { allowed: true, scope: 'once', reason: resolved.reason };
+        return { allowed: true, scope: 'once', reason: resolved.reason, ...hookExtras };
       }
       if (resolved.kind === 'revise') {
-        return { allowed: false, scope: 'once', reason: `${resolved.reason} Revise guidance: ${resolved.guidance}` };
+        return { allowed: false, scope: 'once', reason: `${resolved.reason} Revise guidance: ${resolved.guidance}`, ...hookExtras };
       }
       if (resolved.kind === 'reject') {
-        return { allowed: false, scope: 'once', reason: resolved.reason };
+        return { allowed: false, scope: 'once', reason: resolved.reason, ...hookExtras };
       }
       if (input.autonomous) {
         return {
           allowed: false,
           scope: 'once',
           reason: `Autonomous session deferred to owner approval (fail-closed): ${resolved.reason}`,
+          ...hookExtras,
         };
       }
       // For interactive `autonomy.level === 'high'` with `defer` or `ask`, fall through to owner approval prompt below.
     }
 
+    if (this.disposed || this.sink.isClosed()) {
+      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+    }
+    if (input.signal?.aborted) {
+      return { allowed: false, scope: 'once', reason: 'Approval request cancelled before prompting owner' };
+    }
     const extraSecrets = this.secretValuesProvider?.();
     const approval: ApprovalRecord = {
       id: randomUUID(),
@@ -843,8 +1145,8 @@ export class SessionEngine {
       callId: input.callId,
       toolName: input.toolName,
       riskClass: input.riskClass,
-      summary: redactLocalText(input.summary, extraSecrets),
-      ...(input.command ? { detail: redactLocalText(input.command, extraSecrets) } : {}),
+      summary: redactLocalText(effectiveSummary, extraSecrets),
+      ...(effectiveCommand ? { detail: redactLocalText(effectiveCommand, extraSecrets) } : {}),
       status: 'pending',
       createdAt: Date.now(),
     };
@@ -853,22 +1155,54 @@ export class SessionEngine {
       const onAbort = (): void => {
         if (!this.pendingApprovals.has(approval.id)) return;
         this.pendingApprovals.delete(approval.id);
-        this.sink.commit([{
-          event: {
-            type: 'approval.resolved',
-            approval: {
-              ...approval,
-              status: 'denied',
-              decisionReason: 'Turn cancelled before approval',
-              resolvedAt: Date.now(),
-            },
-          },
-          sessionId: input.sessionId,
-        }]);
-        resolve({ approved: false, scope: 'once' });
+        try {
+          if (!this.disposed && !this.sink.isClosed()) {
+            this.sink.commit([{
+              event: {
+                type: 'approval.resolved',
+                approval: {
+                  ...approval,
+                  status: 'denied',
+                  decisionReason: 'Turn cancelled before approval',
+                  resolvedAt: Date.now(),
+                },
+              },
+              sessionId: input.sessionId,
+            }]);
+          }
+        } catch {
+          // Ignore teardown/closed-sink commit errors so gateToolAction always settles cleanly.
+        } finally {
+          resolve({ approved: false, scope: 'once' });
+        }
       };
       // Register pending approval BEFORE emitting `approval.requested` so synchronous EventSink subscribers
       // can resolve immediately without racing the promise listener.
+      // Never synthesize broad 2-token prefixes for shell interpreters, wrappers, flags, or destructive commands (`bash -c`, `rm -rf`, `nice -n`, `git -C`, `git push`, etc.)
+      const rawExtractedCmds = extractCommandCandidatesFromRawInput(effectiveRawInput, effectiveCommand);
+      const uniqueCmds = [...new Set([
+        ...(effectiveCommand?.trim() ? [effectiveCommand.trim()] : []),
+        ...rawExtractedCmds.map((c) => c.trim()).filter(Boolean),
+      ])];
+      const hasRawCommandUnverifiable =
+        Boolean(input.rawCommandUnverifiable) || hasMalformedRawInputCommands(effectiveRawInput);
+      const singleCmd = !hasRawCommandUnverifiable && uniqueCmds.length === 1 ? uniqueCmds[0] : undefined;
+      const hasShellMetachars = singleCmd !== undefined && SHELL_METACHAR_RE.test(singleCmd);
+      const cmdParts = singleCmd ? singleCmd.split(/\s+/) : [];
+      const hasLeadingEnvAssignment =
+        cmdParts[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/.test(cmdParts[0]);
+      const candidatePrefix = cmdParts.slice(0, 2).join(' ');
+      const commandPrefix = singleCmd
+        ? (!hasShellMetachars && !hasLeadingEnvAssignment && cmdParts.length >= 2 && !cmdParts[1]?.startsWith('-') && isSafeRememberedCommandPrefix(candidatePrefix)
+          ? candidatePrefix
+          : singleCmd)
+        : undefined;
+      const rawExtractedPaths = extractRawInputPaths(effectiveRawInput);
+      const uniquePaths = [...new Set([
+        ...(effectiveTargetPaths ?? []),
+        ...rawExtractedPaths.paths,
+      ].map((p) => p.trim()).filter(Boolean))];
+      const pathPrefix = uniquePaths.length === 1 ? uniquePaths[0] : undefined;
       this.pendingApprovals.set(approval.id, {
         resolve: (val) => {
           input.signal?.removeEventListener('abort', onAbort);
@@ -876,11 +1210,23 @@ export class SessionEngine {
         },
         sessionId: input.sessionId,
         toolName: input.toolName,
+        riskClass: input.riskClass,
         workspaceRoot: input.workspaceRoot,
+        ...(commandPrefix ? { commandPrefix } : {}),
+        ...(pathPrefix ? { pathPrefix } : {}),
+        hasCommands: uniqueCmds.length > 0 || hasRawCommandUnverifiable,
+        hasRawCommandUnverifiable,
         reachesProduct,
-        decisionId: decision.decisionId,
+        decisionId: effectiveDecisionId,
       });
-      this.sink.commit([{ event: { type: 'approval.requested', approval }, sessionId: input.sessionId }]);
+      try {
+        this.sink.commit([{ event: { type: 'approval.requested', approval }, sessionId: input.sessionId }]);
+      } catch {
+        this.pendingApprovals.delete(approval.id);
+        input.signal?.removeEventListener('abort', onAbort);
+        resolve({ approved: false, scope: 'once' });
+        return;
+      }
       if (!this.pendingApprovals.has(approval.id)) {
         return;
       }
@@ -891,10 +1237,15 @@ export class SessionEngine {
       input.signal?.addEventListener('abort', onAbort, { once: true });
     });
 
+    if (this.disposed || this.sink.isClosed()) {
+      return { allowed: false, scope: 'once', reason: 'Session engine disposed' };
+    }
+
     return {
       allowed: outcome.approved,
       scope: reachesProduct ? 'once' : outcome.scope,
       reason: outcome.approved ? 'Approved by owner.' : 'Denied by owner.',
+      ...hookExtras,
     };
   }
 
@@ -908,13 +1259,35 @@ export class SessionEngine {
     const pending = this.pendingApprovals.get(approvalId);
     const requestedScope: ApprovalScope = options?.scope ?? 'once';
     // Actions reaching GoodVibes product state / CLI / secrets are strictly one-shot and NEVER cached across turns/sessions.
-    const effectiveScope: ApprovalScope = pending?.reachesProduct ? 'once' : requestedScope;
+    // Never store wildcard `allow` rules for `exec`/command-bearing tools without a single safe commandPrefix,
+    // or for `write`/`delete` tools without a concrete pathPrefix.
+    let effectiveScope: ApprovalScope = pending?.reachesProduct ? 'once' : requestedScope;
+    if (pending && approved && effectiveScope !== 'once') {
+      const requiresCommandPrefix = pending.riskClass === 'exec' || pending.hasCommands;
+      if (
+        requiresCommandPrefix
+        && (pending.hasRawCommandUnverifiable || !pending.commandPrefix || !isSafeRememberedCommandPrefix(pending.commandPrefix))
+      ) {
+        effectiveScope = 'once';
+      }
+      const pendingRiskLabel: string = pending.riskClass;
+      const requiresPathPrefix = pendingRiskLabel === 'write' || pendingRiskLabel === 'delete';
+      if (requiresPathPrefix && !pending.pathPrefix) {
+        effectiveScope = 'once';
+      }
+      // Network tools (fetch, email_send, etc.) must not be remembered unconstrained across arbitrary hosts/recipients.
+      if (pendingRiskLabel === 'network') {
+        effectiveScope = 'once';
+      }
+    }
     if (pending && effectiveScope !== 'once' && !pending.reachesProduct) {
       this.policy.remember({
         scope: effectiveScope,
         sessionId: pending.sessionId,
         workspaceRoot: pending.workspaceRoot,
         toolName: pending.toolName,
+        ...(pending.commandPrefix ? { commandPrefix: pending.commandPrefix } : {}),
+        ...(pending.pathPrefix ? { pathPrefix: pending.pathPrefix } : {}),
         action: approved ? 'allow' : 'deny',
       });
     }
@@ -944,6 +1317,15 @@ export class SessionEngine {
   forkSession(sourceSessionId: string, options?: { readonly title?: string | undefined; readonly upToMessageId?: string | undefined }): SessionRecord {
     const src = this.sink.getSession(sourceSessionId);
     if (!src) throw new Error(`Session not found: ${sourceSessionId}`);
+    this.sink.flushStreamingDeltas();
+    const srcMessages = this.sink.listMessages(sourceSessionId);
+    let anchorIdx = srcMessages.length - 1;
+    if (options?.upToMessageId !== undefined) {
+      anchorIdx = srcMessages.findIndex((m) => m.id === options.upToMessageId);
+      if (anchorIdx === -1) {
+        throw new Error(`Anchor message not found in session ${sourceSessionId}: ${options.upToMessageId}`);
+      }
+    }
     const forked = this.createSession({
       projectId: src.projectId,
       parentSessionId: src.parentSessionId ?? src.id,
@@ -953,20 +1335,27 @@ export class SessionEngine {
       ...(src.worktreePath !== undefined ? { worktreePath: src.worktreePath } : {}),
       ...(src.branchName !== undefined ? { branchName: src.branchName } : {}),
     });
-    const srcMessages = this.sink.listMessages(sourceSessionId);
+    const extraSecrets = this.secretValuesProvider?.();
     const copied: MessageRecord[] = [];
-    for (const m of srcMessages) {
+    for (let i = 0; i <= anchorIdx; i += 1) {
+      const m = srcMessages[i]!;
       copied.push({
         ...m,
         id: randomUUID(),
         sessionId: forked.id,
+        content: redactLocalText(m.content, extraSecrets),
+        ...(m.thinking !== undefined ? { thinking: redactLocalText(m.thinking, extraSecrets) } : {}),
+        deliveryState: m.deliveryState === 'streaming' ? 'cancelled' : m.deliveryState,
       });
-      if (options?.upToMessageId && m.id === options.upToMessageId) break;
     }
     if (copied.length > 0) {
       this.sink.commit(copied.map((message) => ({ event: { type: 'message.upserted' as const, message }, sessionId: forked.id })));
     }
-    // Propagate untrusted-content exposure & retained taint ledger into the forked session
+    // Propagate untrusted-content exposure, retained taint ledger, AND security sessionOverrides (including monotonic turnInputParty pin & permissionMode)
+    const srcOverrides = this.getSessionOverrides(sourceSessionId);
+    if (srcOverrides && Object.keys(srcOverrides).length > 0) {
+      this.setSessionOverrides(forked.id, srcOverrides);
+    }
     this.policy.exposure.inherit(sourceSessionId, forked.id);
     this.policy.taintLedger.inherit(sourceSessionId, forked.id);
     return forked;
@@ -1056,8 +1445,9 @@ export class SessionEngine {
     }
     // Register AbortController BEFORE awaiting async onPreTurn so cancelTurn/deleteSession always signals cleanly
     const controller = new AbortController();
-    this.activeAbortControllers.set(sessionId, controller);
+    this.activeAbortControllers.set(sessionId, { turnId, controller });
     try {
+      let effectivePrompt = prompt;
       if (this.lifecycleHooks?.onPreTurn) {
         try {
           const project = this.sink.listProjects().find((p) => p.id === session.projectId);
@@ -1065,7 +1455,7 @@ export class SessionEngine {
             sessionId,
             turnId,
             prompt,
-            cwd: session.worktreePath ?? project?.path ?? process.cwd(),
+            cwd: session.worktreePath ?? project?.path ?? '',
           });
           if (this.disposed || this.sink.isClosed()) return;
           const liveAfterHook = this.sink.getSession(sessionId);
@@ -1076,10 +1466,16 @@ export class SessionEngine {
             this.sink.markOutboxDone(row.id);
             return;
           }
-          if (!hookRes.allow) {
+          if (!hookRes.allow || hookRes.decision === 'deny') {
             this.settleTurnFailed(sessionId, turnId, assistantMessageId, hookRes.reason ?? 'Blocked by pre-turn hook');
             this.sink.markOutboxDone(row.id);
             return;
+          }
+          if (hookRes.updatedInput && typeof hookRes.updatedInput['prompt'] === 'string' && hookRes.updatedInput['prompt'].trim()) {
+            effectivePrompt = hookRes.updatedInput['prompt'];
+          }
+          if (hookRes.additionalContext?.trim()) {
+            effectivePrompt = `[Pre-Turn Hook Context]\n${hookRes.additionalContext.trim()}\n\n${effectivePrompt}`;
           }
         } catch (err) {
           if (this.disposed || this.sink.isClosed()) return;
@@ -1096,12 +1492,17 @@ export class SessionEngine {
         turnId,
         userMessageId,
         assistantMessageId,
-        prompt,
+        prompt: effectivePrompt,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
         explicitOwnerTurn,
         signal: controller.signal,
       });
       if (this.disposed || this.sink.isClosed()) return;
+      const afterExec = this.sink.getSession(sessionId);
+      if (afterExec?.activeTurnId === turnId) {
+        const accumulated = this.sink.listMessages(sessionId).find((m) => m.id === assistantMessageId)?.content ?? '';
+        this.settleTurnCompleted(sessionId, turnId, assistantMessageId, accumulated);
+      }
       this.sink.markOutboxDone(row.id);
     } catch (error) {
       if (this.disposed || this.sink.isClosed()) return;
@@ -1124,6 +1525,8 @@ export class SessionEngine {
           this.computeOutboxBackoffMs(row.attempts),
         );
         if (outcome.status === 'pending') {
+          this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, false);
+          this.sink.resetAssistantMessageForRetry(sessionId, turnId, userMessageId, assistantMessageId, current.driverId);
           this.scheduleNextOutboxWakeup();
           return;
         }
@@ -1135,7 +1538,7 @@ export class SessionEngine {
         this.settleTurnFailed(sessionId, turnId, assistantMessageId, errMsg);
       }
     } finally {
-      if (this.activeAbortControllers.get(sessionId) === controller) {
+      if (this.activeAbortControllers.get(sessionId)?.controller === controller) {
         this.activeAbortControllers.delete(sessionId);
       }
     }

@@ -11,6 +11,7 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: true,
+    assetsInlineLimit: 0,
     rolldownOptions: {
       output: {
         manualChunks(id: string): string | undefined {

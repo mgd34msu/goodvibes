@@ -1,3 +1,4 @@
+import type { DnsLookupFn } from '@goodvibes/sandbox';
 import type { Fetch } from './wire-types.ts';
 import { JudgmentError } from './errors.ts';
 import { retryPolicy, type JudgmentRetryPolicy } from './retry.ts';
@@ -49,6 +50,8 @@ export interface JudgmentConfig {
   readonly fallbacks?: readonly JudgmentFallback[];
   /** Custom fetch, for tests and transport configuration. */
   readonly fetch?: Fetch;
+  /** Optional DNS lookup override for SSRF resolution verification (primarily for deterministic tests). */
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
   /**
    * Starts the per-attempt timeout: calls `expire` once `timeoutMs` has passed
    * and returns what cancels it. Defaults to a timer; a proof passes its own
@@ -80,20 +83,27 @@ export function judgmentConfigFromEnv(
   env: Readonly<Record<string, string | undefined>>,
   overrides: Partial<Omit<JudgmentConfig, 'endpoint'>> = {},
 ): JudgmentConfig {
-  const apiKey = env['TYPESAFE_API_KEY']?.trim();
-  if (!apiKey) {
-    throw new JudgmentError('invalid-request', 'TYPESAFE_API_KEY is not set; the judgment port has no key');
-  }
   const baseURL = env['TYPESAFE_BASE_URL']?.trim() || HOSTED_BASE_URL;
-  if (!validEndpointURL(baseURL)) throw new JudgmentError('invalid-request', 'invalid System One endpoint URL; credentials, query and fragment are not allowed');
+  if (!validEndpointURL(baseURL)) throw new JudgmentError('invalid-request', 'invalid System One endpoint URL; credentials, query, fragment, and metadata hosts are not allowed');
+  const kind = endpointKind(baseURL);
+  const apiKey = env['GOODVIBES_DECISION_API_KEY']?.trim() || env['TYPESAFE_API_KEY']?.trim() || '';
+  if (!apiKey && kind !== 'local') {
+    throw new JudgmentError('invalid-request', 'GOODVIBES_DECISION_API_KEY / TYPESAFE_API_KEY is not set; the judgment port has no key');
+  }
   return {
-    endpoint: { kind: endpointKind(baseURL), baseURL, apiKey },
+    endpoint: {
+      kind,
+      baseURL,
+      apiKey,
+      ...(apiKey ? { authentication: 'bearer' as const } : { authentication: 'none' as const }),
+    },
     model: overrides.model ?? (env['TYPESAFE_DEFAULT_MODEL']?.trim() || DEFAULT_MODEL),
     timeoutMs: overrides.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS,
     retry: overrides.retry ?? {},
     ...(overrides.signal === undefined ? {} : { signal: overrides.signal }),
     ...(overrides.fallbacks === undefined ? {} : { fallbacks: overrides.fallbacks }),
     ...(overrides.fetch === undefined ? {} : { fetch: overrides.fetch }),
+    ...(overrides.dnsLookupFn === undefined ? {} : { dnsLookupFn: overrides.dnsLookupFn }),
   };
 }
 

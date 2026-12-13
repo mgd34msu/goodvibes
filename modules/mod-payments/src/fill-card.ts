@@ -1,3 +1,4 @@
+import { registrableDomain as pslRegistrableDomain } from '@goodvibes/policy';
 import type { CardMaterialStore } from './card-material.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
 
@@ -21,10 +22,16 @@ export interface CheckoutBrowserEngine {
   cardFieldGuard(): CardFieldGuard;
   getPageUrl(pageId: string): string | undefined;
   getLivePageUrl?(pageId: string): Promise<string | undefined>;
+  assertPageOwnedBySession?(pageId: string, sessionId: string): void;
   fillSecretBatch(
     pageId: string,
     entries: readonly SecretFillTargetSpec[],
-    sessionIdOrOpts?: string | { readonly sessionId?: string | undefined; readonly secretFieldNames?: readonly string[] | undefined },
+    sessionIdOrOpts?: string | {
+      readonly sessionId?: string | undefined;
+      readonly secretFieldNames?: readonly string[] | undefined;
+      readonly verifyPaymentFields?: boolean | undefined;
+      readonly expectedOrigin?: string | undefined;
+    },
   ): Promise<SecretFillExecutionResult>;
   snapshotControls?(pageId: string): Promise<{
     readonly url: string;
@@ -36,6 +43,28 @@ export interface CheckoutBrowserEngine {
       readonly name: string;
       readonly selector: string;
       readonly submits: boolean;
+      readonly cardField?: boolean | undefined;
+      readonly role?: string | undefined;
+      readonly inputType?: string | undefined;
+    }>;
+  }>;
+  /**
+   * Non-RPC in-process capability for `BrowserCheckoutDriver`: enforces session ownership
+   * and returns scrubbed checkout text on secret-contained pages strictly for internal verification.
+   */
+  observeCheckoutSnapshot?(pageId: string, sessionId: string): Promise<{
+    readonly url: string;
+    readonly title: string;
+    readonly textExcerpt: string;
+    readonly controls: ReadonlyArray<{
+      readonly ref: string;
+      readonly tag: string;
+      readonly name: string;
+      readonly selector: string;
+      readonly submits: boolean;
+      readonly cardField?: boolean | undefined;
+      readonly role?: string | undefined;
+      readonly inputType?: string | undefined;
     }>;
   }>;
   actRef?(pageId: string, input: {
@@ -44,7 +73,20 @@ export interface CheckoutBrowserEngine {
     readonly text?: string | undefined;
     readonly value?: string | undefined;
     readonly key?: string | undefined;
+    readonly confirmed?: boolean | undefined;
   }): Promise<{
+    readonly ok: boolean;
+    readonly url?: string | undefined;
+    readonly title?: string | undefined;
+    readonly detail?: string | undefined;
+  }>;
+  /** Non-RPC in-process capability authorizing an approved checkout submit with an unforgeable payment-flow token. */
+  submitApprovedCheckoutRef?(
+    pageId: string,
+    ref: string,
+    sessionId?: string,
+    options?: { readonly expectedOrigin?: string | undefined },
+  ): Promise<{
     readonly ok: boolean;
     readonly url?: string | undefined;
     readonly title?: string | undefined;
@@ -80,52 +122,137 @@ export interface FillCardResult {
   readonly reason?: string | undefined;
 }
 
-const MULTI_PART_PUBLIC_SUFFIXES = new Set([
-  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk',
-  'com.au', 'net.au', 'org.au', 'edu.au',
-  'co.jp', 'ne.jp', 'or.jp', 'ac.jp',
-  'co.nz', 'net.nz', 'org.nz',
-  'com.br', 'net.br', 'org.br',
-  'com.mx', 'org.mx',
-  'co.in', 'net.in', 'org.in', 'firm.in',
-  'com.sg', 'net.sg', 'org.sg',
-  'co.kr', 'or.kr', 'ne.kr',
-  'co.za', 'org.za', 'net.za',
-  'com.cn', 'net.cn', 'org.cn',
-  'com.hk', 'org.hk', 'net.hk',
-  'com.tw', 'org.tw', 'net.tw',
-  'com.ar', 'com.co', 'com.pe', 'com.tr', 'co.il', 'co.id', 'com.my', 'com.ph', 'com.vn', 'com.ua', 'com.pl',
-]);
-
 /**
- * Normalize a domain or URL to its registrable domain (eTLD+1 across common 2-label ccTLDs).
- * For unknown 2-label country-code suffixes (`*.xx.yy` where `xx` is 2-3 chars and `yy` is 2 chars),
- * conservatively retains 3 labels so two unrelated merchants under an unlisted ccTLD NEVER collapse.
+ * Extract and validate a canonical lowercase DNS hostname from either a bare hostname or an HTTP(S) URL.
+ * Returns `''` on malformed input, non-HTTP(S) schemes, whitespace/path/query/fragment/port/userinfo on bare inputs,
+ * IPv4/IPv6 literals, consecutive dots, invalid DNS labels, or all-numeric TLDs.
  */
-export function registrableDomain(rawHostOrUrl: string): string {
-  let host = rawHostOrUrl.trim().toLowerCase();
-  try {
-    if (host.includes('://')) {
-      host = new URL(host).hostname.toLowerCase();
+export function extractCanonicalHostname(rawHostOrUrl: string): string {
+  const trimmed = rawHostOrUrl.trim();
+  if (!trimmed) return '';
+  let host: string;
+  if (trimmed.includes('://')) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return '';
     }
-  } catch {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    if (parsed.username || parsed.password) {
+      return '';
+    }
+    host = parsed.hostname.toLowerCase();
+  } else {
+    if (/[\s/?#:@\\]/.test(trimmed) || trimmed.includes('..')) {
+      return '';
+    }
+    host = trimmed.toLowerCase();
+  }
+  if (!host || host.includes('..')) return '';
+  if (host.endsWith('.')) {
+    host = host.slice(0, -1);
+  }
+  if (!host) return '';
+  if (host.startsWith('[') || host.endsWith(']') || host.includes(':')) return '';
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return '';
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host)) {
     return '';
   }
-  host = host.replace(/\.$/, '');
-  const parts = host.split('.').filter(Boolean);
-  if (parts.length <= 1) return '';
-  if (parts.length === 2) {
-    if (MULTI_PART_PUBLIC_SUFFIXES.has(parts.join('.'))) return '';
-    return parts.join('.');
+  const labels = host.split('.');
+  const tld = labels[labels.length - 1]!;
+  if (!/[a-z]/.test(tld) && !tld.startsWith('xn--')) {
+    return '';
   }
-  const last2 = parts.slice(-2).join('.');
-  const tld = parts[parts.length - 1]!;
-  const sld = parts[parts.length - 2]!;
-  const isLikelyCcSecondLevel = tld.length === 2 && (sld === 'co' || sld === 'com' || sld === 'org' || sld === 'net' || sld === 'gov' || sld === 'edu' || sld === 'ac');
-  if (MULTI_PART_PUBLIC_SUFFIXES.has(last2) || isLikelyCcSecondLevel) {
-    return parts.slice(-3).join('.');
+  return host;
+}
+
+export function parseHttpsUrlWithoutUserinfo(rawUrl: string): URL | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
   }
-  return last2;
+  if (
+    parsed.protocol !== 'https:'
+    || parsed.username
+    || parsed.password
+    || !parsed.origin
+    || parsed.origin === 'null'
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+/**
+ * Normalize a domain or HTTP(S) URL to its registrable domain (eTLD+1) using
+ * the full bundled Mozilla Public Suffix List (both ICANN and PRIVATE sections).
+ * Returns `''` for malformed hosts, IP literals, single labels, and bare public
+ * or multi-tenant suffixes (e.g. `co.uk`, `ltd.uk`, `eu.org`, `myshopify.com`,
+ * `github.io`, `vercel.app`, `pages.dev`, `weebly.com`, `s3.amazonaws.com`).
+ */
+export function registrableDomain(rawHostOrUrl: string): string {
+  const host = extractCanonicalHostname(rawHostOrUrl);
+  if (!host) return '';
+  return pslRegistrableDomain(host) ?? '';
+}
+
+const ALLOWED_CARD_FIELD_NAMES = new Set([
+  'number',
+  'cardholderName',
+  'expiry',
+  'expMonth',
+  'expYear',
+  'securityCode',
+  'postalCode',
+]);
+const SENSITIVE_CARD_FIELDS = new Set(['number', 'securityCode', 'expiry', 'expMonth', 'expYear']);
+const ALLOWED_PAYMENT_INPUT_TYPES = new Set(['', 'text', 'password', 'tel', 'number']);
+const UNSAFE_PAYMENT_SELECTOR_RE = /(?:^|[\s>+~#.[\]="'_-])(?:search|query|comment|message|notes?|feedback|review|chat|memo|hidden|bio|subject|body)(?:$|[\s>+~#.[\]="'_-])|^\s*textarea\b|type\s*=\s*['"]?(?:hidden|search|submit|button|reset|image|checkbox|radio|file)['"]?/i;
+
+function stripAncestorBodyTag(selector: string): string {
+  return selector.replace(/(^|>>>|[>+~\s])body(?=\s*(?:[>+~]|\s)(?!\s*$))/gi, '$1');
+}
+
+export interface CardTargetControlInfo {
+  readonly tag: string;
+  readonly name: string;
+  readonly selector: string;
+  readonly cardField?: boolean | undefined;
+  readonly role?: string | undefined;
+  readonly inputType?: string | undefined;
+}
+
+/**
+ * Payment-input identity check lifted from `main@0793f5bee:browser-secret-fill.ts` (`cardMaterialMayGoInto`).
+ * Ensures PAN, CVV, and expiry values can NEVER be typed into search boxes, comments, hidden fields,
+ * textareas, or non-payment inputs even on the approved merchant domain.
+ */
+export function cardMaterialMayGoInto(fieldName: string, control: CardTargetControlInfo): boolean {
+  if (!SENSITIVE_CARD_FIELDS.has(fieldName)) return true;
+  const tag = control.tag.toLowerCase();
+  if (tag !== 'input' && !(tag === 'select' && (fieldName === 'expMonth' || fieldName === 'expYear'))) {
+    return false;
+  }
+  if ((control.role ?? '').trim().toLowerCase() === 'searchbox') {
+    return false;
+  }
+  if (tag === 'input') {
+    const inputType = (control.inputType ?? '').trim().toLowerCase();
+    const allowed = ALLOWED_PAYMENT_INPUT_TYPES.has(inputType) || (fieldName === 'expiry' && inputType === 'month');
+    if (!allowed) {
+      return false;
+    }
+  }
+  const combined = `${control.name} ${stripAncestorBodyTag(control.selector)}`.toLowerCase();
+  if (UNSAFE_PAYMENT_SELECTOR_RE.test(combined)) return false;
+  if (control.cardField === false) return false;
+  if (control.cardField === true) return true;
+  return /(?:card|pan|cc[-_]?|cvv|cvc|csc|cid|security|exp|month|year|number|payment)/i.test(combined);
 }
 
 /**
@@ -160,6 +287,21 @@ export async function fillCard(params: {
     };
   }
 
+  // Hard Refusal 1b: Browser page must belong to the approved checkout session
+  if (engine.assertPageOwnedBySession) {
+    try {
+      engine.assertPageOwnedBySession(pageId, sessionId);
+    } catch (err) {
+      return {
+        ok: false,
+        filled: [],
+        reason: err instanceof Error
+          ? err.message
+          : `Refused card fill: browser page "${pageId}" is not owned by session "${sessionId}".`,
+      };
+    }
+  }
+
   // Hard Refusal 2: Live page domain must match approved checkout registrable domain
   const currentUrl = engine.getLivePageUrl
     ? await engine.getLivePageUrl(pageId)
@@ -169,6 +311,13 @@ export async function fillCard(params: {
       ok: false,
       filled: [],
       reason: `Refused card fill: unknown browser page "${pageId}".`,
+    };
+  }
+  if (!parseHttpsUrlWithoutUserinfo(currentUrl)) {
+    return {
+      ok: false,
+      filled: [],
+      reason: 'Refused card fill: checkout/credential page must use https: without URL userinfo.',
     };
   }
   const currentReg = registrableDomain(currentUrl);
@@ -236,7 +385,80 @@ export async function fillCard(params: {
     entries.push({ fieldName: 'postalCode', selector: selectors.postalCode, value: material.postalCode });
   }
 
+  // Hard Refusal 5: Payment-input identity verification (refuse search boxes, comments, hidden inputs, textareas)
+  for (const entry of entries) {
+    if (SENSITIVE_CARD_FIELDS.has(entry.fieldName) && UNSAFE_PAYMENT_SELECTOR_RE.test(stripAncestorBodyTag(entry.selector))) {
+      return {
+        ok: false,
+        filled: [],
+        failedField: entry.fieldName,
+        reason: `Refused card fill: target selector for "${entry.fieldName}" does not identify a valid payment input.`,
+      };
+    }
+  }
+  let pinnedUrl = currentUrl;
+  let resolvedEntries: SecretFillTargetSpec[] = entries;
+  if (engine.snapshotControls) {
+    const snap = await engine.snapshotControls(pageId);
+    if (!parseHttpsUrlWithoutUserinfo(snap.url)) {
+      return {
+        ok: false,
+        filled: [],
+        reason: 'Refused card fill: checkout/credential page must use https: without URL userinfo.',
+      };
+    }
+    const snapReg = registrableDomain(snap.url);
+    if (!snapReg || snapReg !== approvedReg) {
+      return {
+        ok: false,
+        filled: [],
+        reason: `Refused card fill: live snapshot domain "${snapReg || 'unknown'}" drifted from approved checkout domain "${approvedReg}".`,
+      };
+    }
+    pinnedUrl = snap.url;
+    resolvedEntries = [];
+    for (const entry of entries) {
+      const matched = snap.controls.find((c) => c.selector === entry.selector || c.ref === entry.selector);
+      if (SENSITIVE_CARD_FIELDS.has(entry.fieldName)) {
+        if (!matched) {
+          return {
+            ok: false,
+            filled: [],
+            failedField: entry.fieldName,
+            reason: `Refused card fill: target selector for "${entry.fieldName}" was not found among verified payment controls on the page.`,
+          };
+        }
+        if (
+          !matched.selector.trim()
+          || UNSAFE_PAYMENT_SELECTOR_RE.test(stripAncestorBodyTag(matched.selector))
+          || !cardMaterialMayGoInto(entry.fieldName, matched)
+        ) {
+          return {
+            ok: false,
+            filled: [],
+            failedField: entry.fieldName,
+            reason: `Refused card fill: target control for "${entry.fieldName}" failed payment-field identity verification (not a payment input).`,
+          };
+        }
+        resolvedEntries.push({ ...entry, selector: matched.selector });
+      } else {
+        resolvedEntries.push(matched && matched.selector.trim() ? { ...entry, selector: matched.selector } : entry);
+      }
+    }
+  }
+
+  const pinnedParsed = parseHttpsUrlWithoutUserinfo(pinnedUrl);
+  if (!pinnedParsed) {
+    return {
+      ok: false,
+      filled: [],
+      reason: 'Refused card fill: checkout/credential page must use https: without URL userinfo.',
+    };
+  }
+  const expectedOrigin = pinnedParsed.origin;
+
   // Arm redactor BEFORE typing a single character
+  const wasAlreadyArmed = redactor.hasLiveMaterial(sessionId, pageId);
   const liveSecrets: string[] = [material.number];
   if (material.securityCode) liveSecrets.push(material.securityCode);
   redactor.arm(sessionId, pageId, liveSecrets);
@@ -250,17 +472,34 @@ export async function fillCard(params: {
   }
 
   try {
-    const res = await engine.fillSecretBatch(pageId, entries, {
+    const res = await engine.fillSecretBatch(pageId, resolvedEntries, {
       sessionId,
       secretFieldNames: ['number', 'securityCode'],
+      verifyPaymentFields: true,
+      expectedOrigin,
     });
+    if (res.filled.length === 0 && !wasAlreadyArmed) {
+      redactor.disarm(sessionId, pageId);
+    }
+    const safeFailedField = res.failedField && ALLOWED_CARD_FIELD_NAMES.has(res.failedField)
+      ? res.failedField
+      : undefined;
     return {
       ok: res.ok,
-      filled: [...res.filled],
-      ...(res.failedField ? { failedField: res.failedField } : {}),
-      ...(res.reason ? { reason: res.reason } : {}),
+      filled: res.filled.filter((f) => ALLOWED_CARD_FIELD_NAMES.has(f)),
+      ...(safeFailedField ? { failedField: safeFailedField } : {}),
+      ...(!res.ok
+        ? {
+            reason: safeFailedField
+              ? `The "${safeFailedField}" field could not be filled on this checkout.`
+              : 'Card fields could not be filled on this checkout.',
+          }
+        : {}),
     };
   } catch {
+    if (!wasAlreadyArmed) {
+      redactor.disarm(sessionId, pageId);
+    }
     return {
       ok: false,
       filled: [],

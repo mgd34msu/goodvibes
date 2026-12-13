@@ -1,12 +1,34 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
+import type { LookupAddress } from 'node:dns';
 
 const RESTRICTED_HOSTS = new Set([
   'localhost',
   'metadata.google.internal',
   'metadata.goog',
   'metadata',
+  'instance-data',
+  'instance-data.ec2.internal',
   '0.0.0.0',
   '100.100.100.200',
+]);
+
+const EGRESS_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+/** Public request metadata headers allowed to follow a redirect to another origin; all other caller headers are stripped. */
+const CROSS_ORIGIN_SAFE_HEADERS: ReadonlySet<string> = new Set([
+  'accept',
+  'accept-encoding',
+  'accept-language',
+  'cache-control',
+  'content-length',
+  'content-type',
+  'if-modified-since',
+  'if-none-match',
+  'pragma',
+  'range',
+  'user-agent',
 ]);
 
 function normalizeHostForSsrf(rawHost: string): string {
@@ -25,6 +47,55 @@ function isPrivateIpv4(a: number, b: number, c = 0): boolean {
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Alibaba IMDS
   return false;
+}
+
+function isMetadataIpv4(a: number, b: number, c: number, d: number): boolean {
+  return (a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200);
+}
+
+/**
+ * Parse canonical AND non-canonical IPv4 literals (decimal integer `2130706433`,
+ * hex `0x7f000001`, octal `0177.0.0.1`, shorthand `127.1` / `169.254.43518`).
+ * Returns `[a, b, c, d]` or `null` if `host` is not an IPv4 numeric form.
+ */
+function parseIpv4AnyForm(host: string): [number, number, number, number] | null {
+  if (!host || host.includes(':')) return null;
+  const parts = host.split('.');
+  if (parts.length < 1 || parts.length > 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!part) return null;
+    let val: number;
+    if (/^0x[0-9a-f]+$/i.test(part)) {
+      val = Number.parseInt(part.slice(2), 16);
+    } else if (/^0[0-7]+$/.test(part)) {
+      val = Number.parseInt(part, 8);
+    } else if (/^\d+$/.test(part)) {
+      val = Number.parseInt(part, 10);
+    } else {
+      return null;
+    }
+    if (!Number.isFinite(val) || val < 0) return null;
+    nums.push(val);
+  }
+  // Standard inet_aton / WHATWG URL IPv4 reconstruction
+  const lastMax = 2 ** (8 * (5 - nums.length)) - 1;
+  for (let i = 0; i < nums.length - 1; i += 1) {
+    if (nums[i]! > 255) return null;
+  }
+  const last = nums[nums.length - 1]!;
+  if (last > lastMax) return null;
+  let full = last;
+  for (let i = 0; i < nums.length - 1; i += 1) {
+    full += nums[i]! * 2 ** (8 * (3 - i));
+  }
+  if (full < 0 || full > 0xffffffff) return null;
+  return [
+    (full >>> 24) & 0xff,
+    (full >>> 16) & 0xff,
+    (full >>> 8) & 0xff,
+    full & 0xff,
+  ];
 }
 
 function parseIpv6Hextets(host: string): number[] | null {
@@ -62,22 +133,25 @@ function parseIpv6Hextets(host: string): number[] | null {
 /**
  * Canonical cloud-metadata endpoint detector for the entire GoodVibes monorepo.
  * Blocks AWS/GCP/Azure `169.254.169.254`, Alibaba `100.100.100.200`, AWS IPv6 `fd00:ec2::254`,
- * GCP `metadata.google.internal` / `metadata.goog`, and IPv6-embedded/NAT64/6to4 forms.
+ * GCP `metadata.google.internal` / `metadata.goog`, non-canonical IPv4 forms, Teredo XOR-encoded
+ * IPv4, and IPv6-embedded/NAT64/6to4 forms.
  */
 export function isCloudMetadataHost(rawHost: string): boolean {
   const host = normalizeHostForSsrf(rawHost);
   if (
     host === '169.254.169.254'
-    || host.startsWith('169.254.')
-    || host.includes('169.254.')
-    || host.includes('a9fe:')
     || host === '100.100.100.200'
-    || host.includes('6464:64c8')
     || host === 'metadata.google.internal'
     || host === 'metadata.goog'
     || host === 'metadata'
+    || host === 'instance-data'
+    || host === 'instance-data.ec2.internal'
     || host === 'fd00:ec2::254'
   ) {
+    return true;
+  }
+  const v4 = parseIpv4AnyForm(host);
+  if (v4 && isMetadataIpv4(v4[0], v4[1], v4[2], v4[3])) {
     return true;
   }
   if (host.includes(':')) {
@@ -90,20 +164,38 @@ export function isCloudMetadataHost(rawHost: string): boolean {
     const isEmbeddedV4 =
       (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && (h[5] === 0 || h[5] === 0xffff))
       || (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0)
-      || (h[0] === 0x0064 && h[1] === 0xff9b && (h[2] === 0 || h[2] === 0x0001) && h[3] === 0 && h[4] === 0 && h[5] === 0);
+      || (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0)
+      || (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001)
+      || h[5] === 0x5efe;
     if (isEmbeddedV4) {
       const a = (h[6]! >> 8) & 0xff;
       const b = h[6]! & 0xff;
       const c = (h[7]! >> 8) & 0xff;
       const d = h[7]! & 0xff;
-      if ((a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200)) return true;
+      if (isMetadataIpv4(a, b, c, d)) return true;
     }
     if (h[0] === 0x2002) {
       const a = (h[1]! >> 8) & 0xff;
       const b = h[1]! & 0xff;
       const c = (h[2]! >> 8) & 0xff;
       const d = h[2]! & 0xff;
-      if ((a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200)) return true;
+      if (isMetadataIpv4(a, b, c, d)) return true;
+    }
+    // Teredo 2001:0000::/32 — RFC 4380 stores obfuscated IPv4 in last 32 bits XOR 0xffff
+    if (h[0] === 0x2001 && h[1] === 0x0000) {
+      const w6 = h[6]! ^ 0xffff;
+      const w7 = h[7]! ^ 0xffff;
+      const a = (w6 >> 8) & 0xff;
+      const b = w6 & 0xff;
+      const c = (w7 >> 8) & 0xff;
+      const d = w7 & 0xff;
+      if (isMetadataIpv4(a, b, c, d)) return true;
+      // Also check server IPv4 in hextets 2-3
+      const sa = (h[2]! >> 8) & 0xff;
+      const sb = h[2]! & 0xff;
+      const sc = (h[3]! >> 8) & 0xff;
+      const sd = h[3]! & 0xff;
+      if (isMetadataIpv4(sa, sb, sc, sd)) return true;
     }
   }
   return false;
@@ -111,9 +203,9 @@ export function isCloudMetadataHost(rawHost: string): boolean {
 
 /**
  * Canonical SSRF host validator for the entire GoodVibes monorepo.
- * Uses full IPv4 and IPv6 hextet parsing (blocking loopback, RFC1918, CGNAT, multicast,
- * link-local, site-local, ULA, NAT64, 6to4, Teredo, ISATAP, discard, IPv4-mapped/compatible/translated IPv6,
- * `.localhost`/`.local`/`.internal`, and cloud metadata hosts).
+ * Uses full IPv4 (including decimal/hex/octal/shorthand) and IPv6 hextet parsing (blocking loopback,
+ * RFC1918, CGNAT, multicast, link-local, site-local, ULA, NAT64, 6to4, Teredo, ISATAP, discard,
+ * IPv4-mapped/compatible/translated IPv6, `.localhost`/`.local`/`.internal`, and cloud metadata hosts).
  */
 export function isRestrictedHost(rawHost: string): boolean {
   const host = normalizeHostForSsrf(rawHost);
@@ -121,11 +213,9 @@ export function isRestrictedHost(rawHost: string): boolean {
     return true;
   }
   if (isCloudMetadataHost(host)) return true;
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (m) {
-    const octets = m.slice(1).map((n) => Number.parseInt(n, 10));
-    if (octets.some((o) => o > 255)) return true;
-    return isPrivateIpv4(octets[0]!, octets[1]!, octets[2]!);
+  const v4 = parseIpv4AnyForm(host);
+  if (v4) {
+    return isPrivateIpv4(v4[0], v4[1], v4[2]);
   }
   if (host.includes(':')) {
     const h = parseIpv6Hextets(host);
@@ -169,6 +259,14 @@ export function assertSafePublicHttpUrl(raw: string): URL {
   return parsed;
 }
 
+export function assertSafePublicHttpsUrl(raw: string): URL {
+  const parsed = assertSafePublicHttpUrl(raw);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`HTTPS is required for public download URL (got ${parsed.protocol})`);
+  }
+  return parsed;
+}
+
 /**
  * Validate an operator-configured service base URL (e.g. Home Assistant, GitLab, Forgejo,
  * Jira, Linear, Cloudflare, Cluster node, Peer link, Voice provider): requires http/https,
@@ -202,11 +300,64 @@ export function assertSafeServiceBaseUrl(
   return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`;
 }
 
+export type DnsLookupFn = (hostname: string) => Promise<ReadonlyArray<{ readonly address: string }>>;
+
+const IP_LITERAL_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-f]*:[0-9a-f:]+\]?)$/i;
+
+export interface ResolvedDestination {
+  readonly url: URL;
+  readonly addresses: readonly string[];
+}
+
 /**
- * Validate an operator-configured service base URL AND resolve DNS (when not an IP literal)
+ * Validate an operator-configured service base URL AND resolve DNS (fail-closed)
  * so hostnames resolving to cloud metadata IPs (`169.254.169.254`, `fd00:ec2::254`,
  * `100.100.100.200`) are blocked while legitimate LAN/loopback service endpoints remain allowed.
+ *
+ * Fail-closed: if DNS resolution fails or yields zero addresses for a non-IP hostname
+ * (except loopback `localhost` which resolves locally), throws instead of failing open.
  */
+export async function resolveSafeServiceDestination(
+  raw: string,
+  label: string,
+  options?: {
+    readonly allowQuery?: boolean | undefined;
+    readonly preserveTrailingSlash?: boolean | undefined;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
+    readonly allowUnresolvedDns?: boolean | undefined;
+  },
+): Promise<ResolvedDestination> {
+  const normalized = assertSafeServiceBaseUrl(raw, label, options);
+  const parsed = new URL(normalized);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (IP_LITERAL_RE.test(host)) {
+    return { url: parsed, addresses: [host] };
+  }
+  if (host === 'localhost') {
+    return { url: parsed, addresses: ['127.0.0.1', '::1'] };
+  }
+  const lookupFn = options?.dnsLookupFn ?? ((h: string) => dnsLookup(h, { all: true }));
+  let records: ReadonlyArray<{ readonly address: string }>;
+  try {
+    records = await lookupFn(host);
+  } catch (err) {
+    if (options?.allowUnresolvedDns) return { url: parsed, addresses: [] };
+    throw new Error(`DNS resolution failed for ${label} host "${host}": ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (records.length === 0) {
+    if (options?.allowUnresolvedDns) return { url: parsed, addresses: [] };
+    throw new Error(`Blocked ${label} host "${host}": DNS resolution returned no addresses`);
+  }
+  const addresses: string[] = [];
+  for (const rec of records) {
+    if (isCloudMetadataHost(rec.address)) {
+      throw new Error(`Blocked ${label} host "${host}" resolving to cloud metadata IP ${rec.address}`);
+    }
+    addresses.push(rec.address);
+  }
+  return { url: parsed, addresses };
+}
+
 export async function assertSafeServiceBaseUrlResolved(
   raw: string,
   label: string,
@@ -214,25 +365,13 @@ export async function assertSafeServiceBaseUrlResolved(
     readonly allowQuery?: boolean | undefined;
     readonly preserveTrailingSlash?: boolean | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
+    readonly allowUnresolvedDns?: boolean | undefined;
   },
 ): Promise<string> {
   const normalized = assertSafeServiceBaseUrl(raw, label, options);
-  const parsed = new URL(normalized);
-  const host = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (!IP_LITERAL_RE.test(host)) {
-    const lookupFn = options?.dnsLookupFn ?? ((h: string) => dnsLookup(h, { all: true }));
-    try {
-      const records = await lookupFn(host);
-      for (const rec of records) {
-        if (isCloudMetadataHost(rec.address)) {
-          throw new Error(`Blocked ${label} host "${host}" resolving to cloud metadata IP ${rec.address}`);
-        }
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith(`Blocked ${label}`)) throw err;
-      // Non-fatal if DNS is unavailable in offline test/local environments; the subsequent fetch will fail normally
-    }
-  }
+  // Preserve compatibility when tests inject an explicit custom `dnsLookupFn` returning `[]` ONLY
+  // if caller explicitly opted in via `allowUnresolvedDns`, otherwise fail closed!
+  await resolveSafeServiceDestination(raw, label, options);
   return normalized;
 }
 
@@ -312,33 +451,295 @@ export async function readBoundedJsonStrict(resp: Response, maxBytes: number, la
   return text.trim() ? (JSON.parse(text) as unknown) : {};
 }
 
-export type DnsLookupFn = (hostname: string) => Promise<ReadonlyArray<{ readonly address: string }>>;
-
-const IP_LITERAL_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-f]*:[0-9a-f:]+\]?)$/i;
+/**
+ * Verify a URL is a public HTTP/HTTPS target AND resolve DNS (fail-closed)
+ * returning both the parsed URL and its verified IP addresses for pinned connection establishment.
+ */
+export async function resolveSafePublicDestination(
+  raw: string,
+  lookupFn: DnsLookupFn = (host) => dnsLookup(host, { all: true }),
+  options?: { readonly requireHttps?: boolean | undefined },
+): Promise<ResolvedDestination> {
+  const parsed = options?.requireHttps ? assertSafePublicHttpsUrl(raw) : assertSafePublicHttpUrl(raw);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (IP_LITERAL_RE.test(host)) {
+    return { url: parsed, addresses: [host] };
+  }
+  const records = await lookupFn(host);
+  if (records.length === 0) {
+    throw new Error(`Blocked host "${host}": DNS resolution returned no addresses`);
+  }
+  const addresses: string[] = [];
+  for (const rec of records) {
+    if (isRestrictedHost(rec.address)) {
+      throw new Error(`Blocked host "${host}" resolving to restricted IP ${rec.address}`);
+    }
+    addresses.push(rec.address);
+  }
+  return { url: parsed, addresses };
+}
 
 /**
- * Verify a URL is a public HTTP/HTTPS target AND resolve DNS (when not an IP literal)
+ * Verify a URL is a public HTTP/HTTPS target AND resolve DNS (fail-closed)
  * so DNS-rebinding/nip.io hostnames pointing to loopback/RFC1918/cloud metadata are blocked.
  */
 export async function assertSafePublicHttpUrlResolved(
   raw: string,
   lookupFn: DnsLookupFn = (host) => dnsLookup(host, { all: true }),
 ): Promise<URL> {
-  const parsed = assertSafePublicHttpUrl(raw);
-  const host = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (!IP_LITERAL_RE.test(host)) {
-    const records = await lookupFn(host);
-    for (const rec of records) {
-      if (isRestrictedHost(rec.address)) {
-        throw new Error(`Blocked host "${host}" resolving to restricted IP ${rec.address}`);
-      }
-    }
+  const dest = await resolveSafePublicDestination(raw, lookupFn);
+  return dest.url;
+}
+
+export async function assertSafePublicHttpsUrlResolved(
+  raw: string,
+  lookupFn: DnsLookupFn = (host) => dnsLookup(host, { all: true }),
+): Promise<URL> {
+  const dest = await resolveSafePublicDestination(raw, lookupFn, { requireHttps: true });
+  return dest.url;
+}
+
+function stripSensitiveHeadersForCrossOrigin(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (!CROSS_ORIGIN_SAFE_HEADERS.has(lower)) continue;
+    out[k] = v;
   }
-  return parsed;
+  return out;
 }
 
 /**
- * Perform an SSRF-safe HTTP fetch with DNS IP verification, manual redirect re-validation,
+ * Perform a single HTTP/HTTPS request pinned to a pre-validated IP address using `node:http`/`node:https`
+ * while preserving the original `Host` header, TLS SNI (`servername`), and certificate hostname verification,
+ * eliminating DNS-rebinding TOCTOU windows.
+ */
+export function pinnedHttpRequest(
+  targetUrl: URL,
+  pinnedAddress: string,
+  init?: {
+    readonly method?: string | undefined;
+    readonly headers?: Record<string, string> | undefined;
+    readonly body?: Uint8Array | string | undefined;
+    readonly signal?: AbortSignal | undefined;
+  },
+): Promise<Response> {
+  const isHttps = targetUrl.protocol === 'https:';
+  const family = pinnedAddress.includes(':') ? 6 : 4;
+  const hostname = targetUrl.hostname.replace(/^\[|\]$/g, '');
+  const port = targetUrl.port ? Number.parseInt(targetUrl.port, 10) : isHttps ? 443 : 80;
+  const path = `${targetUrl.pathname}${targetUrl.search}`;
+
+  const headers: Record<string, string> = { ...(init?.headers ?? {}) };
+  const hasHost = Object.keys(headers).some((k) => k.toLowerCase() === 'host');
+  if (!hasHost) headers['host'] = targetUrl.host;
+
+  const lookup = (
+    _host: string,
+    opts: unknown,
+    cb: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void,
+  ): void => {
+    const allRequested = typeof opts === 'object' && opts !== null && (opts as { all?: boolean }).all === true;
+    if (allRequested) {
+      cb(null, [{ address: pinnedAddress, family }]);
+    } else {
+      cb(null, pinnedAddress, family);
+    }
+  };
+
+  return new Promise<Response>((resolve, reject) => {
+    const makeAbortError = (): Error => {
+      if (init?.signal?.reason instanceof Error) return init.signal.reason;
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      return err;
+    };
+    if (init?.signal?.aborted) {
+      reject(makeAbortError());
+      return;
+    }
+    let settled = false;
+    const settleResolve = (resp: Response): void => {
+      if (settled) return;
+      settled = true;
+      resolve(resp);
+    };
+    const settleReject = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let streamClosed = false;
+    let activeRes: http.IncomingMessage | null = null;
+    const onAbort = (): void => {
+      const abortErr = makeAbortError();
+      if (streamController && !streamClosed) {
+        streamClosed = true;
+        try {
+          streamController.error(abortErr);
+        } catch {
+          // stream already closed/errored
+        }
+      }
+      if (activeRes) {
+        activeRes.destroy(abortErr);
+      }
+      req.destroy(abortErr);
+      settleReject(abortErr);
+    };
+    const cleanupAbort = (): void => {
+      init?.signal?.removeEventListener('abort', onAbort);
+    };
+
+    const reqOpts: http.RequestOptions & https.RequestOptions = {
+      protocol: targetUrl.protocol,
+      hostname,
+      port,
+      path,
+      method: init?.method ?? 'GET',
+      headers,
+      agent: false,
+      lookup: lookup as unknown as http.RequestOptions['lookup'],
+      ...(isHttps ? { servername: IP_LITERAL_RE.test(hostname) ? undefined : hostname } : {}),
+    };
+
+    const req = (isHttps ? https : http).request(reqOpts, (res) => {
+      activeRes = res;
+      try {
+        const status = res.statusCode ?? 500;
+        const respHeaders = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v === undefined) continue;
+          if (Array.isArray(v)) {
+            for (const item of v) respHeaders.append(k, item);
+          } else {
+            respHeaders.set(k, v);
+          }
+        }
+        if (status === 204 || status === 205 || status === 304) {
+          cleanupAbort();
+          res.on('error', () => {});
+          res.resume();
+          settleResolve(new Response(null, { status, headers: respHeaders }));
+          return;
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            if (init?.signal?.aborted) {
+              streamClosed = true;
+              controller.error(makeAbortError());
+              res.destroy();
+              return;
+            }
+            res.on('data', (chunk: Buffer | Uint8Array) => {
+              if (streamClosed) return;
+              controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+              if ((controller.desiredSize ?? 0) <= 0) {
+                res.pause();
+              }
+            });
+            res.on('end', () => {
+              cleanupAbort();
+              if (streamClosed) return;
+              streamClosed = true;
+              if (init?.signal?.aborted) {
+                controller.error(makeAbortError());
+              } else {
+                controller.close();
+              }
+            });
+            res.on('close', () => {
+              cleanupAbort();
+              if (streamClosed) return;
+              streamClosed = true;
+              if (init?.signal?.aborted) {
+                controller.error(makeAbortError());
+              } else if (!res.complete) {
+                controller.error(new Error('Pinned HTTP response stream closed prematurely'));
+              } else {
+                controller.close();
+              }
+            });
+            res.on('error', (err) => {
+              cleanupAbort();
+              if (streamClosed) return;
+              streamClosed = true;
+              controller.error(err);
+            });
+          },
+          pull() {
+            if (!streamClosed) res.resume();
+          },
+          cancel() {
+            streamClosed = true;
+            cleanupAbort();
+            res.destroy();
+          },
+        });
+        settleResolve(new Response(stream, { status, headers: respHeaders }));
+      } catch (err) {
+        cleanupAbort();
+        res.destroy();
+        settleReject(err);
+      }
+    });
+
+    req.on('error', (err) => {
+      cleanupAbort();
+      settleReject(err);
+    });
+
+    if (init?.signal) {
+      if (init.signal.aborted) {
+        onAbort();
+        return;
+      }
+      init.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (init?.body !== undefined) {
+      req.write(init.body);
+    }
+    req.end();
+  });
+}
+
+/**
+ * Try each validated resolved IP in order on pre-response connection failure (dual-stack fallback).
+ */
+export async function pinnedHttpRequestAnyAddress(
+  targetUrl: URL,
+  addresses: readonly string[],
+  init?: {
+    readonly method?: string | undefined;
+    readonly headers?: Record<string, string> | undefined;
+    readonly body?: Uint8Array | string | undefined;
+    readonly signal?: AbortSignal | undefined;
+  },
+): Promise<Response> {
+  if (addresses.length === 0) {
+    throw new Error(`No validated IP addresses available for "${targetUrl.hostname}"`);
+  }
+  let lastErr: unknown;
+  for (const addr of addresses) {
+    if (init?.signal?.aborted) {
+      throw init.signal.reason instanceof Error ? init.signal.reason : new Error('The operation was aborted.');
+    }
+    try {
+      return await pinnedHttpRequest(targetUrl, addr, init);
+    } catch (err) {
+      lastErr = err;
+      if (init?.signal?.aborted) throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(`All resolved addresses failed for "${targetUrl.hostname}"`);
+}
+
+/**
+ * Perform an SSRF-safe HTTP fetch with fail-closed DNS IP verification, IP-pinned sockets
+ * (when using the real transport), manual redirect re-validation, cross-origin credential stripping,
  * redirect loop detection (max 5 hops), and bounded body reading.
  */
 export async function fetchSafePublicText(
@@ -349,38 +750,57 @@ export async function fetchSafePublicText(
     readonly headers?: Record<string, string> | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
+    readonly requireHttps?: boolean | undefined;
   },
 ): Promise<{ readonly status: number; readonly ok: boolean; readonly finalUrl: string; readonly text: string; readonly truncated: boolean }> {
   const fetchFn = options?.fetchImpl ?? fetch;
   const maxBytes = options?.maxBytes ?? 256 * 1024;
-  const resolveUrl = async (target: string): Promise<URL> =>
-    options?.dnsLookupFn
-      ? assertSafePublicHttpUrlResolved(target, options.dnsLookupFn)
-      : options?.fetchImpl && options.fetchImpl !== fetch
-        ? assertSafePublicHttpUrl(target)
-        : assertSafePublicHttpUrlResolved(target);
+  const usePinnedRealSocket = fetchFn === fetch;
 
-  let current = await resolveUrl(rawUrl);
-  const visited = new Set<string>([current.toString()]);
+  const resolveDest = async (target: string): Promise<ResolvedDestination> => {
+    if (options?.dnsLookupFn) {
+      return resolveSafePublicDestination(target, options.dnsLookupFn, { requireHttps: options.requireHttps });
+    }
+    if (!usePinnedRealSocket) {
+      const parsed = options?.requireHttps ? assertSafePublicHttpsUrl(target) : assertSafePublicHttpUrl(target);
+      return { url: parsed, addresses: [] };
+    }
+    return resolveSafePublicDestination(target, undefined, { requireHttps: options?.requireHttps });
+  };
+
+  let current = await resolveDest(rawUrl);
+  const initialOrigin = current.url.origin;
+  const visited = new Set<string>([current.url.toString()]);
+  let activeHeaders: Record<string, string> = { 'user-agent': 'GoodVibes/4.0', ...(options?.headers ?? {}) };
+  const signal = options?.signal ?? AbortSignal.timeout(15_000);
 
   for (let hop = 0; hop <= 5; hop += 1) {
-    const resp = await fetchFn(current.toString(), {
-      method: 'GET',
-      redirect: 'manual',
-      headers: { 'user-agent': 'GoodVibes/4.0', ...(options?.headers ?? {}) },
-      signal: options?.signal ?? AbortSignal.timeout(15_000),
-    });
+    const resp = usePinnedRealSocket && current.addresses.length > 0
+      ? await pinnedHttpRequestAnyAddress(current.url, current.addresses, {
+          method: 'GET',
+          headers: activeHeaders,
+          signal,
+        })
+      : await fetchFn(current.url.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          headers: activeHeaders,
+          signal,
+        });
 
-    if (resp.status >= 300 && resp.status < 400) {
+    if (EGRESS_REDIRECT_STATUSES.has(resp.status)) {
       const location = resp.headers.get('location');
       await resp.body?.cancel().catch(() => {});
       if (!location) {
-        return { status: resp.status, ok: false, finalUrl: current.toString(), text: '', truncated: false };
+        return { status: resp.status, ok: false, finalUrl: current.url.toString(), text: '', truncated: false };
       }
-      const next = await resolveUrl(new URL(location, current).toString());
-      const nextKey = next.toString();
+      const next = await resolveDest(new URL(location, current.url).toString());
+      const nextKey = next.url.toString();
       if (visited.has(nextKey)) {
         throw new Error(`Redirect loop detected at ${nextKey}`);
+      }
+      if (next.url.origin !== initialOrigin) {
+        activeHeaders = stripSensitiveHeadersForCrossOrigin(activeHeaders);
       }
       visited.add(nextKey);
       current = next;
@@ -391,7 +811,7 @@ export async function fetchSafePublicText(
     return {
       status: resp.status,
       ok: resp.ok,
-      finalUrl: current.toString(),
+      finalUrl: current.url.toString(),
       text: body.text,
       truncated: body.truncated,
     };

@@ -28,6 +28,14 @@ export const MCP_ERROR_CODES = {
   UNSUPPORTED_PROTOCOL_VERSION: -32022,
 } as const;
 
+export const NAMED_MCP_METHODS: Readonly<Record<string, 'name' | 'uri'>> = {
+  'tools/call': 'name',
+  'prompts/get': 'name',
+  'resources/read': 'uri',
+};
+
+export const MCP_META_PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion';
+
 export const MCP_SESSION_ID_RE = /^[\x21-\x7e]+$/;
 
 export function isSupportedMcpProtocolVersion(version: string): version is McpProtocolVersion {
@@ -72,7 +80,7 @@ export function decodeMcpRoutingHeaderValue(headerVal: string): string {
 
 export function buildMcpRequestHeaders(options: {
   readonly protocolVersion: McpProtocolVersion;
-  readonly method: string;
+  readonly method?: string | undefined;
   readonly name?: string | undefined;
   readonly params?: Readonly<Record<string, string>> | undefined;
   readonly sessionId?: string | undefined;
@@ -88,7 +96,7 @@ export function buildMcpRequestHeaders(options: {
     headers['MCP-Protocol-Version'] = options.protocolVersion;
   }
   if (isStatelessMcpVersion(options.protocolVersion)) {
-    headers['Mcp-Method'] = encodeMcpRoutingHeaderValue(options.method);
+    if (options.method) headers['Mcp-Method'] = encodeMcpRoutingHeaderValue(options.method);
     if (options.name) headers['Mcp-Name'] = encodeMcpRoutingHeaderValue(options.name);
     if (options.params) {
       for (const [k, v] of Object.entries(options.params)) {

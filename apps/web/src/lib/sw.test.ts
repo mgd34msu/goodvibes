@@ -1,0 +1,485 @@
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+const SW_SOURCE = readFileSync(resolve(import.meta.dir, '../../public/sw.js'), 'utf8');
+
+interface FakeCacheRecord {
+  readonly key: string;
+  readonly response: Response;
+}
+
+class InMemoryCache {
+  private readonly entries = new Map<string, Response>();
+  public readonly ops: string[] = [];
+
+  private normalizeKey(req: Request | string): string {
+    return typeof req === 'string' ? new URL(req, 'https://gv.example').toString() : req.url;
+  }
+
+  async addAll(urls: readonly string[]): Promise<void> {
+    this.ops.push(`addAll:${urls.join(',')}`);
+    for (const url of urls) {
+      await this.put(url, new Response('<html>cached</html>', { status: 200, headers: { 'content-type': 'text/html' } }));
+    }
+  }
+
+  async put(req: Request | string, resp: Response): Promise<void> {
+    const key = this.normalizeKey(req);
+    this.ops.push(`put:${key}`);
+    this.entries.set(key, resp);
+  }
+
+  async match(req: Request | string, opts?: { readonly ignoreSearch?: boolean }): Promise<Response | undefined> {
+    const key = this.normalizeKey(req);
+    const direct = this.entries.get(key);
+    if (direct) return direct.clone();
+    if (opts?.ignoreSearch) {
+      const targetPath = new URL(key).pathname;
+      for (const [k, v] of this.entries.entries()) {
+        if (new URL(k).pathname === targetPath) return v.clone();
+      }
+    }
+    return undefined;
+  }
+
+  async delete(req: Request | string): Promise<boolean> {
+    const key = this.normalizeKey(req);
+    this.ops.push(`delete:${key}`);
+    return this.entries.delete(key);
+  }
+
+  async keys(): Promise<Request[]> {
+    return [...this.entries.keys()].map((k) => new Request(k));
+  }
+
+  snapshot(): FakeCacheRecord[] {
+    return [...this.entries.entries()].map(([key, response]) => ({ key, response }));
+  }
+}
+
+class InMemoryCacheStorage {
+  public readonly store = new Map<string, InMemoryCache>();
+
+  async open(name: string): Promise<InMemoryCache> {
+    let cache = this.store.get(name);
+    if (!cache) {
+      cache = new InMemoryCache();
+      this.store.set(name, cache);
+    }
+    return cache;
+  }
+
+  async keys(): Promise<string[]> {
+    return [...this.store.keys()];
+  }
+
+  async delete(name: string): Promise<boolean> {
+    return this.store.delete(name);
+  }
+
+  async match(req: Request | string): Promise<Response | undefined> {
+    for (const cache of this.store.values()) {
+      const hit = await cache.match(req);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+}
+
+interface FakeWindowClient {
+  readonly messages: unknown[];
+  focused: boolean;
+  navigatedTo: string | null;
+  postMessage(msg: unknown): void;
+  focus(): Promise<void>;
+  navigate(url: string): Promise<void>;
+}
+
+interface SwHarness {
+  readonly caches: InMemoryCacheStorage;
+  readonly notifications: Array<{ readonly title: string; readonly options: Record<string, unknown> }>;
+  readonly openedWindows: string[];
+  readonly windowClients: FakeWindowClient[];
+  skipWaitingCalled: boolean;
+  claimedCalled: boolean;
+  setFetchHandler(fn: (req: Request) => Promise<Response>): void;
+  dispatchInstall(): Promise<void>;
+  dispatchActivate(): Promise<void>;
+  dispatchFetch(url: string, opts?: { readonly method?: string; readonly mode?: RequestMode; readonly headers?: Record<string, string> }): Promise<{ readonly intercepted: boolean; readonly response?: Response | undefined }>;
+  dispatchPush(rawData: string): Promise<void>;
+  dispatchNotificationClick(data: Record<string, unknown>, action?: string): Promise<void>;
+  dispatchPushSubscriptionChange(newEndpoint: string): Promise<void>;
+}
+
+function makeBasicResponse(body: string, init: { readonly status?: number; readonly headers?: Record<string, string> } = {}): Response {
+  const resp = new Response(body, {
+    status: init.status ?? 200,
+    headers: init.headers ?? {},
+  });
+  Object.defineProperty(resp, 'type', { value: 'basic', configurable: true });
+  const origClone = resp.clone.bind(resp);
+  resp.clone = () => {
+    const cloned = origClone();
+    Object.defineProperty(cloned, 'type', { value: 'basic', configurable: true });
+    return cloned;
+  };
+  return resp;
+}
+
+function createSwHarness(): SwHarness {
+  const caches = new InMemoryCacheStorage();
+  const listeners = new Map<string, Array<(event: unknown) => void>>();
+  const notifications: Array<{ readonly title: string; readonly options: Record<string, unknown> }> = [];
+  const openedWindows: string[] = [];
+  const windowClients: FakeWindowClient[] = [];
+  let skipWaitingCalled = false;
+  let claimedCalled = false;
+  let fetchHandler: (req: Request) => Promise<Response> = async () =>
+    makeBasicResponse('ok', { headers: { 'content-type': 'text/plain' } });
+
+  const selfObj = {
+    location: new URL('https://gv.example/sw.js'),
+    addEventListener(type: string, cb: (event: unknown) => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(cb);
+      listeners.set(type, list);
+    },
+    skipWaiting() {
+      skipWaitingCalled = true;
+      return Promise.resolve();
+    },
+    clients: {
+      claim() {
+        claimedCalled = true;
+        return Promise.resolve();
+      },
+      matchAll() {
+        return Promise.resolve(windowClients);
+      },
+      openWindow(url: string) {
+        openedWindows.push(url);
+        return Promise.resolve(null);
+      },
+    },
+    registration: {
+      showNotification(title: string, options: Record<string, unknown>) {
+        notifications.push({ title, options });
+        return Promise.resolve();
+      },
+      pushManager: {
+        subscribe() {
+          return Promise.resolve({
+            toJSON: () => ({ endpoint: 'https://push.example/resub', keys: { p256dh: 'k_p256dh_1234567890', auth: 'k_auth_12' } }),
+          });
+        },
+      },
+    },
+  };
+
+  const factory = new Function('self', 'caches', 'fetch', SW_SOURCE) as (
+    selfArg: typeof selfObj,
+    cachesArg: InMemoryCacheStorage,
+    fetchArg: (req: Request) => Promise<Response>,
+  ) => void;
+  factory(selfObj, caches, (req: Request) => fetchHandler(req));
+
+  const runWaitables = async (type: string, eventBase: Record<string, unknown>): Promise<void> => {
+    const promises: Promise<unknown>[] = [];
+    const ev = {
+      ...eventBase,
+      waitUntil(p: Promise<unknown>) {
+        promises.push(Promise.resolve(p));
+      },
+    };
+    for (const cb of listeners.get(type) ?? []) {
+      cb(ev);
+    }
+    await Promise.all(promises);
+  };
+
+  return {
+    caches,
+    notifications,
+    openedWindows,
+    windowClients,
+    get skipWaitingCalled() {
+      return skipWaitingCalled;
+    },
+    get claimedCalled() {
+      return claimedCalled;
+    },
+    setFetchHandler(fn) {
+      fetchHandler = fn;
+    },
+    async dispatchInstall() {
+      await runWaitables('install', {});
+    },
+    async dispatchActivate() {
+      await runWaitables('activate', {});
+    },
+    async dispatchFetch(url, opts = {}) {
+      const req = new Request(url, {
+        method: opts.method ?? 'GET',
+        ...(opts.headers ? { headers: opts.headers } : {}),
+      });
+      if (opts.mode) {
+        Object.defineProperty(req, 'mode', { value: opts.mode, configurable: true });
+      }
+      let responsePromise: Promise<Response> | null = null;
+      const waitables: Promise<unknown>[] = [];
+      const ev = {
+        request: req,
+        respondWith(p: Promise<Response> | Response) {
+          responsePromise = Promise.resolve(p);
+        },
+        waitUntil(p: Promise<unknown>) {
+          waitables.push(Promise.resolve(p));
+        },
+      };
+      for (const cb of listeners.get('fetch') ?? []) {
+        cb(ev);
+      }
+      if (!responsePromise) {
+        return { intercepted: false };
+      }
+      const response = await responsePromise;
+      await Promise.all(waitables);
+      return { intercepted: true, response };
+    },
+    async dispatchPush(rawData: string) {
+      await runWaitables('push', {
+        data: {
+          json: () => JSON.parse(rawData) as unknown,
+          text: () => rawData,
+        },
+      });
+    },
+    async dispatchNotificationClick(data, action = '') {
+      let closed = false;
+      await runWaitables('notificationclick', {
+        action,
+        notification: {
+          data,
+          close() {
+            closed = true;
+          },
+        },
+      });
+      expect(closed).toBe(true);
+    },
+    async dispatchPushSubscriptionChange(newEndpoint: string) {
+      await runWaitables('pushsubscriptionchange', {
+        newSubscription: {
+          toJSON: () => ({
+            endpoint: newEndpoint,
+            keys: { p256dh: 'p256dh_new_key_123456', auth: 'auth_new_12' },
+          }),
+        },
+      });
+    },
+  };
+}
+
+describe('apps/web/public/sw.js service worker honesty line & push parity', () => {
+  test('install precaches shell assets and activate prunes only stale goodvibes-* caches', async () => {
+    const sw = createSwHarness();
+    await sw.caches.open('goodvibes-v4-shell-v1');
+    await sw.caches.open('goodvibes-v4-assets-v1');
+    await sw.caches.open('third-party-cache');
+
+    await sw.dispatchInstall();
+    expect(sw.skipWaitingCalled).toBe(true);
+    const shell = await sw.caches.open('goodvibes-v4-shell-v2');
+    expect((await shell.keys()).length).toBe(4);
+
+    await sw.dispatchActivate();
+    expect(sw.claimedCalled).toBe(true);
+    const remaining = await sw.caches.keys();
+    expect(remaining).toContain('goodvibes-v4-shell-v2');
+    expect(remaining).toContain('third-party-cache');
+    expect(remaining).not.toContain('goodvibes-v4-shell-v1');
+    expect(remaining).not.toContain('goodvibes-v4-assets-v1');
+  });
+
+  test('never intercepts or caches API, MCP, auth, health, Vite dev modules, cross-origin, or authenticated URLs', async () => {
+    const sw = createSwHarness();
+    const uncachedUrls = [
+      'https://gv.example/api/rpc',
+      'https://gv.example/api/events',
+      'https://gv.example/ws',
+      'https://gv.example/auth/callback',
+      'https://gv.example/health',
+      'https://gv.example/mcp',
+      'https://gv.example/mcp/sse',
+      'https://gv.example/mcp/messages',
+      'https://gv.example/src/App.tsx',
+      'https://gv.example/@vite/client',
+      'https://gv.example/@fs/tmp/file.js',
+      'https://gv.example/assets/app.js?token=abc',
+      'https://other.example/assets/app.js',
+    ];
+
+    for (const url of uncachedUrls) {
+      const res = await sw.dispatchFetch(url);
+      expect(res.intercepted).toBe(false);
+    }
+
+    const withAuthHeader = await sw.dispatchFetch('https://gv.example/assets/app.js', {
+      headers: { Authorization: 'Bearer test-value' },
+    });
+    expect(withAuthHeader.intercepted).toBe(false);
+
+    const postReq = await sw.dispatchFetch('https://gv.example/assets/app.js', { method: 'POST' });
+    expect(postReq.intercepted).toBe(false);
+  });
+
+  test('caches allowlisted immutable assets in place (no delete-before-put) and honors no-store/private', async () => {
+    const sw = createSwHarness();
+    let networkCalls = 0;
+    sw.setFetchHandler(async (req) => {
+      networkCalls += 1;
+      if (req.url.endsWith('private.js')) {
+        return makeBasicResponse('secret', { headers: { 'cache-control': 'private, no-store' } });
+      }
+      return makeBasicResponse('console.log("asset")', { headers: { 'content-type': 'application/javascript' } });
+    });
+
+    const first = await sw.dispatchFetch('https://gv.example/assets/index-abc.js');
+    expect(first.intercepted).toBe(true);
+    expect(await first.response?.text()).toBe('console.log("asset")');
+    expect(networkCalls).toBe(1);
+
+    const assetCache = await sw.caches.open('goodvibes-v4-assets-v2');
+    const opsBeforeSecond = assetCache.ops.length;
+    const second = await sw.dispatchFetch('https://gv.example/assets/index-abc.js');
+    expect(second.intercepted).toBe(true);
+    expect(networkCalls).toBe(1);
+    const secondOps = assetCache.ops.slice(opsBeforeSecond);
+    expect(secondOps.some((op) => op.startsWith('delete:'))).toBe(false);
+    expect(secondOps.some((op) => op.startsWith('put:'))).toBe(true);
+
+    // private/no-store asset must NOT be stored in cache
+    await sw.dispatchFetch('https://gv.example/assets/private.js');
+    expect(await assetCache.match('https://gv.example/assets/private.js')).toBeUndefined();
+  });
+
+  test('navigation caches only text/html under canonical /index.html and serves offline fallback when uncached', async () => {
+    const sw = createSwHarness();
+    sw.setFetchHandler(async () => makeBasicResponse('{"not":"html"}', { headers: { 'content-type': 'application/json' } }));
+
+    await sw.dispatchFetch('https://gv.example/chat', { mode: 'navigate' });
+    const shell = await sw.caches.open('goodvibes-v4-shell-v2');
+    expect(await shell.match('/index.html')).toBeUndefined();
+
+    // When offline and uncached, returns 503 offline HTML document
+    sw.setFetchHandler(async () => {
+      throw new Error('offline');
+    });
+    const offline = await sw.dispatchFetch('https://gv.example/chat', { mode: 'navigate' });
+    expect(offline.response?.status).toBe(503);
+    expect(await offline.response?.text()).toContain('Offline');
+
+    // When online with text/html, caches under canonical /index.html
+    sw.setFetchHandler(async () => makeBasicResponse('<!doctype html><h1>GoodVibes</h1>', { headers: { 'content-type': 'text/html; charset=utf-8' } }));
+    const online = await sw.dispatchFetch('https://gv.example/work?tab=contracts', { mode: 'navigate' });
+    expect(online.response?.status).toBe(200);
+    expect(await shell.match('/index.html')).toBeDefined();
+    expect(await shell.match('https://gv.example/work?tab=contracts')).toBeUndefined();
+
+    // Subsequent offline navigation returns cached /index.html
+    sw.setFetchHandler(async () => {
+      throw new Error('offline again');
+    });
+    const cachedFallback = await sw.dispatchFetch('https://gv.example/places', { mode: 'navigate' });
+    expect(cachedFallback.response?.status).toBe(200);
+    expect(await cachedFallback.response?.text()).toContain('GoodVibes');
+  });
+
+  test('push handler preserves approval actions, coalescing tag, and escalation flags', async () => {
+    const sw = createSwHarness();
+    await sw.dispatchPush(
+      JSON.stringify({
+        title: 'Approval Required',
+        body: 'Run git push?',
+        data: { kind: 'approval', approvalId: 'apr_42', escalated: true },
+      }),
+    );
+
+    expect(sw.notifications).toHaveLength(1);
+    const note = sw.notifications[0]!;
+    expect(note.title).toBe('Approval Required');
+    expect(note.options['tag']).toBe('approval-apr_42');
+    expect(note.options['renotify']).toBe(true);
+    expect(note.options['requireInteraction']).toBe(true);
+    expect(note.options['actions']).toEqual([
+      { action: 'approve', title: 'Allow' },
+      { action: 'deny', title: 'Deny' },
+    ]);
+  });
+
+  test('notificationclick posts message + focuses existing client without navigating, and opens window when none exist', async () => {
+    const sw = createSwHarness();
+    const client: FakeWindowClient = {
+      messages: [],
+      focused: false,
+      navigatedTo: null,
+      postMessage(msg) {
+        this.messages.push(msg);
+      },
+      async focus() {
+        this.focused = true;
+      },
+      async navigate(url) {
+        this.navigatedTo = url;
+      },
+    };
+    sw.windowClients.push(client);
+
+    await sw.dispatchNotificationClick({ kind: 'approval', approvalId: 'apr_9' }, 'deny');
+    expect(client.focused).toBe(true);
+    expect(client.navigatedTo).toBeNull();
+    expect(client.messages).toHaveLength(1);
+    expect((client.messages[0] as { readonly route?: string }).route).toBe('#/work?approvalAction=deny&approvalId=apr_9');
+
+    // No open clients -> openWindow with sanitized deep link
+    sw.windowClients.length = 0;
+    await sw.dispatchNotificationClick({ kind: 'needs-input', nodeId: 'node_7', sessionId: 'sess_1' });
+    expect(sw.openedWindows).toEqual(['/#/chat?fleetNode=node_7&sessionId=sess_1']);
+
+    // G-R3 #5: turn.completed push with sessionId (no nodeId) deep-links to #/chat?sessionId=... and coalesces tag
+    await sw.dispatchPush(JSON.stringify({
+      title: 'Turn complete',
+      body: 'Done',
+      data: { kind: 'completion', sessionId: 'sess_42', turnId: 't_1' },
+    }));
+    expect(sw.notifications.at(-1)?.options['tag']).toBe('completion-sess_42');
+    await sw.dispatchNotificationClick({ kind: 'completion', sessionId: 'sess_42', turnId: 't_1' });
+    expect(sw.openedWindows[1]).toBe('/#/chat?sessionId=sess_42');
+
+    // Protocol-relative evil URL is rejected back to #/chat
+    await sw.dispatchNotificationClick({ url: '//evil.example/phish' });
+    expect(sw.openedWindows[2]).toBe('/#/chat');
+  });
+
+  test('pushsubscriptionchange notifies window clients with rotated endpoint and keys', async () => {
+    const sw = createSwHarness();
+    const client: FakeWindowClient = {
+      messages: [],
+      focused: false,
+      navigatedTo: null,
+      postMessage(msg) {
+        this.messages.push(msg);
+      },
+      async focus() {},
+      async navigate() {},
+    };
+    sw.windowClients.push(client);
+
+    await sw.dispatchPushSubscriptionChange('https://push.example/v2/sub');
+    expect(client.messages).toHaveLength(1);
+    const msg = client.messages[0] as { readonly type: string; readonly endpoint: string };
+    expect(msg.type).toBe('goodvibes-push-subscription-changed');
+    expect(msg.endpoint).toBe('https://push.example/v2/sub');
+  });
+});

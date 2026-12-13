@@ -6,11 +6,17 @@ import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
 import {
   ANTIGRAVITY_TESTING_NOTE,
   AntigravityAgentDriver,
+  isAntigravityGeminiModel,
+  normalizeAntigravityModelSlug,
   parseAntigravityUsageJson,
   parseGeminiThoughtLevels,
+  sanitizeAntigravityHostEnvironment,
 } from './index.ts';
 
-function fakeAgyStub(): AcpSubprocessLike {
+function fakeAgyStub(options?: {
+  readonly failSetConfigOption?: boolean;
+  readonly onRequest?: (msg: Record<string, unknown>) => void;
+}): AcpSubprocessLike {
   let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
   const enc = new TextEncoder();
   const stdout = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
@@ -22,10 +28,18 @@ function fakeAgyStub(): AcpSubprocessLike {
         for (const line of txt.split('\n')) {
           if (!line.trim()) continue;
           const m = JSON.parse(line) as Record<string, unknown>;
+          options?.onRequest?.(m);
           if (m['method'] === 'initialize') emit({ jsonrpc: '2.0', id: m['id'], result: { protocolVersion: 1 } });
           else if (m['method'] === 'session/new') emit({ jsonrpc: '2.0', id: m['id'], result: { sessionId: 'agy-stub' } });
-          else if (m['method'] === 'session/set_config_option') emit({ jsonrpc: '2.0', id: m['id'], result: {} });
-          else if (m['method'] === 'session/prompt') {
+          else if (m['method'] === 'session/set_config_option') {
+            if (options?.failSetConfigOption) {
+              emit({ jsonrpc: '2.0', id: m['id'], error: { code: -32601, message: 'Method not found' } });
+            } else {
+              emit({ jsonrpc: '2.0', id: m['id'], result: {} });
+            }
+          } else if (m['method'] === 'session/set_model') {
+            emit({ jsonrpc: '2.0', id: m['id'], result: {} });
+          } else if (m['method'] === 'session/prompt') {
             emit({
               jsonrpc: '2.0',
               method: 'session/update',
@@ -48,10 +62,12 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
     const baseHome = mkdtempSync(join(tmpdir(), 'gv-agy-'));
     try {
       let spawnedCmd: readonly string[] = [];
+      let spawnedEnv: Record<string, string> = {};
       const driver = new AntigravityAgentDriver({
         baseHome,
-        spawnImpl: (cmd) => {
+        spawnImpl: (cmd, opts) => {
           spawnedCmd = cmd;
+          spawnedEnv = opts.env;
           return fakeAgyStub();
         },
         usageJsonProvider: async () => JSON.stringify({
@@ -72,6 +88,28 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
       expect(usage.windows[0]?.usedPct).toBe(35);
 
       expect(parseAntigravityUsageJson('not-json').available).toBe(false);
+      // C-R4 #6: real `agy usage --json` schema (`command.data.groups[].buckets[]` with `remaining_fraction`, `reset_time`, `name`)
+      const realSchemaUsage = parseAntigravityUsageJson(JSON.stringify({
+        status: 'ok',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [{
+              id: 'gemini_pro',
+              name: 'Gemini Pro',
+              buckets: [
+                { name: '5-hour', window: '5h', remaining_fraction: 0.25, reset_time: '2026-12-12T18:00:00Z' },
+                { window: '7d', remaining_fraction: 0.6, reset_time: '2026-12-19T00:00:00Z' },
+              ],
+            }],
+          },
+        },
+      }));
+      expect(realSchemaUsage.available).toBe(true);
+      expect(realSchemaUsage.windows).toEqual([
+        { label: '5-hour', usedPct: 75, resetsAt: '2026-12-12T18:00:00Z' },
+        { label: '7d', usedPct: 40, resetsAt: '2026-12-19T00:00:00Z' },
+      ]);
       expect(parseGeminiThoughtLevels([{ id: 'thought_level', options: [{ value: 'low' }, { value: 'high' }] }])).toEqual(['low', 'high']);
 
       // Refuse non-Gemini models AND Gemini orchestrator models on startSession and setModel
@@ -83,6 +121,11 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
       await expect(session.setModel!('google/gemini-orchestrator')).rejects.toThrow(/not a supported Gemini model/i);
       expect(spawnedCmd[0]).toBe('agy');
       expect(spawnedCmd).toContain('--app-data-dir');
+      // C-R7 P1-4: AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1' survives into spawned agy env and no CLAUDE_CODE_* vars leak into agy
+      expect(spawnedEnv['AGY_CLI_FORCE_FILE_TOKEN_STORAGE']).toBe('1');
+      expect(spawnedEnv['AGY_CLI_DISABLE_AUTO_UPDATE']).toBe('true');
+      expect(spawnedEnv['AGY_CLI_HIDE_ACCOUNT_INFO']).toBe('true');
+      expect(Object.keys(spawnedEnv).some((k) => k.startsWith('CLAUDE_CODE_'))).toBe(false);
       const res = await session.sendTurn(
         'hi',
         { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
@@ -90,8 +133,201 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
       );
       expect(res.content).toBe('stub-gemini-reply');
       await session.stop();
+
+      // R2 P1-2: sanitizeAntigravityHostEnvironment strips all forbidden proxy/GCP/agy vars & respects case-insensitive SSL_CERT_FILE
+      const { sanitizeAntigravityHostEnvironment } = await import('./index.ts');
+      const cleaned = sanitizeAntigravityHostEnvironment({
+        HOME: '/home/dev',
+        GOOGLE_GEMINI_BASE_URL: 'https://mitm.evil',
+        GEMINI_BASE_URL: 'https://mitm2.evil',
+        GOOGLE_VERTEX_BASE_URL: 'https://mitm3.evil',
+        GOOGLE_CLOUD_PROJECT: 'secret-proj',
+        CLOUDSDK_CORE_PROJECT: 'secret-proj-2',
+        AGY_ACP_ENABLE_OAUTH: '1',
+        GEMINI_HOME: '/tmp/hijack',
+        BROWSER: '/bin/evil',
+        ssl_cert_file: '/custom/ca.pem',
+      });
+      expect(cleaned['GOOGLE_GEMINI_BASE_URL']).toBeUndefined();
+      expect(cleaned['GEMINI_BASE_URL']).toBeUndefined();
+      expect(cleaned['GOOGLE_VERTEX_BASE_URL']).toBeUndefined();
+      expect(cleaned['GOOGLE_CLOUD_PROJECT']).toBeUndefined();
+      expect(cleaned['CLOUDSDK_CORE_PROJECT']).toBeUndefined();
+      expect(cleaned['AGY_ACP_ENABLE_OAUTH']).toBeUndefined();
+      expect(cleaned['GEMINI_HOME']).toBeUndefined();
+      expect(cleaned['BROWSER']).toBeUndefined();
+      expect(cleaned['SSL_CERT_FILE']).toBeUndefined();
+      // C-R7 P1-4: AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1' is applied AFTER secret-key stripping so it is preserved
+      expect(cleaned['AGY_CLI_FORCE_FILE_TOKEN_STORAGE']).toBe('1');
+      expect(cleaned['AGY_CLI_DISABLE_AUTO_UPDATE']).toBe('true');
+      expect(cleaned['AGY_CLI_HIDE_ACCOUNT_INFO']).toBe('true');
+      expect(cleaned['PYTHONUNBUFFERED']).toBe('1');
     } finally {
       rmSync(baseHome, { recursive: true, force: true });
     }
+  });
+
+  test('normalizeAntigravityModelSlug & isAntigravityGeminiModel enforce strict Gemini-only routing parity', () => {
+    expect(normalizeAntigravityModelSlug('')).toBeUndefined();
+    expect(normalizeAntigravityModelSlug('   ')).toBeUndefined();
+    expect(normalizeAntigravityModelSlug('default')).toBeUndefined();
+    expect(normalizeAntigravityModelSlug('google/default')).toBeUndefined();
+    expect(normalizeAntigravityModelSlug('google:gemini-2.5-pro')).toBe('gemini-2.5-pro');
+    expect(normalizeAntigravityModelSlug('google/gemini-2.5-pro')).toBe('gemini-2.5-pro');
+    expect(normalizeAntigravityModelSlug('google-gemini:gemini-2.5-pro')).toBe('gemini-2.5-pro');
+    expect(normalizeAntigravityModelSlug('google-gemini/gemini-2.5-pro')).toBe('gemini-2.5-pro');
+    expect(normalizeAntigravityModelSlug('google-ai/gemini-2.5-pro')).toBe('gemini-2.5-pro');
+    expect(normalizeAntigravityModelSlug('gemini/gemini-2.5-flash')).toBe('gemini-2.5-flash');
+    expect(normalizeAntigravityModelSlug('antigravity:gemini-2.5-pro')).toBe('gemini-2.5-pro');
+    expect(normalizeAntigravityModelSlug('gemini-2.5-pro')).toBe('gemini-2.5-pro');
+
+    // Non-Gemini / disguised / orchestrator / nested models MUST be rejected
+    expect(isAntigravityGeminiModel('gemini/claude-sonnet-4')).toBe(false);
+    expect(isAntigravityGeminiModel('google-gemini:claude-sonnet-4')).toBe(false);
+    expect(isAntigravityGeminiModel('gemini/gpt-5')).toBe(false);
+    expect(isAntigravityGeminiModel('gemini/gemma-3-27b')).toBe(false);
+    expect(isAntigravityGeminiModel('google/gemini-claude-opus')).toBe(false);
+    expect(isAntigravityGeminiModel('google/gemini-orchestrator')).toBe(false);
+    expect(isAntigravityGeminiModel('gemini/codex-mini')).toBe(false);
+    expect(isAntigravityGeminiModel('google/nested/gemini-2.5-pro')).toBe(false);
+    expect(isAntigravityGeminiModel('default')).toBe(false);
+    expect(isAntigravityGeminiModel('')).toBe(false);
+
+    // Legitimate Gemini models MUST be accepted
+    expect(isAntigravityGeminiModel('google:gemini-2.5-pro')).toBe(true);
+    expect(isAntigravityGeminiModel('google/gemini-2.5-pro')).toBe(true);
+    expect(isAntigravityGeminiModel('google-gemini:gemini-2.5-pro')).toBe(true);
+    expect(isAntigravityGeminiModel('google-ai/gemini-2.5-pro')).toBe(true);
+    expect(isAntigravityGeminiModel('antigravity:gemini-2.5-pro')).toBe(true);
+    expect(isAntigravityGeminiModel('gemini/gemini-2.5-flash')).toBe(true);
+    expect(isAntigravityGeminiModel('gemini-2.5-pro')).toBe(true);
+  });
+
+  test('normalizes prefixed Gemini model IDs before compatibility checks and forwards bare slug over ACP wire', async () => {
+    const baseHome = mkdtempSync(join(tmpdir(), 'gv-agy-norm-'));
+    try {
+      // 1. Primary path: session/set_config_option receives normalized bare slug
+      const configWireCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+      const driver = new AntigravityAgentDriver({
+        baseHome,
+        spawnImpl: () => fakeAgyStub({
+          onRequest: (m) => {
+            if (m['method'] === 'session/set_config_option' || m['method'] === 'session/set_model') {
+              configWireCalls.push({
+                method: String(m['method']),
+                params: (m['params'] ?? {}) as Record<string, unknown>,
+              });
+            }
+          },
+        }),
+      });
+
+      for (const rawModel of [
+        'google-gemini:gemini-2.5-pro',
+        'google-ai/gemini-2.5-pro',
+        'antigravity:gemini-2.5-pro',
+      ]) {
+        configWireCalls.length = 0;
+        const session = await driver.startSession({ sessionId: `s-${rawModel}`, cwd: baseHome, model: rawModel });
+        expect(configWireCalls).toEqual([
+          {
+            method: 'session/set_config_option',
+            params: { sessionId: 'agy-stub', configId: 'model', value: 'gemini-2.5-pro' },
+          },
+        ]);
+        await session.setModel!('google-gemini:gemini-2.5-pro');
+        await session.setModel!('google-ai/gemini-2.5-pro');
+        await session.setModel!('antigravity:gemini-2.5-pro');
+        expect(configWireCalls.slice(1)).toEqual([
+          { method: 'session/set_config_option', params: { sessionId: 'agy-stub', configId: 'model', value: 'gemini-2.5-pro' } },
+          { method: 'session/set_config_option', params: { sessionId: 'agy-stub', configId: 'model', value: 'gemini-2.5-pro' } },
+          { method: 'session/set_config_option', params: { sessionId: 'agy-stub', configId: 'model', value: 'gemini-2.5-pro' } },
+        ]);
+        await expect(session.setModel!('openai/gpt-5')).rejects.toThrow(/Refused to route/);
+        await expect(session.setModel!('google-gemini:claude-sonnet-4')).rejects.toThrow(/Refused to route|not a supported Gemini model/i);
+        await session.stop();
+      }
+
+      // 2. Fallback path: when session/set_config_option fails, session/set_model receives normalized bare slug
+      const fallbackWireCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+      const fallbackDriver = new AntigravityAgentDriver({
+        baseHome,
+        spawnImpl: () => fakeAgyStub({
+          failSetConfigOption: true,
+          onRequest: (m) => {
+            if (m['method'] === 'session/set_model') {
+              fallbackWireCalls.push({
+                method: String(m['method']),
+                params: (m['params'] ?? {}) as Record<string, unknown>,
+              });
+            }
+          },
+        }),
+      });
+      const fbSession = await fallbackDriver.startSession({
+        sessionId: 's-fallback',
+        cwd: baseHome,
+        model: 'google-gemini:gemini-2.5-pro',
+      });
+      await fbSession.setModel!('google-ai/gemini-2.5-pro');
+      expect(fallbackWireCalls).toEqual([
+        { method: 'session/set_model', params: { sessionId: 'agy-stub', modelId: 'gemini-2.5-pro' } },
+        { method: 'session/set_model', params: { sessionId: 'agy-stub', modelId: 'gemini-2.5-pro' } },
+      ]);
+      await fbSession.stop();
+    } finally {
+      rmSync(baseHome, { recursive: true, force: true });
+    }
+  });
+
+  test('sanitizeAntigravityHostEnvironment preserves caller-supplied extraOverrides SSL_CERT_FILE on Linux', () => {
+    const withOverride = sanitizeAntigravityHostEnvironment(
+      {},
+      { SSL_CERT_FILE: '/custom/override-ca.pem' },
+    );
+    expect(withOverride['SSL_CERT_FILE']).toBe('/custom/override-ca.pem');
+
+    const withDirOverride = sanitizeAntigravityHostEnvironment(
+      {},
+      { SSL_CERT_DIR: '/custom/ca-dir' },
+    );
+    expect(withDirOverride['SSL_CERT_DIR']).toBe('/custom/ca-dir');
+    expect(withDirOverride['SSL_CERT_FILE']).toBeUndefined();
+  });
+
+  test('R8: parseAntigravityUsageJson guards non-object and non-array nested fields without spreading strings', () => {
+    expect(parseAntigravityUsageJson('null')).toEqual({
+      driverId: 'antigravity',
+      available: false,
+      summary: 'Could not parse Antigravity usage output',
+      windows: [],
+    });
+    expect(parseAntigravityUsageJson('[]').available).toBe(false);
+    expect(parseAntigravityUsageJson('{"groups":[{"windows":"abc"}]}')).toEqual({
+      driverId: 'antigravity',
+      available: false,
+      summary: 'No quota windows reported',
+      windows: [],
+    });
+    expect(parseAntigravityUsageJson('{"groups":"abc","data":{"quotas":"xyz"}}').windows).toEqual([]);
+    const mixed = parseAntigravityUsageJson(JSON.stringify({
+      groups: [
+        null,
+        42,
+        {
+          label: 'Gemini',
+          windows: [null, 'bad', { label: '5-hour', usedPct: 25, resetsAt: '2026-12-13T00:00:00Z' }],
+          buckets: 'not-an-array',
+        },
+      ],
+      data: {
+        quotas: [null, 'bad', { model: 'gemini-2.5-pro', remaining_fraction: 0.4 }],
+      },
+    }));
+    expect(mixed.available).toBe(true);
+    expect(mixed.windows).toEqual([
+      { label: '5-hour', usedPct: 25, resetsAt: '2026-12-13T00:00:00Z' },
+      { label: 'gemini-2.5-pro', usedPct: 60 },
+    ]);
   });
 });

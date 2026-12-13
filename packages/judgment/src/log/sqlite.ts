@@ -229,6 +229,7 @@ export class SqliteDecisionLog implements DecisionLog, Disposable {
   readonly #appendMany: Statement;
   #pending: PendingNote[] = [];
   #flushQueued = false;
+  #closed = false;
 
   constructor(path: string) {
     this.#db = openLog(path);
@@ -451,7 +452,13 @@ export class SqliteDecisionLog implements DecisionLog, Disposable {
     return rowsOf<Row>(this.#db, sql, params).map(toEntry);
   }
 
+  close(): void {
+    this[Symbol.dispose]();
+  }
+
   [Symbol.dispose](): void {
+    if (this.#closed) return;
+    this.#closed = true;
     try { this.flushNotes(); }
     finally {
       if (this.#synced !== this.#db) this.#synced.close();

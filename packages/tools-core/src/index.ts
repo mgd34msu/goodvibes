@@ -1,6 +1,6 @@
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ModuleToolRegistration, RiskClass } from '@goodvibes/contracts';
@@ -8,15 +8,22 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
-  assertSafeServiceBaseUrlResolved,
+  assertSafePublicHttpsUrl,
   assertWithinWorkspace,
   buildSanitizedEnv,
+  compileSafeRegex,
   detectBubblewrapPath,
   detectSeatbeltPath,
   fetchSafePublicText,
+  pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
+  resolveSafePublicDestination,
+  resolveSafeServiceDestination,
   runContained,
   wrapContainedCommand,
+  type DnsLookupFn,
+  type ResolvedDestination,
+  type SafeRegex,
 } from '@goodvibes/sandbox';
 import { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence } from './edit-match.ts';
@@ -121,8 +128,10 @@ export function expandWorkspaceAtFileMentions(
     const rawRel = match[1]!;
     if (seen.has(rawRel)) continue;
     seen.add(rawRel);
-    // First check raw un-dereferenced path for in-workspace symlinks before assertWithinWorkspace resolves realpath
-    const rawCandidate = resolve(workspaceRoot, rawRel);
+    // First check every path component from workspaceRoot with lstatSync before assertWithinWorkspace resolves realpath
+    const absRoot = resolve(workspaceRoot);
+    const rawCandidate = resolve(absRoot, rawRel);
+    const relFromRoot = relative(absRoot, rawCandidate);
     let full: string;
     try {
       full = assertWithinWorkspace(workspaceRoot, rawRel);
@@ -130,23 +139,61 @@ export function expandWorkspaceAtFileMentions(
       warnings.push(`Skipped @${rawRel}: path is outside workspace root`);
       continue;
     }
-    if (!existsSync(rawCandidate) && !existsSync(full)) continue;
-    try {
-      const rawSt = lstatSync(rawCandidate);
-      if (rawSt.isSymbolicLink()) {
-        warnings.push(`Skipped @${rawRel}: symlinks are not expanded`);
-        continue;
-      }
-      if (!rawSt.isFile()) continue;
-      // Bounded read (maxFileBytes + 1) so huge files can never OOM the daemon
-      const readBuf = Buffer.allocUnsafe(maxFileBytes + 1);
-      const fd = openSync(full, 'r');
-      let bytesRead = 0;
+    if (!relFromRoot || relFromRoot === '..' || relFromRoot.startsWith(`..${sep}`) || relFromRoot.startsWith('../') || isAbsolute(relFromRoot)) {
+      warnings.push(`Skipped @${rawRel}: path is outside workspace root`);
+      continue;
+    }
+    const parts = relFromRoot.split(sep).filter(Boolean);
+    let cur = absRoot;
+    let symlinkDetected = false;
+    let missing = false;
+    let unreadable = false;
+    let leafStat: ReturnType<typeof lstatSync> | undefined;
+    for (const part of parts) {
+      cur = join(cur, part);
+      let st: ReturnType<typeof lstatSync>;
       try {
-        bytesRead = readSync(fd, readBuf, 0, maxFileBytes + 1, 0);
+        st = lstatSync(cur);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          missing = true;
+        } else {
+          unreadable = true;
+        }
+        break;
+      }
+      if (st.isSymbolicLink()) {
+        symlinkDetected = true;
+        break;
+      }
+      leafStat = st;
+    }
+    if (symlinkDetected) {
+      warnings.push(`Skipped @${rawRel}: symlinks are not expanded`);
+      continue;
+    }
+    if (missing) continue;
+    if (unreadable) {
+      warnings.push(`Skipped @${rawRel}: unreadable file`);
+      continue;
+    }
+    if (!leafStat || !leafStat.isFile()) continue;
+    try {
+      // Bounded read (maxFileBytes + 1) with O_NOFOLLOW + O_NONBLOCK + fstatSync so symlinks/FIFOs/non-regular files & huge files fail safely
+      const readBuf = Buffer.allocUnsafe(maxFileBytes + 1);
+      const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+      let bytesRead = 0;
+      let isRegularFile = false;
+      try {
+        isRegularFile = fstatSync(fd).isFile();
+        if (isRegularFile) {
+          bytesRead = readSync(fd, readBuf, 0, maxFileBytes + 1, 0);
+        }
       } finally {
         closeSync(fd);
       }
+      if (!isRegularFile) continue;
       const truncated = bytesRead > maxFileBytes;
       const slice = readBuf.subarray(0, truncated ? maxFileBytes : bytesRead);
       if (slice.includes(0)) {
@@ -283,12 +330,14 @@ export function createBuiltinCoreTools(options?: {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
 }): CoreToolDefinition[] {
   const env = options?.env ?? process.env;
   const secretResolver = options?.secretResolver;
   const fetchImpl = options?.fetchImpl ?? fetch;
+  const dnsLookupFn = options?.dnsLookupFn;
   const lookupSecret = (key: string): string | undefined => secretResolver?.(key)?.trim() || env[key]?.trim() || undefined;
 
   const undoStacks = new Map<string, UndoEntry[]>();
@@ -297,7 +346,21 @@ export function createBuiltinCoreTools(options?: {
 
   const pushUndo = (sessionId: string, absPath: string): void => {
     const stack = undoStacks.get(sessionId) ?? [];
-    const prev = existsSync(absPath) ? readFileSync(absPath, 'utf8') : null;
+    let prev: string | null = null;
+    try {
+      const st = lstatSync(absPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Refused to snapshot non-regular file: ${absPath}`);
+      }
+      if (st.size > MAX_TEXT_READ_BYTES) {
+        return;
+      }
+      prev = readFileSync(absPath, 'utf8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') throw err;
+      prev = null;
+    }
     stack.push({ path: absPath, previousContent: prev, savedAt: Date.now() });
     if (stack.length > MAX_UNDO_PER_SESSION) stack.shift();
     undoStacks.set(sessionId, stack);
@@ -312,6 +375,143 @@ export function createBuiltinCoreTools(options?: {
     '.pdf': 'application/pdf',
   };
   const MAX_IMAGE_READ_BYTES = 10 * 1024 * 1024;
+  const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024;
+
+  type WorkspacePathInspection =
+    | { readonly ok: true; readonly fullPath: string; readonly stat?: ReturnType<typeof lstatSync> | undefined }
+    | {
+        readonly ok: false;
+        readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large';
+        readonly error: string;
+      };
+
+  const inspectWorkspacePathNoSymlinks = (
+    workspaceRoot: string,
+    rawPath: string,
+    opts?: {
+      readonly displayPath?: string | undefined;
+      readonly requireExisting?: boolean | undefined;
+      readonly maxBytes?: number | undefined;
+      readonly actionLabel?: string | undefined;
+    },
+  ): WorkspacePathInspection => {
+    const label = opts?.displayPath ?? rawPath;
+    const actionLabel = opts?.actionLabel ?? 'access';
+    const absRoot = resolve(workspaceRoot);
+    let walkRoot = absRoot;
+    let rawCandidate = resolve(absRoot, rawPath);
+    let relFromRoot = relative(absRoot, rawCandidate);
+
+    const escapesRel = (rel: string): boolean =>
+      rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
+
+    if (escapesRel(relFromRoot)) {
+      // Handle already-canonicalized absolute paths (e.g. macOS /private/tmp vs /tmp)
+      const canonicalRoot = assertWithinWorkspace(workspaceRoot, '.');
+      const canonicalCandidate = resolve(canonicalRoot, rawPath);
+      const canonicalRel = relative(canonicalRoot, canonicalCandidate);
+      if (!escapesRel(canonicalRel)) {
+        walkRoot = canonicalRoot;
+        rawCandidate = canonicalCandidate;
+        relFromRoot = canonicalRel;
+      } else {
+        // Throws the canonical workspace-escape error
+        assertWithinWorkspace(workspaceRoot, rawPath);
+      }
+    }
+
+    const parts = relFromRoot ? relFromRoot.split(sep).filter(Boolean) : [];
+    let cur = walkRoot;
+    let leafStat: ReturnType<typeof lstatSync> | undefined;
+    if (parts.length === 0) {
+      let rootSt: ReturnType<typeof lstatSync>;
+      try {
+        rootSt = lstatSync(walkRoot);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' && !opts?.requireExisting) {
+          const fullPath = assertWithinWorkspace(workspaceRoot, rawPath);
+          return { ok: true, fullPath };
+        }
+        throw err;
+      }
+      if (rootSt.isSymbolicLink()) {
+        return {
+          ok: false,
+          reason: 'symlink',
+          error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
+        };
+      }
+      leafStat = rootSt;
+    } else {
+      for (let i = 0; i < parts.length; i += 1) {
+        cur = join(cur, parts[i]!);
+        let st: ReturnType<typeof lstatSync>;
+        try {
+          st = lstatSync(cur);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT') {
+            leafStat = undefined;
+            break;
+          }
+          if (code === 'ENOTDIR') {
+            return {
+              ok: false,
+              reason: 'not-regular-file',
+              error: `"${label}" has a non-directory parent component.`,
+            };
+          }
+          throw err;
+        }
+        if (st.isSymbolicLink()) {
+          return {
+            ok: false,
+            reason: 'symlink',
+            error: `"${label}" traverses or targets a symbolic link; refusing to ${actionLabel} through symlinks.`,
+          };
+        }
+        const isLeaf = i === parts.length - 1;
+        if (!isLeaf && !st.isDirectory()) {
+          return {
+            ok: false,
+            reason: 'not-regular-file',
+            error: `"${label}" has a non-directory parent component.`,
+          };
+        }
+        if (isLeaf) {
+          leafStat = st;
+        }
+      }
+    }
+
+    const fullPath = assertWithinWorkspace(workspaceRoot, rawPath);
+
+    if (!leafStat) {
+      if (opts?.requireExisting) {
+        return {
+          ok: false,
+          reason: 'missing',
+          error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
+        };
+      }
+      return { ok: true, fullPath };
+    }
+    if (leafStat.isDirectory()) {
+      return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
+    }
+    if (!leafStat.isFile()) {
+      return { ok: false, reason: 'not-regular-file', error: `"${label}" is not a regular file.` };
+    }
+    if (opts?.maxBytes !== undefined && leafStat.size > opts.maxBytes) {
+      return {
+        ok: false,
+        reason: 'too-large',
+        error: `File "${label}" (${leafStat.size} bytes) exceeds ${opts.maxBytes} byte ${actionLabel} limit.`,
+      };
+    }
+    return { ok: true, fullPath, stat: leafStat };
+  };
 
   const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined }> = {
     name: 'read',
@@ -344,6 +544,9 @@ export function createBuiltinCoreTools(options?: {
           error: `"${input.path}" is a directory, not a file. Entries (${entries.length}): ${entries.join(', ')}. Use \`glob\` or read a specific file inside it.`,
         };
       }
+      if (!st.isFile()) {
+        return { ok: false, output: '', error: `"${input.path}" is not a regular file.` };
+      }
       const extMatch = /\.[a-z0-9]+$/i.exec(full);
       const mime = extMatch ? IMAGE_MIME_BY_EXT[extMatch[0].toLowerCase()] : undefined;
       if (mime) {
@@ -359,9 +562,30 @@ export function createBuiltinCoreTools(options?: {
           summary: `${input.path} (${mime}, ${st.size} bytes)`,
         };
       }
+      if (st.size > MAX_TEXT_READ_BYTES) {
+        return {
+          ok: false,
+          output: '',
+          error: `File "${input.path}" (${st.size} bytes) exceeds ${MAX_TEXT_READ_BYTES} byte read limit. Use \`grep\` or \`exec\` to inspect slices of very large files.`,
+        };
+      }
       const raw = readFileSync(full, 'utf8');
       const lines = raw.split('\n');
       const start = Math.max(1, input.startLine ?? 1);
+      if (input.endLine !== undefined && input.endLine < start) {
+        return {
+          ok: false,
+          output: '',
+          error: `Invalid line range for "${input.path}": endLine (${input.endLine}) must be >= startLine (${start}).`,
+        };
+      }
+      if (start > lines.length) {
+        return {
+          ok: true,
+          output: `[Requested startLine ${start} is past end of file "${input.path}" (${lines.length} lines). No lines to show.]`,
+          summary: `${input.path} (0/${lines.length} lines)`,
+        };
+      }
       const end = Math.min(lines.length, input.endLine ?? Math.min(lines.length, start + 399));
       const rawBody = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
       const redactedBody = redactLocalText(rawBody, ctx.secretValuesProvider?.());
@@ -394,7 +618,14 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Writing ${input.path}`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const full = assertWithinWorkspace(ctx.workspaceRoot, input.path);
+      const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, input.path, {
+        maxBytes: MAX_TEXT_READ_BYTES,
+        actionLabel: 'write',
+      });
+      if (!inspected.ok) {
+        return { ok: false, output: '', error: inspected.error };
+      }
+      const full = inspected.fullPath;
       pushUndo(ctx.sessionId, full);
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, input.content, 'utf8');
@@ -445,7 +676,15 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Editing ${input.path}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const full = assertWithinWorkspace(ctx.workspaceRoot, input.path);
+      const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, input.path, {
+        requireExisting: true,
+        maxBytes: MAX_TEXT_READ_BYTES,
+        actionLabel: 'edit',
+      });
+      if (!inspected.ok) {
+        return { ok: false, output: '', error: inspected.error };
+      }
+      const full = inspected.fullPath;
       const original = readFileSync(full, 'utf8');
       if (full.toLowerCase().endsWith('.ipynb')) {
         try {
@@ -578,7 +817,15 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Editing ${input.path} (${input.edits.length} hunks)`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const full = assertWithinWorkspace(ctx.workspaceRoot, input.path);
+      const inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, input.path, {
+        requireExisting: true,
+        maxBytes: MAX_TEXT_READ_BYTES,
+        actionLabel: 'edit',
+      });
+      if (!inspected.ok) {
+        return { ok: false, output: '', error: inspected.error };
+      }
+      const full = inspected.fullPath;
       const original = readFileSync(full, 'utf8');
       let working = original;
       for (let i = 0; i < input.edits.length; i += 1) {
@@ -614,18 +861,49 @@ export function createBuiltinCoreTools(options?: {
       if (!stack || stack.length === 0) {
         return { ok: false, output: '', error: 'No edit snapshots available to undo in this session.' };
       }
-      const wanted = input.path ? assertWithinWorkspace(ctx.workspaceRoot, input.path) : undefined;
+      let wanted: string | undefined;
+      if (input.path) {
+        const checkedWanted = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, input.path, {
+          actionLabel: 'restore',
+        });
+        if (!checkedWanted.ok) {
+          return { ok: false, output: '', error: checkedWanted.error };
+        }
+        wanted = checkedWanted.fullPath;
+      }
       let idx = stack.length - 1;
       if (wanted) {
         while (idx >= 0 && stack[idx]!.path !== wanted) idx -= 1;
       }
       if (idx < 0) return { ok: false, output: '', error: `No undo snapshot found for ${input.path}` };
-      const [entry] = stack.splice(idx, 1);
-      if (entry!.previousContent === null) {
-        return { ok: false, output: '', error: `File ${relative(ctx.workspaceRoot, entry!.path)} did not exist before write; delete manually if desired.` };
+      const entry = stack[idx]!;
+      // Re-validate entry.path is still inside workspace and either missing or a non-symlink regular file BEFORE splicing the stack
+      let rel: string;
+      let inspected: WorkspacePathInspection;
+      try {
+        const canonicalRoot = assertWithinWorkspace(ctx.workspaceRoot, '.');
+        rel = relative(canonicalRoot, entry.path);
+        inspected = inspectWorkspacePathNoSymlinks(ctx.workspaceRoot, entry.path, {
+          displayPath: rel,
+          actionLabel: 'restore',
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          output: '',
+          error: err instanceof Error ? err.message : String(err),
+        };
       }
-      writeFileSync(entry!.path, entry!.previousContent, 'utf8');
-      const rel = relative(ctx.workspaceRoot, entry!.path);
+      if (!inspected.ok) {
+        return { ok: false, output: '', error: inspected.error };
+      }
+      if (entry.previousContent === null) {
+        stack.splice(idx, 1);
+        return { ok: false, output: '', error: `File ${rel} did not exist before write; delete manually if desired.` };
+      }
+      mkdirSync(dirname(inspected.fullPath), { recursive: true });
+      writeFileSync(inspected.fullPath, entry.previousContent, 'utf8');
+      stack.splice(idx, 1);
       return { ok: true, output: `Restored previous content of ${rel}`, summary: rel };
     },
   };
@@ -767,6 +1045,26 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Searching "${input.query}"`, detail: input.query };
     },
     async execute(input, ctx) {
+      if (input.glob !== undefined) {
+        const g = input.glob;
+        const gNorm = g.replace(/\\/g, '/');
+        const gCore = gNorm.startsWith('!') ? gNorm.slice(1) : gNorm;
+        const segments = gCore.split('/');
+        if (
+          g.startsWith('/')
+          || g.startsWith('\\')
+          || g.startsWith('-')
+          || gCore.startsWith('/')
+          || g.includes('\0')
+          || segments.some((s) => s === '..')
+        ) {
+          return {
+            ok: false,
+            output: '',
+            error: `Invalid glob pattern "${input.glob}": leading "/", leading "-", and ".." path segments are not allowed.`,
+          };
+        }
+      }
       const root = input.dir ? assertWithinWorkspace(ctx.workspaceRoot, input.dir) : ctx.workspaceRoot;
       const maxMatches = input.maxMatches ?? 100;
       const extraSecrets = ctx.secretValuesProvider?.();
@@ -774,11 +1072,11 @@ export function createBuiltinCoreTools(options?: {
         const clean = redactLocalText(l, extraSecrets);
         return clean.length > MAX_GREP_LINE_CHARS ? `${clean.slice(0, MAX_GREP_LINE_CHARS)}… [line truncated]` : clean;
       };
-      const rgPath = Bun.which('rg');
+      const rgPath = env['PATH'] !== undefined ? Bun.which('rg', { PATH: env['PATH'] }) : Bun.which('rg');
       if (rgPath) {
-        const rgArgs = [rgPath, '-n', '--no-heading', '-m', String(maxMatches + 1)];
+        const rgArgs = [rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-m', String(maxMatches + 1)];
         if (!input.regex) rgArgs.push('-F');
-        if (input.glob && !input.glob.startsWith('-') && !input.glob.includes('..')) {
+        if (input.glob) {
           rgArgs.push('--glob', input.glob);
         }
         rgArgs.push('--', input.query, '.');
@@ -800,12 +1098,12 @@ export function createBuiltinCoreTools(options?: {
           summary: `${capped.length} matches${truncated ? ` (capped at ${maxMatches})` : ''}`,
         };
       }
-      let matcher: RegExp | null = null;
+      let matcher: SafeRegex | null = null;
       if (input.regex) {
         try {
-          matcher = new RegExp(input.query);
+          matcher = compileSafeRegex(input.query, { label: 'grep regex', maxInputChars: 64 * 1024 });
         } catch (err) {
-          return { ok: false, output: '', error: `Invalid regular expression "${input.query}": ${err instanceof Error ? err.message : String(err)}` };
+          return { ok: false, output: '', error: `Invalid or unsafe regular expression "${input.query}": ${err instanceof Error ? err.message : String(err)}` };
         }
       }
       const fileGlob = input.glob ? new Bun.Glob(input.glob) : null;
@@ -857,7 +1155,7 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Fetching ${safeUrl}`, detail: safeUrl };
     },
     async execute(input, ctx) {
-      const res = await fetchSafePublicText(input.url, { signal: ctx.signal, maxBytes: 128 * 1024, fetchImpl });
+      const res = await fetchSafePublicText(input.url, { signal: ctx.signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn });
       const origin = new URL(res.finalUrl).origin;
       ctx.exposure?.record(ctx.sessionId, 'web', origin);
       const safe = redactLocalText(res.text, ctx.secretValuesProvider?.());
@@ -911,73 +1209,133 @@ export function createBuiltinCoreTools(options?: {
         return { ok: true, output, summary };
       };
 
+      const parseSearchJson = <T>(
+        provider: string,
+        rawText: string,
+      ): { readonly ok: true; readonly data: T } | { readonly ok: false; readonly error: string } => {
+        try {
+          const parsed: unknown = JSON.parse(rawText || '{}');
+          if (parsed === null || typeof parsed !== 'object') {
+            return { ok: false, error: `${provider} returned non-object JSON response` };
+          }
+          return { ok: true, data: parsed as T };
+        } catch {
+          return { ok: false, error: `${provider} returned invalid non-JSON response` };
+        }
+      };
+
+      const useRealSearchTransport = fetchImpl === fetch;
+      const requestPublicSearch = async (
+        rawUrl: string,
+        init: {
+          readonly method?: string | undefined;
+          readonly headers: Record<string, string>;
+          readonly body?: string | undefined;
+          readonly signal?: AbortSignal | undefined;
+        },
+      ): Promise<Response> => {
+        const dest: ResolvedDestination = !useRealSearchTransport && !dnsLookupFn
+          ? { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] }
+          : await resolveSafePublicDestination(rawUrl, dnsLookupFn, { requireHttps: true });
+        const resp = useRealSearchTransport
+          ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+              method: init.method ?? 'GET',
+              headers: init.headers,
+              ...(init.body !== undefined ? { body: init.body } : {}),
+              ...(init.signal !== undefined ? { signal: init.signal } : {}),
+            })
+          : await fetchImpl(dest.url.toString(), {
+              method: init.method ?? 'GET',
+              redirect: 'error',
+              headers: init.headers,
+              ...(init.body !== undefined ? { body: init.body } : {}),
+              ...(init.signal !== undefined ? { signal: init.signal } : {}),
+            });
+        if (resp.status >= 300 && resp.status < 400) {
+          await resp.body?.cancel().catch(() => {});
+          throw new Error(`Search endpoint refused HTTP redirect (${resp.status})`);
+        }
+        return resp;
+      };
+
       if (braveKey) {
         ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.search.brave.com');
-        const resp = await fetchImpl(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(input.query)}&count=${limit}`, {
-          redirect: 'error',
+        const resp = await requestPublicSearch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(input.query)}&count=${limit}`, {
           headers: { 'X-Subscription-Token': braveKey, accept: 'application/json' },
           signal: ctx.signal,
         });
-        if (!resp.ok) return { ok: false, output: '', error: `Brave Search failed: HTTP ${resp.status}` };
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          return { ok: false, output: '', error: `Brave Search failed: HTTP ${resp.status}` };
+        }
         const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsed = JSON.parse(body.text || '{}') as { web?: { results?: Array<{ title?: string; url?: string; description?: string }> } };
-        const rows = (parsed.web?.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.description ?? ''}`);
+        const parsedRes = parseSearchJson<{ web?: { results?: Array<{ title?: string; url?: string; description?: string }> } }>('Brave Search', body.text);
+        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
+        const rows = (parsedRes.data.web?.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.description ?? ''}`);
         return saveCache('api.search.brave.com', redactLocalText(rows.join('\n\n') || '(no results)', [braveKey, ...extraSecrets]), `${rows.length} results`);
       }
 
       if (tavilyKey) {
         ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.tavily.com');
-        const resp = await fetchImpl('https://api.tavily.com/search', {
+        const resp = await requestPublicSearch('https://api.tavily.com/search', {
           method: 'POST',
-          redirect: 'error',
           headers: { 'content-type': 'application/json' },
           signal: ctx.signal,
           body: JSON.stringify({ api_key: tavilyKey, query: input.query, max_results: limit }),
         });
-        if (!resp.ok) return { ok: false, output: '', error: `Tavily Search failed: HTTP ${resp.status}` };
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          return { ok: false, output: '', error: `Tavily Search failed: HTTP ${resp.status}` };
+        }
         const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsed = JSON.parse(body.text || '{}') as { results?: Array<{ title?: string; url?: string; content?: string }> };
-        const rows = (parsed.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
+        const parsedRes = parseSearchJson<{ results?: Array<{ title?: string; url?: string; content?: string }> }>('Tavily Search', body.text);
+        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
+        const rows = (parsedRes.data.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
         return saveCache('api.tavily.com', redactLocalText(rows.join('\n\n') || '(no results)', [tavilyKey, ...extraSecrets]), `${rows.length} results`);
       }
 
       if (exaKey) {
         ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.exa.ai');
-        const resp = await fetchImpl('https://api.exa.ai/search', {
+        const resp = await requestPublicSearch('https://api.exa.ai/search', {
           method: 'POST',
-          redirect: 'error',
           headers: { 'content-type': 'application/json', 'x-api-key': exaKey },
           signal: ctx.signal,
           body: JSON.stringify({ query: input.query, numResults: limit, contents: { text: { maxCharacters: 400 } } }),
         });
-        if (!resp.ok) return { ok: false, output: '', error: `Exa Search failed: HTTP ${resp.status}` };
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          return { ok: false, output: '', error: `Exa Search failed: HTTP ${resp.status}` };
+        }
         const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsed = JSON.parse(body.text || '{}') as { results?: Array<{ title?: string; url?: string; text?: string }> };
-        const rows = (parsed.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.text ?? ''}`);
+        const parsedRes = parseSearchJson<{ results?: Array<{ title?: string; url?: string; text?: string }> }>('Exa Search', body.text);
+        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
+        const rows = (parsedRes.data.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.text ?? ''}`);
         return saveCache('api.exa.ai', redactLocalText(rows.join('\n\n') || '(no results)', [exaKey, ...extraSecrets]), `${rows.length} results`);
       }
 
       if (firecrawlKey) {
         ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.firecrawl.dev');
-        const resp = await fetchImpl('https://api.firecrawl.dev/v1/search', {
+        const resp = await requestPublicSearch('https://api.firecrawl.dev/v1/search', {
           method: 'POST',
-          redirect: 'error',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${firecrawlKey}` },
           signal: ctx.signal,
           body: JSON.stringify({ query: input.query, limit }),
         });
-        if (!resp.ok) return { ok: false, output: '', error: `Firecrawl Search failed: HTTP ${resp.status}` };
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          return { ok: false, output: '', error: `Firecrawl Search failed: HTTP ${resp.status}` };
+        }
         const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsed = JSON.parse(body.text || '{}') as { data?: Array<{ title?: string; url?: string; description?: string; markdown?: string }> };
-        const rows = (parsed.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${(r.description ?? r.markdown ?? '').slice(0, 400)}`);
+        const parsedRes = parseSearchJson<{ data?: Array<{ title?: string; url?: string; description?: string; markdown?: string }> }>('Firecrawl Search', body.text);
+        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
+        const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${(r.description ?? r.markdown ?? '').slice(0, 400)}`);
         return saveCache('api.firecrawl.dev', redactLocalText(rows.join('\n\n') || '(no results)', [firecrawlKey, ...extraSecrets]), `${rows.length} results`);
       }
 
       if (perplexityKey) {
         ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.perplexity.ai');
-        const resp = await fetchImpl('https://api.perplexity.ai/chat/completions', {
+        const resp = await requestPublicSearch('https://api.perplexity.ai/chat/completions', {
           method: 'POST',
-          redirect: 'error',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${perplexityKey}` },
           signal: ctx.signal,
           body: JSON.stringify({
@@ -985,43 +1343,64 @@ export function createBuiltinCoreTools(options?: {
             messages: [{ role: 'user', content: input.query }],
           }),
         });
-        if (!resp.ok) return { ok: false, output: '', error: `Perplexity Search failed: HTTP ${resp.status}` };
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          return { ok: false, output: '', error: `Perplexity Search failed: HTTP ${resp.status}` };
+        }
         const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsed = JSON.parse(body.text || '{}') as { choices?: Array<{ message?: { content?: string } }>; citations?: string[] };
-        const answer = parsed.choices?.[0]?.message?.content ?? '(no answer)';
-        const cites = (parsed.citations ?? []).slice(0, limit).map((u, i) => `[${i + 1}] ${u}`).join('\n');
+        const parsedRes = parseSearchJson<{ choices?: Array<{ message?: { content?: string } }>; citations?: string[] }>('Perplexity Search', body.text);
+        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
+        const answer = parsedRes.data.choices?.[0]?.message?.content ?? '(no answer)';
+        const cites = (parsedRes.data.citations ?? []).slice(0, limit).map((u, i) => `[${i + 1}] ${u}`).join('\n');
         const text = cites ? `${answer}\n\nSources:\n${cites}` : answer;
         return saveCache('api.perplexity.ai', redactLocalText(text, [perplexityKey, ...extraSecrets]), 'Perplexity answer');
       }
 
       if (searxngUrl) {
-        let safeBase: string;
+        let searxDest: ResolvedDestination;
         try {
-          safeBase = await assertSafeServiceBaseUrlResolved(searxngUrl, 'SEARXNG_URL', {
+          searxDest = await resolveSafeServiceDestination(searxngUrl, 'SEARXNG_URL', {
             allowQuery: true,
             preserveTrailingSlash: true,
-            ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+            ...(dnsLookupFn
+              ? { dnsLookupFn }
+              : !useRealSearchTransport
+                ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
+                : {}),
           });
         } catch (err) {
           return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
         }
-        const parsedBase = new URL(safeBase);
-        const endpointUrl = new URL('search', parsedBase.href.endsWith('/') ? parsedBase.href : `${parsedBase.href}/`);
+        const parsedBase = searxDest.url;
+        const endpointUrl = new URL(parsedBase.href);
+        const cleanPath = endpointUrl.pathname.replace(/\/+$/, '');
+        endpointUrl.pathname = cleanPath.endsWith('/search') ? cleanPath : `${cleanPath}/search`;
         endpointUrl.searchParams.set('q', input.query);
         endpointUrl.searchParams.set('format', 'json');
         ctx.exposure?.record(ctx.sessionId, 'web-search', parsedBase.origin);
-        const resp = await fetchImpl(endpointUrl.toString(), {
-          redirect: 'error',
-          headers: { accept: 'application/json' },
-          signal: ctx.signal,
-        });
+        const resp = useRealSearchTransport
+          ? await pinnedHttpRequestAnyAddress(endpointUrl, searxDest.addresses, {
+              method: 'GET',
+              headers: { accept: 'application/json' },
+              signal: ctx.signal,
+            })
+          : await fetchImpl(endpointUrl.toString(), {
+              redirect: 'error',
+              headers: { accept: 'application/json' },
+              signal: ctx.signal,
+            });
+        if (resp.status >= 300 && resp.status < 400) {
+          await resp.body?.cancel().catch(() => {});
+          return { ok: false, output: '', error: `SearXNG search refused HTTP redirect (${resp.status})` };
+        }
         if (!resp.ok) {
           await resp.body?.cancel().catch(() => {});
           return { ok: false, output: '', error: `SearXNG search failed: HTTP ${resp.status}` };
         }
         const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsed = JSON.parse(body.text || '{}') as { results?: Array<{ title?: string; url?: string; content?: string }> };
-        const rows = (parsed.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
+        const parsedRes = parseSearchJson<{ results?: Array<{ title?: string; url?: string; content?: string }> }>('SearXNG search', body.text);
+        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
+        const rows = (parsedRes.data.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
         const extraRedactions = parsedBase.search ? [searxngUrl, parsedBase.search] : [searxngUrl];
         return saveCache(parsedBase.origin, redactLocalText(rows.join('\n\n') || '(no results)', [...extraRedactions, ...(ctx.secretValuesProvider?.() ?? [])]), `${rows.length} results`);
       }
@@ -1031,6 +1410,7 @@ export function createBuiltinCoreTools(options?: {
         signal: ctx.signal,
         maxBytes: 256 * 1024,
         fetchImpl,
+        dnsLookupFn,
       });
       ctx.exposure?.record(ctx.sessionId, 'web-search', 'html.duckduckgo.com');
       if (!ddg.ok) return { ok: false, output: '', error: `Web search failed: HTTP ${ddg.status}` };
@@ -1131,7 +1511,19 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Artifact ${input.action}${input.name ? ` ${input.name}` : ''}`, detail: input.name };
     },
     async execute(input, ctx) {
+      const rawDir = resolve(resolve(ctx.workspaceRoot), '.goodvibes-artifacts');
       const dir = assertWithinWorkspace(ctx.workspaceRoot, '.goodvibes-artifacts');
+      for (const d of [rawDir, dir]) {
+        try {
+          const dst = lstatSync(d);
+          if (dst.isSymbolicLink() || !dst.isDirectory()) {
+            return { ok: false, output: '', error: '.goodvibes-artifacts is not a regular directory' };
+          }
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+        }
+      }
       if (input.action === 'list') {
         if (!existsSync(dir)) return { ok: true, output: '(no artifacts)', summary: '0 artifacts' };
         const files = readdirSync(dir).sort();
@@ -1141,10 +1533,49 @@ export function createBuiltinCoreTools(options?: {
       if (!/^[A-Za-z0-9._-]{1,120}$/.test(safeName) || safeName === '.' || safeName === '..') {
         return { ok: false, output: '', error: 'Invalid artifact filename' };
       }
+      const rawTarget = resolve(rawDir, safeName);
       const target = assertWithinWorkspace(ctx.workspaceRoot, join('.goodvibes-artifacts', safeName));
       if (input.action === 'read') {
-        if (!existsSync(target)) return { ok: false, output: '', error: `Artifact not found: ${safeName}` };
+        let st: ReturnType<typeof lstatSync>;
+        try {
+          st = lstatSync(rawTarget);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT' || code === 'ENOTDIR') {
+            return { ok: false, output: '', error: `Artifact not found: ${safeName}` };
+          }
+          throw err;
+        }
+        if (st.isSymbolicLink()) {
+          return { ok: false, output: '', error: `Artifact "${safeName}" is a symbolic link; refusing to read.` };
+        }
+        if (st.isDirectory()) {
+          return { ok: false, output: '', error: `Artifact "${safeName}" is a directory, not a file.` };
+        }
+        if (!st.isFile()) {
+          return { ok: false, output: '', error: `Artifact "${safeName}" is not a regular file.` };
+        }
+        if (st.size > MAX_TEXT_READ_BYTES) {
+          return { ok: false, output: '', error: `Artifact "${safeName}" (${st.size} bytes) exceeds ${MAX_TEXT_READ_BYTES} byte read limit.` };
+        }
         return { ok: true, output: redactLocalText(readFileSync(target, 'utf8'), ctx.secretValuesProvider?.()), summary: safeName };
+      }
+      for (const candidate of [rawTarget, target]) {
+        try {
+          const st = lstatSync(candidate);
+          if (st.isSymbolicLink()) {
+            return { ok: false, output: '', error: `Artifact "${safeName}" is a symbolic link; refusing to overwrite.` };
+          }
+          if (st.isDirectory()) {
+            return { ok: false, output: '', error: `Artifact "${safeName}" is a directory, not a file.` };
+          }
+          if (!st.isFile()) {
+            return { ok: false, output: '', error: `Artifact "${safeName}" is not a regular file.` };
+          }
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+        }
       }
       mkdirSync(dir, { recursive: true });
       writeFileSync(target, input.content ?? '', 'utf8');
@@ -1188,19 +1619,38 @@ export function createBuiltinCoreTools(options?: {
       }
       const cmd = input.command?.trim();
       if (!cmd) return { ok: false, output: '', error: 'command is required when action="start"' };
-      const ownedCount = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId).length;
-      if (ownedCount >= 8) {
+      const evictExitedForSession = (sessionId: string): void => {
+        const exited = [...bgProcesses.values()].filter((p) => p.sessionId === sessionId && p.exitCode !== null);
+        const maxRetainedExited = 16;
+        if (exited.length > maxRetainedExited) {
+          exited.sort((a, b) => a.startedAt - b.startedAt);
+          for (const old of exited.slice(0, exited.length - maxRetainedExited)) {
+            bgProcesses.delete(old.id);
+          }
+        }
+      };
+      evictExitedForSession(ctx.sessionId);
+      const runningCount = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId && p.exitCode === null).length;
+      if (runningCount >= 8) {
         return { ok: false, output: '', error: 'Maximum concurrent background processes (8) reached for this session; stop one first.' };
       }
+      const requireBoundary =
+        Boolean(ctx.exposure?.isExposed(ctx.sessionId))
+        && Boolean(detectBubblewrapPath() || detectSeatbeltPath());
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const bgTmpDir = mkdtempSync(join(tmpdir(), 'gv-bg-'));
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
-        wrapped = wrapContainedCommand(['sh', '-c', cmd], { cwd: ctx.workspaceRoot, useBubblewrap: true, privateTmpDir: bgTmpDir });
+        wrapped = wrapContainedCommand(['sh', '-c', cmd], {
+          cwd: ctx.workspaceRoot,
+          useBubblewrap: true,
+          ...(requireBoundary ? { boundary: 'required' as const } : {}),
+          privateTmpDir: bgTmpDir,
+        });
         proc = Bun.spawn(wrapped.cmd, {
           cwd: ctx.workspaceRoot,
-          env: buildSanitizedEnv(process.env),
+          env: buildSanitizedEnv(env),
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
@@ -1239,11 +1689,12 @@ export function createBuiltinCoreTools(options?: {
           reader.releaseLock();
         }
       };
-      void pump(proc.stdout);
-      void pump(proc.stderr);
-      void proc.exited.then((code) => {
+      const drainPromise = Promise.allSettled([pump(proc.stdout), pump(proc.stderr)]);
+      void proc.exited.then(async (code) => {
+        await drainPromise;
         rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);
+        evictExitedForSession(ctx.sessionId);
       });
       return { ok: true, output: `Started background process ${id} (${wrapped.sandboxBackend})`, summary: id };
     },

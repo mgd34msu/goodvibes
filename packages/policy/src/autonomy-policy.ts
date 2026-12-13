@@ -1,7 +1,9 @@
-import type { JudgmentPort } from '@goodvibes/judgment';
+import type { JsonValue, JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { autonomousDispositionBattery } from './batteries/gate.ts';
+import { hasSensitiveStructuredRawInput } from './gate-reading.ts';
 import type { PolicyDecision, PolicyRequest } from './index.ts';
+import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
 
 /**
  * HITL Autonomy Profile & Self-Driving Harness Disposition Policy.
@@ -103,10 +105,29 @@ export async function resolveAutonomousAction(
     const safeSummary = redactLocalText(req.summary, secretValues);
     const safeCommand = req.command ? redactLocalText(req.command, secretValues) : undefined;
     const safeTargetPaths = req.targetPaths?.map((p) => redactLocalText(p, secretValues));
+    const rawCommands = extractCommandCandidatesFromRawInput(req.rawInput, req.command);
+    const safeRawCommands = rawCommands.map((c) => redactLocalText(c, secretValues));
+    let rawInputJson: string | undefined;
+    if (req.rawInput !== undefined) {
+      try {
+        rawInputJson = JSON.stringify(req.rawInput);
+      } catch {
+        return {
+          ...decisionMeta,
+          kind: 'defer',
+          reason: 'Autonomous disposition withheld unserializable tool input; owner approval required.',
+          requiresOwnerApproval: true,
+        };
+      }
+    }
+    const safeRawInputJson = rawInputJson !== undefined ? redactLocalText(rawInputJson, secretValues) : undefined;
     const hasSensitiveInput =
       safeSummary !== req.summary
       || (req.command !== undefined && safeCommand !== req.command)
-      || Boolean(req.targetPaths && safeTargetPaths && req.targetPaths.some((p, i) => p !== safeTargetPaths[i]));
+      || Boolean(req.targetPaths && safeTargetPaths && req.targetPaths.some((p, i) => p !== safeTargetPaths[i]))
+      || rawCommands.some((c, i) => c !== safeRawCommands[i])
+      || (rawInputJson !== undefined && safeRawInputJson !== rawInputJson)
+      || (req.rawInput !== undefined && rawInputJson !== undefined && hasSensitiveStructuredRawInput(req.rawInput, rawInputJson, secretValues));
     if (hasSensitiveInput) {
       return {
         ...decisionMeta,
@@ -125,14 +146,30 @@ export async function resolveAutonomousAction(
       else options.signal.addEventListener('abort', onAbort, { once: true });
     }
     try {
+      const effectiveCommand = safeCommand ?? safeRawCommands[0];
+      const extraCommands = safeRawCommands.filter((c) => c !== effectiveCommand);
+      let safeRawInputValue: JsonValue | undefined;
+      if (safeRawInputJson !== undefined) {
+        if (safeRawInputJson.length <= 12_000) {
+          try {
+            safeRawInputValue = JSON.parse(safeRawInputJson) as JsonValue;
+          } catch {
+            safeRawInputValue = safeRawInputJson;
+          }
+        } else {
+          safeRawInputValue = `${safeRawInputJson.slice(0, 12_000)}…[truncated ${safeRawInputJson.length - 12_000} chars]`;
+        }
+      }
       const run = await autonomousDispositionBattery.run(
         options.port,
         {
           tool: req.toolName,
           riskClass: req.riskClass,
           summary: safeSummary,
-          ...(safeCommand ? { command: safeCommand } : {}),
+          ...(effectiveCommand ? { command: effectiveCommand } : {}),
+          ...(extraCommands.length > 0 ? { additionalCommands: extraCommands } : {}),
           ...(safeTargetPaths ? { targetPaths: [...safeTargetPaths] } : {}),
+          ...(safeRawInputValue !== undefined ? { rawInput: safeRawInputValue } : {}),
           priorReason: redactLocalText(decision.reason, secretValues),
         },
         {

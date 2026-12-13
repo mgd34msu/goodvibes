@@ -18,6 +18,9 @@ describe('mod-skills', () => {
       const discovered = reg.discoverInRoot(dir);
       expect(discovered.length).toBe(1);
       expect(discovered[0]?.id).toBe('deploy-check');
+      expect(discovered[0]?.reviewState).toBe('draft');
+      expect(() => reg.read('deploy-check')).toThrow(/not approved/i);
+      reg.setGovernance('deploy-check', { reviewState: 'approved' });
       expect(reg.read('deploy-check').content).toContain('Run tests.');
     } finally {
       rmSync(dir, { recursive: true, force: true });

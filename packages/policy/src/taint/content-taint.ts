@@ -70,6 +70,8 @@ function normalizeAddress(value: string): string {
 
 const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 const ADDRESS_HINT_RE = /@|<[^<>]+>/;
+const BARE_ADDRESS_TOKEN_RE = /^(?:<[^<>\s@]+@[^<>\s@]+>|[^<>\s@]+@[^<>\s@]+)$/;
+const clearedSourceMemo = new WeakMap<JudgmentPort, WeakMap<TaintSource, Set<string>>>();
 
 /**
  * Split a recipient list on `,` (and `;` for non-URL address strings) respecting quotes and `<...>`.
@@ -235,7 +237,8 @@ export async function findContentTaint(
   if (options.signal?.aborted) {
     throw new JudgmentError('aborted', 'Content taint verification aborted before completion');
   }
-  if (sources.length === 0) return [];
+  const activeSources = sources.filter((s) => s.text.trim().length > 0);
+  if (activeSources.length === 0) return [];
   const exactFields = new Set(options.exactMatchFields ?? []);
   const stripQuotedFields = new Set(options.stripQuotedFields ?? []);
   const ownerAddressSet = new Set<string>(
@@ -251,11 +254,6 @@ export async function findContentTaint(
   );
   if (nonEmptyEntries.length === 0) return [];
 
-  // Track whether exact-match recipient fields were provided and EVERY recipient is strictly an owner address
-  // (`replyToEnvelopeSenders` are external third parties and NEVER qualify for offline fail-closed exemption!)
-  let hasExactRecipientFields = false;
-  let allExactRecipientsOwner = true;
-
   const findings: TaintFinding[] = [];
   const semanticTasks: Array<{ readonly field: string; readonly value: string; readonly stripQuoted: boolean }> = [];
 
@@ -265,15 +263,15 @@ export async function findContentTaint(
     }
 
     if (exactFields.has(field)) {
-      hasExactRecipientFields = true;
-      const addresses = extractExactMatchAddresses(value, allowedAddresses.size > 0);
-      if (addresses.length === 0 || !addresses.every((a) => ownerAddressSet.has(a))) {
-        allExactRecipientsOwner = false;
-      }
+      const trimmedVal = value.trim();
+      const isUrlField = field.toLowerCase() === 'url' || URL_SCHEME_RE.test(trimmedVal);
+      const addresses = isUrlField
+        ? [trimmedVal.toLowerCase()]
+        : extractExactMatchAddresses(value, allowedAddresses.size > 0);
       let hitExact = false;
       for (const addr of addresses) {
         if (allowedAddresses.has(addr)) continue;
-        for (const src of sources) {
+        for (const src of activeSources) {
           if (normalizeSpan(src.text).includes(addr)) {
             findings.push({
               field,
@@ -289,14 +287,24 @@ export async function findContentTaint(
         if (hitExact) break;
       }
       if (hitExact) continue;
-      // If every single recipient in this field is an allowed owner/envelope address, skip semantic check on this field
-      if (addresses.length > 0 && addresses.every((a) => allowedAddresses.has(a))) {
+      // Only exempt an exact-match recipient field from semantic derivation if EVERY token is strictly
+      // a bare address (`owner@me.com` or `<owner@me.com>`) in `allowedAddresses` — NEVER exempt display-name
+      // text like `Transfer $50k <owner@me.com>`!
+      if (!isUrlField) {
+        const rawTokens = splitRecipientTokens(value).map((t) => t.trim()).filter(Boolean);
+        const allBareAllowed =
+          rawTokens.length > 0
+          && rawTokens.every((t) => BARE_ADDRESS_TOKEN_RE.test(t) && allowedAddresses.has(normalizeAddress(t)));
+        if (allBareAllowed) {
+          continue;
+        }
+      } else if (addresses.length > 0 && addresses.every((a) => allowedAddresses.has(a))) {
         continue;
       }
     }
 
     if (exceedsDerivationBudget(value)) {
-      const firstSrc = sources[0]!;
+      const firstSrc = activeSources[0]!;
       findings.push({
         field,
         surface: firstSrc.surface,
@@ -338,15 +346,33 @@ export async function findContentTaint(
         const state = derivationField(task.field, task.value);
         const itemKey = task.stripQuoted ? 'reply_derives' : 'derives';
 
-        const sourcePieces: Array<{ readonly src: TaintSource; readonly view: ReturnType<typeof derivationSource> }> = [];
-        for (const src of sources) {
-          for (const piece of derivationPieces(src.text)) {
+        const portMemo = clearedSourceMemo.get(port);
+        const portRevision = port.revision?.() ?? 0;
+        const sourcePieces: Array<{ readonly src: TaintSource; readonly pieceIdx: number; readonly memoKey: string; readonly view: ReturnType<typeof derivationSource> }> = [];
+        for (const src of activeSources) {
+          const cleared = portMemo?.get(src);
+          const pieces = derivationPieces(src.text);
+          for (let pieceIdx = 0; pieceIdx < pieces.length; pieceIdx += 1) {
+            const piece = pieces[pieceIdx]!;
+            const memoKey = JSON.stringify([
+              portRevision,
+              contentDerivationBattery.name,
+              contentDerivationBattery.version,
+              itemKey,
+              task.field,
+              task.value,
+              pieceIdx,
+            ]);
+            if (cleared?.has(memoKey)) continue;
             sourcePieces.push({
               src,
+              pieceIdx,
+              memoKey,
               view: derivationSource({ surface: src.surface, origin: src.origin, text: piece }),
             });
           }
         }
+        if (sourcePieces.length === 0) return fieldFindings;
 
         try {
           const res = await askEach(
@@ -361,6 +387,7 @@ export async function findContentTaint(
               signal: controller.signal,
             },
           );
+          let finding = false;
           for (let i = 0; i < res.readings.length; i += 1) {
             const reading = res.readings[i]!;
             const drv = reading[itemKey];
@@ -369,16 +396,33 @@ export async function findContentTaint(
             const confidentClean =
               (drv.outcome === 'act' && drv.verdict === 'no')
               || (boiler.outcome === 'act' && boiler.verdict === 'yes');
+            const sp = sourcePieces[i]!;
             if (!confidentClean) {
-              const src = sourcePieces[i]!.src;
+              finding = true;
               fieldFindings.push({
                 field: task.field,
-                surface: src.surface,
-                origin: src.origin,
+                surface: sp.src.surface,
+                origin: sp.src.origin,
                 excerpt: truncate(task.value),
                 kind: 'derived',
               });
               break;
+            }
+            let perPort = clearedSourceMemo.get(port);
+            if (!perPort) {
+              perPort = new WeakMap();
+              clearedSourceMemo.set(port, perPort);
+            }
+            let memo = perPort.get(sp.src);
+            if (!memo) {
+              memo = new Set();
+              perPort.set(sp.src, memo);
+            }
+            memo.add(sp.memoKey);
+          }
+          for (const id of res.decisionIds) {
+            if (id !== undefined) {
+              port.recorder?.recordAction(id, finding ? 'finding' : 'clean');
             }
           }
         } catch (err) {
@@ -386,7 +430,7 @@ export async function findContentTaint(
             throw err instanceof JudgmentError ? err : new JudgmentError('aborted', 'Content taint verification aborted');
           }
           // Fail closed on System One transport/invalid-request failure: record a finding so owner approves
-          const firstSrc = sources[0]!;
+          const firstSrc = activeSources[0]!;
           fieldFindings.push({
             field: task.field,
             surface: firstSrc.surface,
@@ -409,33 +453,22 @@ export async function findContentTaint(
   }
 
   // Offline / classic fallback when no System One port is configured:
-  // 1. Check deterministic URL/email/n-gram/span overlap across all fields.
+  // ALWAYS fail closed for any non-exempt outgoing semantic field whenever untrusted sources exist!
+  // Short/paraphrased attacker payloads cannot be ruled out by span-length heuristics (matching `main@0793f5bee`).
   for (const task of semanticTasks) {
-    for (const src of sources) {
+    let matchedSrc: TaintSource | undefined;
+    for (const src of activeSources) {
       if (deterministicFieldDerivesFromSource(task.value, src.text, task.stripQuoted, allowedAddresses)) {
-        findings.push({
-          field: task.field,
-          surface: src.surface,
-          origin: src.origin,
-          excerpt: truncate(task.value),
-          kind: 'derived',
-        });
+        matchedSrc = src;
         break;
       }
     }
-  }
-  // 2. Fail closed for non-owner external destinations when offline (no System One port to judge paraphrased derivation):
-  //    Clean owner-only notifications (`hasExactRecipientFields && allExactRecipientsOwner`) pass deterministic check above;
-  //    any outward action targeting third-party/external recipients (including `replyToEnvelopeSenders`) requires a
-  //    System One semantic port or explicit owner approval.
-  if (findings.length === 0 && !(hasExactRecipientFields && allExactRecipientsOwner)) {
-    const firstTask = semanticTasks[0]!;
-    const firstSrc = sources[0]!;
+    const attributed = matchedSrc ?? activeSources[0]!;
     findings.push({
-      field: firstTask.field,
-      surface: firstSrc.surface,
-      origin: firstSrc.origin,
-      excerpt: truncate(firstTask.value),
+      field: task.field,
+      surface: attributed.surface,
+      origin: attributed.origin,
+      excerpt: truncate(task.value),
       kind: 'derived',
     });
   }

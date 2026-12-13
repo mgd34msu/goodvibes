@@ -1,3 +1,4 @@
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { createEmptyCell, stringToLine, type Line, type SurfaceLayer } from './cell-grid.ts';
 import type { BookmarkRecord } from './selection-clipboard.ts';
 import { formatSemanticDiffChip, type SemanticDiffSummary } from './semantic-diff.ts';
@@ -28,15 +29,39 @@ export interface SurfaceModalBuildOptions {
   readonly isLight?: boolean | undefined;
 }
 
+export function computeModalBodyHeight(rows: number): number {
+  const topY = Math.max(1, Math.floor(rows * 0.08));
+  return Math.max(4, rows - topY * 2 - 6);
+}
+
+function computeListWindow(
+  total: number,
+  selectedIndex: number,
+  maxVisible: number,
+): { readonly clamped: number; readonly start: number; readonly end: number } {
+  if (total <= 0) return { clamped: 0, start: 0, end: 0 };
+  const clamped = Math.max(0, Math.min(total - 1, selectedIndex));
+  const cap = Math.max(1, maxVisible);
+  if (total <= cap) return { clamped, start: 0, end: total };
+  const half = Math.floor(cap / 2);
+  let start = Math.max(0, clamped - half);
+  if (start + cap > total) start = Math.max(0, total - cap);
+  return { clamped, start, end: Math.min(total, start + cap) };
+}
+
 /**
  * Construct a dimmed centered `SurfaceLayer` matching `main`'s modal chrome:
  * 86% width (max 124), 8% top, half-block `▄`/`▀` cap rows preserving dimmed bg, 4-col side padding.
  */
+function sanitizeModalInput(text: string): string {
+  return stripAllAnsi(text).replace(/[\r\n\t]+/g, ' ');
+}
+
 export function buildSurfaceModalLayer(opts: SurfaceModalBuildOptions): SurfaceLayer {
-  const modalWidth = Math.max(44, Math.min(124, Math.floor(opts.cols * 0.86), opts.cols - 4));
+  const modalWidth = Math.min(opts.cols, Math.max(36, Math.min(124, Math.floor(opts.cols * 0.86), opts.cols - 4)));
   const topY = Math.max(1, Math.floor(opts.rows * 0.08));
-  const maxBodyRows = Math.max(4, opts.rows - topY * 2 - 6);
-  const innerWidth = Math.max(20, modalWidth - 8);
+  const maxBodyRows = computeModalBodyHeight(opts.rows);
+  const innerWidth = Math.max(4, modalWidth - 8);
   const panelBg = opts.isLight ? '#f6f8fa' : '#161b22';
   const accentFg = opts.isLight ? '#0969da' : '#58a6ff';
   const mutedFg = opts.isLight ? '#57606a' : '#8b949e';
@@ -72,9 +97,17 @@ export function buildSurfaceModalLayer(opts: SurfaceModalBuildOptions): SurfaceL
   const lines: Line[] = [];
   lines.push(capRow('▄'));
   const escTag = 'esc';
-  const titleText = truncateDisplay(`✦ ${opts.title}${opts.subtitle ? `  ${opts.subtitle}` : ''}`, Math.max(10, innerWidth - escTag.length - 2));
-  const titleGap = Math.max(1, innerWidth - getDisplayWidth(titleText) - escTag.length);
-  lines.push(makePanelRow(`${accentSgr}${titleText}\x1b[0m${' '.repeat(titleGap)}${mutedSgr}${escTag}\x1b[0m`));
+  const safeTitle = sanitizeDisplayText(opts.title);
+  const safeSubtitle = opts.subtitle ? sanitizeDisplayText(opts.subtitle) : '';
+  const maxTitleWidth = Math.max(1, innerWidth - escTag.length - 1);
+  const titleText = truncateDisplay(`✦ ${safeTitle}${safeSubtitle ? `  ${safeSubtitle}` : ''}`, maxTitleWidth);
+  const titleWidth = getDisplayWidth(titleText);
+  if (innerWidth >= titleWidth + 1 + escTag.length) {
+    const titleGap = innerWidth - titleWidth - escTag.length;
+    lines.push(makePanelRow(`${accentSgr}${titleText}\x1b[0m${' '.repeat(titleGap)}${mutedSgr}${escTag}\x1b[0m`));
+  } else {
+    lines.push(makePanelRow(`${accentSgr}${truncateDisplay(titleText, innerWidth)}\x1b[0m`));
+  }
   lines.push(makePanelRow(`${mutedSgr}${'─'.repeat(innerWidth)}\x1b[0m`));
 
   const clippedBody = opts.bodyLines.slice(0, maxBodyRows);
@@ -102,6 +135,19 @@ export interface ContextMessageSummary {
   readonly tokens: number;
 }
 
+export function contextInspectorHeaderLines(warnCompact: boolean): number {
+  return warnCompact ? 4 : 3;
+}
+
+export function computeContextInspectorMaxScrollBack(
+  messageCount: number,
+  maxBodyRows: number,
+  warnCompact: boolean,
+): number {
+  const visibleRows = Math.max(1, maxBodyRows - contextInspectorHeaderLines(warnCompact));
+  return Math.max(0, messageCount - visibleRows);
+}
+
 export function buildContextInspectorModal(input: {
   readonly messages: readonly ContextMessageSummary[];
   readonly contextWindow: number;
@@ -125,9 +171,11 @@ export function buildContextInspectorModal(input: {
     '',
   ];
 
-  // Opens scrolled to newest messages (`scrollBack = 0` shows tail)
-  const visibleRows = Math.max(4, input.rows - 16);
-  const scrollBack = Math.max(0, input.scrollBack ?? 0);
+  // Opens scrolled to newest messages (`scrollBack = 0` shows tail) with strict upper clamp
+  const maxBodyRows = computeModalBodyHeight(input.rows);
+  const visibleRows = Math.max(1, maxBodyRows - contextInspectorHeaderLines(warnCompact));
+  const maxScrollBack = computeContextInspectorMaxScrollBack(input.messages.length, maxBodyRows, warnCompact);
+  const scrollBack = Math.max(0, Math.min(maxScrollBack, input.scrollBack ?? 0));
   const end = Math.max(0, input.messages.length - scrollBack);
   const start = Math.max(0, end - visibleRows);
   for (let i = start; i < end; i += 1) {
@@ -135,7 +183,7 @@ export function buildContextInspectorModal(input: {
     const share = input.contextWindow > 0 ? (m.tokens / input.contextWindow) * 100 : 0;
     const heavy = share >= 10;
     const prefix = heavy ? '\x1b[38;5;203m● ' : '  ';
-    body.push(`${prefix}#${i + 1} [${m.role}] ${m.label} — ${m.tokens.toLocaleString()} tok (${share.toFixed(1)}%)${heavy ? '\x1b[0m' : ''}`);
+    body.push(`${prefix}#${i + 1} [${sanitizeDisplayText(m.role)}] ${sanitizeDisplayText(m.label)} — ${m.tokens.toLocaleString()} tok (${share.toFixed(1)}%)${heavy ? '\x1b[0m' : ''}`);
   }
   return buildSurfaceModalLayer({
     title: 'Context Inspector',
@@ -175,17 +223,25 @@ export function buildCompactionModal(input: {
   if (input.entries.length === 0) {
     body.push('No compaction snapshots recorded in this session yet.');
   } else {
-    const clamped = Math.max(0, Math.min(input.entries.length - 1, input.selectedIndex));
-    input.entries.forEach((e, idx) => {
+    const maxBodyRows = computeModalBodyHeight(input.rows);
+    const hasScrollHints = input.entries.length > maxBodyRows;
+    const budget = Math.max(1, maxBodyRows - (hasScrollHints ? 2 : 0));
+    const win = computeListWindow(input.entries.length, input.selectedIndex, budget);
+    if (win.start > 0) body.push(`\x1b[38;5;244m  ↑ ${win.start} older above\x1b[0m`);
+    for (let idx = win.start; idx < win.end; idx += 1) {
+      const e = input.entries[idx]!;
       const savingsPct = e.beforeTokens > 0 ? Math.round(((e.beforeTokens - e.afterTokens) / e.beforeTokens) * 100) : 0;
       const gradeStr = e.qualityGrade
         ? ` · grade ${e.qualityGrade}${e.qualityScore !== undefined ? ` (${Math.round(e.qualityScore * 100)}%)` : ''}`
         : '';
-      const sel = idx === clamped ? '▸ ' : '  ';
+      const sel = idx === win.clamped ? '▸ ' : '  ';
       body.push(
-        `${sel}[${e.trigger}] ${e.snapshotId.slice(0, 12)} · ${e.beforeMessages}→${e.afterMessages} msgs · -${savingsPct}% (${e.beforeTokens}→${e.afterTokens} tok)${gradeStr}`,
+        `${sel}[${e.trigger}] ${sanitizeDisplayText(e.snapshotId).slice(0, 12)} · ${e.beforeMessages}→${e.afterMessages} msgs · -${savingsPct}% (${e.beforeTokens}→${e.afterTokens} tok)${gradeStr}`,
       );
-    });
+    }
+    if (win.end < input.entries.length) {
+      body.push(`\x1b[38;5;244m  ↓ ${input.entries.length - win.end} more below\x1b[0m`);
+    }
   }
   return buildSurfaceModalLayer({
     title: 'Compaction Preview & History',
@@ -212,6 +268,7 @@ export interface ChangedFileEntry {
   readonly reviewed?: boolean | undefined;
   readonly semanticDiff?: SemanticDiffSummary | undefined;
   readonly hunks?: readonly string[] | undefined;
+  readonly firstHunkPatch?: string | undefined;
 }
 
 export function buildSteerMessageFromReviewComments(
@@ -236,31 +293,43 @@ export function buildChangesModal(input: {
   readonly rows: number;
   readonly isLight?: boolean | undefined;
 }): SurfaceLayer {
+  const maxBodyRows = computeModalBodyHeight(input.rows);
   const body: string[] = [
     `Scope: [${input.scope}] (press v to cycle session | working | staged | head) · ${input.files.length} file(s)`,
     '',
   ];
   const clamped = input.files.length > 0 ? Math.max(0, Math.min(input.files.length - 1, input.selectedIndex)) : 0;
-  for (let i = 0; i < Math.min(input.files.length, 10); i += 1) {
+  const active = input.files[clamped];
+  const extraRows =
+    (active?.hunks?.length ? Math.min(6, active.hunks.length) + 1 : 0)
+    + (input.commentDraft !== undefined ? 2 : 0)
+    + (input.commitDraft !== undefined ? 2 : 0)
+    + (input.recentCommits && input.recentCommits.length > 0 ? Math.min(3, input.recentCommits.length) + 2 : 0);
+  const fileListBudget = Math.max(3, maxBodyRows - body.length - extraRows);
+  const win = computeListWindow(input.files.length, clamped, Math.max(1, fileListBudget - (input.files.length > fileListBudget ? 2 : 0)));
+  if (win.start > 0) body.push(`\x1b[38;5;244m  ↑ ${win.start} file(s) above\x1b[0m`);
+  for (let i = win.start; i < win.end; i += 1) {
     const f = input.files[i]!;
-    const mark = i === clamped ? '▸' : ' ';
+    const mark = i === win.clamped ? '▸' : ' ';
     const rev = f.reviewed ? '✓' : ' ';
     const stg = f.staged ? '[S]' : '   ';
-    const chip = f.semanticDiff ? formatSemanticDiffChip(f.semanticDiff) : '';
-    body.push(`${mark} ${rev} ${stg} ${f.path} (+${f.added}/-${f.removed})${chip ? `  · ${chip}` : ''}`);
+    const chip = f.semanticDiff ? sanitizeDisplayText(formatSemanticDiffChip(f.semanticDiff)) : '';
+    body.push(`${mark} ${rev} ${stg} ${sanitizeDisplayText(f.path)} (+${f.added}/-${f.removed})${chip ? `  · ${chip}` : ''}`);
   }
-  const active = input.files[clamped];
+  if (win.end < input.files.length) {
+    body.push(`\x1b[38;5;244m  ↓ ${input.files.length - win.end} file(s) below\x1b[0m`);
+  }
   if (active?.hunks?.length) {
-    body.push('', ...active.hunks.slice(0, 8));
+    body.push('', ...active.hunks.slice(0, 6).map((h) => sanitizeModalInput(h)));
   }
   if (input.commentDraft !== undefined) {
-    body.push('', `Review comment draft: ${input.commentDraft}`);
+    body.push('', `Review comment draft: ${sanitizeModalInput(input.commentDraft)}`);
   }
   if (input.commitDraft !== undefined) {
-    body.push('', `Commit draft: ${input.commitDraft}`);
+    body.push('', `Commit draft: ${sanitizeModalInput(input.commitDraft)}`);
   }
   if (input.recentCommits && input.recentCommits.length > 0) {
-    body.push('', 'Recent commits:', ...input.recentCommits.slice(0, 3).map((c) => `  ${c}`));
+    body.push('', 'Recent commits:', ...input.recentCommits.slice(0, 3).map((c) => `  ${sanitizeDisplayText(c)}`));
   }
   return buildSurfaceModalLayer({
     title: input.mode === 'preview' ? 'Diff Preview' : 'Changes & Diff Review',
@@ -270,7 +339,7 @@ export function buildChangesModal(input: {
     bodyLines: body,
     footerHint: input.mode === 'preview'
       ? '↑/↓ inspect · Enter confirm · Esc close'
-      : 'v scope · s stage/unstage · r revert hunk · c comment · e $EDITOR · Esc close',
+      : 'v scope · s stage · r revert · m reviewed · c comment · g commit · e $EDITOR · Esc close',
     isLight: input.isLight,
   });
 }
@@ -294,18 +363,23 @@ export function buildBookmarksModal(input: {
   readonly isLight?: boolean | undefined;
 }): SurfaceLayer {
   const filtered = filterBookmarks(input.items, input.query);
-  const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const body: string[] = [
-    `> ${input.query || 'Type to filter bookmarks by key or label...'}`,
+    `> ${sanitizeModalInput(input.query) || 'Type to filter bookmarks by key or label...'}`,
     '',
   ];
   if (filtered.length === 0) {
     body.push('No bookmarks match.');
   } else {
-    filtered.forEach((b, idx) => {
-      const sel = idx === clamped ? '▸ ' : '  ';
-      body.push(`${sel}${b.label} [${b.key}]${b.savedPath ? ' (saved)' : ''}`);
-    });
+    const maxBodyRows = computeModalBodyHeight(input.rows);
+    const listBudget = Math.max(1, maxBodyRows - body.length);
+    const win = computeListWindow(filtered.length, input.selectedIndex, Math.max(1, listBudget - (filtered.length > listBudget ? 2 : 0)));
+    if (win.start > 0) body.push(`\x1b[38;5;244m  ↑ ${win.start} above\x1b[0m`);
+    for (let idx = win.start; idx < win.end; idx += 1) {
+      const b = filtered[idx]!;
+      const sel = idx === win.clamped ? '▸ ' : '  ';
+      body.push(`${sel}${sanitizeDisplayText(b.label)} [${sanitizeDisplayText(b.key)}]${b.savedPath ? ' (saved)' : ''}`);
+    }
+    if (win.end < filtered.length) body.push(`\x1b[38;5;244m  ↓ ${filtered.length - win.end} below\x1b[0m`);
   }
   return buildSurfaceModalLayer({
     title: 'Bookmarks',
@@ -342,6 +416,8 @@ export function buildMcpWorkspaceModal(input: {
     readonly scope: 'project' | 'global';
     readonly transport: 'stdio' | 'http' | 'sse';
     readonly target: string;
+    readonly focusedField?: 0 | 1 | 2 | 3 | undefined;
+    readonly editingId?: string | undefined;
   } | undefined;
   readonly cols: number;
   readonly rows: number;
@@ -349,31 +425,48 @@ export function buildMcpWorkspaceModal(input: {
 }): SurfaceLayer {
   const body: string[] = [];
   if (input.mode === 'form' && input.form) {
+    const fIdx = input.form.focusedField ?? 0;
+    const rowsSpec: ReadonlyArray<{ readonly idx: number; readonly label: string; readonly val: string }> = [
+      { idx: 0, label: 'Name', val: sanitizeModalInput(input.form.name) || '(required)' },
+      { idx: 1, label: 'Scope', val: `${input.form.scope}  (Space/←/→: project | global)` },
+      { idx: 2, label: 'Transport', val: `${input.form.transport}  (Space/←/→: stdio | http | sse)` },
+      { idx: 3, label: 'Command/URL', val: sanitizeModalInput(input.form.target) || '(required)' },
+    ];
+    for (const r of rowsSpec) {
+      const active = r.idx === fIdx;
+      const prefix = active ? '\x1b[1;38;5;44m▸ ' : '  ';
+      const suffix = active ? '\x1b[0m' : '';
+      body.push(`${prefix}${r.label.padEnd(12, ' ')} ${r.val}${suffix}`);
+    }
     body.push(
-      `Name:      ${input.form.name || '(required)'}`,
-      `Scope:     ${input.form.scope}`,
-      `Transport: ${input.form.transport}`,
-      `Command/URL: ${input.form.target || '(required)'}`,
       '',
-      'Press Enter to save & reload MCP runtime live.',
+      input.form.editingId
+        ? `Editing server "${sanitizeDisplayText(input.form.editingId)}". Press Enter to update & reload MCP runtime live.`
+        : 'Press Enter to save & reload MCP runtime live.',
     );
   } else {
     const q = input.query.trim().toLowerCase();
     const filtered = q
       ? input.servers.filter((s) => s.id.toLowerCase().includes(q) || s.target.toLowerCase().includes(q))
       : input.servers;
-    const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
-    body.push(`> ${input.query || 'Filter MCP servers...'}`, '');
+    body.push(`> ${sanitizeModalInput(input.query) || 'Filter MCP servers...'}`, '');
     if (filtered.length === 0) {
       body.push('No MCP servers configured. Press a to add one.');
     } else {
-      filtered.forEach((s, idx) => {
+      const maxBodyRows = computeModalBodyHeight(input.rows);
+      const reserve = input.confirmRemoveId ? 2 : 0;
+      const listBudget = Math.max(1, maxBodyRows - body.length - reserve);
+      const win = computeListWindow(filtered.length, input.selectedIndex, Math.max(1, listBudget - (filtered.length > listBudget ? 2 : 0)));
+      if (win.start > 0) body.push(`\x1b[38;5;244m  ↑ ${win.start} above\x1b[0m`);
+      for (let idx = win.start; idx < win.end; idx += 1) {
+        const s = filtered[idx]!;
         const dot = s.status === 'connected' ? '●' : s.status === 'error' ? '✕' : '○';
-        body.push(`${idx === clamped ? '▸' : ' '} ${dot} ${s.id} (${s.transport}/${s.scope}) · ${s.toolCount} tools · ${s.target}`);
-      });
+        body.push(`${idx === win.clamped ? '▸' : ' '} ${dot} ${sanitizeDisplayText(s.id)} (${s.transport}/${s.scope}) · ${s.toolCount} tools · ${sanitizeDisplayText(s.target)}`);
+      }
+      if (win.end < filtered.length) body.push(`\x1b[38;5;244m  ↓ ${filtered.length - win.end} below\x1b[0m`);
     }
     if (input.confirmRemoveId) {
-      body.push('', `\x1b[38;5;203mRemove MCP server "${input.confirmRemoveId}"? Press y to confirm, n to cancel.\x1b[0m`);
+      body.push('', `\x1b[38;5;203mRemove MCP server "${sanitizeDisplayText(input.confirmRemoveId)}"? Press y to confirm, n to cancel.\x1b[0m`);
     }
   }
   return buildSurfaceModalLayer({
@@ -482,22 +575,39 @@ export function buildModelWorkspaceModal(input: {
 }): SurfaceLayer {
   const sections = groupModelCatalog(input.models, input);
   const flat: ModelCatalogEntry[] = [];
-  const body: string[] = [
-    `> ${input.query || 'Search models...'}   [filter:${input.categoryFilter}] [group:${input.groupBy}]${input.availableOnly ? ' [available]' : ''}`,
-    '',
-  ];
+  const allRows: string[] = [];
+  let selectedRowIdx = 0;
   for (const sec of sections) {
-    body.push(`\x1b[38;5;44m── ${sec.title} ──\x1b[0m`);
+    for (const m of sec.models) flat.push(m);
+  }
+  const clampedSel = flat.length > 0 ? Math.max(0, Math.min(flat.length - 1, input.selectedIndex)) : 0;
+  let runningIdx = 0;
+  for (const sec of sections) {
+    allRows.push(`\x1b[38;5;44m── ${sanitizeDisplayText(sec.title)} ──\x1b[0m`);
     for (const m of sec.models) {
-      const idx = flat.length;
-      flat.push(m);
-      const sel = idx === input.selectedIndex ? '▸ ' : '  ';
+      const idx = runningIdx++;
+      if (idx === clampedSel) selectedRowIdx = allRows.length;
+      const sel = idx === clampedSel ? '▸ ' : '  ';
       const ctxStr = m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k` : '?';
-      const tierStr = m.pricingTier === 'free' ? '\x1b[38;5;78mfree\x1b[0m' : (m.pricingTier ?? 'unlisted');
-      body.push(`${sel}${m.id} (${m.provider}) · ${ctxStr} · ${tierStr}`);
+      const tierStr = m.pricingTier === 'free' ? '\x1b[38;5;78mfree\x1b[0m' : sanitizeDisplayText(m.pricingTier ?? 'unlisted');
+      allRows.push(`${sel}${sanitizeDisplayText(m.id)} (${sanitizeDisplayText(m.provider)}) · ${ctxStr} · ${tierStr}`);
     }
   }
-  if (flat.length === 0) body.push('No models match the active filters.');
+  const headerLines = [
+    `> ${sanitizeModalInput(input.query) || 'Search models...'}   [filter:${input.categoryFilter}] [group:${input.groupBy}]${input.availableOnly ? ' [available]' : ''}`,
+    '',
+  ];
+  const body: string[] = [...headerLines];
+  if (flat.length === 0) {
+    body.push('No models match the active filters.');
+  } else {
+    const maxBodyRows = computeModalBodyHeight(input.rows);
+    const listBudget = Math.max(1, maxBodyRows - headerLines.length);
+    const win = computeListWindow(allRows.length, selectedRowIdx, Math.max(1, listBudget - (allRows.length > listBudget ? 2 : 0)));
+    if (win.start > 0) body.push(`\x1b[38;5;244m  ↑ ${win.start} rows above\x1b[0m`);
+    body.push(...allRows.slice(win.start, win.end));
+    if (win.end < allRows.length) body.push(`\x1b[38;5;244m  ↓ ${allRows.length - win.end} rows below\x1b[0m`);
+  }
   return buildSurfaceModalLayer({
     title: 'Model Workspace',
     subtitle: `${flat.length} models`,
@@ -543,25 +653,35 @@ export function buildOnboardingWizardModal(input: {
 }): SurfaceLayer {
   const clamped = input.fields.length > 0 ? Math.max(0, Math.min(input.fields.length - 1, input.selectedIndex)) : 0;
   const body: string[] = [
-    `Topic: ${input.topic} (${ONBOARDING_TOPICS.indexOf(input.topic) + 1}/${ONBOARDING_TOPICS.length})`,
+    `Topic: ${sanitizeDisplayText(input.topic)} (${ONBOARDING_TOPICS.indexOf(input.topic) + 1}/${ONBOARDING_TOPICS.length})`,
     '',
   ];
-  input.fields.forEach((f, idx) => {
-    const sel = idx === clamped ? '▸' : ' ';
+  const focused = input.fields[clamped];
+  const detailRows = focused ? (focused.validationError ? 3 : 2) : 0;
+  const maxBodyRows = computeModalBodyHeight(input.rows);
+  const rawListBudget = Math.max(1, maxBodyRows - body.length - detailRows);
+  const listBudget = Math.max(1, rawListBudget - (input.fields.length > rawListBudget ? 2 : 0));
+  const win = computeListWindow(input.fields.length, clamped, listBudget);
+  if (win.start > 0) body.push(`\x1b[38;5;244m  ↑ ${win.start} above\x1b[0m`);
+  for (let idx = win.start; idx < win.end; idx += 1) {
+    const f = input.fields[idx]!;
+    const sel = idx === win.clamped ? '▸' : ' ';
     const dirty = f.dirty ? '◇ ' : '  ';
     let displayVal: string;
     if (f.kind === 'checklist' || f.kind === 'acknowledgement') displayVal = f.value ? '✓' : '□';
     else if (f.kind === 'radio') displayVal = f.value ? '◉' : '○';
     else if (f.kind === 'action') displayVal = '▶';
     else if (f.kind === 'masked') displayVal = f.value ? '••••••••' : '(unset)';
-    else displayVal = String(f.value || '(unset)');
-    body.push(`${sel} ${dirty}${f.label}: ${displayVal}`);
-  });
-  const focused = input.fields[clamped];
+    else displayVal = sanitizeModalInput(String(f.value || '(unset)'));
+    body.push(`${sel} ${dirty}${sanitizeDisplayText(f.label)}: ${displayVal}`);
+  }
+  if (win.end < input.fields.length) {
+    body.push(`\x1b[38;5;244m  ↓ ${input.fields.length - win.end} below\x1b[0m`);
+  }
   if (focused) {
-    body.push('', `Description: ${focused.description}`);
+    body.push('', `Description: ${sanitizeDisplayText(focused.description)}`);
     if (focused.validationError) {
-      body.push(`\x1b[38;5;203mError: ${focused.validationError}\x1b[0m`);
+      body.push(`\x1b[38;5;203mError: ${sanitizeDisplayText(focused.validationError)}\x1b[0m`);
     }
   }
   return buildSurfaceModalLayer({

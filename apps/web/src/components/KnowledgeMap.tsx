@@ -1,19 +1,57 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Network, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Code2, Network, RefreshCw } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 
-interface GraphNode {
+export interface GraphNode {
   readonly id: string;
   readonly title: string;
   readonly revision: number;
   readonly updatedAt: number;
 }
 
-interface GraphEdge {
+export interface GraphEdge {
   readonly fromId: string;
   readonly toId: string;
   readonly relation: string;
+}
+
+export interface KnowledgeSvgPalette {
+  readonly bg: string;
+  readonly nodeFill: string;
+  readonly nodeActiveFill: string;
+  readonly nodeStroke: string;
+  readonly nodeActiveStroke: string;
+  readonly edgeStroke: string;
+  readonly text: string;
+  readonly muted: string;
+}
+
+function readThemePalette(): KnowledgeSvgPalette {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') {
+    return {
+      bg: '#0b0e14',
+      nodeFill: '#171d2a',
+      nodeActiveFill: '#2dd4bf',
+      nodeStroke: '#2dd4bf',
+      nodeActiveStroke: '#e8edf5',
+      edgeStroke: '#33415a',
+      text: '#e8edf5',
+      muted: '#9aa7bd',
+    };
+  }
+  const styles = getComputedStyle(document.documentElement);
+  const v = (name: string, fallback: string): string => styles.getPropertyValue(name).trim() || fallback;
+  return {
+    bg: v('--bg-canvas', '#0b0e14'),
+    nodeFill: v('--bg-elevated', '#171d2a'),
+    nodeActiveFill: v('--accent', '#2dd4bf'),
+    nodeStroke: v('--accent', '#2dd4bf'),
+    nodeActiveStroke: v('--text-primary', '#e8edf5'),
+    edgeStroke: v('--border', '#33415a'),
+    text: v('--text-primary', '#e8edf5'),
+    muted: v('--text-muted', '#9aa7bd'),
+  };
 }
 
 function escapeXml(value: string): string {
@@ -25,10 +63,11 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function buildKnowledgeSvgDataUri(
+export function buildKnowledgeSvgDataUri(
   nodes: readonly GraphNode[],
   edges: readonly GraphEdge[],
   selectedId: string | null,
+  palette: KnowledgeSvgPalette = readThemePalette(),
 ): string {
   const width = 680;
   const height = Math.max(260, Math.min(460, 220 + nodes.length * 10));
@@ -54,8 +93,8 @@ function buildKnowledgeSvgDataUri(
       const my = (from.y + to.y) / 2;
       const rel = escapeXml(edge.relation.slice(0, 18));
       return [
-        `<line x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${to.x.toFixed(1)}" y2="${to.y.toFixed(1)}" stroke="#33415a" stroke-width="1.5" />`,
-        `<text x="${mx.toFixed(1)}" y="${(my - 4).toFixed(1)}" fill="#9aa7bd" font-size="9" font-family="sans-serif" text-anchor="middle">${rel}</text>`,
+        `<line x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${to.x.toFixed(1)}" y2="${to.y.toFixed(1)}" stroke="${escapeXml(palette.edgeStroke)}" stroke-width="1.5" />`,
+        `<text x="${mx.toFixed(1)}" y="${(my - 4).toFixed(1)}" fill="${escapeXml(palette.muted)}" font-size="9" font-family="sans-serif" text-anchor="middle">${rel}</text>`,
       ].join('');
     })
     .join('');
@@ -66,15 +105,15 @@ function buildKnowledgeSvgDataUri(
       const active = node.id === selectedId;
       const label = escapeXml(node.title.length > 22 ? `${node.title.slice(0, 21)}…` : node.title);
       return [
-        `<circle cx="${pos.x.toFixed(1)}" cy="${pos.y.toFixed(1)}" r="${active ? 15 : 11}" fill="${active ? '#2dd4bf' : '#171d2a'}" stroke="${active ? '#e8edf5' : '#2dd4bf'}" stroke-width="2" />`,
-        `<text x="${pos.x.toFixed(1)}" y="${(pos.y + 24).toFixed(1)}" fill="#e8edf5" font-size="11" font-family="sans-serif" text-anchor="middle">${label}</text>`,
+        `<circle cx="${pos.x.toFixed(1)}" cy="${pos.y.toFixed(1)}" r="${active ? 15 : 11}" fill="${escapeXml(active ? palette.nodeActiveFill : palette.nodeFill)}" stroke="${escapeXml(active ? palette.nodeActiveStroke : palette.nodeStroke)}" stroke-width="2" />`,
+        `<text x="${pos.x.toFixed(1)}" y="${(pos.y + 24).toFixed(1)}" fill="${escapeXml(palette.text)}" font-size="11" font-family="sans-serif" text-anchor="middle">${label}</text>`,
       ].join('');
     })
     .join('');
 
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">`,
-    `<rect width="100%" height="100%" fill="#0b0e14" rx="8" />`,
+    `<rect width="100%" height="100%" fill="${escapeXml(palette.bg)}" rx="8" />`,
     edgeLines,
     nodeCircles,
     '</svg>',
@@ -92,29 +131,63 @@ export function KnowledgeMap(props: {
   const [nodes, setNodes] = useState<GraphNode[]>([]);
   const [edges, setEdges] = useState<GraphEdge[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [filterText, setFilterText] = useState('');
+  const [showRawJson, setShowRawJson] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [palette, setPalette] = useState<KnowledgeSvgPalette>(readThemePalette);
+  const genRef = useRef(0);
 
-  const loadGraph = async (): Promise<void> => {
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return undefined;
+    const obs = new MutationObserver(() => setPalette(readThemePalette()));
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => obs.disconnect();
+  }, []);
+
+  const loadGraph = useCallback(async (): Promise<void> => {
     if (!client) return;
+    const gen = ++genRef.current;
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await client.call<{ nodes: GraphNode[]; edges: GraphEdge[] }>('knowledge.graph', { limit: 60 });
+      if (genRef.current !== gen) return;
       setNodes(res.nodes ?? []);
       setEdges(res.edges ?? []);
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (genRef.current !== gen) return;
+      const msg = errMsg(err);
+      setLoadError(msg);
+      onNotify(msg, 'error');
     } finally {
-      setLoading(false);
+      if (genRef.current === gen) setLoading(false);
     }
-  };
+  }, [client, onNotify]);
 
   useEffect(() => {
     void loadGraph();
-  }, [client, refreshNonce]);
+    return () => {
+      genRef.current += 1;
+    };
+  }, [loadGraph, refreshNonce]);
+
+  const filteredNodes = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    if (!q) return nodes;
+    return nodes.filter((n) => n.title.toLowerCase().includes(q) || n.id.toLowerCase().includes(q));
+  }, [nodes, filterText]);
+
+  const filteredNodeIds = useMemo(() => new Set(filteredNodes.map((n) => n.id)), [filteredNodes]);
+
+  const filteredEdges = useMemo(
+    () => edges.filter((e) => filteredNodeIds.has(e.fromId) && filteredNodeIds.has(e.toId)),
+    [edges, filteredNodeIds],
+  );
 
   const svgUri = useMemo(
-    () => (nodes.length > 0 ? buildKnowledgeSvgDataUri(nodes, edges, selectedId) : ''),
-    [nodes, edges, selectedId],
+    () => (filteredNodes.length > 0 ? buildKnowledgeSvgDataUri(filteredNodes, filteredEdges, selectedId, palette) : ''),
+    [filteredNodes, filteredEdges, selectedId, palette],
   );
 
   const selectedEdges = useMemo(
@@ -126,49 +199,81 @@ export function KnowledgeMap(props: {
     <div className="gv-card">
       <div className="gv-row-between">
         <strong><Network size={14} /> Knowledge Map ({nodes.length} nodes · {edges.length} edges)</strong>
-        <button type="button" className="gv-btn" disabled={loading} onClick={() => void loadGraph()}>
-          <RefreshCw size={12} /> Refresh
-        </button>
+        <div className="gv-row">
+          <button type="button" className="gv-btn" onClick={() => setShowRawJson((v) => !v)}>
+            <Code2 size={12} /> {showRawJson ? 'Graph View' : 'Raw JSON'}
+          </button>
+          <button type="button" className="gv-btn" disabled={loading} onClick={() => void loadGraph()}>
+            <RefreshCw size={12} /> Refresh
+          </button>
+        </div>
       </div>
-      {nodes.length === 0 ? (
+
+      {loadError && (
+        <div className="gv-banner-warn" role="alert">
+          Failed to load knowledge graph: {loadError}
+        </div>
+      )}
+
+      {!loadError && nodes.length === 0 ? (
         <div className="gv-muted" style={{ fontSize: 12 }}>
           Add knowledge nodes and link them to visualize your local knowledge graph.
         </div>
-      ) : (
+      ) : nodes.length > 0 ? (
         <>
-          <div className="gv-knowledge-svg-frame">
-            <img
-              src={svgUri}
-              alt={`Knowledge graph with ${nodes.length} nodes and ${edges.length} edges`}
-              className="gv-knowledge-svg-img"
-            />
-          </div>
-          <div className="gv-row-wrap">
-            {nodes.slice(0, 16).map((n) => (
-              <button
-                key={n.id}
-                type="button"
-                className={`gv-pill ${selectedId === n.id ? 'active' : ''}`}
-                style={{ cursor: 'pointer' }}
-                onClick={() => setSelectedId((prev) => (prev === n.id ? null : n.id))}
-              >
-                {n.title}
-              </button>
-            ))}
-          </div>
-          {selectedId && (
-            <div className="gv-muted" style={{ fontSize: 12 }}>
-              {selectedEdges.length === 0
-                ? 'No linked edges for selected node.'
-                : selectedEdges.map((e, i) => {
-                    const from = nodes.find((n) => n.id === e.fromId)?.title ?? e.fromId;
-                    const to = nodes.find((n) => n.id === e.toId)?.title ?? e.toId;
-                    return <div key={i}>{from} <strong>{e.relation}</strong> {to}</div>;
-                  })}
-            </div>
+          <input
+            className="gv-input"
+            aria-label="Filter knowledge nodes"
+            placeholder="Filter nodes by title or id..."
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+          />
+          {showRawJson ? (
+            <pre className="gv-code" style={{ maxHeight: 320, overflow: 'auto' }}>
+              {JSON.stringify({ nodes: filteredNodes, edges: filteredEdges }, null, 2)}
+            </pre>
+          ) : (
+            <>
+              {svgUri && (
+                <div className="gv-knowledge-svg-frame">
+                  <img
+                    src={svgUri}
+                    alt={`Knowledge graph with ${filteredNodes.length} nodes and ${filteredEdges.length} edges`}
+                    className="gv-knowledge-svg-img"
+                  />
+                </div>
+              )}
+              <div className="gv-row-wrap" style={{ maxHeight: 140, overflowY: 'auto' }}>
+                {filteredNodes.map((n) => (
+                  <button
+                    key={n.id}
+                    type="button"
+                    className={`gv-pill ${selectedId === n.id ? 'active' : ''}`}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setSelectedId((prev) => (prev === n.id ? null : n.id))}
+                  >
+                    {n.title}
+                  </button>
+                ))}
+                {filteredNodes.length === 0 && (
+                  <span className="gv-muted" style={{ fontSize: 12 }}>No nodes match "{filterText}".</span>
+                )}
+              </div>
+              {selectedId && (
+                <div className="gv-muted" style={{ fontSize: 12 }}>
+                  {selectedEdges.length === 0
+                    ? 'No linked edges for selected node.'
+                    : selectedEdges.map((e, i) => {
+                        const from = nodes.find((n) => n.id === e.fromId)?.title ?? e.fromId;
+                        const to = nodes.find((n) => n.id === e.toId)?.title ?? e.toId;
+                        return <div key={i}>{from} <strong>{e.relation}</strong> {to}</div>;
+                      })}
+                </div>
+              )}
+            </>
           )}
         </>
-      )}
+      ) : null}
     </div>
   );
 }

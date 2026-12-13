@@ -1,3 +1,5 @@
+import { sanitizeTerminalSegment, stripAllAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
+import { probeTermCaps } from './cell-grid.ts';
 import { getDisplayWidth, stripAnsi } from './width.ts';
 
 /**
@@ -7,17 +9,15 @@ import { getDisplayWidth, stripAnsi } from './width.ts';
 
 export const CURSOR_MARKER = '\x1b_pi:c\x07';
 
-/** Strip all ANSI CSI/OSC/APC escapes, C0/C1 control characters, and Unicode bidi overrides. */
+/** Strip all ANSI CSI/OSC/DCS/PM/SOS/APC escapes, C0/C1 control characters, and Unicode bidi overrides to a fixed point. */
 export function sanitizeTerminalPlainText(raw: string): string {
-  return raw
-    .replace(/\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\|$)|_[^\x07\x1b]*(?:\x07|\x1b\\|$)|\[[0-?]*[ -/]*(?:[@-~]|$)|[@-Z\\-_])/g, '')
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
+  return stripAllAnsi(raw);
 }
 
 /**
  * Extract the `(row, col)` of an embedded zero-width `CURSOR_MARKER` safely AFTER stripping
- * other escapes so a marker cannot be used to splice/smuggle escape sequences.
- * Set `preserveSgr = true` for styled non-accessible `--inline` rendering.
+ * other escapes via fixed-point VT500 sanitization so a marker cannot splice/smuggle escape sequences.
+ * Set `preserveSgr = true` for styled non-accessible `--inline` rendering (still strips SGR conceal `8`).
  */
 export function extractCursorMarkerPosition(
   rawLines: readonly string[],
@@ -25,26 +25,27 @@ export function extractCursorMarkerPosition(
 ): { readonly lines: string[]; readonly cursor?: { readonly row: number; readonly col: number } | undefined } {
   let cursor: { readonly row: number; readonly col: number } | undefined;
   const cleanLines: string[] = [];
-  const cleanPart = (part: string): string =>
-    preserveSgr
-      ? part
-          .replace(
-            /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\|$)|[_P^][^\x07\x1b]*(?:\x07|\x1b\\|$)|\[[0-9:;<=>?]*[ -/]*(?:[@-~]|$)|[0-~]|)/g,
-            (seq) => (/^\x1b\[[0-9;]*m$/.test(seq) ? seq : ''),
-          )
-          .replace(/[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
-      : sanitizeTerminalPlainText(part);
 
   for (let r = 0; r < rawLines.length; r += 1) {
     const raw = rawLines[r]!;
     const markerIdx = raw.indexOf(CURSOR_MARKER);
     if (markerIdx !== -1 && cursor === undefined) {
-      const before = cleanPart(raw.slice(0, markerIdx));
-      const after = cleanPart(raw.slice(markerIdx + CURSOR_MARKER.length).split(CURSOR_MARKER).join(''));
-      cursor = { row: r, col: getDisplayWidth(stripAnsi(before)) };
-      cleanLines.push(`${before}${after}`);
+      // Strip all CURSOR_MARKER occurrences while tracking the first marker's character offset
+      // through the unified fixed-point VT500 sanitizer.
+      const beforeRaw = raw.slice(0, markerIdx);
+      const afterRaw = raw.slice(markerIdx + CURSOR_MARKER.length).split(CURSOR_MARKER).join('');
+      const joined = `${beforeRaw}${afterRaw}`;
+      const { text, offsets } = sanitizeTerminalSegment(joined, {
+        allowSgr: preserveSgr,
+        allowOsc8: false,
+        offsets: [beforeRaw.length],
+      });
+      const markerOffset = offsets[0] ?? text.length;
+      cursor = { row: r, col: getDisplayWidth(stripAnsi(text.slice(0, markerOffset))) };
+      cleanLines.push(text);
     } else {
-      cleanLines.push(cleanPart(raw.split(CURSOR_MARKER).join('')));
+      const withoutMarkers = raw.split(CURSOR_MARKER).join('');
+      cleanLines.push(preserveSgr ? stripDangerousAnsi(withoutMarkers) : stripAllAnsi(withoutMarkers));
     }
   }
   return { lines: cleanLines, ...(cursor ? { cursor } : {}) };
@@ -53,35 +54,62 @@ export function extractCursorMarkerPosition(
 export interface InlineViewportRendererOptions {
   readonly accessible: boolean;
   readonly write: (chunk: string) => void;
+  readonly syncedOutput?: boolean | undefined;
 }
+
+const SYNC_START = '\x1b[?2026h';
+const SYNC_END = '\x1b[?2026l';
 
 /**
  * Inline / `--accessible` viewport renderer:
  * - In `accessible` mode: strictly linear, append-only plain text with zero ANSI, zero cursor-up
  *   overwrites, zero DEC 2026 wrapping; emits plain content ONLY when it actually changes.
  * - In standard `--inline` mode: updates relative rows in-place without entering alt-screen,
- *   preserving SGR colors and tracking exact cursor row offset so prior scrollback is never overwritten.
+ *   preserving non-concealing SGR colors, clearing/re-rendering active inline rows around
+ *   committed scrollback lines, wrapping updates in DEC 2026 synchronized output, and tracking
+ *   exact cursor row offset so prior scrollback is never overwritten.
  */
 export class InlineViewportRenderer {
   private prevPlainJoined = '';
-  private prevCursorRow = 0;
+  private prevLines: string[] = [];
+  private prevCursorUpRows = 0;
+  private readonly useSyncedOutput: boolean;
 
-  constructor(private readonly options: InlineViewportRendererOptions) {}
+  constructor(private readonly options: InlineViewportRendererOptions) {
+    this.useSyncedOutput =
+      options.syncedOutput
+      ?? probeTermCaps(process.stdout.isTTY ? process.stdout : undefined, process.env).syncedOutput;
+  }
+
+  private clearPreviousInlineSequence(): string {
+    if (this.prevLines.length === 0) return '';
+    const moveUp = Math.max(0, this.prevLines.length - this.prevCursorUpRows);
+    return moveUp > 0 ? `\x1b[${moveUp}A\r\x1b[J` : '\r\x1b[J';
+  }
 
   commitLines(rawLines: readonly string[]): void {
     if (rawLines.length === 0) return;
     if (this.options.accessible) {
-      const clean = rawLines.map(sanitizeTerminalPlainText).join('\n');
+      const clean = rawLines.map((line) => sanitizeTerminalPlainText(line).replace(/\r\n?|\n/g, ' ')).join('\n');
       this.options.write(`${clean}\n`);
       return;
     }
-    this.options.write(`${rawLines.join('\n')}\n`);
+    const sanitized = rawLines.map((line) =>
+      stripDangerousAnsi(line.split(CURSOR_MARKER).join('')).replace(/\r\n?|\n/g, ' '),
+    );
+    let out = this.clearPreviousInlineSequence();
+    out += `${sanitized.join('\n')}\n`;
+    if (this.prevLines.length > 0) {
+      out += `${this.prevLines.join('\n')}\n`;
+    }
+    this.prevCursorUpRows = 0;
+    this.options.write(this.useSyncedOutput ? `${SYNC_START}${out}${SYNC_END}` : out);
   }
 
   renderInline(rawLines: readonly string[]): void {
     if (this.options.accessible) {
       const extracted = extractCursorMarkerPosition(rawLines, false);
-      const nextJoined = extracted.lines.join('\n');
+      const nextJoined = extracted.lines.map((line) => line.replace(/\r\n?|\n/g, ' ')).join('\n');
       if (nextJoined === this.prevPlainJoined) return;
       this.prevPlainJoined = nextJoined;
       if (nextJoined.length > 0) {
@@ -91,26 +119,37 @@ export class InlineViewportRenderer {
     }
 
     const extracted = extractCursorMarkerPosition(rawLines, true);
-    const parts: string[] = [];
-    if (this.prevCursorRow > 0) {
-      parts.push(`\x1b[${this.prevCursorRow}A\r\x1b[J`);
-    } else if (this.prevCursorRow === 0 && extracted.lines.length > 0 && this.prevPlainJoined.length > 0) {
-      parts.push('\r\x1b[J');
+    const lines = extracted.lines.map((line) => line.replace(/\r\n?|\n/g, ' '));
+    if (lines.length === 0) {
+      this.clearInline();
+      return;
     }
-    parts.push(`${extracted.lines.join('\n')}\n`);
-    this.prevPlainJoined = extracted.lines.join('\n');
+    let out = this.clearPreviousInlineSequence();
+    out += `${lines.join('\n')}\n`;
+    this.prevLines = lines;
+    this.prevPlainJoined = lines.join('\n');
     if (extracted.cursor) {
-      const rowsUp = Math.max(1, extracted.lines.length - extracted.cursor.row);
-      parts.push(`\x1b[${rowsUp}A\x1b[${extracted.cursor.col + 1}G\x1b[?25h`);
-      this.prevCursorRow = extracted.cursor.row;
+      const rowsUp = Math.max(1, lines.length - extracted.cursor.row);
+      out += `\x1b[${rowsUp}A\x1b[${extracted.cursor.col + 1}G\x1b[?25h`;
+      this.prevCursorUpRows = rowsUp;
     } else {
-      this.prevCursorRow = extracted.lines.length;
+      this.prevCursorUpRows = 0;
     }
-    this.options.write(parts.join(''));
+    this.options.write(this.useSyncedOutput ? `${SYNC_START}${out}${SYNC_END}` : out);
+  }
+
+  clearInline(): void {
+    if (this.options.accessible) return;
+    const seq = this.clearPreviousInlineSequence();
+    if (seq.length > 0) {
+      this.options.write(seq);
+    }
+    this.reset();
   }
 
   reset(): void {
     this.prevPlainJoined = '';
-    this.prevCursorRow = 0;
+    this.prevLines = [];
+    this.prevCursorUpRows = 0;
   }
 }

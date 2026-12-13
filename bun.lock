@@ -179,6 +179,7 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
@@ -252,6 +253,7 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/judgment": "workspace:*",
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
@@ -273,6 +275,8 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/judgment": "workspace:*",
+        "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
@@ -319,6 +323,8 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/judgment": "workspace:*",
+        "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -328,6 +334,8 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/judgment": "workspace:*",
+        "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -377,6 +385,7 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -385,6 +394,8 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/policy": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -414,6 +425,7 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -442,6 +454,7 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -451,6 +464,7 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -593,6 +607,7 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -621,6 +636,7 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },

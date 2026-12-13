@@ -1,3 +1,9 @@
+import {
+  assertSafeServiceBaseUrl,
+  pinnedHttpRequestAnyAddress,
+  resolveSafeServiceDestination,
+  type ResolvedDestination,
+} from '@goodvibes/sandbox';
 import { APIConnectionError, APIError, APIUserAbortError, TypeSafeError, type Fetch, type SystemOneRequest, type SystemOneResult, type Questions } from './wire-types.ts';
 import type { JudgmentConfig } from './config.ts';
 import { JudgmentContextLimitError, JudgmentError } from './errors.ts';
@@ -116,17 +122,70 @@ export class PreparedBody {
 export async function requestWithoutDeadline(
   config: JudgmentConfig, method: 'GET' | 'POST', path: string, signal: AbortSignal,
   body?: unknown, extraHeaders?: Readonly<Record<string, string>>,
+  onDispatch?: () => void,
 ): Promise<unknown> {
-  const base: Fetch = config.fetch ?? ((input, init) => fetch(input, init));
   if (signal.aborted) throw new APIUserAbortError();
   // Local request construction is not a network failure. Only the actual
   // fetch/body-read boundary below may produce a connection error.
-  const url = `${config.endpoint.baseURL.replace(/\/$/, '')}${path}`;
+  const url = `${config.endpoint.baseURL.replace(/\/+$/, '')}${path}`;
+  const useRealSocket = !config.fetch || config.fetch === globalThis.fetch;
+  let pinnedDest: ResolvedDestination | undefined;
+  try {
+    assertSafeServiceBaseUrl(url, 'judgment endpoint');
+  } catch {
+    throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');
+  }
+  if (useRealSocket || config.dnsLookupFn !== undefined) {
+    try {
+      signal.throwIfAborted();
+      pinnedDest = await interruptible(
+        resolveSafeServiceDestination(url, 'judgment endpoint', {
+          ...(config.dnsLookupFn ? { dnsLookupFn: config.dnsLookupFn } : {}),
+        }),
+        signal,
+      );
+    } catch (err) {
+      if (signal.aborted) throw new APIUserAbortError(undefined, { cause: err });
+      const msg = err instanceof Error ? err.message : '';
+      if (
+        !/DNS resolution (?:failed|returned no addresses)/i.test(msg)
+        && /Blocked\b.*(?:metadata|private|restricted|loopback)/i.test(msg)
+      ) {
+        throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');
+      }
+      throw new APIConnectionError('System One DNS resolution failed', { cause: err });
+    }
+  }
+  const bodyText = body === undefined ? undefined : (body instanceof PreparedBody ? body.text : JSON.stringify(body));
+  const headers: Record<string, string> = {
+    ...extraHeaders,
+    ...(config.endpoint.authentication !== 'none' && config.endpoint.apiKey ? { Authorization: `Bearer ${config.endpoint.apiKey}` } : {}),
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
   const init = {
     method, redirect: 'error' as const, signal,
-    headers: { ...extraHeaders, ...(config.endpoint.authentication !== 'none' && config.endpoint.apiKey ? { Authorization: `Bearer ${config.endpoint.apiKey}` } : {}), Accept: 'application/json', 'Content-Type': 'application/json' },
-    ...(body === undefined ? {} : { body: body instanceof PreparedBody ? body.text : JSON.stringify(body) }),
+    headers,
+    ...(bodyText === undefined ? {} : { body: bodyText }),
   };
+  const base: Fetch = useRealSocket && pinnedDest && pinnedDest.addresses.length > 0
+    ? async () => {
+        onDispatch?.();
+        const pinnedHeaders: Record<string, string> = bodyText !== undefined
+          ? { ...headers, 'Content-Length': String(Buffer.byteLength(bodyText, 'utf8')) }
+          : headers;
+        return await pinnedHttpRequestAnyAddress(pinnedDest!.url, pinnedDest!.addresses, {
+          method,
+          headers: pinnedHeaders,
+          ...(bodyText !== undefined ? { body: bodyText } : {}),
+          signal,
+        });
+      }
+    : (input, reqInit) => {
+        onDispatch?.();
+        const customFetch = config.fetch ?? globalThis.fetch;
+        return customFetch(input, reqInit);
+      };
   let response: Response;
   let text: string;
   try {
@@ -138,8 +197,15 @@ export async function requestWithoutDeadline(
       return res;
     });
     response = await interruptible(fetchPromise, signal);
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new JudgmentError('rejected', `Redirect rejected for judgment endpoint (HTTP ${response.status})`, {
+        status: response.status,
+      });
+    }
     text = await interruptible(readTextBounded(response, MAX_RESPONSE_BYTES, signal), signal);
   } catch (error) {
+    if (error instanceof JudgmentError) throw error;
     if (signal.aborted) throw new APIUserAbortError(undefined, { cause: error });
     throw new APIConnectionError(error instanceof ResponseTooLargeError ? error.message : 'System One transport failed', { cause: error });
   }
@@ -153,6 +219,7 @@ export async function requestWithoutDeadline(
 export async function systemOneWithoutDeadline<Q extends Questions>(
   config: JudgmentConfig, request: SystemOneRequest<Q> | PreparedBody, signal: AbortSignal,
   extraHeaders?: Readonly<Record<string, string>>,
+  onDispatch?: () => void,
 ): Promise<SystemOneResult<Q>> {
-  return await requestWithoutDeadline(config, 'POST', '/v1/systemone', signal, request, extraHeaders) as SystemOneResult<Q>;
+  return await requestWithoutDeadline(config, 'POST', '/v1/systemone', signal, request, extraHeaders, onDispatch) as SystemOneResult<Q>;
 }

@@ -243,7 +243,7 @@ The importer is strictly read-only (`{ readonly: true }` for SQLite; zero writes
 - `lm-studio` (LM Studio (Local)) — default: `lm-studio/local-model` (env: `LM_STUDIO_API_KEY`)
 - `llama-cpp` (llama.cpp Server (Local)) — default: `llama-cpp/local-model` (env: `LLAMA_CPP_API_KEY`)
 - `github-copilot` (GitHub Copilot) — default: `github-copilot/gpt-4.1` (env: `GITHUB_COPILOT_TOKEN`)
-- `amazon-bedrock` (Amazon Bedrock (OpenAI Compat)) — default: `amazon-bedrock/anthropic.claude-sonnet-4` (env: `AWS_BEARER_TOKEN_BEDROCK`)
+- `amazon-bedrock` (Amazon Bedrock (Anthropic Messages)) — default: `amazon-bedrock/anthropic.claude-sonnet-4` (env: `AWS_BEARER_TOKEN_BEDROCK`)
 - `amazon-bedrock-mantle` (Amazon Bedrock Mantle) — default: `amazon-bedrock-mantle/claude-sonnet-4` (env: `BEDROCK_MANTLE_API_KEY`)
 - `anthropic-vertex` (Anthropic on Google Vertex) — default: `anthropic-vertex/claude-sonnet-4` (env: `GOOGLE_VERTEX_ACCESS_TOKEN`)
 - `deepseek` (DeepSeek) — default: `deepseek/deepseek-reasoner` (env: `DEEPSEEK_API_KEY`)

@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { createEmptyCell, type Cell, type Line } from './cell-grid.ts';
+import { createEmptyCell, sanitizeCellChar, type Line } from './cell-grid.ts';
+import { getDisplayWidth, TAB_WIDTH } from './width.ts';
 
 /**
  * `web-tree-sitter` WASM async syntax highlighter with cached theme-independent role tokens
@@ -114,6 +115,7 @@ interface TsNodeLike {
   readonly childCount: number;
   readonly children: readonly TsNodeLike[];
   readonly text: string;
+  childForFieldName?(fieldName: string): TsNodeLike | null;
 }
 
 interface TsTreeLike {
@@ -137,16 +139,67 @@ interface WebTreeSitterModuleLike {
   };
 }
 
-function classifyAstNode(node: TsNodeLike): SyntaxRole {
+const FUNCTION_DECL_PARENTS = new Set([
+  'function_declaration',
+  'generator_function_declaration',
+  'function_expression',
+  'function_definition',
+  'method_definition',
+  'method_declaration',
+]);
+
+const CALL_EXPR_PARENTS = new Set([
+  'call_expression',
+  'call',
+]);
+
+function sameNodeSpan(a: TsNodeLike | null | undefined, b: TsNodeLike): boolean {
+  return Boolean(a && a.startIndex === b.startIndex && a.endIndex === b.endIndex);
+}
+
+function isFunctionNameNode(node: TsNodeLike, parent?: TsNodeLike, grandParent?: TsNodeLike): boolean {
+  const t = node.type;
+  if (t !== 'identifier' && t !== 'property_identifier' && t !== 'field_identifier') {
+    return false;
+  }
+  if (parent && FUNCTION_DECL_PARENTS.has(parent.type)) {
+    const named = parent.childForFieldName?.('name');
+    if (named) return sameNodeSpan(named, node);
+    // Fallback when field lookup is unavailable: first identifier/property_identifier child
+    const firstId = parent.children.find((c) => c.type === 'identifier' || c.type === 'property_identifier' || c.type === 'field_identifier');
+    return sameNodeSpan(firstId, node);
+  }
+  if (parent && CALL_EXPR_PARENTS.has(parent.type)) {
+    const fnChild = parent.childForFieldName?.('function') ?? parent.children[0];
+    return sameNodeSpan(fnChild, node);
+  }
+  if (
+    parent
+    && (parent.type === 'member_expression' || parent.type === 'attribute')
+    && grandParent
+    && CALL_EXPR_PARENTS.has(grandParent.type)
+  ) {
+    const fnChild = grandParent.childForFieldName?.('function') ?? grandParent.children[0];
+    if (sameNodeSpan(fnChild, parent)) {
+      const prop = parent.childForFieldName?.('property') ?? parent.childForFieldName?.('attribute') ?? parent.children[parent.children.length - 1];
+      return sameNodeSpan(prop, node);
+    }
+  }
+  return false;
+}
+
+function classifyAstNode(node: TsNodeLike, parent?: TsNodeLike, grandParent?: TsNodeLike): SyntaxRole {
   const t = node.type;
   if (t.includes('comment') || t === 'shebang') return 'comment';
+  if (t === 'type_identifier' || t === 'predefined_type' || t === 'primitive_type' || parent?.type === 'predefined_type') return 'type';
   if (t.includes('string') || t === 'regex') return 'string';
   if (t === 'number' || t === 'integer' || t === 'float' || t === 'number_literal') return 'number';
-  if (t === 'type_identifier' || t === 'predefined_type' || t === 'primitive_type') return 'type';
+  if (isFunctionNameNode(node, parent, grandParent)) return 'function';
   if (t === 'property_identifier' || t === 'shorthand_property_identifier' || t === 'property_name') return 'property';
-  if (t === 'function_declaration' || t === 'method_definition') return 'function';
   if (t === 'true' || t === 'false' || t === 'null' || t === 'none' || t === 'undefined') return 'builtin';
-  if (KEYWORD_TYPES.has(t) || KEYWORD_TYPES.has(node.text)) return 'keyword';
+  // Only check tree-sitter node.type (anonymous keyword token), NEVER node.text, so identifiers
+  // and property names like `obj.from`, `obj.type`, or `let and = 1` are never misclassified as keywords.
+  if (KEYWORD_TYPES.has(t)) return 'keyword';
   if (/^[=+\-*/<>!&|^~?:%]+$/.test(t)) return 'operator';
   return 'plain';
 }
@@ -157,17 +210,17 @@ interface HighlightSpan {
   readonly role: SyntaxRole;
 }
 
-function collectAstSpans(node: TsNodeLike, out: HighlightSpan[]): void {
+function collectAstSpans(node: TsNodeLike, out: HighlightSpan[], parent?: TsNodeLike, grandParent?: TsNodeLike): void {
   if (node.endIndex <= node.startIndex) return;
   if (LEAF_LIKE_TYPES.has(node.type) || node.childCount === 0) {
-    const role = classifyAstNode(node);
+    const role = classifyAstNode(node, parent, grandParent);
     if (role !== 'plain') {
       out.push({ start: node.startIndex, end: node.endIndex, role });
     }
     return;
   }
   for (const child of node.children) {
-    collectAstSpans(child, out);
+    collectAstSpans(child, out, node, parent);
   }
 }
 
@@ -356,9 +409,50 @@ export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false
     for (const tok of tokens) {
       const style = syntaxRoleStyle(tok.role, isLight);
       for (const ch of tok.text) {
-        if (width !== undefined && cells.length >= width) break;
+        const cp = ch.codePointAt(0);
+        if (cp === undefined) continue;
+        if (cp === 0x09) {
+          for (let t = 0; t < TAB_WIDTH; t += 1) {
+            if (width !== undefined && cells.length + 1 > width) break;
+            cells.push({
+              char: ' ',
+              fg: style.fg,
+              bg: '',
+              bold: false,
+              dim: false,
+              underline: false,
+              italic: Boolean(style.italic),
+              strikethrough: false,
+            });
+          }
+          continue;
+        }
+        // Drop C0/C1 controls and Unicode bidi overrides so they never corrupt cells
+        if (
+          cp < 0x20
+          || (cp >= 0x7f && cp < 0xa0)
+          || (cp >= 0x202a && cp <= 0x202e)
+          || (cp >= 0x2066 && cp <= 0x2069)
+        ) {
+          continue;
+        }
+        const w = getDisplayWidth(ch);
+        if (w === 0) {
+          // Attach combining mark to preceding lead cell (including wide glyphs)
+          if (cells.length > 0) {
+            const last = cells[cells.length - 1]!;
+            if (last.char !== '') {
+              last.char += ch;
+            } else if (cells.length >= 2 && cells[cells.length - 2]!.char !== '') {
+              cells[cells.length - 2]!.char += ch;
+            }
+          }
+          continue;
+        }
+        if (width !== undefined && cells.length + w > width) break;
+        const safeCh = sanitizeCellChar(ch);
         cells.push({
-          char: ch,
+          char: safeCh,
           fg: style.fg,
           bg: '',
           bold: false,
@@ -367,6 +461,18 @@ export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false
           italic: Boolean(style.italic),
           strikethrough: false,
         });
+        if (w === 2) {
+          cells.push({
+            char: '',
+            fg: style.fg,
+            bg: '',
+            bold: false,
+            dim: false,
+            underline: false,
+            italic: Boolean(style.italic),
+            strikethrough: false,
+          });
+        }
       }
     }
     if (width !== undefined) {

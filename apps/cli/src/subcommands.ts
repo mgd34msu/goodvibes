@@ -1,11 +1,14 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DriverId, FleetNodeRecord, PermissionMode } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
+import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
+import { resolveTuiTheme } from './tui/themes.ts';
 
 function escapeXml(value: string): string {
   return value
@@ -149,7 +152,7 @@ export async function handleServiceSubcommand(
     if (res.stderr) errOut(res.stderr);
     return res.exitCode;
   }
-  errOut(`Unknown service action "${action}" (expected print|status|check|install|start|stop|restart|uninstall)\n`);
+  errOut(`Unknown service action "${sanitizeDisplayText(action)}" (expected print|status|check|install|start|stop|restart|uninstall)\n`);
   return 2;
 }
 
@@ -187,15 +190,19 @@ export async function handleExtendedSubcommand(input: {
   readonly sortBy?: string | undefined;
   readonly timeoutMs?: number | undefined;
   readonly readStdin?: boolean | undefined;
+  readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly stdinText?: string | undefined;
   readonly isTty?: boolean | undefined;
+  readonly accessible?: boolean | undefined;
+  readonly noColor?: boolean | undefined;
+  readonly pickerImpl?: typeof runInteractivePicker | undefined;
   readonly output: 'text' | 'json' | 'stream-json';
   readonly cwd: string;
   readonly client: GoodVibesClient;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<number | null> {
-  const { command, subArgs, showAll, wide, flat, quiet, watch, sortBy, timeoutMs, readStdin, stdinText, isTty, output, cwd, client, out, errOut } = input;
+  const { command, subArgs, showAll, wide, flat, quiet, watch, sortBy, timeoutMs, readStdin, stdin, stdinText, isTty, accessible, noColor, pickerImpl, output, cwd, client, out, errOut } = input;
   const printVal = (val: unknown): void => {
     out(`${JSON.stringify(val, null, 2)}\n`);
   };
@@ -208,34 +215,118 @@ export async function handleExtendedSubcommand(input: {
     ]);
     const interactive = Boolean(isTty && output === 'text' && (subArgs[0] ?? '').toLowerCase() !== 'status');
     if (interactive) {
-      const driverChoices = drvs.drivers
-        .filter((d) => d.id !== 'antigravity' && (d.id === 'native' || d.installed))
-        .map((d) => ({
-          id: d.id,
-          label: d.id === 'native' ? 'GoodVibes Native (recommended default)' : `${d.id} (CLI harness)`,
-          category: d.authenticated ? 'Ready' : 'Installed',
-          detail: d.id === snap.defaultDriver ? 'current' : undefined,
-        }));
-      const pickedDriver = await runInteractivePicker({
-        title: 'GoodVibes Quick Setup (1/2) — Default Driver',
-        items: driverChoices,
-        out,
-      });
-      if (pickedDriver && pickedDriver.id !== snap.defaultDriver) {
-        await client.call('drivers.setDefault', { driverId: pickedDriver.id as DriverId });
+      const effectiveAccessible = Boolean(accessible || process.env['TERM'] === 'dumb');
+      const invokeSetupPicker = pickerImpl ?? runInteractivePicker;
+      const setupTheme = (noColor || effectiveAccessible)
+        ? resolveTuiTheme('plain', { ...process.env, NO_COLOR: '1' })
+        : undefined;
+      let sharedSetupRl: ReturnType<typeof createInterface> | null = null;
+      let sharedReadLine: (() => Promise<string | null>) | undefined;
+      let closeAccessibleReader: (() => void) | undefined;
+      let setupAborted = false;
+      const onSetupAbort = (): void => {
+        setupAborted = true;
+        closeAccessibleReader?.();
+      };
+      process.once('SIGINT', onSetupAbort);
+      process.once('SIGTERM', onSetupAbort);
+      if (effectiveAccessible && !pickerImpl) {
+        const queuedLines: string[] = [];
+        let pendingResolver: ((line: string | null) => void) | null = null;
+        let rlClosed = false;
+        const closeReader = (): void => {
+          setupAborted = true;
+          if (rlClosed) return;
+          rlClosed = true;
+          queuedLines.length = 0;
+          if (pendingResolver) {
+            const resolve = pendingResolver;
+            pendingResolver = null;
+            resolve(null);
+          }
+          try { sharedSetupRl?.close(); } catch { /* ignore */ }
+        };
+        closeAccessibleReader = closeReader;
+        sharedSetupRl = createInterface({ input: stdin ?? process.stdin, terminal: false });
+        sharedSetupRl.on('line', (line) => {
+          if (rlClosed) return;
+          if (pendingResolver) {
+            const resolve = pendingResolver;
+            pendingResolver = null;
+            resolve(line);
+          } else {
+            queuedLines.push(line);
+          }
+        });
+        sharedSetupRl.on('close', () => {
+          rlClosed = true;
+          if (pendingResolver) {
+            const resolve = pendingResolver;
+            pendingResolver = null;
+            resolve(null);
+          }
+        });
+        sharedReadLine = () => {
+          if (queuedLines.length > 0) {
+            return Promise.resolve(queuedLines.shift()!);
+          }
+          if (rlClosed) {
+            return Promise.resolve(null);
+          }
+          return new Promise<string | null>((resolve) => {
+            pendingResolver = resolve;
+          });
+        };
       }
-      const pickedMode = await runInteractivePicker({
-        title: 'GoodVibes Quick Setup (2/2) — Permission Mode',
-        items: [
-          { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Policy', detail: 'System One decision model' },
-          { id: 'ask', label: 'ask', category: 'Policy', detail: 'Prompt on writes, commands, and network' },
-          { id: 'just-vibes', label: 'just-vibes', category: 'Policy', detail: 'Auto-allow in-workspace writes and commands' },
-          { id: 'plan', label: 'plan', category: 'Policy', detail: 'Read-only planning mode' },
-        ],
-        out,
-      });
-      if (pickedMode && pickedMode.id !== snap.permissionMode) {
-        await client.call('permissions.setMode', { mode: pickedMode.id as PermissionMode });
+      try {
+        const driverChoices = drvs.drivers
+          .filter((d) => d.id !== 'antigravity' && (d.id === 'native' || d.installed))
+          .map((d) => ({
+            id: d.id,
+            label: d.id === 'native' ? 'GoodVibes Native (recommended default)' : `${d.id} (CLI harness)`,
+            category: d.authenticated ? 'Ready' : 'Installed',
+            detail: d.id === snap.defaultDriver ? 'current' : undefined,
+          }));
+        const pickedDriver = await invokeSetupPicker({
+          title: 'GoodVibes Quick Setup (1/2) — Default Driver',
+          items: driverChoices,
+          out,
+          accessible: effectiveAccessible,
+          onAbort: () => { setupAborted = true; },
+          ...(setupTheme ? { theme: setupTheme } : {}),
+          ...(sharedReadLine ? { readLine: sharedReadLine } : stdin ? { stdin } : {}),
+        });
+        if (!setupAborted && pickedDriver && pickedDriver.id !== snap.defaultDriver) {
+          await client.call('drivers.setDefault', { driverId: pickedDriver.id as DriverId });
+        }
+        if (!setupAborted) {
+          const pickedMode = await invokeSetupPicker({
+            title: 'GoodVibes Quick Setup (2/2) — Permission Mode',
+            items: [
+              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Policy', detail: 'System One decision model' },
+              { id: 'ask', label: 'ask', category: 'Policy', detail: 'Prompt on writes, commands, and network' },
+              { id: 'just-vibes', label: 'just-vibes', category: 'Policy', detail: 'Auto-allow in-workspace writes and commands' },
+              { id: 'plan', label: 'plan', category: 'Policy', detail: 'Read-only planning mode' },
+            ],
+            out,
+            accessible: effectiveAccessible,
+            onAbort: () => { setupAborted = true; },
+            ...(setupTheme ? { theme: setupTheme } : {}),
+            ...(sharedReadLine ? { readLine: sharedReadLine } : stdin ? { stdin } : {}),
+          });
+          if (!setupAborted && pickedMode && pickedMode.id !== snap.permissionMode) {
+            await client.call('permissions.setMode', { mode: pickedMode.id as PermissionMode });
+          }
+        }
+      } finally {
+        process.off('SIGINT', onSetupAbort);
+        process.off('SIGTERM', onSetupAbort);
+        if (sharedSetupRl) {
+          try { sharedSetupRl.close(); } catch { /* ignore */ }
+        }
+      }
+      if (setupAborted) {
+        return 130;
       }
       [provs, drvs, snap] = await Promise.all([
         client.call<{ providers: Array<{ id: string; configured: boolean }> }>('providers.list', {}),
@@ -259,10 +350,10 @@ export async function handleExtendedSubcommand(input: {
     else {
       out([
         'GoodVibes v4 Setup Check:',
-        `  Default Driver:       ${summary.defaultDriver}`,
-        `  Permission Mode:      ${summary.permissionMode}`,
-        `  Installed Drivers:    ${installedDrivers.join(', ') || 'native'}`,
-        `  Configured Providers: ${configuredProviders.join(', ') || '(none yet)'}`,
+        `  Default Driver:       ${sanitizeDisplayText(summary.defaultDriver)}`,
+        `  Permission Mode:      ${sanitizeDisplayText(summary.permissionMode)}`,
+        `  Installed Drivers:    ${installedDrivers.map(sanitizeDisplayText).join(', ') || 'native'}`,
+        `  Configured Providers: ${configuredProviders.map(sanitizeDisplayText).join(', ') || '(none yet)'}`,
         ...summary.nextSteps.map((s) => `  Next: ${s}`),
         '',
       ].join('\n'));
@@ -281,13 +372,13 @@ export async function handleExtendedSubcommand(input: {
         return 2;
       }
       await client.call('secrets.set', { key: subArgs[1], value: val });
-      out(output === 'json' ? `${JSON.stringify({ ok: true, key: subArgs[1] })}\n` : `Stored encrypted credential "${subArgs[1]}".\n`);
+      out(output === 'json' ? `${JSON.stringify({ ok: true, key: subArgs[1] })}\n` : `Stored encrypted credential "${sanitizeDisplayText(subArgs[1])}".\n`);
       return 0;
     }
     if (action === 'login') {
       const provider = subArgs[1]?.trim() || 'github-copilot';
       if (provider !== 'github-copilot') {
-        errOut(`Interactive OAuth device flow currently supports "github-copilot" (got "${provider}"). Use \`goodvibes auth set <KEY> --stdin\` for API keys.\n`);
+        errOut(`Interactive OAuth device flow currently supports "github-copilot" (got "${sanitizeDisplayText(provider)}"). Use \`goodvibes auth set <KEY> --stdin\` for API keys.\n`);
         return 2;
       }
       const flow = await client.call<{ deviceCode: string; userCode: string; verificationUri: string; expiresInSec: number }>(
@@ -297,8 +388,8 @@ export async function handleExtendedSubcommand(input: {
       if (output === 'json') {
         printVal(flow);
       } else {
-        out(`Open ${flow.verificationUri} and enter code: ${flow.userCode} (expires in ${flow.expiresInSec}s)\n`);
-        out(`Then run: goodvibes auth poll github-copilot ${flow.deviceCode}\n`);
+        out(`Open ${sanitizeDisplayText(flow.verificationUri)} and enter code: ${sanitizeDisplayText(flow.userCode)} (expires in ${flow.expiresInSec}s)\n`);
+        out(`Then run: goodvibes auth poll github-copilot ${sanitizeDisplayText(flow.deviceCode)}\n`);
       }
       return 0;
     }
@@ -309,13 +400,13 @@ export async function handleExtendedSubcommand(input: {
       });
       if (output === 'json') printVal(poll);
       else out(poll.status === 'authorized'
-        ? `Authenticated GitHub Copilot and stored encrypted token (${poll.storedKey ?? 'GITHUB_COPILOT_TOKEN'}).\n`
-        : `Authorization status: ${poll.status}${poll.error ? ` (${poll.error})` : ''}\n`);
+        ? `Authenticated GitHub Copilot and stored encrypted token (${sanitizeDisplayText(poll.storedKey ?? 'GITHUB_COPILOT_TOKEN')}).\n`
+        : `Authorization status: ${sanitizeDisplayText(poll.status)}${poll.error ? ` (${sanitizeDisplayText(poll.error)})` : ''}\n`);
       return poll.status === 'authorized' ? 0 : 1;
     }
     if (action === 'delete' && subArgs[1]) {
       await client.call('secrets.delete', { key: subArgs[1] });
-      out(output === 'json' ? `${JSON.stringify({ ok: true, deleted: subArgs[1] })}\n` : `Deleted credential "${subArgs[1]}".\n`);
+      out(output === 'json' ? `${JSON.stringify({ ok: true, deleted: subArgs[1] })}\n` : `Deleted credential "${sanitizeDisplayText(subArgs[1])}".\n`);
       return 0;
     }
     const [secs, provs, drvs] = await Promise.all([
@@ -330,10 +421,10 @@ export async function handleExtendedSubcommand(input: {
     };
     if (output === 'json') printVal(report);
     else {
-      out(`Stored Secrets (${secs.secrets.length}): ${secs.secrets.map((s) => s.key).join(', ') || '(none)'}\n`);
-      out(`Configured Providers (${report.configuredProviders.length}): ${report.configuredProviders.join(', ') || '(none)'}\n`);
+      out(`Stored Secrets (${secs.secrets.length}): ${secs.secrets.map((s) => sanitizeDisplayText(s.key)).join(', ') || '(none)'}\n`);
+      out(`Configured Providers (${report.configuredProviders.length}): ${report.configuredProviders.map(sanitizeDisplayText).join(', ') || '(none)'}\n`);
       for (const d of report.drivers) {
-        out(`  driver ${d.id.padEnd(13)} installed=${d.installed} authenticated=${d.authenticated}\n`);
+        out(`  driver ${sanitizeDisplayText(d.id).padEnd(13)} installed=${d.installed} authenticated=${d.authenticated}\n`);
       }
     }
     return 0;
@@ -353,17 +444,17 @@ export async function handleExtendedSubcommand(input: {
 
     if (action === 'inspect' && subArgs[1]) {
       const found = await resolveNodePrefix(subArgs[1]);
-      if (!found) { errOut(`Fleet node not found: ${subArgs[1]}\n`); return 2; }
-      if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${subArgs[1]}": ${found.ambiguous.join(', ')}\n`); return 2; }
+      if (!found) { errOut(`Fleet node not found: ${sanitizeDisplayText(subArgs[1])}\n`); return 2; }
+      if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${sanitizeDisplayText(subArgs[1])}": ${found.ambiguous.map(sanitizeDisplayText).join(', ')}\n`); return 2; }
       printVal(found);
       return 0;
     }
     if (action === 'stop' && subArgs[1]) {
       const found = await resolveNodePrefix(subArgs[1]);
-      if (!found) { errOut(`Fleet node not found: ${subArgs[1]}\n`); return 2; }
-      if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${subArgs[1]}": ${found.ambiguous.join(', ')}\n`); return 2; }
+      if (!found) { errOut(`Fleet node not found: ${sanitizeDisplayText(subArgs[1])}\n`); return 2; }
+      if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${sanitizeDisplayText(subArgs[1])}": ${found.ambiguous.map(sanitizeDisplayText).join(', ')}\n`); return 2; }
       const res = await client.call('fleet.stop', { nodeId: found.id });
-      out(output === 'json' ? `${JSON.stringify(res)}\n` : `Stopped fleet node ${found.id}.\n`);
+      out(output === 'json' ? `${JSON.stringify(res)}\n` : `Stopped fleet node ${sanitizeDisplayText(found.id)}.\n`);
       return 0;
     }
     if (action === 'clean') {
@@ -423,12 +514,12 @@ export async function handleExtendedSubcommand(input: {
           if (output === 'json' || output === 'stream-json') {
             out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'usage_error', error: `Fleet node not found: ${prefix}` })}\n`);
           } else {
-            errOut(`Fleet node not found: ${prefix}\n`);
+            errOut(`Fleet node not found: ${sanitizeDisplayText(prefix)}\n`);
           }
           return 2;
         }
         if ('ambiguous' in found) {
-          errOut(`Ambiguous node prefix "${prefix}": ${found.ambiguous.join(', ')}\n`);
+          errOut(`Ambiguous node prefix "${sanitizeDisplayText(prefix)}": ${found.ambiguous.map(sanitizeDisplayText).join(', ')}\n`);
           return 2;
         }
         resolvedTargetId = found.id;
@@ -436,7 +527,7 @@ export async function handleExtendedSubcommand(input: {
         bufferedEvents.length = 0;
         if (found.status !== 'running' && found.status !== 'waiting') {
           const exitCode = found.status === 'error' ? 1 : 0;
-          out(output === 'json' ? `${JSON.stringify(found)}\n` : `Node ${resolvedTargetId} already settled (${found.status}).\n`);
+          out(output === 'json' ? `${JSON.stringify(found)}\n` : `Node ${sanitizeDisplayText(resolvedTargetId)} already settled (${sanitizeDisplayText(found.status)}).\n`);
           return exitCode;
         }
         const waited = await waitPromise;
@@ -444,11 +535,11 @@ export async function handleExtendedSubcommand(input: {
           if (output === 'json' || output === 'stream-json') {
             out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: waited.code === 124 ? 'timeout' : waited.code === 130 ? 'cancelled' : waited.code === 1 ? 'failed' : 'disconnected', error: waited.msg })}\n`);
           } else if (waited.msg) {
-            errOut(`${waited.msg}\n`);
+            errOut(`${sanitizeDisplayText(waited.msg)}\n`);
           }
           return waited.code;
         }
-        out(output === 'json' ? `${JSON.stringify({ ok: true, nodeId: resolvedTargetId })}\n` : `Node ${resolvedTargetId} completed.\n`);
+        out(output === 'json' ? `${JSON.stringify({ ok: true, nodeId: resolvedTargetId })}\n` : `Node ${sanitizeDisplayText(resolvedTargetId)} completed.\n`);
         return 0;
       } finally {
         if (timer) clearTimeout(timer);
@@ -459,6 +550,9 @@ export async function handleExtendedSubcommand(input: {
       }
     }
     const includeBackground = Boolean(showAll) || subArgs.includes('--all') || subArgs.includes('-a');
+    const fleetTheme = (noColor || accessible)
+      ? resolveTuiTheme('plain', { ...process.env, NO_COLOR: '1' })
+      : undefined;
     const renderFleetOnce = (nodes: readonly FleetNodeRecord[]): void => {
       const sorted = [...nodes].sort((a, b) => {
         if (sortBy === 'label') return a.label.localeCompare(b.label);
@@ -468,18 +562,23 @@ export async function handleExtendedSubcommand(input: {
       });
       if (output === 'json') { printVal({ nodes: sorted }); return; }
       if (quiet) {
-        for (const n of sorted) out(`${n.id}\n`);
+        for (const n of sorted) out(`${sanitizeDisplayText(n.id)}\n`);
         return;
       }
       if (wide || flat) {
         for (const n of sorted) {
           const prefix = !flat && n.parentId ? '  └─ ' : '';
-          out(`${prefix}${n.id.padEnd(20)} ${n.status.padEnd(10)} ${(n.driverId ?? n.kind).padEnd(14)} ${n.label}${wide && n.sessionId ? ` [session:${n.sessionId}]` : ''}\n`);
+          const safeId = sanitizeDisplayText(n.id);
+          const safeStatus = sanitizeDisplayText(n.status);
+          const safeDriverOrKind = sanitizeDisplayText(n.driverId ?? n.kind);
+          const safeLabel = sanitizeDisplayText(n.label);
+          const safeSessionId = n.sessionId ? sanitizeDisplayText(n.sessionId) : '';
+          out(`${prefix}${safeId.padEnd(20)} ${safeStatus.padEnd(10)} ${safeDriverOrKind.padEnd(14)} ${safeLabel}${wide && safeSessionId ? ` [session:${safeSessionId}]` : ''}\n`);
         }
         if (sorted.length === 0) out('(no active fleet nodes)\n');
         return;
       }
-      out(renderAgentCockpitPane(true, sorted));
+      out(renderAgentCockpitPane(true, sorted, { theme: fleetTheme }));
     };
 
     const res = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
@@ -504,7 +603,7 @@ export async function handleExtendedSubcommand(input: {
             void client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground })
               .then((next) => {
                 if (!done) {
-                  if (output === 'text' && isTty) out('\x1b[2J\x1b[H');
+                  if (output === 'text' && isTty && !accessible && process.env['TERM'] !== 'dumb') out('\x1b[2J\x1b[H');
                   renderFleetOnce(next.nodes);
                 }
               })

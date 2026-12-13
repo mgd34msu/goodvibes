@@ -11,7 +11,7 @@ export function WakeChip(props: {
   return (
     <button
       type="button"
-      className={`gv-pill ${active ? 'active' : ''}`}
+      className={`gv-pill gv-wake-chip ${active ? 'active' : ''}`}
       style={{ cursor: 'pointer' }}
       title={`Wake word ("${phrase}"): ${state}`}
       onClick={onToggle}

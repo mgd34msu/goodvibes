@@ -2,6 +2,7 @@
   display: grid;
   grid-template-columns: 264px 1fr auto;
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 
@@ -103,18 +104,19 @@
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
   min-width: 0;
 }
 
 .gv-topbar {
-  height: 52px;
+  min-height: 52px;
   flex-shrink: 0;
   border-bottom: 1px solid var(--border);
   background: var(--bg-surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 14px;
+  padding: env(safe-area-inset-top, 0px) 14px 0;
   gap: 10px;
 }
 

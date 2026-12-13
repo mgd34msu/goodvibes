@@ -519,6 +519,14 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
         standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('Done', 3)] },
       })).toBe(1);
       expect(JSON.parse(waveExceedOut).stopReason).toBe('max_turns');
+      // Synchronous stub completed on the daemon before turn.cancel could confirm cancellation,
+      // so the intake record is preserved for recovery; clear it before subsequent runs in `dir`.
+      expect(await runCli({
+        argv: ['run', '--intake-cancel', '--standalone', '--output=json'],
+        cwd: dir,
+        stdout: () => {},
+        standaloneDaemonOptions: { dataDir: dir },
+      })).toBe(0);
 
       // Remote pair prints ASCII QR
       let pairOut = '';

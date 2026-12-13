@@ -25,7 +25,15 @@ export function createModelCatalog(input: JudgmentConfig): ModelCatalog {
         }
         const deadline = AbortSignal.timeout(config.timeoutMs || DEFAULT_ATTEMPT_TIMEOUT_MS);
         const signal = config.signal ? AbortSignal.any([deadline, config.signal]) : deadline;
-        const result = await requestWithoutDeadline(config, 'GET', '/v1/models', signal);
+        const rawCleanBase = config.endpoint.baseURL.replace(/\/+$/, '');
+        const cleanBase = rawCleanBase.endsWith('/chat/completions')
+          ? rawCleanBase.slice(0, -'/chat/completions'.length).replace(/\/+$/, '')
+          : rawCleanBase;
+        const modelsPath = cleanBase.endsWith('/v1') ? '/models' : '/v1/models';
+        const catalogConfig = cleanBase === rawCleanBase
+          ? config
+          : { ...config, endpoint: { ...config.endpoint, baseURL: cleanBase } };
+        const result = await requestWithoutDeadline(catalogConfig, 'GET', modelsPath, signal);
         if (result && typeof result === 'object' && 'data' in result && Array.isArray(result.data)) {
           return result.data.map((entry: unknown) => {
             if (!entry || typeof entry !== 'object' || !('id' in entry) || typeof entry.id !== 'string') {

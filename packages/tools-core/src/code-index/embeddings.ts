@@ -1,4 +1,10 @@
-import { assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
+import {
+  pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  readBoundedTextStream,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
 import { CODE_VECTOR_DIMS, normalizeVector } from './sqlite-vec-loader.ts';
 
 /**
@@ -89,6 +95,7 @@ export interface HttpEmbeddingProviderConfig {
   readonly apiKey?: string | undefined;
   readonly dimensions?: number | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
 
 function projectToDimensions(vec: readonly number[], dims: number): number[] {
@@ -123,7 +130,16 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
             ? `${cleanBase}/v1beta/models/${encodeURIComponent(cfg.model)}:batchEmbedContents`
             : `${cleanBase}/embeddings`;
 
-      await assertSafeServiceBaseUrlResolved(endpoint, 'embedding provider URL');
+      const useRealTransport = fetcher === fetch;
+      const dest = await resolveSafeServiceDestination(
+        endpoint,
+        'embedding provider URL',
+        cfg.dnsLookupFn
+          ? { dnsLookupFn: cfg.dnsLookupFn }
+          : !useRealTransport
+            ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
+            : undefined,
+      );
 
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (cfg.apiKey) {
@@ -161,17 +177,27 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
         let retryable = false;
         let retryAfterMs = 0;
         try {
-          const res = await fetcher(endpoint, { method: 'POST', headers, body, signal: ac.signal, redirect: 'error' });
+          const res = useRealTransport
+            ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal: ac.signal })
+            : await fetcher(dest.url.toString(), { method: 'POST', headers, body, signal: ac.signal, redirect: 'error' });
+          if (res.status >= 300 && res.status < 400) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error(`Embedding HTTP ${res.status}: refused redirect`);
+          }
           if ((res.status === 429 || res.status >= 500) && attempt + 1 < RATE_LIMIT_ATTEMPTS) {
+            await res.body?.cancel().catch(() => {});
             retryable = true;
             const ra = Number(res.headers.get('retry-after'));
             retryAfterMs = Number.isFinite(ra) && ra > 0 ? Math.min(5_000, ra * 1_000) : Math.min(2_000, 100 * 2 ** attempt);
             lastErr = new Error(`Embedding provider transient HTTP ${res.status}`);
           } else if (!res.ok) {
-            const errText = await res.text().catch(() => '');
-            throw new Error(`Embedding HTTP ${res.status}: ${errText.slice(0, 240)}`);
+            const errBody = await readBoundedTextStream(res, 4096).catch(async () => {
+              await res.body?.cancel().catch(() => {});
+              return { text: '', truncated: false };
+            });
+            throw new Error(`Embedding HTTP ${res.status}: ${errBody.text.slice(0, 240)}`);
           } else {
-            const json = (await res.json()) as Record<string, unknown>;
+            const json = (await readBoundedJsonStrict(res, 16 * 1024 * 1024, 'Embedding response')) as Record<string, unknown>;
             let rawVectors: number[][] = [];
             if (cfg.id === 'ollama' && Array.isArray(json['embeddings'])) {
               rawVectors = json['embeddings'] as number[][];

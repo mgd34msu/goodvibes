@@ -35,6 +35,7 @@ export {
 } from './parser.ts';
 export {
   expandParallelInputGroups,
+  getWrapperValueFlags,
   matchParallelOption,
   MAX_PARALLEL_COMBINATIONS,
   MAX_SCRIPT_BYTES,

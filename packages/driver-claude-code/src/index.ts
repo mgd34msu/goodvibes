@@ -6,8 +6,10 @@ import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildClaudeHarnessEnv,
+  buildConciseHarnessAppendPrompt,
   createStderrRingBuffer,
   drainStream,
+  extractHarnessApprovalTargets,
   formatHandoffPrefix,
   isRateLimitOrQuotaError,
   NdjsonLineBuffer,
@@ -22,6 +24,7 @@ import {
   type DriverSessionOptions,
   type DriverTurnCallbacks,
   type DriverTurnResult,
+  type DriverTurnUsage,
   type DriverUsageLimits,
   type DriverUsageWindow,
 } from '@goodvibes/driver-core';
@@ -34,8 +37,11 @@ import {
   type ClaudeCommandRunner,
 } from './auth.ts';
 import {
+  normalizeClaudeRateLimitLabel,
+  normalizeClaudeResetsAt,
   normalizeClaudeUsageLimits,
   probeClaudeCapabilities,
+  toClaudeFractionPct,
 } from './capabilities.ts';
 
 export {
@@ -58,6 +64,7 @@ export {
 } from './capabilities.ts';
 
 export interface ClaudeSubprocessLike {
+  readonly pid?: number | undefined;
   readonly stdin: { write(data: string | Uint8Array): unknown; flush?: () => unknown; end?: () => unknown };
   readonly stdout: ReadableStream<Uint8Array>;
   readonly stderr?: ReadableStream<Uint8Array> | undefined;
@@ -77,6 +84,7 @@ export interface ClaudeCodeDriverOptions {
   readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
   readonly spawnImpl?: ClaudeSpawnFn | undefined;
   readonly authRunImpl?: ClaudeCommandRunner | undefined;
+  readonly onAuthChanged?: ((profileId?: string) => void) | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
 }
 
@@ -90,6 +98,47 @@ function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
+function getEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  key: string,
+): string | undefined {
+  if (!env) return undefined;
+  const direct = Object.hasOwn(env, key) ? env[key] : undefined;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const target = key.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === target && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Strip `anthropic/` or `anthropic:` prefix from a Claude model ID and reject leading `'-'`
+ * flag-injection strings before passing to `--model` or `set_model`.
+ */
+export function normalizeClaudeModelId(raw: string): string | undefined {
+  const cleaned = raw.trim().replace(/^anthropic[/:]/i, '').trim();
+  if (!cleaned) return undefined;
+  if (cleaned.startsWith('-')) {
+    throw new Error(`Invalid Claude model ID "${raw}": model ID must not start with "-"`);
+  }
+  return cleaned;
+}
+
+/**
+ * Trim a Claude `--resume` session ID and reject leading `'-'` flag-injection strings.
+ */
+export function normalizeClaudeResumeSessionId(raw: string): string | undefined {
+  const cleaned = raw.trim();
+  if (!cleaned) return undefined;
+  if (cleaned.startsWith('-')) {
+    throw new Error(`Invalid Claude resumeSessionId "${raw}": session ID must not start with "-"`);
+  }
+  return cleaned;
+}
+
 export function buildClaudeCodeArgs(opts: {
   readonly model?: string | undefined;
   readonly resumeSessionId?: string | undefined;
@@ -97,28 +146,39 @@ export function buildClaudeCodeArgs(opts: {
   readonly reasoningEffort?: string | undefined;
   readonly maxTurns?: number | undefined;
   readonly mcpConfigPath?: string | undefined;
+  readonly appendSystemPrompt?: string | undefined;
 }): string[] {
   const args = [
+    '--print',
     '--input-format', 'stream-json',
     '--output-format', 'stream-json',
     '--verbose',
     '--include-partial-messages',
     '--permission-prompt-tool', 'stdio',
+    '--strict-mcp-config',
     '--settings', DISABLE_ATTRIBUTION_SETTINGS,
   ];
-  if (opts.model) args.push('--model', opts.model.replace(/^anthropic\//i, ''));
-  if (opts.resumeSessionId) args.push('--resume', opts.resumeSessionId);
+  if (opts.model) {
+    const normalizedModel = normalizeClaudeModelId(opts.model);
+    if (normalizedModel) args.push('--model', normalizedModel);
+  }
+  if (opts.resumeSessionId) {
+    const normalizedResume = normalizeClaudeResumeSessionId(opts.resumeSessionId);
+    if (normalizedResume) args.push('--resume', normalizedResume);
+  }
   // NEVER pass bypassPermissions — GoodVibes always enforces policy via stdio permission bridging
   if (opts.permissionMode) args.push('--permission-mode', opts.permissionMode);
   if (opts.reasoningEffort && opts.reasoningEffort !== 'none') {
-    const effort = opts.reasoningEffort === 'max' ? 'high' : opts.reasoningEffort;
-    args.push('--effort', effort);
+    args.push('--effort', opts.reasoningEffort);
   }
   if (typeof opts.maxTurns === 'number' && Number.isFinite(opts.maxTurns) && opts.maxTurns > 0) {
     args.push('--max-turns', String(Math.floor(opts.maxTurns)));
   }
   if (opts.mcpConfigPath) {
     args.push('--mcp-config', opts.mcpConfigPath);
+  }
+  if (opts.appendSystemPrompt?.trim()) {
+    args.push('--append-system-prompt', opts.appendSystemPrompt.trim());
   }
   return args;
 }
@@ -169,17 +229,25 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       env: options.env,
       runImpl: options.authRunImpl,
       spawnImpl: options.spawnImpl,
+      onChanged: (profileId) => {
+        const key = profileId?.trim() || 'default';
+        this.lastRateLimitWindowsByProfile.delete(key);
+        this.options.onAuthChanged?.(profileId);
+      },
     });
   }
 
-  private configDirForProfile(profileId?: string): string | undefined {
-    return this.options.configDir ?? resolveClaudeProfileDir(this.options.stateDir, profileId);
+  private configDirForProfile(
+    profileId?: string,
+    options?: { readonly create?: boolean | undefined },
+  ): string | undefined {
+    return this.options.configDir ?? resolveClaudeProfileDir(this.options.stateDir, profileId, options);
   }
 
   async authStatus(opts?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus> {
     return checkClaudeAuthStatus({
       binaryPath: this.options.binaryPath,
-      claudeConfigDir: this.configDirForProfile(opts?.profileId),
+      claudeConfigDir: this.configDirForProfile(opts?.profileId, { create: false }),
       env: this.options.env,
       runImpl: this.options.authRunImpl,
     });
@@ -215,7 +283,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     this.lastRateLimitWindowsByProfile.delete(profileKey);
     return logoutClaudeAuth({
       binaryPath: this.options.binaryPath,
-      claudeConfigDir: this.configDirForProfile(opts?.profileId),
+      claudeConfigDir: this.configDirForProfile(opts?.profileId, { create: false }),
       env: this.options.env,
       runImpl: this.options.authRunImpl,
     });
@@ -235,11 +303,12 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       } else if (this.options.spawnImpl) {
         authenticated = true;
       } else {
-        const home = homedir();
+        const home = getEnvCaseInsensitive(this.options.env, 'HOME') || getEnvCaseInsensitive(this.options.env, 'USERPROFILE') || homedir();
+        const hasExplicitConfigDir = Boolean(this.options.configDir?.trim());
         const cfgDir = this.options.configDir ?? (home ? join(home, '.claude') : '');
         authenticated = Boolean(
           (cfgDir && (existsSync(join(cfgDir, '.credentials.json')) || existsSync(join(cfgDir, 'settings.json'))))
-          || (home && existsSync(join(home, '.claude.json'))),
+          || (!hasExplicitConfigDir && home && existsSync(join(home, '.claude.json'))),
         );
       }
     }
@@ -255,13 +324,23 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
   }
 
   async probeModels(opts?: { readonly profileId?: string | undefined }): Promise<readonly DriverModelInfo[]> {
-    const caps = await probeClaudeCapabilities({
-      binaryPath: this.options.binaryPath,
-      claudeConfigDir: this.configDirForProfile(opts?.profileId),
-      env: this.options.env,
-      spawnImpl: this.options.spawnImpl,
-    });
-    if (caps.models.length > 0) return caps.models;
+    const found = this.options.spawnImpl
+      ? (this.options.binaryPath ?? 'claude')
+      : resolveHarnessBinary(this.options.binaryPath ?? 'claude', { env: this.options.env });
+    if (found) {
+      try {
+        const caps = await probeClaudeCapabilities({
+          binaryPath: found,
+          claudeConfigDir: this.configDirForProfile(opts?.profileId, { create: false }),
+          sandboxPolicy: this.options.sandboxPolicy,
+          env: this.options.env,
+          spawnImpl: this.options.spawnImpl,
+        });
+        if (caps.models.length > 0) return caps.models;
+      } catch {
+        // Fall through to static fallback catalog when binary crashes or probe fails
+      }
+    }
     return [
       { id: 'anthropic/claude-opus-4-1', displayName: 'Claude Opus 4.1', providerId: 'anthropic' },
       { id: 'anthropic/claude-sonnet-4', displayName: 'Claude Sonnet 4', providerId: 'anthropic' },
@@ -270,6 +349,23 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
 
   async probeUsage(opts?: { readonly profileId?: string | undefined }): Promise<DriverUsageLimits> {
     const profileKey = opts?.profileId?.trim() || 'default';
+    const found = this.options.spawnImpl
+      ? (this.options.binaryPath ?? 'claude')
+      : resolveHarnessBinary(this.options.binaryPath ?? 'claude', { env: this.options.env });
+    if (found) {
+      try {
+        const caps = await probeClaudeCapabilities({
+          binaryPath: found,
+          claudeConfigDir: this.configDirForProfile(opts?.profileId, { create: false }),
+          sandboxPolicy: this.options.sandboxPolicy,
+          env: this.options.env,
+          spawnImpl: this.options.spawnImpl,
+        });
+        if (caps.usage.available) return caps.usage;
+      } catch {
+        // Fall through to cached partial windows if available
+      }
+    }
     const cachedWindows = this.lastRateLimitWindowsByProfile.get(profileKey) ?? [];
     if (cachedWindows.length > 0) {
       return {
@@ -280,43 +376,27 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         windows: [...cachedWindows],
       };
     }
-    const found = this.options.spawnImpl
-      ? (this.options.binaryPath ?? 'claude')
-      : resolveHarnessBinary(this.options.binaryPath ?? 'claude', { env: this.options.env });
-    if (!found) {
-      return {
-        driverId: 'claude-code',
-        available: false,
-        summary: 'Claude Code CLI is not installed',
-        windows: [],
-      };
-    }
-    try {
-      const caps = await probeClaudeCapabilities({
-        binaryPath: found,
-        claudeConfigDir: this.configDirForProfile(opts?.profileId),
-        env: this.options.env,
-        spawnImpl: this.options.spawnImpl,
-      });
-      if (caps.usage.available) return caps.usage;
-    } catch {
-      // Fall back to empty summary
-    }
     return {
       driverId: 'claude-code',
       available: false,
-      summary: 'Quota updates stream automatically during Claude Code turns',
+      summary: found
+        ? 'Quota updates stream automatically during Claude Code turns'
+        : 'Claude Code CLI is not installed',
       windows: [],
     };
   }
 
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
     assertDriverModelCompatible('claude-code', sessionOpts.model);
+    if (sessionOpts.model) normalizeClaudeModelId(sessionOpts.model);
+    const initialResumeId = sessionOpts.resumeSessionId
+      ? normalizeClaudeResumeSessionId(sessionOpts.resumeSessionId)
+      : undefined;
     const bin = this.options.binaryPath ?? resolveHarnessBinary('claude', { env: this.options.env }) ?? 'claude';
     const effectiveConfigDir = sessionOpts.claudeConfigDir ?? this.configDirForProfile(sessionOpts.profileId);
     const env = buildClaudeCodeEnv(this.options.env ?? process.env, effectiveConfigDir);
     let activeModel = sessionOpts.model;
-    let claudeSessionId: string | undefined = sessionOpts.resumeSessionId;
+    let claudeSessionId: string | undefined = initialResumeId;
     let proc: ClaudeSubprocessLike | null = null;
     let mcpConfigFile: string | null = null;
     let closed = false;
@@ -330,11 +410,15 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
 
     interface ActiveTurn {
       callbacks: DriverTurnCallbacks;
+      signal: AbortSignal;
       output: string;
       outputTruncated: boolean;
+      sawStreamDelta: boolean;
       inputTokens: number;
       outputTokens: number;
+      cacheReadTokens?: number | undefined;
       costUsd?: number | undefined;
+      lastAssistantError?: string | undefined;
       seenToolCallIds: Set<string>;
       resolve: (res: DriverTurnResult) => void;
       reject: (err: Error) => void;
@@ -343,6 +427,9 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     const profileKey = sessionOpts.profileId?.trim() || 'default';
 
     let activeTurn: ActiveTurn | null = null;
+    let pendingAbortedResults = 0;
+    const sessionAbort = new AbortController();
+    let stopPromise: Promise<void> | null = null;
     const stderrRing = createStderrRingBuffer();
     let handoffPrefix = formatHandoffPrefix(sessionOpts);
 
@@ -351,12 +438,15 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       cleanupMcpConfig();
       let mcpConfigPath: string | undefined;
       if (sessionOpts.mcpServers && sessionOpts.mcpServers.length > 0) {
-        const servers: Record<string, unknown> = {};
+        const forbiddenMcpKeys = new Set(['__proto__', 'constructor', 'prototype']);
+        const servers = Object.create(null) as Record<string, unknown>;
         for (const s of sessionOpts.mcpServers) {
+          const id = s.id.trim();
+          if (!id || forbiddenMcpKeys.has(id)) continue;
           if (s.command && s.command.length > 0) {
-            servers[s.id] = { command: s.command[0], args: s.command.slice(1), ...(s.env ? { env: s.env } : {}) };
+            servers[id] = { command: s.command[0], args: s.command.slice(1), ...(s.env ? { env: s.env } : {}) };
           } else if (s.url) {
-            servers[s.id] = { type: 'http', url: s.url, ...(s.headers ? { headers: s.headers } : {}) };
+            servers[id] = { type: 'http', url: s.url, ...(s.headers ? { headers: s.headers } : {}) };
           }
         }
         if (Object.keys(servers).length > 0) {
@@ -365,6 +455,10 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           mcpConfigFile = mcpConfigPath;
         }
       }
+      const appendSystemPrompt = buildConciseHarnessAppendPrompt({
+        cwd: sessionOpts.cwd,
+        mcpServerIds: sessionOpts.mcpServers?.map((s) => s.id),
+      });
       const args = buildClaudeCodeArgs({
         model: activeModel,
         permissionMode: sessionOpts.permissionMode === 'plan' ? 'plan' : 'default',
@@ -372,13 +466,14 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         reasoningEffort: sessionOpts.reasoningEffort,
         maxTurns: sessionOpts.maxTurns,
         mcpConfigPath,
+        appendSystemPrompt,
       });
       let child: ClaudeSubprocessLike;
       try {
         if (this.options.spawnImpl) {
           child = this.options.spawnImpl([bin, ...args], { cwd: sessionOpts.cwd, env });
         } else {
-          const binds = resolveHarnessSandboxBinds('claude-code', { claudeConfigDir: effectiveConfigDir });
+          const binds = resolveHarnessSandboxBinds('claude-code', { claudeConfigDir: effectiveConfigDir, env });
           const handle = spawnContainedProcess([bin, ...args], {
             cwd: sessionOpts.cwd,
             env,
@@ -389,9 +484,11 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             extraRwBinds: binds.extraRwBinds,
           });
           if (!handle.stdin || !handle.stdout) {
+            try { handle.kill(); } catch { /* ignore */ }
             throw new Error('Claude Code CLI failed to open stdio pipes');
           }
           child = {
+            pid: handle.pid,
             stdin: handle.stdin,
             stdout: handle.stdout,
             stderr: handle.stderr,
@@ -409,9 +506,21 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       return child;
     };
 
-    const writeJson = (child: ClaudeSubprocessLike, obj: Record<string, unknown>): void => {
-      if (closed) return;
-      child.stdin.write(`${JSON.stringify(obj)}\n`);
+    const writeJson = (
+      child: ClaudeSubprocessLike,
+      obj: Record<string, unknown>,
+    ): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
+      if (closed) {
+        return { ok: false, error: new Error(`Claude Code session "${sessionOpts.sessionId}" is closed`) };
+      }
+      try {
+        child.stdin.write(`${JSON.stringify(obj)}\n`);
+        return { ok: true };
+      } catch (err) {
+        const writeErr = err instanceof Error ? err : new Error(String(err));
+        stderrRing.append(`stdin write failed: ${writeErr.message}`);
+        return { ok: false, error: writeErr };
+      }
     };
 
     const appendOutput = (turn: ActiveTurn, delta: string): void => {
@@ -425,26 +534,32 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     };
 
     const handleLine = async (child: ClaudeSubprocessLike, raw: string): Promise<void> => {
-      let msg: Record<string, unknown>;
+      let parsed: unknown;
       try {
-        msg = JSON.parse(raw) as Record<string, unknown>;
+        parsed = JSON.parse(raw);
       } catch {
         return;
       }
+      const msg = asRecord(parsed);
+      if (!msg) return;
       if (typeof msg['session_id'] === 'string') {
-        claudeSessionId = msg['session_id'];
+        const trimmedSid = msg['session_id'].trim();
+        if (trimmedSid && !trimmedSid.startsWith('-')) {
+          claudeSessionId = trimmedSid;
+        }
       }
       const type = String(msg['type'] ?? '');
 
       if (type === 'rate_limit_event') {
         const info = asRecord(msg['rate_limit_info']);
         if (info) {
-          const pct = typeof info['utilization'] === 'number' ? Math.round(info['utilization'] * 100) : 0;
-          const label = String(info['rateLimitType'] ?? 'session');
-          const resetsAt = typeof info['resetsAt'] === 'string' ? info['resetsAt'] : undefined;
+          const pct = toClaudeFractionPct(info['utilization_precise'] ?? info['utilization']);
+          if (pct === null) return;
+          const label = normalizeClaudeRateLimitLabel(info['rateLimitType']);
+          const resetsAt = normalizeClaudeResetsAt(info['resetsAt'] ?? info['resets_at']);
           const windows = this.lastRateLimitWindowsByProfile.get(profileKey) ?? [];
           const idx = windows.findIndex((w) => w.label === label);
-          const entry: DriverUsageWindow = { label, usedPct: pct, resetsAt };
+          const entry: DriverUsageWindow = { label, usedPct: pct, ...(resetsAt ? { resetsAt } : {}) };
           if (idx >= 0) windows[idx] = entry;
           else windows.push(entry);
           this.lastRateLimitWindowsByProfile.set(profileKey, windows);
@@ -464,57 +579,34 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           const rawInputUnknown = req['input'];
           const parsedInput = asRecord(rawInputUnknown);
           const toolInput = parsedInput ?? {};
-          let unverifiableReason = rawInputUnknown !== undefined && !parsedInput
-            ? 'Claude can_use_tool input is not a plain object'
-            : undefined;
-          let cmd: string | undefined;
-          let sawAnyCmdField = false;
-          const inspectClaudeCmds = (obj: Record<string, unknown> | undefined): void => {
-            if (!obj) return;
-            for (const key of ['command', 'cmd', 'script'] as const) {
-              if (key in obj && obj[key] !== undefined) {
-                sawAnyCmdField = true;
-                const val = obj[key];
-                if (typeof val === 'string' && val.trim()) {
-                  cmd = cmd ?? val.trim();
-                } else if (
-                  (key === 'command' || key === 'cmd')
-                  && Array.isArray(val)
-                  && val.length > 0
-                  && val.every((el) => typeof el === 'string' && el.trim().length > 0)
-                ) {
-                  cmd = cmd ?? (val as string[]).join(' ');
-                } else {
-                  unverifiableReason = unverifiableReason ?? `Claude can_use_tool "${key}" payload is empty or malformed`;
-                }
-              }
-            }
-            if ('commands' in obj && obj['commands'] !== undefined) {
-              sawAnyCmdField = true;
-              const arr = obj['commands'];
-              if (Array.isArray(arr) && arr.length > 0 && arr.every((el) => typeof el === 'string' && el.trim().length > 0)) {
-                cmd = cmd ?? (arr as string[]).join(' && ');
-              } else {
-                unverifiableReason = unverifiableReason ?? 'Claude can_use_tool "commands" payload is empty or malformed';
-              }
-            }
-          };
-          inspectClaudeCmds(toolInput);
-          inspectClaudeCmds(asRecord(toolInput['metadata']) ?? undefined);
-          const targetPaths = extractTargetPathsFromToolInput(toolInput);
           const lowerTool = toolName.toLowerCase();
-          const isReadOnly = /^(?:read|glob|grep|ls|find|websearch)$/.test(lowerTool);
-          const riskClass: 'exec' | 'read' | 'write' =
-            lowerTool.includes('bash') || lowerTool.includes('shell') || lowerTool === 'exec' || sawAnyCmdField
+          const isReadOnly = /^(?:read|glob|grep|ls|find)$/.test(lowerTool);
+          const isNetwork = lowerTool === 'websearch' || lowerTool === 'webfetch';
+          const baseRiskClass: 'exec' | 'read' | 'write' | 'network' =
+            lowerTool.includes('bash') || lowerTool.includes('shell') || lowerTool === 'exec'
               ? 'exec'
-              : isReadOnly
-                ? 'read'
-                : 'write';
+              : isNetwork
+                ? 'network'
+                : isReadOnly
+                  ? 'read'
+                  : 'write';
+          const extracted = extractHarnessApprovalTargets({
+            toolName,
+            riskClass: baseRiskClass,
+            rawInput: toolInput,
+          });
+          let unverifiableReason = extracted.unverifiableReason;
+          if (rawInputUnknown !== undefined && !parsedInput) {
+            unverifiableReason = 'Claude can_use_tool input is not a plain object';
+          }
+          const targetPaths = [...new Set([...extracted.targetPaths, ...extractTargetPathsFromToolInput(toolInput)])];
+          const cmd = extracted.primaryCommand;
+          const riskClass: 'exec' | 'read' | 'write' | 'network' = extracted.commands.length > 0 ? 'exec' : baseRiskClass;
           const approvalReq = {
             callId: requestId,
             toolName,
             riskClass,
-            kind: (riskClass === 'exec' ? 'command' : targetPaths.length > 0 ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
+            kind: (riskClass === 'exec' ? 'command' : (riskClass === 'write' && targetPaths.length > 0) ? 'file-change' : 'tool') as 'command' | 'file-change' | 'tool',
             summary: cmd
               ? `Claude ${toolName}: ${redactLocalText(cmd).slice(0, 80)}`
               : `Claude ${toolName}${targetPaths[0] ? ` ${targetPaths[0]}` : ''}`,
@@ -523,27 +615,69 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             rawInput: toolInput,
             ...(unverifiableReason ? { unverifiableReason } : {}),
           };
-          let approved = false;
-          if (activeTurn) {
-            try {
-              approved = activeTurn.callbacks.onApprovalDetailed
-                ? (await activeTurn.callbacks.onApprovalDetailed(approvalReq)).approved
-                : await activeTurn.callbacks.onApproval(approvalReq);
-            } catch {
+          const turnRef = pendingAbortedResults > 0 ? null : activeTurn;
+          const approvalSignal = turnRef
+            ? AbortSignal.any([turnRef.signal, sessionAbort.signal])
+            : sessionAbort.signal;
+          const approvalWithSignal = { ...approvalReq, signal: approvalSignal };
+          // Dispatch approval asynchronously so `readLoop` NEVER stalls waiting on a human modal!
+          void (async () => {
+            let approved = false;
+            let denyReason: string | undefined;
+            let denyAdditionalContext: string | undefined;
+            let effectiveToolInput: Record<string, unknown> = toolInput;
+            if (turnRef && pendingAbortedResults === 0 && !approvalSignal.aborted && !closed) {
+              try {
+                if (turnRef.callbacks.onApprovalDetailed) {
+                  const outcome = await turnRef.callbacks.onApprovalDetailed(approvalWithSignal, approvalSignal);
+                  approved = outcome.approved;
+                  if (approved && outcome.updatedInput) {
+                    effectiveToolInput = outcome.updatedInput;
+                  } else if (!approved) {
+                    if (typeof outcome.reason === 'string' && outcome.reason.trim()) {
+                      denyReason = redactLocalText(outcome.reason.trim());
+                    }
+                    if (typeof outcome.additionalContext === 'string' && outcome.additionalContext.trim()) {
+                      denyAdditionalContext = redactLocalText(outcome.additionalContext.trim());
+                    }
+                  }
+                } else {
+                  approved = await turnRef.callbacks.onApproval(approvalWithSignal, approvalSignal);
+                }
+              } catch {
+                approved = false;
+              }
+            }
+            // Fence post-await allow against turn abort, stale aborted results, turn replacement, or session close
+            if (closed || pendingAbortedResults > 0 || !turnRef || activeTurn !== turnRef || approvalSignal.aborted) {
               approved = false;
             }
-          }
-          writeJson(child, {
-            type: 'control_response',
-            response: {
-              subtype: 'success',
-              request_id: requestId,
-              response: approved
-                ? { behavior: 'allow', updatedInput: toolInput }
-                : { behavior: 'deny', message: 'Denied by GoodVibes policy or operator' },
-            },
-          });
+            const denyParts: string[] = [];
+            if (denyReason) denyParts.push(denyReason);
+            if (denyAdditionalContext && denyAdditionalContext !== denyReason) denyParts.push(denyAdditionalContext);
+            const denyMessage = denyParts.length > 0
+              ? denyParts.join(' — ')
+              : 'Denied by GoodVibes policy or operator';
+            writeJson(child, {
+              type: 'control_response',
+              response: {
+                subtype: 'success',
+                request_id: requestId,
+                response: approved
+                  ? { behavior: 'allow', updatedInput: effectiveToolInput }
+                  : { behavior: 'deny', message: denyMessage },
+              },
+            });
+          })();
         }
+        return;
+      }
+
+      if (pendingAbortedResults > 0) {
+        if (type === 'result') {
+          pendingAbortedResults -= 1;
+        }
+        // Discard all stale stream_event/assistant/user/result frames belonging to an aborted prior turn
         return;
       }
 
@@ -572,12 +706,14 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         }
         const delta = asRecord(ev?.['delta']);
         if (delta?.['type'] === 'text_delta' && typeof delta['text'] === 'string') {
+          activeTurn.sawStreamDelta = true;
           appendOutput(activeTurn, delta['text']);
           activeTurn.callbacks.onDelta(delta['text']);
         } else if (delta?.['type'] === 'thinking_delta' && typeof delta['thinking'] === 'string') {
           activeTurn.callbacks.onThinkingDelta?.(delta['thinking']);
         }
       } else if (type === 'user') {
+        activeTurn.sawStreamDelta = false;
         const message = asRecord(msg['message']);
         const blocks = Array.isArray(message?.['content']) ? message['content'] : [];
         for (const block of blocks) {
@@ -608,7 +744,13 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         }
       } else if (type === 'assistant') {
         const message = asRecord(msg['message']);
+        activeTurn.lastAssistantError = typeof msg['error'] === 'string'
+          ? msg['error']
+          : typeof message?.['error'] === 'string'
+            ? message['error']
+            : undefined;
         const blocks = Array.isArray(message?.['content']) ? message['content'] : [];
+        let collectedText = '';
         for (const block of blocks) {
           const b = asRecord(block);
           if (b?.['type'] === 'tool_use') {
@@ -624,44 +766,62 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
                 startedAt: Date.now(),
               });
             }
-          } else if (b?.['type'] === 'text' && typeof b['text'] === 'string' && activeTurn.output.length === 0) {
-            appendOutput(activeTurn, b['text']);
-            activeTurn.callbacks.onDelta(b['text']);
+          } else if (b?.['type'] === 'text' && typeof b['text'] === 'string') {
+            collectedText += b['text'];
           }
+        }
+        if (collectedText.length > 0) {
+          if (!activeTurn.sawStreamDelta) {
+            appendOutput(activeTurn, collectedText);
+            activeTurn.callbacks.onDelta(collectedText);
+          }
+          activeTurn.sawStreamDelta = false;
         }
       } else if (type === 'result') {
         const usage = asRecord(msg['usage']);
         if (usage) {
           activeTurn.inputTokens = typeof usage['input_tokens'] === 'number' ? usage['input_tokens'] : activeTurn.inputTokens;
           activeTurn.outputTokens = typeof usage['output_tokens'] === 'number' ? usage['output_tokens'] : activeTurn.outputTokens;
+          if (typeof usage['cache_read_input_tokens'] === 'number') {
+            activeTurn.cacheReadTokens = usage['cache_read_input_tokens'];
+          }
         }
         if (typeof msg['total_cost_usd'] === 'number') {
           activeTurn.costUsd = msg['total_cost_usd'];
         }
-        if (typeof msg['result'] === 'string' && activeTurn.output.length === 0) {
-          appendOutput(activeTurn, msg['result']);
-          activeTurn.callbacks.onDelta(msg['result']);
-        }
         const turn = activeTurn;
         activeTurn = null;
-        if (msg['is_error'] === true) {
-          const errors = Array.isArray(msg['errors']) ? msg['errors'].join('; ') : String(msg['result'] ?? 'Claude turn error');
-          const prefix = isRateLimitOrQuotaError(errors) ? 'Claude rate/quota limit reached: ' : '';
+        const isTypedRateLimit = msg['api_error_status'] === 429
+          || msg['error'] === 'rate_limit'
+          || turn.lastAssistantError === 'rate_limit';
+        if (msg['is_error'] === true || isTypedRateLimit) {
+          const errors = Array.isArray(msg['errors']) && msg['errors'].length > 0
+            ? msg['errors'].join('; ')
+            : typeof msg['result'] === 'string' && msg['result'].trim()
+              ? msg['result']
+              : isTypedRateLimit
+                ? 'rate_limit'
+                : 'Claude turn error';
+          const prefix = (isTypedRateLimit || isRateLimitOrQuotaError(errors))
+            ? 'Claude rate/quota limit reached: '
+            : '';
           turn.reject(new Error(`${prefix}${errors}`));
         } else {
-          turn.callbacks.onUsage?.({
+          if (typeof msg['result'] === 'string' && turn.output.length === 0) {
+            appendOutput(turn, msg['result']);
+            turn.callbacks.onDelta(msg['result']);
+          }
+          const turnUsage: DriverTurnUsage = {
             inputTokens: turn.inputTokens,
             outputTokens: turn.outputTokens,
-            costUsd: turn.costUsd,
-          });
+            ...(turn.cacheReadTokens !== undefined ? { cacheReadTokens: turn.cacheReadTokens } : {}),
+            ...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}),
+          };
+          turn.callbacks.onUsage?.(turnUsage);
           turn.resolve({
             content: turn.output,
             cancelled: false,
-            usage: {
-              inputTokens: turn.inputTokens,
-              outputTokens: turn.outputTokens,
-              costUsd: turn.costUsd,
-            },
+            usage: turnUsage,
           });
         }
       }
@@ -674,7 +834,18 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       try {
         while (!closed) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done) {
+            const tail = decoder.decode();
+            if (tail) {
+              for (const line of lineBuf.push(tail)) {
+                await handleLine(child, line);
+              }
+            }
+            for (const line of lineBuf.flush()) {
+              await handleLine(child, line);
+            }
+            break;
+          }
           if (!value) continue;
           for (const line of lineBuf.push(decoder.decode(value, { stream: true }))) {
             await handleLine(child, line);
@@ -686,6 +857,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         reader.releaseLock();
         if (proc === child) {
           proc = null;
+          pendingAbortedResults = 0;
           cleanupMcpConfig();
         }
         if (activeTurn) {
@@ -701,58 +873,83 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       driverId: 'claude-code',
       sessionId: sessionOpts.sessionId,
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+        if (closed) {
+          throw new Error(`Claude Code session "${sessionOpts.sessionId}" is already closed`);
+        }
+        if (activeTurn) {
+          throw new Error(`Claude Code session "${sessionOpts.sessionId}" already has a turn in flight`);
+        }
         if (signal.aborted) {
           return { content: '', cancelled: true };
         }
         const child = ensureProcess();
         return new Promise<DriverTurnResult>((resolve, reject) => {
           const cleanup = (): void => { signal.removeEventListener('abort', onAbort); };
-          const onAbort = (): void => {
-            writeJson(child, {
-              type: 'control_request',
-              request_id: randomUUID(),
-              request: { subtype: 'interrupt' },
-            });
-            if (activeTurn) {
-              const turn = activeTurn;
-              activeTurn = null;
-              turn.resolve({ content: turn.output, cancelled: true });
-            }
-          };
-          activeTurn = {
+          const myTurn: ActiveTurn = {
             callbacks,
+            signal,
             output: '',
             outputTruncated: false,
+            sawStreamDelta: false,
             inputTokens: 0,
             outputTokens: 0,
             seenToolCallIds: new Set<string>(),
             resolve: (r) => { cleanup(); resolve(r); },
             reject: (e) => { cleanup(); reject(e); },
           };
+          const onAbort = (): void => {
+            writeJson(child, {
+              type: 'control_request',
+              request_id: randomUUID(),
+              request: { subtype: 'interrupt' },
+            });
+            if (activeTurn === myTurn) {
+              activeTurn = null;
+              pendingAbortedResults += 1;
+              myTurn.resolve({ content: myTurn.output, cancelled: true });
+            }
+          };
+          activeTurn = myTurn;
           signal.addEventListener('abort', onAbort, { once: true });
           const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
-          handoffPrefix = '';
-          writeJson(child, {
+          const writeRes = writeJson(child, {
             type: 'user',
             message: { role: 'user', content: effectivePrompt },
           });
+          if (!writeRes.ok) {
+            if (activeTurn === myTurn) {
+              activeTurn = null;
+            }
+            myTurn.reject(writeRes.error);
+            return;
+          }
+          handoffPrefix = '';
         });
       },
       steer: async (prompt: string) => {
+        if (closed) {
+          throw new Error(`Claude Code session "${sessionOpts.sessionId}" is closed`);
+        }
         if (proc) {
-          writeJson(proc, { type: 'user', message: { role: 'user', content: prompt } });
+          const writeRes = writeJson(proc, { type: 'user', message: { role: 'user', content: prompt } });
+          if (!writeRes.ok) throw writeRes.error;
         }
       },
       setModel: async (model: string) => {
+        if (closed) {
+          throw new Error(`Claude Code session "${sessionOpts.sessionId}" is closed`);
+        }
         assertDriverModelCompatible('claude-code', model);
-        activeModel = model;
-        if (proc) {
-          writeJson(proc, {
+        const normalized = normalizeClaudeModelId(model);
+        if (proc && normalized) {
+          const writeRes = writeJson(proc, {
             type: 'control_request',
             request_id: randomUUID(),
-            request: { subtype: 'set_model', model: model.replace(/^anthropic\//i, '') },
+            request: { subtype: 'set_model', model: normalized },
           });
+          if (!writeRes.ok) throw writeRes.error;
         }
+        activeModel = model;
       },
       interrupt: async () => {
         if (proc) {
@@ -764,13 +961,23 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         }
       },
       stop: async () => {
-        closed = true;
-        const target = proc;
-        proc = null;
-        if (target) {
-          await stopChildGracefully(target, { graceMs: 250, forcedExitMs: 5_000 });
-        }
-        cleanupMcpConfig();
+        if (stopPromise) return stopPromise;
+        stopPromise = (async () => {
+          closed = true;
+          sessionAbort.abort();
+          if (activeTurn) {
+            const turn = activeTurn;
+            activeTurn = null;
+            turn.reject(new Error(`Claude Code session "${sessionOpts.sessionId}" stopped`));
+          }
+          const target = proc;
+          proc = null;
+          if (target) {
+            await stopChildGracefully(target, { graceMs: 250, forcedExitMs: 5_000 });
+          }
+          cleanupMcpConfig();
+        })();
+        return stopPromise;
       },
     };
   }

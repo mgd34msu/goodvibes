@@ -1,13 +1,25 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { redactLocalText } from '@goodvibes/redaction';
 import {
-  assertSafePublicHttpUrlResolved,
-  assertSafeServiceBaseUrlResolved,
+  assertSafePublicHttpUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
+  resolveSafePublicDestination,
+  resolveSafeServiceDestination,
+  type DnsLookupFn,
+  type ResolvedDestination,
 } from '@goodvibes/sandbox';
+
+function formatSafeOAuthError(json: Record<string, unknown>): string {
+  const errCode = typeof json['error'] === 'string' ? json['error'].trim() : '';
+  const errDesc = typeof json['error_description'] === 'string' ? json['error_description'].trim() : '';
+  const summary = errCode && errDesc ? `${errCode}: ${errDesc}` : errCode || errDesc || 'unknown_error';
+  return redactLocalText(summary).slice(0, 240);
+}
 
 /**
  * MCP OAuth 2.1 discovery (RFC 9728 PRM, RFC 8414 / OIDC AS), CIMD validation, PKCE S256,
@@ -74,6 +86,7 @@ export interface OAuthFetchOptions {
   readonly allowHttp?: boolean | undefined;
   readonly approvedPrivateHosts?: ReadonlySet<string> | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -91,14 +104,70 @@ export function mcpOAuthSecretKey(serverName: string): string {
   return `GOODVIBES_MCP_OAUTH_${slug}_${suffix}`;
 }
 
+function findBearerChallengeRest(headerValue: string): string | undefined {
+  let inQuotes = false;
+  let atChallengeBoundary = true;
+  let i = 0;
+
+  while (i < headerValue.length) {
+    const ch = headerValue[i]!;
+    if (inQuotes) {
+      if (ch === '\\' && i + 1 < headerValue.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+      atChallengeBoundary = false;
+      i += 1;
+      continue;
+    }
+
+    if (atChallengeBoundary) {
+      if (ch === ' ' || ch === '\t') {
+        i += 1;
+        continue;
+      }
+      if (headerValue.slice(i, i + 6).toLowerCase() === 'bearer') {
+        const afterIdx = i + 6;
+        const nextCh = headerValue[afterIdx];
+        if (nextCh === undefined || nextCh === ',') {
+          return '';
+        }
+        if (nextCh === ' ' || nextCh === '\t') {
+          let j = afterIdx;
+          while (j < headerValue.length && (headerValue[j] === ' ' || headerValue[j] === '\t')) j += 1;
+          if (headerValue[j] !== '=') {
+            return headerValue.slice(j);
+          }
+        }
+      }
+      atChallengeBoundary = false;
+    }
+
+    if (ch === ',') {
+      atChallengeBoundary = true;
+    }
+    i += 1;
+  }
+
+  return undefined;
+}
+
 /**
  * Parse a `WWW-Authenticate: Bearer ...` challenge header, stopping cleanly before any second scheme
- * (e.g. `, Basic realm=...`).
+ * (e.g. `, Basic realm=...`) and ignoring `Bearer` tokens inside quoted parameter values.
  */
 export function parseWwwAuthenticateBearer(headerValue: string): BearerChallenge | undefined {
-  const m = /\bBearer\b(?:\s+|$)/i.exec(headerValue);
-  if (!m) return undefined;
-  const rest = headerValue.slice(m.index + m[0].length);
+  const rest = findBearerChallengeRest(headerValue);
+  if (rest === undefined) return undefined;
   const out: Record<string, string> = {};
   let i = 0;
   while (i < rest.length) {
@@ -143,10 +212,7 @@ export function parseWwwAuthenticateBearer(headerValue: string): BearerChallenge
   };
 }
 
-/**
- * Validate an OAuth URL through `@goodvibes/sandbox`'s canonical SSRF/metadata boundary.
- */
-export async function assertSafeOAuthUrl(rawUrl: string, opts?: OAuthFetchOptions): Promise<URL> {
+async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOptions): Promise<ResolvedDestination> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -159,16 +225,37 @@ export async function assertSafeOAuthUrl(rawUrl: string, opts?: OAuthFetchOption
   if (isCloudMetadataHost(parsed.hostname)) {
     throw new Error(`Refused cloud metadata OAuth URL "${rawUrl}"`);
   }
+  const useRealTransport = (opts?.fetchImpl ?? fetch) === fetch;
   if (opts?.approvedPrivateHosts?.has(parsed.hostname.toLowerCase())) {
-    await assertSafeServiceBaseUrlResolved(rawUrl, 'MCP OAuth URL');
-    return parsed;
+    return resolveSafeServiceDestination(rawUrl, 'MCP OAuth URL', {
+      allowQuery: true,
+      preserveTrailingSlash: true,
+      ...(opts.dnsLookupFn
+        ? { dnsLookupFn: opts.dnsLookupFn }
+        : !useRealTransport
+          ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
+          : {}),
+    });
   }
   if (opts?.allowHttp && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1' || parsed.hostname === '[::1]')) {
-    await assertSafeServiceBaseUrlResolved(rawUrl, 'MCP OAuth loopback URL');
-    return parsed;
+    return resolveSafeServiceDestination(rawUrl, 'MCP OAuth loopback URL', {
+      allowQuery: true,
+      preserveTrailingSlash: true,
+      ...(opts.dnsLookupFn ? { dnsLookupFn: opts.dnsLookupFn } : {}),
+    });
   }
-  await assertSafePublicHttpUrlResolved(rawUrl);
-  return parsed;
+  if (!useRealTransport && !opts?.dnsLookupFn) {
+    return { url: assertSafePublicHttpUrl(rawUrl), addresses: [] };
+  }
+  return resolveSafePublicDestination(rawUrl, opts?.dnsLookupFn, { requireHttps: !opts?.allowHttp });
+}
+
+/**
+ * Validate an OAuth URL through `@goodvibes/sandbox`'s canonical SSRF/metadata boundary.
+ */
+export async function assertSafeOAuthUrl(rawUrl: string, opts?: OAuthFetchOptions): Promise<URL> {
+  const dest = await resolveSafeOAuthDestination(rawUrl, opts);
+  return dest.url;
 }
 
 /**
@@ -232,22 +319,32 @@ export async function fetchSafeOAuthJson(
   rawUrl: string,
   opts?: OAuthFetchOptions & { readonly method?: 'GET' | 'POST' | undefined; readonly headers?: Record<string, string> | undefined; readonly body?: string | undefined },
 ): Promise<{ readonly status: number; readonly json: Record<string, unknown> }> {
-  await assertSafeOAuthUrl(rawUrl, opts);
+  const dest = await resolveSafeOAuthDestination(rawUrl, opts);
   const fetcher = opts?.fetchImpl ?? fetch;
+  const useRealTransport = fetcher === fetch;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error('OAuth metadata request timed out')), OAUTH_FETCH_TIMEOUT_MS);
   if (typeof timer.unref === 'function') timer.unref();
   const onAbort = (): void => ac.abort(opts?.signal?.reason);
   opts?.signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    const res = await fetcher(rawUrl, {
-      method: opts?.method ?? 'GET',
-      headers: { Accept: 'application/json', ...(opts?.headers ?? {}) },
-      ...(opts?.body !== undefined ? { body: opts.body } : {}),
-      redirect: 'manual',
-      signal: ac.signal,
-    });
+    const reqHeaders = { Accept: 'application/json', ...(opts?.headers ?? {}) };
+    const res = useRealTransport
+      ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
+          method: opts?.method ?? 'GET',
+          headers: reqHeaders,
+          ...(opts?.body !== undefined ? { body: opts.body } : {}),
+          signal: ac.signal,
+        })
+      : await fetcher(dest.url.toString(), {
+          method: opts?.method ?? 'GET',
+          headers: reqHeaders,
+          ...(opts?.body !== undefined ? { body: opts.body } : {}),
+          redirect: 'manual',
+          signal: ac.signal,
+        });
     if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`Refused HTTP ${res.status} redirect while fetching OAuth endpoint "${rawUrl}"`);
     }
     const bounded = await readBoundedTextStream(res, MAX_OAUTH_METADATA_BYTES);
@@ -273,7 +370,9 @@ export async function fetchSafeOAuthJson(
 
 export function canonicalizeResourceUrl(rawUrl: string): string {
   const u = new URL(rawUrl);
-  u.hash = '';
+  if (u.username !== '' || u.password !== '' || u.hash !== '') {
+    throw new Error(`OAuth resource URL must not contain userinfo or fragment: "${rawUrl}"`);
+  }
   const path = u.pathname === '/' ? '' : u.pathname.replace(/\/+$/, '');
   return `${u.origin}${path}${u.search}`;
 }
@@ -285,6 +384,8 @@ export function oauthTokenMatchesServerUrl(tokenResource: string, serverUrl: str
   try {
     const t = new URL(tokenResource);
     const s = new URL(serverUrl);
+    if (t.username !== '' || t.password !== '' || t.hash !== '') return false;
+    if (s.username !== '' || s.password !== '' || s.hash !== '') return false;
     if (t.origin !== s.origin) return false;
     if (t.search !== '' && t.search !== s.search) return false;
     const tPath = t.pathname.replace(/\/+$/, '') || '/';
@@ -471,6 +572,9 @@ export function buildMcpOAuthPkceAuthorization(params: {
     ?? (params.asMetadata.scopes_supported?.length ? params.asMetadata.scopes_supported.join(' ') : undefined);
 
   const url = new URL(params.asMetadata.authorization_endpoint);
+  if (url.username || url.password || url.hash || params.asMetadata.authorization_endpoint.includes('#')) {
+    throw new Error(`Refused authorization_endpoint with userinfo or fragment "${params.asMetadata.authorization_endpoint}".`);
+  }
   const authHost = url.hostname.toLowerCase();
   const isLoopback = authHost === '127.0.0.1' || authHost === 'localhost' || authHost === '::1' || authHost === '[::1]';
   if (isCloudMetadataHost(authHost)) {
@@ -527,7 +631,7 @@ export async function registerMcpOAuthClient(
     }),
   });
   if (status !== 200 && status !== 201) {
-    throw new Error(`Dynamic client registration failed with HTTP ${status}: ${JSON.stringify(json)}`);
+    throw new Error(`Dynamic client registration failed with HTTP ${status}: ${formatSafeOAuthError(json)}`);
   }
   const clientId = typeof json['client_id'] === 'string' ? json['client_id'] : '';
   if (!clientId) throw new Error('Dynamic client registration response missing client_id');
@@ -616,7 +720,7 @@ export async function exchangeMcpOAuthCode(
     body: form.toString(),
   });
   if (status !== 200) {
-    throw new Error(`OAuth token exchange failed with HTTP ${status}: ${JSON.stringify(json)}`);
+    throw new Error(`OAuth token exchange failed with HTTP ${status}: ${formatSafeOAuthError(json)}`);
   }
   const accessToken = typeof json['access_token'] === 'string' ? json['access_token'] : '';
   if (!accessToken) throw new Error('OAuth token response missing access_token');
@@ -683,7 +787,11 @@ const inFlightMcpRefreshes = new Map<string, Promise<McpOAuthTokenRecord>>();
 export async function refreshMcpOAuthTokens(
   token: McpOAuthTokenRecord,
   serverUrl: string,
-  opts?: OAuthFetchOptions & { readonly lockDir?: string | undefined },
+  opts?: OAuthFetchOptions & {
+    readonly lockDir?: string | undefined;
+    readonly loadLatestToken?: (() => Promise<McpOAuthTokenRecord | undefined> | McpOAuthTokenRecord | undefined) | undefined;
+    readonly saveToken?: ((updated: McpOAuthTokenRecord) => Promise<void> | void) | undefined;
+  },
 ): Promise<McpOAuthTokenRecord> {
   if (!token.refreshToken) {
     throw new Error('Cannot refresh MCP OAuth token: no refresh_token present.');
@@ -703,14 +811,27 @@ export async function refreshMcpOAuthTokens(
 
   const doRefresh = async (): Promise<McpOAuthTokenRecord> => {
     const run = async (): Promise<McpOAuthTokenRecord> => {
+      // Re-read the latest persisted token inside the exclusive lock so sibling processes
+      // never double-spend an already-rotated refresh token.
+      const latest = await opts?.loadLatestToken?.();
+      if (latest && oauthTokenMatchesServerUrl(latest.resource, serverUrl)) {
+        const rotatedAccess = latest.accessToken !== token.accessToken;
+        const rotatedRefresh = Boolean(latest.refreshToken && latest.refreshToken !== token.refreshToken);
+        const stillFresh = latest.expiresAt === undefined || latest.expiresAt > Date.now() + 30_000;
+        if ((rotatedAccess || rotatedRefresh) && stillFresh) {
+          return latest;
+        }
+      }
+      const active = latest && latest.refreshToken && oauthTokenMatchesServerUrl(latest.resource, serverUrl) ? latest : token;
+
       const headers: Record<string, string> = { 'Content-Type': 'application/x-www-form-urlencoded' };
       const form = new URLSearchParams({
         grant_type: 'refresh_token',
-        refresh_token: token.refreshToken!,
-        resource: token.resource,
+        refresh_token: active.refreshToken!,
+        resource: active.resource,
       });
-      applyClientAuth(headers, form, token.tokenEndpointAuthMethod, token.clientId, token.clientSecret);
-      const { status, json } = await fetchSafeOAuthJson(token.tokenEndpoint, {
+      applyClientAuth(headers, form, active.tokenEndpointAuthMethod, active.clientId, active.clientSecret);
+      const { status, json } = await fetchSafeOAuthJson(active.tokenEndpoint, {
         ...opts,
         method: 'POST',
         headers,
@@ -719,19 +840,23 @@ export async function refreshMcpOAuthTokens(
         signal: undefined,
       });
       if (status !== 200) {
-        throw new Error(`OAuth token refresh failed with HTTP ${status}: ${JSON.stringify(json)}`);
+        throw new Error(`OAuth token refresh failed with HTTP ${status}: ${formatSafeOAuthError(json)}`);
       }
       const accessToken = typeof json['access_token'] === 'string' ? json['access_token'] : '';
       if (!accessToken) throw new Error('OAuth refresh response missing access_token');
       const expiresIn = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in']) ? json['expires_in'] : undefined;
-      return {
-        ...token,
+      const { expiresAt: _oldExp, ...rest } = active;
+      const updated: McpOAuthTokenRecord = {
+        ...rest,
         accessToken,
-        tokenType: typeof json['token_type'] === 'string' ? json['token_type'] : token.tokenType,
-        refreshToken: typeof json['refresh_token'] === 'string' ? json['refresh_token'] : token.refreshToken,
+        tokenType: typeof json['token_type'] === 'string' ? json['token_type'] : active.tokenType,
+        refreshToken: typeof json['refresh_token'] === 'string' ? json['refresh_token'] : active.refreshToken,
         ...(expiresIn !== undefined ? { expiresAt: Date.now() + expiresIn * 1_000 } : {}),
         ...(typeof json['scope'] === 'string' ? { scope: json['scope'] } : {}),
       };
+      // Persist rotated tokens BEFORE releasing the exclusive file lock
+      await opts?.saveToken?.(updated);
+      return updated;
     };
     if (opts?.lockDir) {
       const lockFile = join(opts.lockDir, `mcp-oauth-refresh-${createHash('sha256').update(key).digest('hex').slice(0, 12)}.lock`);

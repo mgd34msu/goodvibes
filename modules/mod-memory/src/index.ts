@@ -12,6 +12,7 @@ import {
   embeddingSpaceKey,
   encodeEmbeddingBlob,
   loadSqliteVecOrFallback,
+  normalizeVector,
   topKCosineSearch,
   type EmbeddingProvider,
   type VectorBackend,
@@ -120,19 +121,34 @@ interface RawMemoryRow {
   updated_at: number;
 }
 
+export function assertNoArrayIterationArgs(fnName: string, extraArgs: readonly unknown[]): void {
+  if (extraArgs.length > 0) {
+    throw new TypeError(
+      `${fnName}() received an unexpected extra argument, it was almost certainly passed directly ` +
+        `to Array.prototype.filter/map, which calls it as (element, index, array) and binds the array ` +
+        `index to \`now\`, silently defeating the temporal validity check. Wrap it instead: ` +
+        `records.filter((r) => ${fnName}(r)).`,
+    );
+  }
+}
+
 export function getTemporalStatus(
   record: Pick<MemoryRecord, 'validFrom' | 'validUntil'>,
   now = Date.now(),
+  ...extraArgs: never[]
 ): TemporalStatus {
+  assertNoArrayIterationArgs('getTemporalStatus', extraArgs);
   if (record.validFrom !== undefined && now < record.validFrom) return 'pending';
-  if (record.validUntil !== undefined && now > record.validUntil) return 'expired';
+  if (record.validUntil !== undefined && now >= record.validUntil) return 'expired';
   return 'active';
 }
 
 export function isMemoryTemporallyActive(
   record: Pick<MemoryRecord, 'validFrom' | 'validUntil'>,
   now = Date.now(),
+  ...extraArgs: never[]
 ): boolean {
+  assertNoArrayIterationArgs('isMemoryTemporallyActive', extraArgs);
   return getTemporalStatus(record, now) === 'active';
 }
 
@@ -141,6 +157,13 @@ function computeContentRevision(title: string, content: string, tags: readonly s
     .update(`${title}\0${content}\0${tags.join(',')}`)
     .digest('hex')
     .slice(0, 16);
+}
+
+function canonicalProposalKey(kind: string, primaryId: string, secondaryId: string | null | undefined): string {
+  if (secondaryId) {
+    return `${kind}::${[primaryId, secondaryId].sort().join('::')}`;
+  }
+  return `${kind}::${primaryId}::`;
 }
 
 function rowToMemoryRecord(r: RawMemoryRow): MemoryRecord {
@@ -209,7 +232,9 @@ export class MemoryStore {
         primary_id TEXT NOT NULL,
         secondary_id TEXT,
         summary TEXT NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        decided_at INTEGER,
+        kept_fingerprint TEXT
       );
       CREATE TABLE IF NOT EXISTS mod_memory_vectors (
         record_id TEXT PRIMARY KEY REFERENCES mod_memories(id) ON DELETE CASCADE,
@@ -264,10 +289,35 @@ export class MemoryStore {
         'SELECT 1 AS x FROM mod_memory_vectors WHERE space_id != ? LIMIT 1',
       ).get(activeSpace),
     );
-    if ((prevSpace !== undefined && prevSpace !== activeSpace) || hasForeignVecs) {
+    const spaceChanged = (prevSpace !== undefined && prevSpace !== activeSpace) || hasForeignVecs;
+    if (spaceChanged) {
       this.db.query('DELETE FROM mod_memory_vectors WHERE space_id != ?').run(activeSpace);
-      if (this.vec0Available) {
-        try {
+    }
+    if (this.vec0Available) {
+      try {
+        let needsResync = spaceChanged;
+        if (!needsResync) {
+          const activeIds = new Set(
+            this.db.query<{ record_id: string }, [string]>(
+              'SELECT record_id FROM mod_memory_vectors WHERE space_id = ?',
+            ).all(activeSpace).map((r) => r.record_id),
+          );
+          const vec0Rows = this.db.query<{ record_id: string }, []>(
+            'SELECT record_id FROM mod_memory_vec0',
+          ).all();
+          const vec0Ids = new Set(vec0Rows.map((r) => r.record_id));
+          if (vec0Rows.length !== activeIds.size || vec0Ids.size !== activeIds.size) {
+            needsResync = true;
+          } else {
+            for (const id of vec0Ids) {
+              if (!activeIds.has(id)) {
+                needsResync = true;
+                break;
+              }
+            }
+          }
+        }
+        if (needsResync) {
           this.db.exec('DELETE FROM mod_memory_vec0');
           const activeRows = this.db.query<{ record_id: string; embedding: Uint8Array }, [string]>(
             'SELECT record_id, embedding FROM mod_memory_vectors WHERE space_id = ?',
@@ -277,8 +327,8 @@ export class MemoryStore {
               this.db.query('INSERT INTO mod_memory_vec0 (record_id, embedding) VALUES (?, ?)').run(row.record_id, row.embedding);
             } catch { /* ignore incompatible dim */ }
           }
-        } catch { /* ignore */ }
-      }
+        }
+      } catch { /* ignore */ }
     }
     this.setMeta('embedding_space', activeSpace);
   }
@@ -306,6 +356,18 @@ export class MemoryStore {
     for (const [col, def] of migrations) {
       if (!cols.has(col)) {
         this.db.exec(`ALTER TABLE mod_memories ADD COLUMN ${col} ${def}`);
+      }
+    }
+    const propCols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_memory_consolidation_proposals)').all().map((c) => c.name),
+    );
+    const propMigrations: ReadonlyArray<readonly [string, string]> = [
+      ['decided_at', 'INTEGER'],
+      ['kept_fingerprint', 'TEXT'],
+    ];
+    for (const [col, def] of propMigrations) {
+      if (!propCols.has(col)) {
+        this.db.exec(`ALTER TABLE mod_memory_consolidation_proposals ADD COLUMN ${col} ${def}`);
       }
     }
   }
@@ -410,18 +472,27 @@ export class MemoryStore {
     return record;
   }
 
-  async indexRecords(records: readonly MemoryRecord[]): Promise<number> {
-    if (records.length === 0) return 0;
-    const spaceId = embeddingSpaceKey(this.provider);
+  async indexRecords(records: readonly MemoryRecord[], signal?: AbortSignal): Promise<number> {
+    if (records.length === 0 || signal?.aborted) return 0;
+    const provider = this.provider;
+    const spaceId = embeddingSpaceKey(provider);
     const texts = records.map((r) => `${r.title}\n${r.content}\n${r.tags.join(' ')}`);
-    const vectors = await this.provider.embedBatch(texts);
+    const vectors = await provider.embedBatch(texts, signal);
+    if (signal?.aborted) return 0;
     const now = Date.now();
     const tx = this.db.transaction(() => {
+      if (signal?.aborted || embeddingSpaceKey(this.provider) !== spaceId) return 0;
+      let indexed = 0;
+      const revStmt = this.db.query<{ revision: string }, [string]>('SELECT revision FROM mod_memories WHERE id = ?');
       for (let i = 0; i < records.length; i += 1) {
         const rec = records[i]!;
         const vec = vectors[i];
         if (!vec) continue;
-        const blob = encodeEmbeddingBlob(vec, CODE_VECTOR_DIMS);
+        // Guard against concurrent deletion or update during async embedBatch (prevents FK violation or stale overwrite)
+        const currentRow = revStmt.get(rec.id);
+        if (!currentRow || currentRow.revision !== rec.revision) continue;
+        const normalized = normalizeVector(vec, CODE_VECTOR_DIMS);
+        const blob = encodeEmbeddingBlob(normalized, CODE_VECTOR_DIMS);
         this.db.query(`
           INSERT INTO mod_memory_vectors (record_id, embedding, space_id, source_revision, updated_at)
           VALUES (?, ?, ?, ?, ?)
@@ -439,24 +510,26 @@ export class MemoryStore {
             // Keep pure-ts-cosine table authoritative
           }
         }
+        indexed += 1;
       }
+      return indexed;
     });
-    tx();
-    return records.length;
+    return tx();
   }
 
-  async reindexStale(limit = 500): Promise<{ readonly indexed: number; readonly spaceId: string }> {
+  async reindexStale(limit = 500, signal?: AbortSignal): Promise<{ readonly indexed: number; readonly spaceId: string }> {
     const spaceId = embeddingSpaceKey(this.provider);
+    if (signal?.aborted) return { indexed: 0, spaceId };
     const rows = this.db.query<RawMemoryRow, [string, number]>(`
       SELECT m.*
       FROM mod_memories m
       LEFT JOIN mod_memory_vectors v ON v.record_id = m.id
       WHERE v.record_id IS NULL OR v.space_id != ? OR v.source_revision != m.revision
-      ORDER BY m.updated_at DESC
+      ORDER BY m.updated_at DESC, m.rowid DESC
       LIMIT ?
     `).all(spaceId, limit);
     const records = rows.map(rowToMemoryRecord);
-    const indexed = await this.indexRecords(records);
+    const indexed = await this.indexRecords(records, signal);
     return { indexed, spaceId };
   }
 
@@ -479,7 +552,7 @@ export class MemoryStore {
 
   list(scope?: 'global' | 'project' | 'session', scopeId?: string, limit = 500): MemoryRecord[] {
     const rows = this.db.query<RawMemoryRow, [string | null, string | null, string | null, string | null, number]>(
-      'SELECT * FROM mod_memories WHERE (? IS NULL OR scope = ?) AND (? IS NULL OR scope_id = ?) ORDER BY updated_at DESC LIMIT ?',
+      'SELECT * FROM mod_memories WHERE (? IS NULL OR scope = ?) AND (? IS NULL OR scope_id = ?) ORDER BY updated_at DESC, rowid DESC LIMIT ?',
     ).all(scope ?? null, scope ?? null, scopeId ?? null, scopeId ?? null, limit);
     return rows.map(rowToMemoryRecord);
   }
@@ -503,7 +576,7 @@ export class MemoryStore {
           WHERE mod_memories_fts MATCH ?
             AND (? IS NULL OR m.scope = ?)
             AND (? IS NULL OR m.scope_id = ?)
-          ORDER BY bm25(mod_memories_fts), m.updated_at DESC
+          ORDER BY bm25(mod_memories_fts), m.updated_at DESC, m.rowid DESC
           LIMIT ?
         `).all(ftsExpr, filters?.scope ?? null, filters?.scope ?? null, filters?.scopeId ?? null, filters?.scopeId ?? null, limit);
         if (rows.length > 0) {
@@ -538,15 +611,22 @@ export class MemoryStore {
       readonly includeExpired?: boolean | undefined;
       readonly now?: number | undefined;
       readonly judgmentPort?: JudgmentPort | undefined;
+      readonly signal?: AbortSignal | undefined;
     },
   ): Promise<MemorySearchHit[]> {
+    if (opts?.signal?.aborted) return [];
     const limit = Math.max(1, Math.min(100, opts?.limit ?? 20));
     const mode = opts?.mode ?? 'hybrid';
     const now = opts?.now ?? Date.now();
     const trimmed = query.trim();
 
     if (trimmed.length > 0 && mode !== 'lexical') {
-      await this.reindexStale(250);
+      try {
+        await this.reindexStale(250, opts?.signal);
+      } catch {
+        // Degrade gracefully to FTS5 lexical retrieval when embedding provider fails
+      }
+      if (opts?.signal?.aborted) return [];
     }
 
     const lexicalRecords = mode !== 'semantic'
@@ -558,42 +638,62 @@ export class MemoryStore {
     });
 
     const vectorScoreById = new Map<string, number>();
+    let vectorSemanticAvailable = this.provider.semanticRetrievalAvailable;
     if (trimmed.length > 0 && mode !== 'lexical') {
-      const [qVec] = await this.provider.embedBatch([trimmed]);
-      if (qVec) {
-        const spaceId = embeddingSpaceKey(this.provider);
-        const vecRows = this.db.query<
-          { record_id: string; embedding: Uint8Array; scope: string; scope_id: string | null },
-          [string, string | null, string | null, string | null, string | null]
-        >(`
-          SELECT v.record_id, v.embedding, m.scope, m.scope_id
-          FROM mod_memory_vectors v
-          JOIN mod_memories m ON m.id = v.record_id
-          WHERE v.space_id = ?
-            AND (? IS NULL OR m.scope = ?)
-            AND (? IS NULL OR m.scope_id = ?)
-        `).all(spaceId, opts?.scope ?? null, opts?.scope ?? null, opts?.scopeId ?? null, opts?.scopeId ?? null);
-
-        if (this.vec0Available && !opts?.scope && !opts?.scopeId) {
-          try {
-            const qBlob = encodeEmbeddingBlob(qVec, CODE_VECTOR_DIMS);
-            const knn = this.db.query<{ record_id: string; distance: number }, [Uint8Array, number]>(
-              'SELECT record_id, distance FROM mod_memory_vec0 WHERE embedding MATCH ? AND k = ?',
-            ).all(qBlob, limit * 2);
-            for (const row of knn) {
-              vectorScoreById.set(row.record_id, distanceToSimilarity(row.distance));
+      try {
+        let queryProvider = this.provider;
+        let querySpaceId = embeddingSpaceKey(queryProvider);
+        let [qVec] = await queryProvider.embedBatch([trimmed], opts?.signal);
+        if (opts?.signal?.aborted) return [];
+        if (embeddingSpaceKey(this.provider) !== querySpaceId) {
+          queryProvider = this.provider;
+          querySpaceId = embeddingSpaceKey(queryProvider);
+          [qVec] = await queryProvider.embedBatch([trimmed], opts?.signal);
+          if (opts?.signal?.aborted) return [];
+        }
+        if (qVec && embeddingSpaceKey(this.provider) === querySpaceId) {
+          vectorSemanticAvailable = queryProvider.semanticRetrievalAvailable;
+          const spaceId = querySpaceId;
+          const qNormalized = normalizeVector(qVec, CODE_VECTOR_DIMS);
+          let vec0Queried = false;
+          if (this.vec0Available && !opts?.scope && !opts?.scopeId) {
+            try {
+              const qBlob = encodeEmbeddingBlob(qNormalized, CODE_VECTOR_DIMS);
+              const knn = this.db.query<{ record_id: string; distance: number }, [Uint8Array, number]>(
+                'SELECT record_id, distance FROM mod_memory_vec0 WHERE embedding MATCH ? AND k = ?',
+              ).all(qBlob, limit * 2);
+              vec0Queried = true;
+              for (const row of knn) {
+                const sim = distanceToSimilarity(row.distance);
+                if (sim > 0.05) vectorScoreById.set(row.record_id, sim);
+              }
+            } catch {
+              // Fall through to pure-ts cosine
             }
-          } catch {
-            // Fall through to pure-ts cosine
+          }
+          if (!vec0Queried) {
+            const vecRows = this.db.query<
+              { record_id: string; embedding: Uint8Array; scope: string; scope_id: string | null },
+              [string, string | null, string | null, string | null, string | null]
+            >(`
+              SELECT v.record_id, v.embedding, m.scope, m.scope_id
+              FROM mod_memory_vectors v
+              JOIN mod_memories m ON m.id = v.record_id
+              WHERE v.space_id = ?
+                AND (? IS NULL OR m.scope = ?)
+                AND (? IS NULL OR m.scope_id = ?)
+            `).all(spaceId, opts?.scope ?? null, opts?.scope ?? null, opts?.scopeId ?? null, opts?.scopeId ?? null);
+            if (vecRows.length > 0) {
+              const entries = vecRows.map((r, idx) => ({ rowid: idx, embedding: r.embedding }));
+              for (const hit of topKCosineSearch(qNormalized, entries, limit * 2)) {
+                const recId = vecRows[hit.rowid]?.record_id;
+                if (recId && hit.similarity > 0.05) vectorScoreById.set(recId, hit.similarity);
+              }
+            }
           }
         }
-        if (vectorScoreById.size === 0 && vecRows.length > 0) {
-          const entries = vecRows.map((r, idx) => ({ rowid: idx, embedding: r.embedding }));
-          for (const hit of topKCosineSearch(qVec, entries, limit * 2)) {
-            const recId = vecRows[hit.rowid]?.record_id;
-            if (recId && hit.similarity > 0.05) vectorScoreById.set(recId, hit.similarity);
-          }
-        }
+      } catch {
+        // Degrade gracefully to FTS5 lexical retrieval when embedding provider fails
       }
     }
 
@@ -613,7 +713,7 @@ export class MemoryStore {
       const retrievalMode: 'hybrid' | 'lexical' | 'semantic' =
         lex > 0 && vec > 0
           ? 'hybrid'
-          : vec > 0 && this.provider.semanticRetrievalAvailable
+          : vec > 0 && vectorSemanticAvailable
             ? 'semantic'
             : 'lexical';
       hits.push({
@@ -625,23 +725,30 @@ export class MemoryStore {
       });
     }
 
-    hits.sort((a, b) => b.score - a.score || b.record.updatedAt - a.record.updatedAt);
+    hits.sort((a, b) => b.score - a.score || b.record.updatedAt - a.record.updatedAt || a.record.id.localeCompare(b.record.id));
     const shortlisted = hits.slice(0, Math.max(limit, 12));
+
+    if (opts?.signal?.aborted) return [];
 
     if (opts?.judgmentPort && trimmed.length > 0 && shortlisted.length > 1) {
       const controller = new AbortController();
+      const onExternalAbort = (): void => {
+        controller.abort(opts.signal?.reason ?? new Error('Memory search aborted'));
+      };
+      opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
       const timer = setTimeout(() => controller.abort(new Error('Memory rerank timed out')), 8_000);
       (timer as unknown as { unref?: () => void }).unref?.();
       try {
         const reranked = await memorySearchRerankBattery.rerank(
           opts.judgmentPort,
-          trimmed,
+          redactLocalText(trimmed),
           shortlisted.slice(0, 10).map((h) => ({
             id: h.record.id,
-            content: `${h.record.title}: ${h.record.content.slice(0, 400)}`,
+            content: `${redactLocalText(h.record.title)}: ${redactLocalText(h.record.content).slice(0, 400)}`,
           })),
           { site: 'mod-memory.hybrid-search', signal: controller.signal },
         );
+        if (opts.signal?.aborted) return [];
         const byId = new Map(shortlisted.map((h) => [h.record.id, h]));
         const reordered: MemorySearchHit[] = [];
         for (const r of reranked.ranked) {
@@ -654,12 +761,15 @@ export class MemoryStore {
         for (const rem of byId.values()) reordered.push(rem);
         return reordered.slice(0, limit);
       } catch {
+        if (opts.signal?.aborted) return [];
         // Fall back to hybrid score ordering
       } finally {
         clearTimeout(timer);
+        opts.signal?.removeEventListener('abort', onExternalAbort);
       }
     }
 
+    if (opts?.signal?.aborted) return [];
     return shortlisted.slice(0, limit);
   }
 
@@ -674,6 +784,9 @@ export class MemoryStore {
     }
     const tx = this.db.transaction(() => {
       this.db.query('DELETE FROM mod_memory_vectors WHERE record_id = ?').run(id);
+      this.db.query(
+        "UPDATE mod_memory_consolidation_proposals SET status = 'deleted' WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
+      ).run(id, id);
       return this.db.query('DELETE FROM mod_memories WHERE id = ?').run(id).changes > 0;
     });
     return tx();
@@ -750,11 +863,20 @@ export class MemoryStore {
     };
   }
 
-  async reviewQueue(opts?: { readonly limit?: number | undefined; readonly judgmentPort?: JudgmentPort | undefined }): Promise<MemoryRecord[]> {
+  async reviewQueue(opts?: {
+    readonly limit?: number | undefined;
+    readonly judgmentPort?: JudgmentPort | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<MemoryRecord[]> {
+    if (opts?.signal?.aborted) return [];
     const limit = Math.max(1, Math.min(100, opts?.limit ?? 20));
     const all = this.list(undefined, undefined, 500);
     const candidates = all.filter(
-      (r) => r.reviewState === 'contradicted' || r.reviewState === 'stale' || r.confidence < 70 || r.writtenBy !== undefined,
+      (r) =>
+        r.reviewState === 'contradicted'
+        || r.reviewState === 'stale'
+        || r.confidence < 70
+        || (r.writtenBy !== undefined && r.writtenBy !== 'owner'),
     );
     if (!opts?.judgmentPort || candidates.length <= 1) {
       return candidates
@@ -766,23 +888,50 @@ export class MemoryStore {
     }
     const scored: Array<{ rec: MemoryRecord; priority: number }> = [];
     for (const rec of candidates.slice(0, 16)) {
+      if (opts.signal?.aborted) return [];
+      const controller = new AbortController();
+      const onExternalAbort = (): void => {
+        controller.abort(opts.signal?.reason ?? new Error('Memory review queue aborted'));
+      };
+      opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
+      const timer = setTimeout(() => controller.abort(new Error('Memory review priority timed out')), 8_000);
+      (timer as unknown as { unref?: () => void }).unref?.();
       try {
         const run = await memoryReviewPriorityBattery.run(
           opts.judgmentPort,
-          { record: { title: rec.title, content: rec.content.slice(0, 300), reviewState: rec.reviewState, confidence: rec.confidence } },
-          { site: 'mod-memory.review-queue' },
+          {
+            record: {
+              title: redactLocalText(rec.title),
+              content: redactLocalText(rec.content).slice(0, 300),
+              reviewState: rec.reviewState,
+              confidence: rec.confidence,
+            },
+          },
+          { site: 'mod-memory.review-queue', signal: controller.signal },
         );
-        scored.push({ rec, priority: run.readings.needs_review.probability });
+        if (opts.signal?.aborted) return [];
+        const needsReview = run.readings.needs_review;
+        run.recordAction(`memory:review-priority:${needsReview.outcome}:${needsReview.verdict}`);
+        scored.push({ rec, priority: needsReview.probability });
       } catch {
+        if (opts.signal?.aborted) return [];
         scored.push({ rec, priority: rec.reviewState === 'contradicted' ? 0.9 : 0.5 });
+      } finally {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener('abort', onExternalAbort);
       }
     }
+    if (opts.signal?.aborted) return [];
     return scored.sort((a, b) => b.priority - a.priority).slice(0, limit).map((s) => s.rec);
   }
 
-  consolidate(opts?: { readonly scope?: 'global' | 'project' | 'session' | undefined; readonly dryRun?: boolean | undefined; readonly now?: number | undefined }): {
+  private collectDeterministicConsolidation(opts?: {
+    readonly scope?: 'global' | 'project' | 'session' | undefined;
+    readonly now?: number | undefined;
+  }): {
     readonly receipt: MemoryConsolidationReceipt;
     readonly proposals: readonly MemoryConsolidationProposal[];
+    readonly now: number;
   } {
     const items = this.list(opts?.scope, undefined, 1000);
     const now = opts?.now ?? Date.now();
@@ -796,7 +945,6 @@ export class MemoryStore {
     }
 
     const proposals: MemoryConsolidationProposal[] = [];
-    let markedStale = 0;
 
     const seenPairs = new Set<string>();
     for (const bucket of byTitle.values()) {
@@ -854,11 +1002,6 @@ export class MemoryStore {
       const ageStale = now - item.updatedAt > staleThresholdMs;
       const unusedDecay = item.assessedCount >= 5 && item.referencedCount === 0;
       if (ageStale || unusedDecay) {
-        if (!opts?.dryRun && item.reviewState !== 'stale') {
-          this.db.query("UPDATE mod_memories SET review_state = 'stale', stale_reason = ? WHERE id = ?")
-            .run(unusedDecay ? 'Never referenced across 5+ assessed turns' : 'Inactive >90 days', item.id);
-          markedStale += 1;
-        }
         proposals.push({
           id: `prop_${randomUUID().slice(0, 10)}`,
           kind: 'stale',
@@ -878,11 +1021,19 @@ export class MemoryStore {
       scope: opts?.scope ?? 'all',
       scanned: items.length,
       merged: 0,
-      archived: markedStale,
+      archived: 0,
       proposalsCreated: proposals.length,
     };
 
-    return this.persistConsolidation(receipt, proposals, opts?.dryRun);
+    return { receipt, proposals, now };
+  }
+
+  consolidate(opts?: { readonly scope?: 'global' | 'project' | 'session' | undefined; readonly dryRun?: boolean | undefined; readonly now?: number | undefined }): {
+    readonly receipt: MemoryConsolidationReceipt;
+    readonly proposals: readonly MemoryConsolidationProposal[];
+  } {
+    const { receipt, proposals, now } = this.collectDeterministicConsolidation(opts);
+    return this.persistConsolidation(receipt, proposals, opts?.dryRun, { scope: opts?.scope, now });
   }
 
   /**
@@ -894,18 +1045,43 @@ export class MemoryStore {
     readonly dryRun?: boolean | undefined;
     readonly judgmentPort?: JudgmentPort | undefined;
     readonly now?: number | undefined;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<{
     readonly receipt: MemoryConsolidationReceipt;
     readonly proposals: readonly MemoryConsolidationProposal[];
   }> {
-    const base = this.consolidate({ scope: opts?.scope, dryRun: true, now: opts?.now });
     const now = opts?.now ?? Date.now();
+    if (opts?.signal?.aborted) {
+      return {
+        receipt: {
+          id: `cons_${randomUUID().slice(0, 10)}`,
+          createdAt: now,
+          scope: opts?.scope ?? 'all',
+          scanned: 0,
+          merged: 0,
+          archived: 0,
+          proposalsCreated: 0,
+        },
+        proposals: [],
+      };
+    }
+    const base = this.collectDeterministicConsolidation({ scope: opts?.scope, now });
     const proposals: MemoryConsolidationProposal[] = [...base.proposals];
     let merged = 0;
 
     if (opts?.judgmentPort) {
       const items = this.list(opts.scope, undefined, 200);
-      await this.reindexStale(200);
+      try {
+        await this.reindexStale(200, opts.signal);
+      } catch {
+        // Continue with existing vectors and deterministic consolidation when embedding provider fails
+      }
+      if (opts.signal?.aborted) {
+        return {
+          receipt: { ...base.receipt, archived: 0, proposalsCreated: 0 },
+          proposals: [],
+        };
+      }
       const checkedPairs = new Set<string>(
         proposals.filter((p) => p.secondaryId).map((p) => [p.primaryId, p.secondaryId!].sort().join('::')),
       );
@@ -913,38 +1089,74 @@ export class MemoryStore {
       const vecRows = this.db.query<{ record_id: string; embedding: Uint8Array }, [string]>(
         'SELECT record_id, embedding FROM mod_memory_vectors WHERE space_id = ?',
       ).all(spaceId);
-      const vecEntries = vecRows.map((r, idx) => ({ rowid: idx, embedding: r.embedding }));
       const byId = new Map(items.map((i) => [i.id, i]));
-      const vecById = new Map(vecRows.map((r) => [r.record_id, Array.from(decodeEmbeddingBlob(r.embedding))]));
+      const vecById = new Map<string, number[]>();
+      const scopedBuckets = new Map<
+        string,
+        {
+          readonly rows: { record_id: string; embedding: Uint8Array }[];
+          readonly entries: { rowid: number; embedding: Uint8Array }[];
+        }
+      >();
+      for (const row of vecRows) {
+        const rec = byId.get(row.record_id);
+        if (!rec) continue;
+        vecById.set(row.record_id, Array.from(decodeEmbeddingBlob(row.embedding)));
+        const bucketKey = `${rec.scope}::${rec.scopeId ?? ''}`;
+        let bucket = scopedBuckets.get(bucketKey);
+        if (!bucket) {
+          bucket = { rows: [], entries: [] };
+          scopedBuckets.set(bucketKey, bucket);
+        }
+        const localIdx = bucket.rows.length;
+        bucket.rows.push(row);
+        bucket.entries.push({ rowid: localIdx, embedding: row.embedding });
+      }
 
       for (const item of items.slice(0, 40)) {
+        if (opts.signal?.aborted) break;
         const vec = vecById.get(item.id);
         if (!vec) continue;
-        const neighbors = topKCosineSearch(vec, vecEntries, 4)
-          .map((n) => ({ id: vecRows[n.rowid]?.record_id ?? '', similarity: n.similarity }))
+        const bucket = scopedBuckets.get(`${item.scope}::${item.scopeId ?? ''}`);
+        if (!bucket || bucket.entries.length < 2) continue;
+        const neighbors = topKCosineSearch(vec, bucket.entries, 4)
+          .map((n) => ({ id: bucket.rows[n.rowid]?.record_id ?? '', similarity: n.similarity }))
           .filter((n) => n.id && n.id !== item.id && n.similarity >= 0.72);
         for (const nb of neighbors) {
+          if (opts.signal?.aborted) break;
           const pairKey = [item.id, nb.id].sort().join('::');
           if (checkedPairs.has(pairKey)) continue;
           checkedPairs.add(pairKey);
           const other = byId.get(nb.id);
           if (!other || other.scope !== item.scope || (other.scopeId ?? '') !== (item.scopeId ?? '')) continue;
+          const controller = new AbortController();
+          const onExternalAbort = (): void => {
+            controller.abort(opts.signal?.reason ?? new Error('Memory consolidation aborted'));
+          };
+          opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
+          const timer = setTimeout(() => controller.abort(new Error('Memory consolidation judgment timed out')), 10_000);
+          (timer as unknown as { unref?: () => void }).unref?.();
           try {
+            const safeItemText = `${redactLocalText(item.title)}: ${redactLocalText(item.content)}`;
+            const safeOtherText = `${redactLocalText(other.title)}: ${redactLocalText(other.content)}`;
             const dupRun = await duplicateAlignmentBattery.run(
               opts.judgmentPort,
-              { existing: `${item.title}: ${item.content}`, candidate: `${other.title}: ${other.content}` },
-              { site: 'mod-memory.consolidate' },
+              { existing: safeItemText, candidate: safeOtherText },
+              { site: 'mod-memory.consolidate', signal: controller.signal },
             );
-            if (dupRun.readings.same_fact.outcome === 'act' && dupRun.readings.same_fact.verdict === 'yes') {
+            const isSameFact = dupRun.readings.same_fact.outcome === 'act' && dupRun.readings.same_fact.verdict === 'yes';
+            dupRun.recordAction(isSameFact ? 'memory:consolidate:same-fact' : 'memory:consolidate:distinct');
+            if (isSameFact && !opts.signal?.aborted) {
               const surv = await consolidationSurvivorBattery.run(
                 opts.judgmentPort,
                 {
-                  a: { text: `${item.title}: ${item.content}`, updatedAt: item.updatedAt },
-                  b: { text: `${other.title}: ${other.content}`, updatedAt: other.updatedAt },
+                  a: { text: safeItemText, updatedAt: item.updatedAt },
+                  b: { text: safeOtherText, updatedAt: other.updatedAt },
                 },
-                { site: 'mod-memory.consolidate' },
+                { site: 'mod-memory.consolidate', signal: controller.signal },
               );
               const choice = surv.readings.survivor.choice;
+              surv.recordAction(`memory:consolidate:survivor:${choice}`);
               if (choice !== 'keep_both') {
                 proposals.push({
                   id: `prop_${randomUUID().slice(0, 10)}`,
@@ -959,60 +1171,158 @@ export class MemoryStore {
             }
           } catch {
             // Skip failed judgment call safely
+          } finally {
+            clearTimeout(timer);
+            opts.signal?.removeEventListener('abort', onExternalAbort);
           }
         }
       }
     }
 
-    // Apply stale decay marks when not dryRun
-    let markedStale = base.receipt.archived;
-    if (!opts?.dryRun) {
-      const items = this.list(opts?.scope, undefined, 1000);
-      const staleThresholdMs = 90 * 24 * 60 * 60 * 1000;
-      for (const item of items) {
-        const ageStale = now - item.updatedAt > staleThresholdMs;
-        const unusedDecay = item.assessedCount >= 5 && item.referencedCount === 0;
-        if ((ageStale || unusedDecay) && item.reviewState !== 'stale') {
-          this.db.query("UPDATE mod_memories SET review_state = 'stale', stale_reason = ? WHERE id = ?")
-            .run(unusedDecay ? 'Never referenced across 5+ assessed turns' : 'Inactive >90 days', item.id);
-          markedStale += 1;
-        }
-      }
+    if (opts?.signal?.aborted) {
+      return {
+        receipt: { ...base.receipt, archived: 0, proposalsCreated: 0 },
+        proposals: [],
+      };
     }
 
     const receipt: MemoryConsolidationReceipt = {
       ...base.receipt,
       merged,
-      archived: markedStale,
+      archived: 0,
       proposalsCreated: proposals.length,
     };
-    return this.persistConsolidation(receipt, proposals, opts?.dryRun);
+    return this.persistConsolidation(receipt, proposals, opts?.dryRun, { scope: opts?.scope, now });
+  }
+
+  private computePairFingerprint(idA: string, idB: string): string | null {
+    const [firstId, secondId] = idA <= idB ? [idA, idB] : [idB, idA];
+    const first = this.get(firstId);
+    const second = this.get(secondId);
+    if (!first || !second) return null;
+    return `${first.id}:${first.revision}|${second.id}:${second.revision}`;
+  }
+
+  private computeConsolidationPlan(
+    proposals: readonly MemoryConsolidationProposal[],
+    staleOptions?: {
+      readonly scope?: 'global' | 'project' | 'session' | undefined;
+      readonly now: number;
+    },
+  ): {
+    readonly staleTargets: readonly { readonly id: string; readonly reason: string }[];
+    readonly freshProposals: readonly MemoryConsolidationProposal[];
+  } {
+    const staleTargets: Array<{ readonly id: string; readonly reason: string }> = [];
+    if (staleOptions) {
+      const liveItems = this.list(staleOptions.scope, undefined, 1000);
+      const staleThresholdMs = 90 * 24 * 60 * 60 * 1000;
+      for (const item of liveItems) {
+        const ageStale = staleOptions.now - item.updatedAt > staleThresholdMs;
+        const unusedDecay = item.assessedCount >= 5 && item.referencedCount === 0;
+        if ((ageStale || unusedDecay) && item.reviewState !== 'stale') {
+          staleTargets.push({
+            id: item.id,
+            reason: unusedDecay ? 'Never referenced across 5+ assessed turns' : 'Inactive >90 days',
+          });
+        }
+      }
+    }
+
+    const existingPending = this.db.query<
+      { kind: string; primary_id: string; secondary_id: string | null },
+      []
+    >("SELECT kind, primary_id, secondary_id FROM mod_memory_consolidation_proposals WHERE status = 'pending'").all();
+    const pendingKeys = new Set(
+      existingPending.map((r) => canonicalProposalKey(r.kind, r.primary_id, r.secondary_id)),
+    );
+    const existingKeptPairs = this.db.query<
+      {
+        kind: string;
+        primary_id: string;
+        secondary_id: string;
+        created_at: number;
+        decided_at: number | null;
+        kept_fingerprint: string | null;
+      },
+      []
+    >(
+      "SELECT kind, primary_id, secondary_id, created_at, decided_at, kept_fingerprint FROM mod_memory_consolidation_proposals WHERE status = 'kept' AND secondary_id IS NOT NULL ORDER BY COALESCE(decided_at, created_at) DESC, created_at DESC, rowid DESC",
+    ).all();
+    const latestKeptByKey = new Map<string, { readonly watermark: number; readonly fingerprint: string | null }>();
+    for (const row of existingKeptPairs) {
+      const key = canonicalProposalKey(row.kind, row.primary_id, row.secondary_id);
+      if (!latestKeptByKey.has(key)) {
+        latestKeptByKey.set(key, {
+          watermark: Math.max(row.created_at, row.decided_at ?? row.created_at),
+          fingerprint: row.kept_fingerprint,
+        });
+      }
+    }
+    const freshProposals = proposals.filter((p) => {
+      // Re-verify liveness so deleted memories never yield dangling proposals
+      const primary = this.get(p.primaryId);
+      if (!primary) return false;
+      const secondary = p.secondaryId !== undefined ? this.get(p.secondaryId) : undefined;
+      if (p.secondaryId !== undefined && !secondary) return false;
+
+      const key = canonicalProposalKey(p.kind, p.primaryId, p.secondaryId);
+      if (pendingKeys.has(key)) return false;
+      if (p.secondaryId && secondary) {
+        const kept = latestKeptByKey.get(key);
+        if (kept) {
+          const timestampsUnchanged = primary.updatedAt <= kept.watermark && secondary.updatedAt <= kept.watermark;
+          const currentFingerprint = this.computePairFingerprint(p.primaryId, p.secondaryId);
+          const revisionsUnchanged = kept.fingerprint === null || currentFingerprint === kept.fingerprint;
+          if (timestampsUnchanged && revisionsUnchanged) {
+            return false;
+          }
+        }
+      }
+      pendingKeys.add(key);
+      return true;
+    });
+
+    return { staleTargets, freshProposals };
   }
 
   private persistConsolidation(
     receipt: MemoryConsolidationReceipt,
     proposals: readonly MemoryConsolidationProposal[],
     dryRun?: boolean,
+    staleOptions?: {
+      readonly scope?: 'global' | 'project' | 'session' | undefined;
+      readonly now: number;
+    },
   ): {
     readonly receipt: MemoryConsolidationReceipt;
     readonly proposals: readonly MemoryConsolidationProposal[];
   } {
-    if (!dryRun) {
-      const existingPending = this.db.query<
-        { kind: string; primary_id: string; secondary_id: string | null },
-        []
-      >("SELECT kind, primary_id, secondary_id FROM mod_memory_consolidation_proposals WHERE status = 'pending'").all();
-      const pendingKeys = new Set(
-        existingPending.map((r) => `${r.kind}::${r.primary_id}::${r.secondary_id ?? ''}`),
-      );
-      const freshProposals = proposals.filter((p) => {
-        const key = `${p.kind}::${p.primaryId}::${p.secondaryId ?? ''}`;
-        if (pendingKeys.has(key)) return false;
-        pendingKeys.add(key);
-        return true;
-      });
+    if (dryRun) {
+      const plan = this.computeConsolidationPlan(proposals, staleOptions);
+      return {
+        receipt: {
+          ...receipt,
+          archived: receipt.archived + plan.staleTargets.length,
+          proposalsCreated: plan.freshProposals.length,
+        },
+        proposals: plan.freshProposals,
+      };
+    }
+    const runTx = this.db.transaction(() => {
+      const plan = this.computeConsolidationPlan(proposals, staleOptions);
+      let markedStale = receipt.archived;
+      for (const target of plan.staleTargets) {
+        const res = this.db.query(
+          "UPDATE mod_memories SET review_state = 'stale', stale_reason = ? WHERE id = ? AND review_state != 'stale'",
+        ).run(target.reason, target.id);
+        if (res.changes > 0) markedStale += 1;
+      }
+
+      const freshProposals = plan.freshProposals;
       const persistedReceipt: MemoryConsolidationReceipt = {
         ...receipt,
+        archived: markedStale,
         proposalsCreated: freshProposals.length,
       };
       this.db.query(
@@ -1032,8 +1342,8 @@ export class MemoryStore {
         ).run(p.id, p.kind, p.status, p.primaryId, p.secondaryId ?? null, p.summary, p.createdAt);
       }
       return { receipt: persistedReceipt, proposals: freshProposals };
-    }
-    return { receipt, proposals };
+    });
+    return runTx.immediate();
   }
 
   listConsolidationReceipts(limit = 20): {
@@ -1043,11 +1353,11 @@ export class MemoryStore {
     const runRows = this.db.query<
       { id: string; created_at: number; scope: string; scanned: number; merged: number; archived: number; proposals_created: number },
       [number]
-    >('SELECT * FROM mod_memory_consolidation_runs ORDER BY created_at DESC LIMIT ?').all(limit);
+    >('SELECT * FROM mod_memory_consolidation_runs ORDER BY created_at DESC, rowid DESC LIMIT ?').all(limit);
     const propRows = this.db.query<
       { id: string; kind: string; status: string; primary_id: string; secondary_id: string | null; summary: string; created_at: number },
       []
-    >("SELECT * FROM mod_memory_consolidation_proposals WHERE status = 'pending' ORDER BY created_at DESC LIMIT 100").all();
+    >("SELECT * FROM mod_memory_consolidation_proposals WHERE status = 'pending' ORDER BY created_at DESC, rowid DESC LIMIT 100").all();
     return {
       receipts: runRows.map((r) => ({
         id: r.id,
@@ -1071,21 +1381,35 @@ export class MemoryStore {
   }
 
   decideProposal(proposalId: string, action: 'merge' | 'delete' | 'keep'): { readonly ok: boolean; readonly status: string } {
-    const prop = this.db.query<
-      { id: string; primary_id: string; secondary_id: string | null; status: string },
-      [string]
-    >('SELECT id, primary_id, secondary_id, status FROM mod_memory_consolidation_proposals WHERE id = ?').get(proposalId);
-    if (!prop) throw new Error(`Consolidation proposal not found: ${proposalId}`);
-    if (prop.status !== 'pending') {
-      throw new Error(`Consolidation proposal "${proposalId}" is already ${prop.status}`);
-    }
-    if (action === 'merge' && prop.secondary_id) {
-      const primary = this.get(prop.primary_id);
-      const secondary = this.get(prop.secondary_id);
-      if (primary && secondary) {
+    let deletedVecId: string | undefined;
+    const result = this.db.transaction((): { readonly ok: boolean; readonly status: string } => {
+      const prop = this.db.query<
+        { id: string; kind: string; primary_id: string; secondary_id: string | null; status: string },
+        [string]
+      >('SELECT id, kind, primary_id, secondary_id, status FROM mod_memory_consolidation_proposals WHERE id = ?').get(proposalId);
+      if (!prop) throw new Error(`Consolidation proposal not found: ${proposalId}`);
+      if (prop.status !== 'pending') {
+        throw new Error(`Consolidation proposal "${proposalId}" is already ${prop.status}`);
+      }
+      if (action === 'merge') {
+        if (!prop.secondary_id) {
+          throw new Error(`Consolidation proposal "${proposalId}" has no secondary record to merge`);
+        }
+        const primary = this.get(prop.primary_id);
+        const secondary = this.get(prop.secondary_id);
+        if (!primary || !secondary) {
+          throw new Error(
+            `Cannot merge consolidation proposal "${proposalId}": referenced memory record no longer exists`,
+          );
+        }
         const mergedContent = primary.content.includes(secondary.content)
           ? primary.content
           : `${primary.content}\n\n${secondary.content}`;
+        const mergedWrittenBy = (primary.writtenBy && primary.writtenBy !== 'owner')
+          ? primary.writtenBy
+          : (secondary.writtenBy && secondary.writtenBy !== 'owner')
+            ? secondary.writtenBy
+            : (primary.writtenBy ?? secondary.writtenBy);
         this.save({
           id: primary.id,
           scope: primary.scope,
@@ -1097,27 +1421,51 @@ export class MemoryStore {
           confidence: Math.max(primary.confidence, secondary.confidence),
           reviewState: 'reviewed',
           provenance: [...primary.provenance, ...secondary.provenance],
+          ...(mergedWrittenBy ? { writtenBy: mergedWrittenBy } : {}),
+          ...(primary.validFrom !== undefined ? { validFrom: primary.validFrom } : {}),
+          ...(primary.validUntil !== undefined ? { validUntil: primary.validUntil } : {}),
         });
-        this.delete(secondary.id);
+        this.db.query('DELETE FROM mod_memory_vectors WHERE record_id = ?').run(secondary.id);
+        this.db.query('DELETE FROM mod_memories WHERE id = ?').run(secondary.id);
+        deletedVecId = secondary.id;
+        const now = Date.now();
+        this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'merged', decided_at = ? WHERE id = ?").run(now, proposalId);
+        this.db.query(
+          "UPDATE mod_memory_consolidation_proposals SET status = 'merged', decided_at = ? WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
+        ).run(now, prop.secondary_id, prop.secondary_id);
+        return { ok: true, status: 'merged' };
       }
-      this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'merged' WHERE id = ?").run(proposalId);
+      if (action === 'delete') {
+        const deletedId = prop.secondary_id ?? prop.primary_id;
+        this.db.query('DELETE FROM mod_memory_vectors WHERE record_id = ?').run(deletedId);
+        this.db.query('DELETE FROM mod_memories WHERE id = ?').run(deletedId);
+        deletedVecId = deletedId;
+        const now = Date.now();
+        this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'deleted', decided_at = ? WHERE id = ?").run(now, proposalId);
+        this.db.query(
+          "UPDATE mod_memory_consolidation_proposals SET status = 'deleted', decided_at = ? WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
+        ).run(now, deletedId, deletedId);
+        return { ok: true, status: 'deleted' };
+      }
+      const now = Date.now();
+      const keptFingerprint = prop.secondary_id
+        ? this.computePairFingerprint(prop.primary_id, prop.secondary_id)
+        : null;
       this.db.query(
-        "UPDATE mod_memory_consolidation_proposals SET status = 'merged' WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
-      ).run(prop.secondary_id, prop.secondary_id);
-      return { ok: true, status: 'merged' };
+        "UPDATE mod_memory_consolidation_proposals SET status = 'kept', decided_at = ?, kept_fingerprint = ? WHERE id = ?",
+      ).run(now, keptFingerprint, proposalId);
+      if (prop.kind === 'stale') {
+        this.db.query(
+          "UPDATE mod_memories SET review_state = 'reviewed', stale_reason = NULL, updated_at = ?, assessed_count = CASE WHEN referenced_count = 0 THEN 0 ELSE assessed_count END WHERE id = ?",
+        ).run(now, prop.primary_id);
+      }
+      return { ok: true, status: 'kept' };
+    })();
+
+    if (deletedVecId && this.vec0Available) {
+      try { this.db.query('DELETE FROM mod_memory_vec0 WHERE record_id = ?').run(deletedVecId); } catch { /* ignore */ }
     }
-    if (action === 'delete') {
-      const deletedId = prop.secondary_id ?? prop.primary_id;
-      this.delete(deletedId);
-      this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'deleted' WHERE id = ?").run(proposalId);
-      this.db.query(
-        "UPDATE mod_memory_consolidation_proposals SET status = 'deleted' WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
-      ).run(deletedId, deletedId);
-      return { ok: true, status: 'deleted' };
-    }
-    this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'kept' WHERE id = ?").run(proposalId);
-    this.db.query("UPDATE mod_memories SET review_state = 'reviewed', stale_reason = NULL WHERE id = ?").run(prop.primary_id);
-    return { ok: true, status: 'kept' };
+    return result;
   }
 }
 
@@ -1132,6 +1480,11 @@ export function createMemoryModule(
   options?: {
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly isIdle?: (() => boolean) | undefined;
+    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+    readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+    readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
+    readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device'; readonly deviceId?: string | undefined } | undefined) | undefined;
+    readonly onUntrustedRead?: ((info: { readonly sessionId: string; readonly origin: string; readonly content: string }) => void) | undefined;
     readonly embeddingProvider?: EmbeddingProvider | undefined;
     readonly onReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
     readonly onConsolidationReceipt?: ((receipt: MemoryConsolidationReceipt, formatted: string) => void) | undefined;
@@ -1140,6 +1493,9 @@ export function createMemoryModule(
   let store: MemoryStore | null = null;
   let usageTracker: MemoryUsageTracker | null = null;
   let scheduler: MemoryConsolidationScheduler | null = null;
+  let disposed = false;
+  let generation = 0;
+  let disposeController: AbortController | null = null;
 
   const getStore = (): MemoryStore => {
     if (!store) store = new MemoryStore(db, { embeddingProvider: options?.embeddingProvider });
@@ -1170,7 +1526,22 @@ export function createMemoryModule(
       ],
     },
     setup(ctx) {
+      disposed = false;
+      generation += 1;
+      const gen = generation;
+      disposeController?.abort(new Error('Memory module re-initialized'));
+      const activeDisposeController = new AbortController();
+      disposeController = activeDisposeController;
+      scheduler?.stop();
+      usageTracker?.dispose();
       const s = getStore();
+      const isActive = (): boolean => !disposed && gen === generation && !activeDisposeController.signal.aborted;
+      const assertActive = (): MemoryStore => {
+        if (!isActive()) {
+          throw new Error('Memory module disposed');
+        }
+        return s;
+      };
       usageTracker = new MemoryUsageTracker({ store: s, judgmentPort: options?.judgmentPort });
       scheduler = new MemoryConsolidationScheduler({
         store: s,
@@ -1201,8 +1572,19 @@ export function createMemoryModule(
           validUntil: z.number().int().optional(),
         }),
         handler: async (p) => {
-          const rec = getStore().save(p);
-          await getStore().indexRecords([rec]).catch(() => {});
+          const activeStore = assertActive();
+          const caller = options?.getCallerPrincipal?.();
+          const saveInput = caller?.kind === 'device'
+            ? {
+                ...p,
+                writtenBy: `device:${caller.deviceId?.trim() || 'unknown'}`,
+                provenance: [...(p.provenance ?? []), `device:${caller.deviceId?.trim() || 'unknown'}`],
+              }
+            : p;
+          const rec = activeStore.save(saveInput);
+          if (isActive()) {
+            await activeStore.indexRecords([rec], activeDisposeController.signal).catch(() => {});
+          }
           return rec;
         },
       });
@@ -1219,13 +1601,15 @@ export function createMemoryModule(
           includeExpired: z.boolean().optional(),
         }),
         handler: async (p) => {
-          const hits = await getStore().hybridSearch(p.query, {
+          const activeStore = assertActive();
+          const hits = await activeStore.hybridSearch(p.query, {
             limit: p.limit ?? 20,
             scope: p.scope,
             scopeId: p.scopeId,
             mode: p.mode,
             includeExpired: p.includeExpired,
             judgmentPort: options?.judgmentPort?.(),
+            signal: activeDisposeController.signal,
           });
           return {
             memories: hits.map((h) => h.record),
@@ -1238,42 +1622,42 @@ export function createMemoryModule(
         riskClass: 'read',
         description: 'List memories',
         inputSchema: z.object({ scope: z.enum(['global', 'project', 'session']).optional(), scopeId: z.string().optional() }).optional(),
-        handler: async (p) => ({ memories: getStore().list(p?.scope, p?.scopeId) }),
+        handler: async (p) => ({ memories: assertActive().list(p?.scope, p?.scopeId) }),
       });
       ctx.registerRpc({
         method: 'memory.get',
         riskClass: 'read',
         description: 'Fetch a single memory record by ID',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ record: getStore().get(p.id) }),
+        handler: async (p) => ({ record: assertActive().get(p.id) }),
       });
       ctx.registerRpc({
         method: 'memory.delete',
         riskClass: 'write',
         description: 'Delete a memory entry',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ deleted: getStore().delete(p.id) }),
+        handler: async (p) => ({ deleted: assertActive().delete(p.id) }),
       });
       ctx.registerRpc({
         method: 'memory.vectorStats',
         riskClass: 'read',
         description: 'Inspect vector backend, embedding space, and reindex backlog for memories',
         inputSchema: z.object({}).optional(),
-        handler: async () => getStore().vectorStats(),
+        handler: async () => assertActive().vectorStats(),
       });
       ctx.registerRpc({
         method: 'memory.reindex',
         riskClass: 'write',
         description: 'Re-embed stale or unindexed memory records',
         inputSchema: z.object({ limit: z.number().int().positive().max(2000).optional() }).optional(),
-        handler: async (p) => getStore().reindexStale(p?.limit ?? 500),
+        handler: async (p) => assertActive().reindexStale(p?.limit ?? 500, activeDisposeController.signal),
       });
       ctx.registerRpc({
         method: 'memory.usageStats',
         riskClass: 'read',
         description: 'Summarize memory temporal status, staleness, and turn-injection usage metrics',
         inputSchema: z.object({}).optional(),
-        handler: async () => getStore().usageStats(),
+        handler: async () => assertActive().usageStats(),
       });
       ctx.registerRpc({
         method: 'memory.reviewQueue',
@@ -1281,7 +1665,11 @@ export function createMemoryModule(
         description: 'List memories prioritized for owner review',
         inputSchema: z.object({ limit: z.number().int().positive().max(100).optional() }).optional(),
         handler: async (p) => ({
-          records: await getStore().reviewQueue({ limit: p?.limit ?? 20, judgmentPort: options?.judgmentPort?.() }),
+          records: await assertActive().reviewQueue({
+            limit: p?.limit ?? 20,
+            judgmentPort: options?.judgmentPort?.(),
+            signal: activeDisposeController.signal,
+          }),
         }),
       });
       ctx.registerRpc({
@@ -1293,10 +1681,12 @@ export function createMemoryModule(
           dryRun: z.boolean().optional(),
         }).optional(),
         handler: async (p) => {
-          const result = await getStore().consolidateAsync({
+          const activeStore = assertActive();
+          const result = await activeStore.consolidateAsync({
             scope: p?.scope,
             dryRun: p?.dryRun,
             judgmentPort: options?.judgmentPort?.(),
+            signal: activeDisposeController.signal,
           });
           return { ...result, summary: formatConsolidationReceipt(result.receipt) };
         },
@@ -1306,7 +1696,7 @@ export function createMemoryModule(
         riskClass: 'read',
         description: 'List memory consolidation run receipts and pending proposals',
         inputSchema: z.object({ limit: z.number().int().positive().max(100).optional() }).optional(),
-        handler: async (p) => getStore().listConsolidationReceipts(p?.limit ?? 20),
+        handler: async (p) => assertActive().listConsolidationReceipts(p?.limit ?? 20),
       });
       ctx.registerRpc({
         method: 'memory.consolidation.decide',
@@ -1316,7 +1706,7 @@ export function createMemoryModule(
           proposalId: z.string().min(1),
           action: z.enum(['merge', 'delete', 'keep']),
         }),
-        handler: async (p) => getStore().decideProposal(p.proposalId, p.action),
+        handler: async (p) => assertActive().decideProposal(p.proposalId, p.action),
       });
       ctx.registerRpc({
         method: 'memory.curate',
@@ -1324,6 +1714,7 @@ export function createMemoryModule(
         description: 'Score candidate memory durability, secret safety, and class via System One batteries',
         inputSchema: z.object({ text: z.string().trim().min(1) }),
         handler: async (p) => {
+          assertActive();
           const safe = redactLocalText(p.text);
           if (safe !== p.text) {
             return { evaluatedBy: 'rule', promote: false, containsSecret: true, kind: 'fact', durability: 0 };
@@ -1333,6 +1724,8 @@ export function createMemoryModule(
             return { evaluatedBy: 'classic', promote: safe.length >= 16, containsSecret: false, kind: 'fact', durability: 2 };
           }
           const controller = new AbortController();
+          const onDisposeAbort = (): void => controller.abort(activeDisposeController.signal.reason ?? new Error('Memory module disposed'));
+          activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
           const timer = setTimeout(() => controller.abort(new Error('Memory curation timed out')), 15_000);
           (timer as unknown as { unref?: () => void }).unref?.();
           try {
@@ -1340,6 +1733,9 @@ export function createMemoryModule(
               curatorScoreBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal: controller.signal }),
               memoryClassBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal: controller.signal }),
             ]);
+            if (!isActive()) {
+              throw new Error('Memory module disposed');
+            }
             const containsSecret = !(scoreRun.readings.contains_secret.outcome === 'act' && scoreRun.readings.contains_secret.verdict === 'no');
             const durability = scoreRun.readings.durability.level;
             const kind = classRun.readings.kind.choice;
@@ -1349,6 +1745,7 @@ export function createMemoryModule(
             return { evaluatedBy: 'system-one', promote, containsSecret, kind, durability };
           } finally {
             clearTimeout(timer);
+            activeDisposeController.signal.removeEventListener('abort', onDisposeAbort);
           }
         },
       });
@@ -1364,10 +1761,83 @@ export function createMemoryModule(
           cls: z.enum(['preference', 'fact', 'procedure', 'project', 'decision', 'constraint', 'incident']).optional(),
         }),
         activityLabel: (i) => `Saving memory "${String((i as { title?: unknown })?.title ?? '')}"`,
-        execute: async (input) => {
-          const parsed = input as { title: string; content: string; scope?: 'global' | 'project' | 'session'; tags?: string[]; cls?: MemoryClass };
-          const saved = getStore().save(parsed);
-          await getStore().indexRecords([saved]).catch(() => {});
+        execute: async (input, toolCtx) => {
+          const activeStore = assertActive();
+          const parsed = input as {
+            title: string;
+            content: string;
+            scope?: 'global' | 'project' | 'session';
+            tags?: string[];
+            cls?: MemoryClass;
+            provenance?: string[];
+          };
+          const sessionId = toolCtx?.sessionId ?? '';
+          const trimmedSessionId = sessionId.trim();
+          const nonOwner = Boolean(options?.isNonOwnerSession?.(sessionId));
+          const exposed = Boolean(trimmedSessionId && options?.isSessionExposed?.(sessionId));
+
+          let effectiveScope: 'global' | 'project' | 'session' | undefined = parsed.scope;
+          let scopeId: string | undefined;
+
+          if (nonOwner) {
+            const projectId = trimmedSessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
+            if (!projectId) {
+              return {
+                output: 'Non-owner session cannot save memories without a scoped project.',
+                isError: true,
+              };
+            }
+            if (parsed.scope === 'global' || parsed.scope === 'session') {
+              return {
+                output: `Non-owner session cannot save memories with scope "${parsed.scope}"; only project scope is permitted.`,
+                isError: true,
+              };
+            }
+            effectiveScope = 'project';
+            scopeId = projectId;
+          } else if (parsed.scope === 'project') {
+            const projectId = trimmedSessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
+            if (!projectId) {
+              return {
+                output: 'Cannot save project-scoped memory without an active project for this session.',
+                isError: true,
+              };
+            }
+            effectiveScope = 'project';
+            scopeId = projectId;
+          } else if (parsed.scope === 'session') {
+            if (!trimmedSessionId) {
+              return {
+                output: 'Cannot save session-scoped memory without an active session.',
+                isError: true,
+              };
+            }
+            effectiveScope = 'session';
+            scopeId = trimmedSessionId;
+          }
+
+          const saved = activeStore.save({
+            title: parsed.title,
+            content: parsed.content,
+            scope: effectiveScope,
+            ...(scopeId !== undefined ? { scopeId } : {}),
+            tags: parsed.tags,
+            cls: parsed.cls,
+            ...(exposed
+              ? {
+                  writtenBy: `exposed-session:${sessionId}`,
+                  provenance: [...(parsed.provenance ?? []), `session:${sessionId}`],
+                }
+              : nonOwner
+                ? {
+                    writtenBy: `non-owner-session:${trimmedSessionId || 'unknown'}`,
+                    provenance: [...(parsed.provenance ?? []), ...(trimmedSessionId ? [`session:${trimmedSessionId}`] : [])],
+                  }
+                : {}),
+          });
+          if (isActive()) {
+            await activeStore.indexRecords([saved], activeDisposeController.signal).catch(() => {});
+          }
           return { output: `Saved memory ${saved.id}: ${saved.title}`, detail: saved.id };
         },
       });
@@ -1377,20 +1847,62 @@ export function createMemoryModule(
         riskClass: 'read',
         inputSchema: z.object({ query: z.string(), limit: z.number().int().positive().max(25).optional() }),
         activityLabel: (i) => `Searching memories for "${String((i as { query?: unknown })?.query ?? '')}"`,
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
+          const activeStore = assertActive();
           const parsed = input as { query: string; limit?: number };
-          const hits = await getStore().hybridSearch(parsed.query, { limit: parsed.limit ?? 10 });
+          const sessionId = toolCtx?.sessionId ?? '';
+          const nonOwner = Boolean(options?.isNonOwnerSession?.(sessionId));
+          let scopeFilter: { readonly scope: 'project'; readonly scopeId: string } | undefined;
+          if (nonOwner) {
+            const projectId = sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
+            if (!projectId) {
+              return {
+                output: 'Non-owner session cannot search owner memories without a scoped project.',
+                isError: true,
+              };
+            }
+            scopeFilter = { scope: 'project', scopeId: projectId };
+          }
+          const rawHits = await activeStore.hybridSearch(parsed.query, {
+            limit: parsed.limit ?? 10,
+            ...(scopeFilter ?? {}),
+            judgmentPort: options?.judgmentPort?.(),
+            signal: activeDisposeController.signal,
+          });
+          if (!isActive()) {
+            throw new Error('Memory module disposed');
+          }
+          const hits = scopeFilter
+            ? rawHits.filter((h) => h.record.scope === scopeFilter.scope && h.record.scopeId === scopeFilter.scopeId)
+            : rawHits;
           const summary = hits
-            .map((h) => `- [${h.record.id} | ${h.record.cls} | ${h.retrievalMode}] ${h.record.title}: ${h.record.content}`)
+            .map((h) => {
+              const nonOwnerWriter = h.record.writtenBy && h.record.writtenBy !== 'owner' ? h.record.writtenBy : undefined;
+              if (nonOwnerWriter && toolCtx?.sessionId) {
+                options?.onUntrustedRead?.({
+                  sessionId: toolCtx.sessionId,
+                  origin: `memory:${nonOwnerWriter}`,
+                  content: `${h.record.title}: ${h.record.content}`,
+                });
+              }
+              const tag = nonOwnerWriter ? ` [external-agent:${nonOwnerWriter}]` : '';
+              return `- [${h.record.id} | ${h.record.cls} | ${h.retrievalMode}]${tag} ${h.record.title}: ${h.record.content}`;
+            })
             .join('\n');
           return { output: summary || 'No matching memories found.', detail: `${hits.length} results` };
         },
       });
     },
     dispose() {
+      disposed = true;
+      generation += 1;
+      disposeController?.abort(new Error('Memory module disposed'));
+      disposeController = null;
       scheduler?.stop();
       scheduler = null;
+      usageTracker?.dispose();
       usageTracker = null;
+      store = null;
       options?.onReady?.(null);
     },
   });

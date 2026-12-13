@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { readBoundedJsonStrict, readBoundedTextStrict } from '@goodvibes/sandbox';
 
 /**
  * Full prompt-caching capability registry, multi-breakpoint strategy engine,
@@ -191,7 +191,7 @@ export const PROVIDER_CACHE_CAPABILITIES: Readonly<Record<string, ProviderCacheC
 
 export function getCacheCapability(provider: string): ProviderCacheCapability {
   const norm = provider.toLowerCase() === 'gemini' ? 'google' : provider.toLowerCase();
-  return PROVIDER_CACHE_CAPABILITIES[norm] ?? {
+  return (Object.hasOwn(PROVIDER_CACHE_CAPABILITIES, norm) ? PROVIDER_CACHE_CAPABILITIES[norm] : undefined) ?? {
     provider: norm,
     type: 'none',
     maxBreakpoints: 0,
@@ -441,6 +441,7 @@ export function applyAnthropicCacheBreakpoints(
     }
   }
 
+  let bp3MessageIdx = -1;
   const bp3 = strategy.breakpoints.find((b) => b.target === 'last_tool_result');
   if (bp3 && body.messages.length >= 4) {
     const cc = makeCacheControl(bp3.ttl);
@@ -455,6 +456,7 @@ export function applyAnthropicCacheBreakpoints(
         if (block.type === 'tool_result' && typeof block.content === 'string' && block.content.length > bestLen) {
           bestLen = block.content.length;
           bestBlock = block;
+          bp3MessageIdx = i;
         }
       }
     }
@@ -462,6 +464,49 @@ export function applyAnthropicCacheBreakpoints(
       bestBlock.cache_control = cc;
       applied += 1;
       if (bp3.ttl === '1h') needsExtendedTtlBeta = true;
+    } else {
+      bp3MessageIdx = -1;
+    }
+  }
+
+  // BP4: dynamic midpoint fallback breakpoint when recent hit rate drops below threshold
+  const bp4 = strategy.breakpoints.find((b) => b.target === 'dynamic');
+  if (bp4 && body.messages.length >= 2 && applied < strategy.capability.maxBreakpoints) {
+    const cc = makeCacheControl(bp4.ttl);
+    const maxCandidateIdx = body.messages.length - 2;
+    const mid = Math.floor(maxCandidateIdx / 2);
+    const candidateOrder: number[] = [];
+    for (let offset = 0; offset <= maxCandidateIdx; offset += 1) {
+      const left = mid - offset;
+      const right = mid + offset;
+      if (left >= 0) candidateOrder.push(left);
+      if (offset > 0 && right <= maxCandidateIdx) candidateOrder.push(right);
+    }
+    for (const idx of candidateOrder) {
+      if (idx === bp2MessageIdx || idx === bp3MessageIdx) continue;
+      const msg = body.messages[idx]!;
+      if (typeof msg.content === 'string') {
+        if (msg.content.trim().length > 0) {
+          msg.content = [{ type: 'text', text: msg.content, cache_control: cc }];
+          applied += 1;
+          if (bp4.ttl === '1h') needsExtendedTtlBeta = true;
+          break;
+        }
+        continue;
+      }
+      if (msg.content.some((b) => b.cache_control !== undefined)) continue;
+      let placed = false;
+      for (let b = msg.content.length - 1; b >= 0; b -= 1) {
+        const block = msg.content[b]!;
+        if (block.type === 'thinking' || block.type === 'redacted_thinking') continue;
+        if (block.type === 'text' && (!block.text || block.text.length === 0)) continue;
+        block.cache_control = cc;
+        applied += 1;
+        if (bp4.ttl === '1h') needsExtendedTtlBeta = true;
+        placed = true;
+        break;
+      }
+      if (placed) break;
     }
   }
 
@@ -486,10 +531,11 @@ export const GEMINI_CACHED_CONTENT_LIMIT = 4;
 export const GEMINI_SEEN_INPUT_LIMIT = 16;
 export const GEMINI_MIN_CACHE_ESTIMATED_TOKENS = 28_000;
 const GEMINI_BELOW_CACHE_MINIMUM_RE = /min_total_token_count|too small/i;
-const GEMINI_RESOURCE_NAME_RE = /^cachedContents\/[A-Za-z0-9._-]+$/;
+const GEMINI_RESOURCE_NAME_RE = /^cachedContents\/(?!\.\.?$)[A-Za-z0-9._-]+$/;
 
 interface GeminiCacheEntry {
   readonly resourceName: string;
+  readonly scopeHash: string;
   readonly expiresAt: number;
   lastUsedAt: number;
 }
@@ -501,6 +547,7 @@ export class GeminiExplicitCacheManager {
   private readonly entries = new Map<string, GeminiCacheEntry>();
   private readonly inflight = new Map<string, Promise<string | undefined>>();
   private uncacheableKey?: string | undefined;
+  private generation = 0;
 
   computeKey(model: string, systemPrompt: string | undefined, tools: unknown): string {
     return createHash('sha256')
@@ -508,16 +555,37 @@ export class GeminiExplicitCacheManager {
       .digest('hex');
   }
 
-  invalidateByResource(resourceName: string): void {
+  private computeScopeHash(baseUrl: string, apiKey: string): string {
+    const normalizedBase = baseUrl.trim().replace(/\/+$/, '');
+    const apiKeyHash = createHash('sha256').update(apiKey).digest('hex');
+    return createHash('sha256')
+      .update(`${normalizedBase}\0${apiKeyHash}`)
+      .digest('hex');
+  }
+
+  computeScopedKey(baseUrl: string, apiKey: string, contentKey: string): string {
+    const scopeHash = this.computeScopeHash(baseUrl, apiKey);
+    return createHash('sha256')
+      .update(`${scopeHash}\0${contentKey}`)
+      .digest('hex');
+  }
+
+  invalidateByResource(resourceName: string, scope?: { readonly baseUrl: string; readonly apiKey: string }): void {
+    const targetScopeHash = scope ? this.computeScopeHash(scope.baseUrl, scope.apiKey) : undefined;
     for (const [k, v] of this.entries.entries()) {
-      if (v.resourceName === resourceName) {
+      if (v.resourceName === resourceName && (!targetScopeHash || v.scopeHash === targetScopeHash)) {
         this.entries.delete(k);
-        return;
+        if (targetScopeHash) return;
       }
     }
   }
 
+  invalidateByName(cachedContentName: string, scope?: { readonly baseUrl: string; readonly apiKey: string }): void {
+    this.invalidateByResource(cachedContentName, scope);
+  }
+
   clear(): void {
+    this.generation += 1;
     this.entries.clear();
     this.seenOnce.clear();
     this.inflight.clear();
@@ -530,6 +598,7 @@ export class GeminiExplicitCacheManager {
     readonly model: string;
     readonly systemPrompt?: string | undefined;
     readonly tools?: unknown;
+    readonly signal?: AbortSignal | undefined;
     readonly fetchImpl: CacheFetchLike;
     readonly now?: (() => number) | undefined;
   }): Promise<string | undefined> {
@@ -538,7 +607,9 @@ export class GeminiExplicitCacheManager {
     if (estimatedChars / 3 < GEMINI_MIN_CACHE_ESTIMATED_TOKENS) {
       return undefined;
     }
-    const key = this.computeKey(input.model, input.systemPrompt, input.tools);
+    const contentKey = this.computeKey(input.model, input.systemPrompt, input.tools);
+    const scopeHash = this.computeScopeHash(input.baseUrl, input.apiKey);
+    const key = this.computeScopedKey(input.baseUrl, input.apiKey, contentKey);
     if (this.uncacheableKey === key) return undefined;
 
     const existing = this.entries.get(key);
@@ -561,10 +632,31 @@ export class GeminiExplicitCacheManager {
       return undefined;
     }
 
-    const active = this.inflight.get(key);
-    if (active) return active;
+    const raceCallerSignal = (promise: Promise<string | undefined>, signal?: AbortSignal): Promise<string | undefined> => {
+      if (!signal) return promise;
+      if (signal.aborted) return Promise.resolve(undefined);
+      return new Promise<string | undefined>((resolve) => {
+        const onAbort = (): void => resolve(undefined);
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+          (val) => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(val);
+          },
+          () => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(undefined);
+          },
+        );
+      });
+    };
 
-    const createPromise = (async (): Promise<string | undefined> => {
+    const active = this.inflight.get(key);
+    if (active) return raceCallerSignal(active, input.signal);
+    if (input.signal?.aborted) return undefined;
+
+    const startGen = this.generation;
+    const createPromise: Promise<string | undefined> = (async (): Promise<string | undefined> => {
       try {
         const normalizedModel = input.model.startsWith('models/') ? input.model : `models/${input.model}`;
         const url = `${input.baseUrl.replace(/\/$/, '')}/cachedContents`;
@@ -581,6 +673,7 @@ export class GeminiExplicitCacheManager {
         const res = await input.fetchImpl(url, {
           method: 'POST',
           redirect: 'manual',
+          signal: AbortSignal.timeout(15_000),
           headers: {
             'Content-Type': 'application/json',
             'x-goog-api-key': input.apiKey,
@@ -588,33 +681,74 @@ export class GeminiExplicitCacheManager {
           body: JSON.stringify(body),
         });
         if (!res.ok) {
-          const errText = await res.text().catch(() => '');
+          const errText = await readBoundedTextStrict(res, 64 * 1024, 'Gemini cache error').catch(() => '');
           if (res.status === 400 && GEMINI_BELOW_CACHE_MINIMUM_RE.test(errText)) {
             this.uncacheableKey = key;
           }
           return undefined;
         }
-        const json = (await readBoundedJsonStrict(res, 1024 * 1024, 'Gemini cachedContents')) as { name?: unknown };
+        const json = (await readBoundedJsonStrict(res, 1024 * 1024, 'Gemini cachedContents')) as {
+          name?: unknown;
+          expireTime?: unknown;
+        };
         if (typeof json.name !== 'string' || !GEMINI_RESOURCE_NAME_RE.test(json.name)) return undefined;
-        await this.evictIfFull(input.baseUrl, input.apiKey, input.fetchImpl);
+        // Generation fence: if clear()/dispose() ran while create was in flight, delete the orphan server resource!
+        if (this.generation !== startGen) {
+          await this.deleteRemoteResource(input.baseUrl, input.apiKey, json.name, input.fetchImpl);
+          return undefined;
+        }
+        const parsedExpireMs = typeof json.expireTime === 'string' ? Date.parse(json.expireTime) : Number.NaN;
+        const expiresAt = Number.isFinite(parsedExpireMs) && parsedExpireMs > now
+          ? parsedExpireMs
+          : now + GEMINI_CACHE_TTL_SECONDS * 1000;
+        await this.evictIfFull(input.baseUrl, input.apiKey, scopeHash, input.fetchImpl);
+        // Second generation fence: if clear()/dispose() ran while evictIfFull was awaiting DELETE, delete the newly created orphan resource too!
+        if (this.generation !== startGen) {
+          await this.deleteRemoteResource(input.baseUrl, input.apiKey, json.name, input.fetchImpl);
+          return undefined;
+        }
         this.entries.set(key, {
           resourceName: json.name,
-          expiresAt: now + GEMINI_CACHE_TTL_SECONDS * 1000,
+          scopeHash,
+          expiresAt,
           lastUsedAt: now,
         });
         return json.name;
       } catch {
         return undefined;
-      } finally {
-        this.inflight.delete(key);
       }
     })();
+    void createPromise.finally(() => {
+      if (this.inflight.get(key) === createPromise) {
+        this.inflight.delete(key);
+      }
+    });
 
     this.inflight.set(key, createPromise);
-    return createPromise;
+    return raceCallerSignal(createPromise, input.signal);
   }
 
-  private async evictIfFull(baseUrl: string, apiKey: string, fetchImpl: CacheFetchLike): Promise<void> {
+  private async deleteRemoteResource(
+    baseUrl: string,
+    apiKey: string,
+    resourceName: string,
+    fetchImpl: CacheFetchLike,
+  ): Promise<void> {
+    if (!GEMINI_RESOURCE_NAME_RE.test(resourceName)) return;
+    try {
+      const res = await fetchImpl(`${baseUrl.replace(/\/$/, '')}/${resourceName}`, {
+        method: 'DELETE',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
+        headers: { 'x-goog-api-key': apiKey },
+      });
+      await res.body?.cancel().catch(() => {});
+    } catch {
+      // best-effort cleanup
+    }
+  }
+
+  private async evictIfFull(baseUrl: string, apiKey: string, currentScopeHash: string, fetchImpl: CacheFetchLike): Promise<void> {
     while (this.entries.size >= GEMINI_CACHED_CONTENT_LIMIT) {
       let oldestKey: string | undefined;
       let oldestTs = Infinity;
@@ -627,30 +761,23 @@ export class GeminiExplicitCacheManager {
       if (!oldestKey) break;
       const victim = this.entries.get(oldestKey)!;
       this.entries.delete(oldestKey);
-      if (GEMINI_RESOURCE_NAME_RE.test(victim.resourceName)) {
-        await fetchImpl(`${baseUrl.replace(/\/$/, '')}/${victim.resourceName}`, {
-          method: 'DELETE',
-          redirect: 'manual',
-          headers: { 'x-goog-api-key': apiKey },
-        }).catch(() => {});
+      if (victim.scopeHash === currentScopeHash) {
+        await this.deleteRemoteResource(baseUrl, apiKey, victim.resourceName, fetchImpl);
       }
     }
   }
 
   async dispose(baseUrl: string, apiKey: string, fetchImpl: CacheFetchLike): Promise<void> {
+    this.generation += 1;
+    const currentScopeHash = this.computeScopeHash(baseUrl, apiKey);
     const victims = [...this.entries.values()];
     this.entries.clear();
     this.seenOnce.clear();
+    this.inflight.clear();
     await Promise.all(
       victims
-        .filter((v) => GEMINI_RESOURCE_NAME_RE.test(v.resourceName))
-        .map((v) =>
-          fetchImpl(`${baseUrl.replace(/\/$/, '')}/${v.resourceName}`, {
-            method: 'DELETE',
-            redirect: 'manual',
-            headers: { 'x-goog-api-key': apiKey },
-          }).catch(() => {}),
-        ),
+        .filter((v) => v.scopeHash === currentScopeHash)
+        .map((v) => this.deleteRemoteResource(baseUrl, apiKey, v.resourceName, fetchImpl)),
     );
   }
 }
@@ -677,13 +804,19 @@ export const DEFAULT_PROMPT_CACHE_WARM_MAX_MISS_STREAK = 2;
 export function normalizePromptCacheWarmingSettings(
   raw?: Partial<PromptCacheWarmingSettings>,
 ): PromptCacheWarmingSettings {
+  const rawMaxIdle = typeof raw?.maxIdleWindowMinutes === 'number' && Number.isFinite(raw.maxIdleWindowMinutes)
+    ? raw.maxIdleWindowMinutes
+    : DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.maxIdleWindowMinutes;
   const maxIdle = Math.max(
     1,
-    Math.min(MAX_PROMPT_CACHE_WARM_IDLE_MINUTES, Math.floor(raw?.maxIdleWindowMinutes ?? DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.maxIdleWindowMinutes)),
+    Math.min(MAX_PROMPT_CACHE_WARM_IDLE_MINUTES, Math.floor(rawMaxIdle)),
   );
+  const rawInterval = typeof raw?.intervalMinutes === 'number' && Number.isFinite(raw.intervalMinutes)
+    ? raw.intervalMinutes
+    : DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.intervalMinutes;
   const interval = Math.max(
     1,
-    Math.min(15, maxIdle, Math.floor(raw?.intervalMinutes ?? DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.intervalMinutes)),
+    Math.min(15, maxIdle, Math.floor(rawInterval)),
   );
   return {
     enabled: raw?.enabled ?? DEFAULT_PROMPT_CACHE_WARMING_SETTINGS.enabled,
@@ -739,17 +872,30 @@ export class PromptCacheWarmer {
 
   constructor(private readonly options: PromptCacheWarmerOptions) {
     this.settings = normalizePromptCacheWarmingSettings(options.settings);
-    this.maxMissStreak = Math.max(1, options.maxMissStreak ?? DEFAULT_PROMPT_CACHE_WARM_MAX_MISS_STREAK);
-    this.minExpectedValueRatio = options.minExpectedValueRatio ?? 1;
-    this.minCacheableTokens = options.minCacheableTokens ?? 1_024;
+    const rawMaxMissStreak = typeof options.maxMissStreak === 'number' && Number.isFinite(options.maxMissStreak)
+      ? options.maxMissStreak
+      : DEFAULT_PROMPT_CACHE_WARM_MAX_MISS_STREAK;
+    this.maxMissStreak = Math.max(1, Math.floor(rawMaxMissStreak));
+    this.minExpectedValueRatio = typeof options.minExpectedValueRatio === 'number' && Number.isFinite(options.minExpectedValueRatio)
+      ? options.minExpectedValueRatio
+      : 1;
+    this.minCacheableTokens = typeof options.minCacheableTokens === 'number' && Number.isFinite(options.minCacheableTokens)
+      ? options.minCacheableTokens
+      : 1_024;
     this.now = options.now ?? (() => Date.now());
     this.lastActivityAt = this.now();
   }
 
   updateSettings(next: Partial<PromptCacheWarmingSettings>): void {
-    this.settings = normalizePromptCacheWarmingSettings(next);
-    if (!this.settings.enabled) this.clearTimer();
-    else this.schedule();
+    this.settings = normalizePromptCacheWarmingSettings({ ...this.settings, ...next });
+    if (!this.settings.enabled) {
+      this.resetGeneration += 1;
+      this.clearTimer();
+      this.inFlightAbort?.abort();
+      this.inFlightAbort = null;
+    } else {
+      this.schedule();
+    }
   }
 
   touch(): void {
@@ -762,6 +908,7 @@ export class PromptCacheWarmer {
 
   pause(): void {
     this.paused = true;
+    this.resetGeneration += 1;
     this.clearTimer();
     this.inFlightAbort?.abort();
     this.inFlightAbort = null;
@@ -858,9 +1005,10 @@ export class PromptCacheWarmer {
     this.inFlightAbort = abort;
     try {
       const res = await this.options.ping(abort.signal);
-      if (gen !== this.resetGeneration || this.disposed) {
-        return { warmed: false, reason: 'disposed' };
-      }
+      if (this.disposed) return { warmed: false, reason: 'disposed' };
+      if (this.paused) return { warmed: false, reason: 'paused' };
+      if (!this.settings.enabled) return { warmed: false, reason: 'disabled' };
+      if (gen !== this.resetGeneration) return { warmed: false, reason: 'skipped' };
       if (res.cacheHit) this.consecutiveMisses = 0;
       else this.consecutiveMisses += 1;
       return { warmed: true, cacheHit: res.cacheHit };
@@ -868,6 +1016,9 @@ export class PromptCacheWarmer {
       if (gen === this.resetGeneration) {
         this.consecutiveMisses += 1;
       }
+      if (this.disposed) return { warmed: false, reason: 'disposed' };
+      if (this.paused) return { warmed: false, reason: 'paused' };
+      if (!this.settings.enabled) return { warmed: false, reason: 'disabled' };
       return { warmed: false, reason: 'skipped' };
     } finally {
       if (this.inFlightAbort === abort) this.inFlightAbort = null;

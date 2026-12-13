@@ -10,6 +10,7 @@ const MAX_PATTERN_LENGTH = 256;
 const MAX_GROUP_DEPTH = 24;
 const MAX_CAPTURE_GROUPS = 20;
 const MAX_NFA_STATES = 512;
+export const DEFAULT_SAFE_REGEX_MAX_INPUT_CHARS = 50_000;
 
 type CharMatcher = (code: number) => boolean;
 
@@ -86,6 +87,7 @@ class RegexParser {
   constructor(
     private readonly src: string,
     private readonly ignoreCase: boolean,
+    private readonly dotAll: boolean,
     private readonly label: string,
   ) {}
 
@@ -226,7 +228,7 @@ class RegexParser {
     }
     if (ch === '.') {
       this.pos += 1;
-      return { kind: 'matcher', match: (c) => c !== 10 && c !== 13 };
+      return { kind: 'matcher', match: this.dotAll ? () => true : (c) => c !== 10 && c !== 13 };
     }
     if (ch === '\\') {
       return this.parseEscape();
@@ -298,6 +300,7 @@ class RegexParser {
     const esc = this.src[this.pos]!;
     this.pos += 1;
     switch (esc) {
+      case 'b': return { charCode: 8, matcher: (c) => c === 8 };
       case 'd': return { matcher: isDigitCode };
       case 'D': return { matcher: (c) => !isDigitCode(c) };
       case 'w': return { matcher: isWordCode };
@@ -343,7 +346,7 @@ class RegexParser {
     const matchers: CharMatcher[] = [];
     let first = true;
     while (this.pos < this.src.length) {
-      if (this.src[this.pos] === ']' && !first) {
+      if (this.src[this.pos] === ']' && (!first || negated)) {
         this.pos += 1;
         const combined: CharMatcher = (c) => {
           for (const m of matchers) {
@@ -503,10 +506,17 @@ function compileAstToNfa(root: AstNode, label: string): Inst[] {
   return prog;
 }
 
-function checkAssertion(kind: 'start' | 'end' | 'word' | 'non-word', input: string, pos: number): boolean {
+function checkAssertion(
+  kind: 'start' | 'end' | 'word' | 'non-word',
+  input: string,
+  pos: number,
+  multiline: boolean,
+): boolean {
   switch (kind) {
-    case 'start': return pos === 0;
-    case 'end': return pos === input.length;
+    case 'start':
+      return pos === 0 || (multiline && (input.charCodeAt(pos - 1) === 10 || input.charCodeAt(pos - 1) === 13));
+    case 'end':
+      return pos === input.length || (multiline && (input.charCodeAt(pos) === 10 || input.charCodeAt(pos) === 13));
     case 'word': {
       const left = pos > 0 && isWordCode(input.charCodeAt(pos - 1));
       const right = pos < input.length && isWordCode(input.charCodeAt(pos));
@@ -525,23 +535,45 @@ interface PikeThread {
   readonly saved: Int32Array;
 }
 
+export interface SafeRegexMatch {
+  readonly match: string;
+  readonly index: number;
+  readonly endIndex: number;
+  readonly groups: readonly (string | undefined)[];
+}
+
 export class SafeRegex {
   readonly source: string;
   readonly flags: string;
   readonly stateCount: number;
+  readonly maxInputChars: number;
   private readonly prog: readonly Inst[];
   private readonly slotCount: number;
+  private readonly multiline: boolean;
 
-  constructor(source: string, flags: string, prog: readonly Inst[], groupCount: number) {
+  constructor(
+    source: string,
+    flags: string,
+    prog: readonly Inst[],
+    groupCount: number,
+    options?: { readonly multiline?: boolean | undefined; readonly maxInputChars?: number | undefined },
+  ) {
     this.source = source;
     this.flags = flags;
     this.prog = prog;
     this.stateCount = prog.length;
     this.slotCount = (groupCount + 1) * 2;
+    this.multiline = options?.multiline ?? false;
+    this.maxInputChars = options?.maxInputChars ?? DEFAULT_SAFE_REGEX_MAX_INPUT_CHARS;
+  }
+
+  private boundInput(input: string): string {
+    return input.length > this.maxInputChars ? input.slice(0, this.maxInputChars) : input;
   }
 
   /** Fast O(N * S) boolean match without allocating capture arrays. */
-  test(input: string): boolean {
+  test(rawInput: string): boolean {
+    const input = this.boundInput(rawInput);
     const prog = this.prog;
     const nStates = prog.length;
     const visited = new Int32Array(nStates);
@@ -564,7 +596,7 @@ export class SafeRegex {
         } else if (inst.op === 'save') {
           work.push(cur + 1);
         } else if (inst.op === 'assert') {
-          if (checkAssertion(inst.assertKind, input, pos)) {
+          if (checkAssertion(inst.assertKind, input, pos, this.multiline)) {
             work.push(cur + 1);
           }
         } else {
@@ -602,8 +634,15 @@ export class SafeRegex {
     return false;
   }
 
-  /** Linear-time O(N * S) leftmost-first Pike VM match returning `[fullMatch, ...groups]` or `null`. */
-  exec(input: string): (string | undefined)[] | null {
+  /**
+   * Linear-time O(N * S) leftmost-first Pike VM match starting at or after `fromIndex`,
+   * returning `{ match, index, endIndex, groups }` (where `groups` are capture groups 1..N) or `null`.
+   * Evaluates anchors (`^`, `$`) and word boundaries (`\b`, `\B`) against the full input string.
+   */
+  execWithIndex(rawInput: string, fromIndex = 0): SafeRegexMatch | null {
+    const input = this.boundInput(rawInput);
+    const startPos = Math.max(0, Math.floor(fromIndex));
+    if (startPos > input.length) return null;
     const prog = this.prog;
     const nStates = prog.length;
     const slotCount = this.slotCount;
@@ -631,7 +670,7 @@ export class SafeRegex {
           copy[inst.slot] = pos;
           work.push({ pc: cur + 1, saved: copy });
         } else if (inst.op === 'assert') {
-          if (checkAssertion(inst.assertKind, input, pos)) {
+          if (checkAssertion(inst.assertKind, input, pos, this.multiline)) {
             work.push({ pc: cur + 1, saved: frame.saved });
           }
         } else {
@@ -642,7 +681,7 @@ export class SafeRegex {
 
     const emptySlots = new Int32Array(slotCount).fill(-1);
 
-    for (let pos = 0; pos <= input.length; pos += 1) {
+    for (let pos = startPos; pos <= input.length; pos += 1) {
       gen += 1;
       // Only spawn new unanchored starting threads if we have not found a match yet (leftmost-first!)
       if (bestSaved === null) {
@@ -678,27 +717,49 @@ export class SafeRegex {
     }
 
     if (bestSaved === null) return null;
-    const out: (string | undefined)[] = [];
-    for (let g = 0; g < slotCount; g += 2) {
+    const index = bestSaved[0]!;
+    const endIndex = bestSaved[1]!;
+    const match = index >= 0 && endIndex >= index ? input.slice(index, endIndex) : '';
+    const groups: (string | undefined)[] = [];
+    for (let g = 2; g < slotCount; g += 2) {
       const start = bestSaved[g]!;
       const end = bestSaved[g + 1]!;
-      out.push(start >= 0 && end >= start ? input.slice(start, end) : undefined);
+      groups.push(start >= 0 && end >= start ? input.slice(start, end) : undefined);
     }
-    return out;
+    return { match, index, endIndex, groups };
+  }
+
+  /** Linear-time O(N * S) leftmost-first Pike VM match returning `[fullMatch, ...groups]` or `null`. */
+  exec(rawInput: string): (string | undefined)[] | null {
+    const res = this.execWithIndex(rawInput, 0);
+    if (!res) return null;
+    return [res.match, ...res.groups];
   }
 }
 
 export function compileSafeRegex(
   pattern: string,
-  options?: { readonly ignoreCase?: boolean | undefined; readonly label?: string | undefined },
+  options?: {
+    readonly ignoreCase?: boolean | undefined;
+    readonly multiline?: boolean | undefined;
+    readonly dotAll?: boolean | undefined;
+    readonly maxInputChars?: number | undefined;
+    readonly label?: string | undefined;
+  },
 ): SafeRegex {
   const label = options?.label ?? 'Safe regex';
   if (!pattern || pattern.length > MAX_PATTERN_LENGTH) {
     throw new Error(`${label} must be 1-${MAX_PATTERN_LENGTH} characters`);
   }
   const ignoreCase = options?.ignoreCase ?? false;
-  const parser = new RegexParser(pattern, ignoreCase, label);
+  const multiline = options?.multiline ?? false;
+  const dotAll = options?.dotAll ?? false;
+  const parser = new RegexParser(pattern, ignoreCase, dotAll, label);
   const ast = parser.parse();
   const prog = compileAstToNfa(ast, label);
-  return new SafeRegex(pattern, ignoreCase ? 'i' : '', prog, parser.groupCount);
+  const flags = `${ignoreCase ? 'i' : ''}${multiline ? 'm' : ''}${dotAll ? 's' : ''}`;
+  return new SafeRegex(pattern, flags, prog, parser.groupCount, {
+    multiline,
+    maxInputChars: options?.maxInputChars,
+  });
 }

@@ -1,4 +1,7 @@
-import { getDisplayWidth } from './width.ts';
+import { safeTerminalLink } from './ansi-sanitize.ts';
+import { getDisplayWidth, TAB_WIDTH } from './width.ts';
+
+export { safeTerminalLink };
 
 /**
  * 2D typed `Cell`-grid terminal buffer, copy-on-write row storage, sub-row layer compositing
@@ -104,23 +107,6 @@ export function cellsVisuallyEqual(a: Cell, b: Cell): boolean {
     && a.strikethrough === b.strikethrough
     && (a.link ?? '') === (b.link ?? '')
   );
-}
-
-/** Validate an OSC 8 hyperlink URL (http/https/mailto/file only; zero control/escape/whitespace chars). */
-export function safeTerminalLink(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048) return undefined;
-  if (/[\x00-\x20\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(trimmed)) return undefined;
-  try {
-    const u = new URL(trimmed);
-    if (u.protocol === 'http:' || u.protocol === 'https:' || u.protocol === 'mailto:' || u.protocol === 'file:') {
-      return trimmed;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
 }
 
 /** Sanitize a single cell glyph so C0/C1/bidi characters can never corrupt terminal cursor position. */
@@ -285,6 +271,7 @@ export function stringToLine(
   opts?: {
     readonly width?: number | undefined;
     readonly chrome?: boolean | undefined;
+    readonly padChrome?: boolean | undefined;
     readonly wrapJoin?: string | undefined;
     readonly verbatim?: boolean | undefined;
   },
@@ -297,6 +284,7 @@ export function stringToLine(
   let italic = false;
   let underline = false;
   let strikethrough = false;
+  let reverse = false;
   let link: string | undefined;
 
   let i = 0;
@@ -324,13 +312,53 @@ export function stringToLine(
           continue;
         }
       }
-      // CSI SGR: \x1b[...m
+      // CSI SGR: \x1b[...m (supports both `;` and ITU T.416 `:` subparameter delimiters)
       if (text[i + 1] === '[') {
-        const m = /^\x1b\[([0-9;]*)m/.exec(text.slice(i));
+        const m = /^\x1b\[([0-9;:]*)m/.exec(text.slice(i));
         if (m) {
-          const codes = m[1] ? m[1].split(';').map((s) => Number.parseInt(s, 10)) : [0];
-          for (let ci = 0; ci < codes.length; ci += 1) {
-            const c = codes[ci] ?? 0;
+          const rawTokens = m[1] ? m[1].split(';') : ['0'];
+          for (let ci = 0; ci < rawTokens.length; ci += 1) {
+            const tok = rawTokens[ci];
+            if (tok === undefined) continue;
+            if (tok.includes(':')) {
+              const subs = tok.split(':');
+              const head = subs[0] === '' ? 0 : Number.parseInt(subs[0]!, 10);
+              if (Number.isNaN(head)) continue;
+              if (head === 4) {
+                const style = subs[1] === undefined || subs[1] === '' ? 1 : Number.parseInt(subs[1], 10);
+                underline = !Number.isNaN(style) && style !== 0;
+              } else if (head === 38 || head === 48) {
+                const isBg = head === 48;
+                const mode = subs[1] !== undefined && subs[1] !== '' ? Number.parseInt(subs[1], 10) : NaN;
+                if (mode === 5 && subs[2] !== undefined && subs[2] !== '') {
+                  const idxNum = Number.parseInt(subs[2], 10);
+                  if (!Number.isNaN(idxNum)) {
+                    const idx = String(Math.max(0, Math.min(255, idxNum)));
+                    if (isBg) bg = idx;
+                    else fg = idx;
+                  }
+                } else if (mode === 2) {
+                  // ITU T.416 supports both `38:2:<colorspace>:r:g:b` (6+ parts) and shorthand `38:2:r:g:b` (5 parts)
+                  const hasCs = subs.length >= 6;
+                  const rRaw = hasCs ? subs[3] : subs[2];
+                  const gRaw = hasCs ? subs[4] : subs[3];
+                  const bRaw = hasCs ? subs[5] : subs[4];
+                  if (rRaw !== undefined && gRaw !== undefined && bRaw !== undefined) {
+                    const r = Number.parseInt(rRaw, 10);
+                    const g = Number.parseInt(gRaw, 10);
+                    const b = Number.parseInt(bRaw, 10);
+                    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+                      const hex = `#${Math.max(0, Math.min(255, r)).toString(16).padStart(2, '0')}${Math.max(0, Math.min(255, g)).toString(16).padStart(2, '0')}${Math.max(0, Math.min(255, b)).toString(16).padStart(2, '0')}`;
+                      if (isBg) bg = hex;
+                      else fg = hex;
+                    }
+                  }
+                }
+              }
+              continue;
+            }
+            const c = tok === '' ? 0 : Number.parseInt(tok, 10);
+            if (Number.isNaN(c)) continue;
             if (c === 0) {
               fg = '';
               bg = '';
@@ -339,18 +367,17 @@ export function stringToLine(
               italic = false;
               underline = false;
               strikethrough = false;
+              reverse = false;
             } else if (c === 1) bold = true;
             else if (c === 2) dim = true;
             else if (c === 3) italic = true;
             else if (c === 4) underline = true;
-            else if (c === 7) {
-              const tmp = fg;
-              fg = bg || '#111111';
-              bg = tmp || '#e5e7eb';
-            } else if (c === 9) strikethrough = true;
+            else if (c === 7) reverse = true;
+            else if (c === 9) strikethrough = true;
             else if (c === 22) { bold = false; dim = false; }
             else if (c === 23) italic = false;
             else if (c === 24) underline = false;
+            else if (c === 27) reverse = false;
             else if (c === 29) strikethrough = false;
             else if (c === 39) fg = '';
             else if (c === 49) bg = '';
@@ -358,21 +385,40 @@ export function stringToLine(
             else if (c >= 90 && c <= 97) fg = String(c - 90 + 8);
             else if (c >= 40 && c <= 47) bg = String(c - 40);
             else if (c >= 100 && c <= 107) bg = String(c - 100 + 8);
-            else if (c === 38 || c === 48) {
+            else if (c === 38 || c === 48 || c === 58) {
               const isBg = c === 48;
-              const mode = codes[ci + 1];
-              if (mode === 5 && codes[ci + 2] !== undefined) {
-                const idx = String(Math.max(0, Math.min(255, codes[ci + 2]!)));
-                if (isBg) bg = idx;
-                else fg = idx;
+              const isUnderlineColor = c === 58;
+              const modeRaw = rawTokens[ci + 1];
+              const mode = modeRaw !== undefined && !modeRaw.includes(':') ? Number.parseInt(modeRaw, 10) : NaN;
+              if (mode === 5 && rawTokens[ci + 2] !== undefined && !rawTokens[ci + 2]!.includes(':')) {
+                if (!isUnderlineColor) {
+                  const idxNum = Number.parseInt(rawTokens[ci + 2]!, 10);
+                  if (!Number.isNaN(idxNum)) {
+                    const idx = String(Math.max(0, Math.min(255, idxNum)));
+                    if (isBg) bg = idx;
+                    else fg = idx;
+                  }
+                }
                 ci += 2;
-              } else if (mode === 2 && codes[ci + 4] !== undefined) {
-                const r = Math.max(0, Math.min(255, codes[ci + 2]!));
-                const g = Math.max(0, Math.min(255, codes[ci + 3]!));
-                const b = Math.max(0, Math.min(255, codes[ci + 4]!));
-                const hex = `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
-                if (isBg) bg = hex;
-                else fg = hex;
+              } else if (
+                mode === 2
+                && rawTokens[ci + 2] !== undefined && !rawTokens[ci + 2]!.includes(':')
+                && rawTokens[ci + 3] !== undefined && !rawTokens[ci + 3]!.includes(':')
+                && rawTokens[ci + 4] !== undefined && !rawTokens[ci + 4]!.includes(':')
+              ) {
+                if (!isUnderlineColor) {
+                  const rNum = Number.parseInt(rawTokens[ci + 2]!, 10);
+                  const gNum = Number.parseInt(rawTokens[ci + 3]!, 10);
+                  const bNum = Number.parseInt(rawTokens[ci + 4]!, 10);
+                  if (!Number.isNaN(rNum) && !Number.isNaN(gNum) && !Number.isNaN(bNum)) {
+                    const r = Math.max(0, Math.min(255, rNum));
+                    const g = Math.max(0, Math.min(255, gNum));
+                    const b = Math.max(0, Math.min(255, bNum));
+                    const hex = `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+                    if (isBg) bg = hex;
+                    else fg = hex;
+                  }
+                }
                 ci += 4;
               }
             }
@@ -387,8 +433,8 @@ export function stringToLine(
           continue;
         }
       }
-      // Skip any non-OSC-8 OSC, APC (`\x1b_`), DCS (`\x1bP`), or PM (`\x1b^`) sequence completely
-      if (text[i + 1] === ']' || text[i + 1] === '_' || text[i + 1] === 'P' || text[i + 1] === '^') {
+      // Skip any non-OSC-8 OSC, APC (`\x1b_`), DCS (`\x1bP`), PM (`\x1b^`), or SOS (`\x1bX`) sequence completely
+      if (text[i + 1] === ']' || text[i + 1] === '_' || text[i + 1] === 'P' || text[i + 1] === '^' || text[i + 1] === 'X') {
         const bell = text.indexOf('\x07', i + 2);
         const st = text.indexOf('\x1b\\', i + 2);
         if (bell !== -1 && (st === -1 || bell < st)) {
@@ -403,6 +449,12 @@ export function stringToLine(
         i = text.length;
         continue;
       }
+      // Skip 2-byte / nF ESC sequences (e.g. `\x1bc` RIS, `\x1b7` DECSC, `\x1b(B` G0 charset)
+      const nfEsc = /^\x1b[ -/]*[0-~]/.exec(text.slice(i));
+      if (nfEsc) {
+        i += nfEsc[0].length;
+        continue;
+      }
       i += 1;
       continue;
     }
@@ -410,6 +462,27 @@ export function stringToLine(
     const cp = text.codePointAt(i)!;
     const ch = String.fromCodePoint(cp);
     i += ch.length;
+
+    if (cp === 0x09) {
+      const effectiveFg = reverse ? (bg || '#111111') : fg;
+      const effectiveBg = reverse ? (fg || '#e5e7eb') : bg;
+      for (let t = 0; t < TAB_WIDTH; t += 1) {
+        if (opts?.width !== undefined && cells.length + 1 > opts.width) break;
+        cells.push({
+          char: ' ',
+          fg: effectiveFg,
+          bg: effectiveBg,
+          bold,
+          dim,
+          underline,
+          italic,
+          strikethrough,
+          ...(link !== undefined ? { link } : {}),
+          ...(opts?.chrome ? { chrome: true } : {}),
+        });
+      }
+      continue;
+    }
 
     const w = getDisplayWidth(ch);
     if (w === 0) {
@@ -439,10 +512,12 @@ export function stringToLine(
     }
 
     const safeCh = sanitizeCellChar(ch);
+    const effectiveFg = reverse ? (bg || '#111111') : fg;
+    const effectiveBg = reverse ? (fg || '#e5e7eb') : bg;
     const cell: Cell = {
       char: safeCh,
-      fg,
-      bg,
+      fg: effectiveFg,
+      bg: effectiveBg,
       bold,
       dim,
       underline,
@@ -455,8 +530,8 @@ export function stringToLine(
     if (w === 2) {
       cells.push({
         char: '',
-        fg,
-        bg,
+        fg: effectiveFg,
+        bg: effectiveBg,
         bold,
         dim,
         underline,
@@ -471,7 +546,7 @@ export function stringToLine(
   if (opts?.width !== undefined) {
     while (cells.length < opts.width) {
       const empty = createEmptyCell();
-      if (opts.chrome) empty.chrome = true;
+      if (opts.chrome || opts.padChrome) empty.chrome = true;
       cells.push(empty);
     }
     if (cells.length > opts.width) {
@@ -551,16 +626,44 @@ export class TerminalBuffer {
   setCell(x: number, y: number, next: Cell): void {
     if (y < 0 || y >= this.height || x < 0 || x >= this.width) return;
     const current = this.cells[y]![x]!;
+    const nextIsWide = next.char !== '' && getDisplayWidth(next.char) > 1;
+    const adjusted: Cell =
+      nextIsWide && x === this.width - 1
+        ? { ...next, char: ' ' }
+        : next;
+    const adjustedIsWide = adjusted.char !== '' && getDisplayWidth(adjusted.char) > 1;
     if (
-      cellsVisuallyEqual(current, next)
-      && current.chrome === next.chrome
-      && current.wrapJoin === next.wrapJoin
-      && current.verbatim === next.verbatim
+      cellsVisuallyEqual(current, adjusted)
+      && current.chrome === adjusted.chrome
+      && current.wrapJoin === adjusted.wrapJoin
+      && current.verbatim === adjusted.verbatim
     ) {
       return;
     }
     const row = this.ensureOwnRow(y);
-    row[x] = cloneCell(next);
+    const prevWasWide = current.char !== '' && getDisplayWidth(current.char) > 1;
+    const prevWasCont = current.char === '';
+
+    // Repair split wide glyphs when overwriting either half with an incompatible cell
+    if (prevWasWide && !adjustedIsWide && x + 1 < this.width && row[x + 1]!.char === '') {
+      row[x + 1] = { ...row[x + 1]!, char: ' ' };
+    }
+    if (prevWasCont && adjusted.char !== '' && x > 0) {
+      const left = row[x - 1]!;
+      if (left.char !== '' && getDisplayWidth(left.char) > 1) {
+        row[x - 1] = { ...left, char: ' ' };
+      }
+    }
+
+    row[x] = cloneCell(adjusted);
+    if (adjustedIsWide && x + 1 < this.width) {
+      // If overwriting a wide glyph at x+1, repair its continuation at x+2
+      const right = row[x + 1]!;
+      if (right.char !== '' && getDisplayWidth(right.char) > 1 && x + 2 < this.width && row[x + 2]!.char === '') {
+        row[x + 2] = { ...row[x + 2]!, char: ' ' };
+      }
+      row[x + 1] = { ...cloneCell(adjusted), char: '' };
+    }
     this.dirtyRows[y] = true;
   }
 
@@ -633,6 +736,9 @@ export function dimGrid(grid: TerminalBuffer, opts?: DimGridOptions): void {
         bg: blend(c.bg, fallbackBg),
         bold: false,
       });
+      if (c.char !== '' && getDisplayWidth(c.char) > 1) {
+        x += 1;
+      }
     }
   }
 }
@@ -775,7 +881,7 @@ export class DiffEngine {
     cursor?: { readonly row: number; readonly col: number; readonly visible: boolean },
     clearScreen = false,
   ): string {
-    const fullRedraw = !oldBuf || oldBuf.width !== newBuf.width || oldBuf.height !== newBuf.height;
+    const fullRedraw = clearScreen || !oldBuf || oldBuf.width !== newBuf.width || oldBuf.height !== newBuf.height;
     if (fullRedraw) this.reset();
 
     const parts: string[] = [];
@@ -799,7 +905,13 @@ export class DiffEngine {
           // Wide-glyph continuation cell: terminal cursor already advanced 2 cols on lead cell
           continue;
         }
-        if (oldRow && cellsVisuallyEqual(oldRow[x]!, nc)) {
+        const isWideLead = getDisplayWidth(nc.char) > 1;
+        const contChanged =
+          isWideLead
+          && oldRow !== null
+          && x + 1 < newBuf.width
+          && !cellsVisuallyEqual(oldRow[x + 1]!, newRow[x + 1]!);
+        if (oldRow && cellsVisuallyEqual(oldRow[x]!, nc) && !contChanged) {
           continue;
         }
 

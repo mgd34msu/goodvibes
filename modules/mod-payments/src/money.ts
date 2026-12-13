@@ -5,6 +5,8 @@
 
 export type MinorUnits = number;
 
+export const MAX_PARSEABLE_MINOR_UNITS = 1_000_000_000_000;
+
 const ZERO_DECIMAL_CURRENCIES = new Set([
   'BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'MGA',
   'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
@@ -26,52 +28,180 @@ export function currencyScale(currency: string): number {
 }
 
 /**
- * Parse a decimal amount (string like "$19.99", "1,234.50", or finite number) into exact integer minor units.
- * Returns `null` on invalid, negative, NaN, or sub-minor-unit overflow inputs.
+ * Parse a decimal amount (string like "$19.99", "1,234.50", "€19,99", or finite number) into exact integer minor units.
+ * Returns `null` on invalid, negative, NaN, foreign currency marker conflict, malformed comma grouping,
+ * or sub-minor-unit overflow inputs.
  */
 export function parseMinorUnits(raw: string | number, currency = 'USD'): MinorUnits | null {
-  const digits = currencyMinorDigits(currency);
+  const code = currency.trim().toUpperCase() || 'USD';
+  const digits = currencyMinorDigits(code);
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw) || raw < 0) return null;
-    const scaled = Math.round(raw * 10 ** digits);
-    if (!Number.isSafeInteger(scaled)) return null;
+    const exact = raw * 10 ** digits;
+    const scaled = Math.round(exact);
+    if (!Number.isSafeInteger(scaled) || scaled > MAX_PARSEABLE_MINOR_UNITS || Math.abs(exact - scaled) > 1e-6) return null;
     return scaled;
   }
-  const cleaned = raw
-    .trim()
-    .replace(/^[A-Z]{3}\s*/i, '')
-    .replace(/^[$€£¥₹₩฿₫₪₱]/, '')
-    .replace(/,/g, '')
-    .trim();
-  if (!cleaned || cleaned.startsWith('-')) return null;
-  const m = /^(\d+)(?:\.(\d+))?$/.exec(cleaned);
-  if (!m) return null;
-  const whole = Number.parseInt(m[1]!, 10);
-  const fracRaw = m[2] ?? '';
+  let s = raw.trim();
+  if (!s || s.startsWith('-') || s.startsWith('−')) return null;
+
+  // 1. Validate & strip prefixed dollar markers (US$, CA$, AU$, NZ$, HK$, SG$, MX$, NT$, C$, A$, S$, R$, etc.)
+  const dollarPrefMatch = LEAD_DOLLAR_PREFIX_RE.exec(s);
+  if (dollarPrefMatch) {
+    const marker = dollarPrefMatch[1]!.toUpperCase();
+    if (DOLLAR_PREFIX_CODES[marker] !== code) return null;
+    s = s.slice(dollarPrefMatch[0].length).trim();
+  }
+
+  // 2. Validate & strip leading 3-letter ISO currency code (e.g. "USD 19.99", "EUR19.99")
+  const leadIsoMatch = /^([A-Za-z]{3})(?![A-Za-z])\s*/.exec(s);
+  if (leadIsoMatch) {
+    const prefCode = leadIsoMatch[1]!.toUpperCase();
+    if (prefCode !== code) return null;
+    s = s.slice(leadIsoMatch[0].length).trim();
+  }
+
+  // 3. Validate & strip leading currency symbol (€, £, ¥, ₹, ₩, $, etc.)
+  const leadSymMatch = /^(\p{Sc})\s*/u.exec(s);
+  if (leadSymMatch) {
+    const sym = leadSymMatch[1]!;
+    const allowed = CURRENCY_SYMBOL_CODES[sym];
+    if (!allowed || !allowed.includes(code)) return null;
+    s = s.slice(leadSymMatch[0].length).trim();
+  }
+
+  // 4. Validate & strip trailing 3-letter ISO currency code (e.g. "19.99 USD", "19.99EUR")
+  const trailIsoMatch = /(?:\s+|(?<=[\d\p{Sc}]))([A-Za-z]{3})$/u.exec(s);
+  if (trailIsoMatch) {
+    const suffCode = trailIsoMatch[1]!.toUpperCase();
+    if (suffCode !== code) return null;
+    s = s.slice(0, s.length - trailIsoMatch[0].length).trim();
+  }
+
+  // 5. Validate & strip trailing prefixed dollar markers (e.g. "19.99 US$", "19.99 SG$", "500.00 NT$")
+  const trailDollarPrefMatch = TRAIL_DOLLAR_PREFIX_RE.exec(s);
+  if (trailDollarPrefMatch) {
+    const marker = trailDollarPrefMatch[1]!.toUpperCase();
+    if (DOLLAR_PREFIX_CODES[marker] !== code) return null;
+    s = s.slice(0, s.length - trailDollarPrefMatch[0].length).trim();
+  }
+
+  // 6. Validate & strip trailing currency symbol (e.g. "19,99 €")
+  const trailSymMatch = /\s*(\p{Sc})$/u.exec(s);
+  if (trailSymMatch) {
+    const sym = trailSymMatch[1]!;
+    const allowed = CURRENCY_SYMBOL_CODES[sym];
+    if (!allowed || !allowed.includes(code)) return null;
+    s = s.slice(0, s.length - trailSymMatch[0].length).trim();
+  }
+
+  // Reject any remaining currency symbol, sign, or non-numeric ornament
+  if (!s || s.startsWith('-') || s.startsWith('−') || /\p{Sc}/u.test(s)) return null;
+
+  // 7. Strict Unicode space-group and comma/dot grouping grammar (matching v3 `money-parsing.ts`; never blindly strips separators)
+  const hasSpaceGroup = GROUP_WS_RE.test(s);
+  const hasComma = s.includes(',');
+  const hasDot = s.includes('.');
+  let wholeStr: string;
+  let fracRaw = '';
+
+  if (hasSpaceGroup) {
+    const spaceMatch = SPACE_GROUP_PARSE_RE.exec(s);
+    if (!spaceMatch) return null;
+    if (spaceMatch[2] === ',' && (digits === 0 || spaceMatch[3]!.length > digits)) {
+      return null;
+    }
+    wholeStr = spaceMatch[1]!.replace(GROUP_WS_GLOBAL_RE, '');
+    fracRaw = spaceMatch[3] ?? '';
+  } else if (hasComma && hasDot) {
+    // Both separators present: require strict thousands grouping before the decimal mark
+    const usMatch = /^([1-9]\d{0,2}(?:,\d{3})+)\.(\d+)$/.exec(s);
+    const euMatch = /^([1-9]\d{0,2}(?:\.\d{3})+),(\d+)$/.exec(s);
+    if (usMatch) {
+      wholeStr = usMatch[1]!.replace(/,/g, '');
+      fracRaw = usMatch[2]!;
+    } else if (euMatch) {
+      wholeStr = euMatch[1]!.replace(/\./g, '');
+      fracRaw = euMatch[2]!;
+    } else {
+      return null;
+    }
+  } else if (hasComma) {
+    // Comma only (no dot): either strict thousands grouping (`1,234` / `1,234,567`) or
+    // unambiguous European decimal comma (`19,99`, `1,5`) when `digits > 0` and frac length <= digits.
+    const thousandsMatch = /^([1-9]\d{0,2}(?:,\d{3})+)$/.exec(s);
+    if (thousandsMatch) {
+      // In 3-decimal currencies (KWD/BHD/OMR), a single `1,234` comma split is ambiguous -> refuse
+      if (digits === 3 && /^[1-9]\d{0,2},\d{3}$/.test(s)) return null;
+      wholeStr = thousandsMatch[1]!.replace(/,/g, '');
+    } else {
+      const euDecimalMatch = /^(\d+),(\d+)$/.exec(s);
+      if (!euDecimalMatch || digits === 0 || euDecimalMatch[2]!.length > digits) {
+        return null;
+      }
+      wholeStr = euDecimalMatch[1]!;
+      fracRaw = euDecimalMatch[2]!;
+    }
+  } else if (hasDot) {
+    // Dot only (no comma):
+    // - Multi-dot EU thousands (`1.234.567`) for any currency
+    // - Dot-grouped thousands (`1.000`, `1.234`, `500.000`) when `digits !== 3` (matching v3 `money-parsing.ts` and `hasComma`)
+    // - Standard decimal (`19.99`, `1.000 KWD`, `12.345 KWD`) otherwise
+    const multiDotThousands = /^([1-9]\d{0,2}(?:\.\d{3}){2,})$/.exec(s);
+    const dotThousands = digits !== 3 ? /^([1-9]\d{0,2}(?:\.\d{3})+)$/.exec(s) : null;
+    if (multiDotThousands) {
+      wholeStr = multiDotThousands[1]!.replace(/\./g, '');
+    } else if (dotThousands) {
+      wholeStr = dotThousands[1]!.replace(/\./g, '');
+    } else {
+      const singleDot = /^(\d+)\.(\d+)$/.exec(s);
+      if (!singleDot) return null;
+      wholeStr = singleDot[1]!;
+      fracRaw = singleDot[2]!;
+    }
+  } else {
+    if (!/^\d+$/.test(s)) return null;
+    wholeStr = s;
+  }
+
+  const whole = Number.parseInt(wholeStr, 10);
+  if (!Number.isSafeInteger(whole)) return null;
   if (fracRaw.length > digits) {
-    // Reject extra non-zero sub-minor digits to prevent silent rounding discrepancies
-    const extra = fracRaw.slice(digits);
-    if (/[1-9]/.test(extra)) return null;
+    return null;
   }
   const fracPadded = fracRaw.slice(0, digits).padEnd(digits, '0');
   const frac = digits === 0 ? 0 : Number.parseInt(fracPadded, 10);
   const total = whole * 10 ** digits + frac;
-  return Number.isSafeInteger(total) ? total : null;
+  return Number.isSafeInteger(total) && total <= MAX_PARSEABLE_MINOR_UNITS ? total : null;
+}
+
+/** A reduction's text with its one sign or its parentheses taken off, or null. */
+function unsignedAmountText(raw: string): string | null {
+  let text = raw.trim();
+  if (text.startsWith('(') && text.endsWith(')')) {
+    text = text.slice(1, -1).trim();
+  } else {
+    // One minus/en-dash sign, before the number: "-5.00", "−$5.00", "–$5.00", "$-5.00", "USD -5.00".
+    const signs = text.match(/[-−–]/g)?.length ?? 0;
+    const digitIdx = text.search(/\d/);
+    if (signs === 1 && digitIdx >= 0 && text.search(/[-−–]/) < digitIdx) {
+      text = text.replace(/[-−–]/, '').trim();
+    }
+  }
+  return /[-−–()]/.test(text) ? null : text;
 }
 
 /**
- * Parse a discount string (may carry a leading `-` or parentheses `($5.00)`), returning a non-negative integer MinorUnits.
+ * Parse a discount string (may carry a leading `-`/`−`/`–`, inner sign `$-5.00` / `USD -5.00`,
+ * or parentheses `($5.00)`), returning a non-negative integer MinorUnits.
  */
 export function parseDiscountMinorUnits(raw: string | number, currency = 'USD'): MinorUnits | null {
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw)) return null;
     return parseMinorUnits(Math.abs(raw), currency);
   }
-  const trimmed = raw.trim();
-  const unwrapped = trimmed.startsWith('(') && trimmed.endsWith(')')
-    ? trimmed.slice(1, -1).trim()
-    : trimmed.replace(/^[-−]\s*/, '');
-  return parseMinorUnits(unwrapped, currency);
+  const unwrapped = unsignedAmountText(raw);
+  return unwrapped === null ? null : parseMinorUnits(unwrapped, currency);
 }
 
 export function parseQuantity(raw: string | number): number | null {
@@ -106,4 +236,492 @@ export function minorUnitsToMajor(minor: MinorUnits, currency = 'USD'): number {
 
 export function minorUnitsToUsd(minor: MinorUnits): number {
   return minorUnitsToMajor(minor, 'USD');
+}
+
+/**
+ * Convert an exact minor-unit amount in `currency` into a conservative USD spend-cap amount.
+ * - For `USD`, returns exact `minorUnitsToMajor(minor, 'USD')`.
+ * - For any non-USD currency, REQUIRES an explicit positive finite `fxRateToUsd` (1 major unit of `currency` in USD);
+ *   fails closed (`null`) if no FX rate is supplied so foreign amounts can NEVER be compared raw against USD caps.
+ * - Rounds UP to the nearest cent so fractional FX conversion can never bypass a spend cap.
+ */
+export function convertMinorUnitsToUsd(
+  minor: MinorUnits,
+  currency: string,
+  fxRateToUsd?: number | undefined,
+): number | null {
+  const code = currency.trim().toUpperCase() || 'USD';
+  if (!Number.isSafeInteger(minor) || minor < 0) return null;
+  if (code === 'USD') {
+    return minorUnitsToMajor(minor, 'USD');
+  }
+  if (typeof fxRateToUsd !== 'number' || !Number.isFinite(fxRateToUsd) || fxRateToUsd <= 0) {
+    return null;
+  }
+  const major = minorUnitsToMajor(minor, code);
+  const rawUsd = major * fxRateToUsd;
+  if (!Number.isFinite(rawUsd)) return null;
+  // Round up to nearest cent (with tiny epsilon to avoid floating point artifacts like 19.99 * 100 = 1999.0000000000002)
+  return Math.ceil(rawUsd * 100 - 1e-9) / 100;
+}
+
+const ISO_CURRENCY_CODES = new Set([
+  'AED', 'AFN', 'ALL', 'AMD', 'ANG', 'AOA', 'ARS', 'AUD', 'AWG', 'AZN',
+  'BAM', 'BBD', 'BDT', 'BGN', 'BHD', 'BIF', 'BMD', 'BND', 'BOB', 'BRL',
+  'BSD', 'BTN', 'BWP', 'BYN', 'BZD', 'CAD', 'CDF', 'CHF', 'CLP', 'CNY',
+  'COP', 'CRC', 'CUP', 'CVE', 'CZK', 'DJF', 'DKK', 'DOP', 'DZD', 'EGP',
+  'ERN', 'ETB', 'EUR', 'FJD', 'FKP', 'GBP', 'GEL', 'GHS', 'GIP', 'GMD',
+  'GNF', 'GTQ', 'GYD', 'HKD', 'HNL', 'HRK', 'HTG', 'HUF', 'IDR', 'ILS',
+  'INR', 'IQD', 'IRR', 'ISK', 'JMD', 'JOD', 'JPY', 'KES', 'KGS', 'KHR',
+  'KMF', 'KPW', 'KRW', 'KWD', 'KYD', 'KZT', 'LAK', 'LBP', 'LKR', 'LRD',
+  'LSL', 'LYD', 'MAD', 'MDL', 'MGA', 'MKD', 'MMK', 'MNT', 'MOP', 'MRU',
+  'MUR', 'MVR', 'MWK', 'MXN', 'MYR', 'MZN', 'NAD', 'NGN', 'NIO', 'NOK',
+  'NPR', 'NZD', 'OMR', 'PAB', 'PEN', 'PGK', 'PHP', 'PKR', 'PLN', 'PYG',
+  'QAR', 'RON', 'RSD', 'RUB', 'RWF', 'SAR', 'SBD', 'SCR', 'SDG', 'SEK',
+  'SGD', 'SHP', 'SLE', 'SLL', 'SOS', 'SRD', 'SSP', 'STN', 'SVC', 'SYP',
+  'SZL', 'THB', 'TJS', 'TMT', 'TND', 'TOP', 'TRY', 'TTD', 'TWD', 'TZS',
+  'UAH', 'UGX', 'USD', 'UYU', 'UZS', 'VED', 'VES', 'VND', 'VUV', 'WST',
+  'XAF', 'XCD', 'XCG', 'XDR', 'XOF', 'XPF', 'YER', 'ZAR', 'ZMW', 'ZWG',
+  'ZWL',
+]);
+
+const DOLLAR_PREFIX_CODES: Readonly<Record<string, string>> = {
+  'US$': 'USD',
+  'CA$': 'CAD',
+  'C$': 'CAD',
+  'AU$': 'AUD',
+  'A$': 'AUD',
+  'NZ$': 'NZD',
+  'HK$': 'HKD',
+  'S$': 'SGD',
+  'SG$': 'SGD',
+  'MX$': 'MXN',
+  'R$': 'BRL',
+  'NT$': 'TWD',
+  'TW$': 'TWD',
+  'CL$': 'CLP',
+  'AR$': 'ARS',
+  'CO$': 'COP',
+  'FJ$': 'FJD',
+  'BB$': 'BBD',
+  'JM$': 'JMD',
+  'TT$': 'TTD',
+  'EC$': 'XCD',
+  'N$': 'NAD',
+  'Z$': 'ZWL',
+};
+
+const DOLLAR_PREFIX_PATTERN = Object.keys(DOLLAR_PREFIX_CODES)
+  .sort((a, b) => b.length - a.length)
+  .map((k) => k.replace(/\$/g, '\\$'))
+  .join('|');
+const LEAD_DOLLAR_PREFIX_RE = new RegExp(`^(${DOLLAR_PREFIX_PATTERN})\\s*`, 'i');
+const TRAIL_DOLLAR_PREFIX_RE = new RegExp(`(?:\\s+|(?<=[\\d]))(${DOLLAR_PREFIX_PATTERN})$`, 'i');
+
+const DOLLAR_SIGN_CURRENCIES: readonly string[] = [
+  'USD', 'CAD', 'AUD', 'NZD', 'SGD', 'HKD', 'MXN', 'ARS', 'CLP', 'COP',
+  'TWD', 'FJD', 'BBD', 'JMD', 'TTD', 'XCD', 'NAD', 'ZWL', 'BND', 'BMD',
+  'KYD', 'UYU', 'DOP', 'BZD', 'BSD', 'GYD', 'LRD', 'SRD', 'SBD',
+];
+
+const CURRENCY_SYMBOL_CODES: Readonly<Record<string, readonly string[]>> = {
+  '$': DOLLAR_SIGN_CURRENCIES,
+  '＄': DOLLAR_SIGN_CURRENCIES,
+  '﹩': DOLLAR_SIGN_CURRENCIES,
+  '€': ['EUR'],
+  '£': ['GBP'],
+  '￡': ['GBP'],
+  '¥': ['JPY', 'CNY'],
+  '￥': ['JPY', 'CNY'],
+  '₹': ['INR'],
+  '₩': ['KRW'],
+  '￦': ['KRW'],
+  '฿': ['THB'],
+  '₫': ['VND'],
+  '₪': ['ILS'],
+  '₱': ['PHP'],
+  '₽': ['RUB'],
+  '₺': ['TRY'],
+  '₴': ['UAH'],
+  '₦': ['NGN'],
+  '₡': ['CRC'],
+  '₲': ['PYG'],
+  '₵': ['GHS'],
+  '₸': ['KZT'],
+  '₼': ['AZN'],
+  '₾': ['GEL'],
+  '₭': ['LAK'],
+  '₮': ['MNT'],
+  '៛': ['KHR'],
+  '֏': ['AMD'],
+  '৳': ['BDT'],
+  '₨': ['INR', 'LKR', 'NPR', 'PKR', 'MUR', 'SCR'],
+  '﷼': ['SAR', 'IRR', 'OMR', 'QAR', 'YER'],
+};
+
+const UNICODE_GROUP_WS = '[\\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
+const GROUP_WS = '[ \\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
+const INLINE_WS = '[ \\t\\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
+const INLINE_WS_CHAR_RE = new RegExp(`^${INLINE_WS}$`);
+const GROUP_WS_RE = new RegExp(GROUP_WS);
+const GROUP_WS_GLOBAL_RE = new RegExp(GROUP_WS, 'g');
+const SPACE_GROUP_PARSE_RE = new RegExp(`^([1-9]\\d{0,2}(?:${GROUP_WS}\\d{3})+)(?:([.,])(\\d+))?$`);
+const SPACE_GROUP_SPLIT_RE = new RegExp(`^([1-9]\\d{0,2}(?:${GROUP_WS}\\d{3})+)(?:[.,](\\d+))?$`);
+const LEADING_GROUP_WS_DIGIT_RE = new RegExp(`^${GROUP_WS}\\d`);
+const PERCENT_TOKEN_RE = new RegExp(`(?<![\\p{Sc}\\d.,])\\d+(?:[.,]\\d+)?${INLINE_WS}*%`, 'gu');
+const GLUED_NUM_SUFFIX = '(?:[eE][+-]?\\d+|[kKmMbB](?![A-Za-z])|[xX][0-9a-fA-F]+)';
+const REMAINDER_LEAD_SYM_RE = new RegExp(`\\p{Sc}${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'u');
+const REMAINDER_TRAIL_SYM_RE = new RegExp(
+  `\\d(?:${GLUED_NUM_SUFFIX})?${INLINE_WS}*(?:[A-Za-z]{1,3}\\$|\\p{Sc}|\\(${INLINE_WS}*(?:[A-Za-z]{1,3}\\$|\\p{Sc})${INLINE_WS}*\\))`,
+  'u',
+);
+const ISO_CODE_PATTERN = [...ISO_CURRENCY_CODES].join('|');
+const LEAD_ISO_DIGIT_RE = new RegExp(`(?<![A-Za-z])(?:${ISO_CODE_PATTERN})${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'i');
+const TRAIL_DIGIT_ISO_RE = new RegExp(
+  `\\d(?:${GLUED_NUM_SUFFIX})?${INLINE_WS}*(?:(?:${ISO_CODE_PATTERN})(?![A-Za-z])|\\(${INLINE_WS}*(?:${ISO_CODE_PATTERN})${INLINE_WS}*\\))`,
+  'i',
+);
+
+const MONETARY_TOKEN_RE = new RegExp(
+  `(?<!(?:^|[^\\w])[-−–]|(?<![A-Za-z])(?:${ISO_CODE_PATTERN})[-−–]|(?:^|[^\\w])[-−–](?:${ISO_CODE_PATTERN})${INLINE_WS}+)`
+  + '(?:'
+    + `(?<![A-Za-z])(${DOLLAR_PREFIX_PATTERN})${INLINE_WS}*`
+    + `|(?<![A-Za-z])([A-Za-z]{1,3})\\$${INLINE_WS}*`
+    + `|(?<![A-Za-z])([A-Za-z]{3})(?:(${INLINE_WS}*)(\\p{Sc}))?(${INLINE_WS}*)`
+    + `|(?:(?<![A-Za-z])(\\$)|((?!\\$)\\p{Sc}))${INLINE_WS}*`
+    + `|(?<![\\d.,A-Za-z\\p{Sc}]|\\d(?:['\\u2019_]|[eE][+-])|(?<!\\d[.,]\\d*)\\d${GROUP_WS}|\\p{Sc}${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?|(?<![A-Za-z])(?:${ISO_CODE_PATTERN})${INLINE_WS}*[-−–]${INLINE_WS}*|(?:^|[^\\w])[-−–][A-Za-z]{3}${INLINE_WS}+)`
+  + ')'
+  + '('
+    + '(?:'
+      + '[1-9]\\d{0,2}(?:,\\d{3})+\\.\\d+'
+      + '|[1-9]\\d{0,2}(?:\\.\\d{3})+,\\d+'
+      + `|[1-9]\\d{0,2}(?:${GROUP_WS}\\d{3})+[.,]\\d+`
+      + '|\\d+\\.\\d+'
+      + '|\\d+,\\d+'
+    + `)(?![\\d]|[.,][\\d.,]|${INLINE_WS}*%|${UNICODE_GROUP_WS}\\d|['\\u2019_]\\d)`
+    + '|(?:'
+      + `[1-9]\\d{0,2}(?:${GROUP_WS}\\d{3})+`
+      + '|[1-9]\\d{0,2}(?:,\\d{3})+'
+      + '|[1-9]\\d{0,2}(?:\\.\\d{3}){2,}'
+      + '|\\d+'
+    + `)(?![\\d]|[.,][\\d.,]|${INLINE_WS}*%|${GROUP_WS}\\d|['\\u2019_]\\d)`
+  + ')'
+  + '(?:'
+    + `(${INLINE_WS}*)(?:`
+      + `(${DOLLAR_PREFIX_PATTERN})(?!${INLINE_WS}*\\d)`
+      + `|([A-Za-z]{1,3}\\$)(?!${INLINE_WS}*\\d)`
+      + `|(\\p{Sc})(?!${INLINE_WS}*\\d)`
+      + `|([A-Za-z]{3})\\b(?!${INLINE_WS}*(?:\\p{Sc}${INLINE_WS}*)?\\d)`
+    + ')'
+    + '|(?![A-Za-z])'
+  + ')'
+  + `(?:${INLINE_WS}*\\(${INLINE_WS}*(?:(${DOLLAR_PREFIX_PATTERN})|([A-Za-z]{1,3}\\$)|(\\p{Sc})|([A-Za-z]{3}))${INLINE_WS}*\\))?`,
+  'giu',
+);
+
+interface ScannedMonetaryToken {
+  readonly start: number;
+  readonly end: number;
+  readonly numRaw: string;
+  readonly wholeStr: string;
+  readonly fracStr: string;
+  readonly hasCurrencyMarker: boolean;
+  readonly isForeign: boolean;
+  readonly isAccountingNegative: boolean;
+}
+
+function isEnclosedInAccountingParens(text: string, start: number, end: number): boolean {
+  let left = start - 1;
+  while (left >= 0 && INLINE_WS_CHAR_RE.test(text[left]!)) {
+    left -= 1;
+  }
+  if (left < 0 || text[left] !== '(') return false;
+  let right = end;
+  while (right < text.length && INLINE_WS_CHAR_RE.test(text[right]!)) {
+    right += 1;
+  }
+  return right < text.length && text[right] === ')';
+}
+
+function splitScannedNumber(
+  numRaw: string,
+  digits: number,
+): { readonly wholeStr: string; readonly fracStr: string } | null {
+  if (GROUP_WS_RE.test(numRaw)) {
+    const spaceMatch = SPACE_GROUP_SPLIT_RE.exec(numRaw);
+    if (!spaceMatch) return null;
+    return {
+      wholeStr: spaceMatch[1]!.replace(GROUP_WS_GLOBAL_RE, ''),
+      fracStr: spaceMatch[2] ?? '',
+    };
+  }
+  const hasComma = numRaw.includes(',');
+  const hasDot = numRaw.includes('.');
+  if (hasComma && hasDot) {
+    const usMatch = /^([1-9]\d{0,2}(?:,\d{3})+)\.(\d+)$/.exec(numRaw);
+    if (usMatch) return { wholeStr: usMatch[1]!.replace(/,/g, ''), fracStr: usMatch[2]! };
+    const euMatch = /^([1-9]\d{0,2}(?:\.\d{3})+),(\d+)$/.exec(numRaw);
+    if (euMatch) return { wholeStr: euMatch[1]!.replace(/\./g, ''), fracStr: euMatch[2]! };
+    return null;
+  }
+  if (hasComma) {
+    const thousandsMatch = /^([1-9]\d{0,2}(?:,\d{3})+)$/.exec(numRaw);
+    if (thousandsMatch) return { wholeStr: thousandsMatch[1]!.replace(/,/g, ''), fracStr: '' };
+    const euDecimalMatch = /^(\d+),(\d+)$/.exec(numRaw);
+    if (euDecimalMatch) return { wholeStr: euDecimalMatch[1]!, fracStr: euDecimalMatch[2]! };
+    return null;
+  }
+  if (hasDot) {
+    const multiDotThousands = /^([1-9]\d{0,2}(?:\.\d{3}){2,})$/.exec(numRaw);
+    if (multiDotThousands) return { wholeStr: multiDotThousands[1]!.replace(/\./g, ''), fracStr: '' };
+    if (digits !== 3) {
+      const dotThousands = /^([1-9]\d{0,2}(?:\.\d{3})+)$/.exec(numRaw);
+      if (dotThousands) return { wholeStr: dotThousands[1]!.replace(/\./g, ''), fracStr: '' };
+    }
+    const singleDot = /^(\d+)\.(\d+)$/.exec(numRaw);
+    if (singleDot) return { wholeStr: singleDot[1]!, fracStr: singleDot[2]! };
+    return null;
+  }
+  if (!/^\d+$/.test(numRaw)) return null;
+  return { wholeStr: numRaw, fracStr: '' };
+}
+
+function isMatchingUnlistedDollarAffix(affixCode: string, expectedCode: string): boolean {
+  if (affixCode.length !== 3 || affixCode !== expectedCode) return false;
+  return DOLLAR_SIGN_CURRENCIES.includes(expectedCode) || !ISO_CURRENCY_CODES.has(expectedCode);
+}
+
+function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetaryToken[] {
+  const digits = currencyMinorDigits(expectedCode);
+  const tokens: ScannedMonetaryToken[] = [];
+  for (const m of text.matchAll(MONETARY_TOKEN_RE)) {
+    const prefDollar = m[1]?.toUpperCase();
+    const unlistedPrefDollar = m[2]?.toUpperCase();
+    const rawPrefCode = m[3]?.toUpperCase();
+    const isoSymSpace = m[4] ?? '';
+    const prefSymAfterIso = m[5];
+    const prefSpace = m[6] ?? '';
+    const prefCode = rawPrefCode && (ISO_CURRENCY_CODES.has(rawPrefCode) || rawPrefCode === expectedCode)
+      ? rawPrefCode
+      : undefined;
+    let unlistedGluedDollar = Boolean(
+      unlistedPrefDollar && !isMatchingUnlistedDollarAffix(unlistedPrefDollar, expectedCode),
+    );
+    // Refuse unrecognized 3-letter identifiers glued directly onto digits (e.g. "ver10.00"),
+    // while flagging unrecognized 1–3 letter prefixes glued onto `$` (e.g. "B$99.99", "FJD$50.00") as foreign.
+    if (rawPrefCode && !prefCode) {
+      if (!prefSymAfterIso && prefSpace.length === 0) continue;
+      if (prefSymAfterIso === '$' && isoSymSpace.length === 0) {
+        unlistedGluedDollar = true;
+      }
+    }
+    const prefSym = prefSymAfterIso ?? m[7] ?? m[8];
+    const numRaw = m[9] ?? '';
+    const split = splitScannedNumber(numRaw, digits);
+    if (!split) continue;
+    const suffSpace = m[10] ?? '';
+    const suffDollar = m[11]?.toUpperCase();
+    const unlistedSuffDollar = m[12]?.toUpperCase();
+    const suffSym = m[13];
+    const rawSuffCode = m[14]?.toUpperCase();
+    const suffCode = rawSuffCode && (ISO_CURRENCY_CODES.has(rawSuffCode) || rawSuffCode === expectedCode)
+      ? rawSuffCode
+      : undefined;
+    // Refuse unrecognized 3-letter suffixes glued directly onto digits (e.g. "$10.00foo", "$10xFF")
+    if (rawSuffCode && !suffCode && suffSpace.length === 0) continue;
+    const parenDollar = m[15]?.toUpperCase();
+    const unlistedParenDollar = m[16]?.toUpperCase();
+    const parenSym = m[17];
+    const rawParenCode = m[18]?.toUpperCase();
+    const parenCode = rawParenCode && (ISO_CURRENCY_CODES.has(rawParenCode) || rawParenCode === expectedCode)
+      ? rawParenCode
+      : undefined;
+
+    let isForeign = false;
+    if (unlistedGluedDollar) isForeign = true;
+    if (unlistedSuffDollar && !isMatchingUnlistedDollarAffix(unlistedSuffDollar.slice(0, -1), expectedCode)) {
+      isForeign = true;
+    }
+    if (unlistedParenDollar && !isMatchingUnlistedDollarAffix(unlistedParenDollar.slice(0, -1), expectedCode)) {
+      isForeign = true;
+    }
+    if (prefDollar && DOLLAR_PREFIX_CODES[prefDollar] !== expectedCode) isForeign = true;
+    if (suffDollar && DOLLAR_PREFIX_CODES[suffDollar] !== expectedCode) isForeign = true;
+    if (parenDollar && DOLLAR_PREFIX_CODES[parenDollar] !== expectedCode) isForeign = true;
+    if (prefCode && prefCode !== expectedCode) isForeign = true;
+    if (suffCode && suffCode !== expectedCode) isForeign = true;
+    if (parenCode && parenCode !== expectedCode) isForeign = true;
+    if (prefSym) {
+      const allowed = CURRENCY_SYMBOL_CODES[prefSym];
+      const explicitUnlistedDollarMatch = prefSym === '$'
+        && prefCode === expectedCode
+        && isoSymSpace.length === 0
+        && !ISO_CURRENCY_CODES.has(expectedCode);
+      if (!explicitUnlistedDollarMatch && (!allowed || !allowed.includes(expectedCode))) isForeign = true;
+    }
+    if (suffSym) {
+      const allowed = CURRENCY_SYMBOL_CODES[suffSym];
+      if (!allowed || !allowed.includes(expectedCode)) isForeign = true;
+    }
+    if (parenSym) {
+      const allowed = CURRENCY_SYMBOL_CODES[parenSym];
+      if (!allowed || !allowed.includes(expectedCode)) isForeign = true;
+    }
+
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    const hasTrailingMarker = Boolean(
+      suffDollar || unlistedSuffDollar || suffSym || suffCode || parenDollar || unlistedParenDollar || parenSym || parenCode,
+    );
+    const hasConsumedTrailingText = Boolean(hasTrailingMarker || rawSuffCode || rawParenCode);
+    if (split.fracStr.length === 0 && !hasConsumedTrailingText && LEADING_GROUP_WS_DIGIT_RE.test(text.slice(end))) {
+      continue;
+    }
+    const hasCurrencyMarker = Boolean(
+      prefDollar || unlistedPrefDollar || unlistedGluedDollar || prefCode || prefSym || hasTrailingMarker,
+    );
+    // Narrow [effectiveStart, effectiveEnd) past unmatched 3-letter words (e.g. "Pay" in "(Pay $20.00)"
+    // or "off" in "($5.00 off)") so non-negative parenthetical clauses are not misclassified as accounting negatives.
+    let effectiveStart = start;
+    if (rawPrefCode && !prefCode && !unlistedGluedDollar) {
+      effectiveStart = prefSymAfterIso
+        ? start + m[3]!.length + isoSymSpace.length
+        : start + m[3]!.length + prefSpace.length;
+    }
+    let effectiveEnd = end;
+    const hasMatchedParenCurrency = Boolean(parenDollar || unlistedParenDollar || parenSym || parenCode);
+    if (rawParenCode && !parenCode && !hasMatchedParenCurrency) {
+      const parenTrimRe = new RegExp(`${INLINE_WS}*\\(${INLINE_WS}*[A-Za-z]{3}${INLINE_WS}*\\)$`);
+      const parenMatch = parenTrimRe.exec(m[0]);
+      if (parenMatch) effectiveEnd -= parenMatch[0].length;
+    }
+    if (!hasMatchedParenCurrency && rawSuffCode && !suffCode) {
+      effectiveEnd -= suffSpace.length + m[14]!.length;
+    }
+    const isAccountingNegative =
+      !(rawSuffCode && !suffCode)
+      && isEnclosedInAccountingParens(text, effectiveStart, effectiveEnd);
+    tokens.push({
+      start,
+      end,
+      numRaw,
+      wholeStr: split.wholeStr,
+      fracStr: split.fracStr,
+      hasCurrencyMarker,
+      isForeign,
+      isAccountingNegative,
+    });
+  }
+  return tokens;
+}
+
+/**
+ * Return true if `text` contains a currency-marked monetary token whose currency marker
+ * explicitly conflicts with `expectedCurrency` (e.g. `£10.00`, `10.00 €`, `10.00 gbp`, or `eur 10.00` when expecting `USD`).
+ */
+export function hasForeignCurrencyAmount(text: string, expectedCurrency = 'USD'): boolean {
+  const code = expectedCurrency.trim().toUpperCase() || 'USD';
+  return scanMonetaryTokens(text, code).some((tok) => tok.isForeign);
+}
+
+/**
+ * Return true if `text` contains any currency-marked or decimal/grouped numeric span
+ * that fails strict monetary parsing for `expectedCurrency` (e.g. `$999.9999`, `$1,23,456.00`,
+ * `$1 000.000`, or `1,234 KWD`), even when another valid amount also appears on the same line.
+ * Benign bare integer counts (`total items: 2`), percentages (`8.25%`), and validly parsed
+ * monetary amounts (`$20.00`, `$1,234.50`, `€1.234,50`, `1 234,50 €`, `€1.000`) return `false`.
+ */
+export function hasUnparseableMonetaryToken(
+  text: string,
+  expectedCurrency = 'USD',
+  options?: { readonly currencyMarkedOnly?: boolean | undefined },
+): boolean {
+  const code = expectedCurrency.trim().toUpperCase() || 'USD';
+  const digits = currencyMinorDigits(code);
+  const currencyMarkedOnly = options?.currencyMarkedOnly === true;
+  const validSpans: Array<{ readonly start: number; readonly end: number }> = [];
+
+  for (const tok of scanMonetaryTokens(text, code)) {
+    if (tok.isForeign || tok.isAccountingNegative) continue;
+    // Bare integers without a currency marker (e.g. "total items: 2", "(2 items)") are not monetary tokens
+    if (!tok.hasCurrencyMarker && tok.fracStr.length === 0) continue;
+    if (currencyMarkedOnly && !tok.hasCurrencyMarker) continue;
+    if (digits === 0 && tok.fracStr.length > 0) return true;
+    if (digits > 0 && tok.fracStr.length > 0 && tok.fracStr.length !== digits) return true;
+
+    const parsed = parseMinorUnits(tok.numRaw, code);
+    if (parsed === null) return true;
+    validSpans.push({ start: tok.start, end: tok.end });
+  }
+
+  let remainder = '';
+  let cursor = 0;
+  for (const span of validSpans) {
+    if (span.start > cursor) {
+      remainder += text.slice(cursor, span.start);
+    }
+    remainder += ' '.repeat(Math.max(0, span.end - Math.max(cursor, span.start)));
+    cursor = Math.max(cursor, span.end);
+  }
+  if (cursor < text.length) {
+    remainder += text.slice(cursor);
+  }
+
+  // Exclude standalone non-currency percentages (e.g. "8.25% VAT") from unparseable decimal checks
+  remainder = remainder.replace(PERCENT_TOKEN_RE, ' ');
+
+  if (
+    REMAINDER_LEAD_SYM_RE.test(remainder)
+    || REMAINDER_TRAIL_SYM_RE.test(remainder)
+  ) {
+    return true;
+  }
+  if (LEAD_ISO_DIGIT_RE.test(remainder) || TRAIL_DIGIT_ISO_RE.test(remainder)) {
+    return true;
+  }
+  if (!ISO_CURRENCY_CODES.has(code) && /^[A-Z]+$/.test(code)) {
+    const customLeadIsoRe = new RegExp(`(?<![A-Za-z])${code}${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'i');
+    const customTrailIsoRe = new RegExp(
+      `\\d(?:${GLUED_NUM_SUFFIX})?${INLINE_WS}*(?:${code}(?![A-Za-z])|\\(${INLINE_WS}*${code}${INLINE_WS}*\\))`,
+      'i',
+    );
+    if (customLeadIsoRe.test(remainder) || customTrailIsoRe.test(remainder)) {
+      return true;
+    }
+  }
+  if (
+    !currencyMarkedOnly
+    && (
+      /\d+[.,]\d/.test(remainder)
+      || /\d['\u2019_]\d/.test(remainder)
+      || /\d(?:[eE][+-]?\d|[kKmMbB](?![A-Za-z])|[xX][0-9a-fA-F]+)/.test(remainder)
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extract whole, boundary-checked monetary amounts in `currency` from free text.
+ * - Never matches a substring inside a larger number (e.g. "12.99" inside "$1,212.99").
+ * - Rejects tokens carrying an incompatible currency symbol or ISO code (e.g. `£10.00`, `10.00 €`, `10.00 gbp`, or `eur 10.00` for `USD`).
+ * - Refuses bare integer counts without currency markers (e.g. `"Total: 10 items"` or `"Order Total: 2 items — $50.00"`).
+ */
+export function extractMonetaryMinorValues(text: string, currency = 'USD'): MinorUnits[] {
+  const code = currency.trim().toUpperCase() || 'USD';
+  const digits = currencyMinorDigits(code);
+  const out: MinorUnits[] = [];
+  for (const tok of scanMonetaryTokens(text, code)) {
+    if (tok.isForeign || tok.isAccountingNegative) continue;
+    // Require matching decimal precision when currency uses decimals, or integer when zero-decimal
+    if (digits === 0 && tok.fracStr.length > 0) continue;
+    if (digits > 0 && tok.fracStr.length > 0 && tok.fracStr.length !== digits) continue;
+    // Refuse bare integers without a currency marker (prevents item counts like "2 items" or "Total: 10 items")
+    if (!tok.hasCurrencyMarker && tok.fracStr.length === 0) continue;
+
+    const parsed = parseMinorUnits(tok.numRaw, code);
+    if (parsed !== null) out.push(parsed);
+  }
+  return out;
 }

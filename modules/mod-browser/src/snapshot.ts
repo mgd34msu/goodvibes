@@ -14,6 +14,7 @@ export interface BrowserControlSnapshot {
   readonly checked?: boolean | undefined;
   readonly submits: boolean;
   readonly sensitive: boolean;
+  readonly cardField: boolean;
   readonly inForm: boolean;
 }
 
@@ -41,7 +42,43 @@ export interface RawDomControl {
 }
 
 const SENSITIVE_AUTOCOMPLETE = /cc-number|cc-csc|cc-exp|current-password|new-password|one-time-code|card_number|card_expiry|card_cvv|card_holder|password_or_otp/i;
-const SENSITIVE_NAME = /\b(card\s*number|cvv|cvc|security\s*code|password|passcode|otp|pin|ssn)\b/i;
+const SENSITIVE_NAME = /\b(card\s*number|cvv2?|cvc2?|csc|cid|security\s*code|password|passcode|otp|pin|ssn)\b/i;
+
+const CARD_AUTOCOMPLETE = /cc-number|cc-csc|cc-exp|cc-exp-month|cc-exp-year|cc-name|card_number|card_expiry|card_cvv|card_holder/i;
+const CARD_NAME = /\b(card\s*number|cardholder|cvv2?|cvc2?|csc|cid|security\s*code|expir(?:y|ation)|exp\s*date|mm\s*\/\s*yy)\b/i;
+
+const ALLOWED_CARD_INPUT_TYPES = new Set(['', 'text', 'password', 'tel', 'number']);
+const CARD_EXPIRY_AUTOCOMPLETE = /cc-exp(?:-month|-year)?|card_expiry/i;
+const CARD_EXPIRY_NAME = /\b(expir(?:y|ation)|exp\s*date|mm\s*\/\s*yy)\b/i;
+const EXPLICIT_CC_AUTOCOMPLETE = /\bcc-(?:number|csc|exp|exp-month|exp-year|name)\b/i;
+const UNSAFE_CARD_META = /(?:^|[^a-z0-9])(search|query|comment|message|notes?|feedback|review|chat|memo|bio|subject|body)(?:$|[^a-z0-9])/i;
+
+function stripAncestorBodyTag(selector: string): string {
+  return selector.replace(/(^|>>>|[>+~\s])body(?=\s*(?:[>+~]|\s)(?!\s*$))/gi, '$1');
+}
+
+export function isCardFieldControl(ctrl: RawDomControl): boolean {
+  const tag = ctrl.tag.toLowerCase();
+  if (tag !== 'input' && tag !== 'select') return false;
+  if (ctrl.role.trim().toLowerCase() === 'searchbox') return false;
+  const hasExplicitCcAutocomplete = Boolean(ctrl.autocomplete && EXPLICIT_CC_AUTOCOMPLETE.test(ctrl.autocomplete));
+  if ((UNSAFE_CARD_META.test(ctrl.name) || UNSAFE_CARD_META.test(stripAncestorBodyTag(ctrl.selector))) && !hasExplicitCcAutocomplete) {
+    return false;
+  }
+  const type = (ctrl.inputType ?? '').trim().toLowerCase();
+  if (tag === 'input') {
+    if (type === 'month') {
+      const hasExpiryMeta = Boolean(ctrl.autocomplete && CARD_EXPIRY_AUTOCOMPLETE.test(ctrl.autocomplete))
+        || CARD_EXPIRY_NAME.test(ctrl.name)
+        || CARD_EXPIRY_NAME.test(ctrl.selector);
+      return hasExpiryMeta;
+    }
+    if (!ALLOWED_CARD_INPUT_TYPES.has(type)) return false;
+  }
+  if (ctrl.autocomplete && CARD_AUTOCOMPLETE.test(ctrl.autocomplete)) return true;
+  if (CARD_NAME.test(ctrl.name) || CARD_NAME.test(ctrl.selector)) return true;
+  return false;
+}
 
 export function isSensitiveControl(ctrl: RawDomControl): boolean {
   const type = (ctrl.inputType ?? '').toLowerCase();
@@ -52,8 +89,20 @@ export function isSensitiveControl(ctrl: RawDomControl): boolean {
 }
 
 /**
+ * Whether pressing `key` can submit a form. Enter always can, whatever
+ * modifiers come with it (Control+Enter sends a chat box); Space does when the
+ * focused control is one that submits (a submit button). The key is read by its
+ * final segment, so the spelling of the combination does not matter.
+ */
+export function keyCanSubmit(key: string, controlSubmits: boolean): boolean {
+  const final = (key.length > 1 && key.endsWith('+') ? '+' : key.split('+').pop() ?? key).toLowerCase();
+  if (final === 'enter' || final === 'numpadenter' || final === 'return') return true;
+  return controlSubmits && (final === 'space' || final === ' ');
+}
+
+/**
  * Determine whether an action on a snapshot control can trigger an outward form submission
- * (clicking a submit button or pressing Enter inside a form field).
+ * (clicking a submit button or pressing a form-submitting key inside a form field / submit control).
  */
 export function isFormSubmittingAction(
   ctrl: BrowserControlSnapshot,
@@ -61,13 +110,89 @@ export function isFormSubmittingAction(
   key?: string,
 ): boolean {
   if (action === 'click' && ctrl.submits) return true;
-  if (action === 'press' && ctrl.inForm && (key === 'Enter' || key === 'Return')) return true;
+  if (action === 'press' && key !== undefined) {
+    if (ctrl.submits && keyCanSubmit(key, true)) return true;
+    if (ctrl.inForm && keyCanSubmit(key, false)) return true;
+  }
   return false;
 }
 
 /**
+ * Shadow- and same-origin-`<iframe>`-piercing selector resolver snippet evaluated inside CDP.
+ * Splits on `>>>` boundaries and traverses either `el.shadowRoot` or a same-origin `<iframe>`'s
+ * `contentDocument` at each hop; NEVER falls back to outer/light DOM when `>>>` is present.
+ */
+export const QUERY_SELECTOR_DEEP_HELPER = `function querySelectorDeep(root, selector) {
+  if (!root || typeof selector !== 'string' || !selector.trim()) return null;
+  if (selector.indexOf('>>>') === -1) {
+    return typeof root.querySelector === 'function' ? root.querySelector(selector) : null;
+  }
+  const segments = selector.split('>>>').map((s) => s.trim());
+  if (segments.length < 2 || segments.some((s) => !s)) return null;
+  let currentRoot = root;
+  let found = null;
+  for (let i = 0; i < segments.length; i += 1) {
+    if (!currentRoot || typeof currentRoot.querySelector !== 'function') return null;
+    found = currentRoot.querySelector(segments[i]);
+    if (!found) return null;
+    if (i < segments.length - 1) {
+      if (found.shadowRoot) {
+        currentRoot = found.shadowRoot;
+      } else {
+        let nextDoc = null;
+        try {
+          if (
+            found.tagName
+            && found.tagName.toLowerCase() === 'iframe'
+            && found.contentDocument
+            && found.contentWindow
+            && typeof location !== 'undefined'
+            && found.contentWindow.location.origin === location.origin
+          ) {
+            nextDoc = found.contentDocument;
+          }
+        } catch {
+          nextDoc = null;
+        }
+        if (!nextDoc) return null;
+        currentRoot = nextDoc;
+      }
+    }
+  }
+  return found;
+}`;
+
+/**
+ * Shadow-piercing + same-origin `<iframe>`-traversing element resolver snippet evaluated inside CDP.
+ * Searches `document` first via `querySelectorDeep`. When `sel` contains `>>>`, resolution is strictly
+ * anchored to the specified shadow/iframe hops (never recursing into arbitrary child frames).
+ * For unscoped direct selectors without `>>>`, recurses into same-origin `<iframe>` documents up to depth 4.
+ */
+export const FIND_ELEMENT_DEEP_HELPER = `${QUERY_SELECTOR_DEEP_HELPER}
+function findElInDoc(doc, sel, depth) {
+  if (!doc || depth > 4) return null;
+  let el = querySelectorDeep(doc, sel);
+  if (el) return el;
+  if (typeof sel !== 'string' || sel.indexOf('>>>') !== -1) return null;
+  const frames = typeof doc.querySelectorAll === 'function' ? doc.querySelectorAll('iframe') : [];
+  for (const f of frames) {
+    try {
+      if (f.contentDocument && f.contentWindow && typeof location !== 'undefined' && f.contentWindow.location.origin === location.origin) {
+        el = findElInDoc(f.contentDocument, sel, depth + 1);
+        if (el) return el;
+      }
+    } catch { /* cross-origin iframe refused */ }
+  }
+  return null;
+}
+function findEl(sel) {
+  return findElInDoc(document, sel, 0);
+}`;
+
+/**
  * Self-contained DOM + open-shadow-DOM interactive control collector evaluated inside CDP.
- * Assigns deterministic unique CSS selectors and detects form membership and submit controls.
+ * Assigns deterministic unique CSS selectors (scoping nested open shadow roots with ` >>> `)
+ * and detects form membership and submit controls.
  */
 export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
   const MAX_CONTROLS = 160;
@@ -75,10 +200,16 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
   const visited = new Set();
 
   function cssEscapeIdent(val) {
-    return String(val).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
+    const s = String(val);
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(s);
+    if (s === '-') return '\\\\-';
+    return s
+      .replace(/([^a-zA-Z0-9_-])/g, '\\\\$1')
+      .replace(/^(\\d)/, (_, d) => '\\\\3' + d + ' ')
+      .replace(/^-(\\d)/, (_, d) => '-\\\\3' + d + ' ');
   }
 
-  function uniqueSelector(el) {
+  function uniqueSelectorInRoot(el) {
     if (el.id) return '#' + cssEscapeIdent(el.id);
     const parts = [];
     let cur = el;
@@ -88,24 +219,32 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
         parts.unshift('#' + cssEscapeIdent(cur.id));
         break;
       }
-      const parent = cur.parentElement;
-      if (parent) {
-        const siblings = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
+      const parentEl = cur.parentElement;
+      const siblingContainer = parentEl || (cur.parentNode && cur.parentNode.children ? cur.parentNode : null);
+      if (siblingContainer) {
+        const siblings = Array.from(siblingContainer.children).filter((c) => c.tagName === cur.tagName);
         if (siblings.length > 1) {
           part += ':nth-of-type(' + (siblings.indexOf(cur) + 1) + ')';
         }
       }
       parts.unshift(part);
-      cur = parent;
+      cur = parentEl;
     }
     return parts.join(' > ');
   }
 
-  function accessibleName(el) {
+  function uniqueSelector(el, hostSelectors) {
+    const localSel = uniqueSelectorInRoot(el);
+    if (!hostSelectors || hostSelectors.length === 0) return localSel;
+    return hostSelectors.concat([localSel]).join(' >>> ');
+  }
+
+  function accessibleName(el, root) {
     const aria = el.getAttribute('aria-label');
     if (aria && aria.trim()) return aria.trim();
     if (el.id) {
-      const lbl = document.querySelector('label[for="' + cssEscapeIdent(el.id) + '"]');
+      const scope = root && typeof root.querySelector === 'function' ? root : document;
+      const lbl = scope.querySelector('label[for="' + cssEscapeIdent(el.id) + '"]');
       if (lbl && lbl.textContent && lbl.textContent.trim()) return lbl.textContent.trim();
     }
     const parentLabel = el.closest && el.closest('label');
@@ -114,7 +253,13 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
     if (ph && ph.trim()) return ph.trim();
     const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
     if (txt) return txt.slice(0, 120);
-    return el.getAttribute('name') || el.getAttribute('title') || '';
+    const tag = (el.tagName || '').toLowerCase();
+    const inputType = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+    if (tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset')) {
+      const val = el.getAttribute('value');
+      if (val && val.trim()) return val.trim().slice(0, 120);
+    }
+    return el.getAttribute('alt') || el.getAttribute('name') || el.getAttribute('title') || '';
   }
 
   function isInteractive(el) {
@@ -127,26 +272,42 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
     return ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'menuitem', 'tab', 'switch'].includes(role);
   }
 
-  function walk(root) {
-    if (!root || results.length >= MAX_CONTROLS) return;
+  function walk(root, hostSelectors, frameDepth) {
+    if (!root || results.length >= MAX_CONTROLS || frameDepth > 4) return;
     const nodes = root.querySelectorAll('*');
     for (const el of nodes) {
       if (results.length >= MAX_CONTROLS) break;
       if (visited.has(el)) continue;
       visited.add(el);
-      if (el.shadowRoot) walk(el.shadowRoot);
+      if (el.shadowRoot) {
+        walk(el.shadowRoot, hostSelectors.concat([uniqueSelectorInRoot(el)]), frameDepth);
+      }
+      if (el.tagName && el.tagName.toLowerCase() === 'iframe') {
+        try {
+          if (
+            el.contentDocument
+            && !visited.has(el.contentDocument)
+            && el.contentWindow
+            && el.contentWindow.location.origin === location.origin
+          ) {
+            visited.add(el.contentDocument);
+            walk(el.contentDocument, hostSelectors.concat([uniqueSelectorInRoot(el)]), frameDepth + 1);
+          }
+        } catch { /* cross-origin iframe skipped */ }
+      }
       if (!isInteractive(el)) continue;
       const tag = el.tagName.toLowerCase();
-      const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
+      const type = (el.getAttribute('type') || '').toLowerCase();
+      const inputType = tag === 'input' ? (type || 'text') : undefined;
       const role = (el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'select' ? 'combobox' : tag)).toLowerCase();
-      const inForm = Boolean(el.closest && el.closest('form'));
-      const submits = (tag === 'button' && (!el.getAttribute('type') || el.getAttribute('type').toLowerCase() === 'submit') && inForm)
-        || (tag === 'input' && inputType === 'submit');
+      const inForm = Boolean(el.form || (el.closest && el.closest('form')));
+      const submits = (tag === 'button' && (!type || type === 'submit') && inForm)
+        || (tag === 'input' && (type === 'submit' || type === 'image'));
       results.push({
         tag,
         role,
-        name: accessibleName(el).slice(0, 160),
-        selector: uniqueSelector(el),
+        name: accessibleName(el, root).slice(0, 160),
+        selector: uniqueSelector(el, hostSelectors),
         inputType,
         autocomplete: el.getAttribute('autocomplete') || undefined,
         value: typeof el.value === 'string' ? el.value.slice(0, 160) : undefined,
@@ -158,7 +319,8 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
     }
   }
 
-  walk(document);
+  visited.add(document);
+  walk(document, [], 0);
   return JSON.stringify({
     title: document.title || '',
     href: location.href || '',
@@ -185,24 +347,33 @@ export function buildControlSnapshot(params: {
     params.guard.redact(redactLocalText(raw, params.extraSecrets), params.sessionId, params.pageId);
 
   const controls: BrowserControlSnapshot[] = params.rawControls.map((raw, idx) => {
-    const sensitive = isSensitiveControl(raw);
+    const cardField = isCardFieldControl(raw);
+    const sensitive = isSensitiveControl(raw) || cardField;
     const safeName = scrub(raw.name || '');
+    const scrubbedTagRaw = scrub(raw.tag);
+    const safeTag = scrubbedTagRaw !== raw.tag ? scrubbedTagRaw : scrub(raw.tag.toLowerCase());
+    const scrubbedRoleRaw = scrub(raw.role);
+    const safeRole = scrubbedRoleRaw !== raw.role ? scrubbedRoleRaw : scrub(raw.role.toLowerCase());
+    const safeSelector = scrub(raw.selector);
+    const safeInputType = raw.inputType ? scrub(raw.inputType) : undefined;
+    const safeAutocomplete = raw.autocomplete ? scrub(raw.autocomplete) : undefined;
     const safeVal = sensitive
       ? (raw.value ? '[REDACTED_SENSITIVE_INPUT]' : '')
       : (raw.value !== undefined ? scrub(raw.value) : undefined);
     return {
       ref: `e${idx + 1}`,
-      tag: raw.tag.toLowerCase(),
-      role: raw.role.toLowerCase(),
+      tag: safeTag,
+      role: safeRole,
       name: safeName,
-      selector: raw.selector,
-      ...(raw.inputType ? { inputType: raw.inputType } : {}),
-      ...(raw.autocomplete ? { autocomplete: raw.autocomplete } : {}),
+      selector: safeSelector,
+      ...(safeInputType ? { inputType: safeInputType } : {}),
+      ...(safeAutocomplete ? { autocomplete: safeAutocomplete } : {}),
       ...(safeVal !== undefined ? { value: safeVal } : {}),
       disabled: Boolean(raw.disabled),
       ...(raw.checked !== undefined ? { checked: raw.checked } : {}),
       submits: Boolean(raw.submits),
       sensitive,
+      cardField,
       inForm: Boolean(raw.inForm),
     };
   });

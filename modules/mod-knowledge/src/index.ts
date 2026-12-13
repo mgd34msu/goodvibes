@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   CODE_VECTOR_DIMS,
   HASHED_EMBEDDING_PROVIDER,
@@ -11,6 +11,7 @@ import {
   embeddingSpaceKey,
   encodeEmbeddingBlob,
   loadSqliteVecOrFallback,
+  normalizeVector,
   topKCosineSearch,
   type EmbeddingProvider,
   type VectorBackend,
@@ -26,6 +27,7 @@ import {
   type BrowserHistoryEntry,
   type DiscoveredBrowserProfile,
 } from './browser-history.ts';
+import { isUntrustedKnowledgeSpace } from './turn-injection.ts';
 
 export interface KnowledgeNode {
   readonly id: string;
@@ -34,8 +36,35 @@ export interface KnowledgeNode {
   readonly title: string;
   readonly body: string;
   readonly sourceUri?: string | undefined;
+  readonly writtenBy?: string | undefined;
   readonly revision: number;
   readonly updatedAt: number;
+}
+
+interface RawKnowledgeNodeRow {
+  readonly id: string;
+  readonly space: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly body: string;
+  readonly source_uri: string | null;
+  readonly written_by?: string | null | undefined;
+  readonly revision: number;
+  readonly updated_at: number;
+}
+
+function rowToKnowledgeNode(r: RawKnowledgeNodeRow): KnowledgeNode {
+  return {
+    id: r.id,
+    space: r.space,
+    slug: r.slug,
+    title: r.title,
+    body: r.body,
+    ...(r.source_uri ? { sourceUri: r.source_uri } : {}),
+    ...(r.written_by ? { writtenBy: r.written_by } : {}),
+    revision: r.revision,
+    updatedAt: r.updated_at,
+  };
 }
 
 export interface KnowledgeEdge {
@@ -82,6 +111,19 @@ const FINISHED_TASK_STATUSES = new Set(['done', 'completed', 'cancelled', 'cance
 const WORK_PLAN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const WORK_PLAN_MAX_FINISHED = 200;
 
+function safeParseJsonRecord(raw: string | null): Record<string, unknown> | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class KnowledgeGraphStore {
   private readonly backend: VectorBackend;
   private vec0Available = false;
@@ -100,6 +142,7 @@ export class KnowledgeGraphStore {
         title TEXT NOT NULL,
         body TEXT NOT NULL,
         source_uri TEXT,
+        written_by TEXT,
         revision INTEGER NOT NULL DEFAULT 1,
         updated_at INTEGER NOT NULL,
         UNIQUE(space, slug)
@@ -172,6 +215,7 @@ export class KnowledgeGraphStore {
         INSERT INTO mod_knowledge_fts(rowid, title, body, slug) VALUES (new.rowid, new.title, new.body, new.slug);
       END;
     `);
+    this.migrateColumns();
     this.db.exec("INSERT INTO mod_knowledge_fts(mod_knowledge_fts) VALUES ('rebuild');");
     this.backend = loadSqliteVecOrFallback(this.db);
     if (this.backend === 'sqlite-vec') {
@@ -185,6 +229,15 @@ export class KnowledgeGraphStore {
       }
     }
     this.reconcileVectorSpace(embeddingSpaceKey(this.provider));
+  }
+
+  private migrateColumns(): void {
+    const cols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_knowledge_nodes)').all().map((c) => c.name),
+    );
+    if (!cols.has('written_by')) {
+      this.db.exec('ALTER TABLE mod_knowledge_nodes ADD COLUMN written_by TEXT');
+    }
   }
 
   private getMeta(key: string): string | undefined {
@@ -205,10 +258,35 @@ export class KnowledgeGraphStore {
         'SELECT 1 AS x FROM mod_knowledge_vectors WHERE space_id != ? LIMIT 1',
       ).get(activeSpace),
     );
-    if ((prevSpace !== undefined && prevSpace !== activeSpace) || hasForeignVecs) {
+    const spaceChanged = (prevSpace !== undefined && prevSpace !== activeSpace) || hasForeignVecs;
+    if (spaceChanged) {
       this.db.query('DELETE FROM mod_knowledge_vectors WHERE space_id != ?').run(activeSpace);
-      if (this.vec0Available) {
-        try {
+    }
+    if (this.vec0Available) {
+      try {
+        let needsResync = spaceChanged;
+        if (!needsResync) {
+          const activeIds = new Set(
+            this.db.query<{ node_id: string }, [string]>(
+              'SELECT node_id FROM mod_knowledge_vectors WHERE space_id = ?',
+            ).all(activeSpace).map((r) => r.node_id),
+          );
+          const vec0Rows = this.db.query<{ node_id: string }, []>(
+            'SELECT node_id FROM mod_knowledge_vec0',
+          ).all();
+          const vec0Ids = new Set(vec0Rows.map((r) => r.node_id));
+          if (vec0Rows.length !== activeIds.size || vec0Ids.size !== activeIds.size) {
+            needsResync = true;
+          } else {
+            for (const id of vec0Ids) {
+              if (!activeIds.has(id)) {
+                needsResync = true;
+                break;
+              }
+            }
+          }
+        }
+        if (needsResync) {
           this.db.exec('DELETE FROM mod_knowledge_vec0');
           const activeRows = this.db.query<{ node_id: string; embedding: Uint8Array }, [string]>(
             'SELECT node_id, embedding FROM mod_knowledge_vectors WHERE space_id = ?',
@@ -218,8 +296,8 @@ export class KnowledgeGraphStore {
               this.db.query('INSERT INTO mod_knowledge_vec0 (node_id, embedding) VALUES (?, ?)').run(row.node_id, row.embedding);
             } catch { /* ignore incompatible dim */ }
           }
-        } catch { /* ignore */ }
-      }
+        }
+      } catch { /* ignore */ }
     }
     this.setMeta('embedding_space', activeSpace);
   }
@@ -236,29 +314,34 @@ export class KnowledgeGraphStore {
     readonly title: string;
     readonly body: string;
     readonly sourceUri?: string | undefined;
+    readonly writtenBy?: string | undefined;
   }): KnowledgeNode {
     const space = input.space?.trim() || 'default';
     const title = redactLocalText(input.title.trim());
     const slug = toSlug(input.slug !== undefined ? redactLocalText(input.slug) : title);
     const body = redactLocalText(input.body);
     const safeSourceUri = input.sourceUri !== undefined ? redactLocalText(input.sourceUri.trim()) : undefined;
+    const safeWrittenBy = input.writtenBy !== undefined && input.writtenBy.trim()
+      ? redactLocalText(input.writtenBy.trim())
+      : undefined;
     const updatedAt = Date.now();
     const candidateId = `kn_${randomUUID().slice(0, 10)}`;
 
     const row = this.db.query<
       { id: string; revision: number },
-      [string, string, string, string, string, string | null, number]
+      [string, string, string, string, string, string | null, string | null, number]
     >(`
-      INSERT INTO mod_knowledge_nodes (id, space, slug, title, body, source_uri, revision, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+      INSERT INTO mod_knowledge_nodes (id, space, slug, title, body, source_uri, written_by, revision, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
       ON CONFLICT(space, slug) DO UPDATE SET
         title = excluded.title,
         body = excluded.body,
         source_uri = excluded.source_uri,
+        written_by = excluded.written_by,
         revision = mod_knowledge_nodes.revision + 1,
         updated_at = excluded.updated_at
       RETURNING id, revision
-    `).get(candidateId, space, slug, title, body, safeSourceUri ?? null, updatedAt)!;
+    `).get(candidateId, space, slug, title, body, safeSourceUri ?? null, safeWrittenBy ?? null, updatedAt)!;
 
     const node: KnowledgeNode = {
       id: row.id,
@@ -267,24 +350,34 @@ export class KnowledgeGraphStore {
       title,
       body,
       ...(safeSourceUri !== undefined ? { sourceUri: safeSourceUri } : {}),
+      ...(safeWrittenBy !== undefined ? { writtenBy: safeWrittenBy } : {}),
       revision: row.revision,
       updatedAt,
     };
     return node;
   }
 
-  async indexNodes(nodes: readonly KnowledgeNode[]): Promise<number> {
-    if (nodes.length === 0) return 0;
-    const spaceId = embeddingSpaceKey(this.provider);
+  async indexNodes(nodes: readonly KnowledgeNode[], signal?: AbortSignal): Promise<number> {
+    if (nodes.length === 0 || signal?.aborted) return 0;
+    const provider = this.provider;
+    const spaceId = embeddingSpaceKey(provider);
     const texts = nodes.map((n) => `${n.title}\n${n.slug}\n${n.body.slice(0, 2000)}`);
-    const vectors = await this.provider.embedBatch(texts);
+    const vectors = await provider.embedBatch(texts, signal);
+    if (signal?.aborted) return 0;
     const now = Date.now();
     const tx = this.db.transaction(() => {
+      if (signal?.aborted || embeddingSpaceKey(this.provider) !== spaceId) return 0;
+      let indexed = 0;
+      const revStmt = this.db.query<{ revision: number }, [string]>('SELECT revision FROM mod_knowledge_nodes WHERE id = ?');
       for (let i = 0; i < nodes.length; i += 1) {
         const node = nodes[i]!;
         const vec = vectors[i];
         if (!vec) continue;
-        const blob = encodeEmbeddingBlob(vec, CODE_VECTOR_DIMS);
+        // Guard against concurrent deletion or update during async embedBatch (prevents FK violation or stale overwrite)
+        const currentRow = revStmt.get(node.id);
+        if (!currentRow || currentRow.revision !== node.revision) continue;
+        const normalized = normalizeVector(vec, CODE_VECTOR_DIMS);
+        const blob = encodeEmbeddingBlob(normalized, CODE_VECTOR_DIMS);
         this.db.query(`
           INSERT INTO mod_knowledge_vectors (node_id, embedding, space_id, revision, updated_at)
           VALUES (?, ?, ?, ?, ?)
@@ -300,37 +393,25 @@ export class KnowledgeGraphStore {
             this.db.query('INSERT INTO mod_knowledge_vec0 (node_id, embedding) VALUES (?, ?)').run(node.id, blob);
           } catch { /* ignore */ }
         }
+        indexed += 1;
       }
+      return indexed;
     });
-    tx();
-    return nodes.length;
+    return tx();
   }
 
-  async reindexStale(limit = 500): Promise<number> {
+  async reindexStale(limit = 500, signal?: AbortSignal): Promise<number> {
+    if (signal?.aborted) return 0;
     const spaceId = embeddingSpaceKey(this.provider);
-    const rows = this.db.query<
-      { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
-      [string, number]
-    >(`
+    const rows = this.db.query<RawKnowledgeNodeRow, [string, number]>(`
       SELECT k.*
       FROM mod_knowledge_nodes k
       LEFT JOIN mod_knowledge_vectors v ON v.node_id = k.id
       WHERE v.node_id IS NULL OR v.space_id != ? OR v.revision != k.revision
-      ORDER BY k.updated_at DESC
+      ORDER BY k.updated_at DESC, k.rowid DESC
       LIMIT ?
     `).all(spaceId, limit);
-    return this.indexNodes(
-      rows.map((r) => ({
-        id: r.id,
-        space: r.space,
-        slug: r.slug,
-        title: r.title,
-        body: r.body,
-        ...(r.source_uri ? { sourceUri: r.source_uri } : {}),
-        revision: r.revision,
-        updatedAt: r.updated_at,
-      })),
-    );
+    return this.indexNodes(rows.map(rowToKnowledgeNode), signal);
   }
 
   vectorStats(): {
@@ -360,47 +441,81 @@ export class KnowledgeGraphStore {
 
   async hybridSearch(
     query: string,
-    opts?: { readonly space?: string | undefined; readonly limit?: number | undefined },
+    opts?: {
+      readonly space?: string | undefined;
+      readonly limit?: number | undefined;
+      readonly mode?: 'hybrid' | 'lexical' | 'semantic' | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
   ): Promise<Array<{ readonly node: KnowledgeNode; readonly score: number; readonly vectorSimilarity?: number | undefined }>> {
+    if (opts?.signal?.aborted) return [];
     const limit = Math.max(1, Math.min(100, opts?.limit ?? 20));
+    const mode = opts?.mode ?? 'hybrid';
     const trimmed = query.trim();
-    if (trimmed) await this.reindexStale(250);
+    if (trimmed && mode !== 'lexical') {
+      try {
+        await this.reindexStale(250, opts?.signal);
+      } catch {
+        // Degrade gracefully to FTS5 lexical retrieval when embedding provider fails
+      }
+      if (opts?.signal?.aborted) return [];
+    }
 
-    const lexNodes = this.search(trimmed, opts?.space, limit * 2);
+    const lexNodes = mode !== 'semantic' ? this.search(trimmed, opts?.space, limit * 2) : [];
     const lexScores = new Map<string, number>();
     lexNodes.forEach((n, idx) => lexScores.set(n.id, 1 / (1 + idx)));
 
     const vecScores = new Map<string, number>();
-    if (trimmed) {
-      const [qVec] = await this.provider.embedBatch([trimmed]);
-      if (qVec) {
-        const spaceId = embeddingSpaceKey(this.provider);
-        const rows = this.db.query<
-          { node_id: string; embedding: Uint8Array },
-          [string, string | null, string | null]
-        >(`
-          SELECT v.node_id, v.embedding
-          FROM mod_knowledge_vectors v
-          JOIN mod_knowledge_nodes k ON k.id = v.node_id
-          WHERE v.space_id = ? AND (? IS NULL OR k.space = ?)
-        `).all(spaceId, opts?.space ?? null, opts?.space ?? null);
-
-        if (this.vec0Available && !opts?.space) {
-          try {
-            const qBlob = encodeEmbeddingBlob(qVec, CODE_VECTOR_DIMS);
-            const knn = this.db.query<{ node_id: string; distance: number }, [Uint8Array, number]>(
-              'SELECT node_id, distance FROM mod_knowledge_vec0 WHERE embedding MATCH ? AND k = ?',
-            ).all(qBlob, limit * 2);
-            for (const row of knn) vecScores.set(row.node_id, distanceToSimilarity(row.distance));
-          } catch { /* fall back */ }
+    if (trimmed && mode !== 'lexical') {
+      try {
+        let queryProvider = this.provider;
+        let querySpaceId = embeddingSpaceKey(queryProvider);
+        let [qVec] = await queryProvider.embedBatch([trimmed], opts?.signal);
+        if (opts?.signal?.aborted) return [];
+        if (embeddingSpaceKey(this.provider) !== querySpaceId) {
+          queryProvider = this.provider;
+          querySpaceId = embeddingSpaceKey(queryProvider);
+          [qVec] = await queryProvider.embedBatch([trimmed], opts?.signal);
+          if (opts?.signal?.aborted) return [];
         }
-        if (vecScores.size === 0 && rows.length > 0) {
-          const entries = rows.map((r, idx) => ({ rowid: idx, embedding: r.embedding }));
-          for (const hit of topKCosineSearch(qVec, entries, limit * 2)) {
-            const nid = rows[hit.rowid]?.node_id;
-            if (nid && hit.similarity > 0.05) vecScores.set(nid, hit.similarity);
+        if (qVec && embeddingSpaceKey(this.provider) === querySpaceId) {
+          const spaceId = querySpaceId;
+          const qNormalized = normalizeVector(qVec, CODE_VECTOR_DIMS);
+          let vec0Queried = false;
+          if (this.vec0Available && !opts?.space) {
+            try {
+              const qBlob = encodeEmbeddingBlob(qNormalized, CODE_VECTOR_DIMS);
+              const knn = this.db.query<{ node_id: string; distance: number }, [Uint8Array, number]>(
+                'SELECT node_id, distance FROM mod_knowledge_vec0 WHERE embedding MATCH ? AND k = ?',
+              ).all(qBlob, limit * 2);
+              vec0Queried = true;
+              for (const row of knn) {
+                const sim = distanceToSimilarity(row.distance);
+                if (sim > 0.05) vecScores.set(row.node_id, sim);
+              }
+            } catch { /* fall back to pure-ts cosine */ }
+          }
+          if (!vec0Queried) {
+            const rows = this.db.query<
+              { node_id: string; embedding: Uint8Array },
+              [string, string | null, string | null]
+            >(`
+              SELECT v.node_id, v.embedding
+              FROM mod_knowledge_vectors v
+              JOIN mod_knowledge_nodes k ON k.id = v.node_id
+              WHERE v.space_id = ? AND (? IS NULL OR k.space = ?)
+            `).all(spaceId, opts?.space ?? null, opts?.space ?? null);
+            if (rows.length > 0) {
+              const entries = rows.map((r, idx) => ({ rowid: idx, embedding: r.embedding }));
+              for (const hit of topKCosineSearch(qNormalized, entries, limit * 2)) {
+                const nid = rows[hit.rowid]?.node_id;
+                if (nid && hit.similarity > 0.05) vecScores.set(nid, hit.similarity);
+              }
+            }
           }
         }
+      } catch {
+        // Degrade gracefully to FTS5 lexical retrieval when embedding provider fails
       }
     }
 
@@ -417,7 +532,7 @@ export class KnowledgeGraphStore {
         ...(vec > 0 ? { vectorSimilarity: vec } : {}),
       });
     }
-    return out.sort((a, b) => b.score - a.score || b.node.updatedAt - a.node.updatedAt).slice(0, limit);
+    return out.sort((a, b) => b.score - a.score || b.node.updatedAt - a.node.updatedAt || a.node.id.localeCompare(b.node.id)).slice(0, limit);
   }
 
   // -------------------------------------------------------------------------
@@ -455,11 +570,11 @@ export class KnowledgeGraphStore {
       ? this.db.query<
           { alias_norm: string; space: string; canonical_node_id: string; alias_display: string; confidence: number; created_at: number },
           [string]
-        >('SELECT * FROM mod_knowledge_aliases WHERE space = ? ORDER BY created_at DESC').all(space)
+        >('SELECT * FROM mod_knowledge_aliases WHERE space = ? ORDER BY created_at DESC, rowid DESC').all(space)
       : this.db.query<
           { alias_norm: string; space: string; canonical_node_id: string; alias_display: string; confidence: number; created_at: number },
           []
-        >('SELECT * FROM mod_knowledge_aliases ORDER BY created_at DESC').all();
+        >('SELECT * FROM mod_knowledge_aliases ORDER BY created_at DESC, rowid DESC').all();
     return rows.map((r) => ({
       aliasNorm: r.alias_norm,
       space: r.space,
@@ -475,12 +590,15 @@ export class KnowledgeGraphStore {
     readonly context?: string | undefined;
     readonly space?: string | undefined;
     readonly judgmentPort?: JudgmentPort | undefined;
+    readonly persist?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<{
     readonly resolved: boolean;
     readonly via: 'alias-table' | 'exact-title' | 'system-one' | 'none';
     readonly node?: KnowledgeNode | undefined;
     readonly confidence: number;
   }> {
+    if (input.signal?.aborted) return { resolved: false, via: 'none', confidence: 0 };
     const space = input.space?.trim() || 'default';
     const norm = normalizeAlias(input.name);
     if (!norm) return { resolved: false, via: 'none', confidence: 0 };
@@ -506,21 +624,39 @@ export class KnowledgeGraphStore {
     if (input.judgmentPort) {
       const pool = candidates.length > 0 ? candidates : this.search('', space, 12);
       for (const c of pool.slice(0, 6)) {
+        if (input.signal?.aborted) return { resolved: false, via: 'none', confidence: 0 };
+        const controller = new AbortController();
+        const onExternalAbort = (): void => {
+          controller.abort(input.signal?.reason ?? new Error('Entity alias resolution aborted'));
+        };
+        input.signal?.addEventListener('abort', onExternalAbort, { once: true });
+        const timer = setTimeout(() => controller.abort(new Error('Entity alias resolution timed out')), 8_000);
+        (timer as unknown as { unref?: () => void }).unref?.();
         try {
           const run = await entityAliasBattery.run(
             input.judgmentPort,
             {
               entityA: { name: redactLocalText(input.name), context: redactLocalText(input.context ?? '') },
-              entityB: { name: c.title, context: c.body.slice(0, 260) },
+              entityB: { name: redactLocalText(c.title), context: redactLocalText(c.body).slice(0, 260) },
             },
-            { site: 'mod-knowledge.entity-alias' },
+            { site: 'mod-knowledge.entity-alias', signal: controller.signal },
           );
-          if (run.readings.same_entity.outcome === 'act' && run.readings.same_entity.verdict === 'yes') {
-            this.addAlias({ space, alias: input.name, canonicalNodeId: c.id, confidence: run.readings.same_entity.probability });
+          if (input.signal?.aborted) {
+            return { resolved: false, via: 'none', confidence: 0 };
+          }
+          const matched = run.readings.same_entity.outcome === 'act' && run.readings.same_entity.verdict === 'yes';
+          run.recordAction(matched ? 'knowledge:alias:match' : 'knowledge:alias:no-match');
+          if (matched) {
+            if (input.persist === true && !input.signal?.aborted) {
+              this.addAlias({ space, alias: input.name, canonicalNodeId: c.id, confidence: run.readings.same_entity.probability });
+            }
             return { resolved: true, via: 'system-one', node: c, confidence: run.readings.same_entity.probability };
           }
         } catch {
           // Continue to next candidate
+        } finally {
+          clearTimeout(timer);
+          input.signal?.removeEventListener('abort', onExternalAbort);
         }
       }
     }
@@ -600,17 +736,20 @@ export class KnowledgeGraphStore {
 
     return rows
       .filter((r) => opts?.includeTombstones || r.task_json !== null)
-      .map((r) => ({
-        spaceId: r.space_id,
-        workPlanId: r.work_plan_id,
-        taskId: r.task_id,
-        recordId: r.record_id,
-        revision: r.revision,
-        updatedAt: r.updated_at,
-        ...(r.status ? { status: r.status } : {}),
-        ...(r.sort_order !== null ? { sortOrder: r.sort_order } : {}),
-        ...(r.task_json ? { task: JSON.parse(r.task_json) as Record<string, unknown> } : {}),
-      }));
+      .map((r) => {
+        const parsedTask = safeParseJsonRecord(r.task_json);
+        return {
+          spaceId: r.space_id,
+          workPlanId: r.work_plan_id,
+          taskId: r.task_id,
+          recordId: r.record_id,
+          revision: r.revision,
+          updatedAt: r.updated_at,
+          ...(r.status ? { status: r.status } : {}),
+          ...(r.sort_order !== null ? { sortOrder: r.sort_order } : {}),
+          ...(parsedTask ? { task: parsedTask } : {}),
+        };
+      });
   }
 
   commitWorkPlanTasks(input: {
@@ -639,7 +778,7 @@ export class KnowledgeGraphStore {
 
       for (const item of input.upserts ?? []) {
         rev += 1;
-        const safeJson = redactLocalText(JSON.stringify(item.task));
+        const safeJson = JSON.stringify(redactValue(item.task, 'local'));
         const recordId = `wpt_${randomUUID().slice(0, 12)}`;
         this.db.query(`
           INSERT INTO mod_knowledge_work_plan_tasks (
@@ -659,7 +798,7 @@ export class KnowledgeGraphStore {
           recordId,
           rev,
           now,
-          item.status ?? null,
+          item.status !== undefined ? redactLocalText(item.status) : null,
           item.sortOrder ?? null,
           safeJson,
         );
@@ -686,7 +825,7 @@ export class KnowledgeGraphStore {
 
       // Reclaim finished tasks older than 30 days or beyond newest 200 finished items
       const finishedRows = this.db.query<{ task_id: string; status: string | null; updated_at: number }, [string, string]>(
-        'SELECT task_id, status, updated_at FROM mod_knowledge_work_plan_tasks WHERE space_id = ? AND work_plan_id = ? AND task_json IS NOT NULL ORDER BY updated_at DESC',
+        'SELECT task_id, status, updated_at FROM mod_knowledge_work_plan_tasks WHERE space_id = ? AND work_plan_id = ? AND task_json IS NOT NULL ORDER BY updated_at DESC, revision DESC, rowid DESC',
       ).all(input.spaceId, input.workPlanId).filter((r) => r.status !== null && FINISHED_TASK_STATUSES.has(r.status.toLowerCase()));
 
       let reclaimed = 0;
@@ -719,7 +858,10 @@ export class KnowledgeGraphStore {
     }
     const id = `ke_${randomUUID().slice(0, 10)}`;
     const createdAt = Date.now();
-    const rel = relation.trim();
+    const rel = redactLocalText(relation.trim());
+    if (!rel) {
+      throw new Error('Knowledge edge relation is required');
+    }
     this.db.query('INSERT INTO mod_knowledge_edges (id, from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(id, fromId, toId, rel, createdAt);
     return { id, fromId, toId, relation: rel, createdAt };
@@ -733,14 +875,24 @@ export class KnowledgeGraphStore {
   } {
     const limit = Math.max(1, Math.min(200, opts?.limit ?? 80));
     const nodes = this.search(opts?.query ?? '', opts?.space, limit);
-    const nodeIds = new Set(nodes.map((n) => n.id));
-    const allEdges = this.db.query<
-      { id: string; from_id: string; to_id: string; relation: string; created_at: number },
-      []
-    >('SELECT * FROM mod_knowledge_edges ORDER BY created_at DESC LIMIT 1000').all();
-    const edges: KnowledgeEdge[] = allEdges
-      .filter((e) => nodeIds.has(e.from_id) && nodeIds.has(e.to_id))
-      .map((e) => ({ id: e.id, fromId: e.from_id, toId: e.to_id, relation: e.relation, createdAt: e.created_at }));
+    let edges: KnowledgeEdge[] = [];
+    if (nodes.length > 0) {
+      const nodeIdList = nodes.map((n) => n.id);
+      const placeholders = nodeIdList.map(() => '?').join(', ');
+      const edgeRows = this.db.query<
+        { id: string; from_id: string; to_id: string; relation: string; created_at: number },
+        string[]
+      >(
+        `SELECT * FROM mod_knowledge_edges WHERE from_id IN (${placeholders}) AND to_id IN (${placeholders}) ORDER BY created_at DESC, rowid DESC LIMIT 1000`,
+      ).all(...nodeIdList, ...nodeIdList);
+      edges = edgeRows.map((e) => ({
+        id: e.id,
+        fromId: e.from_id,
+        toId: e.to_id,
+        relation: e.relation,
+        createdAt: e.created_at,
+      }));
+    }
     const totalNodeCount = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_knowledge_nodes').get()?.c ?? nodes.length;
     const totalEdgeCount = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_knowledge_edges').get()?.c ?? edges.length;
     return { nodes, edges, totalNodeCount, totalEdgeCount };
@@ -759,14 +911,15 @@ export class KnowledgeGraphStore {
     let usedTokens = 0;
     let droppedCount = 0;
     for (const node of candidates) {
-      const snippet = node.body.slice(0, 1200);
-      const est = Math.max(1, Math.ceil((node.title.length + snippet.length) / 4));
+      const safeTitle = redactLocalText(node.title);
+      const snippet = redactLocalText(node.body).slice(0, 1200);
+      const est = Math.max(1, Math.ceil((safeTitle.length + snippet.length) / 4));
       if (usedTokens + est > budget) {
         droppedCount += 1;
         continue;
       }
       usedTokens += est;
-      items.push({ id: node.id, space: node.space, slug: node.slug, title: node.title, snippet, estimatedTokens: est });
+      items.push({ id: node.id, space: node.space, slug: node.slug, title: safeTitle, snippet, estimatedTokens: est });
     }
     return {
       items,
@@ -778,15 +931,12 @@ export class KnowledgeGraphStore {
   }
 
   getNode(id: string): { node: KnowledgeNode; edges: KnowledgeEdge[] } | undefined {
-    const r = this.db.query<
-      { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
-      [string]
-    >('SELECT * FROM mod_knowledge_nodes WHERE id = ?').get(id);
+    const r = this.db.query<RawKnowledgeNodeRow, [string]>('SELECT * FROM mod_knowledge_nodes WHERE id = ?').get(id);
     if (!r) return undefined;
     const edges = this.db.query<
       { id: string; from_id: string; to_id: string; relation: string; created_at: number },
       [string, string]
-    >('SELECT * FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').all(id, id).map((e) => ({
+    >('SELECT * FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ? ORDER BY created_at DESC, rowid DESC').all(id, id).map((e) => ({
       id: e.id,
       fromId: e.from_id,
       toId: e.to_id,
@@ -794,16 +944,7 @@ export class KnowledgeGraphStore {
       createdAt: e.created_at,
     }));
     return {
-      node: {
-        id: r.id,
-        space: r.space,
-        slug: r.slug,
-        title: r.title,
-        body: r.body,
-        ...(r.source_uri ? { sourceUri: r.source_uri } : {}),
-        revision: r.revision,
-        updatedAt: r.updated_at,
-      },
+      node: rowToKnowledgeNode(r),
       edges,
     };
   }
@@ -813,29 +954,17 @@ export class KnowledgeGraphStore {
     if (terms.length > 0) {
       const ftsExpr = terms.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' OR ');
       try {
-        const ftsRows = this.db.query<
-          { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
-          [string, string | null, string | null, number]
-        >(`
+        const ftsRows = this.db.query<RawKnowledgeNodeRow, [string, string | null, string | null, number]>(`
           SELECT k.*
           FROM mod_knowledge_fts f
           JOIN mod_knowledge_nodes k ON k.rowid = f.rowid
           WHERE mod_knowledge_fts MATCH ?
             AND (? IS NULL OR k.space = ?)
-          ORDER BY bm25(mod_knowledge_fts), k.updated_at DESC
+          ORDER BY bm25(mod_knowledge_fts), k.updated_at DESC, k.rowid DESC
           LIMIT ?
         `).all(ftsExpr, space ?? null, space ?? null, limit);
         if (ftsRows.length > 0) {
-          return ftsRows.map((r) => ({
-            id: r.id,
-            space: r.space,
-            slug: r.slug,
-            title: r.title,
-            body: r.body,
-            ...(r.source_uri ? { sourceUri: r.source_uri } : {}),
-            revision: r.revision,
-            updatedAt: r.updated_at,
-          }));
+          return ftsRows.map(rowToKnowledgeNode);
         }
       } catch {
         // Fallback to substring scan
@@ -843,25 +972,14 @@ export class KnowledgeGraphStore {
     }
 
     const rows = space
-      ? this.db.query<
-          { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
-          [string]
-        >('SELECT * FROM mod_knowledge_nodes WHERE space = ? ORDER BY updated_at DESC LIMIT 1000').all(space)
-      : this.db.query<
-          { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
-          []
-        >('SELECT * FROM mod_knowledge_nodes ORDER BY updated_at DESC LIMIT 1000').all();
+      ? this.db.query<RawKnowledgeNodeRow, [string]>(
+          'SELECT * FROM mod_knowledge_nodes WHERE space = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1000',
+        ).all(space)
+      : this.db.query<RawKnowledgeNodeRow, []>(
+          'SELECT * FROM mod_knowledge_nodes ORDER BY updated_at DESC, rowid DESC LIMIT 1000',
+        ).all();
     const lowerTerms = terms.map((t) => t.toLowerCase());
-    const nodes: KnowledgeNode[] = rows.map((r) => ({
-      id: r.id,
-      space: r.space,
-      slug: r.slug,
-      title: r.title,
-      body: r.body,
-      ...(r.source_uri ? { sourceUri: r.source_uri } : {}),
-      revision: r.revision,
-      updatedAt: r.updated_at,
-    }));
+    const nodes: KnowledgeNode[] = rows.map(rowToKnowledgeNode);
     if (lowerTerms.length === 0) return nodes.slice(0, limit);
     return nodes
       .map((n) => ({
@@ -874,6 +992,24 @@ export class KnowledgeGraphStore {
       .map((x) => x.n);
   }
 
+  listSpaces(prefix?: string): string[] {
+    if (prefix) {
+      return this.db.query<{ space: string }, [string, string]>(
+        'SELECT DISTINCT space FROM mod_knowledge_nodes WHERE substr(space, 1, length(?)) = ? ORDER BY space ASC',
+      ).all(prefix, prefix).map((r) => r.space);
+    }
+    return this.db.query<{ space: string }, []>(
+      'SELECT DISTINCT space FROM mod_knowledge_nodes ORDER BY space ASC',
+    ).all().map((r) => r.space);
+  }
+
+  repointAliases(fromNodeId: string, toNodeId: string): void {
+    this.db.query('UPDATE mod_knowledge_aliases SET canonical_node_id = ? WHERE canonical_node_id = ?').run(
+      toNodeId,
+      fromNodeId,
+    );
+  }
+
   repointEdges(fromNodeId: string, toNodeId: string): void {
     const tx = this.db.transaction(() => {
       this.db.query('UPDATE mod_knowledge_edges SET from_id = ? WHERE from_id = ?').run(toNodeId, fromNodeId);
@@ -881,6 +1017,64 @@ export class KnowledgeGraphStore {
       this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = to_id').run();
     });
     tx();
+  }
+
+  consolidate(space?: string): { readonly merged: number } {
+    const rows = space
+      ? this.db.query<RawKnowledgeNodeRow, [string]>(
+          'SELECT * FROM mod_knowledge_nodes WHERE space = ? ORDER BY updated_at DESC, rowid DESC',
+        ).all(space)
+      : this.db.query<RawKnowledgeNodeRow, []>(
+          'SELECT * FROM mod_knowledge_nodes ORDER BY updated_at DESC, rowid DESC',
+        ).all();
+
+    const all: KnowledgeNode[] = rows.map(rowToKnowledgeNode);
+
+    const deletedIds: string[] = [];
+    const merged = this.db.transaction(() => {
+      const byKey = new Map<string, KnowledgeNode>();
+      let count = 0;
+      for (const n of all) {
+        const key = `${n.space}::${n.title.trim().toLowerCase()}`;
+        const prev = byKey.get(key);
+        if (!prev) {
+          byKey.set(key, n);
+        } else {
+          const combinedBody = prev.body.includes(n.body) ? prev.body : `${prev.body}\n\n---\n${n.body}`;
+          const mergedWrittenBy = (prev.writtenBy && prev.writtenBy !== 'owner')
+            ? prev.writtenBy
+            : (n.writtenBy && n.writtenBy !== 'owner')
+              ? n.writtenBy
+              : (prev.writtenBy ?? n.writtenBy);
+          const updated = this.upsertNode({
+            space: prev.space,
+            slug: prev.slug,
+            title: prev.title,
+            body: combinedBody,
+            sourceUri: prev.sourceUri,
+            ...(mergedWrittenBy !== undefined ? { writtenBy: mergedWrittenBy } : {}),
+          });
+          byKey.set(key, updated);
+          this.db.query('UPDATE mod_knowledge_edges SET from_id = ? WHERE from_id = ?').run(updated.id, n.id);
+          this.db.query('UPDATE mod_knowledge_edges SET to_id = ? WHERE to_id = ?').run(updated.id, n.id);
+          this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = to_id').run();
+          this.db.query('UPDATE mod_knowledge_aliases SET canonical_node_id = ? WHERE canonical_node_id = ?').run(updated.id, n.id);
+          this.db.query('DELETE FROM mod_knowledge_vectors WHERE node_id = ?').run(n.id);
+          this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').run(n.id, n.id);
+          this.db.query('DELETE FROM mod_knowledge_nodes WHERE id = ?').run(n.id);
+          deletedIds.push(n.id);
+          count += 1;
+        }
+      }
+      return count;
+    })();
+
+    if (this.vec0Available && deletedIds.length > 0) {
+      for (const id of deletedIds) {
+        try { this.db.query('DELETE FROM mod_knowledge_vec0 WHERE node_id = ?').run(id); } catch { /* ignore */ }
+      }
+    }
+    return { merged };
   }
 
   deleteNode(id: string): boolean {
@@ -901,11 +1095,18 @@ export function createKnowledgeModule(
   db: Database,
   options?: {
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+    readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device'; readonly deviceId?: string | undefined } | undefined) | undefined;
+    readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+    readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
+    readonly onUntrustedRead?: ((info: { readonly sessionId: string; readonly origin: string; readonly content: string }) => void) | undefined;
     readonly embeddingProvider?: EmbeddingProvider | undefined;
     readonly onReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
   },
 ): GoodVibesModule {
   let store: KnowledgeGraphStore | null = null;
+  let disposed = false;
+  let generation = 0;
+  let disposeController: AbortController | null = null;
   const getStore = (): KnowledgeGraphStore => {
     if (!store) store = new KnowledgeGraphStore(db, { embeddingProvider: options?.embeddingProvider });
     return store;
@@ -938,7 +1139,20 @@ export function createKnowledgeModule(
       ],
     },
     setup(ctx) {
+      disposed = false;
+      generation += 1;
+      const gen = generation;
+      disposeController?.abort(new Error('Knowledge module re-initialized'));
+      const activeDisposeController = new AbortController();
+      disposeController = activeDisposeController;
       const s = getStore();
+      const isActive = (): boolean => !disposed && gen === generation && !activeDisposeController.signal.aborted;
+      const assertActive = (): KnowledgeGraphStore => {
+        if (!isActive()) {
+          throw new Error('Knowledge module disposed');
+        }
+        return s;
+      };
       options?.onReady?.(s);
 
       ctx.registerRpc({
@@ -951,10 +1165,21 @@ export function createKnowledgeModule(
           title: z.string().trim().min(1),
           body: z.string(),
           sourceUri: z.string().optional(),
+          writtenBy: z.string().optional(),
         }),
         handler: async (p) => {
-          const node = getStore().upsertNode(p);
-          await getStore().indexNodes([node]).catch(() => {});
+          const activeStore = assertActive();
+          const caller = options?.getCallerPrincipal?.();
+          const upsertInput = caller?.kind === 'device'
+            ? {
+                ...p,
+                writtenBy: `device:${caller.deviceId?.trim() || 'unknown'}`,
+              }
+            : p;
+          const node = activeStore.upsertNode(upsertInput);
+          if (isActive()) {
+            await activeStore.indexNodes([node], activeDisposeController.signal).catch(() => {});
+          }
           return node;
         },
       });
@@ -963,14 +1188,14 @@ export function createKnowledgeModule(
         riskClass: 'write',
         description: 'Link two knowledge nodes with a typed relation',
         inputSchema: z.object({ fromId: z.string().min(1), toId: z.string().min(1), relation: z.string().trim().min(1) }),
-        handler: async (p) => getStore().link(p.fromId, p.toId, p.relation),
+        handler: async (p) => assertActive().link(p.fromId, p.toId, p.relation),
       });
       ctx.registerRpc({
         method: 'knowledge.getNode',
         riskClass: 'read',
         description: 'Read a knowledge node and its graph edges',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => getStore().getNode(p.id) ?? null,
+        handler: async (p) => assertActive().getNode(p.id) ?? null,
       });
       ctx.registerRpc({
         method: 'knowledge.graph',
@@ -981,7 +1206,7 @@ export function createKnowledgeModule(
           query: z.string().optional(),
           limit: z.number().int().positive().max(200).optional(),
         }).optional(),
-        handler: async (p) => getStore().getGraph(p),
+        handler: async (p) => assertActive().getGraph(p),
       });
       ctx.registerRpc({
         method: 'knowledge.packet',
@@ -992,7 +1217,7 @@ export function createKnowledgeModule(
           space: z.string().optional(),
           budgetTokens: z.number().int().min(128).max(32_000).optional(),
         }),
-        handler: async (p) => getStore().buildPacket(p),
+        handler: async (p) => assertActive().buildPacket(p),
       });
       ctx.registerRpc({
         method: 'knowledge.search',
@@ -1000,7 +1225,11 @@ export function createKnowledgeModule(
         description: 'Hybrid FTS5 + vector search over knowledge nodes across spaces',
         inputSchema: z.object({ query: z.string(), space: z.string().optional(), limit: z.number().int().positive().max(100).optional() }),
         handler: async (p) => {
-          const hits = await getStore().hybridSearch(p.query, { space: p.space, limit: p.limit ?? 20 });
+          const hits = await assertActive().hybridSearch(p.query, {
+            space: p.space,
+            limit: p.limit ?? 20,
+            signal: activeDisposeController.signal,
+          });
           return { nodes: hits.map((h) => h.node), hits };
         },
       });
@@ -1009,7 +1238,7 @@ export function createKnowledgeModule(
         riskClass: 'read',
         description: 'Inspect knowledge graph vector backend and embedding index status',
         inputSchema: z.object({}).optional(),
-        handler: async () => getStore().vectorStats(),
+        handler: async () => assertActive().vectorStats(),
       });
       ctx.registerRpc({
         method: 'knowledge.aliases.add',
@@ -1021,32 +1250,41 @@ export function createKnowledgeModule(
           canonicalNodeId: z.string().min(1),
           confidence: z.number().min(0).max(1).optional(),
         }),
-        handler: async (p) => getStore().addAlias(p),
+        handler: async (p) => assertActive().addAlias(p),
       });
       ctx.registerRpc({
         method: 'knowledge.aliases.list',
         riskClass: 'read',
         description: 'List stored entity aliases',
         inputSchema: z.object({ space: z.string().optional() }).optional(),
-        handler: async (p) => ({ aliases: getStore().listAliases(p?.space) }),
+        handler: async (p) => ({ aliases: assertActive().listAliases(p?.space) }),
       });
       ctx.registerRpc({
         method: 'knowledge.aliases.resolve',
-        riskClass: 'read',
+        riskClass: 'write',
         description: 'Resolve an entity name or abbreviation to its canonical knowledge node via alias table or System One',
         inputSchema: z.object({
           name: z.string().trim().min(1),
           context: z.string().optional(),
           space: z.string().optional(),
+          persist: z.boolean().optional(),
         }),
-        handler: async (p) => getStore().resolveAlias({ ...p, judgmentPort: options?.judgmentPort?.() }),
+        handler: async (p) => assertActive().resolveAlias({
+          ...p,
+          persist: p.persist ?? true,
+          judgmentPort: options?.judgmentPort?.(),
+          signal: activeDisposeController.signal,
+        }),
       });
       ctx.registerRpc({
         method: 'knowledge.browserHistory.discover',
         riskClass: 'read',
         description: 'Discover local browser profiles (Chromium, Firefox, Safari families) available for read-only history ingestion',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ profiles: discoverBrowserProfiles() }),
+        handler: async () => {
+          assertActive();
+          return { profiles: discoverBrowserProfiles() };
+        },
       });
       ctx.registerRpc({
         method: 'knowledge.browserHistory.ingest',
@@ -1059,6 +1297,7 @@ export function createKnowledgeModule(
           space: z.string().trim().min(1).optional(),
         }).optional(),
         handler: async (p) => {
+          const activeStore = assertActive();
           const all: DiscoveredBrowserProfile[] = discoverBrowserProfiles();
           const selected = p?.profileIds && p.profileIds.length > 0
             ? all.filter((prof) => p.profileIds!.includes(prof.id))
@@ -1069,7 +1308,7 @@ export function createKnowledgeModule(
           }
           return {
             profilesScanned: selected.length,
-            ...getStore().ingestBrowserEntries(entries, p?.space ?? 'browser-history'),
+            ...activeStore.ingestBrowserEntries(entries, p?.space ?? 'browser-history'),
           };
         },
       });
@@ -1084,7 +1323,7 @@ export function createKnowledgeModule(
           sinceRevision: z.number().int().nonnegative().optional(),
         }),
         handler: async (p) => ({
-          tasks: getStore().listWorkPlanTasks(p.spaceId, p.workPlanId, {
+          tasks: assertActive().listWorkPlanTasks(p.spaceId, p.workPlanId, {
             includeTombstones: p.includeTombstones,
             sinceRevision: p.sinceRevision,
           }),
@@ -1105,40 +1344,21 @@ export function createKnowledgeModule(
           })).optional(),
           deletes: z.array(z.string().min(1)).optional(),
         }),
-        handler: async (p) => getStore().commitWorkPlanTasks(p),
+        handler: async (p) => assertActive().commitWorkPlanTasks(p),
       });
       ctx.registerRpc({
         method: 'knowledge.consolidate',
         riskClass: 'write',
         description: 'Deduplicate/consolidate duplicate titles within a knowledge space',
         inputSchema: z.object({ space: z.string().optional() }).optional(),
-        handler: async (p) => {
-          const all = getStore().search('', p?.space, 500);
-          const byKey = new Map<string, KnowledgeNode>();
-          let merged = 0;
-          for (const n of all) {
-            const key = `${n.space}::${n.title.trim().toLowerCase()}`;
-            const prev = byKey.get(key);
-            if (!prev) {
-              byKey.set(key, n);
-            } else {
-              const combinedBody = prev.body.includes(n.body) ? prev.body : `${prev.body}\n\n---\n${n.body}`;
-              const updated = getStore().upsertNode({ space: prev.space, slug: prev.slug, title: prev.title, body: combinedBody, sourceUri: prev.sourceUri });
-              byKey.set(key, updated);
-              getStore().repointEdges(n.id, updated.id);
-              getStore().deleteNode(n.id);
-              merged += 1;
-            }
-          }
-          return { merged };
-        },
+        handler: async (p) => assertActive().consolidate(p?.space),
       });
       ctx.registerRpc({
         method: 'knowledge.deleteNode',
         riskClass: 'write',
         description: 'Delete a knowledge node and cascade-delete its edges',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ deleted: getStore().deleteNode(p.id) }),
+        handler: async (p) => ({ deleted: assertActive().deleteNode(p.id) }),
       });
       ctx.registerRpc({
         method: 'knowledge.rank',
@@ -1151,13 +1371,21 @@ export function createKnowledgeModule(
           limit: z.number().int().min(1).max(20).optional(),
         }),
         handler: async (p) => {
+          const activeStore = assertActive();
           const storeNodes = p.candidates && p.candidates.length > 0
             ? []
-            : (await getStore().hybridSearch(p.query, { space: p.space, limit: p.limit ?? 8 })).map((h) => h.node);
+            : (await activeStore.hybridSearch(p.query, {
+                space: p.space,
+                limit: p.limit ?? 8,
+                signal: activeDisposeController.signal,
+              })).map((h) => h.node);
+          if (!isActive()) {
+            throw new Error('Knowledge module disposed');
+          }
           const items: Array<{ readonly text: string; readonly node?: KnowledgeNode | undefined }> =
             p.candidates && p.candidates.length > 0
               ? p.candidates.map((text) => ({ text }))
-              : storeNodes.map((node) => ({ text: `${node.title}: ${node.body.slice(0, 400)}`, node }));
+              : storeNodes.map((node) => ({ text: `${redactLocalText(node.title)}: ${redactLocalText(node.body).slice(0, 400)}`, node }));
           const port = options?.judgmentPort?.();
           if (!port || items.length === 0) {
             return {
@@ -1167,29 +1395,45 @@ export function createKnowledgeModule(
             };
           }
           const controller = new AbortController();
+          const onDisposeAbort = (): void => controller.abort(activeDisposeController.signal.reason ?? new Error('Knowledge module disposed'));
+          activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
           const timer = setTimeout(() => controller.abort(new Error('Knowledge rank timed out')), 15_000);
           (timer as unknown as { unref?: () => void }).unref?.();
           try {
             const scopeRun = await scopeSelectionBattery.run(port, { prompt: redactLocalText(p.query) }, { site: 'mod-knowledge.rank', signal: controller.signal });
-            const scope = scopeRun.readings.scope.choice;
+            if (!isActive()) throw new Error('Knowledge module disposed');
+            const scopeActed = scopeRun.readings.scope.outcome === 'act';
+            const scope = scopeActed ? scopeRun.readings.scope.choice : 'both';
             scopeRun.recordAction(`knowledge:scope:${scope}`);
-            if (scope === 'none') return { evaluatedBy: 'system-one', scope, ranked: [] };
+            if (scopeActed && scope === 'none') return { evaluatedBy: 'system-one', scope, ranked: [] };
+            const scoreLimit = p.limit ?? 8;
             const scored: Array<{ readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number }> = [];
-            for (const it of items.slice(0, 6)) {
+            for (const it of items.slice(0, scoreLimit)) {
+              if (!isActive()) throw new Error('Knowledge module disposed');
               const rankRun = await contentRankBattery.run(
                 port,
                 { query: redactLocalText(p.query), candidate: redactLocalText(it.text) },
                 { site: 'mod-knowledge.rank', signal: controller.signal },
               );
+              if (!isActive()) throw new Error('Knowledge module disposed');
+              const relevance = rankRun.readings.relevance.level;
+              rankRun.recordAction(`knowledge:rank:relevance:${relevance}`);
               scored.push({
                 ...(it.node ? { node: it.node } : { candidate: it.text }),
-                relevance: rankRun.readings.relevance.level,
+                relevance,
               });
             }
             scored.sort((a, b) => b.relevance - a.relevance);
-            return { evaluatedBy: 'system-one', scope, ranked: scored };
+            const overflow = p.limit === undefined
+              ? items.slice(scoreLimit).map((it) => ({
+                  ...(it.node ? { node: it.node } : { candidate: it.text }),
+                  relevance: 0,
+                }))
+              : [];
+            return { evaluatedBy: 'system-one', scope, ranked: [...scored, ...overflow] };
           } finally {
             clearTimeout(timer);
+            activeDisposeController.signal.removeEventListener('abort', onDisposeAbort);
           }
         },
       });
@@ -1199,11 +1443,53 @@ export function createKnowledgeModule(
         riskClass: 'read',
         inputSchema: z.object({ query: z.string(), space: z.string().optional(), limit: z.number().int().positive().max(20).optional() }),
         activityLabel: (i) => `Searching knowledge graph for "${String((i as { query?: unknown })?.query ?? '')}"`,
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
+          const activeStore = assertActive();
           const parsed = input as { query: string; space?: string; limit?: number };
-          const hits = await getStore().hybridSearch(parsed.query, { space: parsed.space, limit: parsed.limit ?? 8 });
+          const sessionId = toolCtx?.sessionId ?? '';
+          const nonOwner = Boolean(options?.isNonOwnerSession?.(sessionId));
+          let effectiveSpace = parsed.space;
+          let allowedSpace: string | undefined;
+          if (nonOwner) {
+            const projectId = sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
+            if (!projectId) {
+              return {
+                output: 'Non-owner session cannot search owner knowledge without a scoped project.',
+                isError: true,
+              };
+            }
+            allowedSpace = `project:${projectId}`;
+            const requestedSpace = parsed.space?.trim();
+            if (requestedSpace && requestedSpace !== allowedSpace) {
+              return {
+                output: `Non-owner session cannot search knowledge space "${requestedSpace}"; only "${allowedSpace}" is permitted.`,
+                isError: true,
+              };
+            }
+            effectiveSpace = allowedSpace;
+          }
+          const rawHits = await activeStore.hybridSearch(parsed.query, {
+            space: effectiveSpace,
+            limit: parsed.limit ?? 8,
+            signal: activeDisposeController.signal,
+          });
+          const hits = allowedSpace ? rawHits.filter((h) => h.node.space === allowedSpace) : rawHits;
+          const formatted = hits.map((h) => {
+            const nonOwnerWriter = h.node.writtenBy && h.node.writtenBy !== 'owner' ? h.node.writtenBy : undefined;
+            const isUntrusted = isUntrustedKnowledgeSpace(h.node.space) || Boolean(nonOwnerWriter);
+            const untrustedTagSource = nonOwnerWriter ?? h.node.space;
+            if (isUntrusted && toolCtx?.sessionId) {
+              options?.onUntrustedRead?.({
+                sessionId: toolCtx.sessionId,
+                origin: `knowledge:${untrustedTagSource}`,
+                content: `${h.node.title}\n${h.node.body}`,
+              });
+            }
+            const tag = isUntrusted ? ` [external-agent:${untrustedTagSource}]` : '';
+            return `[${h.node.id} | ${h.node.space}/${h.node.slug} rev ${h.node.revision}]${tag} ${h.node.title}\n${h.node.body}`;
+          });
           return {
-            output: hits.map((h) => `[${h.node.id} | ${h.node.space}/${h.node.slug} rev ${h.node.revision}] ${h.node.title}\n${h.node.body}`).join('\n\n') || 'No matching knowledge nodes.',
+            output: formatted.join('\n\n') || 'No matching knowledge nodes.',
             detail: `${hits.length} nodes`,
           };
         },
@@ -1214,13 +1500,63 @@ export function createKnowledgeModule(
         riskClass: 'read',
         inputSchema: z.object({ name: z.string().min(1), context: z.string().optional(), space: z.string().optional() }),
         activityLabel: (i) => `Resolving knowledge alias "${String((i as { name?: unknown })?.name ?? '')}"`,
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
+          const activeStore = assertActive();
           const parsed = input as { name: string; context?: string; space?: string };
-          const res = await getStore().resolveAlias({ ...parsed, judgmentPort: options?.judgmentPort?.() });
+          const sessionId = toolCtx?.sessionId ?? '';
+          const nonOwner = Boolean(options?.isNonOwnerSession?.(sessionId));
+          let effectiveSpace = parsed.space;
+          let allowedSpace: string | undefined;
+          if (nonOwner) {
+            const projectId = sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
+            if (!projectId) {
+              return {
+                output: 'Non-owner session cannot resolve knowledge aliases without a scoped project.',
+                isError: true,
+              };
+            }
+            allowedSpace = `project:${projectId}`;
+            const requestedSpace = parsed.space?.trim();
+            if (requestedSpace && requestedSpace !== allowedSpace) {
+              return {
+                output: `Non-owner session cannot resolve knowledge aliases in space "${requestedSpace}"; only "${allowedSpace}" is permitted.`,
+                isError: true,
+              };
+            }
+            effectiveSpace = allowedSpace;
+          }
+          const res = await activeStore.resolveAlias({
+            ...parsed,
+            space: effectiveSpace,
+            persist: false,
+            judgmentPort: options?.judgmentPort?.(),
+            signal: activeDisposeController.signal,
+          });
+          if (res.resolved && res.node) {
+            if (allowedSpace && res.node.space !== allowedSpace) {
+              return {
+                output: `Non-owner session cannot resolve alias "${parsed.name}" outside "${allowedSpace}".`,
+                isError: true,
+              };
+            }
+            const nonOwnerWriter = res.node.writtenBy && res.node.writtenBy !== 'owner' ? res.node.writtenBy : undefined;
+            const isUntrusted = isUntrustedKnowledgeSpace(res.node.space) || Boolean(nonOwnerWriter);
+            const untrustedTagSource = nonOwnerWriter ?? res.node.space;
+            if (isUntrusted && toolCtx?.sessionId) {
+              options?.onUntrustedRead?.({
+                sessionId: toolCtx.sessionId,
+                origin: `knowledge:${untrustedTagSource}`,
+                content: `${res.node.title}\n${res.node.body}`,
+              });
+            }
+            const tag = isUntrusted ? ` [external-agent:${untrustedTagSource}]` : '';
+            return {
+              output: `Resolved "${parsed.name}" -> [${res.node.id}]${tag} ${res.node.title} (via ${res.via}, confidence ${res.confidence.toFixed(2)})`,
+              detail: res.via,
+            };
+          }
           return {
-            output: res.resolved && res.node
-              ? `Resolved "${parsed.name}" -> [${res.node.id}] ${res.node.title} (via ${res.via}, confidence ${res.confidence.toFixed(2)})`
-              : `No canonical knowledge node found for "${parsed.name}".`,
+            output: `No canonical knowledge node found for "${parsed.name}".`,
             detail: res.via,
           };
         },
@@ -1241,14 +1577,34 @@ export function createKnowledgeModule(
           deletes: z.array(z.string().min(1)).optional(),
         }),
         activityLabel: (i) => `Updating work plan "${String((i as { workPlanId?: unknown })?.workPlanId ?? '')}"`,
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
+          const activeStore = assertActive();
           const parsed = input as {
             spaceId: string;
             workPlanId: string;
             upserts?: Array<{ taskId: string; status?: string; sortOrder?: number; task: Record<string, unknown> }>;
             deletes?: string[];
           };
-          const res = getStore().commitWorkPlanTasks(parsed);
+          const sessionId = toolCtx?.sessionId ?? '';
+          const nonOwner = Boolean(options?.isNonOwnerSession?.(sessionId));
+          const normalizedSpaceId = parsed.spaceId.trim();
+          if (nonOwner) {
+            const projectId = sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
+            if (!projectId) {
+              return {
+                output: 'Non-owner session cannot commit work plan updates without a scoped project.',
+                isError: true,
+              };
+            }
+            const allowedSpace = `project:${projectId}`;
+            if (normalizedSpaceId !== allowedSpace) {
+              return {
+                output: `Non-owner session cannot commit work plan updates in space "${normalizedSpaceId}"; only "${allowedSpace}" is permitted.`,
+                isError: true,
+              };
+            }
+          }
+          const res = activeStore.commitWorkPlanTasks({ ...parsed, spaceId: normalizedSpaceId });
           return {
             output: `Committed work plan ${parsed.workPlanId} at revision ${res.revision} (+${res.upserted} upserted, ${res.tombstoned} deleted, ${res.reclaimed} reclaimed).`,
             detail: `rev ${res.revision}`,
@@ -1257,6 +1613,11 @@ export function createKnowledgeModule(
       });
     },
     dispose() {
+      disposed = true;
+      generation += 1;
+      disposeController?.abort(new Error('Knowledge module disposed'));
+      disposeController = null;
+      store = null;
       options?.onReady?.(null);
     },
   });

@@ -90,6 +90,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
     model: target.model, endpoint: { ...target.endpoint, ...(target.endpoint.responseModels === undefined ? {} : { responseModels: [...target.endpoint.responseModels] }) },
   }));
   const fetch = config.fetch;
+  const dnsLookupFn = config.dnsLookupFn;
   const policy = retryPolicy(config.retry);
   const timeoutMs = config.timeoutMs || DEFAULT_ATTEMPT_TIMEOUT_MS;
   const startAttemptTimer = config.attemptTimer ?? ((ms: number, expire: () => void) => {
@@ -249,7 +250,19 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 ? { ...traceHeaders, ...headers }
                 : undefined;
               const { result } = await interruptible(withRequestId(
-                () => askBackend<Q>({ ...target, timeoutMs, retry: {}, fetch: (input, init) => { dispatched = true; return fetch ? fetch(input, init) : globalThis.fetch(input, init); } }, body, attemptController.signal, attemptHeaders),
+                () => askBackend<Q>(
+                  {
+                    ...target,
+                    timeoutMs,
+                    retry: {},
+                    ...(fetch !== undefined ? { fetch } : {}),
+                    ...(dnsLookupFn !== undefined ? { dnsLookupFn } : {}),
+                  },
+                  body,
+                  attemptController.signal,
+                  attemptHeaders,
+                  () => { dispatched = true; },
+                ),
                 (id) => { requestId = safeId(id); },
               ), attemptController.signal);
               checkCancellation();
@@ -331,6 +344,9 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 cooledStatus[endpointIndex] = failure.status;
               }
             } finally {
+              if (failure !== undefined && !attemptController.signal.aborted) {
+                attemptController.abort(failure);
+              }
               stopAttemptTimer?.();
               controller.signal.removeEventListener('abort', abortAttempt);
             }

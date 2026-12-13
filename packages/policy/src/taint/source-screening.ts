@@ -1,7 +1,9 @@
 import { types as nodeTypes } from 'node:util';
 import type { JudgmentPort, JudgmentRetryProgress } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
+import { askEach } from '../batteries/ask-each.ts';
 import { exportPrivacyBattery } from '../batteries/redaction.ts';
+import { researchReferenceParameterRoleBattery } from '../batteries/security.ts';
 
 /**
  * Protected Source Screening lifted from `main@0793f5bee:platform/security/source-screening/*`.
@@ -111,7 +113,50 @@ export const SOURCE_SCREENING_LIMITS = Object.freeze({
 });
 
 const INVALID_OWNER_MSG = 'Protected source owner is unavailable or the handle is not current';
-const SENSITIVE_QUERY_PARAM_RE = /(?:token|key|secret|auth|pass|pwd|password|sig|signature|session|cookie|jwt|bearer|api_key|apikey|access_token|refresh_token|email|ssn|card|cvv)/i;
+const SENSITIVE_QUERY_PARAM_RE = /(?:^|[_-])(?:token|key|secret|auth|pass|pwd|password|sig|signature|session|sid|pat|code|cred|creds|hmac|cookie|jwt|bearer|api_key|apikey|access_token|refresh_token|email|ssn|card|cvv)(?:$|[_-])/i;
+const RAW_REF_UNSAFE_CHARS_RE = /[\s\\\x00-\x1f\x7f]/;
+
+interface CapturedAuthority {
+  readonly ownerId: string;
+  readonly retention: 'ephemeral-no-log' | 'provider-managed-zero-retention-unverified';
+  readonly signal: AbortSignal;
+  readonly assertCurrent: () => void;
+  readonly readRevision: () => string;
+}
+
+function captureAuthority(value: SourceScreeningAuthority): CapturedAuthority {
+  if (!value || typeof value !== 'object' || nodeTypes.isProxy(value)) return invalid();
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return invalid();
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  for (const field of ['ownerId', 'retention', 'signal', 'assertCurrent'] as const) {
+    const desc = descriptors[field];
+    if (!desc || !('value' in desc)) return invalid();
+  }
+  const revDesc = descriptors['revision'];
+  if (!revDesc || (!('value' in revDesc) && typeof revDesc.get !== 'function')) return invalid();
+  const ownerId = descriptors['ownerId']?.value;
+  const retention = descriptors['retention']?.value;
+  const signal = descriptors['signal']?.value;
+  const assertCurrent = descriptors['assertCurrent']?.value;
+  const readRevision = (): string => {
+    const r = 'value' in revDesc ? revDesc.value : revDesc.get!.call(value);
+    if (typeof r !== 'string' || !r) return invalid();
+    return r;
+  };
+  readRevision();
+  if (typeof ownerId !== 'string' || !ownerId) return invalid();
+  if (retention !== 'ephemeral-no-log' && retention !== 'provider-managed-zero-retention-unverified') return invalid();
+  if (!(signal instanceof AbortSignal) || nodeTypes.isProxy(signal)) return invalid();
+  if (typeof assertCurrent !== 'function' || nodeTypes.isProxy(assertCurrent)) return invalid();
+  return Object.freeze({
+    ownerId,
+    retention,
+    signal,
+    assertCurrent: assertCurrent as () => void,
+    readRevision,
+  });
+}
 
 const invalid = (): never => {
   throw new Error(INVALID_OWNER_MSG);
@@ -162,12 +207,31 @@ export function assertScreeningOperation(operation: ResearchReferenceOperation |
   }
 }
 
-function isProxyConfigured(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+function isProxyConfigured(env?: Readonly<Record<string, string | undefined>>): boolean {
+  const source = env ?? process.env;
   for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
-    if (env[key]?.trim()) return true;
+    if (source[key]?.trim()) return true;
   }
   return false;
 }
+
+type ParamRole = 'ordinary' | 'sensitive' | 'unsettled';
+
+interface OwnedSourceEntry {
+  readonly parts: readonly string[];
+  readonly lifetime: AbortController;
+  released: boolean;
+  pending?: Promise<SourceScreeningResult> | undefined;
+}
+
+interface OwnedRefEntry {
+  readonly url: string;
+  readonly lifetime: AbortController;
+  released: boolean;
+  pending?: Promise<ResearchReferenceScreeningResult> | undefined;
+}
+
+const MAX_UNSETTLED_TEXT_CACHE = SOURCE_SCREENING_LIMITS.sources * SOURCE_SCREENING_LIMITS.parts;
 
 export interface CreateProtectedSourceOwnerOptions {
   readonly authority: SourceScreeningAuthority;
@@ -179,20 +243,49 @@ export interface CreateProtectedSourceOwnerOptions {
 }
 
 /**
- * Create a `ProtectedSourceOwner` enforcing private handle ownership, proxy-configured holds,
- * synchronous `assertCurrent()` fences, and either semantic System One screening or Classic
- * declared-literal screening.
+ * Create a `ProtectedSourceOwner` enforcing private handle ownership, live proxy-configured holds,
+ * synchronous `assertCurrent()` fences, concurrent `busy` & in-flight `release()` guards,
+ * parameter-name-only batched `askEach` reference screening, and either semantic System One screening
+ * or Classic declared-literal screening.
  */
 export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOptions): ProtectedSourceOwner {
-  const { authority, port } = options;
-  const proxyBlocked = isProxyConfigured(options.env);
+  const authority = captureAuthority(options.authority);
+  const { port } = options;
   const classicMode = !port;
   let closed = false;
 
-  const ownedSources = new Map<ProtectedSource, { readonly parts: readonly string[] }>();
-  const ownedReceipts = new Map<SourceScreeningReceipt, { readonly projected: readonly string[]; readonly revision: string }>();
-  const ownedRefs = new Map<ProtectedResearchReference, { readonly url: string }>();
-  const ownedRefReceipts = new Map<ResearchReferenceScreeningReceipt, { readonly projection: ResearchReferenceProjection; readonly revision: string }>();
+  const ownedSources = new Map<ProtectedSource, OwnedSourceEntry>();
+  const ownedReceipts = new Map<SourceScreeningReceipt, { readonly projected: readonly string[]; readonly revision: string; readonly source: ProtectedSource }>();
+  const receiptsBySource = new Map<ProtectedSource, Set<SourceScreeningReceipt>>();
+  const ownedRefs = new Map<ProtectedResearchReference, OwnedRefEntry>();
+  const ownedRefReceipts = new Map<ResearchReferenceScreeningReceipt, { readonly projection: ResearchReferenceProjection; readonly revision: string; readonly ref: ProtectedResearchReference }>();
+  const receiptsByRef = new Map<ProtectedResearchReference, Set<ResearchReferenceScreeningReceipt>>();
+  // Bounded LRU map of unsettled texts (prevents unbounded heap growth).
+  const unsettledTexts = new Map<string, true>();
+  // Parameter-name-only LRU role cache: `undefined` value marks an in-flight reading (`busy`).
+  const paramRoleCache = new Map<string, ParamRole | undefined>();
+  const activeSourceScreens = new Set<ProtectedSource>();
+  const activeRefScreens = new Set<ProtectedResearchReference>();
+
+  const rememberUnsettled = (text: string): void => {
+    unsettledTexts.delete(text);
+    unsettledTexts.set(text, true);
+    while (unsettledTexts.size > MAX_UNSETTLED_TEXT_CACHE) {
+      const oldest = unsettledTexts.keys().next().value;
+      if (oldest === undefined) break;
+      unsettledTexts.delete(oldest);
+    }
+  };
+
+  const rememberParamRole = (parameter: string, role: ParamRole | undefined): void => {
+    paramRoleCache.delete(parameter);
+    paramRoleCache.set(parameter, role);
+    while (paramRoleCache.size > SOURCE_SCREENING_LIMITS.referenceRoles) {
+      const oldest = [...paramRoleCache].find(([, value]) => value !== undefined);
+      if (!oldest) break;
+      paramRoleCache.delete(oldest[0]);
+    }
+  };
 
   const assertAlive = (): void => {
     if (closed || authority.signal.aborted) invalid();
@@ -212,13 +305,23 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
       if (!Array.isArray(parts) || parts.length === 0 || parts.length > SOURCE_SCREENING_LIMITS.parts) {
         throw new Error(`Protected source must contain 1..${SOURCE_SCREENING_LIMITS.parts} parts`);
       }
-      const copied = parts.map((p) => String(p));
+      const copied: string[] = [];
+      for (const p of parts) {
+        if (typeof p !== 'string') {
+          throw new Error('Protected source parts must be strings');
+        }
+        copied.push(p);
+      }
       const totalChars = copied.reduce((n, p) => n + p.length, 0);
       if (totalChars > SOURCE_SCREENING_LIMITS.characters) {
         throw new Error(`Protected source exceeds ${SOURCE_SCREENING_LIMITS.characters} character limit`);
       }
       const handle = Object.freeze({}) as ProtectedSource;
-      ownedSources.set(handle, { parts: Object.freeze(copied) });
+      ownedSources.set(handle, {
+        parts: Object.freeze(copied),
+        lifetime: new AbortController(),
+        released: false,
+      });
       return handle;
     },
 
@@ -232,68 +335,125 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
       }
 
       const entry = ownedSources.get(source);
-      if (!entry) return { status: 'held', reason: 'stale' };
+      if (!entry || entry.released) return { status: 'held', reason: 'stale' };
+      if (activeSourceScreens.has(source)) {
+        return { status: 'held', reason: 'busy' };
+      }
 
-      if (!classicMode && proxyBlocked) {
+      if (!classicMode && isProxyConfigured(options.env)) {
         return { status: 'held', reason: 'proxy-configured' };
       }
 
-      const secrets = options.declaredSecrets?.() ?? [];
-      const redactedParts = entry.parts.map((p) => redactLocalText(p, secrets));
+      const runScreen = async (): Promise<SourceScreeningResult> => {
+        const secrets = options.declaredSecrets?.() ?? [];
+        const redactedParts = entry.parts.map((p) => redactLocalText(p, secrets));
 
-      if (port) {
-        const linked = new AbortController();
-        const onAuthAbort = (): void => linked.abort(authority.signal.reason);
-        const onOpAbort = (): void => linked.abort(op?.signal?.reason);
-        if (authority.signal.aborted) linked.abort(authority.signal.reason);
-        else authority.signal.addEventListener('abort', onAuthAbort, { once: true });
-        if (op?.signal) {
-          if (op.signal.aborted) linked.abort(op.signal.reason);
-          else op.signal.addEventListener('abort', onOpAbort, { once: true });
+        if (port) {
+          if (redactedParts.some((p) => unsettledTexts.has(p))) {
+            return { status: 'held', reason: 'unsettled' };
+          }
+          const linked = new AbortController();
+          const onAuthAbort = (): void => linked.abort(authority.signal.reason);
+          const onOpAbort = (): void => linked.abort(op?.signal?.reason);
+          const onEntryAbort = (): void => linked.abort(entry.lifetime.signal.reason);
+          if (authority.signal.aborted) linked.abort(authority.signal.reason);
+          else authority.signal.addEventListener('abort', onAuthAbort, { once: true });
+          if (op?.signal) {
+            if (op.signal.aborted) linked.abort(op.signal.reason);
+            else op.signal.addEventListener('abort', onOpAbort, { once: true });
+          }
+          if (entry.lifetime.signal.aborted) linked.abort(entry.lifetime.signal.reason);
+          else entry.lifetime.signal.addEventListener('abort', onEntryAbort, { once: true });
+
+          const beforeAttempt = (): void => {
+            if (entry.released || !ownedSources.has(source)) invalid();
+            if (isProxyConfigured(options.env)) throw new Error('Proxy configured');
+            assertAlive();
+            assertScreeningOperation(op);
+          };
+          try {
+            for (const part of redactedParts) {
+              if (isProxyConfigured(options.env)) {
+                return { status: 'held', reason: 'proxy-configured' };
+              }
+              const run = await exportPrivacyBattery.run(
+                port,
+                { excerpt: part },
+                {
+                  site: 'security.source-screening',
+                  signal: linked.signal,
+                  beforeAttempt,
+                  ...(options.onRetry ? { onRetry: options.onRetry } : {}),
+                },
+              );
+              const reading = run.readings.contains_private_data;
+              if (reading.outcome === 'act' && reading.verdict === 'no') {
+                continue;
+              }
+              if (reading.outcome === 'act' && reading.verdict === 'yes') {
+                return { status: 'held', reason: 'protected-input' };
+              }
+              rememberUnsettled(part);
+              return { status: 'held', reason: 'unsettled' };
+            }
+          } catch {
+            if (entry.released || !ownedSources.has(source)) {
+              return { status: 'held', reason: 'stale' };
+            }
+            if (isProxyConfigured(options.env)) {
+              return { status: 'held', reason: 'proxy-configured' };
+            }
+            return { status: 'held', reason: linked.signal.aborted ? 'cancelled' : 'route-unavailable' };
+          } finally {
+            authority.signal.removeEventListener('abort', onAuthAbort);
+            op?.signal?.removeEventListener('abort', onOpAbort);
+            entry.lifetime.signal.removeEventListener('abort', onEntryAbort);
+          }
+        }
+
+        // Re-verify handle ownership and live authority synchronously AFTER async work before minting receipt
+        if (entry.released || !ownedSources.has(source)) {
+          return { status: 'held', reason: 'stale' };
         }
         try {
-          for (const part of redactedParts) {
-            const run = await exportPrivacyBattery.run(
-              port,
-              { excerpt: part },
-              { site: 'security.source-screening', signal: linked.signal },
-            );
-            const reading = run.readings.contains_private_data;
-            // Clean ONLY on confident `contains_private_data === 'no'`
-            if (!(reading.outcome === 'act' && reading.verdict === 'no')) {
-              return { status: 'held', reason: 'protected-input' };
-            }
-          }
+          assertAlive();
+          assertScreeningOperation(op);
         } catch {
-          return { status: 'held', reason: linked.signal.aborted ? 'cancelled' : 'route-unavailable' };
-        } finally {
-          authority.signal.removeEventListener('abort', onAuthAbort);
-          op?.signal?.removeEventListener('abort', onOpAbort);
+          return { status: 'held', reason: op?.signal?.aborted || authority.signal.aborted ? 'cancelled' : 'stale' };
         }
-      }
 
-      // Re-verify live authority synchronously AFTER async work before minting receipt
+        const receipt = Object.freeze(
+          classicMode ? { provenance: 'classic' as const } : {},
+        ) as SourceScreeningReceipt;
+        ownedReceipts.set(receipt, {
+          projected: Object.freeze(redactedParts),
+          revision: authority.readRevision(),
+          source,
+        });
+        let set = receiptsBySource.get(source);
+        if (!set) {
+          set = new Set();
+          receiptsBySource.set(source, set);
+        }
+        set.add(receipt);
+        return { status: 'settled', receipt };
+      };
+
+      activeSourceScreens.add(source);
+      const pending = runScreen();
+      entry.pending = pending;
       try {
-        assertAlive();
-        assertScreeningOperation(op);
-      } catch {
-        return { status: 'held', reason: op?.signal?.aborted || authority.signal.aborted ? 'cancelled' : 'stale' };
+        return await pending;
+      } finally {
+        activeSourceScreens.delete(source);
+        if (entry.pending === pending) entry.pending = undefined;
       }
-
-      const receipt = Object.freeze(
-        classicMode ? { provenance: 'classic' as const } : {},
-      ) as SourceScreeningReceipt;
-      ownedReceipts.set(receipt, {
-        projected: Object.freeze(redactedParts),
-        revision: authority.revision,
-      });
-      return { status: 'settled', receipt };
     },
 
     project(receipt: SourceScreeningReceipt): readonly string[] {
       assertAlive();
       const entry = ownedReceipts.get(receipt);
-      if (!entry || entry.revision !== authority.revision) {
+      if (!entry || entry.revision !== authority.readRevision() || !ownedSources.has(entry.source)) {
         invalid();
         throw new Error('Stale source screening receipt');
       }
@@ -302,11 +462,18 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
 
     captureResearchReference(reference: string): ProtectedResearchReference {
       assertAlive();
+      if (typeof reference !== 'string') {
+        throw new Error('Protected research reference must be a string');
+      }
       if (ownedRefs.size >= SOURCE_SCREENING_LIMITS.sources) {
         throw new Error(`Protected reference limit (${SOURCE_SCREENING_LIMITS.sources}) exceeded`);
       }
       const handle = Object.freeze({}) as ProtectedResearchReference;
-      ownedRefs.set(handle, { url: reference.trim() });
+      ownedRefs.set(handle, {
+        url: reference,
+        lifetime: new AbortController(),
+        released: false,
+      });
       return handle;
     },
 
@@ -323,7 +490,13 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
       }
 
       const entry = ownedRefs.get(reference);
-      if (!entry) return { status: 'held', reason: 'stale' };
+      if (!entry || entry.released) return { status: 'held', reason: 'stale' };
+      if (activeRefScreens.has(reference)) {
+        return { status: 'held', reason: 'busy' };
+      }
+      if (!entry.url || RAW_REF_UNSAFE_CHARS_RE.test(entry.url)) {
+        return { status: 'held', reason: 'malformed' };
+      }
 
       let parsed: URL;
       try {
@@ -338,7 +511,7 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
         return { status: 'held', reason: 'protected-input' };
       }
 
-      if (!classicMode && proxyBlocked) {
+      if (!classicMode && isProxyConfigured(options.env)) {
         return { status: 'held', reason: 'proxy-configured' };
       }
 
@@ -349,7 +522,7 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
 
       const declaredSecrets = (options.declaredSecrets?.() ?? []).filter((s) => s.length >= 4);
 
-      // Fail closed if the URL path (raw OR percent-decoded) embeds a declared secret or verified credential literal
+      // Fail closed if the URL hostname or path (raw OR percent-decoded) embeds a declared secret or verified credential literal
       let decodedPathname: string;
       try {
         decodedPathname = decodeURIComponent(parsed.pathname);
@@ -357,42 +530,229 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
         return { status: 'held', reason: 'malformed' };
       }
       if (
-        declaredSecrets.some((sec) => parsed.pathname.includes(sec) || decodedPathname.includes(sec))
+        declaredSecrets.some((sec) =>
+          parsed.hostname.includes(sec)
+          || parsed.hostname.includes(sec.toLowerCase())
+          || parsed.pathname.includes(sec)
+          || decodedPathname.includes(sec),
+        )
+        || redactLocalText(parsed.hostname, declaredSecrets) !== parsed.hostname
         || redactLocalText(parsed.pathname, declaredSecrets) !== parsed.pathname
         || redactLocalText(decodedPathname, declaredSecrets) !== decodedPathname
       ) {
         return { status: 'held', reason: 'protected-input' };
       }
 
-      // Query-name role screening + secret-value stripping + mandatory URL fragment removal
-      // (fragments like `#access_token=...` can carry OAuth tokens and are NEVER preserved!)
-      const cleanUrl = new URL(parsed.origin + parsed.pathname);
-      for (const [k, v] of parsed.searchParams.entries()) {
-        if (SENSITIVE_QUERY_PARAM_RE.test(k)) {
-          continue;
+      const uniqueNames = [...new Set(paramNames)];
+      // Screen EVERY parameter name locally BEFORE any parameter name can ever leave the host!
+      for (const paramName of uniqueNames) {
+        if (
+          declaredSecrets.some((sec) => paramName.includes(sec))
+          || redactLocalText(paramName, declaredSecrets) !== paramName
+        ) {
+          return { status: 'held', reason: 'protected-input' };
         }
-        if (declaredSecrets.some((sec) => v.includes(sec))) {
-          continue;
-        }
-        if (redactLocalText(v, declaredSecrets) !== v) {
-          continue;
-        }
-        cleanUrl.searchParams.append(k, v);
       }
 
-      const projection: ResearchReferenceProjection = { status: 'preserved', url: cleanUrl.toString() };
+      const runRefScreen = async (): Promise<ResearchReferenceScreeningResult> => {
+        // Screen `#hash` fragments in BOTH classic and semantic modes so query-less URLs carrying
+        // declared secrets, redacted credential literals, or sensitive auth-token fragments are always omitted.
+        let hasSensitiveHash = false;
+        if (parsed.hash) {
+          const rawHash = parsed.hash.slice(1);
+          let decodedHash = rawHash;
+          try {
+            decodedHash = decodeURIComponent(rawHash);
+          } catch {
+            // keep rawHash for inspection
+          }
+          if (
+            declaredSecrets.some((sec) => rawHash.includes(sec) || decodedHash.includes(sec))
+            || redactLocalText(rawHash, declaredSecrets) !== rawHash
+            || redactLocalText(decodedHash, declaredSecrets) !== decodedHash
+            || /(?:^|[&?])(?:token|access_token|id_token|code|secret|key|auth|pat|sid)=/i.test(rawHash)
+            || /(?:^|[&?])(?:token|access_token|id_token|code|secret|key|auth|pat|sid)=/i.test(decodedHash)
+          ) {
+            hasSensitiveHash = true;
+          }
+        }
 
-      const receipt = Object.freeze(
-        classicMode ? { provenance: 'classic' as const } : {},
-      ) as ResearchReferenceScreeningReceipt;
-      ownedRefReceipts.set(receipt, { projection, revision: authority.revision });
-      return { status: 'settled', receipt };
+        // Classic mode (no System One port): NEVER guess which arbitrary query parameters are secrets —
+        // omit ALL query-bearing URLs AND any URL carrying a secret/auth-token `#hash` (`{ status: 'omitted' }`).
+        let projection: ResearchReferenceProjection;
+        if (classicMode) {
+          if (paramNames.length > 0 || hasSensitiveHash) {
+            projection = { status: 'omitted' };
+          } else {
+            const cleanUrl = new URL(parsed.origin + parsed.pathname);
+            projection = { status: 'preserved', url: cleanUrl.toString() };
+          }
+        } else {
+          // Semantic mode: screen unique parameter names ONLY (NEVER sending host, path, URL, or values off-host)
+          // in a single batched `askEach` request, matching `main@0793f5bee:source-screening/reference.ts`.
+          const roles = new Map<string, ParamRole>();
+          const toScreen: string[] = [];
+          for (const paramName of uniqueNames) {
+            if (SENSITIVE_QUERY_PARAM_RE.test(paramName)) {
+              roles.set(paramName, 'sensitive');
+              continue;
+            }
+            if (paramRoleCache.has(paramName)) {
+              const cachedRole = paramRoleCache.get(paramName);
+              if (cachedRole === undefined) {
+                return { status: 'held', reason: 'busy' };
+              }
+              rememberParamRole(paramName, cachedRole);
+              roles.set(paramName, cachedRole);
+              continue;
+            }
+            toScreen.push(paramName);
+          }
+
+          if (toScreen.length > 0) {
+            if (isProxyConfigured(options.env)) {
+              return { status: 'held', reason: 'proxy-configured' };
+            }
+            const linked = new AbortController();
+            const onAuthAbort = (): void => linked.abort(authority.signal.reason);
+            const onOpAbort = (): void => linked.abort(op?.signal?.reason);
+            const onEntryAbort = (): void => linked.abort(entry.lifetime.signal.reason);
+            if (authority.signal.aborted) linked.abort(authority.signal.reason);
+            else authority.signal.addEventListener('abort', onAuthAbort, { once: true });
+            if (op?.signal) {
+              if (op.signal.aborted) linked.abort(op.signal.reason);
+              else op.signal.addEventListener('abort', onOpAbort, { once: true });
+            }
+            if (entry.lifetime.signal.aborted) linked.abort(entry.lifetime.signal.reason);
+            else entry.lifetime.signal.addEventListener('abort', onEntryAbort, { once: true });
+
+            const beforeAttempt = (): void => {
+              if (entry.released || !ownedRefs.has(reference)) invalid();
+              if (isProxyConfigured(options.env)) throw new Error('Proxy configured');
+              assertAlive();
+              assertScreeningOperation(op);
+            };
+            for (const p of toScreen) rememberParamRole(p, undefined);
+            try {
+              if (isProxyConfigured(options.env)) {
+                return { status: 'held', reason: 'proxy-configured' };
+              }
+              const { readings } = await askEach(
+                port!,
+                researchReferenceParameterRoleBattery,
+                ['sensitive_param'] as const,
+                {},
+                toScreen.map((parameter) => ({ parameter })),
+                {
+                  site: 'security.source-screening.reference-param',
+                  signal: linked.signal,
+                  beforeAttempt,
+                  ...(options.onRetry ? { onRetry: options.onRetry } : {}),
+                },
+              );
+              toScreen.forEach((paramName, idx) => {
+                const reading = readings[idx]!.sensitive_param;
+                const role: ParamRole = reading.outcome !== 'act'
+                  ? 'unsettled'
+                  : reading.verdict === 'no'
+                    ? 'ordinary'
+                    : reading.verdict === 'yes'
+                      ? 'sensitive'
+                      : 'unsettled';
+                rememberParamRole(paramName, role);
+                roles.set(paramName, role);
+              });
+            } catch {
+              if (entry.released || !ownedRefs.has(reference)) {
+                return { status: 'held', reason: 'stale' };
+              }
+              if (isProxyConfigured(options.env)) {
+                return { status: 'held', reason: 'proxy-configured' };
+              }
+              return { status: 'held', reason: linked.signal.aborted ? 'cancelled' : 'route-unavailable' };
+            } finally {
+              for (const p of toScreen) {
+                if (paramRoleCache.has(p) && paramRoleCache.get(p) === undefined) {
+                  paramRoleCache.delete(p);
+                }
+              }
+              authority.signal.removeEventListener('abort', onAuthAbort);
+              op?.signal?.removeEventListener('abort', onOpAbort);
+              entry.lifetime.signal.removeEventListener('abort', onEntryAbort);
+            }
+          }
+
+          // Re-verify handle ownership and live authority synchronously AFTER async screening before minting receipt
+          if (entry.released || !ownedRefs.has(reference)) {
+            return { status: 'held', reason: 'stale' };
+          }
+          try {
+            assertAlive();
+            assertScreeningOperation(op);
+          } catch {
+            return { status: 'held', reason: op?.signal?.aborted || authority.signal.aborted ? 'cancelled' : 'stale' };
+          }
+
+          // Check roles: any confirmed sensitive parameter OR secret-bearing query/fragment value withholds the reference (`omitted`);
+          // any unsettled parameter MUST hold fail-closed (`{ status: 'held', reason: 'unsettled' }`) instead of stripping!
+          let hasSensitiveOrSecret = false;
+          let hasUnsettled = false;
+          for (const paramName of uniqueNames) {
+            const role = roles.get(paramName);
+            if (role === 'sensitive') {
+              hasSensitiveOrSecret = true;
+            } else if (role !== 'ordinary') {
+              hasUnsettled = true;
+            }
+          }
+          if (!hasSensitiveOrSecret && hasUnsettled) {
+            return { status: 'held', reason: 'unsettled' };
+          }
+          if (!hasSensitiveOrSecret) {
+            for (const [, v] of parsed.searchParams.entries()) {
+              if (declaredSecrets.some((sec) => v.includes(sec)) || redactLocalText(v, declaredSecrets) !== v) {
+                hasSensitiveOrSecret = true;
+                break;
+              }
+            }
+          }
+          if (hasSensitiveOrSecret || hasSensitiveHash) {
+            projection = { status: 'omitted' };
+          } else {
+            // Preserve the exact validated URL (without mutating/stripping query parameters)
+            const preservedUrl = new URL(parsed.origin + parsed.pathname + parsed.search);
+            projection = { status: 'preserved', url: preservedUrl.toString() };
+          }
+        }
+
+        const receipt = Object.freeze(
+          classicMode ? { provenance: 'classic' as const } : {},
+        ) as ResearchReferenceScreeningReceipt;
+        ownedRefReceipts.set(receipt, { projection, revision: authority.readRevision(), ref: reference });
+        let set = receiptsByRef.get(reference);
+        if (!set) {
+          set = new Set();
+          receiptsByRef.set(reference, set);
+        }
+        set.add(receipt);
+        return { status: 'settled', receipt };
+      };
+
+      activeRefScreens.add(reference);
+      const pending = runRefScreen();
+      entry.pending = pending;
+      try {
+        return await pending;
+      } finally {
+        activeRefScreens.delete(reference);
+        if (entry.pending === pending) entry.pending = undefined;
+      }
     },
 
     projectResearchReference(receipt: ResearchReferenceScreeningReceipt): ResearchReferenceProjection {
       assertAlive();
       const entry = ownedRefReceipts.get(receipt);
-      if (!entry || entry.revision !== authority.revision) {
+      if (!entry || entry.revision !== authority.readRevision() || !ownedRefs.has(entry.ref)) {
         invalid();
         throw new Error('Stale research reference screening receipt');
       }
@@ -402,20 +762,77 @@ export function createProtectedSourceOwner(options: CreateProtectedSourceOwnerOp
     assertAuthorizationCurrent(receipt: SourceScreeningReceipt): void {
       assertAlive();
       const entry = ownedReceipts.get(receipt);
-      if (!entry || entry.revision !== authority.revision) invalid();
+      if (!entry || entry.revision !== authority.readRevision() || !ownedSources.has(entry.source)) invalid();
     },
 
     async release(handle: ProtectedSource | ProtectedResearchReference): Promise<void> {
-      ownedSources.delete(handle as ProtectedSource);
-      ownedRefs.delete(handle as ProtectedResearchReference);
+      const src = handle as ProtectedSource;
+      const srcEntry = ownedSources.get(src);
+      if (srcEntry) {
+        srcEntry.released = true;
+        srcEntry.lifetime.abort(new Error('Protected source released'));
+        ownedSources.delete(src);
+        const srcReceipts = receiptsBySource.get(src);
+        if (srcReceipts) {
+          for (const r of srcReceipts) ownedReceipts.delete(r);
+          receiptsBySource.delete(src);
+        }
+        if (srcEntry.pending) {
+          await srcEntry.pending.catch(() => undefined);
+          const lateReceipts = receiptsBySource.get(src);
+          if (lateReceipts) {
+            for (const r of lateReceipts) ownedReceipts.delete(r);
+            receiptsBySource.delete(src);
+          }
+        }
+      }
+      const ref = handle as ProtectedResearchReference;
+      const refEntry = ownedRefs.get(ref);
+      if (refEntry) {
+        refEntry.released = true;
+        refEntry.lifetime.abort(new Error('Protected research reference released'));
+        ownedRefs.delete(ref);
+        const refReceipts = receiptsByRef.get(ref);
+        if (refReceipts) {
+          for (const r of refReceipts) ownedRefReceipts.delete(r);
+          receiptsByRef.delete(ref);
+        }
+        if (refEntry.pending) {
+          await refEntry.pending.catch(() => undefined);
+          const lateReceipts = receiptsByRef.get(ref);
+          if (lateReceipts) {
+            for (const r of lateReceipts) ownedRefReceipts.delete(r);
+            receiptsByRef.delete(ref);
+          }
+        }
+      }
     },
 
     async close(): Promise<void> {
       closed = true;
+      for (const entry of ownedSources.values()) {
+        entry.released = true;
+        entry.lifetime.abort(new Error('Protected source owner closed'));
+      }
+      for (const entry of ownedRefs.values()) {
+        entry.released = true;
+        entry.lifetime.abort(new Error('Protected source owner closed'));
+      }
+      const inflight = [
+        ...[...ownedSources.values()].map((e) => e.pending).filter(Boolean),
+        ...[...ownedRefs.values()].map((e) => e.pending).filter(Boolean),
+      ];
+      await Promise.allSettled(inflight);
       ownedSources.clear();
       ownedReceipts.clear();
+      receiptsBySource.clear();
       ownedRefs.clear();
       ownedRefReceipts.clear();
+      receiptsByRef.clear();
+      unsettledTexts.clear();
+      paramRoleCache.clear();
+      activeSourceScreens.clear();
+      activeRefScreens.clear();
     },
   };
 }

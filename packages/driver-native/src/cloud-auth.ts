@@ -7,6 +7,7 @@ import {
   assertSafePublicHttpUrlResolved,
   assertSafeServiceBaseUrlResolved,
   readBoundedJsonStrict,
+  readBoundedTextStrict,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { ProviderHttpError } from './retry.ts';
@@ -20,6 +21,10 @@ import { ProviderHttpError } from './retry.ts';
  */
 
 export type CloudAuthFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
 
 // ---------------------------------------------------------------------------
 // 1. AWS SigV4 Signing & Amazon Bedrock Control-Plane Model Listing
@@ -60,7 +65,7 @@ export function resolveBedrockRuntimeBaseUrl(region: string, mantle = false, ove
   const safeRegion = assertValidCloudRegion(region, 'AWS region');
   return mantle
     ? `https://bedrock-mantle.${safeRegion}.api.aws/v1`
-    : `https://bedrock-runtime.${safeRegion}.amazonaws.com/openai/v1`;
+    : `https://bedrock-runtime.${safeRegion}.amazonaws.com`;
 }
 
 function safeDecodeSegment(seg: string): string {
@@ -120,7 +125,10 @@ export function signAwsSigV4Request(input: {
 
   const normalizedHeaders = new Map<string, string>();
   for (const [k, v] of Object.entries(input.headers ?? {})) {
-    normalizedHeaders.set(k.toLowerCase(), v.trim().replace(/\s+/g, ' '));
+    const lk = k.toLowerCase();
+    // Never include a pre-existing `authorization` header in SignedHeaders before overwriting it
+    if (lk === 'authorization') continue;
+    normalizedHeaders.set(lk, v.trim().replace(/\s+/g, ' '));
   }
   normalizedHeaders.set('host', parsed.host);
   normalizedHeaders.set('x-amz-date', amzDate);
@@ -176,7 +184,13 @@ export function bedrockInvocationRank(id: string, region: string): number {
     return geo === 'us-gov' ? 1 : 3;
   }
   if (geo === 'us-gov') return 3;
-  if (geo === 'apac' || geo === 'ap' || geo === 'jp' || geo === 'au') {
+  if (geo === 'jp') {
+    return r === 'ap-northeast-1' || r === 'ap-northeast-3' ? 1 : 3;
+  }
+  if (geo === 'au') {
+    return r === 'ap-southeast-2' || r === 'ap-southeast-4' ? 1 : 3;
+  }
+  if (geo === 'apac' || geo === 'ap') {
     return r.startsWith('ap-') ? 1 : 3;
   }
   if (r.startsWith(`${geo}-`)) return 1;
@@ -202,16 +216,61 @@ export interface BedrockListedModel {
  * List active streaming Anthropic foundation models + system-defined inference profiles
  * from the Amazon Bedrock control plane using either Bearer token or SigV4 credentials.
  */
+function extractReleaseDateScore(id: string): number {
+  const m = /-(\d{8})(?:-v\d+(?::\d+)?)?$/.exec(id);
+  return m?.[1] ? Number(m[1]) : 0;
+}
+
+function combineTimeoutSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([timeout, signal]) : timeout;
+}
+
+function createAbortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(createAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function listBedrockModels(options: {
   readonly region: string;
   readonly bearerToken?: string | undefined;
   readonly awsCredentials?: Omit<AwsCredentials, 'region'> | undefined;
   readonly controlPlaneBaseUrl?: string | undefined;
+  readonly idPrefix?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
   readonly fetchImpl?: CloudAuthFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly now?: Date | undefined;
 }): Promise<BedrockListedModel[]> {
   const fetchFn = options.fetchImpl ?? fetch;
+  const idPrefix = options.idPrefix?.trim() || 'amazon-bedrock';
   const safeRegion = assertValidCloudRegion(options.region, 'AWS region');
   const baseUrl = await assertSafeServiceBaseUrlResolved(
     options.controlPlaneBaseUrl ?? `https://bedrock.${safeRegion}.amazonaws.com`,
@@ -237,77 +296,111 @@ export async function listBedrockModels(options: {
   };
 
   const fmUrl = `${baseUrl}/foundation-models`;
-  const fmRes = await fetchFn(fmUrl, { method: 'GET', headers: authHeadersFor(fmUrl), redirect: 'manual' });
+  const fmRes = await fetchFn(fmUrl, {
+    method: 'GET',
+    headers: authHeadersFor(fmUrl),
+    redirect: 'manual',
+    signal: combineTimeoutSignal(15_000, options.signal),
+  });
   if (!fmRes.ok) {
+    await fmRes.body?.cancel().catch(() => {});
     throw new ProviderHttpError(`Bedrock foundation-models returned HTTP ${fmRes.status}`, { statusCode: fmRes.status });
   }
-  const fmJson = (await readBoundedJsonStrict(fmRes, 16 * 1024 * 1024, 'Bedrock foundation-models')) as {
-    modelSummaries?: Array<{
-      modelId?: string;
-      providerName?: string;
-      outputModalities?: string[];
-      responseStreamingSupported?: boolean;
-      modelLifecycle?: { status?: string };
-    }>;
-  };
+  const fmRaw = await readBoundedJsonStrict(fmRes, 16 * 1024 * 1024, 'Bedrock foundation-models');
+  const fmJson = asRecord(fmRaw);
+  if (!fmJson) {
+    throw new ProviderHttpError('Bedrock foundation-models returned a non-object JSON response', { statusCode: 502 });
+  }
+  const summariesRaw = fmJson['modelSummaries'];
+  if (summariesRaw !== undefined && !Array.isArray(summariesRaw)) {
+    throw new ProviderHttpError('Bedrock foundation-models returned a non-array modelSummaries field', { statusCode: 502 });
+  }
 
   const activeFoundationIds = new Set<string>();
-  const candidates = new Map<string, BedrockListedModel>();
+  const candidates = new Map<string, BedrockListedModel & { readonly dateScore: number }>();
 
   const registerCandidate = (invocationId: string): void => {
     const alias = normalizeBedrockModelAlias(invocationId);
     const rank = bedrockInvocationRank(invocationId, options.region);
+    const dateScore = extractReleaseDateScore(invocationId);
     const existing = candidates.get(alias);
-    if (!existing || rank < existing.rank) {
+    if (
+      !existing
+      || rank < existing.rank
+      || (rank === existing.rank && dateScore > existing.dateScore)
+    ) {
       candidates.set(alias, {
-        id: `amazon-bedrock/${invocationId}`,
+        id: `${idPrefix}/${invocationId}`,
         alias,
         invocationId,
         rank,
+        dateScore,
       });
     }
   };
 
-  for (const summary of fmJson.modelSummaries ?? []) {
-    if (!summary.modelId) continue;
-    if ((summary.providerName ?? '').toLowerCase() !== 'anthropic') continue;
-    if (summary.modelLifecycle?.status && summary.modelLifecycle.status !== 'ACTIVE') continue;
-    if (summary.outputModalities && !summary.outputModalities.includes('TEXT')) continue;
-    if (summary.responseStreamingSupported === false) continue;
-    activeFoundationIds.add(summary.modelId);
-    registerCandidate(summary.modelId);
+  for (const rawSummary of summariesRaw ?? []) {
+    const summary = asRecord(rawSummary);
+    if (!summary) continue;
+    const modelId = typeof summary['modelId'] === 'string' ? summary['modelId'] : '';
+    if (!modelId) continue;
+    const providerName = typeof summary['providerName'] === 'string' ? summary['providerName'] : '';
+    if (providerName.toLowerCase() !== 'anthropic') continue;
+    const lifecycle = asRecord(summary['modelLifecycle']);
+    if (typeof lifecycle?.['status'] === 'string' && lifecycle['status'] !== 'ACTIVE') continue;
+    const outputModalities = summary['outputModalities'];
+    if (outputModalities !== undefined && (!Array.isArray(outputModalities) || !outputModalities.includes('TEXT'))) continue;
+    if (summary['responseStreamingSupported'] === false) continue;
+    activeFoundationIds.add(modelId);
+    registerCandidate(modelId);
   }
 
   // Best-effort system-defined inference profiles (preferred when lower rank e.g. global.* / us.*)
   try {
     const ipUrl = `${baseUrl}/inference-profiles?typeEquals=SYSTEM_DEFINED&maxResults=1000`;
-    const ipRes = await fetchFn(ipUrl, { method: 'GET', headers: authHeadersFor(ipUrl), redirect: 'manual' });
+    const ipRes = await fetchFn(ipUrl, {
+      method: 'GET',
+      headers: authHeadersFor(ipUrl),
+      redirect: 'manual',
+      signal: combineTimeoutSignal(15_000, options.signal),
+    });
     if (ipRes.ok) {
-      const ipJson = (await readBoundedJsonStrict(ipRes, 16 * 1024 * 1024, 'Bedrock inference-profiles')) as {
-        inferenceProfileSummaries?: Array<{
-          inferenceProfileId?: string;
-          status?: string;
-          models?: Array<{ modelArn?: string }>;
-        }>;
-      };
-      for (const prof of ipJson.inferenceProfileSummaries ?? []) {
-        if (!prof.inferenceProfileId || (prof.status && prof.status !== 'ACTIVE')) continue;
-        const servesActive = (prof.models ?? []).some((m) => {
-          const arn = m.modelArn ?? '';
-          const idx = arn.indexOf('foundation-model/');
-          const fmId = idx >= 0 ? arn.slice(idx + 'foundation-model/'.length) : arn;
-          return activeFoundationIds.has(fmId);
-        });
-        if (servesActive) {
-          registerCandidate(prof.inferenceProfileId);
+      const ipRaw = await readBoundedJsonStrict(ipRes, 16 * 1024 * 1024, 'Bedrock inference-profiles');
+      const ipJson = asRecord(ipRaw);
+      if (!ipJson) {
+        throw new ProviderHttpError('Bedrock inference-profiles returned a non-object JSON response', { statusCode: 502 });
+      }
+      const profilesRaw = ipJson['inferenceProfileSummaries'];
+      if (Array.isArray(profilesRaw)) {
+        for (const rawProf of profilesRaw) {
+          const prof = asRecord(rawProf);
+          if (!prof) continue;
+          const inferenceProfileId = typeof prof['inferenceProfileId'] === 'string' ? prof['inferenceProfileId'] : '';
+          const status = typeof prof['status'] === 'string' ? prof['status'] : '';
+          if (!inferenceProfileId || (status && status !== 'ACTIVE')) continue;
+          const modelsArr = Array.isArray(prof['models']) ? prof['models'] : [];
+          const servesActive = modelsArr.some((rawModel) => {
+            const m = asRecord(rawModel);
+            const arn = typeof m?.['modelArn'] === 'string' ? m['modelArn'] : '';
+            const idx = arn.indexOf('foundation-model/');
+            const fmId = idx >= 0 ? arn.slice(idx + 'foundation-model/'.length) : arn;
+            return activeFoundationIds.has(fmId);
+          });
+          if (servesActive) {
+            registerCandidate(inferenceProfileId);
+          }
         }
       }
+    } else {
+      await ipRes.body?.cancel().catch(() => {});
     }
   } catch {
     // Inference profile listing is best-effort; foundation IDs remain valid
   }
 
-  return [...candidates.values()].sort((a, b) => a.alias.localeCompare(b.alias));
+  return [...candidates.values()]
+    .map(({ dateScore: _dateScore, ...rest }) => rest)
+    .sort((a, b) => a.alias.localeCompare(b.alias));
 }
 
 // ---------------------------------------------------------------------------
@@ -317,8 +410,26 @@ export async function listBedrockModels(options: {
 export const VERTEX_ANTHROPIC_VERSION = 'vertex-2023-10-16';
 export const VERTEX_CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 
+function normalizeVertexBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const isVertexHost = host === 'aiplatform.googleapis.com'
+      || host.endsWith('.aiplatform.googleapis.com')
+      || host.endsWith('-aiplatform.googleapis.com')
+      || /^aiplatform\.[a-z0-9-]+\.rep\.googleapis\.com$/.test(host);
+    if (isVertexHost && !/\/v1(?:beta1)?(?:\/|$)/i.test(parsed.pathname)) {
+      return `${trimmed}/v1`;
+    }
+  } catch {
+    // Keep trimmed URL as-is if unparseable
+  }
+  return trimmed;
+}
+
 export function resolveVertexBaseUrl(region: string, override?: string): string {
-  if (override?.trim()) return override.trim().replace(/\/$/, '');
+  if (override?.trim()) return normalizeVertexBaseUrl(override);
   const r = assertValidCloudRegion(region.trim() || 'global', 'Vertex region');
   if (r === 'global') return 'https://aiplatform.googleapis.com/v1';
   if (r === 'us') return 'https://aiplatform.us.rep.googleapis.com/v1';
@@ -329,7 +440,11 @@ export function resolveVertexBaseUrl(region: string, override?: string): string 
 export function resolveWellKnownAdcPath(env: Readonly<Record<string, string | undefined>> = process.env): string {
   const explicit = env['GOOGLE_APPLICATION_CREDENTIALS']?.trim();
   if (explicit) return explicit;
-  const gcloudDir = env['CLOUDSDK_CONFIG']?.trim() || join(homedir(), '.config', 'gcloud');
+  const home = env['HOME']?.trim() || env['USERPROFILE']?.trim() || homedir();
+  const gcloudDir = env['CLOUDSDK_CONFIG']?.trim()
+    || (process.platform === 'win32'
+      ? (env['APPDATA']?.trim() ? join(env['APPDATA'].trim(), 'gcloud') : join(home, 'AppData', 'Roaming', 'gcloud'))
+      : join(home, '.config', 'gcloud'));
   return join(gcloudDir, 'application_default_credentials.json');
 }
 
@@ -342,30 +457,10 @@ export function resolveVertexProjectId(env: Readonly<Record<string, string | und
   );
 }
 
-interface AdcAuthorizedUser {
-  readonly type: 'authorized_user';
-  readonly client_id: string;
-  readonly client_secret: string;
-  readonly refresh_token: string;
-  readonly quota_project_id?: string | undefined;
-}
-
 interface AdcServiceAccount {
   readonly type: 'service_account';
   readonly client_email: string;
   readonly private_key: string;
-  readonly token_uri?: string | undefined;
-  readonly project_id?: string | undefined;
-}
-
-interface AdcFileShape {
-  readonly type?: string | undefined;
-  readonly client_id?: string | undefined;
-  readonly client_secret?: string | undefined;
-  readonly refresh_token?: string | undefined;
-  readonly quota_project_id?: string | undefined;
-  readonly client_email?: string | undefined;
-  readonly private_key?: string | undefined;
   readonly token_uri?: string | undefined;
   readonly project_id?: string | undefined;
 }
@@ -395,11 +490,13 @@ export interface VertexAccessToken {
   readonly accessToken: string;
   readonly expiresAt: number;
   readonly projectId?: string | undefined;
+  readonly quotaProjectId?: string | undefined;
 }
 
 export class GoogleVertexAuthManager {
-  private cached: { readonly token: VertexAccessToken; readonly adcStamp: string } | null = null;
-  private inflight: Promise<VertexAccessToken> | null = null;
+  private cached: { readonly token: VertexAccessToken; readonly adcStamp: string; readonly generation: number } | null = null;
+  private inflight: { readonly adcStamp: string; readonly generation: number; readonly promise: Promise<VertexAccessToken> } | null = null;
+  private generation = 0;
 
   constructor(private readonly options?: {
     readonly env?: Readonly<Record<string, string | undefined>> | undefined;
@@ -411,7 +508,9 @@ export class GoogleVertexAuthManager {
   }) {}
 
   invalidate(): void {
+    this.generation += 1;
     this.cached = null;
+    this.inflight = null;
   }
 
   private getAdcStamp(adcPath: string): string {
@@ -423,7 +522,7 @@ export class GoogleVertexAuthManager {
     }
   }
 
-  async getAccessToken(explicitToken?: string): Promise<VertexAccessToken> {
+  async getAccessToken(explicitToken?: string, signal?: AbortSignal): Promise<VertexAccessToken> {
     const env = this.options?.env ?? process.env;
     const now = (this.options?.now ?? Date.now)();
     if (explicitToken?.trim()) {
@@ -435,31 +534,61 @@ export class GoogleVertexAuthManager {
     }
     const adcPath = this.options?.adcPath ?? resolveWellKnownAdcPath(env);
     const stamp = this.getAdcStamp(adcPath);
-    if (this.cached && this.cached.adcStamp === stamp && this.cached.token.expiresAt - 60_000 > now) {
+    if (
+      (this.cached && this.cached.adcStamp !== stamp)
+      || (this.inflight && this.inflight.adcStamp !== stamp)
+    ) {
+      this.generation += 1;
+      this.cached = null;
+      this.inflight = null;
+    }
+    const gen = this.generation;
+    if (
+      this.cached
+      && this.cached.generation === gen
+      && this.cached.adcStamp === stamp
+      && this.cached.token.expiresAt - 60_000 > now
+    ) {
       return this.cached.token;
     }
-    if (this.inflight) return this.inflight;
+    if (this.inflight && this.inflight.generation === gen && this.inflight.adcStamp === stamp) {
+      return raceWithAbortSignal(this.inflight.promise, signal);
+    }
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
 
-    this.inflight = this.refreshFromAdc(env, adcPath, stamp, now).finally(() => {
-      this.inflight = null;
+    const promise = this.refreshFromAdc(env, adcPath, stamp, gen, now).finally(() => {
+      if (this.inflight?.promise === promise) {
+        this.inflight = null;
+      }
     });
-    return this.inflight;
+    void promise.catch(() => {});
+    this.inflight = { adcStamp: stamp, generation: gen, promise };
+    return raceWithAbortSignal(promise, signal);
   }
 
   private async refreshFromAdc(
     env: Readonly<Record<string, string | undefined>>,
     adcPath: string,
     adcStamp: string,
+    startGen: number,
     now: number,
   ): Promise<VertexAccessToken> {
     if (!existsSync(adcPath)) {
       throw new Error(`Google ADC credentials file not found at "${adcPath}" and no GOOGLE_VERTEX_ACCESS_TOKEN set`);
     }
-    const raw = JSON.parse(readFileSync(adcPath, 'utf8')) as AdcFileShape;
+    const parsedAdc: unknown = JSON.parse(readFileSync(adcPath, 'utf8'));
+    const raw = asRecord(parsedAdc);
+    if (!raw) {
+      throw new Error(`Google ADC credentials file at "${adcPath}" must contain a JSON object`);
+    }
     const fetchFn = this.options?.fetchImpl ?? fetch;
 
+    const adcType = typeof raw['type'] === 'string' ? raw['type'] : undefined;
+    const adcTokenUri = typeof raw['token_uri'] === 'string' && raw['token_uri'].trim() ? raw['token_uri'] : undefined;
     const rawTokenUrl = this.options?.tokenEndpoint
-      ?? (raw.type === 'service_account' && raw.token_uri ? raw.token_uri : 'https://oauth2.googleapis.com/token');
+      ?? (adcType === 'service_account' && adcTokenUri ? adcTokenUri : 'https://oauth2.googleapis.com/token');
     // Validate external token_uri strictly via public HTTPS SSRF check; allow explicit test override via service base check
     let validatedTokenUrl: string;
     if (this.options?.tokenEndpoint) {
@@ -476,20 +605,40 @@ export class GoogleVertexAuthManager {
 
     const form = new URLSearchParams();
     let projectId = resolveVertexProjectId(env);
+    let quotaProjectId: string | undefined;
 
-    if (raw.type === 'authorized_user' && raw.client_id && raw.client_secret && raw.refresh_token) {
+    if (
+      adcType === 'authorized_user'
+      && typeof raw['client_id'] === 'string' && raw['client_id']
+      && typeof raw['client_secret'] === 'string' && raw['client_secret']
+      && typeof raw['refresh_token'] === 'string' && raw['refresh_token']
+    ) {
       form.set('grant_type', 'refresh_token');
-      form.set('client_id', raw.client_id);
-      form.set('client_secret', raw.client_secret);
-      form.set('refresh_token', raw.refresh_token);
-      projectId = projectId ?? raw.quota_project_id;
-    } else if (raw.type === 'service_account' && raw.client_email && raw.private_key) {
-      const assertion = createServiceAccountJwtAssertion(raw as AdcServiceAccount, Math.floor(now / 1000), validatedTokenUrl);
+      form.set('client_id', raw['client_id']);
+      form.set('client_secret', raw['client_secret']);
+      form.set('refresh_token', raw['refresh_token']);
+      const rawQuotaProject = typeof raw['quota_project_id'] === 'string' ? raw['quota_project_id'].trim() : '';
+      quotaProjectId = rawQuotaProject || projectId;
+      projectId = projectId ?? (rawQuotaProject || undefined);
+    } else if (
+      adcType === 'service_account'
+      && typeof raw['client_email'] === 'string' && raw['client_email']
+      && typeof raw['private_key'] === 'string' && raw['private_key']
+    ) {
+      const sa: AdcServiceAccount = {
+        type: 'service_account',
+        client_email: raw['client_email'],
+        private_key: raw['private_key'],
+        ...(adcTokenUri ? { token_uri: adcTokenUri } : {}),
+        ...(typeof raw['project_id'] === 'string' ? { project_id: raw['project_id'] } : {}),
+      };
+      const assertion = createServiceAccountJwtAssertion(sa, Math.floor(now / 1000), validatedTokenUrl);
       form.set('grant_type', 'urn:ietf:params:oauth:grant-type:jwt-bearer');
       form.set('assertion', assertion);
-      projectId = projectId ?? raw.project_id;
+      const rawProject = typeof raw['project_id'] === 'string' ? raw['project_id'].trim() : '';
+      projectId = projectId ?? (rawProject || undefined);
     } else {
-      throw new Error(`Unsupported Google ADC credential type "${String(raw.type ?? 'unknown')}"`);
+      throw new Error(`Unsupported Google ADC credential type "${String(raw['type'] ?? 'unknown')}"`);
     }
 
     const res = await fetchFn(validatedTokenUrl, {
@@ -500,24 +649,46 @@ export class GoogleVertexAuthManager {
       body: form.toString(),
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new ProviderHttpError(`Google OAuth token exchange failed (HTTP ${res.status})`, { statusCode: res.status });
     }
-    const json = (await readBoundedJsonStrict(res, 1024 * 1024, 'Google OAuth token')) as {
-      access_token?: unknown;
-      expires_in?: unknown;
-    };
-    if (typeof json.access_token !== 'string' || !json.access_token) {
+    const rawJson = await readBoundedJsonStrict(res, 1024 * 1024, 'Google OAuth token');
+    const json = asRecord(rawJson);
+    if (!json) {
+      throw new ProviderHttpError('Google OAuth token endpoint returned a non-object JSON response', { statusCode: 502 });
+    }
+    if (typeof json['access_token'] !== 'string' || !json['access_token']) {
       throw new Error('Google OAuth token response missing access_token');
     }
-    const expiresInSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 3600;
+    const expiresInSec = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in']) ? json['expires_in'] : 3600;
     const token: VertexAccessToken = {
-      accessToken: json.access_token,
+      accessToken: json['access_token'],
       expiresAt: now + expiresInSec * 1000,
       ...(projectId ? { projectId } : {}),
+      ...(quotaProjectId ? { quotaProjectId } : {}),
     };
-    this.cached = { token, adcStamp };
+    if (this.generation === startGen && this.getAdcStamp(adcPath) === adcStamp) {
+      this.cached = { token, adcStamp, generation: startGen };
+    }
     return token;
   }
+}
+
+const UNSAFE_PATH_SEGMENT_CONTROL_RE = /[\x00-\x1f\x7f]/;
+
+export function encodeSafePathSegment(raw: string, label: string): string {
+  const value = raw.trim();
+  if (
+    value.length === 0
+    || value === '.'
+    || value === '..'
+    || value.includes('/')
+    || value.includes('\\')
+    || UNSAFE_PATH_SEGMENT_CONTROL_RE.test(raw)
+  ) {
+    throw new Error(`Invalid ${label}: unsafe path segment`);
+  }
+  return encodeURIComponent(value);
 }
 
 export function buildVertexAnthropicUrl(input: {
@@ -527,16 +698,21 @@ export function buildVertexAnthropicUrl(input: {
   readonly model: string;
   readonly stream: boolean;
 }): string {
-  const cleanModel = input.model.replace(/^anthropic-vertex\//i, '');
+  const cleanModel = input.model.replace(/^anthropic-vertex[/:]/i, '');
+  const safeProjectId = encodeSafePathSegment(input.projectId, 'Vertex project ID');
   const safeRegion = assertValidCloudRegion(input.region, 'Vertex region');
+  const safeModel = encodeSafePathSegment(cleanModel, 'Vertex model ID');
   const action = input.stream ? 'streamRawPredict' : 'rawPredict';
-  return `${input.baseUrl.replace(/\/$/, '')}/projects/${encodeURIComponent(input.projectId)}/locations/${encodeURIComponent(safeRegion)}/publishers/anthropic/models/${encodeURIComponent(cleanModel)}:${action}`;
+  const normalizedBase = normalizeVertexBaseUrl(input.baseUrl);
+  return `${normalizedBase}/projects/${safeProjectId}/locations/${encodeURIComponent(safeRegion)}/publishers/anthropic/models/${safeModel}:${action}`;
 }
 
 export async function listVertexAnthropicModels(options: {
   readonly region: string;
   readonly accessToken: string;
+  readonly quotaProjectId?: string | undefined;
   readonly baseUrlOverride?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
   readonly fetchImpl?: CloudAuthFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }): Promise<string[]> {
@@ -548,19 +724,33 @@ export async function listVertexAnthropicModels(options: {
   );
   const res = await fetchFn(`${baseUrl}/publishers/anthropic/models`, {
     method: 'GET',
-    headers: { Authorization: `Bearer ${options.accessToken}`, Accept: 'application/json' },
+    headers: {
+      Authorization: `Bearer ${options.accessToken}`,
+      Accept: 'application/json',
+      ...(options.quotaProjectId ? { 'x-goog-user-project': options.quotaProjectId } : {}),
+    },
     redirect: 'manual',
+    signal: combineTimeoutSignal(15_000, options.signal),
   });
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
     throw new ProviderHttpError(`Vertex model listing returned HTTP ${res.status}`, { statusCode: res.status });
   }
-  const json = (await readBoundedJsonStrict(res, 8 * 1024 * 1024, 'Vertex models')) as {
-    publisherModels?: Array<{ name?: string }>;
-  };
+  const rawJson = await readBoundedJsonStrict(res, 8 * 1024 * 1024, 'Vertex models');
+  const json = asRecord(rawJson);
+  if (!json) {
+    throw new ProviderHttpError('Vertex model listing returned a non-object JSON response', { statusCode: 502 });
+  }
+  const publisherModels = json['publisherModels'];
+  if (publisherModels !== undefined && !Array.isArray(publisherModels)) {
+    throw new ProviderHttpError('Vertex model listing returned a non-array publisherModels field', { statusCode: 502 });
+  }
   const seen = new Set<string>();
-  for (const item of json.publisherModels ?? []) {
-    if (!item.name) continue;
-    const clean = item.name.replace(/^publishers\/anthropic\/models\//, '').replace(/@.*$/, '');
+  for (const rawItem of publisherModels ?? []) {
+    const item = asRecord(rawItem);
+    const name = typeof item?.['name'] === 'string' ? item['name'] : '';
+    if (!name) continue;
+    const clean = name.replace(/^publishers\/anthropic\/models\//, '').replace(/@.*$/, '');
     if (clean) seen.add(`anthropic-vertex/${clean}`);
   }
   return [...seen].sort();
@@ -585,10 +775,10 @@ export function extractChatGptAccountId(jwt: string): string | undefined {
   if (parts.length < 2 || !parts[1]) return undefined;
   try {
     const padded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const decoded = JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as Record<string, unknown>;
-    const authClaim = decoded['https://api.openai.com/auth'];
-    if (authClaim && typeof authClaim === 'object') {
-      const acct = (authClaim as Record<string, unknown>)['chatgpt_account_id'];
+    const decoded = asRecord(JSON.parse(Buffer.from(padded, 'base64').toString('utf8')));
+    const authClaim = asRecord(decoded?.['https://api.openai.com/auth']);
+    if (authClaim) {
+      const acct = authClaim['chatgpt_account_id'];
       if (typeof acct === 'string' && acct.trim()) return acct.trim();
     }
   } catch {
@@ -602,9 +792,9 @@ export function extractJwtExpiryMs(jwt: string): number | undefined {
   if (parts.length < 2 || !parts[1]) return undefined;
   try {
     const padded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const decoded = JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as { exp?: unknown };
-    if (typeof decoded.exp === 'number' && Number.isFinite(decoded.exp)) {
-      return decoded.exp * 1000;
+    const decoded = asRecord(JSON.parse(Buffer.from(padded, 'base64').toString('utf8')));
+    if (typeof decoded?.['exp'] === 'number' && Number.isFinite(decoded['exp'])) {
+      return decoded['exp'] * 1000;
     }
   } catch {
     // ignore
@@ -618,8 +808,13 @@ export type CodexRefreshOutcome =
   | { readonly status: 'unavailable'; readonly reason: string };
 
 export class OpenAiCodexAuthManager {
-  private current: { readonly sourceKey: string; readonly initialAccessToken: string; readonly bundle: CodexTokenBundle } | null = null;
-  private inflight: Promise<CodexRefreshOutcome> | null = null;
+  private current: {
+    readonly originKeys: Set<string>;
+    readonly initialAccessToken: string;
+    readonly bundle: CodexTokenBundle;
+  } | null = null;
+  private readonly inflightByKey = new Map<string, Promise<CodexRefreshOutcome>>();
+  private generation = 0;
 
   constructor(private readonly options?: {
     readonly tokenUrl?: string | undefined;
@@ -630,18 +825,38 @@ export class OpenAiCodexAuthManager {
     readonly now?: (() => number) | undefined;
   }) {}
 
+  invalidate(): void {
+    this.generation += 1;
+    this.current = null;
+    this.inflightByKey.clear();
+  }
+
   private sourceKeyFor(stored: CodexTokenBundle): string {
     return `${stored.accessToken}\0${stored.refreshToken ?? ''}`;
   }
 
-  /** Pre-send resolution: silently refreshes when within 60s of expiry; invalidates cache if stored credentials rotated. */
-  async resolveFreshToken(stored: CodexTokenBundle): Promise<CodexTokenBundle> {
+  private matchesCurrent(key: string, stored: CodexTokenBundle): boolean {
+    if (!this.current) return false;
+    return (
+      this.current.originKeys.has(key)
+      || this.current.bundle.accessToken === stored.accessToken
+      || (Boolean(stored.refreshToken) && this.current.bundle.refreshToken === stored.refreshToken)
+    );
+  }
+
+  /** Pre-send resolution: silently refreshes when within 60s of expiry; invalidates cache if stored credentials rotated to a different account. */
+  async resolveFreshToken(stored: CodexTokenBundle, signal?: AbortSignal): Promise<CodexTokenBundle> {
     const key = this.sourceKeyFor(stored);
-    const active = this.current && (this.current.sourceKey === key || this.current.bundle.accessToken === stored.accessToken)
-      ? this.current.bundle
-      : stored;
-    if (this.current && this.current.sourceKey !== key && this.current.bundle.accessToken !== stored.accessToken) {
+    const sameAccount = this.matchesCurrent(key, stored);
+    const active = sameAccount && this.current ? this.current.bundle : stored;
+    const incomingInflightKey = active.refreshToken ? `rt:${active.refreshToken}` : undefined;
+    if (
+      (this.current && !sameAccount)
+      || (this.inflightByKey.size > 0 && (!incomingInflightKey || !this.inflightByKey.has(incomingInflightKey)))
+    ) {
+      this.generation += 1;
       this.current = null;
+      this.inflightByKey.clear();
     }
     const now = (this.options?.now ?? Date.now)();
     const expiresAt = active.expiresAt ?? extractJwtExpiryMs(active.accessToken);
@@ -649,40 +864,75 @@ export class OpenAiCodexAuthManager {
       return active;
     }
     if (!active.refreshToken) return active;
-    const refreshed = await this.refresh(key, active.accessToken, active);
+    const originKeys = sameAccount && this.current ? new Set([...this.current.originKeys, key]) : new Set([key]);
+    const inflightKey = `rt:${active.refreshToken}`;
+    const refreshed = await this.refresh(inflightKey, originKeys, active.accessToken, active, signal);
     if (refreshed.status === 'refreshed') return refreshed.bundle;
     return active;
   }
 
   /** Post-401/403 backstop distinguishing refreshed vs revoked session-dead vs transient unavailable. */
-  async refreshAfterRejection(rejectedAccessToken: string, stored: CodexTokenBundle): Promise<CodexRefreshOutcome> {
+  async refreshAfterRejection(rejectedAccessToken: string, stored: CodexTokenBundle, signal?: AbortSignal): Promise<CodexRefreshOutcome> {
     const key = this.sourceKeyFor(stored);
+    const sameAccount =
+      this.matchesCurrent(key, stored)
+      || Boolean(this.current && this.current.initialAccessToken === rejectedAccessToken);
+    const active = sameAccount && this.current ? this.current.bundle : stored;
+    const incomingInflightKey = active.refreshToken ? `rt:${active.refreshToken}` : undefined;
     if (
-      this.current
+      (this.current && !sameAccount)
+      || (this.inflightByKey.size > 0 && (!incomingInflightKey || !this.inflightByKey.has(incomingInflightKey)))
+    ) {
+      this.generation += 1;
+      this.current = null;
+      this.inflightByKey.clear();
+    }
+    if (
+      sameAccount
+      && this.current
       && this.current.bundle.accessToken !== rejectedAccessToken
-      && (this.current.sourceKey === key || this.current.initialAccessToken === rejectedAccessToken)
     ) {
       return { status: 'refreshed', bundle: this.current.bundle };
     }
-    const active = this.current
-      && (this.current.sourceKey === key || this.current.bundle.accessToken === rejectedAccessToken)
-      ? this.current.bundle
-      : stored;
     if (!active.refreshToken) {
       return { status: 'session-dead', reason: 'No refresh token available for OpenAI Codex subscription' };
     }
-    return this.refresh(key, rejectedAccessToken, active);
+    // Preserve ALL prior originKeys so a post-refresh 401 never forgets the original env sourceKey
+    // and never reverts to an already-spent rotating refresh token!
+    const originKeys = sameAccount && this.current ? new Set([...this.current.originKeys, key]) : new Set([key]);
+    const inflightKey = `rt:${active.refreshToken}`;
+    return this.refresh(inflightKey, originKeys, rejectedAccessToken, active, signal);
   }
 
-  private async refresh(sourceKey: string, initialAccessToken: string, bundle: CodexTokenBundle): Promise<CodexRefreshOutcome> {
-    if (this.inflight) return this.inflight;
-    this.inflight = this.doRefresh(sourceKey, initialAccessToken, bundle).finally(() => {
-      this.inflight = null;
+  private async refresh(
+    inflightKey: string,
+    originKeys: Set<string>,
+    initialAccessToken: string,
+    bundle: CodexTokenBundle,
+    signal?: AbortSignal,
+  ): Promise<CodexRefreshOutcome> {
+    const existing = this.inflightByKey.get(inflightKey);
+    if (existing) return raceWithAbortSignal(existing, signal);
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
+    const startGen = this.generation;
+    const promise = this.doRefresh(originKeys, initialAccessToken, bundle, startGen).finally(() => {
+      if (this.inflightByKey.get(inflightKey) === promise) {
+        this.inflightByKey.delete(inflightKey);
+      }
     });
-    return this.inflight;
+    void promise.catch(() => {});
+    this.inflightByKey.set(inflightKey, promise);
+    return raceWithAbortSignal(promise, signal);
   }
 
-  private async doRefresh(sourceKey: string, initialAccessToken: string, bundle: CodexTokenBundle): Promise<CodexRefreshOutcome> {
+  private async doRefresh(
+    originKeys: Set<string>,
+    initialAccessToken: string,
+    bundle: CodexTokenBundle,
+    startGen: number,
+  ): Promise<CodexRefreshOutcome> {
     const fetchFn = this.options?.fetchImpl ?? fetch;
     const rawTokenUrl = this.options?.tokenUrl ?? OPENAI_CODEX_TOKEN_URL;
     let validatedUrl: string;
@@ -719,32 +969,41 @@ export class OpenAiCodexAuthManager {
     }
 
     if (res.status === 400 || res.status === 401 || res.status === 403) {
-      const rawBody = await res.text().catch(() => '');
+      const rawBody = await readBoundedTextStrict(res, 64 * 1024, 'OpenAI OAuth error').catch(() => '');
       const safeBody = redactLocalText(rawBody, [bundle.accessToken, ...(bundle.refreshToken ? [bundle.refreshToken] : [])]);
       return { status: 'session-dead', reason: `OpenAI subscription sign-in has ended (${res.status}): ${safeBody.slice(0, 200)}` };
     }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return { status: 'unavailable', reason: `OpenAI OAuth token endpoint returned HTTP ${res.status}` };
     }
-    const json = (await readBoundedJsonStrict(res, 1024 * 1024, 'OpenAI OAuth refresh')) as {
-      access_token?: unknown;
-      refresh_token?: unknown;
-      expires_in?: unknown;
-    };
-    if (typeof json.access_token !== 'string' || !json.access_token) {
+    let rawJson: unknown;
+    try {
+      rawJson = await readBoundedJsonStrict(res, 1024 * 1024, 'OpenAI OAuth refresh');
+    } catch (err) {
+      return {
+        status: 'unavailable',
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+    const json = asRecord(rawJson);
+    if (!json || typeof json['access_token'] !== 'string' || !json['access_token']) {
       return { status: 'unavailable', reason: 'OpenAI OAuth refresh missing access_token' };
     }
     const now = (this.options?.now ?? Date.now)();
-    const expiresAt = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in)
-      ? now + json.expires_in * 1000
-      : extractJwtExpiryMs(json.access_token);
+    const expiresAt = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in'])
+      ? now + json['expires_in'] * 1000
+      : extractJwtExpiryMs(json['access_token']);
     const updated: CodexTokenBundle = {
-      accessToken: json.access_token,
-      refreshToken: typeof json.refresh_token === 'string' && json.refresh_token ? json.refresh_token : bundle.refreshToken,
+      accessToken: json['access_token'],
+      refreshToken: typeof json['refresh_token'] === 'string' && json['refresh_token'] ? json['refresh_token'] : bundle.refreshToken,
       ...(expiresAt !== undefined ? { expiresAt } : {}),
     };
-    this.current = { sourceKey, initialAccessToken, bundle: updated };
-    this.options?.onTokensUpdated?.(updated);
+    if (this.generation === startGen) {
+      originKeys.add(this.sourceKeyFor(updated));
+      this.current = { originKeys, initialAccessToken, bundle: updated };
+      this.options?.onTokensUpdated?.(updated);
+    }
     return { status: 'refreshed', bundle: updated };
   }
 }
@@ -759,14 +1018,14 @@ export const COPILOT_DIRECT_SESSION_WINDOW_MS = 1_800_000;
 const COPILOT_DIRECT_TOKEN_STATUSES = new Set([403, 404]);
 const FORBIDDEN_GITHUB_DOMAIN_SUFFIXES = ['.localhost', '.local', '.localdomain', '.internal', '.arpa', '.lan', '.intranet'];
 
-const VALID_GITHUB_DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const VALID_GITHUB_DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/i;
 
 export function normalizeGitHubDomain(raw?: string): string {
   const domain = (raw?.trim() || 'github.com')
     .toLowerCase()
     .replace(/^https?:\/\//, '')
     .replace(/\/.*$/, '')
-    .replace(/\.+$/, '');
+    .replace(/(?<!\.)\.$/, '');
   if (!domain || !VALID_GITHUB_DOMAIN_RE.test(domain) || domain === 'localhost') {
     throw new Error(`Invalid GitHub domain: "${raw ?? ''}"`);
   }
@@ -811,12 +1070,12 @@ export function isAllowedCopilotApiHost(hostname: string, domain: string): boole
   const h = hostname.trim().toLowerCase();
   if (!h || !VALID_GITHUB_DOMAIN_RE.test(h)) return false;
   if (h === 'api.githubcopilot.com' || h.endsWith('.githubcopilot.com')) return true;
-  if (domain !== 'github.com' && (h === `copilot-api.${domain}` || h.endsWith(`.${domain}`))) return true;
+  if (domain !== 'github.com' && (h === domain || h.endsWith(`.${domain}`))) return true;
   return false;
 }
 
 export function extractCopilotProxyEndpoint(token: string, domain: string): string | undefined {
-  const match = /(?:^|;)proxy-ep=([^;\s]+)/i.exec(token);
+  const match = /(?:^|;)\s*proxy-ep=([^;\s]+)/i.exec(token);
   if (!match?.[1]) return undefined;
   const raw = match[1].trim();
   let parsed: URL;
@@ -849,7 +1108,9 @@ export interface CopilotSessionCredentials {
 }
 
 export class GitHubCopilotSessionManager {
-  private cached: { readonly sourceKey: string; readonly session: CopilotSessionCredentials } | null = null;
+  private cached: { readonly sourceKey: string; readonly generation: number; readonly session: CopilotSessionCredentials } | null = null;
+  private readonly inflightByKey = new Map<string, Promise<CopilotSessionCredentials>>();
+  private generation = 0;
 
   constructor(private readonly options?: {
     readonly fetchImpl?: CloudAuthFetchLike | undefined;
@@ -857,28 +1118,50 @@ export class GitHubCopilotSessionManager {
     readonly now?: (() => number) | undefined;
   }) {}
 
+  invalidate(): void {
+    this.generation += 1;
+    this.cached = null;
+    this.inflightByKey.clear();
+  }
+
   parseSourceCredential(raw: string): { readonly token: string; readonly domain: string } {
     const trimmed = raw.trim();
     if (trimmed.startsWith('{')) {
+      let parsed: { token?: unknown; domain?: unknown } | undefined;
       try {
-        const parsed = JSON.parse(trimmed) as { token?: unknown; domain?: unknown };
-        if (typeof parsed.token === 'string' && parsed.token.trim()) {
-          return {
-            token: parsed.token.trim(),
-            domain: normalizeGitHubDomain(typeof parsed.domain === 'string' ? parsed.domain : undefined),
-          };
+        const json = JSON.parse(trimmed) as unknown;
+        if (json && typeof json === 'object' && !Array.isArray(json)) {
+          parsed = json as { token?: unknown; domain?: unknown };
         }
       } catch {
-        // Treat as raw token
+        // Not valid JSON; treat as raw token
+      }
+      if (parsed && typeof parsed.token === 'string' && parsed.token.trim()) {
+        if (parsed.domain !== undefined && typeof parsed.domain !== 'string') {
+          throw new Error('Invalid GitHub domain: must be a string');
+        }
+        return {
+          token: parsed.token.trim(),
+          domain: normalizeGitHubDomain(parsed.domain),
+        };
       }
     }
     return { token: trimmed, domain: 'github.com' };
   }
 
-  async resolveSession(rawSource: string): Promise<CopilotSessionCredentials> {
+  async resolveSession(rawSource: string, signal?: AbortSignal): Promise<CopilotSessionCredentials> {
     const { token: sourceToken, domain } = this.parseSourceCredential(rawSource);
     const now = (this.options?.now ?? Date.now)();
     const cacheKey = `${domain}:${sourceToken}`;
+    if (
+      (this.cached && this.cached.sourceKey !== cacheKey)
+      || (this.inflightByKey.size > 0 && !this.inflightByKey.has(cacheKey))
+    ) {
+      this.generation += 1;
+      this.cached = null;
+      this.inflightByKey.clear();
+    }
+    const startGen = this.generation;
 
     if (sourceToken.startsWith('tid=')) {
       const proxyBase = extractCopilotProxyEndpoint(sourceToken, domain);
@@ -892,12 +1175,36 @@ export class GitHubCopilotSessionManager {
 
     if (
       this.cached
+      && this.cached.generation === startGen
       && this.cached.sourceKey === cacheKey
       && this.cached.session.expiresAt - COPILOT_SESSION_EXPIRY_MARGIN_MS > now
     ) {
       return this.cached.session;
     }
 
+    const existing = this.inflightByKey.get(cacheKey);
+    if (existing) return raceWithAbortSignal(existing, signal);
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
+
+    const promise = this.doResolveSession(sourceToken, domain, cacheKey, startGen, now).finally(() => {
+      if (this.inflightByKey.get(cacheKey) === promise) {
+        this.inflightByKey.delete(cacheKey);
+      }
+    });
+    void promise.catch(() => {});
+    this.inflightByKey.set(cacheKey, promise);
+    return raceWithAbortSignal(promise, signal);
+  }
+
+  private async doResolveSession(
+    sourceToken: string,
+    domain: string,
+    cacheKey: string,
+    startGen: number,
+    now: number,
+  ): Promise<CopilotSessionCredentials> {
     const fetchFn = this.options?.fetchImpl ?? fetch;
     const endpoints = resolveCopilotDomainEndpoints(domain);
     const tokenUrl = (await assertSafePublicHttpUrlResolved(endpoints.tokenUrl, this.options?.dnsLookupFn)).toString();
@@ -909,22 +1216,37 @@ export class GitHubCopilotSessionManager {
       'X-Github-Api-Version': '2025-04-01',
     };
 
-    const res = await fetchFn(tokenUrl, { method: 'GET', headers: commonHeaders, redirect: 'manual' });
+    const res = await fetchFn(tokenUrl, {
+      method: 'GET',
+      headers: commonHeaders,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
     if (res.ok) {
-      const json = (await readBoundedJsonStrict(res, 1024 * 1024, 'Copilot session exchange')) as {
-        token?: unknown;
-        expires_at?: unknown;
-        endpoints?: { api?: unknown };
-      };
-      if (typeof json.token !== 'string' || !json.token) {
+      const rawJson = await readBoundedJsonStrict(res, 1024 * 1024, 'Copilot session exchange');
+      const json = asRecord(rawJson);
+      if (!json) {
+        throw new ProviderHttpError('GitHub Copilot token exchange returned a non-object JSON response', { statusCode: 502 });
+      }
+      const tokenVal = json['token'];
+      if (typeof tokenVal !== 'string' || !tokenVal) {
         throw new Error('GitHub Copilot token exchange response missing token');
       }
-      const rawExp = typeof json.expires_at === 'number' ? json.expires_at : Math.floor(now / 1000) + 1800;
-      const expiresAt = rawExp < 1e11 ? rawExp * 1000 : rawExp;
-      let apiBaseUrl = extractCopilotProxyEndpoint(json.token, domain) ?? endpoints.defaultApiBase;
-      if (typeof json.endpoints?.api === 'string') {
+      const rawExpiresAt = json['expires_at'];
+      const parsedExp = typeof rawExpiresAt === 'number' && Number.isFinite(rawExpiresAt)
+        ? rawExpiresAt
+        : typeof rawExpiresAt === 'string' && /^\d+(?:\.\d+)?$/.test(rawExpiresAt.trim())
+          ? Number(rawExpiresAt.trim())
+          : Math.floor(now / 1000) + 1800;
+      const expiresAt = parsedExp < 1e11 ? parsedExp * 1000 : parsedExp;
+      if (!Number.isFinite(expiresAt) || expiresAt <= now) {
+        throw new ProviderHttpError('GitHub Copilot token exchange returned an already-expired session token', { statusCode: 401 });
+      }
+      let apiBaseUrl = extractCopilotProxyEndpoint(tokenVal, domain) ?? endpoints.defaultApiBase;
+      const endpointsRec = asRecord(json['endpoints']);
+      if (typeof endpointsRec?.['api'] === 'string') {
         try {
-          const parsedApi = new URL(json.endpoints.api);
+          const parsedApi = new URL(endpointsRec['api']);
           if (parsedApi.protocol === 'https:' && !parsedApi.port && isAllowedCopilotApiHost(parsedApi.hostname, domain)) {
             apiBaseUrl = `https://${parsedApi.hostname}`;
           }
@@ -932,25 +1254,38 @@ export class GitHubCopilotSessionManager {
           // Keep validated default
         }
       }
-      const session: CopilotSessionCredentials = { token: json.token, apiBaseUrl, expiresAt, direct: false };
-      this.cached = { sourceKey: cacheKey, session };
+      const session: CopilotSessionCredentials = { token: tokenVal, apiBaseUrl, expiresAt, direct: false };
+      if (this.generation === startGen) {
+        this.cached = { sourceKey: cacheKey, generation: startGen, session };
+      }
       return session;
     }
+
+    await res.body?.cancel().catch(() => {});
 
     // 403/404 direct-token fallback (e.g., gho_ user OAuth tokens)
     if (COPILOT_DIRECT_TOKEN_STATUSES.has(res.status)) {
       const acctUrl = (await assertSafePublicHttpUrlResolved(endpoints.accountUrl, this.options?.dnsLookupFn)).toString();
-      const acctRes = await fetchFn(acctUrl, { method: 'GET', headers: commonHeaders, redirect: 'manual' });
+      const acctRes = await fetchFn(acctUrl, {
+        method: 'GET',
+        headers: commonHeaders,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15_000),
+      });
       if (!acctRes.ok) {
+        await acctRes.body?.cancel().catch(() => {});
         throw new ProviderHttpError(`GitHub Copilot direct account check failed (HTTP ${acctRes.status})`, { statusCode: acctRes.status });
       }
-      const acctJson = (await readBoundedJsonStrict(acctRes, 1024 * 1024, 'Copilot account')) as {
-        endpoints?: { api?: unknown };
-      };
+      const rawAcctJson = await readBoundedJsonStrict(acctRes, 1024 * 1024, 'Copilot account');
+      const acctJson = asRecord(rawAcctJson);
+      if (!acctJson) {
+        throw new ProviderHttpError('GitHub Copilot account check returned a non-object JSON response', { statusCode: 502 });
+      }
       let apiBaseUrl = endpoints.defaultApiBase;
-      if (typeof acctJson.endpoints?.api === 'string') {
+      const acctEndpoints = asRecord(acctJson['endpoints']);
+      if (typeof acctEndpoints?.['api'] === 'string') {
         try {
-          const parsedApi = new URL(acctJson.endpoints.api);
+          const parsedApi = new URL(acctEndpoints['api']);
           if (parsedApi.protocol === 'https:' && !parsedApi.port && isAllowedCopilotApiHost(parsedApi.hostname, domain)) {
             apiBaseUrl = `https://${parsedApi.hostname}`;
           }
@@ -964,7 +1299,9 @@ export class GitHubCopilotSessionManager {
         expiresAt: now + COPILOT_DIRECT_SESSION_WINDOW_MS,
         direct: true,
       };
-      this.cached = { sourceKey: cacheKey, session };
+      if (this.generation === startGen) {
+        this.cached = { sourceKey: cacheKey, generation: startGen, session };
+      }
       return session;
     }
 
@@ -975,6 +1312,7 @@ export class GitHubCopilotSessionManager {
 export async function startCopilotDeviceAuth(options?: {
   readonly domain?: string | undefined;
   readonly clientId?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
   readonly fetchImpl?: CloudAuthFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }): Promise<{
@@ -991,6 +1329,7 @@ export async function startCopilotDeviceAuth(options?: {
   const res = await fetchFn(deviceUrl, {
     method: 'POST',
     redirect: 'error',
+    signal: combineTimeoutSignal(15_000, options?.signal),
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
@@ -1002,29 +1341,36 @@ export async function startCopilotDeviceAuth(options?: {
     }),
   });
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
     throw new ProviderHttpError(`GitHub Copilot device auth start failed (HTTP ${res.status})`, { statusCode: res.status });
   }
-  const data = (await readBoundedJsonStrict(res, 1024 * 1024, 'Copilot device auth')) as {
-    device_code?: string;
-    user_code?: string;
-    verification_uri?: string;
-    interval?: number;
-    expires_in?: number;
-  };
-  if (!data.device_code || !data.user_code || !data.verification_uri) {
+  const rawData = await readBoundedJsonStrict(res, 1024 * 1024, 'Copilot device auth');
+  const data = asRecord(rawData);
+  if (!data) {
+    throw new ProviderHttpError('GitHub Copilot device auth returned a non-object JSON response', { statusCode: 502 });
+  }
+  const deviceCode = typeof data['device_code'] === 'string' ? data['device_code'] : '';
+  const userCode = typeof data['user_code'] === 'string' ? data['user_code'] : '';
+  const verificationUri = typeof data['verification_uri'] === 'string' ? data['verification_uri'] : '';
+  if (!deviceCode || !userCode || !verificationUri) {
     throw new Error('GitHub Copilot device auth response missing required fields');
   }
-  const verifyUrl = new URL(data.verification_uri);
+  const verifyUrl = new URL(verificationUri);
   if (verifyUrl.origin !== `https://${domain}`) {
     throw new Error(`Unexpected Copilot verification_uri origin "${verifyUrl.origin}" (expected https://${domain})`);
   }
+  if (verifyUrl.username !== '' || verifyUrl.password !== '') {
+    throw new Error('Copilot verification_uri must not embed credentials');
+  }
+  const rawInterval = data['interval'];
+  const rawExpiresIn = data['expires_in'];
   return {
     domain,
-    deviceCode: data.device_code,
-    userCode: data.user_code,
+    deviceCode,
+    userCode,
     verificationUri: verifyUrl.toString(),
-    intervalSec: data.interval ?? 5,
-    expiresInSec: data.expires_in ?? 900,
+    intervalSec: typeof rawInterval === 'number' && Number.isFinite(rawInterval) ? rawInterval : 5,
+    expiresInSec: typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) ? rawExpiresIn : 900,
   };
 }
 
@@ -1032,6 +1378,7 @@ export async function pollCopilotDeviceAuth(input: {
   readonly domain?: string | undefined;
   readonly clientId?: string | undefined;
   readonly deviceCode: string;
+  readonly signal?: AbortSignal | undefined;
   readonly fetchImpl?: CloudAuthFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }): Promise<
@@ -1044,6 +1391,7 @@ export async function pollCopilotDeviceAuth(input: {
   const res = await fetchFn(tokenUrl, {
     method: 'POST',
     redirect: 'error',
+    signal: combineTimeoutSignal(15_000, input.signal),
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
@@ -1056,20 +1404,29 @@ export async function pollCopilotDeviceAuth(input: {
     }),
   });
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
     throw new ProviderHttpError(`GitHub Copilot device poll failed (HTTP ${res.status})`, { statusCode: res.status });
   }
-  const data = (await readBoundedJsonStrict(res, 1024 * 1024, 'Copilot device poll')) as {
-    access_token?: string;
-    error?: string;
-    error_description?: string;
-  };
-  if (data.access_token) {
-    return { status: 'authorized', accessToken: data.access_token, domain };
+  const rawData = await readBoundedJsonStrict(res, 1024 * 1024, 'Copilot device poll');
+  const data = asRecord(rawData);
+  if (!data) {
+    throw new ProviderHttpError('GitHub Copilot device poll returned a non-object JSON response', { statusCode: 502 });
   }
-  if (data.error === 'authorization_pending') return { status: 'pending' };
-  if (data.error === 'slow_down') return { status: 'slow_down', extraIntervalSec: 5 };
-  if (data.error === 'access_denied') {
-    throw new ProviderHttpError(data.error_description ?? 'GitHub Copilot authorization denied', { statusCode: 403 });
+  if (data['access_token'] !== undefined && typeof data['access_token'] !== 'string') {
+    throw new ProviderHttpError('GitHub Copilot device poll returned a non-string access_token', { statusCode: 502 });
   }
-  throw new ProviderHttpError(data.error_description ?? data.error ?? 'GitHub Copilot device code expired', { statusCode: 408 });
+  if (typeof data['access_token'] === 'string' && data['access_token']) {
+    return { status: 'authorized', accessToken: data['access_token'], domain };
+  }
+  const errorCode = typeof data['error'] === 'string' ? data['error'] : undefined;
+  const errorDesc = typeof data['error_description'] === 'string' && data['error_description'] ? data['error_description'] : undefined;
+  if (errorCode === 'authorization_pending') return { status: 'pending' };
+  if (errorCode === 'slow_down') return { status: 'slow_down', extraIntervalSec: 5 };
+  if (errorCode === 'access_denied') {
+    throw new ProviderHttpError(errorDesc ?? 'GitHub Copilot authorization denied', { statusCode: 403 });
+  }
+  if (errorCode === 'expired_token') {
+    throw new ProviderHttpError(errorDesc ?? 'GitHub Copilot device code expired', { statusCode: 408 });
+  }
+  throw new ProviderHttpError(errorDesc ?? errorCode ?? 'GitHub Copilot device authorization failed', { statusCode: 400 });
 }

@@ -27,11 +27,13 @@ export function ModelPicker(props: {
   const [customModel, setCustomModel] = useState('');
 
   useEffect(() => {
-    if (!open || !client) return;
+    if (!open || !client) return undefined;
+    let cancelled = false;
     setSearch('');
     setCustomModel(currentModel);
     void client.call<{ providers: ProviderCatalogEntry[] }>('providers.list', {})
       .then((res) => {
+        if (cancelled) return;
         setProviders(res.providers ?? []);
         const currentProv = currentModel.includes('/') ? currentModel.split('/')[0] : undefined;
         if (currentProv && res.providers?.some((p) => p.id === currentProv)) {
@@ -42,6 +44,9 @@ export function ModelPicker(props: {
         }
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [open, client, currentModel]);
 
   const q = search.trim().toLowerCase();

@@ -624,10 +624,20 @@ export async function serveOperatorMcp(
 export interface UniversalHttpMcpOptions extends OperatorMcpServerOptions {
   /** Allowed Host header values (without port) or full `host:port`; defaults to loopback hosts. */
   readonly allowedHosts?: readonly string[] | undefined;
+  /** Optional dynamic Host header validator; falls back to `allowedHosts`/loopback checks when omitted. */
+  readonly isAllowedHost?: ((hostHeader: string | null) => boolean) | undefined;
   /** Allowed Origin header values (e.g. `http://localhost:3000`); defaults to loopback origins when Origin is present. */
   readonly allowedOrigins?: readonly string[] | undefined;
+  /** Optional dynamic Origin header validator; falls back to `allowedOrigins`/loopback checks when omitted. */
+  readonly isAllowedOrigin?: ((originHeader: string | null) => boolean) | undefined;
   /** Optional owner-key resolver for multi-user/auth session isolation (return undefined -> 401). */
   readonly resolveOwnerKey?: ((req: Request) => Promise<string | undefined> | string | undefined) | undefined;
+  /** Optional live authorization check re-run after async request body reads and before dispatching MCP handlers (return false -> 401). */
+  readonly isRequestStillAuthorized?: ((req: Request) => Promise<boolean> | boolean) | undefined;
+  /** Optional live liveness check evaluated before every SSE frame enqueue and keepalive tick (return false -> close stream synchronously). */
+  readonly isStreamAlive?: ((req: Request) => boolean) | undefined;
+  /** Optional callback invoked whenever an MCP SSE stream closes (server-initiated, TTL eviction, HWM drop, or client cancel). */
+  readonly onStreamClose?: ((req: Request) => void) | undefined;
   readonly maxBodyBytes?: number | undefined;
   readonly maxBatchSize?: number | undefined;
   readonly maxSessions?: number | undefined;
@@ -755,27 +765,51 @@ function acceptAllowsSse(acceptHeader: string | null): boolean {
   return false;
 }
 
-async function readBoundedRequestBody(req: Request, maxBytes: number): Promise<string | undefined> {
+type ReadBoundedBodyResult =
+  | { readonly status: 'ok'; readonly text: string }
+  | { readonly status: 'too-large' }
+  | { readonly status: 'aborted' }
+  | { readonly status: 'error' };
+
+async function readBoundedRequestBody(req: Request, maxBytes: number): Promise<ReadBoundedBodyResult> {
   const lenHeader = req.headers.get('content-length');
-  if (lenHeader && Number(lenHeader) > maxBytes) return undefined;
-  if (!req.body) return '';
+  if (lenHeader && Number(lenHeader) > maxBytes) return { status: 'too-large' };
+  if (req.signal.aborted) return { status: 'aborted' };
+  if (!req.body) return { status: 'ok', text: '' };
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => {});
+  };
+  req.signal.addEventListener('abort', onAbort, { once: true });
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      if (req.signal.aborted) {
+        await reader.cancel().catch(() => {});
+        return { status: 'aborted' };
+      }
       if (!value) continue;
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        return undefined;
+        return { status: 'too-large' };
       }
       chunks.push(value);
     }
+  } catch {
+    if (req.signal.aborted) {
+      return { status: 'aborted' };
+    }
+    return { status: 'error' };
   } finally {
+    req.signal.removeEventListener('abort', onAbort);
     reader.releaseLock();
+  }
+  if (req.signal.aborted) {
+    return { status: 'aborted' };
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -783,7 +817,7 @@ async function readBoundedRequestBody(req: Request, maxBytes: number): Promise<s
     merged.set(c, offset);
     offset += c.byteLength;
   }
-  return new TextDecoder().decode(merged);
+  return { status: 'ok', text: new TextDecoder().decode(merged) };
 }
 
 export interface UniversalHttpMcpHandler {
@@ -877,6 +911,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
   };
 
   const openSseResponse = (
+    req: Request,
     session: HttpMcpSession,
     prefix: string,
     initialFrames: readonly string[],
@@ -897,6 +932,10 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       prefix,
       enqueue: (frame: string): boolean => {
         if (closed || !controllerRef) return false;
+        if (options.isStreamAlive && !options.isStreamAlive(req)) {
+          handle.close();
+          return false;
+        }
         if ((controllerRef.desiredSize ?? 1) <= 0) {
           handle.close();
           return false;
@@ -920,6 +959,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
           sessions.delete(session.id);
         }
         try { controllerRef?.close(); } catch { /* already closed */ }
+        try { options.onStreamClose?.(req); } catch { /* observer never breaks stream teardown */ }
       },
     };
 
@@ -939,6 +979,10 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
             try { controller.close(); } catch { /* already closed */ }
             return;
           }
+          if (options.isStreamAlive && !options.isStreamAlive(req)) {
+            handle.close();
+            return;
+          }
           session.streams.add(handle);
           allStreams.add(handle);
           for (const frame of initialFrames) {
@@ -946,6 +990,10 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
           }
           if (closed) return;
           keepaliveTimer = setInterval(() => {
+            if (options.isStreamAlive && !options.isStreamAlive(req)) {
+              handle.close();
+              return;
+            }
             handle.enqueue(': keepalive\n\n');
           }, keepaliveIntervalMs);
           (keepaliveTimer as unknown as { unref?: () => void }).unref?.();
@@ -972,11 +1020,18 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
   const handle = async (req: Request): Promise<Response> => {
     // DNS-rebinding defense: Host & Origin checks
     const url = new URL(req.url);
-    const hostHeader = req.headers.get('host') ?? url.host;
-    if (!isAllowedHost(hostHeader, options.allowedHosts)) {
+    const hostHeader = req.headers.get('host') ?? (url.host || null);
+    const hostAllowed = options.isAllowedHost
+      ? options.isAllowedHost(hostHeader)
+      : isAllowedHost(hostHeader, options.allowedHosts);
+    if (!hostAllowed) {
       return new Response('Forbidden host', { status: 403 });
     }
-    if (!isAllowedOrigin(req.headers.get('origin'), options.allowedOrigins)) {
+    const originHeader = req.headers.get('origin');
+    const originAllowed = options.isAllowedOrigin
+      ? options.isAllowedOrigin(originHeader)
+      : isAllowedOrigin(originHeader, options.allowedOrigins);
+    if (!originAllowed) {
       return new Response('Forbidden origin', { status: 403 });
     }
 
@@ -986,6 +1041,22 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       if (!resolved) return new Response('Unauthorized', { status: 401 });
       ownerKey = resolved;
     }
+    if (options.isRequestStillAuthorized) {
+      const authorized = await options.isRequestStillAuthorized(req);
+      if (!authorized) return new Response('Unauthorized', { status: 401 });
+    }
+
+    const recheckRequestAuthorization = async (): Promise<boolean> => {
+      if (options.resolveOwnerKey) {
+        const liveOwnerKey = await options.resolveOwnerKey(req);
+        if (!liveOwnerKey || liveOwnerKey !== ownerKey) return false;
+      }
+      if (options.isRequestStillAuthorized) {
+        const stillAuthorized = await options.isRequestStillAuthorized(req);
+        if (!stillAuthorized) return false;
+      }
+      return true;
+    };
 
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
     const isLegacySse = pathname.endsWith('/sse');
@@ -997,7 +1068,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       const session = createSession(ownerKey, '2024-11-05', true);
       if (!session) return new Response('Too Many Sessions', { status: 503 });
       const messagesPath = `${pathname.slice(0, -4)}/messages?sessionId=${encodeURIComponent(session.id)}`;
-      const sseResp = openSseResponse(session, 'legacy', [`event: endpoint\ndata: ${messagesPath}\n\n`], undefined, req.signal);
+      const sseResp = openSseResponse(req, session, 'legacy', [`event: endpoint\ndata: ${messagesPath}\n\n`], undefined, req.signal);
       if (!sseResp) {
         sessions.delete(session.id);
         return new Response('Too Many Streams', { status: 503 });
@@ -1014,8 +1085,21 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         return new Response('Unknown session', { status: 404 });
       }
       session.lastActiveAt = nowFn();
-      const bodyText = await readBoundedRequestBody(req, maxBodyBytes);
-      if (bodyText === undefined) return new Response('Payload Too Large', { status: 413 });
+      const bodyResult = await readBoundedRequestBody(req, maxBodyBytes);
+      if (bodyResult.status === 'aborted') return new Response('Client Closed Request', { status: 499 });
+      if (bodyResult.status === 'too-large') return new Response('Payload Too Large', { status: 413 });
+      if (bodyResult.status === 'error') {
+        return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Failed to read request body' } }, { status: 400 });
+      }
+      const bodyText = bodyResult.text;
+      if (!(await recheckRequestAuthorization())) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      const liveSession = getLiveSession(sid, ownerKey);
+      if (!liveSession) {
+        return new Response('Unknown session', { status: 404 });
+      }
+      liveSession.lastActiveAt = nowFn();
       let parsed: unknown;
       try {
         parsed = JSON.parse(bodyText);
@@ -1031,21 +1115,29 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         }
         const replies: JsonRpcResponse[] = [];
         for (const item of parsed) {
-          const res = await core.handleMessage(item, { sessionId: session.id });
+          if (!(await recheckRequestAuthorization())) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          const currentSession = getLiveSession(sid, ownerKey);
+          if (!currentSession) {
+            return new Response('Unknown session', { status: 404 });
+          }
+          currentSession.lastActiveAt = nowFn();
+          const res = await core.handleMessage(item, { sessionId: currentSession.id });
           if (res) replies.push(res);
         }
-        if (replies.length > 0) {
+        if (replies.length > 0 && sessions.has(liveSession.id)) {
           const frame = `event: message\ndata: ${JSON.stringify(replies)}\n\n`;
-          for (const stream of [...session.streams]) {
+          for (const stream of [...liveSession.streams]) {
             stream.enqueue(frame);
           }
         }
         return new Response(null, { status: 202 });
       }
-      const reply = await core.handleMessage(parsed, { sessionId: session.id });
+      const reply = await core.handleMessage(parsed, { sessionId: liveSession.id });
       if (reply) {
         const frame = `event: message\ndata: ${JSON.stringify(reply)}\n\n`;
-        for (const stream of [...session.streams]) {
+        for (const stream of [...liveSession.streams]) {
           stream.enqueue(frame);
         }
       }
@@ -1146,7 +1238,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       } else {
         initialFrames.push(`id: ${prefix}:0\n\n`);
       }
-      const resp = openSseResponse(session, prefix, initialFrames, undefined, req.signal);
+      const resp = openSseResponse(req, session, prefix, initialFrames, undefined, req.signal);
       if (!resp) return new Response('Too Many Streams', { status: 503 });
       return resp;
     }
@@ -1161,9 +1253,19 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       return unsupportedVersionResponse(versionHeader);
     }
 
-    const bodyText = await readBoundedRequestBody(req, maxBodyBytes);
-    if (bodyText === undefined) {
+    const bodyResult = await readBoundedRequestBody(req, maxBodyBytes);
+    if (bodyResult.status === 'aborted') {
+      return new Response('Client Closed Request', { status: 499 });
+    }
+    if (bodyResult.status === 'too-large') {
       return new Response('Payload Too Large', { status: 413 });
+    }
+    if (bodyResult.status === 'error') {
+      return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Failed to read request body' } }, { status: 400 });
+    }
+    const bodyText = bodyResult.text;
+    if (!(await recheckRequestAuthorization())) {
+      return new Response('Unauthorized', { status: 401 });
     }
     let parsed: unknown;
     try {
@@ -1227,6 +1329,15 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       }
       const replies: JsonRpcResponse[] = [];
       for (const item of parsed) {
+        if (!(await recheckRequestAuthorization())) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        if (session) {
+          if (!getLiveSession(session.id, ownerKey)) {
+            return new Response('Session Not Found', { status: 404 });
+          }
+          session.lastActiveAt = nowFn();
+        }
         const res = await core.handleMessage(item, {
           sessionId: session?.id,
           protocolVersionHeader: versionHeader,
@@ -1236,7 +1347,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       if (replies.length === 0) return new Response(null, { status: 202 });
       return Response.json(replies, {
         status: 200,
-        ...(session ? { headers: { 'Mcp-Session-Id': session.id } } : {}),
+        ...(session && sessions.has(session.id) ? { headers: { 'Mcp-Session-Id': session.id } } : {}),
       });
     }
 
@@ -1258,26 +1369,28 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     if (isInit && createdSessionForInit && session && (!reply || reply.error)) {
       sessions.delete(session.id);
       session = undefined;
-    } else if (isInit && session && reply?.result && typeof reply.result === 'object') {
+    } else if (isInit && session && sessions.has(session.id) && reply?.result && typeof reply.result === 'object') {
       const negotiated = (reply.result as { protocolVersion?: unknown }).protocolVersion;
       if (typeof negotiated === 'string' && isSupportedMcpProtocolVersion(negotiated)) {
         session.protocolVersion = negotiated;
       }
     }
 
+    const sessionStillLive = Boolean(session && sessions.has(session.id));
+
     if (!reply) {
       return new Response(null, {
         status: 202,
-        ...(session ? { headers: { 'Mcp-Session-Id': session.id } } : {}),
+        ...(sessionStillLive && session ? { headers: { 'Mcp-Session-Id': session.id } } : {}),
       });
     }
 
     if (acceptPrefersSse(req.headers.get('accept'))) {
       const postPrefix = `post-${randomBytes(6).toString('hex')}`;
-      const seq = session ? session.nextEventSeq++ : 1;
+      const seq = sessionStillLive && session ? session.nextEventSeq++ : 1;
       const eventId = `${postPrefix}:${seq}`;
       const frame = `id: ${eventId}\nevent: message\ndata: ${JSON.stringify(reply)}\n\n`;
-      if (session) {
+      if (sessionStillLive && session) {
         recordReplayEvent(session, postPrefix, seq, frame, eventId);
       }
       return new Response(frame, {
@@ -1285,14 +1398,14 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         headers: {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
-          ...(session ? { 'Mcp-Session-Id': session.id } : {}),
+          ...(sessionStillLive && session ? { 'Mcp-Session-Id': session.id } : {}),
         },
       });
     }
 
     return Response.json(reply, {
       status: 200,
-      ...(session ? { headers: { 'Mcp-Session-Id': session.id } } : {}),
+      ...(sessionStillLive && session ? { headers: { 'Mcp-Session-Id': session.id } } : {}),
     });
   };
 

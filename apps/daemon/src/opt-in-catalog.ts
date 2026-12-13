@@ -11,8 +11,8 @@ import { createCalendarModule } from '@goodvibes/mod-calendar';
 import { ChannelManager, createChannelsModule } from '@goodvibes/mod-channels';
 import { createCheckinsModule } from '@goodvibes/mod-checkins';
 import { CiWatchService, createCiWatchModule, type CiWatchTarget } from '@goodvibes/mod-ci-watch';
-import { CloudflareService, createCloudflareModule } from '@goodvibes/mod-cloudflare';
-import { createClusterModule } from '@goodvibes/mod-cluster';
+import { createCloudflareModule, discoverCloudflaredBinary } from '@goodvibes/mod-cloudflare';
+import { createClusterModule, type ClusterService } from '@goodvibes/mod-cluster';
 import { createContractsModule, type ContractEngine, type ContractRunLauncherFn } from '@goodvibes/mod-contracts';
 import { createEmailModule } from '@goodvibes/mod-email';
 import { createHomeAssistantModule, HomeAssistantClient } from '@goodvibes/mod-homeassistant';
@@ -24,7 +24,7 @@ import { createOccasionsModule } from '@goodvibes/mod-occasions';
 import { createOwnerProfileModule, type OwnerProfileStore } from '@goodvibes/mod-owner-profile';
 import { CardMaterialRedactor, createPaymentsModule, type PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
 import { createPeerLinksModule, type PeerLinkStore } from '@goodvibes/mod-peer-links';
-import { createPowerModule, type PowerManager } from '@goodvibes/mod-power';
+import { createPowerModule, type PowerManager, type PowerManagerOptions, type PowerSleepEdgeEvent } from '@goodvibes/mod-power';
 import { createRemoteAccessModule, type RemoteAccessService } from '@goodvibes/mod-remote-access';
 import { createSchedulesModule, type ScheduleRecord } from '@goodvibes/mod-schedules';
 import { createSkillsModule } from '@goodvibes/mod-skills';
@@ -87,6 +87,7 @@ export function createBrowserSecretResolver(
       || normalized.startsWith('calendar.')
       || normalized.startsWith('channels.')
       || normalized.startsWith('hooks.')
+      || normalized.startsWith('push.')
       || normalized.startsWith('mcp.')
       || normalized.startsWith('goodvibes_')
       || normalized.startsWith('otel_')
@@ -132,6 +133,7 @@ function createSecretBackedEnv(secretResolver?: (key: string) => string | undefi
  */
 export function createDefaultOptInCatalog(deps: {
   readonly db: Database;
+  readonly dataDir?: string | undefined;
   readonly exposure: ExposureTracker;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
@@ -140,6 +142,7 @@ export function createDefaultOptInCatalog(deps: {
     get(key: string): string | undefined;
     set(key: string, value: string): void;
     delete(key: string): boolean;
+    has?(key: string): boolean;
   } | undefined;
   readonly onPaymentsReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
   readonly onBrowserReady?: ((ctrl: BrowserController | null) => void) | undefined;
@@ -160,6 +163,14 @@ export function createDefaultOptInCatalog(deps: {
   readonly isIdle?: (() => boolean) | undefined;
   readonly onObserveReady?: ((svc: ObserveService | null) => void) | undefined;
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
+  readonly defaultRelayUrl?: (() => string | undefined) | undefined;
+  readonly isRelayedCaller?: (() => boolean) | undefined;
+  readonly getRelayReachabilitySnapshot?: (() => import('@goodvibes/mod-remote-access').RelayReachabilitySnapshot | null | undefined) | undefined;
+  readonly onRelayCodeRevoked?: ((event: { readonly codeId?: string | undefined; readonly deviceId?: string | undefined }) => void) | undefined;
+  readonly onRelayIdentityRotated?: (() => void) | undefined;
+  readonly resolveWebAuthnPolicy?: (() => { readonly rpId: string; readonly expectedOrigins: readonly string[] }) | undefined;
+  readonly isStepUpRequired?: (() => boolean) | undefined;
+  readonly onClusterReady?: ((svc: ClusterService | null) => void) | undefined;
   readonly onPeerLinksReady?: ((store: PeerLinkStore | null) => void) | undefined;
   readonly onDeviceRevoked?: ((deviceId: string) => void) | undefined;
   readonly getCallerPrincipal?: (() => import('@goodvibes/mod-remote-access').RemoteAccessCallerPrincipal | undefined) | undefined;
@@ -168,6 +179,12 @@ export function createDefaultOptInCatalog(deps: {
   readonly decisionLog?: (() => DecisionLog | undefined) | undefined;
   readonly onOwnerProfileReady?: ((store: OwnerProfileStore | null) => void) | undefined;
   readonly onPowerReady?: ((mgr: PowerManager | null) => void) | undefined;
+  readonly onPowerBeforeSleep?: ((event: PowerSleepEdgeEvent) => void | Promise<void>) | undefined;
+  readonly onPowerWake?: ((event: PowerSleepEdgeEvent) => void | Promise<void>) | undefined;
+  readonly powerManagerOptions?: PowerManagerOptions | undefined;
+  readonly readSetting?: ((key: string) => unknown) | undefined;
+  readonly writeSetting?: ((key: string, value: unknown) => void) | undefined;
+  readonly subscribeSetting?: ((key: string, cb: (newValue: unknown) => void) => () => void) | undefined;
   readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly import('@goodvibes/forge-github').GitHubCheckRun[]) => Promise<void> | void) | undefined;
   readonly onVolumeAlert?: ((alert: import('@goodvibes/mod-observe').JudgmentVolumeAlert) => void) | undefined;
   readonly onPromptTrigger?: ((outcome: import('@goodvibes/mod-triggers').TriggerEvaluationOutcome) => Promise<void> | void) | undefined;
@@ -384,11 +401,51 @@ export function createDefaultOptInCatalog(deps: {
     ),
     // Milestone 4 — Multi-Environment, Remote, Cluster & Extra Forges/Trackers
     () => createTailscaleModule(),
-    () => createCloudflareModule(new CloudflareService(fetch, secretEnv)),
+    () => createCloudflareModule(undefined, {
+      managerOptions: {
+        db: deps.db,
+        secretStore: deps.secretPort,
+        getExtraSecrets: deps.getExtraSecrets,
+        env: process.env,
+        connectorOptions: {
+          findBinary: () => {
+            const found = Bun.which('cloudflared', { PATH: process.env['PATH'] ?? '' });
+            return found ? discoverCloudflaredBinary(found) : null;
+          },
+        },
+      },
+    }),
     () => createSshModule(deps.db),
     () => createPeerLinksModule(deps.db, deps.getHostCeiling, deps.onPeerLinksReady, deps.onDeviceRevoked),
-    () => createClusterModule(deps.db),
-    () => createRemoteAccessModule(deps.db, undefined, deps.onRemoteAccessReady, deps.onDeviceRevoked, deps.getCallerPrincipal),
+    () => createClusterModule(deps.db, {
+      secretStore: deps.secretPort
+        ? {
+            get: (k) => deps.secretPort!.get(k) ?? null,
+            set: (k, v) => { deps.secretPort!.set(k, v); },
+            delete: (k) => deps.secretPort!.delete(k),
+          }
+        : undefined,
+      getExtraSecrets: deps.getExtraSecrets,
+      onServiceReady: deps.onClusterReady,
+    }),
+    () => createRemoteAccessModule(
+      deps.db,
+      undefined,
+      deps.onRemoteAccessReady,
+      deps.onDeviceRevoked,
+      deps.getCallerPrincipal,
+      {
+        secretStore: deps.secretPort,
+        defaultRelayUrl: deps.defaultRelayUrl,
+        isRelayedCaller: deps.isRelayedCaller,
+        getExtraSecrets: deps.getExtraSecrets,
+        getRelayReachabilitySnapshot: deps.getRelayReachabilitySnapshot,
+        onRelayCodeRevoked: deps.onRelayCodeRevoked,
+        onRelayIdentityRotated: deps.onRelayIdentityRotated,
+        resolveWebAuthnPolicy: deps.resolveWebAuthnPolicy,
+        isStepUpRequired: deps.isStepUpRequired,
+      },
+    ),
     () => createGitLabForgeModule(new GitLabForgeService(fetch, secretEnv)),
     () => createForgejoModule(new ForgejoService(fetch, secretEnv)),
     () => createLinearTrackerModule(new LinearTrackerService(fetch, secretEnv)),
@@ -403,7 +460,16 @@ export function createDefaultOptInCatalog(deps: {
       getSessionProjectId: deps.getSessionProjectId,
       onReady: deps.onContractsReady,
     }),
-    () => createPowerModule(undefined, deps.onPowerReady),
+    () => createPowerModule(undefined, deps.onPowerReady, {
+      managerOptions: {
+        ...(deps.powerManagerOptions ?? {}),
+        ...(deps.readSetting ? { readConfig: (key) => deps.readSetting!(key) } : {}),
+        ...(deps.writeSetting ? { writeConfig: (key, value) => deps.writeSetting!(key, value) } : {}),
+        ...(deps.subscribeSetting ? { subscribeConfig: (key, cb) => deps.subscribeSetting!(key, cb) } : {}),
+      },
+      onBeforeSleep: deps.onPowerBeforeSleep,
+      onWake: deps.onPowerWake,
+    }),
     () => createObserveModule(
       deps.db,
       {

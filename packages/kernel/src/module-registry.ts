@@ -234,6 +234,15 @@ export class ModuleRegistry {
   }
 }
 
+export interface WsRpcRejection {
+  readonly code: string;
+  readonly message: string;
+  readonly status?: number | undefined;
+  readonly refusalCode?: string | undefined;
+  readonly nextAction?: string | undefined;
+  readonly next?: readonly string[] | undefined;
+}
+
 export interface WsConnectionAdapter {
   send(frame: WsServerFrame): void;
   /** Optional pre-serialized frame delivery path used for WeakMap-memoized fanout and outbox backpressure. */
@@ -242,6 +251,11 @@ export interface WsConnectionAdapter {
   readonly deviceId?: string | undefined;
   readonly authorize?: ((method: string, riskClass: RiskClass) => string | null) | undefined;
   readonly authorizeSubscribe?: ((domains?: readonly EventDomain[]) => string | null) | undefined;
+  readonly beforeRpc?: ((
+    frame: Extract<WsClientFrame, { readonly kind: 'rpc.request' }>,
+    rawAssembled: Record<string, unknown>,
+  ) => Promise<WsRpcRejection | null> | WsRpcRejection | null) | undefined;
+  readonly runRpc?: (<T>(fn: () => Promise<T>) => Promise<T>) | undefined;
 }
 
 interface ClientSubState {
@@ -309,6 +323,7 @@ export class KernelWsHub {
   }
 
   private deliverEvent(client: ClientSubState, envelope: EventEnvelope): void {
+    if (!this.clients.has(client)) return;
     this.broadcastDeliveries += 1;
     if (client.adapter.sendRaw) {
       client.adapter.sendRaw(this.getSerializedEventFrame(envelope));
@@ -384,10 +399,14 @@ export class KernelWsHub {
         });
         return;
       }
-      await this.handleFrame(state, parsed.data);
+      const rawAssembled: Record<string, unknown> = assembled && typeof assembled === 'object' && !Array.isArray(assembled)
+        ? (assembled as Record<string, unknown>)
+        : {};
+      await this.handleFrame(state, parsed.data, rawAssembled);
     };
 
     const onClose = (): void => {
+      state.subscribed = false;
       state.assembler.reset();
       this.clients.delete(state);
     };
@@ -395,7 +414,11 @@ export class KernelWsHub {
     return { onMessage, onClose };
   }
 
-  private async handleFrame(client: ClientSubState, frame: WsClientFrame): Promise<void> {
+  private async handleFrame(
+    client: ClientSubState,
+    frame: WsClientFrame,
+    rawAssembled: Record<string, unknown>,
+  ): Promise<void> {
     switch (frame.kind) {
       case 'ping':
         client.adapter.send({ kind: 'pong', ts: frame.ts });
@@ -419,7 +442,7 @@ export class KernelWsHub {
           : undefined;
         if (frame.sinceSeq === undefined || frame.sinceSeq === 0) {
           client.adapter.send({ kind: 'snapshot', snapshot: this.sink.getShellSnapshot() });
-          client.subscribed = true;
+          if (this.clients.has(client)) client.subscribed = true;
           return;
         }
         const replay = this.sink.readEventsSince(frame.sinceSeq, frame.sessionId);
@@ -429,17 +452,19 @@ export class KernelWsHub {
             expectedSeq: frame.sinceSeq + 1,
             currentSeq: this.sink.getCurrentSeq(),
           });
+          if (!this.clients.has(client)) return;
           client.adapter.send({ kind: 'snapshot', snapshot: this.sink.getShellSnapshot() });
-          client.subscribed = true;
+          if (this.clients.has(client)) client.subscribed = true;
           return;
         }
         for (const env of replay.events) {
+          if (!this.clients.has(client)) return;
           if (client.domainFilter && !client.domainFilter.has(getEventDomain(env.event))) {
             continue;
           }
           this.deliverEvent(client, env);
         }
-        client.subscribed = true;
+        if (this.clients.has(client)) client.subscribed = true;
         break;
       }
       case 'unsubscribe':
@@ -450,13 +475,46 @@ export class KernelWsHub {
         }
         break;
       case 'rpc.request': {
-        const res = await this.registry.invoke(
+        if (client.adapter.beforeRpc) {
+          let rejected: WsRpcRejection | null;
+          try {
+            rejected = await client.adapter.beforeRpc(frame, rawAssembled);
+          } catch (error) {
+            rejected = {
+              code: 'INTERNAL_ERROR',
+              message: error instanceof Error ? error.message : String(error),
+              status: 500,
+            };
+          }
+          if (!this.clients.has(client)) break;
+          if (rejected) {
+            const errorPayload: WsRpcRejection = {
+              code: rejected.code,
+              message: rejected.message,
+              ...(rejected.status !== undefined ? { status: rejected.status } : {}),
+              ...(rejected.refusalCode !== undefined ? { refusalCode: rejected.refusalCode } : {}),
+              ...(rejected.nextAction !== undefined ? { nextAction: rejected.nextAction } : {}),
+              ...(rejected.next !== undefined ? { next: rejected.next } : {}),
+            };
+            client.adapter.send({
+              kind: 'rpc.response',
+              requestId: frame.requestId,
+              ok: false,
+              error: errorPayload,
+            });
+            break;
+          }
+        }
+        const invokeRpc = () => this.registry.invoke(
           frame.method,
           frame.params,
           frame.idempotencyKey,
           client.adapter.authorize,
           client.adapter.deviceId ? `device:${client.adapter.deviceId}` : 'owner',
         );
+        const res = client.adapter.runRpc
+          ? await client.adapter.runRpc(invokeRpc)
+          : await invokeRpc();
         if (!this.clients.has(client)) break;
         if (res.ok) {
           client.adapter.send({

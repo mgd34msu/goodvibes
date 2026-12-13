@@ -3,7 +3,43 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  assertSafeServiceBaseUrlResolved,
+  readBoundedJsonStrict,
+  type DnsLookupFn,
+} from '@goodvibes/sandbox';
+import {
+  AUTHORITY_KINDS,
+  isPrototypeAuthorityKey,
+  isValidAuthorityEntry,
+  MUTABLE_AUTHORITY_KINDS,
+} from './authority-record.ts';
+import type { ClusterClock } from './clock.ts';
+import { assertValidConfigReplicaEntry } from './config-replication.ts';
+import {
+  isValidEd25519KeyPair,
+  isValidEd25519PublicPem,
+  isValidX25519KeyPair,
+  isValidX25519PublicPem,
+} from './group-crypto.ts';
+import {
+  ClusterGroupRuntime,
+  WsMeshTransport,
+  type ClusterSecretStore,
+  type ClusterTransport,
+  type WsMeshListenOptions,
+  type WsMeshListeningInfo,
+  type WsMeshPeerConfig,
+} from './mesh-transport.ts';
+
+export * from './clock.ts';
+export * from './group-crypto.ts';
+export * from './protocol-envelope.ts';
+export * from './authority-record.ts';
+export * from './config-replication.ts';
+export * from './election.ts';
+export * from './mesh-transport.ts';
 
 export interface ClusterNodeRecord {
   readonly id: string;
@@ -21,10 +57,22 @@ function validateNodeEndpoint(raw: string): string {
   return assertSafeServiceBaseUrl(raw, 'cluster node endpoint');
 }
 
+function parseCapabilitiesJson(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === 'string');
+  } catch {
+    return [];
+  }
+}
+
 export class ClusterCoordinator {
   constructor(
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
+    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
+    private readonly dnsLookupFn?: DnsLookupFn | undefined,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_cluster_nodes (
@@ -48,7 +96,7 @@ export class ClusterCoordinator {
     readonly loadScore?: number | undefined;
   }): ClusterNodeRecord {
     const id = input.id?.trim() || `node_${randomUUID().slice(0, 10)}`;
-    const label = redactLocalText(input.label.trim());
+    const label = redactLocalText(input.label.trim(), this.getExtraSecrets?.());
     if (!label) throw new Error('Cluster node label cannot be empty');
     const endpoint = validateNodeEndpoint(input.endpoint);
     const capabilities = [...new Set((input.capabilities ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean))];
@@ -116,7 +164,7 @@ export class ClusterCoordinator {
       id: r.id,
       label: r.label,
       endpoint: r.endpoint,
-      capabilities: JSON.parse(r.capabilities_json) as string[],
+      capabilities: parseCapabilitiesJson(r.capabilities_json),
       loadScore: r.load_score,
       draining: r.draining === 1,
       lastHeartbeatAt: r.last_heartbeat_at,
@@ -126,11 +174,41 @@ export class ClusterCoordinator {
   }
 
   routeJob(input: { readonly requiredCapabilities?: readonly string[] | undefined; readonly staleAfterMs?: number | undefined }): ClusterNodeRecord | null {
+    const threshold = Math.max(1_000, Math.floor(Number.isFinite(input.staleAfterMs) ? input.staleAfterMs! : 60_000));
+    const cutoff = this.nowFn() - threshold;
     const required = (input.requiredCapabilities ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean);
-    const candidates = this.listNodes(input.staleAfterMs)
-      .filter((n) => n.online && !n.draining)
-      .filter((n) => required.every((cap) => n.capabilities.includes(cap)));
-    return candidates[0] ?? null;
+    const rows = this.db.query<
+      {
+        id: string;
+        label: string;
+        endpoint: string;
+        capabilities_json: string;
+        load_score: number;
+        draining: number;
+        last_heartbeat_at: number;
+        created_at: number;
+      },
+      [number]
+    >(
+      'SELECT * FROM mod_cluster_nodes WHERE draining = 0 AND last_heartbeat_at >= ? ORDER BY load_score ASC, last_heartbeat_at DESC, id ASC',
+    ).all(cutoff);
+    for (const r of rows) {
+      const capabilities = parseCapabilitiesJson(r.capabilities_json);
+      if (required.every((cap) => capabilities.includes(cap))) {
+        return {
+          id: r.id,
+          label: r.label,
+          endpoint: r.endpoint,
+          capabilities,
+          loadScore: r.load_score,
+          draining: false,
+          lastHeartbeatAt: r.last_heartbeat_at,
+          online: true,
+          createdAt: r.created_at,
+        };
+      }
+    }
+    return null;
   }
 
   /** Dispatch a JSON-RPC job directly to the best online non-draining worker node. */
@@ -140,13 +218,17 @@ export class ClusterCoordinator {
     readonly requiredCapabilities?: readonly string[] | undefined;
     readonly bearerToken: string;
     readonly fetchImpl?: typeof fetch | undefined;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
   }): Promise<{ readonly node: ClusterNodeRecord; readonly result: unknown }> {
     const node = this.routeJob({ requiredCapabilities: input.requiredCapabilities });
     if (!node) throw new Error('No online non-draining cluster node satisfies requiredCapabilities');
     const fetchImpl = input.fetchImpl ?? fetch;
-    const safeEndpoint = await assertSafeServiceBaseUrlResolved(node.endpoint, `cluster node "${node.label}" endpoint`, {
-      ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
-    });
+    const dnsLookupFn = input.dnsLookupFn ?? this.dnsLookupFn;
+    const safeEndpoint = await assertSafeServiceBaseUrlResolved(
+      node.endpoint,
+      `cluster node "${node.label}" endpoint`,
+      dnsLookupFn ? { dnsLookupFn } : undefined,
+    );
     const resp = await fetchImpl(`${safeEndpoint}/api/rpc`, {
       method: 'POST',
       redirect: 'error',
@@ -167,34 +249,380 @@ export class ClusterCoordinator {
   }
 }
 
-export function createClusterModule(db: Database): GoodVibesModule {
-  let coordinator: ClusterCoordinator | null = null;
-  const getCoordinator = (): ClusterCoordinator => {
-    if (!coordinator) coordinator = new ClusterCoordinator(db);
-    return coordinator;
+export interface ClusterServiceOptions {
+  readonly nodeId?: string | undefined;
+  readonly label?: string | undefined;
+  readonly version?: string | undefined;
+  readonly secretStore?: ClusterSecretStore | undefined;
+  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  readonly clock?: ClusterClock | undefined;
+  readonly transport?: ClusterTransport | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly graceWindowMs?: number | undefined;
+}
+
+/**
+ * Unified Cluster Service coordinating:
+ * - worker node routing (`ClusterCoordinator`)
+ * - encrypted group runtime (`ClusterGroupRuntime`: AEAD envelopes, Ed25519/X25519 keys,
+ *   13-kind CRDT authority record, fail-closed config replication & snapshots, per-surface elections)
+ * - live loopback/LAN WebSocket mesh transport (`WsMeshTransport`, lazily activated on demand)
+ */
+export class ClusterService {
+  readonly coordinator: ClusterCoordinator;
+  readonly group: ClusterGroupRuntime;
+  private wsMesh: WsMeshTransport | null = null;
+  private disposed = false;
+  private disposePromise: Promise<void> | null = null;
+  private readonly dnsLookupFn: DnsLookupFn | undefined;
+  private readonly clock: ClusterClock | undefined;
+
+  constructor(
+    db: Database,
+    options?: ClusterServiceOptions,
+  ) {
+    this.dnsLookupFn = options?.dnsLookupFn;
+    this.clock = options?.clock;
+    this.coordinator = new ClusterCoordinator(
+      db,
+      options?.clock ? () => options.clock!.now() : undefined,
+      options?.getExtraSecrets,
+      options?.dnsLookupFn,
+    );
+    this.group = new ClusterGroupRuntime({
+      db,
+      nodeId: options?.nodeId,
+      label: options?.label,
+      version: options?.version,
+      secretStore: options?.secretStore,
+      clock: options?.clock,
+      transport: options?.transport,
+      graceWindowMs: options?.graceWindowMs,
+    });
+  }
+
+  private ensureWsMesh(): WsMeshTransport {
+    if (this.disposed) {
+      throw new Error('ClusterService is disposed');
+    }
+    if (!this.wsMesh) {
+      const created = new WsMeshTransport(
+        undefined,
+        this.dnsLookupFn,
+        this.clock ? { nowFn: () => this.clock!.now() } : undefined,
+      );
+      try {
+        this.group.attachTransport(created);
+      } catch (err) {
+        created.dispose();
+        throw err;
+      }
+      this.wsMesh = created;
+    }
+    return this.wsMesh;
+  }
+
+  listenMesh(options?: WsMeshListenOptions): WsMeshListeningInfo {
+    if (this.disposed) {
+      throw new Error('ClusterService is disposed');
+    }
+    const mesh = this.ensureWsMesh();
+    return mesh.listen({
+      host: options?.host,
+      port: options?.port,
+      localNodeId: options?.localNodeId ?? this.group.nodeId,
+    });
+  }
+
+  async connectMeshPeer(peer: WsMeshPeerConfig): Promise<void> {
+    if (this.disposed) {
+      throw new Error('ClusterService is disposed');
+    }
+    const mesh = this.ensureWsMesh();
+    await mesh.connectPeer(peer, { localNodeId: this.group.nodeId });
+    if (this.disposed || this.wsMesh !== mesh) {
+      mesh.disconnectPeer(peer.peerId);
+      throw new Error(
+        this.disposed ? 'ClusterService is disposed' : 'ClusterService mesh was stopped during peer connect',
+      );
+    }
+  }
+
+  disconnectMeshPeer(peerId: string): void {
+    this.wsMesh?.disconnectPeer(peerId);
+  }
+
+  stopMesh(): void {
+    const mesh = this.wsMesh;
+    if (!mesh) return;
+    this.wsMesh = null;
+    try {
+      this.group.detachTransport();
+    } finally {
+      mesh.dispose();
+    }
+  }
+
+  getMeshStatus(): {
+    readonly listening: WsMeshListeningInfo | null;
+    readonly connectedPeers: readonly string[];
+    readonly droppedOversizedFrames: number;
+  } {
+    return {
+      listening: this.wsMesh?.getListeningInfo() ?? null,
+      connectedPeers: this.wsMesh?.connectedPeerIds() ?? [],
+      droppedOversizedFrames: this.wsMesh?.getDroppedOversizedFrames() ?? 0,
+    };
+  }
+
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
+    this.disposed = true;
+    const run = async (): Promise<void> => {
+      try {
+        await this.group.dispose();
+        if (this.wsMesh) {
+          // Yield one I/O turn so queued WebSocket shutdown yield frames flush before force-stopping the server.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      } finally {
+        this.stopMesh();
+      }
+    };
+    this.disposePromise = run();
+    return this.disposePromise;
+  }
+}
+
+export interface ClusterModuleOptions extends ClusterServiceOptions {
+  readonly onServiceReady?: ((service: ClusterService | null) => void) | undefined;
+}
+
+const NodePublicKeysSchema = z.object({
+  identityPublicPem: z
+    .string()
+    .min(1)
+    .refine(isValidEd25519PublicPem, 'Invalid Ed25519 identity public key PEM'),
+  agreementPublicPem: z
+    .string()
+    .min(1)
+    .refine(isValidX25519PublicPem, 'Invalid or low-order X25519 agreement public key PEM'),
+}).strict();
+
+const NodeKeyBundleSchema = NodePublicKeysSchema.extend({
+  identityPrivatePem: z.string().min(1),
+  agreementPrivatePem: z.string().min(1),
+})
+  .strict()
+  .refine(
+    (keys) => isValidEd25519KeyPair(keys.identityPublicPem, keys.identityPrivatePem),
+    'Ed25519 identity private key does not match identityPublicPem',
+  )
+  .refine(
+    (keys) => isValidX25519KeyPair(keys.agreementPublicPem, keys.agreementPrivatePem),
+    'X25519 agreement private key does not match agreementPublicPem',
+  );
+
+const WrappedKeyEnvelopeSchema = z.object({
+  version: z.literal(1),
+  context: z.string().min(1),
+  ephemeralPublicPem: z.string().min(1),
+  ivBase64Url: z.string().min(1),
+  tagBase64Url: z.string().min(1),
+  ciphertextBase64Url: z.string(),
+}).strict();
+
+const AuthorityKindSchema = z.enum(AUTHORITY_KINDS);
+const MutableAuthorityKindSchema = z.enum(MUTABLE_AUTHORITY_KINDS);
+const AuthorityEntryIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .refine((id) => !isPrototypeAuthorityKey(id), 'Invalid authority entry id');
+
+export const CandidateNodeIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((id) => id !== '*', 'Candidate nodeId must not be reserved wildcard "*"')
+  .refine((id) => !id.includes('@'), 'Candidate nodeId must not contain reserved "@" delimiter')
+  .refine(
+    (id) => !isPrototypeAuthorityKey(id) && !isPrototypeAuthorityKey(id.toLowerCase()),
+    'Invalid candidate nodeId',
+  );
+
+const MeshPeerIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .refine((id) => id !== '*', 'Peer ID must not be reserved wildcard "*"')
+  .refine((id) => !id.includes('@'), 'Peer ID must not contain reserved "@" delimiter')
+  .refine(
+    (id) => !isPrototypeAuthorityKey(id) && !isPrototypeAuthorityKey(id.toLowerCase()),
+    'Invalid peer ID',
+  );
+
+const StrictActorIdSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine((id) => id === id.trim() && id.trim().length > 0, 'Identifier must not have leading or trailing whitespace')
+  .refine(
+    (id) => id !== '*' && !id.startsWith('*@') && !id.startsWith('@'),
+    'Identifier must not be reserved wildcard "*" or start with "@"',
+  )
+  .refine(
+    (id) => !isPrototypeAuthorityKey(id) && !isPrototypeAuthorityKey(id.toLowerCase()),
+    'Invalid identifier',
+  );
+
+export const AuthorityEntrySchema = z.object({
+  kind: AuthorityKindSchema,
+  id: z.string().min(1).max(256),
+  revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  origin: StrictActorIdSchema,
+  parentKey: z.string().min(1).optional(),
+  parentKeys: z.array(z.string().min(1)).optional(),
+  state: z.record(z.unknown()),
+  revoked: z.object({
+    revokedBy: StrictActorIdSchema,
+    reason: z.string(),
+    removedUnder: z.string().optional(),
+    at: z.number().finite(),
+  }).strict().optional(),
+})
+  .strict()
+  .refine(isValidAuthorityEntry, 'Invalid authority entry');
+
+export const SignedAuthorityDeltaSchema = z.object({
+  groupId: z.string().min(1),
+  senderNodeId: StrictActorIdSchema,
+  entries: z.array(AuthorityEntrySchema),
+  sealedEntries: z.record(WrappedKeyEnvelopeSchema).optional(),
+  sealedKeyEpochs: z.record(WrappedKeyEnvelopeSchema).optional(),
+  signature: z.string().min(1),
+}).strict();
+
+export const ConfigReplicaEntrySchema = z.object({
+  path: z.string().min(1),
+  revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  origin: StrictActorIdSchema,
+  deleted: z.boolean(),
+  value: z.unknown().optional(),
+  updatedAt: z.number().finite(),
+})
+  .strict()
+  .refine((e) => !e.deleted || e.value === undefined, {
+    message: 'Deleted config replica entry must not include value',
+  })
+  .refine((e) => {
+    try {
+      assertValidConfigReplicaEntry(e.path, e);
+      return true;
+    } catch {
+      return false;
+    }
+  }, 'Invalid config replica entry');
+
+export const ConfigReplicaStateSchema = z.object({
+  entries: z.record(ConfigReplicaEntrySchema),
+}).strict();
+
+export const AdmissionBundleSchema = z.object({
+  groupId: z.string().min(1),
+  groupName: z.string().trim().min(1),
+  joinVerifier: z.string().trim().min(1),
+  joinKeyFingerprint: z.string().trim().min(1),
+  authorityDelta: SignedAuthorityDeltaSchema,
+  senderPublicKeys: NodePublicKeysSchema,
+  configSnapshot: ConfigReplicaStateSchema,
+}).strict();
+
+const CLUSTER_CAPABILITIES = [
+  'cluster.registerNode',
+  'cluster.heartbeat',
+  'cluster.setDraining',
+  'cluster.listNodes',
+  'cluster.routeJob',
+  'cluster.dispatch',
+  'cluster.removeNode',
+  'cluster.status',
+  'cluster.group.create',
+  'cluster.group.admit',
+  'cluster.group.join',
+  'cluster.group.forget',
+  'cluster.group.rotateKeys',
+  'cluster.group.rename',
+  'cluster.group.leave',
+  'cluster.group.members',
+  'cluster.authority.mutate',
+  'cluster.authority.status',
+  'cluster.config.set',
+  'cluster.config.get',
+  'cluster.config.snapshot',
+  'cluster.mesh.listen',
+  'cluster.mesh.connectPeer',
+  'cluster.mesh.disconnectPeer',
+  'cluster.mesh.stop',
+  'cluster.election.status',
+  'cluster.election.wake',
+] as const;
+
+export function createClusterModule(db: Database, options?: ClusterModuleOptions): GoodVibesModule {
+  let service: ClusterService | null = null;
+  let disposed = false;
+  let disposePromise: Promise<void> | null = null;
+  const getService = (): ClusterService => {
+    if (disposed) {
+      throw new Error('Cluster module is disposed');
+    }
+    if (!service) {
+      const created = new ClusterService(db, options);
+      service = created;
+      try {
+        options?.onServiceReady?.(created);
+      } catch (err) {
+        if (service === created) {
+          service = null;
+        }
+        void created.dispose().catch(() => {});
+        throw err;
+      }
+      if (disposed || service !== created) {
+        void created.dispose().catch(() => {});
+        throw new Error('Cluster module is disposed');
+      }
+    }
+    return service;
   };
+
   return defineModule({
     manifest: {
       id: 'mod-cluster',
       name: 'Multi-Node Cluster',
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
-      description: 'Worker node registration, heartbeat liveness, draining, and capability-aware job routing',
-      capabilities: ['cluster.registerNode', 'cluster.heartbeat', 'cluster.setDraining', 'cluster.listNodes', 'cluster.routeJob', 'cluster.removeNode'],
+      description: 'Encrypted multi-node cluster mesh, group key rotation, CRDT authority sync, fail-closed config replication, per-surface elections, and worker job routing',
+      capabilities: CLUSTER_CAPABILITIES,
     },
     setup(ctx) {
-      getCoordinator();
+      getService();
+
+      // Worker routing & job dispatch RPCs
       ctx.registerRpc({
         method: 'cluster.dispatch',
         riskClass: 'network',
         description: 'Route and forward a JSON-RPC job to the best online non-draining cluster node',
         inputSchema: z.object({
-          method: z.string().min(1),
+          method: z.string().trim().min(1),
           params: z.unknown().optional(),
           requiredCapabilities: z.array(z.string()).optional(),
-          bearerToken: z.string().min(1),
-        }),
-        handler: async (p) => getCoordinator().dispatchJob(p),
+          bearerToken: z.string().trim().min(1),
+        }).strict(),
+        handler: async (p) => getService().coordinator.dispatchJob(p),
       });
       ctx.registerRpc({
         method: 'cluster.registerNode',
@@ -206,29 +634,29 @@ export function createClusterModule(db: Database): GoodVibesModule {
           endpoint: z.string().min(1),
           capabilities: z.array(z.string()).optional(),
           loadScore: z.number().min(0).max(100).optional(),
-        }),
-        handler: async (p) => getCoordinator().registerNode(p),
+        }).strict(),
+        handler: async (p) => getService().coordinator.registerNode(p),
       });
       ctx.registerRpc({
         method: 'cluster.heartbeat',
         riskClass: 'write',
         description: 'Record a worker node heartbeat and optional load score',
-        inputSchema: z.object({ id: z.string().min(1), loadScore: z.number().min(0).max(100).optional() }),
-        handler: async (p) => ({ ok: getCoordinator().heartbeat(p.id, p.loadScore) }),
+        inputSchema: z.object({ id: z.string().trim().min(1), loadScore: z.number().min(0).max(100).optional() }).strict(),
+        handler: async (p) => ({ ok: getService().coordinator.heartbeat(p.id, p.loadScore) }),
       });
       ctx.registerRpc({
         method: 'cluster.setDraining',
         riskClass: 'admin',
         description: 'Toggle drain mode on a cluster worker node',
-        inputSchema: z.object({ id: z.string().min(1), draining: z.boolean() }),
-        handler: async (p) => ({ ok: getCoordinator().setDraining(p.id, p.draining) }),
+        inputSchema: z.object({ id: z.string().trim().min(1), draining: z.boolean() }).strict(),
+        handler: async (p) => ({ ok: getService().coordinator.setDraining(p.id, p.draining) }),
       });
       ctx.registerRpc({
         method: 'cluster.listNodes',
         riskClass: 'read',
         description: 'List cluster worker nodes and live online status',
-        inputSchema: z.object({ staleAfterMs: z.number().int().positive().optional() }).optional(),
-        handler: async (p) => ({ nodes: getCoordinator().listNodes(p?.staleAfterMs) }),
+        inputSchema: z.object({ staleAfterMs: z.number().int().positive().optional() }).strict().optional(),
+        handler: async (p) => ({ nodes: getService().coordinator.listNodes(p?.staleAfterMs) }),
       });
       ctx.registerRpc({
         method: 'cluster.routeJob',
@@ -237,16 +665,312 @@ export function createClusterModule(db: Database): GoodVibesModule {
         inputSchema: z.object({
           requiredCapabilities: z.array(z.string()).optional(),
           staleAfterMs: z.number().int().positive().optional(),
-        }).optional(),
-        handler: async (p) => ({ node: getCoordinator().routeJob(p ?? {}) }),
+        }).strict().optional(),
+        handler: async (p) => ({ node: getService().coordinator.routeJob(p ?? {}) }),
       });
       ctx.registerRpc({
         method: 'cluster.removeNode',
         riskClass: 'admin',
         description: 'Remove a cluster worker node',
-        inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ removed: getCoordinator().removeNode(p.id) }),
+        inputSchema: z.object({ id: z.string().trim().min(1) }).strict(),
+        handler: async (p) => ({ removed: getService().coordinator.removeNode(p.id) }),
       });
+
+      // Cluster status & group lifecycle RPCs
+      ctx.registerRpc({
+        method: 'cluster.status',
+        riskClass: 'read',
+        description: 'Return full cluster group, mesh, election, role, telemetry, and worker status',
+        inputSchema: z.object({}).strict().optional(),
+        handler: async () => {
+          const svc = getService();
+          return {
+            group: svc.group.getStatus(),
+            mesh: svc.getMeshStatus(),
+            telemetry: svc.group.getTelemetry(),
+            workerCount: svc.coordinator.listNodes().length,
+          };
+        },
+      });
+      ctx.registerRpc({
+        method: 'cluster.group.create',
+        riskClass: 'admin',
+        description: 'Create an encrypted cluster group with a join key and epoch-1 symmetric key',
+        inputSchema: z.object({
+          name: z.string().trim().min(1).max(64),
+          joinKey: z.string().min(1).optional(),
+        }).strict(),
+        handler: async (p) => getService().group.createGroup({ name: redactLocalText(p.name, options?.getExtraSecrets?.()), joinKey: p.joinKey }),
+      });
+      ctx.registerRpc({
+        method: 'cluster.group.admit',
+        riskClass: 'admin',
+        description: 'Admit a candidate peer into the cluster group using the scrypt-verified join key',
+        inputSchema: z.object({
+          candidateNodeId: CandidateNodeIdSchema,
+          candidateLabel: z.string().trim().min(1).max(64),
+          candidateVersion: z.string().trim().min(1).max(32),
+          candidatePublicKeys: NodePublicKeysSchema,
+          joinKey: z.string().min(1),
+        }).strict(),
+        handler: async (p) =>
+          getService().group.admitMember({
+            ...p,
+            candidateLabel: redactLocalText(p.candidateLabel, options?.getExtraSecrets?.()),
+          }),
+      });
+      ctx.registerRpc({
+        method: 'cluster.group.join',
+        riskClass: 'admin',
+        description: 'Complete joining a cluster group using an admission bundle from an existing peer',
+        inputSchema: z.object({
+          nodeKeys: NodeKeyBundleSchema,
+          bundle: AdmissionBundleSchema,
+        }).strict(),
+        handler: async (p) => getService().group.joinFromAdmissionBundle(p),
+      });
+      ctx.registerRpc({
+        method: 'cluster.group.forget',
+        riskClass: 'admin',
+        description: 'Evict a cluster member, tombstone it in the authority CRDT, and immediately rotate epoch keys',
+        inputSchema: z.object({
+          targetNodeId: z
+            .string()
+            .trim()
+            .min(1)
+            .max(256)
+            .refine((id) => {
+              const atIdx = id.indexOf('@');
+              const logicalPrefix = atIdx >= 0 ? id.slice(0, atIdx) : id;
+              const trimmedPrefix = logicalPrefix.trim();
+              if (
+                trimmedPrefix.length === 0 ||
+                logicalPrefix !== trimmedPrefix ||
+                trimmedPrefix === '*' ||
+                isPrototypeAuthorityKey(trimmedPrefix) ||
+                isPrototypeAuthorityKey(trimmedPrefix.toLowerCase()) ||
+                isPrototypeAuthorityKey(id) ||
+                isPrototypeAuthorityKey(id.toLowerCase())
+              ) {
+                return false;
+              }
+              if (atIdx >= 0) {
+                const suffix = id.slice(atIdx + 1);
+                if (suffix.trim().length === 0 || suffix !== suffix.trim()) return false;
+              }
+              return true;
+            }, 'Invalid targetNodeId'),
+          reason: z.string().trim().max(200).optional(),
+        }).strict(),
+        handler: async (p) =>
+          getService().group.forgetMember(p.targetNodeId, p.reason ? redactLocalText(p.reason, options?.getExtraSecrets?.()) : undefined),
+      });
+      ctx.registerRpc({
+        method: 'cluster.group.rotateKeys',
+        riskClass: 'admin',
+        description: 'Rotate the symmetric cluster group key epoch and optionally the join key',
+        inputSchema: z.object({
+          rotateJoinKey: z.boolean().optional(),
+          newJoinKey: z.string().min(1).optional(),
+          revokePrevious: z.boolean().optional(),
+        }).strict().optional(),
+        handler: async (p) => getService().group.rotateKeys(p),
+      });
+      ctx.registerRpc({
+        method: 'cluster.group.rename',
+        riskClass: 'admin',
+        description: 'Rename the cluster group and replicate the change via the authority CRDT',
+        inputSchema: z.object({ name: z.string().trim().min(1).max(64) }).strict(),
+        handler: async (p) => {
+          getService().group.renameGroup(redactLocalText(p.name, options?.getExtraSecrets?.()));
+          return { ok: true };
+        },
+      });
+      ctx.registerRpc({
+        method: 'cluster.group.leave',
+        riskClass: 'admin',
+        description: 'Leave the current cluster group and clear local key material',
+        inputSchema: z.object({}).strict().optional(),
+        handler: async () => {
+          await getService().group.leaveGroup();
+          return { ok: true };
+        },
+      });
+      ctx.registerRpc({
+        method: 'cluster.group.members',
+        riskClass: 'read',
+        description: 'List active and revoked members in the cluster group roster',
+        inputSchema: z.object({}).strict().optional(),
+        handler: async () => ({ members: getService().group.listMembers() }),
+      });
+
+      // Authority record RPCs
+      ctx.registerRpc({
+        method: 'cluster.authority.mutate',
+        riskClass: 'admin',
+        description: 'Issue or revoke an operational entry in the signed cluster authority CRDT',
+        inputSchema: z.discriminatedUnion('action', [
+          z.object({
+            action: z.literal('issue'),
+            kind: MutableAuthorityKindSchema,
+            id: AuthorityEntryIdSchema,
+            parentKey: z.string().trim().min(1).optional(),
+            state: z.record(z.unknown()),
+          }).strict(),
+          z.object({
+            action: z.literal('revoke'),
+            kind: MutableAuthorityKindSchema,
+            id: AuthorityEntryIdSchema,
+            reason: z.string().trim().min(1).max(200),
+          }).strict(),
+        ]),
+        handler: async (p) => {
+          const doc = getService().group.mutateAuthority(
+            p.action === 'revoke' ? { ...p, reason: redactLocalText(p.reason, options?.getExtraSecrets?.()) } : p,
+          );
+          return { head: getService().group.getAuthorityHead(), entryCount: Object.keys(doc.entries).length };
+        },
+      });
+      ctx.registerRpc({
+        method: 'cluster.authority.status',
+        riskClass: 'read',
+        description: 'Read current cluster authority head, digest, and entries',
+        inputSchema: z.object({}).strict().optional(),
+        handler: async () => ({
+          head: getService().group.getAuthorityHead(),
+          document: getService().group.getAuthorityDocument(),
+        }),
+      });
+
+      // Config replication RPCs
+      ctx.registerRpc({
+        method: 'cluster.config.set',
+        riskClass: 'admin',
+        description: 'Set or delete a policy-allowed replicated cluster config path (fail-closed privacy guard)',
+        inputSchema: z.object({
+          path: z
+            .string()
+            .min(1)
+            .refine((p) => p === p.trim(), 'Config path must not contain leading or trailing whitespace'),
+          value: z.unknown().optional(),
+          deleted: z.boolean().optional(),
+        })
+          .strict()
+          .refine((p) => !p.deleted || p.value === undefined, {
+            message: 'Deleted config replica entry must not include value',
+          }),
+        handler: async (p) => ({ entry: getService().group.setReplicatedConfig(p.path, p.value, p.deleted ?? false) }),
+      });
+      ctx.registerRpc({
+        method: 'cluster.config.get',
+        riskClass: 'read',
+        description: 'Read current replicated cluster configuration state',
+        inputSchema: z.object({}).strict().optional(),
+        handler: async () => getService().group.getConfigReplica(),
+      });
+      ctx.registerRpc({
+        method: 'cluster.config.snapshot',
+        riskClass: 'admin',
+        description: 'Broadcast a chunked SHA-256 verified config snapshot across connected mesh peers',
+        inputSchema: z.object({
+          targetPeer: z.union([z.literal('*'), MeshPeerIdSchema]).optional(),
+          epoch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+        }).strict().optional(),
+        handler: async (p) => ({
+          chunksSent: getService().group.sendConfigSnapshot(p?.targetPeer ?? '*', p?.epoch),
+        }),
+      });
+
+      // WebSocket mesh transport RPCs
+      ctx.registerRpc({
+        method: 'cluster.mesh.listen',
+        riskClass: 'admin',
+        description: 'Start the loopback/LAN WebSocket cluster mesh server',
+        inputSchema: z.object({
+          host: z.string().trim().min(1).optional(),
+          port: z.number().int().min(0).max(65535).optional(),
+        }).strict().optional(),
+        handler: async (p) => getService().listenMesh(p),
+      });
+      ctx.registerRpc({
+        method: 'cluster.mesh.connectPeer',
+        riskClass: 'admin',
+        description: 'Connect the WebSocket mesh to a remote cluster peer (SSRF-validated)',
+        inputSchema: z.object({
+          peerId: MeshPeerIdSchema,
+          url: z.string().trim().min(1),
+        }).strict(),
+        handler: async (p) => {
+          await getService().connectMeshPeer(p);
+          return { connected: true, peers: getService().getMeshStatus().connectedPeers };
+        },
+      });
+      ctx.registerRpc({
+        method: 'cluster.mesh.disconnectPeer',
+        riskClass: 'admin',
+        description: 'Disconnect a WebSocket mesh peer',
+        inputSchema: z.object({ peerId: MeshPeerIdSchema }).strict(),
+        handler: async (p) => {
+          getService().disconnectMeshPeer(p.peerId);
+          return { ok: true };
+        },
+      });
+      ctx.registerRpc({
+        method: 'cluster.mesh.stop',
+        riskClass: 'admin',
+        description: 'Stop the WebSocket mesh server and close all peer connections',
+        inputSchema: z.object({}).strict().optional(),
+        handler: async () => {
+          getService().stopMesh();
+          return { ok: true };
+        },
+      });
+
+      // Election & role status RPCs
+      ctx.registerRpc({
+        method: 'cluster.election.status',
+        riskClass: 'read',
+        description: 'Inspect per-surface elections, fencing tokens, leases, and singleton cluster roles',
+        inputSchema: z.object({}).strict().optional(),
+        handler: async () => {
+          const status = getService().group.getStatus();
+          return {
+            elections: status.elections,
+            roles: status.roles,
+          };
+        },
+      });
+      ctx.registerRpc({
+        method: 'cluster.election.wake',
+        riskClass: 'admin',
+        description: 'Notify the election engine of a host wake-from-suspend gap',
+        inputSchema: z.object({ gapMs: z.number().nonnegative() }).strict(),
+        handler: async (p) => {
+          getService().group.onWakeFromSuspend(p.gapMs);
+          return { ok: true };
+        },
+      });
+    },
+    dispose() {
+      if (disposePromise) return disposePromise;
+      disposed = true;
+      const current = service;
+      service = null;
+      disposePromise = (async () => {
+        let readyError: unknown = null;
+        let hasReadyError = false;
+        try {
+          options?.onServiceReady?.(null);
+        } catch (err) {
+          readyError = err;
+          hasReadyError = true;
+        }
+        await current?.dispose();
+        if (hasReadyError) {
+          throw readyError;
+        }
+      })();
+      return disposePromise;
     },
   });
 }

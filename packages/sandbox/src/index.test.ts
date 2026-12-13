@@ -336,6 +336,11 @@ describe('@goodvibes/sandbox', () => {
               child.exited,
               new Response(child.stderr!).text(),
             ]);
+            // Linux do_exit() runs exit_files() (closing stderr) before exit_notify() updates /proc/<pid>/stat
+            const exitDeadline = performance.now() + 1000;
+            while (isLiveNonZombie(grandchildPid) && performance.now() < exitDeadline) {
+              await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+            }
             expect(isLiveNonZombie(grandchildPid)).toBe(false);
           } finally {
             try { keepStdinOpen?.end?.(); } catch { /* ignore */ }

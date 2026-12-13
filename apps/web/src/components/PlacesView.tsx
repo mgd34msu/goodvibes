@@ -586,9 +586,9 @@ export function PlacesView(props: {
                     if (!client) return;
                     try {
                       const res = powerStatus?.active
-                        ? await client.call<{ active: boolean; backend: string }>('power.release', {})
-                        : await client.call<{ active: boolean; backend: string }>('power.acquire', { reason: 'GoodVibes WebUI keep-awake' });
-                      setPowerStatus(res);
+                        ? await client.call<{ released: number; status: { active: boolean; backend: string; reason?: string } }>('power.keepAwake.release', { all: true })
+                        : await client.call<{ status: { active: boolean; backend: string; reason?: string } }>('power.keepAwake.acquire', { reason: 'GoodVibes WebUI keep-awake', source: 'webui' });
+                      setPowerStatus(res.status);
                     } catch (err) {
                       onNotify(errMsg(err), 'error');
                     }

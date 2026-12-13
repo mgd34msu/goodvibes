@@ -1,0 +1,1208 @@
+import { createHash } from 'node:crypto';
+import type { ClusterClock, ClusterTimerHandle } from './clock.ts';
+
+/**
+ * Per-Surface Spread Election, Opaque Surface IDs & Singleton Cluster Roles lifted from
+ * v3 `platform/cluster/{surface-id,ranking,election,election-node,roles}.ts`.
+ *
+ * INVARIANTS:
+ * - Raw discriminators (Telegram bot tokens/IDs, ntfy topics, inbox accounts) NEVER cross the wire:
+ *   only opaque 32-hex-char SHA-256 digests (`surfaceIdFor`) are transmitted.
+ * - `compareSpreadRank`: (1) newest semver (prerelease < release), (2) fewest holdings,
+ *   (3) deterministic FNV-1a avalanche hash of `(nodeId, surfaceId)`, (4) lexicographic `nodeId`.
+ * - `compareStableRank`: drops holdings so split-brain dual-master reconciliation ALWAYS agrees on both sides.
+ * - Preemption occurs ONLY on strictly newer build version; anti-oscillation yield ONLY when
+ *   `localHoldings - peerHoldings >= 2`.
+ * - Sleep/suspend wake (`onWakeFromSuspend`) drops stale peer liveness and triggers clean re-announcement.
+ */
+
+const SURFACE_ID_DOMAIN = 'goodvibes-cluster-surface-v1';
+const SURFACE_ID_HEX_LENGTH = 32;
+const SURFACE_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+export type ClusterSurfaceKind = 'telegram' | 'ntfy' | 'inbox' | 'slack' | 'discord' | 'custom';
+
+export interface ClusterSurfaceKey {
+  readonly kind: ClusterSurfaceKind;
+  readonly discriminator: string;
+}
+
+export function canonicalSurfaceKey(key: ClusterSurfaceKey): string {
+  return `${key.kind.trim().toLowerCase()}:${key.discriminator.trim()}`;
+}
+
+export function surfaceIdFor(key: ClusterSurfaceKey): string {
+  return createHash('sha256')
+    .update(SURFACE_ID_DOMAIN)
+    .update('\u0000')
+    .update(canonicalSurfaceKey(key))
+    .digest('hex')
+    .slice(0, SURFACE_ID_HEX_LENGTH);
+}
+
+export function isSurfaceId(value: unknown): value is string {
+  return typeof value === 'string' && SURFACE_ID_PATTERN.test(value);
+}
+
+export function surfaceLabel(key: ClusterSurfaceKey): string {
+  return `${key.kind}:${surfaceIdFor(key).slice(0, 8)}`;
+}
+
+/** Extract only the public numeric bot ID prefix before `:`; the bot secret is never read or hashed. */
+export function telegramBotIdFromToken(token: string): string {
+  const trimmed = token.trim();
+  const sep = trimmed.indexOf(':');
+  return sep === -1 ? trimmed : trimmed.slice(0, sep);
+}
+
+export function telegramSurface(botIdOrToken: string): ClusterSurfaceKey {
+  return { kind: 'telegram', discriminator: telegramBotIdFromToken(botIdOrToken) };
+}
+
+export function ntfySurface(baseUrl: string, topic: string): ClusterSurfaceKey {
+  let end = baseUrl.trim().length;
+  const trimmed = baseUrl.trim();
+  while (end > 0 && trimmed.charCodeAt(end - 1) === 47) end -= 1;
+  return { kind: 'ntfy', discriminator: `${trimmed.slice(0, end).toLowerCase()}/${topic.trim()}` };
+}
+
+export function inboxSurface(providerId: string): ClusterSurfaceKey {
+  return { kind: 'inbox', discriminator: providerId.trim() };
+}
+
+export function providerSurface(kind: ClusterSurfaceKind, discriminator: string): ClusterSurfaceKey {
+  return { kind, discriminator: discriminator.trim() };
+}
+
+/** Deterministic non-cryptographic per-surface spread tiebreak (FNV-1a + 32-bit avalanche). */
+export function stableSurfaceHash(nodeId: string, surfaceId: string): string {
+  const value = JSON.stringify([nodeId, surfaceId]);
+  let rank = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    rank = Math.imul(rank ^ value.charCodeAt(i), 0x01000193);
+  }
+  rank ^= rank >>> 16;
+  rank = Math.imul(rank, 0x85ebca6b);
+  rank ^= rank >>> 13;
+  rank = Math.imul(rank, 0xc2b2ae35);
+  rank ^= rank >>> 16;
+  return (rank >>> 0).toString(16).padStart(8, '0');
+}
+
+interface ParsedVersion {
+  readonly nums: readonly number[];
+  readonly prerelease: readonly string[];
+}
+
+function parseVersion(raw: string): ParsedVersion {
+  if (typeof raw !== 'string') return { nums: [0, 0, 0], prerelease: [] };
+  const cleaned = raw.trim().replace(/^v/i, '').split('+')[0] ?? '0.0.0';
+  const dashIdx = cleaned.indexOf('-');
+  const core = dashIdx === -1 ? cleaned : cleaned.slice(0, dashIdx);
+  const pre = dashIdx === -1 ? undefined : cleaned.slice(dashIdx + 1);
+  const nums = core.split('.').map((part) => {
+    const n = Number.parseInt(part, 10);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  });
+  const prerelease = pre ? pre.split('.') : [];
+  return { nums, prerelease };
+}
+
+/** > 0 when `a` is newer than `b`, < 0 when older, 0 when equal (prerelease < release). */
+export function compareVersions(a: string, b: string): number {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  const len = Math.max(pa.nums.length, pb.nums.length);
+  for (let i = 0; i < len; i += 1) {
+    const na = pa.nums[i] ?? 0;
+    const nb = pb.nums[i] ?? 0;
+    if (na !== nb) return na > nb ? 1 : -1;
+  }
+  const aPre = pa.prerelease;
+  const bPre = pb.prerelease;
+  if (aPre.length === 0 && bPre.length === 0) return 0;
+  if (aPre.length === 0) return 1; // release > prerelease
+  if (bPre.length === 0) return -1;
+  const pLen = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < pLen; i += 1) {
+    const sa = aPre[i];
+    const sb = bPre[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    const na = /^\d+$/.test(sa) ? Number.parseInt(sa, 10) : null;
+    const nb = /^\d+$/.test(sb) ? Number.parseInt(sb, 10) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else if (sa !== sb) {
+      return sa > sb ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
+export interface ClusterRankable {
+  readonly nodeId: string;
+  readonly version: string;
+}
+
+export interface ClusterSpreadRankable extends ClusterRankable {
+  readonly holdings: number;
+}
+
+function compareHashThenId(a: ClusterRankable, b: ClusterRankable, surfaceId: string): number {
+  if (a.nodeId === b.nodeId) return 0;
+  const ha = stableSurfaceHash(a.nodeId, surfaceId);
+  const hb = stableSurfaceHash(b.nodeId, surfaceId);
+  if (ha !== hb) return ha < hb ? -1 : 1;
+  return a.nodeId < b.nodeId ? -1 : 1;
+}
+
+/** Stable split-brain ordering (< 0 means `a` wins): newest version -> stable hash -> nodeId. */
+export function compareStableRank(a: ClusterRankable, b: ClusterRankable, surfaceId: string): number {
+  const byVersion = compareVersions(a.version, b.version);
+  if (byVersion !== 0) return byVersion > 0 ? -1 : 1;
+  return compareHashThenId(a, b, surfaceId);
+}
+
+/** Spread election ordering (< 0 means `a` wins): newest version -> fewest holdings -> stable hash -> nodeId. */
+export function compareSpreadRank(
+  a: ClusterSpreadRankable,
+  b: ClusterSpreadRankable,
+  surfaceId: string,
+): number {
+  const byVersion = compareVersions(a.version, b.version);
+  if (byVersion !== 0) return byVersion > 0 ? -1 : 1;
+  if (a.holdings !== b.holdings) return a.holdings < b.holdings ? -1 : 1;
+  return compareHashThenId(a, b, surfaceId);
+}
+
+export interface NodeRankingMetrics extends ClusterSpreadRankable {
+  readonly healthy: boolean;
+  readonly loadScore: number; // 0 (idle) .. 100 (saturated)
+  readonly uptimeMs: number;
+  readonly capabilities?: readonly string[] | undefined;
+}
+
+/**
+ * Compute a deterministic composite rank score (higher is better) combining:
+ * - health (unhealthy nodes receive 0)
+ * - low load (0..100 -> 100..0 weight)
+ * - capability richness (bounded bonus)
+ * - uptime stability (logarithmic bonus)
+ */
+export function computeNodeRankScore(metrics: NodeRankingMetrics): number {
+  if (!metrics.healthy) return 0;
+  const clampedLoad = Number.isFinite(metrics.loadScore) ? Math.max(0, Math.min(100, metrics.loadScore)) : 100;
+  const loadComponent = (100 - clampedLoad) * 10; // 0..1000
+  const capComponent = Math.min(10, metrics.capabilities?.length ?? 0) * 15; // 0..150
+  const uptimeSeconds = Math.max(0, Number.isFinite(metrics.uptimeMs) ? metrics.uptimeMs / 1000 : 0);
+  const uptimeComponent = Math.min(100, Math.floor(Math.log2(1 + uptimeSeconds) * 5)); // 0..100
+  const safeHoldings = Number.isFinite(metrics.holdings)
+    ? Math.max(0, metrics.holdings)
+    : metrics.holdings === Number.POSITIVE_INFINITY
+      ? 1000
+      : 0;
+  const holdingsPenalty = safeHoldings * 50;
+  return Math.max(1, Math.round(loadComponent + capComponent + uptimeComponent - holdingsPenalty));
+}
+
+/**
+ * Deterministic multi-node ranking comparator (`< 0` means `a` ranks higher / wins):
+ * 1. Healthy beats unhealthy.
+ * 2. Strictly newer build version wins.
+ * 3. Higher composite health/load/capability/uptime score wins.
+ * 4. Fewest holdings wins.
+ * 5. Deterministic surface hash + lexicographic `nodeId` tie-breaker.
+ */
+export function compareNodeRank(
+  a: NodeRankingMetrics,
+  b: NodeRankingMetrics,
+  surfaceId = 'cluster-leader',
+): number {
+  if (a.healthy !== b.healthy) return a.healthy ? -1 : 1;
+  const byVersion = compareVersions(a.version, b.version);
+  if (byVersion !== 0) return byVersion > 0 ? -1 : 1;
+  const scoreA = computeNodeRankScore(a);
+  const scoreB = computeNodeRankScore(b);
+  if (scoreA !== scoreB) return scoreA > scoreB ? -1 : 1;
+  if (a.holdings !== b.holdings) return a.holdings < b.holdings ? -1 : 1;
+  return compareHashThenId(a, b, surfaceId);
+}
+
+export interface ClusterHoldingsOptions {
+  readonly holderTtlMs: number;
+  readonly candidateTtlMs: number;
+}
+
+export interface ClusterHoldingRecord {
+  readonly surfaceId: string;
+  readonly nodeId: string;
+}
+
+interface HoldingEntry {
+  readonly nodeId: string;
+  seenMono: number;
+}
+
+/**
+ * Per-surface holdings & candidate ledger lifted from v3 `platform/cluster/holdings.ts`.
+ * Tracks active holders and capable candidates with independent monotonic TTLs.
+ */
+export class ClusterHoldingsLedger {
+  private readonly holders = new Map<string, HoldingEntry>();
+  private readonly candidates = new Map<string, Map<string, HoldingEntry>>();
+
+  constructor(private readonly options: ClusterHoldingsOptions) {}
+
+  noteHolder(surfaceId: string, nodeId: string, mono: number): void {
+    this.holders.set(surfaceId, { nodeId, seenMono: mono });
+    this.noteCandidate(surfaceId, nodeId, mono);
+  }
+
+  noteReleased(surfaceId: string, nodeId: string): void {
+    if (this.holders.get(surfaceId)?.nodeId === nodeId) {
+      this.holders.delete(surfaceId);
+    }
+  }
+
+  noteCandidate(surfaceId: string, nodeId: string, mono: number): void {
+    let perSurface = this.candidates.get(surfaceId);
+    if (!perSurface) {
+      perSurface = new Map<string, HoldingEntry>();
+      this.candidates.set(surfaceId, perSurface);
+    }
+    const existing = perSurface.get(nodeId);
+    if (existing) existing.seenMono = mono;
+    else perSurface.set(nodeId, { nodeId, seenMono: mono });
+  }
+
+  holderOf(surfaceId: string, mono: number): string | null {
+    const entry = this.holders.get(surfaceId);
+    if (!entry) return null;
+    if (mono - entry.seenMono > this.options.holderTtlMs) {
+      this.holders.delete(surfaceId);
+      return null;
+    }
+    return entry.nodeId;
+  }
+
+  holdingsOf(nodeId: string, mono: number): number {
+    return this.surfacesHeldBy(nodeId, mono).length;
+  }
+
+  surfacesHeldBy(nodeId: string, mono: number): string[] {
+    const held: string[] = [];
+    for (const [surfaceId, entry] of [...this.holders]) {
+      if (mono - entry.seenMono > this.options.holderTtlMs) {
+        this.holders.delete(surfaceId);
+        continue;
+      }
+      if (entry.nodeId === nodeId) held.push(surfaceId);
+    }
+    return held.sort();
+  }
+
+  candidatesFor(surfaceId: string, mono: number, exceptNodeId?: string, withinMs?: number): string[] {
+    const perSurface = this.candidates.get(surfaceId);
+    if (!perSurface) return [];
+    const freshness = Math.min(withinMs ?? this.options.candidateTtlMs, this.options.candidateTtlMs);
+    const alive: string[] = [];
+    for (const [nodeId, entry] of [...perSurface]) {
+      if (mono - entry.seenMono > this.options.candidateTtlMs) {
+        perSurface.delete(nodeId);
+        continue;
+      }
+      if (mono - entry.seenMono > freshness) continue;
+      if (nodeId !== exceptNodeId) alive.push(nodeId);
+    }
+    if (perSurface.size === 0) this.candidates.delete(surfaceId);
+    return alive.sort();
+  }
+
+  forgetAll(): void {
+    this.holders.clear();
+    this.candidates.clear();
+  }
+
+  snapshot(mono: number): ClusterHoldingRecord[] {
+    const records: ClusterHoldingRecord[] = [];
+    for (const [surfaceId, entry] of [...this.holders]) {
+      if (mono - entry.seenMono > this.options.holderTtlMs) {
+        this.holders.delete(surfaceId);
+        continue;
+      }
+      records.push({ surfaceId, nodeId: entry.nodeId });
+    }
+    return records.sort((a, b) => (a.surfaceId < b.surfaceId ? -1 : 1));
+  }
+}
+
+export type ElectionState = 'standby' | 'contesting' | 'holding' | 'resigning' | 'fenced';
+export type ElectionYieldReason = 'preempted' | 'rebalance' | 'shutdown' | 'split-brain' | 'suspend';
+
+export type ElectionMessage =
+  | {
+      readonly type: 'announce';
+      readonly nodeId: string;
+      readonly version: string;
+      readonly surfaceId: string;
+      readonly holdings: number;
+      readonly state: ElectionState;
+      readonly fencingToken?: number | undefined;
+    }
+  | {
+      readonly type: 'yield';
+      readonly nodeId: string;
+      readonly version: string;
+      readonly surfaceId: string;
+      readonly reason: ElectionYieldReason;
+      readonly fencingToken?: number | undefined;
+    };
+
+const ELECTION_STATES: ReadonlySet<string> = new Set([
+  'holding',
+  'contesting',
+  'standby',
+  'resigning',
+  'fenced',
+]);
+const ELECTION_YIELD_REASONS: ReadonlySet<string> = new Set([
+  'preempted',
+  'rebalance',
+  'shutdown',
+  'split-brain',
+  'suspend',
+]);
+
+const ALLOWED_ANNOUNCE_ELECTION_KEYS: ReadonlySet<string> = new Set([
+  'type',
+  'nodeId',
+  'version',
+  'surfaceId',
+  'holdings',
+  'state',
+  'fencingToken',
+]);
+const ALLOWED_YIELD_ELECTION_KEYS: ReadonlySet<string> = new Set([
+  'type',
+  'nodeId',
+  'version',
+  'surfaceId',
+  'reason',
+  'fencingToken',
+]);
+
+const ELECTION_PROTOTYPE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Strict runtime validator for inbound `ElectionMessage` wire payloads. */
+export function isValidElectionMessage(value: unknown): value is ElectionMessage {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const m = value as Record<string, unknown>;
+  if (typeof m.nodeId !== 'string') return false;
+  const trimmedNodeId = m.nodeId.trim();
+  if (
+    trimmedNodeId.length === 0 ||
+    trimmedNodeId.length > 256 ||
+    m.nodeId !== trimmedNodeId ||
+    trimmedNodeId === '*' ||
+    trimmedNodeId.startsWith('*@') ||
+    trimmedNodeId.startsWith('@') ||
+    ELECTION_PROTOTYPE_KEYS.has(trimmedNodeId) ||
+    ELECTION_PROTOTYPE_KEYS.has(trimmedNodeId.toLowerCase())
+  ) {
+    return false;
+  }
+  if (typeof m.version !== 'string') return false;
+  const trimmedVersion = m.version.trim();
+  if (trimmedVersion.length === 0 || trimmedVersion.length > 64 || m.version !== trimmedVersion) {
+    return false;
+  }
+  if (!isSurfaceId(m.surfaceId)) return false;
+  if (
+    m.fencingToken !== undefined &&
+    (typeof m.fencingToken !== 'number' || !Number.isSafeInteger(m.fencingToken) || m.fencingToken < 0)
+  ) {
+    return false;
+  }
+  if (m.type === 'announce') {
+    for (const key of Object.getOwnPropertyNames(m)) {
+      if (!ALLOWED_ANNOUNCE_ELECTION_KEYS.has(key)) return false;
+    }
+    if (typeof m.holdings !== 'number' || !Number.isSafeInteger(m.holdings) || m.holdings < 0) {
+      return false;
+    }
+    if (typeof m.state !== 'string' || !ELECTION_STATES.has(m.state)) {
+      return false;
+    }
+    return true;
+  }
+  if (m.type === 'yield') {
+    for (const key of Object.getOwnPropertyNames(m)) {
+      if (!ALLOWED_YIELD_ELECTION_KEYS.has(key)) return false;
+    }
+    if (typeof m.reason !== 'string' || !ELECTION_YIELD_REASONS.has(m.reason)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export interface ClusterConsumerGate {
+  readonly id: string;
+  readonly surface: ClusterSurfaceKey;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+export interface ElectionTiming {
+  readonly heartbeatIntervalMs: number;
+  readonly peerTimeoutMs: number;
+  readonly contestWindowMs: number;
+  readonly yieldRebalanceGap: number;
+  readonly yieldCooldownMs: number;
+}
+
+export const DEFAULT_ELECTION_TIMING: ElectionTiming = {
+  heartbeatIntervalMs: 5_000,
+  peerTimeoutMs: 15_000,
+  contestWindowMs: 3_000,
+  yieldRebalanceGap: 2,
+  yieldCooldownMs: 8_000,
+};
+
+interface PeerSurfaceObservation {
+  readonly nodeId: string;
+  readonly version: string;
+  readonly holdings: number;
+  readonly state: ElectionState;
+  readonly fencingToken: number;
+  readonly lastSeenMono: number;
+}
+
+interface SurfaceTracker {
+  readonly gate: ClusterConsumerGate;
+  readonly surfaceId: string;
+  state: ElectionState;
+  starting: boolean;
+  transitionEpoch: number;
+  contestStartedMono: number | null;
+  holderNodeId: string | null;
+  fencingToken: number;
+  highestSeenFencingToken: number;
+  highestRemoteFencingToken: number;
+  leaseExpiresAtMono: number | null;
+  drainFailure: string | null;
+  readonly peers: Map<string, PeerSurfaceObservation>;
+  transitionChain: Promise<void>;
+}
+
+export interface ElectionNodeOptions {
+  readonly nodeId: string;
+  readonly version: string;
+  readonly clock: ClusterClock;
+  readonly send: (msg: ElectionMessage) => void;
+  readonly timing?: Partial<ElectionTiming> | undefined;
+}
+
+export interface SurfaceElectionSnapshot {
+  readonly gateId: string;
+  readonly surfaceId: string;
+  readonly state: ElectionState;
+  readonly holderNodeId: string | null;
+  readonly fencingToken: number;
+  readonly leaseExpiresAtMono: number | null;
+  readonly peerCount: number;
+  readonly drainFailure?: string | undefined;
+}
+
+/**
+ * Per-surface spread election engine with serialized async gate transitions,
+ * strict version preemption, anti-oscillation rebalance yielding (`gap >= 2`),
+ * stable split-brain reconciliation, monotonic fencing tokens, holdings ledger,
+ * and suspend-wake recovery.
+ */
+export class ElectionNode {
+  private readonly timing: ElectionTiming;
+  private readonly surfaces = new Map<string, SurfaceTracker>();
+  private readonly holdingsLedger: ClusterHoldingsLedger;
+  private heartbeatTimer: ClusterTimerHandle | null = null;
+  private lastTickWallMs: number | null = null;
+  private lastTickMonoMs: number | null = null;
+  /** Monotonic reading of this node's last voluntary rebalance yield; damps multi-surface cascades. */
+  private lastYieldMono: number | null = null;
+  private started = false;
+  private disposed = false;
+  private stopPromise: Promise<void> | null = null;
+
+  constructor(private readonly opts: ElectionNodeOptions) {
+    const baseTiming = { ...DEFAULT_ELECTION_TIMING, ...opts.timing };
+    this.timing = {
+      ...baseTiming,
+      yieldCooldownMs:
+        opts.timing?.yieldCooldownMs !== undefined
+          ? Math.max(0, opts.timing.yieldCooldownMs)
+          : baseTiming.contestWindowMs + baseTiming.heartbeatIntervalMs,
+    };
+    this.holdingsLedger = new ClusterHoldingsLedger({
+      holderTtlMs: this.timing.peerTimeoutMs,
+      candidateTtlMs: this.timing.peerTimeoutMs * 2,
+    });
+  }
+
+  /**
+   * Node-wide voluntary rebalance yield slot (lifted from v3 `ClusterElection.tryReserveYield`):
+   * permits at most ONE rebalance yield per `yieldCooldownMs` across all surfaces so an
+   * overloaded node converges step-by-step instead of simultaneously dropping multiple roles.
+   */
+  private tryReserveYield(nowMono: number): boolean {
+    if (this.lastYieldMono !== null && nowMono - this.lastYieldMono < this.timing.yieldCooldownMs) {
+      return false;
+    }
+    this.lastYieldMono = nowMono;
+    return true;
+  }
+
+  getHoldingsLedger(): ClusterHoldingsLedger {
+    return this.holdingsLedger;
+  }
+
+  registerGate(gate: ClusterConsumerGate): string {
+    const surfaceId = surfaceIdFor(gate.surface);
+    if (this.surfaces.has(surfaceId)) {
+      throw new Error(`Duplicate cluster gate registered for surface "${surfaceLabel(gate.surface)}"`);
+    }
+    this.surfaces.set(surfaceId, {
+      gate,
+      surfaceId,
+      state: 'standby',
+      starting: false,
+      transitionEpoch: 0,
+      contestStartedMono: null,
+      holderNodeId: null,
+      fencingToken: 0,
+      highestSeenFencingToken: 0,
+      highestRemoteFencingToken: 0,
+      leaseExpiresAtMono: null,
+      drainFailure: null,
+      peers: new Map(),
+      transitionChain: Promise.resolve(),
+    });
+    if (this.started && !this.disposed) {
+      this.tickSurface(this.surfaces.get(surfaceId)!);
+    }
+    return surfaceId;
+  }
+
+  start(): void {
+    if (this.started || this.disposed) return;
+    this.started = true;
+    this.lastTickWallMs = this.opts.clock.now();
+    this.lastTickMonoMs = this.opts.clock.monotonicNow();
+    this.heartbeatTimer = this.opts.clock.setInterval(() => this.tickAll(), this.timing.heartbeatIntervalMs);
+    this.tickAll();
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.disposed = true;
+    this.started = false;
+    this.heartbeatTimer?.cancel();
+    this.heartbeatTimer = null;
+    const stops: Promise<void>[] = [];
+    for (const tracker of this.surfaces.values()) {
+      if (tracker.state === 'fenced' || tracker.state === 'resigning') {
+        stops.push(tracker.transitionChain);
+      } else if (tracker.state === 'holding') {
+        stops.push(this.enqueueResign(tracker, 'shutdown'));
+      } else if (tracker.starting) {
+        stops.push(this.enqueueTransition(tracker, 'standby'));
+      } else {
+        tracker.state = 'standby';
+        tracker.contestStartedMono = null;
+        stops.push(tracker.transitionChain);
+      }
+    }
+    this.stopPromise = Promise.all(stops).then(() => undefined);
+    return this.stopPromise;
+  }
+
+  localHoldingsCount(): number {
+    let count = 0;
+    for (const tracker of this.surfaces.values()) {
+      if (tracker.state === 'holding') count += 1;
+    }
+    return count;
+  }
+
+  holdsSurface(surfaceId: string): boolean {
+    return this.surfaces.get(surfaceId)?.state === 'holding';
+  }
+
+  holderOf(surfaceId: string): string | null {
+    const tracker = this.surfaces.get(surfaceId);
+    if (!tracker) return null;
+    if (tracker.state === 'holding') return this.opts.nodeId;
+    return tracker.holderNodeId;
+  }
+
+  fencingTokenOf(surfaceId: string): number {
+    return this.surfaces.get(surfaceId)?.fencingToken ?? 0;
+  }
+
+  /**
+   * Validate a split-brain fencing token for a surface: returns `true` ONLY if `token` is positive
+   * and at least the highest monotonic token observed for that surface.
+   */
+  validateFencingToken(surfaceId: string, token: number): boolean {
+    if (!Number.isSafeInteger(token) || token < 1) return false;
+    const tracker = this.surfaces.get(surfaceId);
+    if (!tracker) return false;
+    return token >= tracker.highestSeenFencingToken;
+  }
+
+  snapshot(): SurfaceElectionSnapshot[] {
+    return [...this.surfaces.values()].map((t) => ({
+      gateId: t.gate.id,
+      surfaceId: t.surfaceId,
+      state: t.state,
+      holderNodeId: t.state === 'holding' ? this.opts.nodeId : t.holderNodeId,
+      fencingToken: t.state === 'holding' ? t.fencingToken : t.highestSeenFencingToken,
+      leaseExpiresAtMono: t.leaseExpiresAtMono,
+      peerCount: t.peers.size,
+      ...(t.drainFailure !== null ? { drainFailure: t.drainFailure } : {}),
+    }));
+  }
+
+  /** Wait until all queued async gate start/stop transitions settle. */
+  async waitUntilSettled(): Promise<void> {
+    await Promise.all([...this.surfaces.values()].map((t) => t.transitionChain));
+  }
+
+  /**
+   * Handle host wake from suspend: if the wall/sleep gap exceeded `peerTimeoutMs`,
+   * stop any frozen held consumers and yield to `standby` BEFORE re-contesting on subsequent ticks.
+   */
+  onWakeFromSuspend(gapMs: number): void {
+    if (!this.started || this.disposed) return;
+    this.lastTickWallMs = this.opts.clock.now();
+    this.lastTickMonoMs = this.opts.clock.monotonicNow();
+    if (gapMs >= this.timing.peerTimeoutMs) {
+      this.holdingsLedger.forgetAll();
+      this.lastYieldMono = null;
+      for (const tracker of this.surfaces.values()) {
+        tracker.peers.clear();
+        tracker.holderNodeId = null;
+        tracker.leaseExpiresAtMono = null;
+        tracker.contestStartedMono = null;
+        if (tracker.state === 'fenced' || tracker.state === 'resigning') {
+          continue;
+        }
+        if (tracker.state === 'holding') {
+          void this.enqueueResign(tracker, 'suspend').catch(() => {});
+        } else if (tracker.starting) {
+          void this.enqueueTransition(tracker, 'standby').catch(() => {});
+        } else {
+          tracker.state = 'standby';
+        }
+      }
+      return;
+    }
+    this.tickAll();
+  }
+
+  handleMessage(msg: ElectionMessage): void {
+    if (!this.started || this.disposed) return;
+    if (!isValidElectionMessage(msg)) return;
+    if (msg.nodeId === this.opts.nodeId) return;
+    const tracker = this.surfaces.get(msg.surfaceId);
+    if (!tracker) return;
+    const nowMono = this.opts.clock.monotonicNow();
+    const peerToken = typeof msg.fencingToken === 'number' && Number.isSafeInteger(msg.fencingToken) && msg.fencingToken >= 0
+      ? msg.fencingToken
+      : 0;
+    if (peerToken > tracker.highestSeenFencingToken) {
+      tracker.highestSeenFencingToken = peerToken;
+    }
+    if (peerToken > tracker.highestRemoteFencingToken) {
+      tracker.highestRemoteFencingToken = peerToken;
+    }
+
+    if (msg.type === 'yield') {
+      tracker.peers.delete(msg.nodeId);
+      this.holdingsLedger.noteReleased(msg.surfaceId, msg.nodeId);
+      if (tracker.holderNodeId === msg.nodeId) {
+        tracker.holderNodeId = null;
+        tracker.leaseExpiresAtMono = null;
+      }
+      this.evaluateSurface(tracker, nowMono);
+      return;
+    }
+
+    tracker.peers.set(msg.nodeId, {
+      nodeId: msg.nodeId,
+      version: msg.version,
+      holdings: msg.holdings,
+      state: msg.state,
+      fencingToken: peerToken,
+      lastSeenMono: nowMono,
+    });
+    if (msg.state === 'holding') {
+      this.holdingsLedger.noteHolder(msg.surfaceId, msg.nodeId, nowMono);
+    } else if (msg.state === 'standby' || msg.state === 'contesting') {
+      this.holdingsLedger.noteCandidate(msg.surfaceId, msg.nodeId, nowMono);
+    } else if (msg.state === 'fenced') {
+      this.holdingsLedger.noteReleased(msg.surfaceId, msg.nodeId);
+    }
+    this.evaluateSurface(tracker, nowMono);
+  }
+
+  private safeSend(msg: ElectionMessage): void {
+    try {
+      this.opts.send(msg);
+    } catch {
+      // isolate transport errors so election state transitions and sibling surfaces keep progressing
+    }
+  }
+
+  private tickAll(): void {
+    if (!this.started || this.disposed) return;
+    const nowWall = this.opts.clock.now();
+    const nowMono = this.opts.clock.monotonicNow();
+    if (this.lastTickWallMs !== null && this.lastTickMonoMs !== null) {
+      const wallDelta = nowWall - this.lastTickWallMs;
+      const monoDelta = nowMono - this.lastTickMonoMs;
+      const suspendGapMs = wallDelta - monoDelta;
+      if (suspendGapMs >= this.timing.peerTimeoutMs) {
+        this.onWakeFromSuspend(suspendGapMs);
+        return;
+      }
+    }
+    this.lastTickWallMs = nowWall;
+    this.lastTickMonoMs = nowMono;
+    for (const tracker of this.surfaces.values()) {
+      if (!this.started || this.disposed) return;
+      this.tickSurface(tracker, nowMono);
+    }
+  }
+
+  private tickSurface(tracker: SurfaceTracker, nowMono = this.opts.clock.monotonicNow()): void {
+    if (!this.started || this.disposed) return;
+    // Expire dead peers
+    for (const [peerId, peer] of tracker.peers.entries()) {
+      if (nowMono - peer.lastSeenMono > this.timing.peerTimeoutMs) {
+        tracker.peers.delete(peerId);
+        this.holdingsLedger.noteReleased(tracker.surfaceId, peerId);
+        if (tracker.holderNodeId === peerId) {
+          tracker.holderNodeId = null;
+          tracker.leaseExpiresAtMono = null;
+        }
+      }
+    }
+    if (this.isFenced(tracker)) {
+      return;
+    }
+    this.evaluateSurface(tracker, nowMono);
+    if (!this.started || this.disposed || this.isFenced(tracker)) {
+      return;
+    }
+    if (tracker.state === 'holding') {
+      tracker.leaseExpiresAtMono = nowMono + this.timing.peerTimeoutMs;
+      this.holdingsLedger.noteHolder(tracker.surfaceId, this.opts.nodeId, nowMono);
+    } else if (tracker.state === 'standby' || tracker.state === 'contesting') {
+      this.holdingsLedger.noteCandidate(tracker.surfaceId, this.opts.nodeId, nowMono);
+    }
+    this.safeSend({
+      type: 'announce',
+      nodeId: this.opts.nodeId,
+      version: this.opts.version,
+      surfaceId: tracker.surfaceId,
+      holdings: this.localHoldingsCount(),
+      state: tracker.state,
+      fencingToken: tracker.fencingToken,
+    });
+  }
+
+  private evaluateSurface(tracker: SurfaceTracker, nowMono: number): void {
+    // Terminal `fenced` surfaces NEVER contest or start again; `resigning` surfaces never re-enter resignation.
+    if (tracker.state === 'fenced' || tracker.state === 'resigning') {
+      return;
+    }
+
+    const localHoldings = this.localHoldingsCount();
+    const selfRank: ClusterSpreadRankable = {
+      nodeId: this.opts.nodeId,
+      version: this.opts.version,
+      holdings: localHoldings,
+    };
+
+    const livePeers = [...tracker.peers.values()];
+    const activeHolders = livePeers.filter((p) => p.state === 'holding');
+    const drainingHolders = livePeers.filter((p) => p.state === 'resigning');
+    const eligiblePeers = livePeers.filter((p) => p.state !== 'fenced' && p.state !== 'resigning');
+
+    if (tracker.state === 'holding') {
+      // 1. Split-brain dual-master check using STABLE rank (no holdings tier -> guaranteed agreement)
+      for (const other of activeHolders) {
+        if (compareStableRank(other, selfRank, tracker.surfaceId) < 0) {
+          tracker.holderNodeId = other.nodeId;
+          void this.enqueueResign(tracker, 'split-brain').catch(() => {});
+          return;
+        }
+      }
+      // 2. Strict newer-version preemption check
+      for (const peer of eligiblePeers) {
+        if (compareVersions(peer.version, this.opts.version) > 0) {
+          void this.enqueueResign(tracker, 'preempted').catch(() => {});
+          return;
+        }
+      }
+      // 3. Anti-oscillation rebalance yield ONLY when strictly overloaded by >= yieldRebalanceGap (default 2)
+      //    and the node-wide yield cooldown slot is available (at most ONE rebalance yield per yieldCooldownMs)
+      const sameVersionIdle = eligiblePeers.find(
+        (p) =>
+          compareVersions(p.version, this.opts.version) === 0 &&
+          localHoldings - p.holdings >= this.timing.yieldRebalanceGap,
+      );
+      if (sameVersionIdle && this.tryReserveYield(nowMono)) {
+        void this.enqueueResign(tracker, 'rebalance').catch(() => {});
+        return;
+      }
+      tracker.holderNodeId = this.opts.nodeId;
+      // After surviving a split-brain tie-break or observing a conflicting remote token >= our current token,
+      // bump the monotonic fencing token above all observed tokens (guarded against MAX_SAFE_INTEGER overflow)
+      // and immediately announce it so all peers converge and deposed leaders are fenced out.
+      if (
+        tracker.highestSeenFencingToken > tracker.fencingToken ||
+        (tracker.highestRemoteFencingToken > 0 && tracker.highestRemoteFencingToken >= tracker.fencingToken)
+      ) {
+        const maxObserved = Math.max(
+          tracker.fencingToken,
+          tracker.highestSeenFencingToken,
+          tracker.highestRemoteFencingToken,
+        );
+        const nextToken = maxObserved >= Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : maxObserved + 1;
+        if (nextToken !== tracker.fencingToken) {
+          tracker.fencingToken = nextToken;
+          tracker.highestSeenFencingToken = nextToken;
+          tracker.leaseExpiresAtMono = nowMono + this.timing.peerTimeoutMs;
+          this.holdingsLedger.noteHolder(tracker.surfaceId, this.opts.nodeId, nowMono);
+          this.safeSend({
+            type: 'announce',
+            nodeId: this.opts.nodeId,
+            version: this.opts.version,
+            surfaceId: tracker.surfaceId,
+            holdings: this.localHoldingsCount(),
+            state: 'holding',
+            fencingToken: tracker.fencingToken,
+          });
+        }
+      }
+      return;
+    }
+
+    // Not currently holding
+    const occupyingHolders = activeHolders.length > 0 ? activeHolders : drainingHolders;
+    if (occupyingHolders.length > 0) {
+      // Sort holders by stable rank to identify authoritative holder
+      const bestHolder = [...occupyingHolders].sort((a, b) => compareStableRank(a, b, tracker.surfaceId))[0]!;
+      tracker.holderNodeId = bestHolder.nodeId;
+      tracker.leaseExpiresAtMono = bestHolder.lastSeenMono + this.timing.peerTimeoutMs;
+      // Only contest an active or draining holder if WE have a strictly newer build version
+      if (compareVersions(this.opts.version, bestHolder.version) <= 0) {
+        if (tracker.starting) {
+          void this.enqueueTransition(tracker, 'standby').catch(() => {});
+        } else {
+          tracker.state = 'standby';
+          tracker.contestStartedMono = null;
+        }
+        return;
+      }
+    } else {
+      tracker.holderNodeId = null;
+      tracker.leaseExpiresAtMono = null;
+    }
+
+    // No active holder (or we have strictly newer version): evaluate spread rank among eligible contestants
+    const candidates: ClusterSpreadRankable[] = [
+      selfRank,
+      ...eligiblePeers.map((p) => ({ nodeId: p.nodeId, version: p.version, holdings: p.holdings })),
+    ];
+    candidates.sort((a, b) => compareSpreadRank(a, b, tracker.surfaceId));
+    const best = candidates[0]!;
+
+    if (best.nodeId !== this.opts.nodeId) {
+      if (tracker.starting) {
+        void this.enqueueTransition(tracker, 'standby').catch(() => {});
+      } else {
+        tracker.state = 'standby';
+        tracker.contestStartedMono = null;
+      }
+      return;
+    }
+
+    if (occupyingHolders.length > 0) {
+      if (tracker.starting) {
+        void this.enqueueTransition(tracker, 'standby').catch(() => {});
+        return;
+      }
+      // Enter/remain in `'contesting'` so heartbeats signal the older holder to resign,
+      // but NEVER promote to `'holding'` until all active/draining holders have yielded or expired.
+      if (tracker.state !== 'contesting') {
+        tracker.state = 'contesting';
+        tracker.contestStartedMono = nowMono;
+      }
+      return;
+    }
+
+    if (tracker.starting) return;
+
+    if (tracker.state !== 'contesting') {
+      tracker.state = 'contesting';
+      tracker.contestStartedMono = nowMono;
+      return;
+    }
+
+    if (
+      tracker.contestStartedMono !== null &&
+      nowMono - tracker.contestStartedMono >= this.timing.contestWindowMs
+    ) {
+      tracker.contestStartedMono = null;
+      void this.enqueueTransition(tracker, 'holding').catch(() => {});
+    }
+  }
+
+  private isFenced(tracker: SurfaceTracker): boolean {
+    return tracker.state === 'fenced';
+  }
+
+  private isResigningOrFenced(tracker: SurfaceTracker): boolean {
+    return tracker.state === 'resigning' || tracker.state === 'fenced';
+  }
+
+  private markFenced(tracker: SurfaceTracker, err: unknown): void {
+    tracker.state = 'fenced';
+    tracker.starting = false;
+    tracker.drainFailure = err instanceof Error ? err.message : String(err);
+    tracker.contestStartedMono = null;
+    tracker.leaseExpiresAtMono = null;
+    if (tracker.holderNodeId === this.opts.nodeId) {
+      tracker.holderNodeId = null;
+    }
+    this.holdingsLedger.noteReleased(tracker.surfaceId, this.opts.nodeId);
+  }
+
+  /**
+   * Ordered resignation: transition `holding -> resigning` synchronously, await `gate.stop()` FIRST
+   * inside `transitionChain`, and ONLY emit `yield` + transition to `standby` if `gate.stop()` resolves cleanly.
+   * If `gate.stop()` rejects, enter terminal `fenced` with `drainFailure` and emit NO `yield`.
+   */
+  private enqueueResign(tracker: SurfaceTracker, reason: ElectionYieldReason): Promise<void> {
+    if (tracker.state !== 'holding') {
+      return tracker.transitionChain;
+    }
+    const yieldFencingToken = tracker.fencingToken;
+    tracker.transitionEpoch += 1;
+    tracker.starting = false;
+    tracker.state = 'resigning';
+    tracker.contestStartedMono = null;
+    tracker.leaseExpiresAtMono = null;
+    if (tracker.holderNodeId === this.opts.nodeId) {
+      tracker.holderNodeId = null;
+    }
+    const run = async (): Promise<void> => {
+      try {
+        await tracker.gate.stop();
+      } catch (err) {
+        this.markFenced(tracker, err);
+        return;
+      }
+      this.holdingsLedger.noteReleased(tracker.surfaceId, this.opts.nodeId);
+      tracker.state = 'standby';
+      tracker.contestStartedMono = null;
+      tracker.leaseExpiresAtMono = null;
+      if (tracker.holderNodeId === this.opts.nodeId) {
+        tracker.holderNodeId = null;
+      }
+      this.safeSend({
+        type: 'yield',
+        nodeId: this.opts.nodeId,
+        version: this.opts.version,
+        surfaceId: tracker.surfaceId,
+        reason,
+        fencingToken: yieldFencingToken,
+      });
+    };
+    tracker.transitionChain = tracker.transitionChain.then(run, run);
+    return tracker.transitionChain;
+  }
+
+  private enqueueTransition(tracker: SurfaceTracker, nextState: 'holding' | 'standby'): Promise<void> {
+    if (tracker.state === 'fenced' || tracker.state === 'resigning') {
+      return tracker.transitionChain;
+    }
+    if (nextState === 'holding') {
+      if (tracker.state === 'holding' || tracker.starting) return tracker.transitionChain;
+      tracker.starting = true;
+      const myEpoch = ++tracker.transitionEpoch;
+      const run = async (): Promise<void> => {
+        if (
+          this.disposed ||
+          this.isResigningOrFenced(tracker) ||
+          tracker.transitionEpoch !== myEpoch
+        ) {
+          if (tracker.transitionEpoch === myEpoch) tracker.starting = false;
+          return;
+        }
+        try {
+          await tracker.gate.start();
+        } catch {
+          if (tracker.transitionEpoch === myEpoch && !this.isResigningOrFenced(tracker)) {
+            tracker.starting = false;
+            tracker.state = 'standby';
+            tracker.contestStartedMono = null;
+            if (tracker.holderNodeId === this.opts.nodeId) tracker.holderNodeId = null;
+            tracker.leaseExpiresAtMono = null;
+            this.holdingsLedger.noteReleased(tracker.surfaceId, this.opts.nodeId);
+          }
+          return;
+        }
+        if (
+          this.disposed ||
+          this.isResigningOrFenced(tracker) ||
+          tracker.transitionEpoch !== myEpoch
+        ) {
+          if (tracker.transitionEpoch === myEpoch) tracker.starting = false;
+          try {
+            await tracker.gate.stop();
+          } catch (err) {
+            this.markFenced(tracker, err);
+          }
+          return;
+        }
+        tracker.starting = false;
+        const nowMono = this.opts.clock.monotonicNow();
+        tracker.state = 'holding';
+        const baseToken = Math.max(
+          tracker.fencingToken,
+          tracker.highestSeenFencingToken,
+          tracker.highestRemoteFencingToken,
+        );
+        tracker.fencingToken = baseToken >= Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : baseToken + 1;
+        tracker.highestSeenFencingToken = tracker.fencingToken;
+        tracker.holderNodeId = this.opts.nodeId;
+        tracker.leaseExpiresAtMono = nowMono + this.timing.peerTimeoutMs;
+        this.holdingsLedger.noteHolder(tracker.surfaceId, this.opts.nodeId, nowMono);
+        this.safeSend({
+          type: 'announce',
+          nodeId: this.opts.nodeId,
+          version: this.opts.version,
+          surfaceId: tracker.surfaceId,
+          holdings: this.localHoldingsCount(),
+          state: 'holding',
+          fencingToken: tracker.fencingToken,
+        });
+      };
+      tracker.transitionChain = tracker.transitionChain.then(run, run);
+      return tracker.transitionChain;
+    }
+
+    const wasStarting = tracker.starting;
+    tracker.transitionEpoch += 1;
+    tracker.starting = false;
+    tracker.state = 'standby';
+    tracker.contestStartedMono = null;
+    tracker.leaseExpiresAtMono = null;
+    if (tracker.holderNodeId === this.opts.nodeId) {
+      tracker.holderNodeId = null;
+    }
+    if (wasStarting) {
+      this.holdingsLedger.noteReleased(tracker.surfaceId, this.opts.nodeId);
+    }
+    return tracker.transitionChain;
+  }
+}
+
+export type ClusterRoleName = 'payments' | 'checkin' | 'occasions' | 'automation';
+
+export const CLUSTER_ROLE_NAMES: readonly ClusterRoleName[] = Object.freeze([
+  'payments',
+  'checkin',
+  'occasions',
+  'automation',
+]);
+
+export function clusterRoleSurface(role: ClusterRoleName): ClusterSurfaceKey {
+  return providerSurface('custom', `role:${role}`);
+}
+
+export function clusterRoleGate(
+  role: ClusterRoleName,
+  onGained?: () => Promise<void> | void,
+  onLost?: () => Promise<void> | void,
+): ClusterConsumerGate {
+  return {
+    id: `role:${role}`,
+    surface: clusterRoleSurface(role),
+    start: async () => {
+      await onGained?.();
+    },
+    stop: async () => {
+      await onLost?.();
+    },
+  };
+}
+
+export interface ClusterRoleSource {
+  holdsRole(role: ClusterRoleName): boolean;
+  roleHolder(role: ClusterRoleName): string | null;
+  readonly enabled?: boolean | undefined;
+}
+
+/**
+ * Runtime view of singleton cluster roles (`payments | checkin | occasions | automation`).
+ * Unbound (clustering off): every role is held locally.
+ */
+export class ClusterRoles {
+  private source: ClusterRoleSource | null = null;
+  private readonly listeners = new Map<ClusterRoleName, Set<(held: boolean) => void>>();
+
+  bind(source: ClusterRoleSource | null): void {
+    this.source = source;
+  }
+
+  coordinated(): boolean {
+    return this.source !== null && this.source.enabled !== false;
+  }
+
+  onRoleChange(role: ClusterRoleName, listener: (held: boolean) => void): () => void {
+    const set = this.listeners.get(role) ?? new Set();
+    set.add(listener);
+    this.listeners.set(role, set);
+    return () => {
+      set.delete(listener);
+    };
+  }
+
+  announce(role: ClusterRoleName, held: boolean): void {
+    for (const listener of this.listeners.get(role) ?? []) {
+      try {
+        listener(held);
+      } catch {
+        // isolate individual listener errors
+      }
+    }
+  }
+
+  holds(role: ClusterRoleName): boolean {
+    return this.source ? this.source.holdsRole(role) : true;
+  }
+
+  holder(role: ClusterRoleName): string | null {
+    return this.source?.roleHolder(role) ?? null;
+  }
+}

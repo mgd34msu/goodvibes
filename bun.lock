@@ -367,6 +367,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },

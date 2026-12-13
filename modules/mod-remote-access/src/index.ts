@@ -2,8 +2,47 @@ import { Database } from 'bun:sqlite';
 import { createCipheriv, createECDH, createHash, createHmac, createPublicKey, createSign, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafePublicHttpUrlResolved, isRestrictedHost } from '@goodvibes/sandbox';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { isRestrictedHost, pinnedHttpRequestAnyAddress, resolveSafePublicDestination, type DnsLookupFn } from '@goodvibes/sandbox';
+import {
+  GUIDED_HTTPS_HOST_RE,
+  buildPairingHandoffUrl,
+  detectGuidedHttpsOptions,
+  evaluateOriginPosture,
+  inspectGuidedHttps,
+  resolveStableHost,
+  validateHttpBaseUrl,
+  type HandoffOfferKind,
+  type PairingHandoffPayload,
+} from './handoff-posture.ts';
+import {
+  CompanionTokenManager,
+  NativeContinuationStore,
+  PairingAuthorityStore,
+  type PairingAuthoritySnapshot,
+} from './pairing-authority.ts';
+import { RelayCodeStore } from './relay-codes.ts';
+import { base64UrlDecode, RelayIdentityStore, type RelaySecretStorePort } from './relay-crypto.ts';
+import { encodeRelayPairingPayload, validateRelayUrl } from './relay-protocol.ts';
+import {
+  describeRelayStatus,
+  probeRelayReachability,
+  type RelayReachabilitySnapshot,
+} from './relay-reachability.ts';
+import { StepUpService } from './step-up-service.ts';
+import { decodeCosePublicKey } from './step-up-webauthn.ts';
+
+export * from './handoff-posture.ts';
+export * from './pairing-authority.ts';
+export * from './relay-codes.ts';
+export * from './relay-crypto.ts';
+export * from './relay-handshake.ts';
+export * from './relay-protocol.ts';
+export * from './relay-reachability.ts';
+export * from './relay-server.ts';
+export * from './relay-tunnel.ts';
+export * from './step-up-service.ts';
+export * from './step-up-webauthn.ts';
 
 export interface PairingOffer {
   readonly id: string;
@@ -28,14 +67,101 @@ export interface PushSubscriptionRecord {
   readonly createdAt: number;
 }
 
-export type PushDispatcherFn = (endpoint: string, payload: { readonly title: string; readonly body: string }) => Promise<{ readonly delivered: boolean }>;
+export const VAPID_KEYPAIR_SECRET_KEY = 'push.vapid.keypair';
+
+export class VapidKeypairUnreadableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'VapidKeypairUnreadableError';
+  }
+}
+
+/**
+ * Fallback RFC 8292 VAPID `sub` contact URI using the RFC 2606 reserved `.invalid` domain
+ * (passes `isValidVapidSubject` and avoids Apple Push rejecting `@localhost`).
+ */
+export const DEFAULT_VAPID_SUBJECT = 'mailto:goodvibes-push@goodvibes.invalid';
+
+/**
+ * RFC 8292 §2.1 VAPID `sub` validation: requires a `mailto:` address with a dotted domain
+ * or an `https:` URL with a non-empty hostname and no whitespace.
+ */
+export function isValidVapidSubject(subject: string): boolean {
+  if (subject.length === 0 || /\s/.test(subject)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(subject);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === 'mailto:') {
+    return /^[^@\s]+@[^@\s.]+\.[^@\s]+$/.test(parsed.pathname);
+  }
+  return parsed.protocol === 'https:' && parsed.hostname.length > 0;
+}
+
+function decodeAndValidateWebPushKeys(
+  p256dh: string,
+  auth: string,
+): { readonly clientPub: Buffer; readonly authSecret: Buffer } {
+  let pubBytes: Uint8Array;
+  try {
+    pubBytes = base64UrlDecode(p256dh);
+  } catch {
+    throw new Error('Invalid Web Push p256dh key (malformed base64url encoding)');
+  }
+  if (pubBytes.byteLength !== 65 || pubBytes[0] !== 0x04) {
+    throw new Error('Invalid Web Push p256dh key (expected 65-byte uncompressed P-256 point in base64url)');
+  }
+  try {
+    createPublicKey({
+      key: {
+        kty: 'EC',
+        crv: 'P-256',
+        x: Buffer.from(pubBytes.subarray(1, 33)).toString('base64url'),
+        y: Buffer.from(pubBytes.subarray(33, 65)).toString('base64url'),
+      },
+      format: 'jwk',
+    });
+  } catch {
+    throw new Error('Invalid Web Push p256dh key (point is not on the P-256 curve)');
+  }
+  let authBytes: Uint8Array;
+  try {
+    authBytes = base64UrlDecode(auth);
+  } catch {
+    throw new Error('Invalid Web Push auth secret (malformed base64url encoding)');
+  }
+  if (authBytes.byteLength !== 16) {
+    throw new Error('Invalid Web Push auth secret (expected 16-byte secret in base64url)');
+  }
+  return {
+    clientPub: Buffer.from(pubBytes.buffer, pubBytes.byteOffset, pubBytes.byteLength),
+    authSecret: Buffer.from(authBytes.buffer, authBytes.byteOffset, authBytes.byteLength),
+  };
+}
+
+export type PushDispatcherFn = (
+  endpoint: string,
+  payload: {
+    readonly title: string;
+    readonly body: string;
+    readonly data?: Readonly<Record<string, unknown>> | undefined;
+  },
+) => Promise<{ readonly delivered: boolean }>;
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
+export const MAX_PUSH_ENDPOINT_LENGTH = 2048;
+
 function validatePushEndpoint(raw: string): string {
-  const parsed = new URL(raw.trim());
+  const trimmed = raw.trim();
+  if (trimmed.length > MAX_PUSH_ENDPOINT_LENGTH) {
+    throw new Error(`Push endpoint exceeds maximum length of ${MAX_PUSH_ENDPOINT_LENGTH} characters`);
+  }
+  const parsed = new URL(trimmed);
   if (parsed.protocol !== 'https:') {
     throw new Error(`Push endpoint must use https:// (got ${parsed.protocol})`);
   }
@@ -45,15 +171,60 @@ function validatePushEndpoint(raw: string): string {
   if (isRestrictedHost(parsed.hostname)) {
     throw new Error(`Blocked restricted push endpoint host: ${parsed.hostname}`);
   }
-  return parsed.toString();
+  const normalized = parsed.toString();
+  if (normalized.length > MAX_PUSH_ENDPOINT_LENGTH) {
+    throw new Error(`Push endpoint exceeds maximum length of ${MAX_PUSH_ENDPOINT_LENGTH} characters`);
+  }
+  return normalized;
 }
 
 export class RemoteAccessService {
+  readonly relayIdentity: RelayIdentityStore;
+  readonly relayCodes: RelayCodeStore;
+  readonly stepUp: StepUpService;
+  readonly authority: PairingAuthorityStore;
+  readonly companionTokens: CompanionTokenManager;
+  readonly continuations: NativeContinuationStore;
+  private readonly secretStore?: RelaySecretStorePort | undefined;
+  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+  private readonly pushDnsLookupFn?: DnsLookupFn | undefined;
+  private readonly pushRequestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
+  private cachedVapidKeys: { readonly publicKeyBase64Url: string; readonly publicKeyPem: string; readonly privateKeyPem: string } | null = null;
+  private readonly attemptCache = new Map<string, { readonly offer: PairingOffer; readonly scopesKey: string; readonly offersKey: string; readonly mintedBy?: string | undefined }>();
+  private readonly handoffAttemptCache = new Map<string, {
+    readonly payload: PairingHandoffPayload;
+    readonly codeId: string;
+    readonly scopesKey: string;
+    readonly mintedBy?: string | undefined;
+    readonly baseUrl: string;
+    readonly relayUrl?: string | undefined;
+    readonly offersKey: string;
+  }>();
+  private readonly inFlightHandoffs = new Map<string, {
+    readonly promise: Promise<PairingHandoffPayload>;
+    readonly scopesKey: string;
+    readonly mintedBy?: string | undefined;
+    readonly baseUrl: string;
+    readonly relayUrl?: string | undefined;
+    readonly offersKey: string;
+  }>();
+
   constructor(
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
     private readonly pushDispatcher?: PushDispatcherFn,
+    options?: {
+      readonly secretStore?: RelaySecretStorePort | undefined;
+      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+      readonly isStepUpRequired?: (() => boolean) | undefined;
+      readonly pushDnsLookupFn?: DnsLookupFn | undefined;
+      readonly pushRequestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
+    },
   ) {
+    this.secretStore = options?.secretStore;
+    this.getExtraSecrets = options?.getExtraSecrets;
+    this.pushDnsLookupFn = options?.pushDnsLookupFn;
+    this.pushRequestFn = options?.pushRequestFn;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_pairing_codes (
         id TEXT PRIMARY KEY,
@@ -61,7 +232,10 @@ export class RemoteAccessService {
         scopes_json TEXT NOT NULL,
         expires_at INTEGER NOT NULL,
         consumed_at INTEGER,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        attempt_id TEXT,
+        minted_by TEXT,
+        offers_json TEXT
       );
       CREATE TABLE IF NOT EXISTS mod_paired_devices (
         id TEXT PRIMARY KEY,
@@ -70,7 +244,9 @@ export class RemoteAccessService {
         scopes_json TEXT NOT NULL,
         token_hash TEXT NOT NULL,
         revoked_at INTEGER,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        minted_by TEXT,
+        last_seen_at INTEGER
       );
       CREATE TABLE IF NOT EXISTS mod_push_subscriptions (
         id TEXT PRIMARY KEY,
@@ -83,25 +259,110 @@ export class RemoteAccessService {
       CREATE TABLE IF NOT EXISTS mod_vapid_keys (
         id TEXT PRIMARY KEY,
         public_key_pem TEXT NOT NULL,
-        private_key_pem TEXT NOT NULL,
         public_key_b64 TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
     `);
-    try { this.db.exec('ALTER TABLE mod_push_subscriptions ADD COLUMN p256dh TEXT'); } catch { /* already exists */ }
-    try { this.db.exec('ALTER TABLE mod_push_subscriptions ADD COLUMN auth TEXT'); } catch { /* already exists */ }
+    this.relayIdentity = new RelayIdentityStore(options?.secretStore);
+    this.relayCodes = new RelayCodeStore(this.db, this.nowFn, {
+      beforeQuery: (now) => {
+        this.revokeExpiredPairingRelayCodes(now);
+      },
+      getExtraSecrets: options?.getExtraSecrets,
+    });
+    this.stepUp = new StepUpService(this.db, this.nowFn, options?.isStepUpRequired, options?.getExtraSecrets);
+    this.authority = new PairingAuthorityStore(this.db, this.nowFn, options?.getExtraSecrets);
+    this.companionTokens = new CompanionTokenManager(this.db, this.nowFn, options?.getExtraSecrets);
+    this.continuations = new NativeContinuationStore(this.db, this.nowFn, options?.getExtraSecrets);
+    this.authority.onPairingCodesInvalidated((ev) => {
+      this.evictPairingCaches(ev);
+    });
+  }
+
+  private isMinterRevoked(minterId: string): boolean {
+    const clean = minterId.trim();
+    if (!clean) return false;
+    const dev = this.db.query<{ revoked_at: number | null }, [string]>(
+      'SELECT revoked_at FROM mod_paired_devices WHERE id = ?',
+    ).get(clean);
+    if (dev && dev.revoked_at !== null) return true;
+    const tombstone = this.db.query<{ device_id: string }, [string]>(
+      'SELECT device_id FROM mod_pairing_revocations WHERE device_id = ?',
+    ).get(clean);
+    return Boolean(tombstone);
+  }
+
+  private evictPairingCaches(filter: {
+    readonly codeIds?: readonly string[] | undefined;
+    readonly attemptIds?: readonly string[] | undefined;
+    readonly minterIds?: readonly string[] | undefined;
+  }): void {
+    const codeSet = new Set(filter.codeIds ?? []);
+    const attemptSet = new Set(filter.attemptIds ?? []);
+    const minterSet = new Set(filter.minterIds ?? []);
+    for (const aid of attemptSet) {
+      this.attemptCache.delete(aid);
+      this.handoffAttemptCache.delete(aid);
+    }
+    for (const [k, v] of this.attemptCache.entries()) {
+      if (codeSet.has(v.offer.id) || (v.mintedBy && minterSet.has(v.mintedBy))) {
+        this.attemptCache.delete(k);
+      }
+    }
+    for (const [k, v] of this.handoffAttemptCache.entries()) {
+      if (codeSet.has(v.codeId) || (v.mintedBy && minterSet.has(v.mintedBy))) {
+        this.handoffAttemptCache.delete(k);
+      }
+    }
+  }
+
+  dispose(): void {
+    this.cachedVapidKeys = null;
+    this.attemptCache.clear();
+    this.handoffAttemptCache.clear();
+    this.inFlightHandoffs.clear();
+    this.stepUp.dispose();
+    this.authority.dispose();
+    this.relayIdentity.clearCache();
   }
 
   getOrCreateVapidKeys(): { readonly publicKeyBase64Url: string; readonly publicKeyPem: string; readonly privateKeyPem: string } {
-    const existing = this.db.query<{ public_key_pem: string; private_key_pem: string; public_key_b64: string }, []>(
-      "SELECT public_key_pem, private_key_pem, public_key_b64 FROM mod_vapid_keys WHERE id = 'default'",
-    ).get();
-    if (existing) {
-      return {
-        publicKeyBase64Url: existing.public_key_b64,
-        publicKeyPem: existing.public_key_pem,
-        privateKeyPem: existing.private_key_pem,
-      };
+    if (this.cachedVapidKeys) return this.cachedVapidKeys;
+    if (this.secretStore) {
+      const raw = this.secretStore.get('push.vapid.keypair');
+      if (raw !== undefined) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (err) {
+          throw new VapidKeypairUnreadableError(
+            `Corrupt persisted VAPID keypair in secret store: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const obj = parsed as {
+            publicKeyBase64Url?: unknown;
+            publicKeyPem?: unknown;
+            privateKeyPem?: unknown;
+          };
+          if (
+            typeof obj.publicKeyBase64Url === 'string'
+            && typeof obj.publicKeyPem === 'string'
+            && typeof obj.privateKeyPem === 'string'
+            && obj.publicKeyBase64Url.length > 0
+            && obj.publicKeyPem.length > 0
+            && obj.privateKeyPem.length > 0
+          ) {
+            this.cachedVapidKeys = {
+              publicKeyBase64Url: obj.publicKeyBase64Url,
+              publicKeyPem: obj.publicKeyPem,
+              privateKeyPem: obj.privateKeyPem,
+            };
+            return this.cachedVapidKeys;
+          }
+        }
+        throw new VapidKeypairUnreadableError('Invalid persisted VAPID keypair schema in secret store');
+      }
     }
     const pair = generateKeyPairSync('ec', {
       namedCurve: 'prime256v1',
@@ -112,75 +373,537 @@ export class RemoteAccessService {
     // Uncompressed P-256 public key is the trailing 65 bytes of SPKI DER (0x04 || X || Y)
     const rawPub = spkiDer.subarray(spkiDer.length - 65);
     const publicKeyBase64Url = rawPub.toString('base64url');
-    this.db.query(
-      "INSERT OR IGNORE INTO mod_vapid_keys (id, public_key_pem, private_key_pem, public_key_b64, created_at) VALUES ('default', ?, ?, ?, ?)",
-    ).run(pair.publicKey, pair.privateKey, publicKeyBase64Url, this.nowFn());
-    // Re-select so concurrent initializers always return the single persisted winning keypair
-    const stored = this.db.query<{ public_key_pem: string; private_key_pem: string; public_key_b64: string }, []>(
-      "SELECT public_key_pem, private_key_pem, public_key_b64 FROM mod_vapid_keys WHERE id = 'default'",
-    ).get();
-    if (stored) {
-      return {
-        publicKeyBase64Url: stored.public_key_b64,
-        publicKeyPem: stored.public_key_pem,
-        privateKeyPem: stored.private_key_pem,
-      };
+    const generated = { publicKeyBase64Url, publicKeyPem: pair.publicKey, privateKeyPem: pair.privateKey };
+    if (this.secretStore) {
+      this.secretStore.set('push.vapid.keypair', JSON.stringify(generated));
+      // Store ONLY public metadata in SQLite; private key material lives strictly in secretStore
+      this.db.query(
+        "INSERT OR REPLACE INTO mod_vapid_keys (id, public_key_pem, public_key_b64, created_at) VALUES ('default', ?, ?, ?)",
+      ).run(pair.publicKey, publicKeyBase64Url, this.nowFn());
     }
-    return { publicKeyBase64Url, publicKeyPem: pair.publicKey, privateKeyPem: pair.privateKey };
+    this.cachedVapidKeys = generated;
+    return generated;
   }
 
-  createPairingCode(input: { readonly scopes?: readonly string[] | undefined; readonly ttlMs?: number | undefined } = {}): PairingOffer {
+  /** Revoke any unredeemed `pair_...` relay codes whose underlying pairing code has expired. */
+  revokeExpiredPairingRelayCodes(now = this.nowFn()): number {
+    return this.db.query(
+      `UPDATE mod_relay_codes
+       SET revoked_at = ?
+       WHERE revoked_at IS NULL
+         AND device_id IN (
+           SELECT id FROM mod_pairing_codes
+           WHERE consumed_at IS NULL AND expires_at <= ?
+         )`,
+    ).run(now, now).changes;
+  }
+
+  /**
+   * Validate target deviceId before minting a relay code (rejects revoked devices, tombstones,
+   * or expired/consumed/revoked-minter pairing IDs). When `callerDeviceId` is provided (non-owner
+   * paired device caller), also enforces that the caller itself is active and may ONLY mint for
+   * its own `deviceId` or an active unredeemed `pair_*` code whose `minted_by === callerDeviceId`.
+   */
+  assertRelayCodeTargetValid(deviceId: string, callerDeviceId?: string): void {
+    const clean = deviceId.trim();
+    if (!clean) throw new Error('deviceId cannot be empty');
+    let cleanCaller: string | undefined;
+    if (callerDeviceId !== undefined) {
+      cleanCaller = callerDeviceId.trim();
+      if (!cleanCaller) {
+        throw new Error('Forbidden: paired device caller lacks a valid deviceId');
+      }
+      if (this.isMinterRevoked(cleanCaller)) {
+        throw new Error(`Forbidden: revoked device "${cleanCaller}" cannot mint relay codes`);
+      }
+      const callerRow = this.db.query<{ id: string; revoked_at: number | null }, [string]>(
+        'SELECT id, revoked_at FROM mod_paired_devices WHERE id = ?',
+      ).get(cleanCaller);
+      if (!callerRow || callerRow.revoked_at !== null) {
+        throw new Error(`Forbidden: active paired device "${cleanCaller}" not found`);
+      }
+    }
+    if (this.isMinterRevoked(clean)) {
+      throw new Error(`Refused minting relay code for revoked device "${clean}"`);
+    }
+    if (clean.startsWith('pair_')) {
+      const now = this.nowFn();
+      const pairRow = this.db.query<{ consumed_at: number | null; expires_at: number; minted_by: string | null }, [string]>(
+        'SELECT consumed_at, expires_at, minted_by FROM mod_pairing_codes WHERE id = ?',
+      ).get(clean);
+      if (!pairRow || pairRow.consumed_at !== null || pairRow.expires_at <= now) {
+        throw new Error(`Refused minting relay code for invalid, consumed, or expired pairing code "${clean}"`);
+      }
+      if (pairRow.minted_by && this.isMinterRevoked(pairRow.minted_by)) {
+        throw new Error(`Refused minting relay code for pairing code "${clean}" whose minter "${pairRow.minted_by}" is revoked`);
+      }
+      if (cleanCaller !== undefined && pairRow.minted_by !== cleanCaller) {
+        throw new Error(`Forbidden: paired device "${cleanCaller}" cannot mint relay code for pairing code "${clean}"`);
+      }
+    } else if (cleanCaller !== undefined && clean !== cleanCaller) {
+      throw new Error(`Forbidden: paired device "${cleanCaller}" may only mint relay codes for itself or its own active pairing codes`);
+    }
+  }
+
+  private createPairingCodeTx(input: {
+    readonly scopes: readonly string[];
+    readonly scopesKey: string;
+    readonly offersKey: string;
+    readonly ttlMs?: number | undefined;
+    readonly trimmedAttempt?: string | undefined;
+    readonly mintedBy?: string | undefined;
+    readonly offers?: readonly HandoffOfferKind[] | undefined;
+    readonly now: number;
+  }): {
+    readonly offer: PairingOffer;
+    readonly cacheEntry?: { readonly key: string; readonly value: { readonly offer: PairingOffer; readonly scopesKey: string; readonly offersKey: string; readonly mintedBy?: string | undefined } } | undefined;
+    readonly deleteAttemptKey?: string | undefined;
+  } {
+    if (input.mintedBy && this.isMinterRevoked(input.mintedBy)) {
+      throw new Error(`Refused creating pairing code for revoked minter "${input.mintedBy}"`);
+    }
+    let deleteAttemptKey: string | undefined;
+    if (input.trimmedAttempt) {
+      const existing = this.attemptCache.get(input.trimmedAttempt);
+      if (existing) {
+        const dbRow = this.db.query<{ consumed_at: number | null }, [string]>(
+          'SELECT consumed_at FROM mod_pairing_codes WHERE id = ?',
+        ).get(existing.offer.id);
+        if (existing.offer.expiresAt > input.now && dbRow && dbRow.consumed_at === null) {
+          if (existing.scopesKey !== input.scopesKey || existing.mintedBy !== input.mintedBy || existing.offersKey !== input.offersKey) {
+            throw new Error(`Pairing attemptId "${input.trimmedAttempt}" already exists with different scopes, offers, or mintedBy`);
+          }
+          return { offer: existing.offer };
+        }
+        // Expired or consumed cached attempt — revoke any unredeemed relay code bound to it before minting fresh
+        this.relayCodes.revokeByDevice(existing.offer.id);
+        deleteAttemptKey = input.trimmedAttempt;
+      }
+    }
     const id = `pair_${randomUUID().slice(0, 10)}`;
-    const scopes = [...new Set((input.scopes ?? ['session:read', 'session:write']).map((s) => s.trim()).filter(Boolean))];
-    if (scopes.length === 0) throw new Error('Pairing code must specify at least one scope');
     const ttlMs = Math.max(30_000, Math.min(900_000, Math.floor(Number.isFinite(input.ttlMs) ? input.ttlMs! : 300_000)));
-    const now = this.nowFn();
-    const expiresAt = now + ttlMs;
+    const expiresAt = input.now + ttlMs;
     const code = `GVP-${randomBytes(12).toString('base64url')}`;
     this.db.query(
-      'INSERT INTO mod_pairing_codes (id, code_hash, scopes_json, expires_at, consumed_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)',
-    ).run(id, sha256Hex(code), JSON.stringify(scopes), expiresAt, now);
-    return { id, code, scopes, expiresAt };
+      'INSERT INTO mod_pairing_codes (id, code_hash, scopes_json, expires_at, consumed_at, created_at, attempt_id, minted_by, offers_json) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)',
+    ).run(
+      id,
+      sha256Hex(code),
+      JSON.stringify(input.scopes),
+      expiresAt,
+      input.now,
+      input.trimmedAttempt ?? null,
+      input.mintedBy ?? null,
+      input.offers ? JSON.stringify(input.offers) : null,
+    );
+    const offer: PairingOffer = { id, code, scopes: input.scopes, expiresAt };
+    return {
+      offer,
+      ...(deleteAttemptKey ? { deleteAttemptKey } : {}),
+      ...(input.trimmedAttempt
+        ? {
+            cacheEntry: {
+              key: input.trimmedAttempt,
+              value: {
+                offer,
+                scopesKey: input.scopesKey,
+                offersKey: input.offersKey,
+                ...(input.mintedBy ? { mintedBy: input.mintedBy } : {}),
+              },
+            },
+          }
+        : {}),
+    };
+  }
+
+  private commitAttemptCacheUpdate(update: {
+    readonly deleteAttemptKey?: string | undefined;
+    readonly cacheEntry?: { readonly key: string; readonly value: { readonly offer: PairingOffer; readonly scopesKey: string; readonly offersKey: string; readonly mintedBy?: string | undefined } } | undefined;
+  }): void {
+    if (update.deleteAttemptKey) {
+      this.attemptCache.delete(update.deleteAttemptKey);
+    }
+    if (update.cacheEntry) {
+      if (this.attemptCache.size > 128) {
+        const oldest = this.attemptCache.keys().next().value;
+        if (oldest !== undefined) this.attemptCache.delete(oldest);
+      }
+      this.attemptCache.set(update.cacheEntry.key, update.cacheEntry.value);
+    }
+  }
+
+  createPairingCode(input: {
+    readonly scopes?: readonly string[] | undefined;
+    readonly ttlMs?: number | undefined;
+    readonly attemptId?: string | undefined;
+    readonly mintedBy?: string | undefined;
+    readonly offers?: readonly HandoffOfferKind[] | undefined;
+  } = {}): PairingOffer {
+    const now = this.nowFn();
+    const scopes = [...new Set((input.scopes ?? ['session:read', 'session:write']).map((s) => s.trim()).filter(Boolean))];
+    if (scopes.length === 0) throw new Error('Pairing code must specify at least one scope');
+    const scopesKey = [...scopes].sort().join('\0');
+    const offersKey = input.offers ? [...new Set(input.offers)].sort().join('\0') : '';
+    const mintedBy = input.mintedBy?.trim() || undefined;
+    if (mintedBy && this.isMinterRevoked(mintedBy)) {
+      throw new Error(`Refused creating pairing code for revoked minter "${mintedBy}"`);
+    }
+    const trimmedAttempt = input.attemptId?.trim() || undefined;
+    const committed = this.db.transaction(() => this.createPairingCodeTx({
+      scopes,
+      scopesKey,
+      offersKey,
+      ttlMs: input.ttlMs,
+      trimmedAttempt,
+      mintedBy,
+      offers: input.offers,
+      now,
+    }))();
+    this.commitAttemptCacheUpdate(committed);
+    return committed.offer;
+  }
+
+  createPairingQr(input: {
+    readonly baseUrl?: string | undefined;
+    readonly ttlMs?: number | undefined;
+    readonly mintedBy?: string | undefined;
+  } = {}): PairingOffer & { readonly url: string; readonly svg: string; readonly ascii: string } {
+    const safeBaseUrl = validateHttpBaseUrl(input.baseUrl ?? 'http://127.0.0.1:4878');
+    const now = this.nowFn();
+    const scopes = ['session:read', 'session:write'];
+    const scopesKey = [...scopes].sort().join('\0');
+    const mintedBy = input.mintedBy?.trim() || undefined;
+    return this.db.transaction(() => {
+      const mintedTx = this.createPairingCodeTx({
+        scopes,
+        scopesKey,
+        offersKey: '',
+        ttlMs: input.ttlMs ?? 300_000,
+        mintedBy,
+        now,
+      });
+      const handoffUrl = `${safeBaseUrl.replace(/\/+$/, '')}/#pair=${encodeURIComponent(mintedTx.offer.code)}`;
+      const qr = generatePairingQr(handoffUrl);
+      return { ...mintedTx.offer, ...qr };
+    })();
+  }
+
+  private redeemPairingCodeTx(input: {
+    readonly code: string;
+    readonly deviceName: string;
+    readonly principalId: string;
+    readonly now: number;
+  }): {
+    readonly consumedId: string;
+    readonly attemptId: string | null;
+    readonly result: { readonly device: PairedDeviceRecord; readonly bearerToken: string; readonly offers: readonly HandoffOfferKind[] };
+  } {
+    const extraSecrets = this.getExtraSecrets?.();
+    const deviceName = redactLocalText(input.deviceName.trim(), extraSecrets);
+    const principalId = redactLocalText(input.principalId.trim(), extraSecrets);
+    if (!deviceName) throw new Error('deviceName cannot be empty');
+    if (!principalId) throw new Error('principalId cannot be empty');
+    const codeHash = sha256Hex(input.code.trim());
+    const consumed = this.db.query<
+      { id: string; scopes_json: string; minted_by: string | null; offers_json: string | null; attempt_id: string | null },
+      [number, string, number]
+    >(
+      'UPDATE mod_pairing_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ? RETURNING id, scopes_json, minted_by, offers_json, attempt_id',
+    ).get(input.now, codeHash, input.now);
+    if (!consumed) {
+      throw new Error('Pairing code is invalid, expired, or already used');
+    }
+    if (consumed.minted_by && this.isMinterRevoked(consumed.minted_by)) {
+      throw new Error(`Pairing code minter "${consumed.minted_by}" has been revoked`);
+    }
+    const scopes = JSON.parse(consumed.scopes_json) as string[];
+    const offers = consumed.offers_json ? (JSON.parse(consumed.offers_json) as HandoffOfferKind[]) : [];
+    const deviceId = `dev_${randomUUID().slice(0, 10)}`;
+    const bearerToken = `gvdev_${randomBytes(24).toString('base64url')}`;
+    this.db.query(
+      'INSERT INTO mod_paired_devices (id, name, principal_id, scopes_json, token_hash, revoked_at, created_at, minted_by) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)',
+    ).run(deviceId, deviceName, principalId, JSON.stringify(scopes), sha256Hex(bearerToken), input.now, consumed.minted_by ?? null);
+    // Re-bind any relay code minted during `createPairingHandoff` (device_id = pair_...) to the newly paired device
+    // so revoking this device cascades revocation to its relay code!
+    this.db.query('UPDATE mod_relay_codes SET device_id = ? WHERE device_id = ?').run(deviceId, consumed.id);
+    // Grant a short-lived passkey registration offer when this pairing included the 'passkey' offer
+    if (offers.includes('passkey')) {
+      this.stepUp.createRegistrationOffer(deviceId);
+    }
+    return {
+      consumedId: consumed.id,
+      attemptId: consumed.attempt_id,
+      result: {
+        device: { id: deviceId, name: deviceName, principalId, scopes, createdAt: input.now },
+        bearerToken,
+        offers,
+      },
+    };
   }
 
   redeemPairingCode(input: {
     readonly code: string;
     readonly deviceName: string;
     readonly principalId: string;
-  }): { readonly device: PairedDeviceRecord; readonly bearerToken: string } {
-    const deviceName = redactLocalText(input.deviceName.trim());
-    const principalId = redactLocalText(input.principalId.trim());
-    if (!deviceName) throw new Error('deviceName cannot be empty');
-    if (!principalId) throw new Error('principalId cannot be empty');
+  }): { readonly device: PairedDeviceRecord; readonly bearerToken: string; readonly offers: readonly HandoffOfferKind[] } {
     const now = this.nowFn();
-    const codeHash = sha256Hex(input.code.trim());
-
-    return this.db.transaction(() => {
-      const consumed = this.db.query<{ id: string; scopes_json: string }, [number, string, number]>(
-        'UPDATE mod_pairing_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ? RETURNING id, scopes_json',
-      ).get(now, codeHash, now);
-      if (!consumed) {
-        throw new Error('Pairing code is invalid, expired, or already used');
-      }
-      const scopes = JSON.parse(consumed.scopes_json) as string[];
-      const deviceId = `dev_${randomUUID().slice(0, 10)}`;
-      const bearerToken = `gvdev_${randomBytes(24).toString('base64url')}`;
-      this.db.query(
-        'INSERT INTO mod_paired_devices (id, name, principal_id, scopes_json, token_hash, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)',
-      ).run(deviceId, deviceName, principalId, JSON.stringify(scopes), sha256Hex(bearerToken), now);
-      return {
-        device: { id: deviceId, name: deviceName, principalId, scopes, createdAt: now },
-        bearerToken,
-      };
+    this.revokeExpiredPairingRelayCodes(now);
+    const out = this.db.transaction(() => {
+      const redeemed = this.redeemPairingCodeTx({ ...input, now });
+      this.authority.bumpRevision();
+      return redeemed;
     })();
+    this.evictPairingCaches({
+      codeIds: [out.consumedId],
+      ...(out.attemptId ? { attemptIds: [out.attemptId] } : {}),
+    });
+    return out.result;
   }
 
-  listDevices(limit = 200): PairedDeviceRecord[] {
+  renameDevice(deviceId: string, newName: string): boolean {
+    const clean = redactLocalText(newName.trim(), this.getExtraSecrets?.());
+    if (!clean) throw new Error('Device name cannot be empty');
+    const changed = this.db.query('UPDATE mod_paired_devices SET name = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(clean, deviceId).changes > 0;
+    if (changed) this.authority.bumpRevision();
+    return changed;
+  }
+
+  async createPairingHandoff(input: {
+    readonly baseUrl: string;
+    readonly offers?: readonly HandoffOfferKind[] | undefined;
+    readonly relayUrl?: string | undefined;
+    readonly label?: string | undefined;
+    readonly scopes?: readonly string[] | undefined;
+    readonly ttlMs?: number | undefined;
+    readonly attemptId?: string | undefined;
+    readonly mintedBy?: string | undefined;
+    readonly includeQr?: boolean | undefined;
+    readonly allowLoopbackRelay?: boolean | undefined;
+  }): Promise<PairingHandoffPayload> {
+    const validatedBaseUrl = validateHttpBaseUrl(input.baseUrl);
+    const now = this.nowFn();
+    this.revokeExpiredPairingRelayCodes(now);
+    const offers: HandoffOfferKind[] = input.offers && input.offers.length > 0
+      ? [...new Set(input.offers)]
+      : ['notifications', 'passkey'];
+    const trimmedRelayUrl = offers.includes('relay') && input.relayUrl?.trim() ? input.relayUrl.trim() : undefined;
+    // Validate relayUrl BEFORE minting any pairing code or relay code DB rows!
+    if (trimmedRelayUrl) {
+      validateRelayUrl(trimmedRelayUrl, { allowLoopback: input.allowLoopbackRelay });
+    }
+    const scopes = [...new Set((input.scopes ?? ['session:read', 'session:write']).map((s) => s.trim()).filter(Boolean))];
+    if (scopes.length === 0) throw new Error('Pairing code must specify at least one scope');
+    const scopesKey = [...scopes].sort().join('\0');
+    const mintedBy = input.mintedBy?.trim() || undefined;
+    if (mintedBy && this.isMinterRevoked(mintedBy)) {
+      throw new Error(`Refused creating pairing handoff for revoked minter "${mintedBy}"`);
+    }
+    const offersKey = [...offers].sort().join('\0');
+    const trimmedAttempt = input.attemptId?.trim() || undefined;
+    if (trimmedAttempt) {
+      const cached = this.handoffAttemptCache.get(trimmedAttempt);
+      if (cached) {
+        const dbRow = this.db.query<{ consumed_at: number | null }, [string]>(
+          'SELECT consumed_at FROM mod_pairing_codes WHERE id = ?',
+        ).get(cached.codeId);
+        if (cached.payload.expiresAt > now && dbRow && dbRow.consumed_at === null) {
+          if (
+            cached.scopesKey !== scopesKey
+            || cached.mintedBy !== mintedBy
+            || cached.baseUrl !== validatedBaseUrl
+            || cached.relayUrl !== trimmedRelayUrl
+            || cached.offersKey !== offersKey
+          ) {
+            throw new Error(`Pairing handoff attemptId "${trimmedAttempt}" already exists with different parameters`);
+          }
+          return cached.payload;
+        }
+        this.relayCodes.revokeByDevice(cached.codeId);
+        this.handoffAttemptCache.delete(trimmedAttempt);
+      }
+      const inFlight = this.inFlightHandoffs.get(trimmedAttempt);
+      if (inFlight) {
+        if (
+          inFlight.scopesKey !== scopesKey
+          || inFlight.mintedBy !== mintedBy
+          || inFlight.baseUrl !== validatedBaseUrl
+          || inFlight.relayUrl !== trimmedRelayUrl
+          || inFlight.offersKey !== offersKey
+        ) {
+          throw new Error(`Pairing handoff attemptId "${trimmedAttempt}" already exists with different parameters`);
+        }
+        return inFlight.promise;
+      }
+    }
+
+    const executeHandoff = async (): Promise<PairingHandoffPayload> => {
+      // Resolve async relay identity and VAPID key BEFORE starting the atomic SQLite transaction
+      const identity = trimmedRelayUrl ? await this.relayIdentity.getOrCreate() : undefined;
+      const vapidPublicKey = offers.includes('notifications')
+        ? this.getOrCreateVapidKeys().publicKeyBase64Url
+        : undefined;
+
+      // Atomically mint the pairing code, (optional) relay code, and (optional) QR matrix in a single
+      // SQLite transaction so a relay mint or QR payload-size failure rolls back all DB rows cleanly.
+      const committed = this.db.transaction(() => {
+        const txNow = this.nowFn();
+        this.revokeExpiredPairingRelayCodes(txNow);
+        const mintedTx = this.createPairingCodeTx({
+          scopes,
+          scopesKey,
+          offersKey,
+          ttlMs: input.ttlMs,
+          trimmedAttempt,
+          mintedBy,
+          offers,
+          now: txNow,
+        });
+        let relayPairing: string | undefined;
+        if (trimmedRelayUrl && identity) {
+          const safeLabel = input.label?.trim()
+            ? redactLocalText(input.label.trim(), this.getExtraSecrets?.())
+            : undefined;
+          const rc = this.relayCodes.mint({ deviceId: mintedTx.offer.id, name: safeLabel ?? 'Paired Device' });
+          relayPairing = encodeRelayPairingPayload(
+            {
+              p: 1,
+              u: trimmedRelayUrl,
+              r: identity.rendezvousId,
+              k: identity.publicKeyBase64Url,
+              c: rc.code,
+              ...(safeLabel ? { l: safeLabel } : {}),
+            },
+            { allowLoopback: input.allowLoopbackRelay },
+          );
+        }
+        const handoffUrl = buildPairingHandoffUrl({ baseUrl: validatedBaseUrl, code: mintedTx.offer.code, offers });
+        const qr = input.includeQr ? generatePairingQr(handoffUrl) : undefined;
+        return { mintedTx, relayPairing, handoffUrl, qr };
+      })();
+
+      const minted = committed.mintedTx.offer;
+      const handoffUrl = committed.handoffUrl;
+      const posture = evaluateOriginPosture(validatedBaseUrl);
+      const qr = committed.qr;
+      const payload: PairingHandoffPayload = {
+        code: minted.code,
+        handoffUrl,
+        offers,
+        ...(vapidPublicKey ? { vapidPublicKey } : {}),
+        ...(committed.relayPairing ? { relayPairing: committed.relayPairing } : {}),
+        posture,
+        ...(qr ? { qr } : {}),
+        expiresAt: minted.expiresAt,
+      };
+      // Populate caches ONLY after the SQLite transaction has committed
+      this.commitAttemptCacheUpdate(committed.mintedTx);
+      if (trimmedAttempt) {
+        if (this.handoffAttemptCache.size > 128) {
+          const oldest = this.handoffAttemptCache.keys().next().value;
+          if (oldest !== undefined) this.handoffAttemptCache.delete(oldest);
+        }
+        this.handoffAttemptCache.set(trimmedAttempt, {
+          payload,
+          codeId: minted.id,
+          scopesKey,
+          ...(mintedBy ? { mintedBy } : {}),
+          baseUrl: validatedBaseUrl,
+          ...(trimmedRelayUrl ? { relayUrl: trimmedRelayUrl } : {}),
+          offersKey,
+        });
+      }
+      return payload;
+    };
+
+    if (!trimmedAttempt) {
+      return executeHandoff();
+    }
+    const promise = executeHandoff();
+    this.inFlightHandoffs.set(trimmedAttempt, {
+      promise,
+      scopesKey,
+      ...(mintedBy ? { mintedBy } : {}),
+      baseUrl: validatedBaseUrl,
+      ...(trimmedRelayUrl ? { relayUrl: trimmedRelayUrl } : {}),
+      offersKey,
+    });
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightHandoffs.get(trimmedAttempt)?.promise === promise) {
+        this.inFlightHandoffs.delete(trimmedAttempt);
+      }
+    }
+  }
+
+  completePairingHandoff(input: {
+    readonly code: string;
+    readonly deviceName: string;
+    readonly principalId: string;
+    readonly viaRelay?: boolean | undefined;
+    readonly passkey?: { readonly credentialId: string; readonly publicKeyCoseBase64Url: string; readonly label?: string | undefined } | undefined;
+  }): { readonly device: PairedDeviceRecord; readonly bearerToken: string; readonly passkeyRegistered: boolean } {
+    if (input.passkey && input.viaRelay) {
+      throw new Error('Refused passkey registration during relayed pairing handoff — register passkeys on a direct local connection only.');
+    }
+    // Validate passkey inputs up front BEFORE consuming the pairing code or writing to SQLite
+    if (input.passkey) {
+      if (!input.passkey.credentialId.trim()) {
+        throw new Error('credentialId cannot be empty');
+      }
+      const decoded = decodeCosePublicKey(base64UrlDecode(input.passkey.publicKeyCoseBase64Url));
+      if (!decoded.ok) {
+        throw new Error(`Invalid passkey COSE public key (${decoded.code}): ${decoded.reason}`);
+      }
+    }
+    const now = this.nowFn();
+    this.revokeExpiredPairingRelayCodes(now);
+
+    // Execute pairing code redemption AND passkey registration in a single atomic SQLite transaction
+    const committed = this.db.transaction(() => {
+      const out = this.redeemPairingCodeTx({
+        code: input.code,
+        deviceName: input.deviceName,
+        principalId: input.principalId,
+        now,
+      });
+      let passkeyRegistered = false;
+      if (input.passkey && out.result.offers.includes('passkey')) {
+        this.stepUp.registerCredential({
+          credentialId: input.passkey.credentialId,
+          publicKeyCoseBase64Url: input.passkey.publicKeyCoseBase64Url,
+          label: input.passkey.label ?? out.result.device.name,
+          offeredTo: out.result.device.id,
+          viaRelay: input.viaRelay,
+        });
+        passkeyRegistered = true;
+      }
+      this.authority.bumpRevision();
+      return { out, passkeyRegistered };
+    })();
+
+    this.evictPairingCaches({
+      codeIds: [committed.out.consumedId],
+      ...(committed.out.attemptId ? { attemptIds: [committed.out.attemptId] } : {}),
+    });
+    return {
+      device: committed.out.result.device,
+      bearerToken: committed.out.result.bearerToken,
+      passkeyRegistered: committed.passkeyRegistered,
+    };
+  }
+
+  listDevices(limit = 200, options?: { readonly includeRevoked?: boolean | undefined }): PairedDeviceRecord[] {
     const clamped = Math.max(1, Math.min(500, Math.floor(Number.isFinite(limit) ? limit : 200)));
+    const includeRevoked = options?.includeRevoked ?? true;
+    const sql = includeRevoked
+      ? 'SELECT id, name, principal_id, scopes_json, revoked_at, created_at FROM mod_paired_devices ORDER BY created_at DESC LIMIT ?'
+      : 'SELECT id, name, principal_id, scopes_json, revoked_at, created_at FROM mod_paired_devices WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT ?';
     return this.db.query<
       { id: string; name: string; principal_id: string; scopes_json: string; revoked_at: number | null; created_at: number },
       [number]
-    >('SELECT id, name, principal_id, scopes_json, revoked_at, created_at FROM mod_paired_devices ORDER BY created_at DESC LIMIT ?').all(clamped).map((r) => ({
+    >(sql).all(clamped).map((r) => ({
       id: r.id,
       name: r.name,
       principalId: r.principal_id,
@@ -188,6 +911,13 @@ export class RemoteAccessService {
       createdAt: r.created_at,
       ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
     }));
+  }
+
+  isDeviceActive(deviceId: string): boolean {
+    const row = this.db.query<{ id: string }, [string]>(
+      'SELECT id FROM mod_paired_devices WHERE id = ? AND revoked_at IS NULL',
+    ).get(deviceId);
+    return row !== null && row !== undefined;
   }
 
   verifyDeviceToken(deviceId: string, bearerToken: string): { readonly valid: boolean; readonly scopes?: readonly string[]; readonly principalId?: string } {
@@ -201,15 +931,82 @@ export class RemoteAccessService {
     return { valid: true, scopes: JSON.parse(r.scopes_json) as string[], principalId: r.principal_id };
   }
 
-  revokeDevice(deviceId: string): boolean {
+  revokeDevice(deviceId: string, reason = 'revoked by owner'): boolean {
     const now = this.nowFn();
-    return this.db.transaction(() => {
-      const changed = this.db.query('UPDATE mod_paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, deviceId).changes > 0;
-      if (changed) {
+    const revokedIds: string[] = [];
+    const revokedPrincipals: string[] = [];
+    const invalidatedCodeIds: string[] = [];
+    const invalidatedAttemptIds: string[] = [];
+    const changed = this.db.transaction(() => {
+      const target = this.db.query<{ principal_id: string }, [string]>(
+        'SELECT principal_id FROM mod_paired_devices WHERE id = ? AND revoked_at IS NULL',
+      ).get(deviceId);
+      const updated = this.db.query('UPDATE mod_paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, deviceId).changes > 0;
+      if (updated) {
+        revokedIds.push(deviceId);
+        if (target?.principal_id) revokedPrincipals.push(target.principal_id);
+        this.authority.recordRevocation(deviceId, reason);
         this.db.query('DELETE FROM mod_push_subscriptions WHERE device_id = ?').run(deviceId);
+        this.relayCodes.revokeByDevice(deviceId);
+        this.continuations.revokeByDevice(deviceId);
+
+        // Full multi-level BFS cascade revoke over all descendants (`minted_by`)
+        const queue: string[] = [deviceId];
+        const visited = new Set<string>([deviceId]);
+        while (queue.length > 0) {
+          const parentId = queue.shift()!;
+          const children = this.db.query<{ id: string; principal_id: string }, [string]>(
+            'SELECT id, principal_id FROM mod_paired_devices WHERE minted_by = ? AND revoked_at IS NULL',
+          ).all(parentId);
+          for (const ch of children) {
+            if (visited.has(ch.id)) continue;
+            visited.add(ch.id);
+            const chUpdated = this.db.query(
+              'UPDATE mod_paired_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
+            ).run(now, ch.id).changes > 0;
+            if (chUpdated) {
+              this.authority.recordRevocation(ch.id, 'cascade-revoked', parentId);
+              this.db.query('DELETE FROM mod_push_subscriptions WHERE device_id = ?').run(ch.id);
+              this.relayCodes.revokeByDevice(ch.id);
+              this.continuations.revokeByDevice(ch.id);
+              revokedIds.push(ch.id);
+              revokedPrincipals.push(ch.principal_id);
+              queue.push(ch.id);
+            }
+          }
+        }
+
+        // Invalidate ALL unconsumed pairing codes minted by any revoked device and revoke their bound `pair_...` relay codes
+        for (const rid of revokedIds) {
+          this.stepUp.revokeRegistrationOffer(rid);
+          const pendingCodes = this.db.query<{ id: string; attempt_id: string | null }, [string]>(
+            'SELECT id, attempt_id FROM mod_pairing_codes WHERE minted_by = ? AND consumed_at IS NULL',
+          ).all(rid);
+          if (pendingCodes.length > 0) {
+            this.db.query(
+              'UPDATE mod_pairing_codes SET consumed_at = ? WHERE minted_by = ? AND consumed_at IS NULL',
+            ).run(now, rid);
+            for (const pc of pendingCodes) {
+              invalidatedCodeIds.push(pc.id);
+              if (pc.attempt_id) invalidatedAttemptIds.push(pc.attempt_id);
+              this.relayCodes.revokeByDevice(pc.id);
+            }
+          }
+        }
+
+        this.authority.bumpRevision();
       }
-      return changed;
+      return updated;
     })();
+    if (changed) {
+      this.evictPairingCaches({
+        codeIds: invalidatedCodeIds,
+        attemptIds: invalidatedAttemptIds,
+        minterIds: revokedIds,
+      });
+      this.authority.notifyRevocations(revokedIds, [...new Set(revokedPrincipals)]);
+    }
+    return changed;
   }
 
   registerPushSubscription(input: {
@@ -229,14 +1026,7 @@ export class RemoteAccessService {
       throw new Error('Web Push encryption requires both p256dh and auth keys together');
     }
     if (p256dh && auth) {
-      const pubBuf = Buffer.from(p256dh, 'base64url');
-      if (pubBuf.length !== 65 || pubBuf[0] !== 0x04) {
-        throw new Error('Invalid Web Push p256dh key (expected 65-byte uncompressed P-256 point in base64url)');
-      }
-      const authBuf = Buffer.from(auth, 'base64url');
-      if (authBuf.length !== 16) {
-        throw new Error('Invalid Web Push auth secret (expected 16-byte secret in base64url)');
-      }
+      decodeAndValidateWebPushKeys(p256dh, auth);
     }
     const existing = this.db.query<{ id: string; created_at: number }, [string, string]>(
       'SELECT id, created_at FROM mod_push_subscriptions WHERE device_id = ? AND endpoint = ? LIMIT 1',
@@ -286,26 +1076,43 @@ export class RemoteAccessService {
     const subs = this.db.query<{ id: string; endpoint: string; p256dh: string | null; auth: string | null }, [string]>(
       'SELECT id, endpoint, p256dh, auth FROM mod_push_subscriptions WHERE device_id = ? LIMIT 16',
     ).all(input.deviceId);
-    const safeTitle = redactLocalText(input.title.trim());
-    const safeBody = redactLocalText(input.body);
+    const secretValues = this.getExtraSecrets?.() ?? [];
+    const safeTitle = redactLocalText(input.title.trim(), secretValues);
+    const safeBody = redactLocalText(input.body, secretValues);
+    const safeData = input.data
+      ? (redactValue(input.data, 'local', { secretValues }) as Readonly<Record<string, unknown>>)
+      : undefined;
     let sent = 0;
     const errors: string[] = [];
+    const isSubActive = (subId: string): boolean => {
+      const row = this.db.query<{ id: string }, [string, string]>(
+        'SELECT id FROM mod_push_subscriptions WHERE id = ? AND device_id = ?',
+      ).get(subId, input.deviceId);
+      return row !== null && row !== undefined;
+    };
     for (const sub of subs) {
+      if (!this.isDeviceActive(input.deviceId)) break;
+      if (!isSubActive(sub.id)) continue;
       try {
         const safeEndpoint = validatePushEndpoint(sub.endpoint);
         if (this.pushDispatcher) {
+          if (!this.isDeviceActive(input.deviceId)) break;
+          if (!isSubActive(sub.id)) continue;
           const res = await this.pushDispatcher(safeEndpoint, {
             title: safeTitle,
             body: safeBody,
-            ...(input.data ? { data: input.data } : {}),
+            ...(safeData ? { data: safeData } : {}),
           });
           if (res.delivered) sent++;
         } else {
-          await assertSafePublicHttpUrlResolved(safeEndpoint);
+          const dest = await resolveSafePublicDestination(safeEndpoint, this.pushDnsLookupFn, { requireHttps: true });
+          if (!this.isDeviceActive(input.deviceId)) break;
+          if (!isSubActive(sub.id)) continue;
+          const requester = this.pushRequestFn ?? pinnedHttpRequestAnyAddress;
           const payloadJson = JSON.stringify({
             title: safeTitle,
             body: safeBody,
-            ...(input.data ? { data: input.data } : {}),
+            ...(safeData ? { data: safeData } : {}),
           });
           let resp: Response;
           if (sub.p256dh && sub.auth) {
@@ -315,16 +1122,18 @@ export class RemoteAccessService {
               clientPublicKeyBase64Url: sub.p256dh,
               authSecretBase64Url: sub.auth,
             });
-            const origin = new URL(safeEndpoint).origin;
-            const subject = process.env['GOODVIBES_VAPID_SUBJECT']?.trim() || 'https://goodvibes.dev';
+            const origin = dest.url.origin;
+            const envSubject = process.env['GOODVIBES_VAPID_SUBJECT']?.trim();
+            const subject = envSubject && isValidVapidSubject(envSubject)
+              ? envSubject
+              : DEFAULT_VAPID_SUBJECT;
             const signed = signVapidJwt({
               audience: origin,
               subject,
               privateKeyPem: vapid.privateKeyPem,
             });
-            resp = await fetch(safeEndpoint, {
+            resp = await requester(dest.url, dest.addresses, {
               method: 'POST',
-              redirect: 'error',
               headers: {
                 'content-type': 'application/octet-stream',
                 'content-encoding': 'aes128gcm',
@@ -336,26 +1145,32 @@ export class RemoteAccessService {
               body: new Uint8Array(enc.ciphertext),
             });
           } else {
-            resp = await fetch(safeEndpoint, {
+            resp = await requester(dest.url, dest.addresses, {
               method: 'POST',
-              redirect: 'error',
               headers: { 'content-type': 'application/json', ttl: '300' },
               signal: AbortSignal.timeout(15_000),
               body: payloadJson,
             });
           }
+          if (resp.status >= 300 && resp.status < 400) {
+            await resp.body?.cancel().catch(() => {});
+            throw new Error(`Refused HTTP ${resp.status} redirect from Web Push endpoint`);
+          }
+          await resp.body?.cancel().catch(() => {});
           if (resp.status === 404 || resp.status === 410) {
             // Prune dead browser push subscription per RFC 8030
             this.db.query('DELETE FROM mod_push_subscriptions WHERE id = ?').run(sub.id);
           } else if (resp.ok) {
             sent++;
+          } else {
+            errors.push(`Web Push endpoint returned HTTP ${resp.status}`);
           }
         }
       } catch (err) {
-        errors.push(redactLocalText(err instanceof Error ? err.message : String(err)));
+        errors.push(redactLocalText(err instanceof Error ? err.message : String(err), secretValues));
       }
     }
-    if (sent === 0 && errors.length > 0 && subs.length === errors.length) {
+    if (sent === 0 && errors.length > 0) {
       throw new Error(`Push dispatch failed: ${errors[0]}`);
     }
     return { sent };
@@ -382,7 +1197,7 @@ export class RemoteAccessService {
     readonly body: string;
     readonly data?: Readonly<Record<string, unknown>> | undefined;
   }): Promise<number> {
-    const devices = this.listDevices(100).filter((d) => !d.revokedAt);
+    const devices = this.listDevices(500, { includeRevoked: false });
     return Promise.all(
       devices.map((d) => this.dispatchPush({
         deviceId: d.id,
@@ -399,21 +1214,30 @@ interface QrVersionSpec {
   readonly size: number;
   readonly totalCodewords: number;
   readonly ecPerBlock: number;
-  readonly blocks: number;
+  readonly g1Blocks: number;
+  readonly g1Data: number;
+  readonly g2Blocks: number;
+  readonly g2Data: number;
   readonly alignments: readonly number[];
 }
 
-// ISO/IEC 18004 EC-Level L tables (versions 1..9, byte mode, up to 230 UTF-8 bytes)
+// ISO/IEC 18004 EC-Level L tables (versions 1..15, byte mode, up to 520 UTF-8 bytes)
 const QR_EC_L_SPECS: readonly QrVersionSpec[] = [
-  { version: 1, size: 21, totalCodewords: 26, ecPerBlock: 7, blocks: 1, alignments: [] },
-  { version: 2, size: 25, totalCodewords: 44, ecPerBlock: 10, blocks: 1, alignments: [6, 18] },
-  { version: 3, size: 29, totalCodewords: 70, ecPerBlock: 15, blocks: 1, alignments: [6, 22] },
-  { version: 4, size: 33, totalCodewords: 100, ecPerBlock: 20, blocks: 1, alignments: [6, 26] },
-  { version: 5, size: 37, totalCodewords: 134, ecPerBlock: 26, blocks: 1, alignments: [6, 30] },
-  { version: 6, size: 41, totalCodewords: 172, ecPerBlock: 18, blocks: 2, alignments: [6, 34] },
-  { version: 7, size: 45, totalCodewords: 196, ecPerBlock: 20, blocks: 2, alignments: [6, 22, 38] },
-  { version: 8, size: 49, totalCodewords: 242, ecPerBlock: 24, blocks: 2, alignments: [6, 24, 42] },
-  { version: 9, size: 53, totalCodewords: 292, ecPerBlock: 30, blocks: 2, alignments: [6, 26, 46] },
+  { version: 1, size: 21, totalCodewords: 26, ecPerBlock: 7, g1Blocks: 1, g1Data: 19, g2Blocks: 0, g2Data: 0, alignments: [] },
+  { version: 2, size: 25, totalCodewords: 44, ecPerBlock: 10, g1Blocks: 1, g1Data: 34, g2Blocks: 0, g2Data: 0, alignments: [6, 18] },
+  { version: 3, size: 29, totalCodewords: 70, ecPerBlock: 15, g1Blocks: 1, g1Data: 55, g2Blocks: 0, g2Data: 0, alignments: [6, 22] },
+  { version: 4, size: 33, totalCodewords: 100, ecPerBlock: 20, g1Blocks: 1, g1Data: 80, g2Blocks: 0, g2Data: 0, alignments: [6, 26] },
+  { version: 5, size: 37, totalCodewords: 134, ecPerBlock: 26, g1Blocks: 1, g1Data: 108, g2Blocks: 0, g2Data: 0, alignments: [6, 30] },
+  { version: 6, size: 41, totalCodewords: 172, ecPerBlock: 18, g1Blocks: 2, g1Data: 68, g2Blocks: 0, g2Data: 0, alignments: [6, 34] },
+  { version: 7, size: 45, totalCodewords: 196, ecPerBlock: 20, g1Blocks: 2, g1Data: 78, g2Blocks: 0, g2Data: 0, alignments: [6, 22, 38] },
+  { version: 8, size: 49, totalCodewords: 242, ecPerBlock: 24, g1Blocks: 2, g1Data: 97, g2Blocks: 0, g2Data: 0, alignments: [6, 24, 42] },
+  { version: 9, size: 53, totalCodewords: 292, ecPerBlock: 30, g1Blocks: 2, g1Data: 116, g2Blocks: 0, g2Data: 0, alignments: [6, 26, 46] },
+  { version: 10, size: 57, totalCodewords: 346, ecPerBlock: 18, g1Blocks: 2, g1Data: 68, g2Blocks: 2, g2Data: 69, alignments: [6, 28, 50] },
+  { version: 11, size: 61, totalCodewords: 404, ecPerBlock: 20, g1Blocks: 4, g1Data: 81, g2Blocks: 0, g2Data: 0, alignments: [6, 30, 54] },
+  { version: 12, size: 65, totalCodewords: 466, ecPerBlock: 24, g1Blocks: 2, g1Data: 92, g2Blocks: 2, g2Data: 93, alignments: [6, 32, 58] },
+  { version: 13, size: 69, totalCodewords: 532, ecPerBlock: 26, g1Blocks: 4, g1Data: 107, g2Blocks: 0, g2Data: 0, alignments: [6, 34, 62] },
+  { version: 14, size: 73, totalCodewords: 581, ecPerBlock: 30, g1Blocks: 3, g1Data: 115, g2Blocks: 1, g2Data: 116, alignments: [6, 26, 46, 66] },
+  { version: 15, size: 77, totalCodewords: 655, ecPerBlock: 22, g1Blocks: 5, g1Data: 87, g2Blocks: 1, g2Data: 88, alignments: [6, 26, 48, 70] },
 ];
 
 function gfMul(a: number, b: number): number {
@@ -456,17 +1280,21 @@ function reedSolomonEcc(data: readonly number[], ecLen: number): number[] {
 
 function encodeQrMatrix(payload: string): boolean[][] {
   const bytes = Buffer.from(payload, 'utf8');
-  const spec = QR_EC_L_SPECS.find((s) => (s.totalCodewords - s.ecPerBlock * s.blocks) >= bytes.length + 2);
+  const spec = QR_EC_L_SPECS.find((s) => {
+    const cap = s.g1Blocks * s.g1Data + s.g2Blocks * s.g2Data;
+    const headerBytes = s.version >= 10 ? 3 : 2;
+    return cap >= bytes.length + headerBytes;
+  });
   if (!spec) {
-    throw new Error(`QR payload too long (${bytes.length} bytes, max 230 bytes)`);
+    throw new Error(`QR payload too long (${bytes.length} bytes, max 520 bytes)`);
   }
-  const dataCapacity = spec.totalCodewords - spec.ecPerBlock * spec.blocks;
+  const dataCapacity = spec.g1Blocks * spec.g1Data + spec.g2Blocks * spec.g2Data;
   const bits: number[] = [];
   const pushBits = (val: number, len: number): void => {
     for (let i = len - 1; i >= 0; i -= 1) bits.push((val >> i) & 1);
   };
   pushBits(0b0100, 4); // Byte mode
-  pushBits(bytes.length, 8);
+  pushBits(bytes.length, spec.version >= 10 ? 16 : 8);
   for (const b of bytes) pushBits(b, 8);
   const maxDataBits = dataCapacity * 8;
   for (let i = 0; i < 4 && bits.length < maxDataBits; i += 1) bits.push(0);
@@ -483,18 +1311,28 @@ function encodeQrMatrix(payload: string): boolean[][] {
     padToggle += 1;
   }
 
-  // Split into uniform EC blocks and interleave data + ECC codewords
-  const blockLen = dataCapacity / spec.blocks;
+  // Split into Group 1 & Group 2 RS blocks and interleave data + ECC codewords per ISO/IEC 18004 §8.6
   const dataBlocks: number[][] = [];
   const eccBlocks: number[][] = [];
-  for (let b = 0; b < spec.blocks; b += 1) {
-    const slice = dataCodewords.slice(b * blockLen, (b + 1) * blockLen);
+  let cwOffset = 0;
+  for (let b = 0; b < spec.g1Blocks; b += 1) {
+    const slice = dataCodewords.slice(cwOffset, cwOffset + spec.g1Data);
+    cwOffset += spec.g1Data;
     dataBlocks.push(slice);
     eccBlocks.push(reedSolomonEcc(slice, spec.ecPerBlock));
   }
+  for (let b = 0; b < spec.g2Blocks; b += 1) {
+    const slice = dataCodewords.slice(cwOffset, cwOffset + spec.g2Data);
+    cwOffset += spec.g2Data;
+    dataBlocks.push(slice);
+    eccBlocks.push(reedSolomonEcc(slice, spec.ecPerBlock));
+  }
+  const maxBlockLen = Math.max(spec.g1Data, spec.g2Data);
   const finalCodewords: number[] = [];
-  for (let i = 0; i < blockLen; i += 1) {
-    for (const blk of dataBlocks) finalCodewords.push(blk[i]!);
+  for (let i = 0; i < maxBlockLen; i += 1) {
+    for (const blk of dataBlocks) {
+      if (i < blk.length) finalCodewords.push(blk[i]!);
+    }
   }
   for (let i = 0; i < spec.ecPerBlock; i += 1) {
     for (const blk of eccBlocks) finalCodewords.push(blk[i]!);
@@ -534,10 +1372,10 @@ function encodeQrMatrix(payload: string): boolean[][] {
     setFunc(i, 6, i % 2 === 0);
   }
 
-  // Alignment patterns
+  // Alignment patterns (skip ONLY the 3 finder corners, never timing-pattern intersections on row/col 6)
   for (const r of spec.alignments) {
     for (const c of spec.alignments) {
-      if (isFunc[r]![c]) continue;
+      if ((r < 9 && c < 9) || (r < 9 && c >= size - 8) || (r >= size - 8 && c < 9)) continue;
       for (let dr = -2; dr <= 2; dr += 1) {
         for (let dc = -2; dc <= 2; dc += 1) {
           const d = Math.max(Math.abs(dr), Math.abs(dc));
@@ -637,23 +1475,22 @@ export function generatePairingQr(payload: string): { readonly url: string; read
   return { url: payload, svg, ascii: asciiLines.join('\n') };
 }
 
+/** Maximum Web Push plaintext bytes so the full RFC 8291 `aes128gcm` body (86B header + 1B delimiter + 16B GCM tag) stays <= 4096 bytes. */
+export const PUSH_MAX_PLAINTEXT_BYTES = 3993;
+
 /** RFC 8291 + RFC 8188 AES-128-GCM Web Push payload encryption using P-256 ECDH & HKDF-SHA256. */
 export function encryptWebPushPayload(input: {
   readonly plaintext: string;
   readonly clientPublicKeyBase64Url: string;
   readonly authSecretBase64Url: string;
 }): { readonly ciphertext: Buffer; readonly serverPublicKeyBase64Url: string; readonly saltBase64Url: string } {
-  const clientPub = Buffer.from(input.clientPublicKeyBase64Url, 'base64url');
-  if (clientPub.length !== 65 || clientPub[0] !== 0x04) {
-    throw new Error('Invalid Web Push clientPublicKeyBase64Url (expected 65-byte uncompressed P-256 point)');
-  }
-  const authSecret = Buffer.from(input.authSecretBase64Url, 'base64url');
-  if (authSecret.length !== 16) {
-    throw new Error('Invalid Web Push authSecretBase64Url (expected 16-byte secret)');
-  }
+  const { clientPub, authSecret } = decodeAndValidateWebPushKeys(
+    input.clientPublicKeyBase64Url,
+    input.authSecretBase64Url,
+  );
   const plaintextBuf = Buffer.from(input.plaintext, 'utf8');
-  if (plaintextBuf.length > 4079) {
-    throw new Error(`Web Push plaintext exceeds single-record RFC 8188 limit (${plaintextBuf.length} > 4079 bytes)`);
+  if (plaintextBuf.length > PUSH_MAX_PLAINTEXT_BYTES) {
+    throw new Error(`Web Push plaintext exceeds RFC 8291 4096-byte body limit (${plaintextBuf.length} > ${PUSH_MAX_PLAINTEXT_BYTES} bytes)`);
   }
   const ecdh = createECDH('prime256v1');
   ecdh.generateKeys();
@@ -685,6 +1522,10 @@ export function encryptWebPushPayload(input: {
 
 /** Sign a VAPID ES256 JWT (RFC 8292) for Web Push endpoint authentication. */
 export function signVapidJwt(input: { readonly audience: string; readonly subject: string; readonly privateKeyPem?: string | undefined }): { readonly jwt: string; readonly publicKeyPem: string } {
+  const subject = input.subject.trim();
+  if (!isValidVapidSubject(subject)) {
+    throw new Error('Invalid VAPID subject (expected a mailto: address with a dotted domain or an https: URL)');
+  }
   const pair = input.privateKeyPem
     ? {
         privateKey: input.privateKeyPem,
@@ -695,7 +1536,7 @@ export function signVapidJwt(input: { readonly audience: string; readonly subjec
   const payload = Buffer.from(JSON.stringify({
     aud: input.audience,
     exp: Math.floor(Date.now() / 1000) + 12 * 3600,
-    sub: input.subject,
+    sub: subject,
   })).toString('base64url');
   const signingInput = `${header}.${payload}`;
   const signer = createSign('SHA256');
@@ -710,16 +1551,45 @@ export interface RemoteAccessCallerPrincipal {
   readonly deviceId?: string | undefined;
 }
 
+const HttpBaseUrlSchema = z.string().url().superRefine((val, ctx) => {
+  try {
+    validateHttpBaseUrl(val);
+  } catch (err) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: err instanceof Error ? err.message : 'baseUrl must use http:// or https:// without credentials',
+    });
+  }
+});
+
 export function createRemoteAccessModule(
   db: Database,
   pushDispatcher?: PushDispatcherFn,
   onServiceReady?: (svc: RemoteAccessService | null) => void,
   onDeviceRevoked?: (deviceId: string) => void,
   getCallerPrincipal?: () => RemoteAccessCallerPrincipal | undefined,
+  options?: {
+    readonly secretStore?: RelaySecretStorePort | undefined;
+    readonly defaultRelayUrl?: (() => string | undefined) | undefined;
+    readonly isRelayedCaller?: (() => boolean) | undefined;
+    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+    readonly getRelayReachabilitySnapshot?: (() => RelayReachabilitySnapshot | null | undefined) | undefined;
+    readonly onRelayCodeRevoked?: ((event: { readonly codeId?: string | undefined; readonly deviceId?: string | undefined }) => void) | undefined;
+    readonly onRelayIdentityRotated?: (() => void) | undefined;
+    readonly resolveWebAuthnPolicy?: (() => { readonly rpId: string; readonly expectedOrigins: readonly string[] }) | undefined;
+    readonly isStepUpRequired?: (() => boolean) | undefined;
+  },
 ): GoodVibesModule {
   let service: RemoteAccessService | null = null;
+  let unsubRevoked: (() => void) | null = null;
   const getService = (): RemoteAccessService => {
-    if (!service) service = new RemoteAccessService(db, undefined, pushDispatcher);
+    if (!service) {
+      service = new RemoteAccessService(db, undefined, pushDispatcher, {
+        secretStore: options?.secretStore,
+        getExtraSecrets: options?.getExtraSecrets,
+        isStepUpRequired: options?.isStepUpRequired,
+      });
+    }
     return service;
   };
   const assertDeviceAccess = (targetDeviceId: string): RemoteAccessCallerPrincipal | undefined => {
@@ -729,35 +1599,95 @@ export function createRemoteAccessModule(
     }
     return caller;
   };
+  const resolvePairingMintedBy = (requestedMintedBy?: string): string | undefined => {
+    const caller = getCallerPrincipal?.();
+    if (caller && caller.kind !== 'owner') {
+      const callerDeviceId = caller.deviceId?.trim();
+      if (!callerDeviceId) {
+        throw new Error('Forbidden: paired device caller lacks a valid deviceId');
+      }
+      const requested = requestedMintedBy?.trim();
+      if (requested && requested !== callerDeviceId) {
+        throw new Error(`Forbidden: paired device "${callerDeviceId}" cannot spoof mintedBy "${requested}"`);
+      }
+      return callerDeviceId;
+    }
+    return requestedMintedBy?.trim() || undefined;
+  };
   return defineModule({
     manifest: {
       id: 'mod-remote-access',
-      name: 'Remote Access & Pairing',
+      name: 'Remote Access, E2EE Relay & WebAuthn Step-Up',
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
-      description: 'One-time pairing codes, paired device/principal registry, token revocation, and HTTPS push relay dispatch',
+      description: 'Zero-knowledge E2EE relay, Noise-NK secure channel, WebAuthn passkey step-up, multi-offer pairing handoffs, guided HTTPS, and RFC 8291 Web Push',
       capabilities: [
+        'remote.pairingQr',
         'remote.createPairingCode',
         'remote.redeemPairingCode',
         'remote.listDevices',
+        'remote.renameDevice',
         'remote.verifyDeviceToken',
         'remote.revokeDevice',
+        'remote.vapidKey',
         'remote.registerPush',
         'remote.unregisterPush',
         'remote.dispatchPush',
+        'relay.identity.get',
+        'relay.identity.rotate',
+        'relay.pairing.mint',
+        'relay.codes.list',
+        'relay.codes.revoke',
+        'relay.reachability.status',
+        'relay.reachability.probe',
+        'stepup.registration.begin',
+        'stepup.registration.complete',
+        'stepup.credentials.register',
+        'stepup.credentials.list',
+        'stepup.credentials.remove',
+        'stepup.challenge.mint',
+        'stepup.requirement.admit',
+        'pairing.handoff.create',
+        'pairing.handoff.complete',
+        'pairing.posture.get',
+        'pairing.guidedHttps',
+        'pairing.stableHost',
+        'pairing.authority.snapshot',
+        'pairing.authority.sync',
+        'pairing.companion.mint',
+        'pairing.companion.rotate',
+        'pairing.companion.revoke',
+        'pairing.companion.list',
+        'pairing.continuation.mint',
+        'pairing.continuation.redeem',
       ],
     },
     setup(ctx) {
-      onServiceReady?.(getService());
+      const svc = getService();
+      onServiceReady?.(svc);
+      if (onDeviceRevoked) {
+        unsubRevoked = svc.authority.onRevoked((ev) => {
+          for (const deviceId of ev.deviceIds) {
+            try {
+              onDeviceRevoked(deviceId);
+            } catch {
+              /* observer error never aborts cascade revocation disconnects */
+            }
+          }
+        });
+      }
       ctx.registerRpc({
         method: 'remote.pairingQr',
         riskClass: 'admin',
         description: 'Mint a single-use pairing code with SVG and terminal ASCII QR matrix for `#pair=` handoff',
-        inputSchema: z.object({ baseUrl: z.string().url().optional(), ttlMs: z.number().int().positive().max(3_600_000).optional() }).optional(),
+        inputSchema: z.object({ baseUrl: HttpBaseUrlSchema.optional(), ttlMs: z.number().int().positive().max(3_600_000).optional() }).optional(),
         handler: async (p) => {
-          const minted = getService().createPairingCode({ ttlMs: p?.ttlMs ?? 300_000 });
-          const handoffUrl = `${(p?.baseUrl ?? 'http://127.0.0.1:4878').replace(/\/$/, '')}/#pair=${encodeURIComponent(minted.code)}`;
-          return { ...minted, ...generatePairingQr(handoffUrl) };
+          const mintedBy = resolvePairingMintedBy();
+          return getService().createPairingQr({
+            ...(p?.baseUrl !== undefined ? { baseUrl: p.baseUrl } : {}),
+            ...(p?.ttlMs !== undefined ? { ttlMs: p.ttlMs } : {}),
+            ...(mintedBy !== undefined ? { mintedBy } : {}),
+          });
         },
       });
       ctx.registerRpc({
@@ -765,7 +1695,13 @@ export function createRemoteAccessModule(
         riskClass: 'admin',
         description: 'Mint a short-lived one-time device pairing code',
         inputSchema: z.object({ scopes: z.array(z.string().min(1)).optional(), ttlMs: z.number().int().positive().optional() }).optional(),
-        handler: async (p) => getService().createPairingCode(p ?? {}),
+        handler: async (p) => {
+          const mintedBy = resolvePairingMintedBy();
+          return getService().createPairingCode({
+            ...(p ?? {}),
+            ...(mintedBy !== undefined ? { mintedBy } : {}),
+          });
+        },
       });
       ctx.registerRpc({
         method: 'remote.redeemPairingCode',
@@ -776,7 +1712,7 @@ export function createRemoteAccessModule(
       });
       ctx.registerRpc({
         method: 'remote.listDevices',
-        riskClass: 'read',
+        riskClass: 'admin',
         description: 'List paired remote devices (without bearer tokens)',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ devices: getService().listDevices() }),
@@ -791,11 +1727,13 @@ export function createRemoteAccessModule(
       ctx.registerRpc({
         method: 'remote.revokeDevice',
         riskClass: 'admin',
-        description: 'Revoke a paired device and remove its push subscriptions',
-        inputSchema: z.object({ deviceId: z.string().min(1) }),
+        description: 'Revoke a paired device and remove its push subscriptions, relay codes, and continuations',
+        inputSchema: z.object({ deviceId: z.string().min(1), reason: z.string().optional() }),
         handler: async (p) => {
-          const revoked = getService().revokeDevice(p.deviceId);
-          if (revoked) onDeviceRevoked?.(p.deviceId);
+          const revoked = getService().revokeDevice(p.deviceId, p.reason);
+          if (revoked) {
+            options?.onRelayCodeRevoked?.({ deviceId: p.deviceId });
+          }
           return { revoked };
         },
       });
@@ -815,7 +1753,7 @@ export function createRemoteAccessModule(
         description: 'Register or update an HTTPS push notification subscription (RFC 8291 p256dh + auth keys) for an active paired device',
         inputSchema: z.object({
           deviceId: z.string().min(1),
-          endpoint: z.string().min(1),
+          endpoint: z.string().min(1).max(MAX_PUSH_ENDPOINT_LENGTH),
           p256dh: z.string().min(16).optional(),
           auth: z.string().min(8).optional(),
         }),
@@ -833,7 +1771,7 @@ export function createRemoteAccessModule(
         description: 'Remove one or all Web Push subscriptions for a paired device',
         inputSchema: z.object({
           deviceId: z.string().min(1),
-          endpoint: z.string().min(1).optional(),
+          endpoint: z.string().min(1).max(MAX_PUSH_ENDPOINT_LENGTH).optional(),
         }),
         handler: async (p) => {
           assertDeviceAccess(p.deviceId);
@@ -844,15 +1782,526 @@ export function createRemoteAccessModule(
         method: 'remote.dispatchPush',
         riskClass: 'network',
         description: 'Dispatch a redacted push notification to a paired device',
-        inputSchema: z.object({ deviceId: z.string().min(1), title: z.string().trim().min(1), body: z.string() }),
+        inputSchema: z.object({
+          deviceId: z.string().min(1),
+          title: z.string().trim().min(1),
+          body: z.string(),
+          data: z.record(z.string(), z.unknown()).optional(),
+        }),
         handler: async (p) => {
           assertDeviceAccess(p.deviceId);
           return getService().dispatchPush(p);
         },
       });
+      ctx.registerRpc({
+        method: 'remote.renameDevice',
+        riskClass: 'admin',
+        description: 'Rename an active paired remote device',
+        inputSchema: z.object({ deviceId: z.string().min(1), name: z.string().trim().min(1) }),
+        handler: async (p) => ({ renamed: getService().renameDevice(p.deviceId, p.name) }),
+      });
+      ctx.registerRpc({
+        method: 'relay.identity.get',
+        riskClass: 'admin',
+        description: 'Return the daemon self-certifying E2EE relay rendezvousId and static public keys',
+        inputSchema: z.object({}).optional(),
+        handler: async () => {
+          const id = await getService().relayIdentity.getOrCreate();
+          return { rendezvousId: id.rendezvousId, publicKeyBase64Url: id.publicKeyBase64Url };
+        },
+      });
+      ctx.registerRpc({
+        method: 'relay.identity.rotate',
+        riskClass: 'admin',
+        description: 'Rotate the daemon persistent E2EE relay identity keypair in encrypted secret storage',
+        inputSchema: z.object({}).optional(),
+        handler: async () => {
+          const id = await getService().relayIdentity.rotate();
+          options?.onRelayIdentityRotated?.();
+          return { rendezvousId: id.rendezvousId, publicKeyBase64Url: id.publicKeyBase64Url };
+        },
+      });
+      ctx.registerRpc({
+        method: 'relay.pairing.mint',
+        riskClass: 'admin',
+        description: 'Mint a per-device revocable relay code and compact `gvrelay1.*` QR payload',
+        inputSchema: z.object({
+          deviceId: z.string().trim().min(1),
+          name: z.string().min(1),
+          relayUrl: z.string().url().optional(),
+          label: z.string().optional(),
+        }),
+        handler: async (p) => {
+          const caller = getCallerPrincipal?.();
+          let callerDeviceId: string | undefined;
+          if (caller && caller.kind !== 'owner') {
+            const cleanCaller = caller.deviceId?.trim();
+            if (!cleanCaller) {
+              throw new Error('Forbidden: paired device caller lacks a valid deviceId');
+            }
+            callerDeviceId = cleanCaller;
+          }
+          const relayUrl = (p.relayUrl ?? options?.defaultRelayUrl?.() ?? 'wss://relay.goodvibes.dev/ws').trim();
+          // Validate relayUrl BEFORE resolving identity or starting DB transaction!
+          validateRelayUrl(relayUrl);
+          const svc = getService();
+          const identity = await svc.relayIdentity.getOrCreate();
+          return db.transaction(() => {
+            svc.revokeExpiredPairingRelayCodes();
+            svc.assertRelayCodeTargetValid(p.deviceId, callerDeviceId);
+            const extraSecrets = options?.getExtraSecrets?.();
+            const safeName = redactLocalText(p.name, extraSecrets);
+            const safeLabel = p.label?.trim() ? redactLocalText(p.label.trim(), extraSecrets) : undefined;
+            const minted = svc.relayCodes.mint({ deviceId: p.deviceId, name: safeName });
+            const payload = encodeRelayPairingPayload({
+              p: 1,
+              u: relayUrl,
+              r: identity.rendezvousId,
+              k: identity.publicKeyBase64Url,
+              c: minted.code,
+              ...(safeLabel ? { l: safeLabel } : {}),
+            });
+            const qr = generatePairingQr(payload);
+            return { record: minted.record, payload, qr };
+          })();
+        },
+      });
+      ctx.registerRpc({
+        method: 'relay.codes.list',
+        riskClass: 'admin',
+        description: 'List per-device relay access codes (metadata only)',
+        inputSchema: z.object({ includeRevoked: z.boolean().optional() }).optional(),
+        handler: async (p) => {
+          const svc = getService();
+          svc.revokeExpiredPairingRelayCodes();
+          return { codes: svc.relayCodes.list(p?.includeRevoked ?? false) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'relay.codes.revoke',
+        riskClass: 'admin',
+        description: 'Revoke a per-device relay access code and immediately sever any active pipes presenting it',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          const revoked = getService().relayCodes.revoke(p.id);
+          if (revoked) {
+            getService().authority.bumpRevision();
+            options?.onRelayCodeRevoked?.({ codeId: p.id });
+          }
+          return { revoked };
+        },
+      });
+      ctx.registerRpc({
+        method: 'relay.reachability.status',
+        riskClass: 'admin',
+        description: 'Return live relay reachability controller snapshot, plain-language status, and configured relay URL',
+        inputSchema: z.object({}).strict().optional(),
+        handler: async () => {
+          const live = options?.getRelayReachabilitySnapshot?.();
+          if (live) return live;
+          const url = options?.defaultRelayUrl?.() ?? '';
+          return {
+            enabled: false,
+            status: 'disabled' as const,
+            relayUrl: url,
+            rendezvousId: null,
+            activePipes: 0,
+            lastRefusal: null,
+            lastError: null,
+            words: describeRelayStatus('disabled', url),
+          };
+        },
+      });
+      ctx.registerRpc({
+        method: 'relay.reachability.probe',
+        riskClass: 'admin',
+        description: 'Probe a public relay URL /health endpoint via IP-pinned SSRF-safe HTTPS',
+        inputSchema: z.object({ relayUrl: z.string().min(1), timeoutMs: z.number().int().positive().max(30_000).optional() }),
+        handler: async (p) => probeRelayReachability(p.relayUrl, {
+          timeoutMs: p.timeoutMs,
+          getExtraSecrets: options?.getExtraSecrets,
+        }),
+      });
+      ctx.registerRpc({
+        method: 'stepup.registration.begin',
+        riskClass: 'admin',
+        description: 'Begin a WebAuthn passkey registration ceremony (forbidden over relay)',
+        inputSchema: z.object({
+          principalId: z.string().min(1),
+          rpId: z.string().min(1).optional(),
+          label: z.string().min(1),
+          ttlMs: z.number().int().positive().optional(),
+        }),
+        handler: async (p) => {
+          const svc = getService();
+          const caller = getCallerPrincipal?.();
+          const policy = options?.resolveWebAuthnPolicy?.();
+          let effectiveRpId: string;
+          if (policy) {
+            if (p.rpId !== undefined && p.rpId.trim().toLowerCase() !== policy.rpId.toLowerCase()) {
+              throw new Error(`Forbidden: rpId "${p.rpId}" does not match daemon WebAuthn policy ("${policy.rpId}")`);
+            }
+            effectiveRpId = policy.rpId;
+          } else {
+            const suppliedRpId = p.rpId?.trim();
+            if (!suppliedRpId) {
+              throw new Error('rpId is required when daemon WebAuthn policy is not configured');
+            }
+            effectiveRpId = suppliedRpId;
+          }
+          if (caller && caller.kind !== 'owner') {
+            if (!caller.deviceId || !svc.stepUp.hasValidRegistrationOffer(caller.deviceId)) {
+              throw new Error('Forbidden: paired device does not have a valid passkey registration offer');
+            }
+            return svc.stepUp.mintRegistrationChallenge({
+              principalId: caller.deviceId,
+              rpId: effectiveRpId,
+              label: p.label,
+              ttlMs: p.ttlMs,
+              offeredTo: caller.deviceId,
+              viaRelay: options?.isRelayedCaller?.() ?? false,
+            });
+          }
+          return svc.stepUp.mintRegistrationChallenge({
+            principalId: p.principalId,
+            rpId: effectiveRpId,
+            label: p.label,
+            ttlMs: p.ttlMs,
+            viaRelay: options?.isRelayedCaller?.() ?? false,
+          });
+        },
+      });
+      ctx.registerRpc({
+        method: 'stepup.registration.complete',
+        riskClass: 'admin',
+        description: 'Complete a WebAuthn passkey registration ceremony after verifying attestationObject/authData (forbidden over relay)',
+        inputSchema: z.object({
+          challenge: z.string().min(1),
+          expectedOrigin: HttpBaseUrlSchema.optional(),
+          clientDataJSONBase64Url: z.string().min(1),
+          attestationObjectBase64Url: z.string().min(1).optional(),
+          authenticatorDataBase64Url: z.string().min(1).optional(),
+          requireUserVerification: z.boolean().optional(),
+        }),
+        handler: async (p) => {
+          const svc = getService();
+          const caller = getCallerPrincipal?.();
+          const isNonOwner = Boolean(caller && caller.kind !== 'owner');
+          if (isNonOwner) {
+            if (!caller?.deviceId || !svc.stepUp.hasValidRegistrationOffer(caller.deviceId)) {
+              throw new Error('Forbidden: paired device does not have a valid passkey registration offer');
+            }
+          }
+          const policy = options?.resolveWebAuthnPolicy?.();
+          let effectiveExpectedOrigin: string | readonly string[];
+          if (policy) {
+            const normalizedAllowed = policy.expectedOrigins.map((o) => {
+              try {
+                return new URL(o).origin.toLowerCase();
+              } catch {
+                return o.trim().toLowerCase();
+              }
+            });
+            if (p.expectedOrigin !== undefined) {
+              const normalizedSupplied = new URL(validateHttpBaseUrl(p.expectedOrigin)).origin.toLowerCase();
+              if (!normalizedAllowed.includes(normalizedSupplied)) {
+                throw new Error(`Forbidden: expectedOrigin "${normalizedSupplied}" is not permitted by daemon WebAuthn policy`);
+              }
+              effectiveExpectedOrigin = normalizedSupplied;
+            } else {
+              effectiveExpectedOrigin = normalizedAllowed;
+            }
+          } else {
+            if (!p.expectedOrigin) {
+              throw new Error('expectedOrigin is required when daemon WebAuthn policy is not configured');
+            }
+            effectiveExpectedOrigin = new URL(validateHttpBaseUrl(p.expectedOrigin)).origin.toLowerCase();
+          }
+          return svc.stepUp.completeRegistration({
+            challenge: p.challenge,
+            expectedOrigin: effectiveExpectedOrigin,
+            registration: {
+              clientDataJSONBase64Url: p.clientDataJSONBase64Url,
+              ...(p.attestationObjectBase64Url ? { attestationObjectBase64Url: p.attestationObjectBase64Url } : {}),
+              ...(p.authenticatorDataBase64Url ? { authenticatorDataBase64Url: p.authenticatorDataBase64Url } : {}),
+            },
+            ...(isNonOwner && caller?.deviceId ? { callerPrincipalId: caller.deviceId, callerIsNonOwner: true } : {}),
+            requireUserVerification: isNonOwner ? true : (p.requireUserVerification ?? true),
+            viaRelay: options?.isRelayedCaller?.() ?? false,
+          });
+        },
+      });
+      ctx.registerRpc({
+        method: 'stepup.credentials.register',
+        riskClass: 'admin',
+        description: 'Register a WebAuthn passkey credential (ES256/EdDSA/RS256) for relayed mutation step-up (forbidden over relay)',
+        inputSchema: z.object({
+          credentialId: z.string().min(1),
+          publicKeyCoseBase64Url: z.string().min(1),
+          label: z.string().min(1),
+          initialSignCount: z.number().int().min(0).optional(),
+        }),
+        handler: async (p) => {
+          const svc = getService();
+          const caller = getCallerPrincipal?.();
+          if (caller && caller.kind !== 'owner') {
+            throw new Error('Forbidden: paired devices must complete the WebAuthn registration ceremony (stepup.registration.begin / stepup.registration.complete)');
+          }
+          return svc.stepUp.registerCredential({
+            ...p,
+            viaRelay: options?.isRelayedCaller?.() ?? false,
+          });
+        },
+      });
+      ctx.registerRpc({
+        method: 'stepup.credentials.list',
+        riskClass: 'admin',
+        description: 'List registered WebAuthn step-up passkeys',
+        inputSchema: z.object({ includeRevoked: z.boolean().optional() }).optional(),
+        handler: async (p) => ({ credentials: getService().stepUp.listCredentials(p?.includeRevoked ?? false) }),
+      });
+      ctx.registerRpc({
+        method: 'stepup.credentials.remove',
+        riskClass: 'admin',
+        description: 'Revoke a WebAuthn step-up passkey credential',
+        inputSchema: z.object({ credentialId: z.string().min(1) }),
+        handler: async (p) => ({ removed: getService().stepUp.removeCredential(p.credentialId) }),
+      });
+      ctx.registerRpc({
+        method: 'stepup.challenge.mint',
+        riskClass: 'read',
+        description: 'Mint a short-lived single-use request-bound WebAuthn step-up challenge',
+        inputSchema: z.object({
+          method: z.string().min(1),
+          path: z.string().min(1),
+          principalId: z.string().min(1).optional(),
+          sessionId: z.string().optional(),
+          rendezvousId: z.string().optional(),
+          ttlMs: z.number().int().positive().optional(),
+        }),
+        handler: async (p) => {
+          const caller = getCallerPrincipal?.();
+          let effectivePrincipalId: string;
+          if (caller) {
+            if (caller.kind === 'owner') {
+              effectivePrincipalId = p.principalId?.trim() || 'owner';
+            } else {
+              if (!caller.deviceId?.trim()) {
+                throw new Error('Forbidden: paired device caller lacks a valid deviceId');
+              }
+              effectivePrincipalId = caller.deviceId;
+            }
+          } else {
+            effectivePrincipalId = p.principalId?.trim() || 'owner';
+          }
+          const liveRid = options?.getRelayReachabilitySnapshot?.()?.rendezvousId ?? undefined;
+          const isRelayed = options?.isRelayedCaller?.() ?? false;
+          const effectiveRendezvousId = p.rendezvousId?.trim() || (isRelayed ? liveRid : undefined);
+          return getService().stepUp.mintChallenge({
+            method: p.method,
+            path: p.path,
+            principalId: effectivePrincipalId,
+            ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+            ...(effectiveRendezvousId ? { rendezvousId: effectiveRendezvousId } : {}),
+          }, p.ttlMs);
+        },
+      });
+      ctx.registerRpc({
+        method: 'stepup.requirement.admit',
+        riskClass: 'admin',
+        description: 'Check lockout guard before enabling relay step-up requirement for mutations',
+        inputSchema: z.object({ enable: z.boolean() }),
+        handler: async (p) => getService().stepUp.admitStepUpRequirement(p.enable),
+      });
+      ctx.registerRpc({
+        method: 'pairing.handoff.create',
+        riskClass: 'admin',
+        description: 'Create a multi-offer `#pair=` pairing handoff (notifications/VAPID, E2EE relay, passkey)',
+        inputSchema: z.object({
+          baseUrl: HttpBaseUrlSchema,
+          offers: z.array(z.enum(['notifications', 'relay', 'passkey'])).optional(),
+          relayUrl: z.string().url().optional(),
+          label: z.string().optional(),
+          scopes: z.array(z.string().min(1)).optional(),
+          ttlMs: z.number().int().positive().optional(),
+          attemptId: z.string().optional(),
+          mintedBy: z.string().optional(),
+          includeQr: z.boolean().optional(),
+        }),
+        handler: async (p) => {
+          const mintedBy = resolvePairingMintedBy(p.mintedBy);
+          return getService().createPairingHandoff({
+            ...p,
+            mintedBy,
+          });
+        },
+      });
+      ctx.registerRpc({
+        method: 'pairing.handoff.complete',
+        riskClass: 'admin',
+        description: 'Complete a one-pass multi-offer pairing handoff (forbids passkey registration over relay)',
+        inputSchema: z.object({
+          code: z.string().min(1),
+          deviceName: z.string().min(1),
+          principalId: z.string().min(1),
+          passkey: z.object({
+            credentialId: z.string().min(1),
+            publicKeyCoseBase64Url: z.string().min(1),
+            label: z.string().optional(),
+          }).optional(),
+        }),
+        handler: async (p) => getService().completePairingHandoff({
+          ...p,
+          viaRelay: options?.isRelayedCaller?.() ?? false,
+        }),
+      });
+      ctx.registerRpc({
+        method: 'pairing.posture.get',
+        riskClass: 'read',
+        description: 'Evaluate origin/TLS posture for phone reachability, Web Push, and passkeys',
+        inputSchema: z.object({ origin: z.string().min(1), viaRelay: z.boolean().optional() }),
+        handler: async (p) => evaluateOriginPosture(p.origin, { viaRelay: p.viaRelay }),
+      });
+      ctx.registerRpc({
+        method: 'pairing.guidedHttps',
+        riskClass: 'admin',
+        description: 'Detect available local HTTPS setup options (Tailscale, mkcert, local PEM, built-in)',
+        inputSchema: z.object({
+          port: z.number().int().min(1).max(65535).optional(),
+          host: z.string().trim().regex(GUIDED_HTTPS_HOST_RE, 'Invalid guided HTTPS host').optional(),
+          inspect: z.boolean().optional(),
+        }).optional(),
+        handler: async (p) => {
+          if (p?.inspect) {
+            return inspectGuidedHttps({
+              port: p.port,
+              host: p.host,
+              getExtraSecrets: options?.getExtraSecrets,
+            });
+          }
+          return { options: detectGuidedHttpsOptions() };
+        },
+      });
+      ctx.registerRpc({
+        method: 'pairing.stableHost',
+        riskClass: 'read',
+        description: 'Resolve the most stable reachable host from Tailscale, mDNS, and interface inputs',
+        inputSchema: z.object({
+          hostname: z.string().min(1),
+          gatewayInterfaceIp: z.string().optional(),
+          firstNonInternalIp: z.string().optional(),
+          mdnsResolvesToThisHost: z.boolean().optional(),
+          tailscale: z.object({ up: z.boolean(), magicDnsName: z.string().optional() }).optional(),
+        }),
+        handler: async (p) => resolveStableHost(p),
+      });
+      ctx.registerRpc({
+        method: 'pairing.authority.snapshot',
+        riskClass: 'admin',
+        description: 'Export an integrity-hashed versioned pairing authority snapshot for cluster/companion sync',
+        inputSchema: z.object({ includeTokenHashes: z.boolean().optional() }).optional(),
+        handler: async (p) => getService().authority.exportSnapshot({ includeTokenHashes: p?.includeTokenHashes }),
+      });
+      ctx.registerRpc({
+        method: 'pairing.authority.sync',
+        riskClass: 'admin',
+        description: 'Apply a pairing authority snapshot with monotonic revocation-wins propagation',
+        inputSchema: z.object({
+          version: z.literal(1),
+          authorityId: z.string().min(1),
+          revision: z.number().int().min(0),
+          updatedAt: z.number().int(),
+          devices: z.array(z.object({
+            id: z.string().min(1),
+            name: z.string(),
+            principalId: z.string(),
+            scopes: z.array(z.string()),
+            tokenHash: z.string().optional(),
+            mintedBy: z.string().optional(),
+            createdAt: z.number().int(),
+            revokedAt: z.number().int().optional(),
+            revokedReason: z.string().optional(),
+          })),
+          revocations: z.array(z.object({
+            deviceId: z.string().min(1),
+            revokedAt: z.number().int(),
+            reason: z.string(),
+            cascadeFrom: z.string().optional(),
+          })),
+          relayCodeRevocations: z.array(z.object({
+            id: z.string().min(1),
+            deviceId: z.string().min(1),
+            revokedAt: z.number().int(),
+          })),
+          digest: z.string().min(64),
+        }),
+        handler: async (p) => {
+          const res = getService().authority.applySnapshot(p as PairingAuthoritySnapshot);
+          if (res.relayCodesRevoked > 0 || res.revocationsPropagated.length > 0) {
+            options?.onRelayCodeRevoked?.({});
+          }
+          return res;
+        },
+      });
+      ctx.registerRpc({
+        method: 'pairing.companion.mint',
+        riskClass: 'admin',
+        description: 'Mint a companion operator token for a peer surface',
+        inputSchema: z.object({ surface: z.string().min(1), peerId: z.string().optional() }),
+        handler: async (p) => getService().companionTokens.mint(p),
+      });
+      ctx.registerRpc({
+        method: 'pairing.companion.rotate',
+        riskClass: 'admin',
+        description: 'Atomically rotate an active companion operator token',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => getService().companionTokens.rotate(p.id),
+      });
+      ctx.registerRpc({
+        method: 'pairing.companion.revoke',
+        riskClass: 'admin',
+        description: 'Revoke a companion operator token',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => ({ revoked: getService().companionTokens.revoke(p.id) }),
+      });
+      ctx.registerRpc({
+        method: 'pairing.companion.list',
+        riskClass: 'admin',
+        description: 'List companion operator tokens (metadata only)',
+        inputSchema: z.object({ includeRevoked: z.boolean().optional() }).optional(),
+        handler: async (p) => ({ tokens: getService().companionTokens.list(p?.includeRevoked ?? false) }),
+      });
+      ctx.registerRpc({
+        method: 'pairing.continuation.mint',
+        riskClass: 'write',
+        description: 'Mint a short-lived single-use scope-narrowed native continuation handoff token',
+        inputSchema: z.object({
+          deviceId: z.string().min(1),
+          principalId: z.string().min(1),
+          targetSurface: z.string().min(1),
+          sessionId: z.string().optional(),
+          scopes: z.array(z.string().min(1)).optional(),
+          ttlMs: z.number().int().positive().optional(),
+        }),
+        handler: async (p) => {
+          assertDeviceAccess(p.deviceId);
+          return getService().continuations.mint(p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'pairing.continuation.redeem',
+        riskClass: 'write',
+        description: 'Atomically redeem a single-use native continuation handoff token',
+        inputSchema: z.object({ continuationToken: z.string().min(1) }),
+        handler: async (p) => getService().continuations.redeem(p.continuationToken),
+      });
     },
     dispose() {
+      unsubRevoked?.();
+      unsubRevoked = null;
+      service?.dispose();
       onServiceReady?.(null);
+      service = null;
     },
   });
 }

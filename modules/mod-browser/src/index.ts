@@ -232,6 +232,7 @@ export function isAllowedBrowserSecretKey(rawKey: string): boolean {
     'calendar.',
     'channels.',
     'hooks.',
+    'push.',
     'mcp.',
     'goodvibes_',
     'otel_',

@@ -6,11 +6,11 @@ describe('mod-cloudflare', () => {
     const token = ['cf', 'token', 'secret', '1234567890'].join('_');
     const svc = new CloudflareService(
       async (input) => {
-        const url = String(input);
-        if (url.endsWith('/cfd_tunnel')) {
+        const pathname = new URL(String(input)).pathname;
+        if (pathname.endsWith('/cfd_tunnel')) {
           return new Response(JSON.stringify({ success: true, result: [{ id: 'tun1', name: 'gv', status: 'healthy' }] }));
         }
-        if (url.endsWith('/dns_records')) {
+        if (pathname.endsWith('/dns_records')) {
           return new Response(JSON.stringify({ success: true, result: [{ id: 'dns1', type: 'CNAME', name: 'app.example.com', content: 'tun1.cfargotunnel.com', proxied: true }] }));
         }
         return new Response(JSON.stringify({ success: false, errors: [{ message: `bad auth ${token}` }] }), { status: 401 });

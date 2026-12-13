@@ -1,24 +1,52 @@
 import { describe, expect, test } from 'bun:test';
-import { PowerManager } from './index.ts';
+import {
+  PowerManager,
+  type PowerInhibitClass,
+  type PowerInhibitHandle,
+  type PowerInhibitRequest,
+  type PowerPlatformSeam,
+} from './index.ts';
 
 describe('mod-power', () => {
-  test('acquires and releases OS sleep inhibitor cleanly without leaking handles', () => {
-    let killed = false;
-    const spawned: string[][] = [];
-    const pm = new PowerManager(
-      (argv) => {
-        spawned.push([...argv]);
-        return { kill: () => { killed = true; } };
+  test('acquires and releases OS sleep inhibitor cleanly without leaking handles', async () => {
+    let released = 0;
+    const requests: PowerInhibitRequest[] = [];
+
+    const seam: PowerPlatformSeam = {
+      platform: 'linux-logind',
+      isAvailable: async () => true,
+      readPowerSource: async () => 'ac',
+      inhibit: async (input) => {
+        requests.push(input);
+        const grantedClasses: readonly PowerInhibitClass[] = [...input.classes];
+        const handle: PowerInhibitHandle = {
+          backend: 'systemd-inhibit',
+          grantedClasses,
+          deniedClasses: [],
+          release: async () => {
+            released += 1;
+          },
+        };
+        return handle;
       },
-      (reason) => ({ backend: 'systemd-inhibit', argv: ['systemd-inhibit', `--why=${reason}`] }),
-    );
+      onPrepareForSleep: () => () => undefined,
+    };
+
+    const pm = new PowerManager({ seam, enableClockJump: false });
+    await pm.start();
+
     expect(pm.status().active).toBe(false);
-    const st = pm.acquire('Overnight build');
-    expect(st.active).toBe(true);
-    expect(st.backend).toBe('systemd-inhibit');
-    expect(spawned).toHaveLength(1);
-    const rel = pm.release();
-    expect(rel.active).toBe(false);
-    expect(killed).toBe(true);
+    const acquired = await pm.acquireKeepAwake({ reason: 'Overnight build' });
+    expect(acquired.status.active).toBe(true);
+    expect(acquired.status.backend).toBe('systemd-inhibit');
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.why).toContain('Overnight build');
+
+    const rel = await pm.releaseKeepAwake({ all: true });
+    expect(rel.released).toBe(1);
+    expect(rel.status.active).toBe(false);
+    expect(released).toBe(1);
+
+    await pm.dispose();
   });
 });

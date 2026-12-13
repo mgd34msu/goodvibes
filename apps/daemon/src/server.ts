@@ -88,6 +88,7 @@ import {
 } from '@goodvibes/kernel';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import { formatFailingCheckSummary, type CiWatchService } from '@goodvibes/mod-ci-watch';
+import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { ContractEngine } from '@goodvibes/mod-contracts';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
 import {
@@ -100,8 +101,24 @@ import type { ObserveService } from '@goodvibes/mod-observe';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
 import { CardMaterialRedactor, type PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
 import { intersectModeCeiling, type PeerLinkStore } from '@goodvibes/mod-peer-links';
-import type { PowerManager } from '@goodvibes/mod-power';
-import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
+import type { PowerManager, PowerManagerOptions } from '@goodvibes/mod-power';
+import {
+  callNeedsStepUp,
+  connectRelayWebSocket,
+  DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
+  describeStepUpRefusal,
+  isMutatingMethod,
+  RELAY_CODE_HEADER,
+  RELAY_VIA_HEADER,
+  RelayReachabilityController,
+  STEP_UP_ASSERTION_HEADER,
+  validateRelayUrl,
+  wrapDispatchWithStepUp,
+  type DaemonLocalResponse,
+  type RelaySocket,
+  type RemoteAccessService,
+  type StepUpMethodFacts,
+} from '@goodvibes/mod-remote-access';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
 import type { WatcherRegistry } from '@goodvibes/mod-watchers';
 import {
@@ -383,6 +400,15 @@ export interface DaemonOptions {
   readonly browserSessionSweepIntervalMs?: number | undefined;
   /** Optional clock source in epoch ms for browser session / WS ticket expiry (defaults to `Date.now`). */
   readonly now?: (() => number) | undefined;
+  /**
+   * Allow loopback `ws://` / `wss://` relay URLs for local in-process testing.
+   * Defaults to `false` in production (strict SSRF public-only relay enforcement).
+   */
+  readonly relayAllowLoopback?: boolean | undefined;
+  /** Optional custom relay WebSocket opener (for deterministic in-memory or loopback tests). */
+  readonly relayOpenSocket?: ((url: string) => Promise<RelaySocket>) | undefined;
+  /** Optional `mod-power` manager options (e.g., deterministic OS seam/clock for sleep-edge tests). */
+  readonly powerManagerOptions?: PowerManagerOptions | undefined;
 }
 
 export interface RunningDaemon {
@@ -403,6 +429,8 @@ export interface RunningDaemon {
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
   readonly cardRedactor: CardMaterialRedactor;
+  getRelayReachability(): RelayReachabilityController | null;
+  dispatchHttp(req: Request): Promise<Response>;
   stop(): Promise<void>;
 }
 
@@ -446,19 +474,46 @@ function isLoopbackHostName(hostname: string): boolean {
 
 const requestPrincipalStorage = new AsyncLocalStorage<AuthPrincipal>();
 const requestTransportStorage = new AsyncLocalStorage<RequestTransportKind>();
+const requestRelayedStorage = new AsyncLocalStorage<boolean>();
+const relayStepUpVerifiedStorage = new AsyncLocalStorage<boolean>();
+const requestOriginStorage = new AsyncLocalStorage<string | null>();
+
+function hasTruthyRelayToken(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  return raw.split(',').some((part) => {
+    const t = part.trim().toLowerCase();
+    return t === '1' || t === 'true';
+  });
+}
+
+function hasRelayedHeader(headers: Headers): boolean {
+  return hasTruthyRelayToken(headers.get(RELAY_VIA_HEADER))
+    || hasTruthyRelayToken(headers.get('x-goodvibes-relayed'));
+}
+
+function isRelayedHttpRequest(headers: Headers, transport: RequestTransportKind): boolean {
+  return requestRelayedStorage.getStore() === true
+    || hasRelayedHeader(headers)
+    || transport === 'remote-unpaired';
+}
 
 interface WsData {
   principal?: AuthPrincipal | undefined;
   rawToken?: string | undefined;
   cookieId?: string | undefined;
   cookieCloser?: (() => void) | undefined;
+  presentedRelayCode?: string | undefined;
+  relayCodeEntry?: { readonly relayCode: string; readonly close: () => void } | undefined;
   transport?: RequestTransportKind | undefined;
+  isRelayed?: boolean | undefined;
+  allowedOrigin?: string | undefined;
+  boundPort?: number | undefined;
   outbox?: WebSocketOutbox | undefined;
   closeSocket?: ((code: number, reason: string) => void) | undefined;
   handlers?: {
     readonly onMessage: (raw: string) => Promise<void>;
     readonly onClose: () => void;
-  };
+  } | undefined;
 }
 
 const PEER_ALLOWED_READ_METHODS = new Set([
@@ -515,7 +570,13 @@ const ADMIN_ONLY_RPC_METHODS = new Set([
   'browser.launch',
   'browser.shutdown',
   'browser.evaluate',
+  'remote.verifyDeviceToken',
 ]);
+
+const ADMIN_ONLY_RPC_PREFIXES = [
+  'cluster.',
+  'cloudflare.',
+] as const;
 
 function withKeyedLock<T>(
   locks: Map<string, Promise<void>>,
@@ -537,11 +598,32 @@ function withKeyedLock<T>(
   });
 }
 
-function authorizePrincipalRpc(principal: AuthPrincipal, method: string, riskClass: RiskClass): string | null {
+const PASSKEY_OFFER_RPC_METHODS = new Set([
+  'stepup.registration.begin',
+  'stepup.registration.complete',
+]);
+
+function authorizePrincipalRpc(
+  principal: AuthPrincipal,
+  method: string,
+  riskClass: RiskClass,
+  hasPasskeyRegOffer?: (deviceId: string) => boolean,
+): string | null {
   if (principal.kind === 'owner') return null;
   const scopes = new Set(principal.scopes);
   if (scopes.has('admin')) return null;
-  if (riskClass === 'admin' || ADMIN_ONLY_RPC_METHODS.has(method)) {
+  if (
+    PASSKEY_OFFER_RPC_METHODS.has(method)
+    && principal.peerCeiling === undefined
+    && hasPasskeyRegOffer?.(principal.deviceId) === true
+  ) {
+    return null;
+  }
+  if (
+    riskClass === 'admin'
+    || ADMIN_ONLY_RPC_METHODS.has(method)
+    || ADMIN_ONLY_RPC_PREFIXES.some((prefix) => method.startsWith(prefix))
+  ) {
     return `Paired device "${principal.deviceId}" lacks "admin" scope required for "${method}"`;
   }
   if (riskClass === 'exec') {
@@ -596,6 +678,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   let engineRef: SessionEngine | null = null;
   let hubCleanupRef: KernelWsHub | null = null;
   let registryCleanupRef: ModuleRegistry | null = null;
+  const relayReachabilityCleanupRef: { current: RelayReachabilityController | null } = { current: null };
+  let settingSubscribersCleanupRef: Map<string, Set<(newValue: unknown) => void>> | null = null;
   let unsubRuntimeCleanupRef: (() => void) | null = null;
   let autoUpdaterCleanupRef: DaemonAutoUpdater | null = null;
   let browserSessionSweepCleanupRef: ReturnType<typeof setInterval> | null = null;
@@ -886,12 +970,404 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const turnInjectionHistory = new TurnInjectionHistory();
   let observeService: ObserveService | null = null;
   let remoteAccessService: RemoteAccessService | null = null;
+  let relayReachabilityController: RelayReachabilityController | null = null;
+  let localHttpDispatchRef: ((req: Request) => Promise<Response>) | null = null;
+  let resolveHeadersAuthRef: ((headers: Headers) => { readonly principal: AuthPrincipal; readonly viaCookie: boolean; readonly rawToken: string; readonly cookieId?: string | undefined } | null) | null = null;
+  let resolveStepUpExpectationsRef: ((boundPort: number, validatedOrigin: string | null | undefined) => { readonly expectedOrigins: readonly string[]; readonly expectedRpId: string }) | null = null;
+  const settingSubscribers = new Map<string, Set<(newValue: unknown) => void>>();
+  settingSubscribersCleanupRef = settingSubscribers;
+  const subscribeSetting = (key: string, cb: (newValue: unknown) => void): (() => void) => {
+    let set = settingSubscribers.get(key);
+    if (!set) {
+      set = new Set();
+      settingSubscribers.set(key, set);
+    }
+    set.add(cb);
+    return () => {
+      const existing = settingSubscribers.get(key);
+      if (!existing) return;
+      existing.delete(cb);
+      if (existing.size === 0) settingSubscribers.delete(key);
+    };
+  };
+  const notifySettingChanged = (key: string, newValue: unknown): void => {
+    const subs = settingSubscribers.get(key);
+    if (!subs) return;
+    for (const cb of [...subs]) {
+      try { cb(newValue); } catch { /* observer never breaks setting update */ }
+    }
+  };
+  const authorizeDaemonRpc = (principal: AuthPrincipal, method: string, riskClass: RiskClass): string | null =>
+    authorizePrincipalRpc(
+      principal,
+      method,
+      riskClass,
+      (deviceId) => remoteAccessService?.stepUp.hasValidRegistrationOffer(deviceId) === true,
+    );
+  const readConfiguredRelayUrl = (): string => {
+    const saved = sink.getSetting<unknown>('remote.relayUrl', null);
+    if (typeof saved === 'string' && saved.trim()) return saved.trim();
+    return process.env['GOODVIBES_RELAY_URL']?.trim() ?? '';
+  };
+  const activeSseClients = new Set<{
+    readonly deviceId?: string | undefined;
+    readonly cookieId?: string | undefined;
+    readonly relayCode?: string | undefined;
+    readonly close: () => void;
+  }>();
+  const activeRelayCodeWsEntries = new Set<{ readonly relayCode: string; readonly close: () => void }>();
+  const severRevokedRelayPipes = (reason = 'revoked'): number => {
+    const svc = remoteAccessService;
+    if (svc) {
+      svc.revokeExpiredPairingRelayCodes();
+    }
+    let closed = 0;
+    if (relayReachabilityController) {
+      closed += relayReachabilityController.closeConnectionsPresenting(
+        (presentedCode) => !presentedCode || !svc || !svc.relayCodes.isCodeActive(presentedCode),
+        reason,
+      );
+    }
+    for (const entry of [...activeRelayCodeWsEntries]) {
+      if (!svc || !svc.relayCodes.isCodeActive(entry.relayCode)) {
+        activeRelayCodeWsEntries.delete(entry);
+        try { entry.close(); } catch { /* already closed */ }
+        closed += 1;
+      }
+    }
+    for (const client of [...activeSseClients]) {
+      if (client.relayCode && (!svc || !svc.relayCodes.isCodeActive(client.relayCode))) {
+        activeSseClients.delete(client);
+        try { client.close(); } catch { /* already closed */ }
+        closed += 1;
+      }
+    }
+    return closed;
+  };
+  const createRelayReachabilityForService = (svc: RemoteAccessService): RelayReachabilityController => {
+    const relayAllowLoopback = options.relayAllowLoopback === true;
+    const rawLocalDispatch = async (req: {
+      readonly method: string;
+      readonly path: string;
+      readonly headers: Record<string, string>;
+      readonly body?: Uint8Array | undefined;
+      readonly signal: AbortSignal;
+    }): Promise<DaemonLocalResponse> => {
+      if (daemonStopped || !localHttpDispatchRef) {
+        return {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({ ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Daemon HTTP handler unavailable' })),
+        };
+      }
+      if (req.signal.aborted) {
+        return { status: 499, headers: {}, body: new Uint8Array(0) };
+      }
+      const boundPort = serverCleanupRef?.port ?? requestedPort;
+      const localHost = host === '0.0.0.0'
+        ? '127.0.0.1'
+        : host === '::' || host === '[::]'
+          ? '[::1]'
+          : host.includes(':') && !host.startsWith('[')
+            ? `[${host}]`
+            : host;
+      const normalizedPath = req.path.startsWith('/') ? req.path : `/${req.path}`;
+      const localHeaders = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        localHeaders.set(k, v);
+      }
+      localHeaders.set(RELAY_VIA_HEADER, '1');
+      const upperMethod = req.method.toUpperCase();
+      const canHaveBody = upperMethod !== 'GET' && upperMethod !== 'HEAD';
+      let localReq: Request;
+      try {
+        localReq = new Request(`http://${localHost}:${boundPort}${normalizedPath}`, {
+          method: upperMethod,
+          headers: localHeaders,
+          signal: req.signal,
+          ...(canHaveBody && req.body !== undefined ? { body: new Uint8Array(req.body) } : {}),
+        });
+      } catch {
+        return {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({ ok: false, code: 'MALFORMED_PATH', message: 'Malformed tunnel request path' })),
+        };
+      }
+      const resp = await requestRelayedStorage.run(true, () =>
+        relayStepUpVerifiedStorage.run(true, () => localHttpDispatchRef!(localReq)),
+      );
+      if (req.signal.aborted) {
+        void resp.body?.cancel().catch(() => {});
+        return { status: 499, headers: {}, body: new Uint8Array(0) };
+      }
+      const outHeaders: Record<string, string> = {};
+      resp.headers.forEach((v, k) => {
+        outHeaders[k] = v;
+      });
+      const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
+      const transferEncoding = (resp.headers.get('transfer-encoding') ?? '').toLowerCase();
+      const isStreaming = Boolean(
+        resp.body
+        && (
+          contentType.includes('text/event-stream')
+          || contentType.includes('application/x-ndjson')
+          || transferEncoding.includes('chunked')
+        ),
+      );
+      if (isStreaming && resp.body) {
+        const bodyStream = resp.body;
+        const signal = req.signal;
+        const stream: AsyncIterable<Uint8Array> = {
+          [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+            const reader = bodyStream.getReader();
+            let closed = false;
+            const closeReader = (): void => {
+              if (closed) return;
+              closed = true;
+              signal.removeEventListener('abort', onAbort);
+              void reader.cancel().catch(() => {}).finally(() => {
+                try { reader.releaseLock(); } catch { /* ignore */ }
+              });
+            };
+            const onAbort = (): void => {
+              closeReader();
+            };
+            if (signal.aborted) {
+              closeReader();
+            } else {
+              signal.addEventListener('abort', onAbort, { once: true });
+            }
+            return {
+              async next(): Promise<IteratorResult<Uint8Array>> {
+                if (closed || signal.aborted) {
+                  closeReader();
+                  return { done: true, value: undefined };
+                }
+                try {
+                  const { done, value } = await reader.read();
+                  if (done || closed || signal.aborted) {
+                    closeReader();
+                    return { done: true, value: undefined };
+                  }
+                  return { done: false, value };
+                } catch {
+                  closeReader();
+                  return { done: true, value: undefined };
+                }
+              },
+              async return(): Promise<IteratorResult<Uint8Array>> {
+                closeReader();
+                return { done: true, value: undefined };
+              },
+            };
+          },
+        };
+        return {
+          status: resp.status,
+          headers: outHeaders,
+          stream,
+        };
+      }
+      if (!resp.body) {
+        return {
+          status: resp.status,
+          headers: outHeaders,
+          body: new Uint8Array(0),
+        };
+      }
+      const reader = resp.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      const onAbort = (): void => {
+        void reader.cancel().catch(() => {});
+      };
+      if (req.signal.aborted) {
+        void reader.cancel().catch(() => {});
+        return { status: 499, headers: {}, body: new Uint8Array(0) };
+      }
+      req.signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        while (true) {
+          if (req.signal.aborted) {
+            await reader.cancel().catch(() => {});
+            return { status: 499, headers: {}, body: new Uint8Array(0) };
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > DEFAULT_MAX_TUNNEL_MESSAGE_BYTES) {
+            await reader.cancel().catch(() => {});
+            return {
+              status: 502,
+              headers: { 'content-type': 'application/json' },
+              body: new TextEncoder().encode(JSON.stringify({
+                ok: false,
+                code: 'RESPONSE_TOO_LARGE',
+                message: `Daemon response exceeded maximum relay tunnel message size (${DEFAULT_MAX_TUNNEL_MESSAGE_BYTES} bytes)`,
+              })),
+            };
+          }
+          chunks.push(value);
+        }
+      } finally {
+        req.signal.removeEventListener('abort', onAbort);
+        try { reader.releaseLock(); } catch { /* ignore */ }
+      }
+      const respBody = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        respBody.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return {
+        status: resp.status,
+        headers: outHeaders,
+        body: respBody,
+      };
+    };
+
+    const resolveTunnelOriginExpectations = (reqHeaders?: Readonly<Record<string, string | undefined>>) => {
+      const boundPort = serverCleanupRef?.port ?? requestedPort;
+      const rawOrigin = reqHeaders
+        ? Object.entries(reqHeaders).find(([k]) => k.toLowerCase() === 'origin')?.[1]?.trim() || null
+        : null;
+      const allowedRemoteOrigins = sink.getSetting<unknown>('remote.allowedOrigins', []);
+      const remoteOriginList = Array.isArray(allowedRemoteOrigins)
+        ? allowedRemoteOrigins.filter((o): o is string => typeof o === 'string')
+        : [];
+      const validatedOrigin = rawOrigin && isAllowedWsOrigin(rawOrigin, {
+        boundPort,
+        boundHost: host,
+        allowedRemoteOrigins: remoteOriginList,
+        requireOrigin: true,
+      })
+        ? rawOrigin
+        : null;
+      if (resolveStepUpExpectationsRef) {
+        return resolveStepUpExpectationsRef(boundPort, validatedOrigin);
+      }
+      return { expectedOrigins: validatedOrigin ? [validatedOrigin] : ['http://localhost'], expectedRpId: 'localhost' };
+    };
+
+    const controller: RelayReachabilityController = new RelayReachabilityController({
+      config: () => {
+        const lbl = sink.getSetting<unknown>('remote.relayLabel', null);
+        return {
+          enabled: sink.getSetting<boolean>('remote.relayEnabled', false) === true,
+          url: readConfiguredRelayUrl(),
+          ...(typeof lbl === 'string' && lbl.trim() ? { label: lbl.trim() } : {}),
+        };
+      },
+      featureFlagEnabled: () => !daemonStopped && remoteAccessService === svc,
+      identityStore: svc.relayIdentity,
+      openSocket: options.relayOpenSocket
+        ?? ((wsUrl) => connectRelayWebSocket(wsUrl, {
+          allowLoopback: relayAllowLoopback,
+          getExtraSecrets: () => secretValuesProvider(),
+        })),
+      allowLoopback: relayAllowLoopback,
+      getExtraSecrets: () => secretValuesProvider(),
+      verifyRelayCode: (code) => {
+        svc.revokeExpiredPairingRelayCodes();
+        return svc.relayCodes.verify(code).valid;
+      },
+      dispatchLocalRequest: wrapDispatchWithStepUp(
+        rawLocalDispatch,
+        {
+          relayEnabled: () => controller.isEnabled(),
+          requireStepUp: () => sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true,
+          rendezvousId: () => controller.rendezvousId,
+          relayCodeAdmits: (code) => Boolean(code && (svc.revokeExpiredPairingRelayCodes(), svc.relayCodes.isCodeActive(code))),
+          expectedOrigin: (hdrs) => resolveTunnelOriginExpectations(hdrs).expectedOrigins,
+          expectedRpId: (hdrs) => resolveTunnelOriginExpectations(hdrs).expectedRpId,
+          requireUserVerification: () => true,
+        },
+        svc.stepUp,
+        {
+          methodFacts: ({ path }) => {
+            if (path.startsWith('/api/rpc/')) {
+              const methodName = path.slice('/api/rpc/'.length);
+              const meta = registry.listMethods().find((m) => m.method === methodName);
+              if (meta) {
+                return { riskClass: meta.riskClass as StepUpMethodFacts['riskClass'] };
+              }
+            }
+            return null;
+          },
+          principalId: (headers) => {
+            if (!resolveHeadersAuthRef) return null;
+            const hdrs = new Headers();
+            for (const [k, v] of Object.entries(headers)) {
+              if (v !== undefined) hdrs.set(k, v);
+            }
+            const auth = resolveHeadersAuthRef(hdrs);
+            if (!auth) return null;
+            return auth.principal.kind === 'owner' ? 'owner' : auth.principal.deviceId;
+          },
+          authorize: ({ path, headers }) => {
+            if (!resolveHeadersAuthRef) return null;
+            const hdrs = new Headers();
+            for (const [k, v] of Object.entries(headers)) {
+              if (v !== undefined) hdrs.set(k, v);
+            }
+            const auth = resolveHeadersAuthRef(hdrs);
+            if (!auth) return null;
+            if (path.startsWith('/api/rpc/')) {
+              const methodName = path.slice('/api/rpc/'.length);
+              const meta = registry.listMethods().find((m) => m.method === methodName);
+              if (meta) {
+                return authorizeDaemonRpc(auth.principal, methodName, meta.riskClass as RiskClass);
+              }
+              return null;
+            }
+            if (
+              path === '/mcp'
+              || path === '/mcp/sse'
+              || path === '/mcp/messages'
+              || path === '/api/mcp'
+              || path === '/api/mcp/sse'
+              || path === '/api/mcp/messages'
+            ) {
+              if (auth.principal.kind !== 'owner') {
+                return 'Forbidden: MCP operator endpoint requires owner authentication';
+              }
+            }
+            return null;
+          },
+        },
+      ),
+    });
+    return controller;
+  };
+  const setRelayReachabilityController = (next: RelayReachabilityController | null): void => {
+    relayReachabilityController = next;
+    relayReachabilityCleanupRef.current = next;
+  };
+  const reconcileRelayReachability = async (): Promise<void> => {
+    if (daemonStopped || !remoteAccessService) {
+      if (relayReachabilityController) {
+        try { relayReachabilityController.dispose(); } catch { /* ignore */ }
+        setRelayReachabilityController(null);
+      }
+      return;
+    }
+    if (!relayReachabilityController) {
+      setRelayReachabilityController(createRelayReachabilityForService(remoteAccessService));
+    }
+    await relayReachabilityController!.reconcile().catch(() => {
+      // Failure state is captured on relayReachabilityController.lastRefusal / status='failed'
+    });
+  };
+  let clusterService: ClusterService | null = null;
   let peerLinksStore: PeerLinkStore | null = null;
   let triggersEngine: TriggerEngine | null = null;
   let ciWatchService: CiWatchService | null = null;
   let watchersRegistry: WatcherRegistry | null = null;
   let ownerProfileStore: OwnerProfileStore | null = null;
   let powerManager: PowerManager | null = null;
+  const activeTurnPowerReasons = new Map<string, string>();
   let activeTurnCount = 0;
 
   const resolveSessionCwd = (sessionId: string): string | undefined => {
@@ -1873,8 +2349,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   // Wire SessionEngine's TurnExecutor to the unified AgentDriver pipeline
   engine.setTurnExecutor(async (ctx) => {
     activeTurnCount += 1;
-    if (activeTurnCount === 1 && powerManager) {
-      try { powerManager.acquire(`Active turn: ${ctx.session.title}`, 'daemon:turns'); } catch { /* ignore */ }
+    const turnPowerReason = `Active turn: ${ctx.session.title}`;
+    activeTurnPowerReasons.set(ctx.turnId, turnPowerReason);
+    if (powerManager) {
+      void powerManager.setWorkSignal({
+        signal: 'activeTurns',
+        action: 'increment',
+        id: ctx.turnId,
+        reason: turnPowerReason,
+      }).catch(() => {});
     }
     let resolvedDriverId: DriverId = ctx.session.driverId;
     let latestUsage: DriverTurnUsage | undefined;
@@ -2302,8 +2785,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         } catch { /* ignore ledger write failure */ }
       }
       activeTurnCount = Math.max(0, activeTurnCount - 1);
-      if (activeTurnCount === 0 && powerManager) {
-        try { powerManager.release('daemon:turns'); } catch { /* ignore */ }
+      activeTurnPowerReasons.delete(ctx.turnId);
+      if (powerManager) {
+        void powerManager.setWorkSignal({
+          signal: 'activeTurns',
+          action: 'decrement',
+          id: ctx.turnId,
+        }).catch(() => {});
       }
       if (delegatedChildSessions.has(ctx.session.id)) {
         const liveSess = !daemonStopped && !sink.isClosed() ? sink.getSession(ctx.session.id) : undefined;
@@ -2491,7 +2979,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   };
 
   let hubRef: KernelWsHub | null = null;
-  const activeSseClients = new Set<{ readonly deviceId?: string | undefined; readonly cookieId?: string | undefined; readonly close: () => void }>();
   const activeCookieWsClosers = new Map<string, Set<() => void>>();
   // Short-lived single-use WS upgrade tickets (15s TTL) for cross-origin Tauri Desktop & allowlisted WebUI
   const toPrincipalKey = (principal: AuthPrincipal): string =>
@@ -2674,6 +3161,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const optInMap = new Map<string, OptInModuleEntry>();
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
+    dataDir,
     exposure,
     isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other' || isPeerExposed(sid),
     hasAnyNonOwnerSession: () => peerExposedSessions.size > 0 || sink.listSessions().some((s) => engine.getSessionOverrides(s.id)?.turnInputParty?.party === 'other'),
@@ -2685,6 +3173,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       get: (k) => secrets.get(k),
       set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
       delete: (k) => secrets.delete(k),
+      has: (k) => secrets.has(k),
     },
     getHostCeiling: () => {
       const parsed = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
@@ -2748,11 +3237,46 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     onObserveReady: (svc) => { observeService = svc; },
     onRemoteAccessReady: (svc) => {
       remoteAccessService = svc;
+      if (relayReachabilityController) {
+        try { relayReachabilityController.dispose(); } catch { /* ignore */ }
+        setRelayReachabilityController(null);
+      }
       if (!svc) {
         revokeBrowserSessions();
         hubRef?.disconnectDevice();
         disconnectSseDevice();
+        severRevokedRelayPipes('module-disabled');
+      } else {
+        setRelayReachabilityController(createRelayReachabilityForService(svc));
+        if (serverCleanupRef) {
+          void reconcileRelayReachability();
+        }
       }
+    },
+    defaultRelayUrl: () => {
+      const configured = readConfiguredRelayUrl();
+      return configured || undefined;
+    },
+    isRelayedCaller: () => requestRelayedStorage.getStore() === true,
+    getRelayReachabilitySnapshot: () => relayReachabilityController?.snapshot() ?? null,
+    onRelayCodeRevoked: () => {
+      severRevokedRelayPipes('relay-code-revoked');
+    },
+    onRelayIdentityRotated: () => {
+      if (relayReachabilityController) {
+        relayReachabilityController.stop();
+        void reconcileRelayReachability();
+      }
+    },
+    resolveWebAuthnPolicy: () => {
+      const boundPort = serverCleanupRef?.port ?? requestedPort;
+      const validatedOrigin = requestOriginStorage.getStore() ?? null;
+      const exp = resolveStepUpWebAuthnExpectations(boundPort, validatedOrigin);
+      return { rpId: exp.expectedRpId, expectedOrigins: exp.expectedOrigins };
+    },
+    isStepUpRequired: () => sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true,
+    onClusterReady: (svc) => {
+      clusterService = svc;
     },
     onPeerLinksReady: (st) => {
       peerLinksStore = st;
@@ -2766,6 +3290,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       revokeBrowserSessions(deviceId);
       hubRef?.disconnectDevice(deviceId);
       disconnectSseDevice(deviceId);
+      severRevokedRelayPipes('device-revoked');
     },
     getCallerPrincipal: () => {
       const p = requestPrincipalStorage.getStore();
@@ -2776,12 +3301,36 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     onCiWatchReady: (svc) => { ciWatchService = svc; },
     decisionLog: () => decisionLog,
     onOwnerProfileReady: (st) => { ownerProfileStore = st; },
+    readSetting: (key) => sink.getSetting<unknown>(key, undefined),
+    writeSetting: (key, value) => { sink.setSetting(key, value); },
+    subscribeSetting,
     onPowerReady: (mgr) => {
       powerManager = mgr;
-      if (mgr && activeTurnCount > 0) {
-        try { mgr.acquire('GoodVibes active turns', 'daemon:turns'); } catch { /* ignore */ }
+      if (mgr && activeTurnPowerReasons.size > 0) {
+        for (const [turnId, reason] of activeTurnPowerReasons) {
+          void mgr.setWorkSignal({
+            signal: 'activeTurns',
+            action: 'increment',
+            id: turnId,
+            reason,
+          }).catch(() => {});
+        }
       }
     },
+    onPowerWake: (ev) => {
+      if (daemonStopped || sink.isClosed()) return;
+      if (clusterService) {
+        try {
+          clusterService.group.onWakeFromSuspend(ev.jumpMs ?? 0);
+        } catch {
+          // ignore cluster wake notification error
+        }
+      }
+      if (relayReachabilityController) {
+        void relayReachabilityController.onPowerWake().catch(() => {});
+      }
+    },
+    ...(options.powerManagerOptions ? { powerManagerOptions: options.powerManagerOptions } : {}),
     onCiFailure: (target, checks) => {
       if (daemonStopped || sink.isClosed()) return;
       const project = sink.listProjects()[0];
@@ -2881,7 +3430,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     },
     resolveEntryTransport: () => {
       const currentTransport = requestTransportStorage.getStore();
-      if (currentTransport) return currentTransport;
+      if (currentTransport) {
+        if (requestRelayedStorage.getStore() === true && (currentTransport === 'local-cli' || currentTransport === 'local-webui')) {
+          return 'remote-unpaired';
+        }
+        return currentTransport;
+      }
       const principal = requestPrincipalStorage.getStore();
       if (principal?.kind === 'device') return 'paired-channel';
       return 'remote-unpaired';
@@ -2889,8 +3443,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     isHomeAssistantDevicePaired: (deviceId) => {
       const principal = requestPrincipalStorage.getStore();
       if (!principal || !remoteAccessService) return false;
-      const activePaired = remoteAccessService.listDevices(200).some((d) => d.id === deviceId && !d.revokedAt);
-      if (!activePaired) return false;
+      if (!remoteAccessService.isDeviceActive(deviceId)) return false;
       if (principal.kind === 'owner') return true;
       return principal.kind === 'device' && principal.deviceId === deviceId;
     },
@@ -3162,7 +3715,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
                       assertNonAdminSubpathContained(reg.method, key, val, baseWorkspaceRoot);
                     }
                   }
-                  if (typeof rec['path'] === 'string' && (baseWorkspaceRoot !== undefined || reg.method !== 'tailscale.serveEnable')) {
+                  if (
+                    typeof rec['path'] === 'string'
+                    && (baseWorkspaceRoot !== undefined || (reg.method !== 'tailscale.serveEnable' && reg.method !== 'stepup.challenge.mint'))
+                  ) {
                     assertNonAdminSubpathContained(reg.method, 'path', rec['path'], baseWorkspaceRoot);
                   }
                   for (const key of SUBPATH_ARRAY_PARAM_KEYS) {
@@ -4500,6 +5056,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             policy.setJevEvaluator(buildJevEvaluator());
             policy.setTaintPort(currentJudgmentPort);
           }
+          notifySettingChanged(p.key, undefined);
+          if (p.key.startsWith('remote.relay')) {
+            await reconcileRelayReachability();
+          }
           sink.commit([{
             event: {
               type: 'settings.updated',
@@ -4531,6 +5091,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
                 await active.session.stop().catch(() => {});
               }
             }
+            notifySettingChanged(p.key, parsed);
             return { ok: true };
           }
           if (p.key === 'permissions.mode') {
@@ -4544,6 +5105,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
                 await active.session.stop().catch(() => {});
               }
             }
+            notifySettingChanged(p.key, parsed.data);
             return { ok: true };
           }
           if (p.key === 'drivers.default') {
@@ -4553,6 +5115,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               throw new Error(ANTIGRAVITY_TESTING_NOTE);
             }
             engine.setDefaultDriver(parsed.data);
+            notifySettingChanged(p.key, parsed.data);
             return { ok: true };
           }
           let valueToStore: unknown = p.value;
@@ -4608,6 +5171,37 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (p.key === 'remote.trustProxy' && typeof p.value !== 'boolean') {
             throw new Error('remote.trustProxy must be a boolean');
           }
+          if (p.key === 'remote.relayEnabled' && typeof p.value !== 'boolean') {
+            throw new Error('remote.relayEnabled must be a boolean');
+          }
+          if (p.key === 'remote.relayLabel' && p.value !== null && typeof p.value !== 'string') {
+            throw new Error('remote.relayLabel must be a string or null');
+          }
+          if (p.key === 'remote.relayUrl') {
+            if (p.value !== null && typeof p.value !== 'string') {
+              throw new Error('remote.relayUrl must be a string or null');
+            }
+            if (typeof p.value === 'string' && p.value.trim()) {
+              validateRelayUrl(p.value.trim(), { allowLoopback: options.relayAllowLoopback === true });
+            }
+          }
+          if (p.key === 'remote.stepUpRpId' && p.value !== null && typeof p.value !== 'string') {
+            throw new Error('remote.stepUpRpId must be a string or null');
+          }
+          if (p.key === 'remote.requireStepUpForMutations') {
+            if (typeof p.value !== 'boolean') {
+              throw new Error('remote.requireStepUpForMutations must be a boolean');
+            }
+            if (p.value === true) {
+              if (!remoteAccessService) {
+                throw new Error('Refused enabling remote.requireStepUpForMutations while mod-remote-access is disabled.');
+              }
+              const admission = remoteAccessService.stepUp.admitStepUpRequirement(true);
+              if (!admission.admitted) {
+                throw new Error(admission.reason);
+              }
+            }
+          }
           if (p.key === 'remote.allowedOrigins') {
             if (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string')) {
               throw new Error('remote.allowedOrigins must be an array of origin strings');
@@ -4626,6 +5220,39 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               await assertSafePublicHttpsUrlResolved(p.value.trim());
             }
           }
+          if (
+            (p.key === 'power.keepAwake'
+              || p.key === 'power.allowOnBattery'
+              || p.key === 'power.inhibitWhileWorking'
+              || p.key === 'power.remoteEnabled')
+            && typeof p.value !== 'boolean'
+          ) {
+            throw new Error(`${p.key} must be a boolean`);
+          }
+          if (
+            p.key === 'power.mode'
+            && p.value !== 'off'
+            && p.value !== 'while-active'
+            && p.value !== 'always-while-remote-enabled'
+            && p.value !== 'manual'
+          ) {
+            throw new Error('power.mode must be one of off, while-active, always-while-remote-enabled, manual');
+          }
+          if (
+            p.key === 'power.workInhibitMaxMinutes'
+            && (typeof p.value !== 'number' || !Number.isInteger(p.value) || p.value < 1 || p.value > 1440)
+          ) {
+            throw new Error('power.workInhibitMaxMinutes must be a finite integer between 1 and 1440');
+          }
+          if (
+            (p.key === 'power.defaultLeaseTtlMs' || p.key === 'power.maxLeaseTtlMs')
+            && (typeof p.value !== 'number' || !Number.isInteger(p.value) || p.value < 1_000 || p.value > 86_400_000)
+          ) {
+            throw new Error(`${p.key} must be a finite integer between 1000 and 86400000`);
+          }
+          if (p.key === 'power.inhibitMode' && p.value !== 'block' && p.value !== 'delay') {
+            throw new Error('power.inhibitMode must be one of block, delay');
+          }
           sink.setSetting(p.key, valueToStore);
           if (p.key === 'update.releasesUrl') {
             if (typeof p.value === 'string' && p.value.trim() && autoUpdater.isEnabled()) {
@@ -4637,6 +5264,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (p.key.startsWith('decision.')) {
             policy.setJevEvaluator(buildJevEvaluator());
             policy.setTaintPort(currentJudgmentPort);
+          }
+          notifySettingChanged(p.key, valueToStore);
+          if (p.key.startsWith('remote.relay')) {
+            await reconcileRelayReachability();
           }
           sink.commit([{
             event: {
@@ -4684,6 +5315,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               const enabledSet = new Set(getEnabledModules());
               enabledSet.add(p.moduleId);
               sink.setSetting('modules.enabled', [...enabledSet]);
+              if (p.moduleId === 'mod-remote-access') {
+                await reconcileRelayReachability();
+              }
             } else {
               await registry.unregister(p.moduleId);
               if (daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
@@ -4692,6 +5326,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               const enabledSet = new Set(getEnabledModules());
               enabledSet.delete(p.moduleId);
               sink.setSetting('modules.enabled', [...enabledSet]);
+              if (p.moduleId === 'mod-remote-access') {
+                await reconcileRelayReachability();
+              }
             }
             return { ok: true, moduleId: p.moduleId, enabled: p.enabled };
           });
@@ -5200,14 +5837,23 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         wsTickets.delete(ticketKey);
       }
     }
+    if (remoteAccessService) {
+      const revokedPairingCodes = remoteAccessService.revokeExpiredPairingRelayCodes();
+      const hasTrackedRelayStreams = activeRelayCodeWsEntries.size > 0
+        || [...activeSseClients].some((c) => Boolean(c.relayCode))
+        || Boolean(relayReachabilityController && relayReachabilityController.activePipes > 0);
+      if (revokedPairingCodes > 0 || hasTrackedRelayStreams) {
+        severRevokedRelayPipes('pairing-expired');
+      }
+    }
   };
   const browserSessionSweepIntervalMs = options.browserSessionSweepIntervalMs ?? 60_000;
   const browserSessionSweepTimer = setInterval(sweepExpiredBrowserSessions, browserSessionSweepIntervalMs);
   (browserSessionSweepTimer as unknown as { unref?: () => void }).unref?.();
   browserSessionSweepCleanupRef = browserSessionSweepTimer;
 
-  const readCookieValue = (req: Request, name: string): string | null => {
-    const raw = req.headers.get('cookie');
+  const readCookieValueFromHeaders = (headers: Headers, name: string): string | null => {
+    const raw = headers.get('cookie');
     if (!raw) return null;
     for (const part of raw.split(';')) {
       const idx = part.indexOf('=');
@@ -5218,17 +5864,34 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
     return null;
   };
+  const readCookieValue = (req: Request, name: string): string | null =>
+    readCookieValueFromHeaders(req.headers, name);
 
-  const resolveRequestAuth = (
-    req: Request,
-  ): { readonly principal: AuthPrincipal; readonly viaCookie: boolean; readonly rawToken: string; readonly cookieId?: string | undefined } | null => {
-    const auth = req.headers.get('authorization');
-    if (auth?.startsWith('Bearer ')) {
-      const rawToken = auth.slice(7);
-      const p = resolveTokenPrincipal(rawToken);
-      if (p) return { principal: p, viaCookie: false, rawToken };
+  type ResolvedRequestAuth = {
+    readonly principal: AuthPrincipal;
+    readonly viaCookie: boolean;
+    readonly rawToken: string;
+    readonly cookieId?: string | undefined;
+  };
+
+  const hasExplicitBearerAuth = (headers: Headers): boolean => {
+    const auth = headers.get('authorization');
+    return auth !== null && /^bearer(?:\s+|$)/i.test(auth.trim());
+  };
+
+  const resolveAuthFromHeaders = (headers: Headers): ResolvedRequestAuth | null => {
+    const auth = headers.get('authorization');
+    if (auth !== null) {
+      const trimmedAuth = auth.trim();
+      if (/^bearer(?:\s+|$)/i.test(trimmedAuth)) {
+        // Explicit Bearer header MUST fail closed — NEVER fall through to Cookie: gv_session
+        if (!/^bearer\s+/i.test(trimmedAuth)) return null;
+        const rawToken = trimmedAuth.replace(/^bearer\s+/i, '');
+        const p = resolveTokenPrincipal(rawToken);
+        return p ? { principal: p, viaCookie: false, rawToken } : null;
+      }
     }
-    const cookieId = readCookieValue(req, 'gv_session');
+    const cookieId = readCookieValueFromHeaders(headers, 'gv_session');
     if (cookieId) {
       const entry = browserSessions.get(cookieId);
       if (entry) {
@@ -5249,12 +5912,155 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
     return null;
   };
+  resolveHeadersAuthRef = resolveAuthFromHeaders;
+
+  const isSameAuthContinuity = (
+    initial: ResolvedRequestAuth,
+    rechecked: ResolvedRequestAuth | null,
+  ): rechecked is ResolvedRequestAuth =>
+    Boolean(
+      rechecked
+      && toPrincipalKey(rechecked.principal) === toPrincipalKey(initial.principal)
+      && rechecked.viaCookie === initial.viaCookie,
+    );
+
+  const resolveRequestAuth = (req: Request): ResolvedRequestAuth | null =>
+    resolveAuthFromHeaders(req.headers);
 
   const resolveRequestPrincipal = (req: Request, _allowQueryToken = false): AuthPrincipal | null =>
     resolveRequestAuth(req)?.principal ?? null;
 
-  // Universal HTTP MCP endpoint (Streamable HTTP `/mcp`, `/api/mcp` + Legacy HTTP+SSE `/mcp/sse`, `/mcp/messages`)
+  const isPresentedRelayCodeActive = (code: string | undefined): boolean => {
+    if (!code) return true;
+    if (!remoteAccessService) return false;
+    remoteAccessService.revokeExpiredPairingRelayCodes();
+    return remoteAccessService.relayCodes.isCodeActive(code);
+  };
+
+  const rejectInvalidPresentedRelayCode = (
+    headers: Headers,
+    opts?: { readonly recordLastSeen?: boolean | undefined },
+  ): Response | null => {
+    if (!headers.has(RELAY_CODE_HEADER)) return null;
+    const code = headers.get(RELAY_CODE_HEADER)?.trim() ?? '';
+    if (!remoteAccessService || !code) {
+      return Response.json(
+        { ok: false, code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.' },
+        { status: 401 },
+      );
+    }
+    const shouldRecordLastSeen = (opts?.recordLastSeen ?? true) && relayStepUpVerifiedStorage.getStore() !== true;
+    if (shouldRecordLastSeen) {
+      remoteAccessService.revokeExpiredPairingRelayCodes();
+      if (!remoteAccessService.relayCodes.verify(code).valid) {
+        return Response.json(
+          { ok: false, code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.' },
+          { status: 401 },
+        );
+      }
+      return null;
+    }
+    // Always enforce live revocation/expiry even inside relayStepUpVerifiedStorage or on re-checks (read-only)
+    if (!isPresentedRelayCodeActive(code)) {
+      return Response.json(
+        { ok: false, code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.' },
+        { status: 401 },
+      );
+    }
+    return null;
+  };
+
+  const readAllowedRemoteOrigins = (): string[] => {
+    const raw = sink.getSetting<unknown>('remote.allowedOrigins', []);
+    return Array.isArray(raw) ? raw.filter((o): o is string => typeof o === 'string') : [];
+  };
+
+  const extractValidatedHostHeaderHostname = (hostHeader: string | null): string | null => {
+    if (!hostHeader) return null;
+    const trimmed = hostHeader.trim().toLowerCase();
+    if (!trimmed || /[\s@/\\?#]/.test(trimmed)) return null;
+    if (trimmed.startsWith('[')) {
+      const close = trimmed.indexOf(']');
+      if (close <= 1) return null;
+      const ipv6 = trimmed.slice(1, close);
+      const rest = trimmed.slice(close + 1);
+      if (rest.length > 0) {
+        if (!/^:\d{1,5}$/.test(rest)) return null;
+        const port = Number.parseInt(rest.slice(1), 10);
+        if (port < 1 || port > 65535) return null;
+      }
+      return ipv6;
+    }
+    const firstColon = trimmed.indexOf(':');
+    if (firstColon === -1) return trimmed;
+    if (trimmed.indexOf(':', firstColon + 1) !== -1) return null;
+    const portStr = trimmed.slice(firstColon + 1);
+    if (!/^\d{1,5}$/.test(portStr)) return null;
+    const port = Number.parseInt(portStr, 10);
+    if (port < 1 || port > 65535) return null;
+    return trimmed.slice(0, firstColon) || null;
+  };
+
+  const isAllowedMcpHost = (hostHeader: string | null): boolean => {
+    const hostname = extractValidatedHostHeaderHostname(hostHeader);
+    if (!hostname) return false;
+    if (isLoopbackHostName(hostname)) return true;
+    const bareBoundHost = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (bareBoundHost && bareBoundHost !== '0.0.0.0' && bareBoundHost !== '::' && hostname === bareBoundHost) {
+      return true;
+    }
+    const boundPort = serverCleanupRef?.port ?? requestedPort;
+    for (const ownOrigin of ownBrowserOrigins(boundPort, host)) {
+      try {
+        const ownHost = new URL(ownOrigin).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        if (ownHost && hostname === ownHost) return true;
+      } catch {
+        // ignore non-http own origin
+      }
+    }
+    for (const allowed of readAllowedRemoteOrigins()) {
+      const clean = allowed.trim().toLowerCase().replace(/\/+$/, '');
+      if (!clean) continue;
+      if (clean.includes('*') && isValidWildcardOriginPattern(clean)) {
+        const suffix = clean.startsWith('https://*.')
+          ? clean.slice('https://*'.length)
+          : clean.startsWith('*.')
+            ? clean.slice(1)
+            : '';
+        if (suffix && hostname.endsWith(suffix) && hostname.length > suffix.length) {
+          const subLabel = hostname.slice(0, hostname.length - suffix.length);
+          if (subLabel.length > 0 && !subLabel.includes('.')) {
+            return true;
+          }
+        }
+        continue;
+      }
+      try {
+        const parsed = new URL(clean);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+        const allowedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        if (allowedHost && hostname === allowedHost) return true;
+      } catch {
+        // ignore malformed origin entry
+      }
+    }
+    return false;
+  };
+
+  const isAllowedMcpOrigin = (originHeader: string | null): boolean => {
+    const boundPort = serverCleanupRef?.port ?? requestedPort;
+    return isAllowedWsOrigin(originHeader, {
+      boundPort,
+      boundHost: host,
+      allowedRemoteOrigins: readAllowedRemoteOrigins(),
+      requireOrigin: false,
+    });
+  };
+
+  // Universal HTTP MCP endpoint (Streamable HTTP `/mcp`, `/api/mcp` + MCP 2024-11-05 HTTP+SSE `/mcp/sse`, `/mcp/messages`)
   // Strictly owner-only: paired devices and peer links must use scoped `/api/rpc` & `/ws` subject to `peerCeiling`.
+  const mcpSseClosers = new WeakMap<Request, () => void>();
+  const mcpSseCleanups = new WeakMap<Request, () => void>();
   const validMcpRiskClasses = new Set<RiskClass>(['read', 'write', 'exec', 'network', 'admin']);
   const universalHttpMcp = createUniversalHttpMcpHandler({
     tools,
@@ -5262,6 +6068,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     secretValuesProvider,
     exposure,
     taintLedger: policy.taintLedger,
+    isAllowedHost: isAllowedMcpHost,
+    isAllowedOrigin: isAllowedMcpOrigin,
     get judgmentPort(): JudgmentPort | undefined {
       return currentJudgmentPort;
     },
@@ -5269,6 +6077,36 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const principal = resolveRequestPrincipal(req, false);
       if (!principal || principal.kind !== 'owner') return undefined;
       return 'owner';
+    },
+    isRequestStillAuthorized: (req) => {
+      if (req.signal.aborted) return false;
+      if (daemonStopped) return false;
+      const liveAuth = resolveRequestAuth(req);
+      if (!liveAuth || liveAuth.principal.kind !== 'owner') return false;
+      if (!isCookieSessionAlive(liveAuth.cookieId)) return false;
+      if (rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false }) !== null) return false;
+      return true;
+    },
+    isStreamAlive: (req) => {
+      const closeTrackedSse = (): false => {
+        mcpSseClosers.get(req)?.();
+        return false;
+      };
+      if (req.signal.aborted || daemonStopped) return closeTrackedSse();
+      const liveAuth = resolveRequestAuth(req);
+      if (!liveAuth || liveAuth.principal.kind !== 'owner') {
+        return closeTrackedSse();
+      }
+      if (!isCookieSessionAlive(liveAuth.cookieId)) {
+        return closeTrackedSse();
+      }
+      if (rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false }) !== null) {
+        return closeTrackedSse();
+      }
+      return true;
+    },
+    onStreamClose: (req) => {
+      mcpSseCleanups.get(req)?.();
     },
     policyCheck: async (req) => {
       const riskClass: RiskClass = validMcpRiskClasses.has(req.riskClass as RiskClass)
@@ -5339,12 +6177,64 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     principalId: z.string().trim().min(1).max(120),
   });
 
+  const resolveStepUpWebAuthnExpectations = (
+    boundPort: number,
+    validatedOrigin: string | null | undefined,
+  ): { readonly expectedOrigins: readonly string[]; readonly expectedRpId: string } => {
+    const configuredAllowedOrigins = sink.getSetting<unknown>('remote.allowedOrigins', []);
+    const exactAllowedOrigins = Array.isArray(configuredAllowedOrigins)
+      ? configuredAllowedOrigins
+          .filter((o): o is string => typeof o === 'string')
+          .map((o) => o.trim().replace(/\/+$/, ''))
+          .filter((o) => o.length > 0 && !o.includes('*'))
+      : [];
+    const expectedOrigins = new Set<string>();
+    for (const own of ownBrowserOrigins(boundPort, host)) {
+      expectedOrigins.add(own);
+    }
+    for (const exact of exactAllowedOrigins) {
+      expectedOrigins.add(exact);
+    }
+    if (validatedOrigin) {
+      expectedOrigins.add(validatedOrigin);
+    }
+    const bareBoundHost = host.trim().replace(/^\[|\]$/g, '');
+    const boundIsLoopbackOrWildcard = isLoopbackHostName(bareBoundHost) || bareBoundHost === '0.0.0.0' || bareBoundHost === '::';
+    if (boundIsLoopbackOrWildcard) {
+      const portSuffix = boundPort > 0 ? `:${boundPort}` : '';
+      expectedOrigins.add(`http://localhost${portSuffix}`);
+      expectedOrigins.add(`http://127.0.0.1${portSuffix}`);
+      expectedOrigins.add(`http://[::1]${portSuffix}`);
+      expectedOrigins.add('http://localhost');
+      expectedOrigins.add('https://localhost');
+    }
+    const configuredRpId = sink.getSetting<string | null>('remote.stepUpRpId', null);
+    let expectedRpId = typeof configuredRpId === 'string' ? configuredRpId.trim() : '';
+    if (!expectedRpId && validatedOrigin) {
+      try {
+        const parsedOrigin = new URL(validatedOrigin);
+        if (parsedOrigin.hostname) {
+          const cleanHost = parsedOrigin.hostname.replace(/^\[|\]$/g, '');
+          expectedRpId = isLoopbackHostName(parsedOrigin.hostname) ? 'localhost' : cleanHost;
+        }
+      } catch { /* ignore */ }
+    }
+    if (!expectedRpId) {
+      expectedRpId = boundIsLoopbackOrWildcard ? 'localhost' : bareBoundHost;
+    }
+    return { expectedOrigins: [...expectedOrigins], expectedRpId };
+  };
+  resolveStepUpExpectationsRef = resolveStepUpWebAuthnExpectations;
+
   const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
-  const server = Bun.serve<WsData>({
-    hostname: host,
-    port: requestedPort,
-    maxRequestBodySize: MAX_RPC_BODY_BYTES,
-    fetch(req, srv) {
+  const handleHttpRequest = (
+    req: Request,
+    httpCtx: {
+      readonly boundPort: number;
+      readonly remoteAddress: string;
+      readonly upgradeWs?: ((r: Request, opts: { readonly headers?: Record<string, string> | undefined; readonly data: WsData }) => boolean) | undefined;
+    },
+  ): Response | Promise<Response> | undefined => {
       if (daemonStopped) {
         return new Response('Service Unavailable', { status: 503 });
       }
@@ -5356,7 +6246,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const trustProxy = sink.getSetting<unknown>('remote.trustProxy', false) === true;
       const isHttpsRequest = url.protocol === 'https:' || (trustProxy && req.headers.get('x-forwarded-proto')?.trim().toLowerCase() === 'https');
       const originCheckOpts = {
-        boundPort: srv.port ?? requestedPort,
+        boundPort: httpCtx.boundPort,
         boundHost: host,
         allowedRemoteOrigins: remoteOriginList,
       };
@@ -5368,10 +6258,20 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (!allowedCorsOrigin) return resp;
         resp.headers.set('Access-Control-Allow-Origin', allowedCorsOrigin);
         resp.headers.set('Access-Control-Allow-Credentials', 'true');
+        if (resp.headers.has('mcp-session-id')) {
+          resp.headers.set('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+        }
         resp.headers.append('Vary', 'Origin');
         return resp;
       };
-      if (req.method === 'OPTIONS' && (url.pathname === '/health' || url.pathname.startsWith('/api/'))) {
+      const isMcpPathname =
+        url.pathname === '/mcp'
+        || url.pathname === '/mcp/sse'
+        || url.pathname === '/mcp/messages'
+        || url.pathname === '/api/mcp'
+        || url.pathname === '/api/mcp/sse'
+        || url.pathname === '/api/mcp/messages';
+      if (req.method === 'OPTIONS' && (url.pathname === '/health' || url.pathname.startsWith('/api/') || isMcpPathname)) {
         if (!allowedCorsOrigin) {
           return new Response('Forbidden Origin', { status: 403 });
         }
@@ -5380,8 +6280,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           headers: {
             'Access-Control-Allow-Origin': allowedCorsOrigin,
             'Access-Control-Allow-Credentials': 'true',
-            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-            'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Idempotency-Key, Last-Event-ID',
+            'Access-Control-Allow-Methods': isMcpPathname ? 'GET, POST, DELETE, OPTIONS' : 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': isMcpPathname
+              ? 'Authorization, Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, MCP-Protocol-Version, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code'
+              : 'Authorization, Content-Type, X-Idempotency-Key, Last-Event-ID, X-GoodVibes-StepUp-Assertion, X-GoodVibes-Relay-Code',
+            ...(isMcpPathname ? { 'Access-Control-Expose-Headers': 'Mcp-Session-Id' } : {}),
             'Access-Control-Max-Age': '600',
             Vary: 'Origin',
           },
@@ -5416,37 +6319,288 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
         return fetchSite === 'same-origin' || fetchSite === 'none';
       };
+      const classifyRequestTransport = (authRes: { readonly principal: AuthPrincipal; readonly viaCookie: boolean }): RequestTransportKind => {
+        const isRelayed = requestRelayedStorage.getStore() === true || hasRelayedHeader(req.headers);
+        if (isRelayed) {
+          if (authRes.principal.kind === 'device') return 'paired-channel';
+          const hasRelayCode = Boolean(req.headers.get(RELAY_CODE_HEADER)?.trim());
+          if (relayStepUpVerifiedStorage.getStore() === true || hasRelayCode) {
+            return 'paired-channel';
+          }
+          return 'remote-unpaired';
+        }
+        if (authRes.principal.kind === 'device') return 'paired-channel';
+        const rawAddr = httpCtx.remoteAddress;
+        const hasForwardingHeader = FORWARDING_HEADERS.some((h) => req.headers.has(h));
+        const hostHeader = req.headers.get('host');
+        const isLoopbackHost = hostHeader === null ? true : isLoopbackHostName(parseHostHeaderHostname(hostHeader));
+        const isDirectLoopback = isLoopbackAddress(rawAddr) && !hasForwardingHeader && isLoopbackHost;
+        if (!isDirectLoopback && !isHttpsRequest) return 'remote-unpaired';
+        return authRes.viaCookie || Boolean(req.headers.get('origin')) ? 'local-webui' : 'local-cli';
+      };
+      const evaluateHttpRouteStepUp = async (input: {
+        readonly principal: AuthPrincipal;
+        readonly bindingMethod: string;
+        readonly bindingPath: string;
+        readonly assertionHeader: string | undefined;
+        readonly validatedOrigin: string | null;
+        readonly boundPort: number;
+      }): Promise<{
+        readonly ok: false;
+        readonly code: string;
+        readonly message: string;
+        readonly status: number;
+        readonly refusalCode?: string | undefined;
+        readonly nextAction?: string | undefined;
+        readonly next?: readonly string[] | undefined;
+      } | null> => {
+        if (sink.getSetting<boolean>('remote.requireStepUpForMutations', false) !== true) {
+          return null;
+        }
+        if (!isMutatingMethod(input.bindingMethod)) {
+          return null;
+        }
+        if (!remoteAccessService) {
+          const guidance = describeStepUpRefusal('no-credentials-registered');
+          return {
+            ok: false,
+            code: 'STEP_UP_REQUIRED',
+            refusalCode: 'no-credentials-registered',
+            nextAction: guidance.nextAction,
+            next: guidance.next,
+            message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+            status: 428,
+          };
+        }
+        const { expectedOrigins, expectedRpId } = resolveStepUpWebAuthnExpectations(input.boundPort, input.validatedOrigin);
+        const principalId = input.principal.kind === 'owner' ? 'owner' : input.principal.deviceId;
+        const activeRid = relayReachabilityController?.rendezvousId ?? undefined;
+        const decision = await remoteAccessService.stepUp.evaluateStepUp({
+          viaRelay: true,
+          mutating: true,
+          requireStepUp: true,
+          binding: {
+            method: input.bindingMethod,
+            path: input.bindingPath,
+            principalId,
+            ...(activeRid ? { rendezvousId: activeRid } : {}),
+          },
+          expectedOrigin: expectedOrigins,
+          expectedRpId,
+          assertionHeader: input.assertionHeader,
+          requireUserVerification: true,
+        });
+        if (!decision.allowed) {
+          return {
+            ok: false,
+            code: 'STEP_UP_REQUIRED',
+            message: decision.reason,
+            status: 428,
+            ...(decision.refusalCode ? { refusalCode: decision.refusalCode } : {}),
+            ...(decision.nextAction ? { nextAction: decision.nextAction } : {}),
+            ...(decision.next ? { next: decision.next } : {}),
+          };
+        }
+        if (!remoteAccessService && sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true) {
+          return {
+            ok: false,
+            code: 'STEP_UP_REQUIRED',
+            refusalCode: 'no-credentials-registered',
+            ...describeStepUpRefusal('no-credentials-registered'),
+            message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+            status: 428,
+          };
+        }
+        const postRid = relayReachabilityController?.rendezvousId ?? undefined;
+        if (postRid !== activeRid) {
+          return {
+            ok: false,
+            code: 'STEP_UP_REQUIRED',
+            refusalCode: 'binding-mismatch',
+            ...describeStepUpRefusal('binding-mismatch'),
+            message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+            status: 428,
+          };
+        }
+        return null;
+      };
+      const evaluateDaemonStepUp = async (input: {
+        readonly principal: AuthPrincipal;
+        readonly methodName: string;
+        readonly params: unknown;
+        readonly bindingMethod: string;
+        readonly bindingPath: string;
+        readonly assertionHeader: string | undefined;
+        readonly validatedOrigin: string | null;
+        readonly boundPort: number;
+      }): Promise<{
+        readonly ok: false;
+        readonly code: string;
+        readonly message: string;
+        readonly status: number;
+        readonly refusalCode?: string | undefined;
+        readonly nextAction?: string | undefined;
+        readonly next?: readonly string[] | undefined;
+      } | null> => {
+        if (sink.getSetting<boolean>('remote.requireStepUpForMutations', false) !== true) {
+          return null;
+        }
+        // Bootstrap exemption: allow relayed callers to mint a step-up challenge without deadlock
+        if (input.methodName === 'stepup.challenge.mint') {
+          return null;
+        }
+        const meta = registry.listMethods().find((m) => m.method === input.methodName);
+        if (!meta) return null; // Let registry.invoke return 404 METHOD_NOT_FOUND
+        const riskClass = meta.riskClass as RiskClass;
+        if (!callNeedsStepUp({ riskClass }, input.bindingMethod)) {
+          return null;
+        }
+        // Preserve 403 FORBIDDEN precedence when the principal lacks authorization for this RPC
+        const authzDenied = authorizeDaemonRpc(input.principal, input.methodName, riskClass);
+        if (authzDenied) {
+          return { ok: false, code: 'FORBIDDEN', message: authzDenied, status: 403 };
+        }
+        if (!remoteAccessService) {
+          const guidance = describeStepUpRefusal('no-credentials-registered');
+          return {
+            ok: false,
+            code: 'STEP_UP_REQUIRED',
+            refusalCode: 'no-credentials-registered',
+            nextAction: guidance.nextAction,
+            next: guidance.next,
+            message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+            status: 428,
+          };
+        }
+        const { expectedOrigins, expectedRpId } = resolveStepUpWebAuthnExpectations(input.boundPort, input.validatedOrigin);
+        const paramsObj = input.params && typeof input.params === 'object' && !Array.isArray(input.params)
+          ? (input.params as Record<string, unknown>)
+          : undefined;
+        const paramSessionId = typeof paramsObj?.['sessionId'] === 'string' && paramsObj['sessionId'].trim()
+          ? paramsObj['sessionId'].trim()
+          : undefined;
+        const principalId = input.principal.kind === 'owner' ? 'owner' : input.principal.deviceId;
+        const activeRid = relayReachabilityController?.rendezvousId ?? undefined;
+        const decision = await remoteAccessService.stepUp.evaluateStepUp({
+          viaRelay: true,
+          methodFacts: { riskClass },
+          requireStepUp: true,
+          binding: {
+            method: input.bindingMethod,
+            path: input.bindingPath,
+            principalId,
+            ...(paramSessionId ? { sessionId: paramSessionId } : {}),
+            ...(activeRid ? { rendezvousId: activeRid } : {}),
+          },
+          expectedOrigin: expectedOrigins,
+          expectedRpId,
+          assertionHeader: input.assertionHeader,
+          requireUserVerification: true,
+        });
+        if (!decision.allowed) {
+          return {
+            ok: false,
+            code: 'STEP_UP_REQUIRED',
+            message: decision.reason,
+            status: 428,
+            ...(decision.refusalCode ? { refusalCode: decision.refusalCode } : {}),
+            ...(decision.nextAction ? { nextAction: decision.nextAction } : {}),
+            ...(decision.next ? { next: decision.next } : {}),
+          };
+        }
+        if (!remoteAccessService && sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true) {
+          return {
+            ok: false,
+            code: 'STEP_UP_REQUIRED',
+            refusalCode: 'no-credentials-registered',
+            ...describeStepUpRefusal('no-credentials-registered'),
+            message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+            status: 428,
+          };
+        }
+        const postRid = relayReachabilityController?.rendezvousId ?? undefined;
+        if (postRid !== activeRid) {
+          return {
+            ok: false,
+            code: 'STEP_UP_REQUIRED',
+            refusalCode: 'binding-mismatch',
+            ...describeStepUpRefusal('binding-mismatch'),
+            message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+            status: 428,
+          };
+        }
+        return null;
+      };
       if (url.pathname === '/api/ws-ticket' && req.method === 'POST') {
         const authRes = resolveRequestAuth(req);
         if (!authRes) return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
         if (!isAllowedForRequest(authRes.viaCookie)) {
           return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
         }
-        const nowMs = clockNow();
-        const principalKey = toPrincipalKey(authRes.principal);
-        if (!makeRoomForSessionEntry(wsTickets, principalKey, MAX_WS_TICKETS, MAX_WS_TICKETS_PER_DEVICE, nowMs)) {
+        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
+        if (badRelayCode) return withCors(badRelayCode);
+        const reqTransport = classifyRequestTransport(authRes);
+        const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+        return (async () => {
+          if (req.signal.aborted) {
+            return withCors(new Response('Client Closed Request', { status: 499 }));
+          }
+          let liveAuth = authRes;
+          if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+            const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
+              ?? req.headers.get('x-goodvibes-step-up-assertion')
+              ?? undefined;
+            const stepUpBlock = await evaluateHttpRouteStepUp({
+              principal: liveAuth.principal,
+              bindingMethod: 'POST',
+              bindingPath: url.pathname,
+              assertionHeader,
+              validatedOrigin: allowedCorsOrigin,
+              boundPort: httpCtx.boundPort,
+            });
+            if (req.signal.aborted) {
+              return withCors(new Response('Client Closed Request', { status: 499 }));
+            }
+            if (stepUpBlock) {
+              return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
+            }
+            if (daemonStopped) {
+              return withCors(new Response('Service Unavailable', { status: 503 }));
+            }
+            const postStepUpAuth = resolveRequestAuth(req);
+            if (!isSameAuthContinuity(authRes, postStepUpAuth)) {
+              return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+            }
+            const postStepUpBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+            if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
+            liveAuth = postStepUpAuth;
+          }
+          const nowMs = clockNow();
+          const principalKey = toPrincipalKey(liveAuth.principal);
+          if (!makeRoomForSessionEntry(wsTickets, principalKey, MAX_WS_TICKETS, MAX_WS_TICKETS_PER_DEVICE, nowMs)) {
+            return withCors(
+              Response.json(
+                { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
+                { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+              ),
+            );
+          }
+          const ticket = randomBytes(24).toString('base64url');
+          const expiresAt = nowMs + WS_TICKET_TTL_MS;
+          wsTickets.set(ticket, {
+            rawToken: liveAuth.rawToken,
+            origin: reqOrigin,
+            expiresAt,
+            principalKey,
+            ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
+          });
           return withCors(
             Response.json(
-              { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
-              { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+              { ok: true, ticket, expiresAt },
+              { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
             ),
           );
-        }
-        const ticket = randomBytes(24).toString('base64url');
-        const expiresAt = nowMs + WS_TICKET_TTL_MS;
-        wsTickets.set(ticket, {
-          rawToken: authRes.rawToken,
-          origin: reqOrigin,
-          expiresAt,
-          principalKey,
-          ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
-        });
-        return withCors(
-          Response.json(
-            { ok: true, ticket, expiresAt },
-            { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
-          ),
-        );
+        })();
       }
       if (url.pathname === '/api/logout' && req.method === 'POST') {
         const authRes = resolveRequestAuth(req);
@@ -5454,6 +6608,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (!isAllowedForRequest(Boolean(cookieId))) {
           return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
         }
+        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
+        if (badRelayCode) return withCors(badRelayCode);
         if (cookieId) {
           browserSessions.delete(cookieId);
           revokeCookieConnections(cookieId);
@@ -5482,47 +6638,86 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (!isAllowedForRequest(authRes.viaCookie)) {
           return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
         }
-        const { principal, rawToken } = authRes;
-        const nowMs = clockNow();
-        const principalKey = toPrincipalKey(principal);
-        if (
-          !makeRoomForSessionEntry(
-            browserSessions,
+        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
+        if (badRelayCode) return withCors(badRelayCode);
+        const reqTransport = classifyRequestTransport(authRes);
+        const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+        return (async () => {
+          if (req.signal.aborted) {
+            return withCors(new Response('Client Closed Request', { status: 499 }));
+          }
+          let liveAuth = authRes;
+          if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+            const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
+              ?? req.headers.get('x-goodvibes-step-up-assertion')
+              ?? undefined;
+            const stepUpBlock = await evaluateHttpRouteStepUp({
+              principal: liveAuth.principal,
+              bindingMethod: 'POST',
+              bindingPath: url.pathname,
+              assertionHeader,
+              validatedOrigin: allowedCorsOrigin,
+              boundPort: httpCtx.boundPort,
+            });
+            if (req.signal.aborted) {
+              return withCors(new Response('Client Closed Request', { status: 499 }));
+            }
+            if (stepUpBlock) {
+              return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
+            }
+            if (daemonStopped) {
+              return withCors(new Response('Service Unavailable', { status: 503 }));
+            }
+            const postStepUpAuth = resolveRequestAuth(req);
+            if (!isSameAuthContinuity(authRes, postStepUpAuth)) {
+              return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+            }
+            const postStepUpBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+            if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
+            liveAuth = postStepUpAuth;
+          }
+          const { principal, rawToken } = liveAuth;
+          const nowMs = clockNow();
+          const principalKey = toPrincipalKey(principal);
+          if (
+            !makeRoomForSessionEntry(
+              browserSessions,
+              principalKey,
+              MAX_BROWSER_SESSIONS,
+              MAX_BROWSER_SESSIONS_PER_DEVICE,
+              nowMs,
+              revokeCookieConnections,
+            )
+          ) {
+            return withCors(
+              Response.json(
+                { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
+                { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+              ),
+            );
+          }
+          const sessionCookie = randomBytes(24).toString('base64url');
+          browserSessions.set(sessionCookie, {
+            rawToken,
             principalKey,
-            MAX_BROWSER_SESSIONS,
-            MAX_BROWSER_SESSIONS_PER_DEVICE,
-            nowMs,
-            revokeCookieConnections,
-          )
-        ) {
+            ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
+            expiresAt: nowMs + BROWSER_SESSION_TTL_MS,
+          });
+          const secureAttr = isHttpsRequest ? '; Secure' : '';
           return withCors(
             Response.json(
-              { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
-              { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+              { ok: true, principalKind: principal.kind, expiresAt: nowMs + BROWSER_SESSION_TTL_MS },
+              {
+                status: 200,
+                headers: {
+                  'cache-control': 'no-store',
+                  'set-cookie': `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(BROWSER_SESSION_TTL_MS / 1000)}${secureAttr}`,
+                  ...securityHeaders(),
+                },
+              },
             ),
           );
-        }
-        const sessionCookie = randomBytes(24).toString('base64url');
-        browserSessions.set(sessionCookie, {
-          rawToken,
-          principalKey,
-          ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
-          expiresAt: nowMs + BROWSER_SESSION_TTL_MS,
-        });
-        const secureAttr = isHttpsRequest ? '; Secure' : '';
-        return withCors(
-          Response.json(
-            { ok: true, principalKind: principal.kind, expiresAt: nowMs + BROWSER_SESSION_TTL_MS },
-            {
-              status: 200,
-              headers: {
-                'cache-control': 'no-store',
-                'set-cookie': `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(BROWSER_SESSION_TTL_MS / 1000)}${secureAttr}`,
-                ...securityHeaders(),
-              },
-            },
-          ),
-        );
+        })();
       }
       if (url.pathname === '/api/pair/redeem' && req.method === 'POST') {
         if (!remoteAccessService) {
@@ -5531,11 +6726,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (!isAllowedWsOrigin(req.headers.get('origin'), originCheckOpts)) {
           return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
         }
+        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
+        if (badRelayCode) return withCors(badRelayCode);
         const ct = (req.headers.get('content-type') ?? '').toLowerCase();
         if (!ct.startsWith('application/json')) {
           return withCors(Response.json({ ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must be application/json' }, { status: 415 }));
         }
-        const rawIp = srv.requestIP(req)?.address ?? 'unknown';
+        const rawIp = httpCtx.remoteAddress || 'unknown';
         // When behind a trusted reverse proxy, use the RIGHTMOST X-Forwarded-For entry (appended by the proxy, not spoofable by the client)
         const xffParts = trustProxy
           ? (req.headers.get('x-forwarded-for') ?? '').split(',').map((s) => s.trim()).filter(Boolean)
@@ -5547,55 +6744,69 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (initialFails.length >= 10) {
           return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
         }
-        return req.text().then((rawText) => {
-          if (daemonStopped) {
-            return withCors(new Response('Service Unavailable', { status: 503 }));
-          }
-          if (!remoteAccessService) {
-            return withCors(Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 }));
-          }
-          if (Buffer.byteLength(rawText, 'utf8') > 16 * 1024) {
+        const pairContentLength = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
+        if (Number.isFinite(pairContentLength) && pairContentLength > 16 * 1024) {
+          recordPairFailure(clientIp, nowMs);
+          return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
+        }
+        if (req.signal.aborted) {
+          return withCors(new Response('Client Closed Request', { status: 499 }));
+        }
+        return req.text().then(
+          (rawText) => {
+            if (req.signal.aborted) {
+              return withCors(new Response('Client Closed Request', { status: 499 }));
+            }
+            if (daemonStopped) {
+              return withCors(new Response('Service Unavailable', { status: 503 }));
+            }
+            if (!remoteAccessService) {
+              return withCors(Response.json({ ok: false, code: 'MODULE_DISABLED', message: 'Remote access module is not enabled' }, { status: 404 }));
+            }
+            const postBodyBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+            if (postBodyBadRelay) return withCors(postBodyBadRelay);
+            if (Buffer.byteLength(rawText, 'utf8') > 16 * 1024) {
+              recordPairFailure(clientIp, Date.now());
+              return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
+            }
+            let parsedJson: unknown;
+            try {
+              parsedJson = JSON.parse(rawText);
+            } catch {
+              recordPairFailure(clientIp, Date.now());
+              return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
+            }
+            const validated = PairRedeemSchema.safeParse(parsedJson);
+            if (!validated.success) {
+              recordPairFailure(clientIp, Date.now());
+              return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: validated.error.issues.map((i) => i.message).join('; ') }, { status: 400 }));
+            }
+            const checkNow = Date.now();
+            const currentFails = (pairFailTimestamps.get(clientIp) ?? []).filter((ts) => checkNow - ts < 60_000);
+            if (currentFails.length >= 10) {
+              pairFailTimestamps.set(clientIp, currentFails);
+              return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
+            }
+            const preRedeemBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+            if (preRedeemBadRelay) return withCors(preRedeemBadRelay);
+            try {
+              const redeemed = remoteAccessService.redeemPairingCode(validated.data);
+              pairFailTimestamps.delete(clientIp);
+              return withCors(Response.json({ ok: true, ...redeemed }, { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } }));
+            } catch (err) {
+              recordPairFailure(clientIp, Date.now());
+              return withCors(Response.json({ ok: false, code: 'PAIRING_FAILED', message: err instanceof Error ? err.message : String(err) }, { status: 401 }));
+            }
+          },
+          () => {
+            if (req.signal.aborted) {
+              return withCors(new Response('Client Closed Request', { status: 499 }));
+            }
             recordPairFailure(clientIp, Date.now());
-            return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Pairing payload too large' }, { status: 413 }));
-          }
-          let parsedJson: unknown;
-          try {
-            parsedJson = JSON.parse(rawText);
-          } catch {
-            recordPairFailure(clientIp, Date.now());
-            return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
-          }
-          const validated = PairRedeemSchema.safeParse(parsedJson);
-          if (!validated.success) {
-            recordPairFailure(clientIp, Date.now());
-            return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: validated.error.issues.map((i) => i.message).join('; ') }, { status: 400 }));
-          }
-          const checkNow = Date.now();
-          const currentFails = (pairFailTimestamps.get(clientIp) ?? []).filter((ts) => checkNow - ts < 60_000);
-          if (currentFails.length >= 10) {
-            pairFailTimestamps.set(clientIp, currentFails);
-            return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
-          }
-          try {
-            const redeemed = remoteAccessService.redeemPairingCode(validated.data);
-            pairFailTimestamps.delete(clientIp);
-            return withCors(Response.json({ ok: true, ...redeemed }, { status: 200, headers: { 'cache-control': 'no-store', ...securityHeaders() } }));
-          } catch (err) {
-            recordPairFailure(clientIp, Date.now());
-            return withCors(Response.json({ ok: false, code: 'PAIRING_FAILED', message: err instanceof Error ? err.message : String(err) }, { status: 401 }));
-          }
-        });
+            return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 }));
+          },
+        );
       }
-      const classifyRequestTransport = (authRes: { readonly principal: AuthPrincipal; readonly viaCookie: boolean }): RequestTransportKind => {
-        if (authRes.principal.kind === 'device') return 'paired-channel';
-        const rawAddr = srv.requestIP(req)?.address ?? '';
-        const hasForwardingHeader = FORWARDING_HEADERS.some((h) => req.headers.has(h));
-        const hostHeader = req.headers.get('host');
-        const isLoopbackHost = hostHeader === null ? true : isLoopbackHostName(parseHostHeaderHostname(hostHeader));
-        const isDirectLoopback = isLoopbackAddress(rawAddr) && !hasForwardingHeader && isLoopbackHost;
-        if (!isDirectLoopback && !isHttpsRequest) return 'remote-unpaired';
-        return authRes.viaCookie || Boolean(req.headers.get('origin')) ? 'local-webui' : 'local-cli';
-      };
       if (url.pathname === '/ws') {
         let authRes = resolveRequestAuth(req);
         const protoHeader = req.headers.get('sec-websocket-protocol') ?? '';
@@ -5607,7 +6818,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           ticketEntry = wsTickets.get(ticketVal);
           wsTickets.delete(ticketVal); // Strictly single-use even when cookie/Bearer auth is also present
         }
-        if (!authRes && ticketEntry && ticketEntry.expiresAt > clockNow() && ticketEntry.origin === reqOrigin) {
+        if (!authRes && !hasExplicitBearerAuth(req.headers) && ticketEntry && ticketEntry.expiresAt > clockNow() && ticketEntry.origin === reqOrigin) {
           const cookieStillValid = !ticketEntry.cookieId
             || (() => {
               const s = browserSessions.get(ticketEntry.cookieId);
@@ -5627,14 +6838,26 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (!isAllowedForRequest(authRes.viaCookie)) {
           return new Response('Forbidden Origin', { status: 403 });
         }
+        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
+        if (badRelayCode) return badRelayCode;
+        const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
         const negotiatedSubprotocol = protos.includes('goodvibes-v4') ? 'goodvibes-v4' : undefined;
-        const upgraded = srv.upgrade(req, {
+        const wsTransport = classifyRequestTransport(authRes);
+        const wsIsRelayed = isRelayedHttpRequest(req.headers, wsTransport);
+        if (!httpCtx.upgradeWs) {
+          return new Response('WebSocket upgrade not supported on this transport', { status: 400 });
+        }
+        const upgraded = httpCtx.upgradeWs(req, {
           ...(negotiatedSubprotocol ? { headers: { 'Sec-WebSocket-Protocol': negotiatedSubprotocol } } : {}),
           data: {
             principal: authRes.principal,
             rawToken: authRes.rawToken,
             ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
-            transport: classifyRequestTransport(authRes),
+            ...(presentedRelayCode ? { presentedRelayCode } : {}),
+            transport: wsTransport,
+            isRelayed: wsIsRelayed,
+            ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
+            boundPort: httpCtx.boundPort,
           },
         });
         return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
@@ -5645,8 +6868,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (!isAllowedForRequest(authRes.viaCookie, true)) {
           return withCors(new Response('Forbidden Origin', { status: 403 }));
         }
+        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
+        if (badRelayCode) return withCors(badRelayCode);
+        const ssePresentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
         const principal = authRes.principal;
-        const denied = authorizePrincipalRpc(principal, 'shell.snapshot', 'read');
+        const denied = authorizeDaemonRpc(principal, 'shell.snapshot', 'read');
         if (denied) return withCors(new Response(denied, { status: 403 }));
 
         const sessionFilter = url.searchParams.get('sessionId')?.trim() || undefined;
@@ -5712,6 +6938,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
                 clientHandle.close();
                 return false;
               }
+              if (ssePresentedRelayCode && !isPresentedRelayCodeActive(ssePresentedRelayCode)) {
+                clientHandle.close();
+                return false;
+              }
               if (isPeerSse && PEER_DENIED_EVENT_DOMAINS.has(getEventDomain(env.event))) return false;
               if (sessionFilter && env.sessionId && env.sessionId !== sessionFilter) return false;
               if (domainFilter && !domainFilter.has(getEventDomain(env.event))) return false;
@@ -5723,6 +6953,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             const clientHandle = {
               ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
               ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
+              ...(ssePresentedRelayCode ? { relayCode: ssePresentedRelayCode } : {}),
               close: () => {
                 if (closed) return;
                 cleanup();
@@ -5760,6 +6991,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             if (!isCookieSessionAlive(authRes.cookieId)) {
               clientHandle.close();
               return;
+            }
+            if (ssePresentedRelayCode) {
+              if (!remoteAccessService) {
+                clientHandle.close();
+                return;
+              }
+              remoteAccessService.revokeExpiredPairingRelayCodes();
+              if (!remoteAccessService.relayCodes.isCodeActive(ssePresentedRelayCode)) {
+                clientHandle.close();
+                return;
+              }
             }
 
             if (sinceSeq <= 0) {
@@ -5799,6 +7041,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
                 clientHandle.close();
                 return;
               }
+              if (ssePresentedRelayCode) {
+                if (!remoteAccessService) {
+                  clientHandle.close();
+                  return;
+                }
+                remoteAccessService.revokeExpiredPairingRelayCodes();
+                if (!remoteAccessService.relayCodes.isCodeActive(ssePresentedRelayCode)) {
+                  clientHandle.close();
+                  return;
+                }
+              }
               enqueueText(': keepalive\n\n');
             }, 20_000);
             (keepAlive as unknown as { unref?: () => void }).unref?.();
@@ -5821,26 +7074,119 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           }),
         );
       }
-      if (
-        url.pathname === '/mcp'
-        || url.pathname === '/mcp/sse'
-        || url.pathname === '/mcp/messages'
-        || url.pathname === '/api/mcp'
-        || url.pathname === '/api/mcp/sse'
-        || url.pathname === '/api/mcp/messages'
-      ) {
+      if (isMcpPathname) {
         const authRes = resolveRequestAuth(req);
-        if (!authRes) return new Response('Unauthorized', { status: 401 });
-        if (!isAllowedForRequest(authRes.viaCookie)) {
-          return new Response('Forbidden Origin', { status: 403 });
+        if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+        if (!isAllowedForRequest(authRes.viaCookie, req.method === 'GET')) {
+          return withCors(new Response('Forbidden Origin', { status: 403 }));
         }
         const principal = authRes.principal;
         if (principal.kind !== 'owner') {
-          return new Response('Forbidden: MCP operator endpoint requires owner authentication', { status: 403 });
+          return withCors(new Response('Forbidden: MCP operator endpoint requires owner authentication', { status: 403 }));
         }
-        return requestPrincipalStorage.run(principal, () =>
-          requestTransportStorage.run('remote-unpaired', () => universalHttpMcp.handle(req)),
-        );
+        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
+        if (badRelayCode) return withCors(badRelayCode);
+        const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
+        const reqTransport = classifyRequestTransport(authRes);
+        const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+        return (async () => {
+          if (req.signal.aborted) {
+            return withCors(new Response('Client Closed Request', { status: 499 }));
+          }
+          let liveAuth = authRes;
+          if (reqIsRelayed && isMutatingMethod(req.method) && relayStepUpVerifiedStorage.getStore() !== true) {
+            const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
+              ?? req.headers.get('x-goodvibes-step-up-assertion')
+              ?? undefined;
+            const stepUpBlock = await evaluateHttpRouteStepUp({
+              principal: liveAuth.principal,
+              bindingMethod: req.method.toUpperCase(),
+              bindingPath: url.pathname,
+              assertionHeader,
+              validatedOrigin: allowedCorsOrigin,
+              boundPort: httpCtx.boundPort,
+            });
+            if (req.signal.aborted) {
+              return withCors(new Response('Client Closed Request', { status: 499 }));
+            }
+            if (stepUpBlock) {
+              return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
+            }
+            if (daemonStopped) {
+              return withCors(new Response('Service Unavailable', { status: 503 }));
+            }
+            const postStepUpAuth = resolveRequestAuth(req);
+            if (!isSameAuthContinuity(authRes, postStepUpAuth) || postStepUpAuth.principal.kind !== 'owner') {
+              return withCors(new Response('Unauthorized', { status: 401 }));
+            }
+            const postStepUpBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+            if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
+            liveAuth = postStepUpAuth;
+          }
+          const livePrincipal = liveAuth.principal;
+          if (req.method === 'GET') {
+            const streamAbort = new AbortController();
+            const combinedSignal = AbortSignal.any([req.signal, streamAbort.signal]);
+            const mcpReq = new Request(req, { signal: combinedSignal });
+            let cleaned = false;
+            const cleanupMcpSse = (): void => {
+              if (cleaned) return;
+              cleaned = true;
+              mcpSseClosers.delete(mcpReq);
+              mcpSseCleanups.delete(mcpReq);
+              activeSseClients.delete(mcpSseClient);
+              req.signal.removeEventListener('abort', cleanupMcpSse);
+              streamAbort.signal.removeEventListener('abort', cleanupMcpSse);
+            };
+            const mcpSseClient = {
+              ...(liveAuth.cookieId ? { cookieId: liveAuth.cookieId } : {}),
+              ...(presentedRelayCode ? { relayCode: presentedRelayCode } : {}),
+              close: () => {
+                cleanupMcpSse();
+                if (!streamAbort.signal.aborted) {
+                  streamAbort.abort();
+                }
+              },
+            };
+            mcpSseClosers.set(mcpReq, () => mcpSseClient.close());
+            mcpSseCleanups.set(mcpReq, cleanupMcpSse);
+            activeSseClients.add(mcpSseClient);
+            req.signal.addEventListener('abort', cleanupMcpSse, { once: true });
+            streamAbort.signal.addEventListener('abort', cleanupMcpSse, { once: true });
+            try {
+              const resp = await requestPrincipalStorage.run(livePrincipal, () =>
+                requestTransportStorage.run('remote-unpaired', () =>
+                  requestRelayedStorage.run(reqIsRelayed, () =>
+                    requestOriginStorage.run(allowedCorsOrigin, () => universalHttpMcp.handle(mcpReq)),
+                  ),
+                ),
+              );
+              const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
+              if (!contentType.includes('text/event-stream') || req.signal.aborted || streamAbort.signal.aborted) {
+                cleanupMcpSse();
+              } else {
+                const relayCodeRevoked = presentedRelayCode
+                  ? !isPresentedRelayCodeActive(presentedRelayCode)
+                  : false;
+                if (!isCookieSessionAlive(liveAuth.cookieId) || relayCodeRevoked) {
+                  mcpSseClient.close();
+                }
+              }
+              return withCors(resp);
+            } catch (err) {
+              cleanupMcpSse();
+              throw err;
+            }
+          }
+          const resp = await requestPrincipalStorage.run(livePrincipal, () =>
+            requestTransportStorage.run('remote-unpaired', () =>
+              requestRelayedStorage.run(reqIsRelayed, () =>
+                requestOriginStorage.run(allowedCorsOrigin, () => universalHttpMcp.handle(req)),
+              ),
+            ),
+          );
+          return withCors(resp);
+        })();
       }
       if (url.pathname === '/api/rpc' && req.method === 'POST') {
         const authRes = resolveRequestAuth(req);
@@ -5848,51 +7194,112 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (!isAllowedForRequest(authRes.viaCookie)) {
           return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
         }
-        const principal = authRes.principal;
+        const badRelayCode = rejectInvalidPresentedRelayCode(req.headers);
+        if (badRelayCode) return withCors(badRelayCode);
         const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
         if (Number.isFinite(cl) && cl > MAX_RPC_BODY_BYTES) {
           return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
         }
         const headerIdempotencyKey = req.headers.get('x-idempotency-key') ?? undefined;
-        return req.text().then(async (rawText) => {
-          if (daemonStopped) {
-            return withCors(new Response('Service Unavailable', { status: 503 }));
-          }
-          if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
-            return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
-          }
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(rawText);
-          } catch {
-            return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
-          }
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'RPC payload must be a JSON object' }, { status: 400 }));
-          }
-          const rec = parsed as Record<string, unknown>;
-          const methodName = rec['method'];
-          if (typeof methodName !== 'string' || methodName.length === 0) {
-            return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'method must be a non-empty string' }, { status: 400 }));
-          }
-          if (rec['idempotencyKey'] !== undefined && typeof rec['idempotencyKey'] !== 'string') {
-            return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'idempotencyKey must be a string' }, { status: 400 }));
-          }
-          const idempotencyKey = (rec['idempotencyKey'] as string | undefined) ?? headerIdempotencyKey;
-          const reqTransport = classifyRequestTransport(authRes);
-          const res = await requestPrincipalStorage.run(principal, () =>
-            requestTransportStorage.run(reqTransport, () =>
-              registry.invoke(
+        if (req.signal.aborted) {
+          return withCors(new Response('Client Closed Request', { status: 499 }));
+        }
+        return req.text().then(
+          async (rawText) => {
+            if (req.signal.aborted) {
+              return withCors(new Response('Client Closed Request', { status: 499 }));
+            }
+            if (daemonStopped) {
+              return withCors(new Response('Service Unavailable', { status: 503 }));
+            }
+            const postBodyAuth = resolveRequestAuth(req);
+            if (!isSameAuthContinuity(authRes, postBodyAuth)) {
+              return withCors(new Response('Unauthorized', { status: 401 }));
+            }
+            let liveAuth = postBodyAuth;
+            const postBodyBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+            if (postBodyBadRelay) return withCors(postBodyBadRelay);
+            if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
+              return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 }));
+            }
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(rawText);
+            } catch {
+              return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'RPC payload must be a JSON object' }, { status: 400 }));
+            }
+            const rec = parsed as Record<string, unknown>;
+            const methodName = rec['method'];
+            if (typeof methodName !== 'string' || methodName.length === 0) {
+              return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'method must be a non-empty string' }, { status: 400 }));
+            }
+            if (rec['idempotencyKey'] !== undefined && typeof rec['idempotencyKey'] !== 'string') {
+              return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'idempotencyKey must be a string' }, { status: 400 }));
+            }
+            const idempotencyKey = (rec['idempotencyKey'] as string | undefined) ?? headerIdempotencyKey;
+            let reqTransport = classifyRequestTransport(liveAuth);
+            let reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+            if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+              const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
+                ?? req.headers.get('x-goodvibes-step-up-assertion')
+                ?? (typeof rec['stepUpAssertion'] === 'string' ? rec['stepUpAssertion'] : undefined);
+              const stepUpBlock = await evaluateDaemonStepUp({
+                principal: liveAuth.principal,
                 methodName,
-                rec['params'],
-                idempotencyKey,
-                (method, riskClass) => authorizePrincipalRpc(principal, method, riskClass),
-                principal.kind === 'device' ? `device:${principal.deviceId}` : 'owner',
+                params: rec['params'],
+                bindingMethod: 'POST',
+                bindingPath: `/api/rpc/${methodName}`,
+                assertionHeader,
+                validatedOrigin: allowedCorsOrigin,
+                boundPort: httpCtx.boundPort,
+              });
+              if (req.signal.aborted) {
+                return withCors(new Response('Client Closed Request', { status: 499 }));
+              }
+              if (stepUpBlock) {
+                return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
+              }
+              if (daemonStopped) {
+                return withCors(new Response('Service Unavailable', { status: 503 }));
+              }
+              const postStepUpAuth = resolveRequestAuth(req);
+              if (!isSameAuthContinuity(authRes, postStepUpAuth)) {
+                return withCors(new Response('Unauthorized', { status: 401 }));
+              }
+              const postStepUpBadRelay = rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+              if (postStepUpBadRelay) return withCors(postStepUpBadRelay);
+              liveAuth = postStepUpAuth;
+              reqTransport = classifyRequestTransport(liveAuth);
+              reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
+            }
+            const livePrincipal = liveAuth.principal;
+            const res = await requestPrincipalStorage.run(livePrincipal, () =>
+              requestTransportStorage.run(reqTransport, () =>
+                requestRelayedStorage.run(reqIsRelayed, () =>
+                  requestOriginStorage.run(allowedCorsOrigin, () =>
+                    registry.invoke(
+                      methodName,
+                      rec['params'],
+                      idempotencyKey,
+                      (method, riskClass) => authorizeDaemonRpc(livePrincipal, method, riskClass),
+                      livePrincipal.kind === 'device' ? `device:${livePrincipal.deviceId}` : 'owner',
+                    ),
+                  ),
+                ),
               ),
-            ),
-          );
-          return withCors(Response.json(res, { status: res.ok ? 200 : res.status }));
-        });
+            );
+            return withCors(Response.json(res, { status: res.ok ? 200 : res.status }));
+          },
+          () => {
+            if (req.signal.aborted) {
+              return withCors(new Response('Client Closed Request', { status: 499 }));
+            }
+            return withCors(Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 }));
+          },
+        );
       }
       // Never swallow unknown `/api/*` or `/mcp*` routes with SPA HTML fallback
       if (url.pathname.startsWith('/api/') || url.pathname === '/api' || url.pathname.startsWith('/mcp')) {
@@ -5938,6 +7345,28 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
       }
       return new Response('Not Found', { status: 404 });
+  };
+  localHttpDispatchRef = async (req: Request): Promise<Response> => {
+    const out = await handleHttpRequest(req, {
+      boundPort: serverCleanupRef?.port ?? requestedPort,
+      remoteAddress: '127.0.0.1',
+    });
+    return out ?? new Response('Bad Request', { status: 400 });
+  };
+
+  const server = Bun.serve<WsData>({
+    hostname: host,
+    port: requestedPort,
+    maxRequestBodySize: MAX_RPC_BODY_BYTES,
+    fetch(req, srv) {
+      return handleHttpRequest(req, {
+        boundPort: srv.port ?? requestedPort,
+        remoteAddress: srv.requestIP(req)?.address ?? '',
+        upgradeWs: (r, opts) => srv.upgrade(r, {
+          data: opts.data,
+          ...(opts.headers ? { headers: opts.headers } : {}),
+        }),
+      });
     },
     websocket: {
       maxPayloadLength: 32 * 1024 * 1024,
@@ -5954,15 +7383,56 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const closeSocket = (code: number, reason: string): void => {
           try { ws.close(code, reason); } catch { /* already closed */ }
         };
-        ws.data.closeSocket = closeSocket;
+        const detachAndClose = (code: number, reason: string): void => {
+          const handlers = ws.data.handlers;
+          ws.data.handlers = undefined;
+          handlers?.onClose();
+          if (ws.data.relayCodeEntry) {
+            activeRelayCodeWsEntries.delete(ws.data.relayCodeEntry);
+            ws.data.relayCodeEntry = undefined;
+          }
+          if (ws.data.cookieId && ws.data.cookieCloser) {
+            const set = activeCookieWsClosers.get(ws.data.cookieId);
+            if (set) {
+              set.delete(ws.data.cookieCloser);
+              if (set.size === 0) activeCookieWsClosers.delete(ws.data.cookieId);
+            }
+            ws.data.cookieCloser = undefined;
+          }
+          if (ws.data.outbox) {
+            const existingOutbox = ws.data.outbox;
+            ws.data.outbox = undefined;
+            activeWsOutboxes.delete(existingOutbox);
+            existingOutbox.close();
+          }
+          closeSocket(code, reason);
+        };
+        ws.data.closeSocket = detachAndClose;
         if (!isCookieSessionAlive(ws.data.cookieId)) {
-          closeSocket(4001, 'Session expired or logged out');
+          detachAndClose(4001, 'Session expired or logged out');
           return;
+        }
+        if (ws.data.presentedRelayCode) {
+          if (!remoteAccessService) {
+            detachAndClose(4001, 'Relay code revoked');
+            return;
+          }
+          remoteAccessService.revokeExpiredPairingRelayCodes();
+          if (!remoteAccessService.relayCodes.isCodeActive(ws.data.presentedRelayCode)) {
+            detachAndClose(4001, 'Relay code revoked');
+            return;
+          }
+          const relayCodeEntry = {
+            relayCode: ws.data.presentedRelayCode,
+            close: () => detachAndClose(4001, 'Relay code revoked'),
+          };
+          ws.data.relayCodeEntry = relayCodeEntry;
+          activeRelayCodeWsEntries.add(relayCodeEntry);
         }
         const outbox = new WebSocketOutbox({
           send: (chunk) => ws.send(chunk),
           close: (code, reason) => {
-            try { ws.close(code ?? 1008, reason ?? 'WebSocket outbox closed'); } catch { /* already closed */ }
+            detachAndClose(code ?? 1008, reason ?? 'WebSocket outbox closed');
           },
           getBufferedAmount: () => {
             const candidate = (ws as unknown as { getBufferedAmount?: () => number }).getBufferedAmount;
@@ -5982,14 +7452,49 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             set = new Set<() => void>();
             activeCookieWsClosers.set(ws.data.cookieId, set);
           }
-          const cookieCloser = (): void => closeSocket(4001, 'Session logged out');
+          const cookieCloser = (): void => detachAndClose(4001, 'Session logged out');
           ws.data.cookieCloser = cookieCloser;
           set.add(cookieCloser);
         }
         const peerWs = isPeerPrincipal(principal);
+        const checkWsSessionAndRelayAlive = (): { readonly code: string; readonly message: string; readonly status: number } | null => {
+          if (daemonStopped) {
+            detachAndClose(1001, 'Daemon shutting down');
+            return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+          }
+          if (!isCookieSessionAlive(ws.data.cookieId)) {
+            detachAndClose(4001, 'Session expired or logged out');
+            return { code: 'UNAUTHORIZED', message: 'Session expired or logged out', status: 401 };
+          }
+          if (ws.data.presentedRelayCode) {
+            if (!remoteAccessService) {
+              detachAndClose(4001, 'Relay code revoked');
+              return { code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.', status: 401 };
+            }
+            remoteAccessService.revokeExpiredPairingRelayCodes();
+            if (!remoteAccessService.relayCodes.isCodeActive(ws.data.presentedRelayCode)) {
+              detachAndClose(4001, 'Relay code revoked');
+              return { code: 'RELAY_CODE_REVOKED', message: 'Presented relay code is missing, unknown, or revoked.', status: 401 };
+            }
+          }
+          const liveNow = ws.data.rawToken ? resolveTokenPrincipal(ws.data.rawToken) : ws.data.principal;
+          if (!liveNow) {
+            detachAndClose(4001, 'Unauthorized');
+            return { code: 'UNAUTHORIZED', message: 'Unauthorized', status: 401 };
+          }
+          ws.data.principal = liveNow;
+          return null;
+        };
         ws.data.handlers = hub.attach({
           send: (frame) => {
-            if (!isCookieSessionAlive(ws.data.cookieId)) return;
+            if (!isCookieSessionAlive(ws.data.cookieId)) {
+              detachAndClose(4001, 'Session expired or logged out');
+              return;
+            }
+            if (ws.data.presentedRelayCode && !isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
+              detachAndClose(4001, 'Relay code revoked');
+              return;
+            }
             if (isPeerPrincipal(ws.data.principal)) {
               if (frame.kind === 'event' && PEER_DENIED_EVENT_DOMAINS.has(getEventDomain(frame.envelope.event))) {
                 return;
@@ -6007,19 +7512,26 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           ...(!peerWs
             ? {
                 sendRaw: (serialized: string) => {
-                  if (!isCookieSessionAlive(ws.data.cookieId)) return;
+                  if (!isCookieSessionAlive(ws.data.cookieId)) {
+                    detachAndClose(4001, 'Session expired or logged out');
+                    return;
+                  }
+                  if (ws.data.presentedRelayCode && !isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
+                    detachAndClose(4001, 'Relay code revoked');
+                    return;
+                  }
                   outbox.send(serialized);
                 },
               }
             : {}),
           close: () => {
-            closeSocket(4003, 'Device revoked');
+            detachAndClose(4003, 'Device revoked');
           },
           ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
           authorize: (method, riskClass) => {
             const live = ws.data.principal;
             if (!live) return 'Unauthorized';
-            return authorizePrincipalRpc(live, method, riskClass);
+            return authorizeDaemonRpc(live, method, riskClass);
           },
           authorizeSubscribe: (domains) => {
             const live = ws.data.principal;
@@ -6029,31 +7541,176 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             }
             return null;
           },
+          beforeRpc: async (frame, rawAssembled) => {
+            const preCheckFailure = checkWsSessionAndRelayAlive();
+            if (preCheckFailure) {
+              return preCheckFailure;
+            }
+            if (ws.data.isRelayed !== true || sink.getSetting<boolean>('remote.requireStepUpForMutations', false) !== true) {
+              return null;
+            }
+            const live = ws.data.principal;
+            if (!live) {
+              return { code: 'UNAUTHORIZED', message: 'Unauthorized', status: 401 };
+            }
+            const methodName = frame.method;
+            if (methodName === 'stepup.challenge.mint') {
+              return null;
+            }
+            const meta = registry.listMethods().find((m) => m.method === methodName);
+            const riskClass = meta?.riskClass as RiskClass | undefined;
+            if (!meta || !riskClass || !callNeedsStepUp({ riskClass }, 'WS')) {
+              return null;
+            }
+            const authzDenied = authorizeDaemonRpc(live, methodName, riskClass);
+            if (authzDenied) {
+              return { code: 'FORBIDDEN', message: authzDenied, status: 403 };
+            }
+            if (!remoteAccessService) {
+              const guidance = describeStepUpRefusal('no-credentials-registered');
+              return {
+                code: 'STEP_UP_REQUIRED',
+                refusalCode: 'no-credentials-registered',
+                nextAction: guidance.nextAction,
+                next: guidance.next,
+                message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+                status: 428,
+              };
+            }
+            const paramsObj = frame.params && typeof frame.params === 'object' && !Array.isArray(frame.params)
+              ? (frame.params as Record<string, unknown>)
+              : undefined;
+            const assertionHeader = frame.stepUpAssertion
+              ?? (typeof rawAssembled['stepUpAssertion'] === 'string'
+                ? rawAssembled['stepUpAssertion']
+                : (typeof paramsObj?.['_stepUpAssertion'] === 'string' ? paramsObj['_stepUpAssertion'] : undefined));
+            const wsBoundPort = ws.data.boundPort ?? serverCleanupRef?.port ?? requestedPort;
+            const { expectedOrigins, expectedRpId } = resolveStepUpWebAuthnExpectations(wsBoundPort, ws.data.allowedOrigin);
+            const paramSessionId = typeof paramsObj?.['sessionId'] === 'string' && paramsObj['sessionId'].trim()
+              ? paramsObj['sessionId'].trim()
+              : undefined;
+            const principalId = live.kind === 'owner' ? 'owner' : live.deviceId;
+            const activeRid = relayReachabilityController?.rendezvousId ?? undefined;
+            const decision = await remoteAccessService.stepUp.evaluateStepUp({
+              viaRelay: true,
+              methodFacts: { riskClass },
+              requireStepUp: true,
+              binding: {
+                method: 'WS',
+                path: methodName,
+                principalId,
+                ...(paramSessionId ? { sessionId: paramSessionId } : {}),
+                ...(activeRid ? { rendezvousId: activeRid } : {}),
+              },
+              expectedOrigin: [...expectedOrigins],
+              expectedRpId,
+              assertionHeader,
+              requireUserVerification: true,
+            });
+            const postCheckFailure = checkWsSessionAndRelayAlive();
+            if (postCheckFailure) {
+              return postCheckFailure;
+            }
+            if (!decision.allowed) {
+              return {
+                code: 'STEP_UP_REQUIRED',
+                message: decision.reason,
+                status: 428,
+                ...(decision.refusalCode ? { refusalCode: decision.refusalCode } : {}),
+                ...(decision.nextAction ? { nextAction: decision.nextAction } : {}),
+                ...(decision.next ? { next: decision.next } : {}),
+              };
+            }
+            if (!remoteAccessService && sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true) {
+              return {
+                code: 'STEP_UP_REQUIRED',
+                refusalCode: 'no-credentials-registered',
+                ...describeStepUpRefusal('no-credentials-registered'),
+                message: 'Step-up is required for relayed mutations, but mod-remote-access is disabled.',
+                status: 428,
+              };
+            }
+            const postRid = relayReachabilityController?.rendezvousId ?? undefined;
+            if (postRid !== activeRid) {
+              return {
+                code: 'STEP_UP_REQUIRED',
+                refusalCode: 'binding-mismatch',
+                ...describeStepUpRefusal('binding-mismatch'),
+                message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+                status: 428,
+              };
+            }
+            return null;
+          },
+          runRpc: (fn) => {
+            const livePrincipal = ws.data.principal;
+            if (!livePrincipal) {
+              return fn();
+            }
+            const liveTransport: RequestTransportKind = livePrincipal.kind === 'device'
+              ? 'paired-channel'
+              : ws.data.isRelayed === true
+                ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
+                : (ws.data.transport ?? 'remote-unpaired');
+            return requestPrincipalStorage.run(livePrincipal, () =>
+              requestTransportStorage.run(liveTransport, () =>
+                requestRelayedStorage.run(ws.data.isRelayed === true, () =>
+                  requestOriginStorage.run(ws.data.allowedOrigin ?? null, fn),
+                ),
+              ),
+            );
+          },
         });
       },
       message(ws, message) {
+        const closeNow = (code: number, reason: string): void => {
+          if (ws.data.closeSocket) {
+            ws.data.closeSocket(code, reason);
+          } else {
+            try { ws.close(code, reason); } catch { /* already closed */ }
+          }
+        };
         if (daemonStopped) {
-          try { ws.close(1001, 'Daemon shutting down'); } catch { /* already closed */ }
+          closeNow(1001, 'Daemon shutting down');
           return;
         }
         // Re-validate cookie session & live token principal on EVERY incoming WS message so
         // logout, device revocation, expiry, and live permissions.mode peer-ceiling tightening take effect immediately!
         if (!isCookieSessionAlive(ws.data.cookieId)) {
-          try { ws.close(4001, 'Session expired or logged out'); } catch { /* already closed */ }
+          closeNow(4001, 'Session expired or logged out');
           return;
+        }
+        if (ws.data.presentedRelayCode) {
+          if (!remoteAccessService) {
+            closeNow(4001, 'Relay code revoked');
+            return;
+          }
+          remoteAccessService.revokeExpiredPairingRelayCodes();
+          if (!remoteAccessService.relayCodes.isCodeActive(ws.data.presentedRelayCode)) {
+            closeNow(4001, 'Relay code revoked');
+            return;
+          }
         }
         const livePrincipal = ws.data.rawToken ? resolveTokenPrincipal(ws.data.rawToken) : ws.data.principal;
         if (!livePrincipal) {
-          try { ws.close(4001, 'Unauthorized'); } catch { /* already closed */ }
+          closeNow(4001, 'Unauthorized');
           return;
         }
         ws.data.principal = livePrincipal;
         const transport: RequestTransportKind = livePrincipal.kind === 'device'
           ? 'paired-channel'
-          : (ws.data.transport ?? 'remote-unpaired');
+          : ws.data.isRelayed === true
+            ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
+            : (ws.data.transport ?? 'remote-unpaired');
         const raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
         void requestPrincipalStorage.run(livePrincipal, () =>
-          requestTransportStorage.run(transport, () => ws.data.handlers?.onMessage(raw)),
+          requestTransportStorage.run(transport, () =>
+            requestRelayedStorage.run(ws.data.isRelayed === true, () =>
+              requestOriginStorage.run(ws.data.allowedOrigin ?? null, () =>
+                ws.data.handlers?.onMessage(raw) ?? Promise.resolve(),
+              ),
+            ),
+          ),
         );
       },
       drain(ws) {
@@ -6061,6 +7718,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       },
       close(ws) {
         ws.data.handlers?.onClose();
+        ws.data.handlers = undefined;
+        if (ws.data.relayCodeEntry) {
+          activeRelayCodeWsEntries.delete(ws.data.relayCodeEntry);
+          ws.data.relayCodeEntry = undefined;
+        }
         if (ws.data.cookieId) {
           const set = activeCookieWsClosers.get(ws.data.cookieId);
           if (set) {
@@ -6080,6 +7742,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     },
   });
   serverCleanupRef = server;
+
+  if (remoteAccessService && sink.getSetting<boolean>('remote.relayEnabled', false) === true) {
+    await reconcileRelayReachability();
+  }
 
   if (dbPath !== ':memory:') {
     bootRollback.markBootHealthy();
@@ -6113,12 +7779,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     daemonShutdownAbort.abort();
     stopPromise = (async () => {
       try {
+        relayReachabilityController?.dispose();
+        setRelayReachabilityController(null);
+      } catch { /* ignore */ }
+      try { settingSubscribers.clear(); } catch { /* ignore */ }
+      try {
         clearInterval(browserSessionSweepTimer);
         browserSessionSweepCleanupRef = null;
       } catch { /* ignore */ }
       try { browserSessions.clear(); } catch { /* ignore */ }
       try { wsTickets.clear(); } catch { /* ignore */ }
       try { activeCookieWsClosers.clear(); } catch { /* ignore */ }
+      try { activeRelayCodeWsEntries.clear(); } catch { /* ignore */ }
       try { autoUpdater.stop(); } catch { /* ignore */ }
       try { unsubRuntimeEvents(); } catch { /* ignore */ }
       for (const sse of [...activeSseClients]) {
@@ -6192,10 +7864,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     bootRollback,
     autoUpdater,
     cardRedactor: sharedCardRedactor,
+    getRelayReachability: () => relayReachabilityController,
+    dispatchHttp: (req) => localHttpDispatchRef!(req),
     stop: stopDaemon,
   };
   } catch (startupErr) {
     try { daemonShutdownAbort.abort(); } catch { /* ignore */ }
+    try {
+      relayReachabilityCleanupRef.current?.dispose();
+      relayReachabilityCleanupRef.current = null;
+    } catch { /* ignore */ }
+    try { settingSubscribersCleanupRef?.clear(); } catch { /* ignore */ }
     try {
       if (browserSessionSweepCleanupRef) {
         clearInterval(browserSessionSweepCleanupRef);

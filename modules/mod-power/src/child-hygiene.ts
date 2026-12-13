@@ -1,0 +1,477 @@
+/**
+ * Process hygiene and contained subprocess helpers shared across all OS power
+ * backends (`linux-logind`, `darwin-caffeinate`, and `sleep-edge-watch`).
+ *
+ * Security invariants:
+ * - Every subprocess goes strictly through `@goodvibes/sandbox`
+ *   (`spawnContainedProcess`, `runContained`, `buildSanitizedEnv`,
+ *   `stopChildGracefully`) — zero raw `Bun.spawn` or `node:child_process`.
+ * - Child environments pass through BOTH `buildSanitizedEnv` AND a strict
+ *   non-secret D-Bus/locale allowlist so daemon secrets, API keys, tokens,
+ *   and dynamic-linker injection variables NEVER leak to OS power helpers.
+ * - Every long-lived child (inhibitor or sleep-edge watcher) is tracked for
+ *   deterministic graceful teardown and process-death cleanup so no orphans
+ *   pin host sleep or exhaust D-Bus connection quotas.
+ */
+import { tmpdir } from 'node:os';
+import { redactLocalText } from '@goodvibes/redaction';
+import {
+  assertSafeWorkspaceDir,
+  buildSanitizedEnv,
+  runContained,
+  spawnContainedProcess,
+  stopChildGracefully,
+  type ContainedProcessHandle,
+  type ContainedRunResult,
+  type StopChildOptions,
+} from '@goodvibes/sandbox';
+
+/** Strictly non-secret environment variables permitted for OS power helpers. */
+export const ALLOWED_POWER_CHILD_ENV_KEYS: ReadonlySet<string> = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TZ',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'TERM',
+  'DBUS_SYSTEM_BUS_ADDRESS',
+  'DBUS_SESSION_BUS_ADDRESS',
+  'XDG_RUNTIME_DIR',
+  'XDG_SESSION_ID',
+  'XDG_SEAT',
+]);
+
+/**
+ * Build a minimal, secret-free environment for OS power helper processes.
+ * First strips injection and secret vars via `@goodvibes/sandbox`'s
+ * `buildSanitizedEnv`, then retains ONLY explicitly allowlisted non-secret
+ * system/D-Bus keys (plus any caller-requested non-secret overrides).
+ */
+export function buildPowerChildEnv(
+  baseEnv: Readonly<Record<string, string | undefined>> = process.env,
+  overrides?: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  const sanitized = buildSanitizedEnv(
+    { ...baseEnv },
+    overrides ? { ...overrides } : undefined,
+  );
+  const filtered: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sanitized)) {
+    if (ALLOWED_POWER_CHILD_ENV_KEYS.has(key)) {
+      filtered[key] = value;
+    }
+  }
+  return filtered;
+}
+
+/** Resolve a workspace-safe working directory for spawning OS power utilities. */
+export function resolveSafePowerCwd(preferredCwd?: string): string {
+  const candidates = [preferredCwd, process.cwd(), tmpdir()];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      return assertSafeWorkspaceDir(candidate, 'power helper working directory');
+    } catch {
+      // Try next safe candidate
+    }
+  }
+  return tmpdir();
+}
+
+/** Unified child process handle used by OS power seams and test stubs. */
+export interface PowerChildHandle {
+  readonly pid?: number | undefined;
+  readonly stdout?: ReadableStream<Uint8Array> | undefined;
+  readonly stderr?: ReadableStream<Uint8Array> | undefined;
+  readonly stdin?: ContainedProcessHandle['stdin'] | undefined;
+  readonly exited: Promise<number>;
+  kill(signal?: number | NodeJS.Signals): void;
+}
+
+/** Options for spawning an OS power helper child process. */
+export interface PowerChildSpawnOptions {
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly stdout?: 'pipe' | 'ignore' | undefined;
+  readonly stderr?: 'pipe' | 'ignore' | undefined;
+  readonly cwd?: string | undefined;
+}
+
+/** Injectable spawner for power children (inhibitors and sleep-edge monitors). */
+export type PowerChildSpawner = (
+  command: string,
+  args: readonly string[],
+  options?: PowerChildSpawnOptions,
+) => PowerChildHandle;
+
+/** Injectable short-lived command runner (availability probes, `pmset`, `ps`). */
+export type PowerCommandRunner = (
+  argv: readonly string[],
+  options?: {
+    readonly timeoutMs?: number | undefined;
+    readonly maxOutputBytes?: number | undefined;
+    readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+    readonly cwd?: string | undefined;
+  },
+) => Promise<Pick<ContainedRunResult, 'exitCode' | 'stdout' | 'stderr' | 'timedOut'>>;
+
+/** Injectable binary lookup function (default: `Bun.which`). */
+export type WhichFn = (binary: string) => string | null;
+
+export function defaultWhich(binary: string): string | null {
+  try {
+    return Bun.which(binary) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Default contained spawner for OS power utilities (`systemd-inhibit`,
+ * `dbus-monitor`, `gdbus`, `busctl`, `caffeinate`, `log`).
+ * Uses `spawnContainedProcess` with `sandboxPolicy: 'host'` (so host D-Bus
+ * sockets and macOS IOKit Mach ports remain reachable) while enforcing safe
+ * cwd validation, setsid process-group isolation, and strict secret-free env.
+ */
+export function defaultPowerChildSpawner(
+  command: string,
+  args: readonly string[],
+  options?: PowerChildSpawnOptions,
+): PowerChildHandle {
+  const cleanEnv = buildPowerChildEnv(options?.env ?? process.env);
+  return spawnContainedProcess([command, ...args], {
+    cwd: resolveSafePowerCwd(options?.cwd),
+    env: cleanEnv,
+    stdin: 'ignore',
+    stdout: options?.stdout ?? 'ignore',
+    stderr: options?.stderr ?? 'ignore',
+    sandboxPolicy: 'host',
+  });
+}
+
+/**
+ * Default contained runner for short-lived power probes (`systemd-inhibit --list`,
+ * `pmset -g ps`, `ps`) with strict secret-free environment and bounded output.
+ */
+export async function defaultPowerCommandRunner(
+  argv: readonly string[],
+  options?: {
+    readonly timeoutMs?: number | undefined;
+    readonly maxOutputBytes?: number | undefined;
+    readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+    readonly cwd?: string | undefined;
+  },
+): Promise<Pick<ContainedRunResult, 'exitCode' | 'stdout' | 'stderr' | 'timedOut'>> {
+  const cleanEnv = buildPowerChildEnv(options?.env ?? process.env);
+  const timeoutMs =
+    options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : 5_000;
+  const maxOutputBytes =
+    options?.maxOutputBytes !== undefined && Number.isFinite(options.maxOutputBytes) && options.maxOutputBytes > 0
+      ? Math.floor(options.maxOutputBytes)
+      : 64 * 1024;
+  return runContained(argv, {
+    cwd: resolveSafePowerCwd(options?.cwd),
+    env: cleanEnv,
+    replaceEnv: true,
+    timeoutMs,
+    maxOutputBytes,
+    boundary: 'host-allowed',
+  });
+}
+
+/** Gracefully stop a power child process (`SIGTERM` -> grace -> `SIGKILL`). */
+export async function stopPowerChildGracefully(
+  child: PowerChildHandle,
+  options?: StopChildOptions,
+): Promise<void> {
+  const graceMs =
+    options?.graceMs !== undefined && Number.isFinite(options.graceMs) && options.graceMs >= 0
+      ? Math.floor(options.graceMs)
+      : 250;
+  const forcedExitMs =
+    options?.forcedExitMs !== undefined && Number.isFinite(options.forcedExitMs) && options.forcedExitMs >= 0
+      ? Math.floor(options.forcedExitMs)
+      : 2_000;
+  await stopChildGracefully(child, {
+    graceMs,
+    forcedExitMs,
+    ...(options?.cancel ? { cancel: options.cancel } : {}),
+  });
+}
+
+/** Injectable process-table seams so orphan reapers are fixture-testable. */
+export interface OrphanReaperDeps {
+  readonly listProcesses?: (() => Promise<ReadonlyArray<{ pid: number; args: string }>> | ReadonlyArray<{ pid: number; args: string }>) | undefined;
+  readonly isAlive?: ((pid: number) => boolean) | undefined;
+  readonly kill?: ((pid: number) => void) | undefined;
+  readonly selfPid?: number | undefined;
+}
+
+/** True when `pid` names a live process (`EPERM` means alive, owned by another user). */
+export function pidIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** Redact secrets and normalize text passed to OS inhibitor metadata (`--who`, `--why`). */
+export function sanitizeInhibitText(raw: string, fallback: string, maxLen = 120): string {
+  const redacted = redactLocalText(raw);
+  const cleaned = redacted
+    .replace(/[\r\n\t\0]+/g, ' ')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+  return cleaned || fallback;
+}
+
+/** Live sleep-edge watcher children spawned in this process. */
+const liveSleepWatchers = new Set<PowerChildHandle>();
+/** Live OS inhibitor children spawned in this process. */
+const liveInhibitors = new Set<PowerChildHandle>();
+
+/** Synchronously signal every live sleep-edge watcher child (safe inside `'exit'`). */
+export function stopAllSleepWatchers(): void {
+  for (const child of liveSleepWatchers) {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // already exited
+    }
+  }
+  liveSleepWatchers.clear();
+}
+
+/** Synchronously signal every live inhibitor and watcher child (safe inside `'exit'`). */
+export function stopAllPowerChildren(): void {
+  for (const child of liveInhibitors) {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // already exited
+    }
+  }
+  liveInhibitors.clear();
+  stopAllSleepWatchers();
+}
+
+/** Register an inhibitor child for process-death cleanup and auto-deregister on exit. */
+export function trackInhibitorChild(child: PowerChildHandle): () => void {
+  liveInhibitors.add(child);
+  void child.exited.then(
+    () => { liveInhibitors.delete(child); },
+    () => { liveInhibitors.delete(child); },
+  );
+  return () => {
+    liveInhibitors.delete(child);
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // already gone
+    }
+  };
+}
+
+/** Register a sleep-edge watcher child for process-death cleanup and return stop function. */
+export function trackSleepWatcher(child: PowerChildHandle): () => void {
+  liveSleepWatchers.add(child);
+  void child.exited.then(
+    () => { liveSleepWatchers.delete(child); },
+    () => { liveSleepWatchers.delete(child); },
+  );
+  return () => {
+    liveSleepWatchers.delete(child);
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // already gone
+    }
+  };
+}
+
+/** Maximum bytes buffered for a single stdout line before discarding excess bytes. */
+const DEFAULT_MAX_LINE_BYTES = 16 * 1024;
+
+/**
+ * Consume a child's `ReadableStream<Uint8Array>` line-by-line with bounded
+ * per-line memory usage. Returns a synchronous `cancel()` function that halts
+ * reading and releases the stream reader cleanly.
+ */
+export function readStdoutLinesBounded(
+  stream: ReadableStream<Uint8Array> | undefined,
+  onLine: (line: string) => void,
+  options?: { readonly maxLineBytes?: number | undefined; readonly onEnd?: (() => void) | undefined },
+): () => void {
+  if (!stream) {
+    return () => undefined;
+  }
+  const maxLineBytes =
+    options?.maxLineBytes !== undefined && Number.isFinite(options.maxLineBytes) && options.maxLineBytes > 0
+      ? Math.max(256, Math.floor(options.maxLineBytes))
+      : DEFAULT_MAX_LINE_BYTES;
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let cancelled = false;
+  let pending = '';
+  let droppingOversizeLine = false;
+
+  const emitSafe = (line: string): void => {
+    if (cancelled) return;
+    try {
+      onLine(line);
+    } catch {
+      // Isolate consumer errors so stream teardown remains clean
+    }
+  };
+
+  void (async () => {
+    try {
+      while (!cancelled) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const text = decoder.decode(value, { stream: true });
+        if (!text) continue;
+
+        let cursor = 0;
+        while (cursor < text.length) {
+          const nlIdx = text.indexOf('\n', cursor);
+          if (nlIdx === -1) {
+            const slice = text.slice(cursor);
+            if (!droppingOversizeLine) {
+              if (pending.length + slice.length > maxLineBytes) {
+                pending += slice.slice(0, Math.max(0, maxLineBytes - pending.length));
+                droppingOversizeLine = true;
+              } else {
+                pending += slice;
+              }
+            }
+            break;
+          }
+          const segment = text.slice(cursor, nlIdx);
+          cursor = nlIdx + 1;
+          if (!droppingOversizeLine) {
+            if (pending.length + segment.length > maxLineBytes) {
+              pending += segment.slice(0, Math.max(0, maxLineBytes - pending.length));
+            } else {
+              pending += segment;
+            }
+          }
+          const line = pending.endsWith('\r') ? pending.slice(0, -1) : pending;
+          pending = '';
+          droppingOversizeLine = false;
+          emitSafe(line);
+        }
+      }
+      const flushed = decoder.decode();
+      if (!cancelled && !droppingOversizeLine && flushed) {
+        if (pending.length + flushed.length <= maxLineBytes) {
+          pending += flushed;
+        }
+      }
+      if (!cancelled && pending.length > 0) {
+        const tail = pending.endsWith('\r') ? pending.slice(0, -1) : pending;
+        pending = '';
+        emitSafe(tail);
+      }
+    } catch {
+      // Broken pipe or cancelled stream during teardown
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+      if (!cancelled) {
+        try { options?.onEnd?.(); } catch { /* ignore */ }
+      }
+    }
+  })();
+
+  return () => {
+    if (cancelled) return;
+    cancelled = true;
+    pending = '';
+    void reader.cancel().catch(() => undefined);
+  };
+}
+
+/** Narrow slice of `process` used by process-death hooks (injectable for tests). */
+export type PowerExitProcess = Pick<NodeJS.Process, 'on' | 'removeListener' | 'listeners' | 'kill' | 'pid'>;
+
+const DEATH_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+
+interface ProcessDeathHooks {
+  readonly cleanups: Set<() => void>;
+  readonly uninstall: () => void;
+}
+
+const processDeathHooks = new WeakMap<PowerExitProcess, ProcessDeathHooks>();
+
+function installProcessDeathHooks(proc: PowerExitProcess): ProcessDeathHooks {
+  const cleanups = new Set<() => void>();
+  const runAll = (): void => {
+    for (const cleanup of [...cleanups]) {
+      try {
+        cleanup();
+      } catch {
+        // Never throw from process-exit cleanup
+      }
+    }
+    stopAllPowerChildren();
+  };
+  proc.on('exit', runAll);
+  const signalHandlers = new Map<NodeJS.Signals, () => void>();
+  for (const signal of DEATH_SIGNALS) {
+    const handler = (): void => {
+      if (proc.listeners(signal).some((listener) => listener !== handler)) return;
+      runAll();
+      proc.removeListener(signal, handler);
+      proc.kill(proc.pid, signal);
+    };
+    signalHandlers.set(signal, handler);
+    proc.on(signal, handler);
+  }
+  return {
+    cleanups,
+    uninstall: () => {
+      proc.removeListener('exit', runAll);
+      for (const [signal, handler] of signalHandlers) {
+        proc.removeListener(signal, handler);
+      }
+    },
+  };
+}
+
+/**
+ * Shared process-death hook registry: ensures one `'exit'` and one
+ * `SIGINT`/`SIGTERM`/`SIGHUP` handler per process releases every live inhibitor
+ * and stops every sleep-edge watcher if the host process exits without `dispose()`.
+ */
+export function defaultRegisterProcessExitHooks(
+  cleanup: () => void,
+  proc: PowerExitProcess = process,
+): () => void {
+  let hooks = processDeathHooks.get(proc);
+  if (!hooks) {
+    hooks = installProcessDeathHooks(proc);
+    processDeathHooks.set(proc, hooks);
+  }
+  const registered = hooks;
+  registered.cleanups.add(cleanup);
+  return () => {
+    registered.cleanups.delete(cleanup);
+    if (registered.cleanups.size > 0 || processDeathHooks.get(proc) !== registered) return;
+    registered.uninstall();
+    processDeathHooks.delete(proc);
+  };
+}

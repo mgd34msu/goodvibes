@@ -127,6 +127,14 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
 
   // Remote, infrastructure & external vaults
   { key: 'CLOUDFLARE_API_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon manages Cloudflare tunnels.' },
+  { key: 'GOODVIBES_CLOUDFLARE_OPERATIONAL_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon narrow-scoped Cloudflare operational token stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLOUDFLARE_TUNNEL_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon Cloudflare Tunnel connector token stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLOUDFLARE_ACCESS_SERVICE_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon Cloudflare Access service token credentials stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLOUDFLARE_WORKER_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon Cloudflare Worker client token stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLOUDFLARE_OPERATOR_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon Cloudflare Worker operator token stored in vault by mod-cloudflare.' },
+  { key: 'GOODVIBES_CLUSTER_GROUP_MATERIAL', match: 'exact', scope: 'daemon-needed', why: 'Daemon encrypted cluster group symmetric keys and node private keys stored in vault by mod-cluster.' },
+  { key: 'GOODVIBES_RELAY_IDENTITY', match: 'exact', scope: 'daemon-needed', why: 'Daemon persistent P-256 static E2EE relay identity private JWK in mod-remote-access.' },
+  { key: 'push.vapid.keypair', match: 'exact', scope: 'daemon-needed', why: 'Daemon persistent VAPID P-256 signing keypair for RFC 8292 Web Push notifications in mod-remote-access.' },
   { key: 'OP_SERVICE_ACCOUNT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon secrets-1password resolves 1Password references.' },
 
   // Active namespaced prefixes

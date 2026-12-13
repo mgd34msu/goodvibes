@@ -583,6 +583,7 @@ export const WsClientFrameSchema = z.discriminatedUnion('kind', [
     method: z.string().min(1),
     params: z.unknown().optional(),
     idempotencyKey: z.string().optional(),
+    stepUpAssertion: z.string().optional(),
   }),
   z.object({
     kind: z.literal('subscribe'),
@@ -610,6 +611,9 @@ export const WsServerFrameSchema = z.discriminatedUnion('kind', [
         message: z.string(),
         status: z.number().int().optional(),
         retryable: z.boolean().optional(),
+        refusalCode: z.string().optional(),
+        nextAction: z.string().optional(),
+        next: z.array(z.string()).readonly().optional(),
       })
       .optional(),
   }),

@@ -1,0 +1,708 @@
+import { Database } from 'bun:sqlite';
+import { randomBytes } from 'node:crypto';
+import { redactLocalText } from '@goodvibes/redaction';
+import { base64UrlDecode, base64UrlEncode } from './relay-crypto.ts';
+import {
+  decodeCosePublicKey,
+  verifyWebAuthnAssertion,
+  verifyWebAuthnRegistration,
+  type WebAuthnAssertionInput,
+  type WebAuthnKeyAlgorithm,
+  type WebAuthnRefusalCode,
+  type WebAuthnRegistrationInput,
+} from './step-up-webauthn.ts';
+
+/**
+ * WebAuthn Step-Up Service, Registration Ceremony, Bound Single-Use Challenge Store,
+ * Method/Scope Policy Evaluator & Lockout Guard lifted from
+ * v3 `platform/relay/{step-up-service,step-up-policy}.ts`.
+ */
+
+export const STEP_UP_ASSERTION_HEADER = 'x-goodvibes-stepup-assertion';
+export const MAX_LIVE_STEP_UP_CHALLENGES = 256;
+export const MAX_LIVE_STEP_UP_CHALLENGES_PER_PRINCIPAL = 16;
+export const PASSKEY_REGISTRATION_OFFER_MS = 30 * 60_000;
+
+/**
+ * Thrown when the live step-up challenge store reaches either its per-principal or global cap.
+ * Refuses new mints instead of evicting another principal's unexpired challenge (v3 parity).
+ */
+export class StepUpChallengeLimitError extends Error {
+  readonly limit: number;
+
+  constructor(limit: number = MAX_LIVE_STEP_UP_CHALLENGES) {
+    super(`Too many step-up challenges are waiting (limit ${limit}); use one or wait for one to expire, then mint again`);
+    this.name = 'StepUpChallengeLimitError';
+    this.limit = limit;
+  }
+}
+
+export interface StepUpCredentialRecord {
+  readonly credentialId: string;
+  readonly publicKeyCoseBase64Url: string;
+  readonly algorithm: WebAuthnKeyAlgorithm;
+  readonly signCount: number;
+  readonly label: string;
+  readonly createdAt: number;
+  readonly revokedAt?: number | undefined;
+}
+
+export interface StepUpChallengeBinding {
+  readonly method: string;
+  readonly path: string;
+  readonly principalId: string;
+  readonly sessionId?: string | undefined;
+  readonly rendezvousId?: string | undefined;
+}
+
+export interface StepUpChallengeRecord {
+  readonly challenge: string;
+  readonly binding: StepUpChallengeBinding;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+}
+
+export interface StepUpRegistrationChallengeRecord {
+  readonly challenge: string;
+  readonly principalId: string;
+  readonly rpId: string;
+  readonly label: string;
+  readonly offeredTo?: string | undefined;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+}
+
+export type StepUpNextAction = 'sign' | 'mint-again' | 're-sign' | 'register-locally';
+
+export interface StepUpMethodFacts {
+  readonly effect?: 'read' | 'write' | 'admin' | 'exec' | 'network' | 'mutation' | undefined;
+  readonly riskClass?: 'read' | 'write' | 'admin' | 'exec' | 'network' | undefined;
+  readonly scopes?: readonly string[] | undefined;
+}
+
+export interface StepUpPolicyDecision {
+  readonly allowed: boolean;
+  readonly required: boolean;
+  readonly refusalCode?: string | undefined;
+  readonly nextAction?: StepUpNextAction | undefined;
+  readonly next?: readonly string[] | undefined;
+  readonly reason: string;
+}
+
+const NON_MUTATING_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+export function isMutatingMethod(httpMethod: string): boolean {
+  return !NON_MUTATING_HTTP_METHODS.has(httpMethod.trim().toUpperCase());
+}
+
+/**
+ * Determine whether an RPC/HTTP call changes state and therefore requires fresh WebAuthn step-up
+ * when arriving over a relay tunnel (lifted from v3 `step-up-policy.ts`):
+ * - Explicit `effect` / `riskClass` wins (`'read'` -> false; anything else -> true)
+ * - Otherwise scopes: pure `read:*` scopes -> false; any non-`read:` scope -> true
+ * - Otherwise HTTP verb (`GET`/`HEAD`/`OPTIONS` -> false; `POST`/`PUT`/`PATCH`/`DELETE` -> true)
+ */
+export function callNeedsStepUp(method: StepUpMethodFacts | null | undefined, httpMethod: string): boolean {
+  if (method?.effect !== undefined) return method.effect !== 'read';
+  if (method?.riskClass !== undefined) return method.riskClass !== 'read';
+  if (method?.scopes && method.scopes.length > 0) {
+    return method.scopes.some((s) => !s.startsWith('read:') && s !== 'session:read');
+  }
+  return isMutatingMethod(httpMethod);
+}
+
+export function encodeStepUpAssertionHeader(assertion: WebAuthnAssertionInput): string {
+  return base64UrlEncode(new TextEncoder().encode(JSON.stringify(assertion)));
+}
+
+export function parseStepUpAssertionHeader(rawHeader: string): WebAuthnAssertionInput | null {
+  try {
+    const bytes = base64UrlDecode(rawHeader.trim());
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const obj = parsed as Partial<WebAuthnAssertionInput>;
+    if (
+      typeof obj.credentialId !== 'string'
+      || typeof obj.clientDataJSONBase64Url !== 'string'
+      || typeof obj.authenticatorDataBase64Url !== 'string'
+      || typeof obj.signatureBase64Url !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      credentialId: obj.credentialId,
+      clientDataJSONBase64Url: obj.clientDataJSONBase64Url,
+      authenticatorDataBase64Url: obj.authenticatorDataBase64Url,
+      signatureBase64Url: obj.signatureBase64Url,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export type StepUpRefusalCode =
+  | WebAuthnRefusalCode
+  | 'missing-assertion'
+  | 'challenge-expired'
+  | 'binding-mismatch'
+  | 'unknown-credential'
+  | 'no-credentials-registered';
+
+export function mapRefusalToNextAction(code: StepUpRefusalCode): StepUpNextAction {
+  if (code === 'no-credentials-registered') return 'register-locally';
+  if (code === 'missing-assertion') return 'sign';
+  if (code === 'challenge-expired' || code === 'challenge-mismatch' || code === 'binding-mismatch') return 'mint-again';
+  return 're-sign';
+}
+
+const NEXT_ACTION_GUIDANCE: Readonly<Record<StepUpNextAction, string>> = {
+  sign: 'Mint a challenge for this call (stepup.challenge.mint with its method and path), sign it with a registered passkey, and retry with the x-goodvibes-stepup-assertion header.',
+  'mint-again': 'Mint a fresh challenge for this exact method, path, and principal (stepup.challenge.mint), sign it, and retry.',
+  're-sign': 'Sign the challenge again with a passkey registered on this daemon from an allowed origin with user verification.',
+  'register-locally': 'Register a passkey while connected directly to the daemon (same network), then retry.',
+};
+
+export function describeStepUpRefusal(code: StepUpRefusalCode): {
+  readonly nextAction: StepUpNextAction;
+  readonly next: readonly string[];
+} {
+  const nextAction = mapRefusalToNextAction(code);
+  return { nextAction, next: [NEXT_ACTION_GUIDANCE[nextAction]] };
+}
+
+export class StepUpService {
+  private readonly challenges = new Map<string, StepUpChallengeRecord>();
+  private readonly registrationChallenges = new Map<string, StepUpRegistrationChallengeRecord>();
+
+  constructor(
+    private readonly db: Database,
+    private readonly nowFn: () => number = () => Date.now(),
+    private readonly isStepUpRequired?: (() => boolean) | undefined,
+    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
+  ) {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mod_stepup_credentials (
+        credential_id TEXT PRIMARY KEY,
+        public_key_cose TEXT NOT NULL,
+        algorithm TEXT NOT NULL DEFAULT 'ES256',
+        sign_count INTEGER NOT NULL DEFAULT 0,
+        label TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        revoked_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS mod_stepup_reg_offers (
+        principal_id TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  dispose(): void {
+    this.challenges.clear();
+    this.registrationChallenges.clear();
+  }
+
+  /**
+   * Lockout guard: NEVER allow turning `requireStepUpForMutations` ON when zero active passkeys exist.
+   */
+  admitStepUpRequirement(enable: boolean): { readonly admitted: boolean; readonly activeCredentials: number; readonly reason: string } {
+    const active = this.listCredentials(false).length;
+    if (enable && active === 0) {
+      return {
+        admitted: false,
+        activeCredentials: 0,
+        reason: 'Refused enabling relay step-up requirement while 0 passkeys are registered (would lock out remote mutations). Register a passkey locally first.',
+      };
+    }
+    return {
+      admitted: true,
+      activeCredentials: active,
+      reason: enable ? `Step-up enabled with ${active} active passkey(s).` : 'Step-up disabled.',
+    };
+  }
+
+  createRegistrationOffer(principalId: string, ttlMs = PASSKEY_REGISTRATION_OFFER_MS): { readonly principalId: string; readonly expiresAt: number } {
+    const expiresAt = this.nowFn() + Math.max(60_000, Math.min(ttlMs, PASSKEY_REGISTRATION_OFFER_MS));
+    this.db.query(
+      'INSERT OR REPLACE INTO mod_stepup_reg_offers (principal_id, expires_at) VALUES (?, ?)',
+    ).run(principalId.trim(), expiresAt);
+    return { principalId: principalId.trim(), expiresAt };
+  }
+
+  hasValidRegistrationOffer(principalId: string): boolean {
+    const clean = principalId.trim();
+    if (!clean) return false;
+    const row = this.db.query<{ expires_at: number }, [string]>(
+      'SELECT expires_at FROM mod_stepup_reg_offers WHERE principal_id = ?',
+    ).get(clean);
+    return Boolean(row && row.expires_at > this.nowFn());
+  }
+
+  consumeRegistrationOffer(principalId: string): boolean {
+    const clean = principalId.trim();
+    if (!clean) return false;
+    const now = this.nowFn();
+    this.db.query('DELETE FROM mod_stepup_reg_offers WHERE expires_at <= ?').run(now);
+    return this.db.query(
+      'DELETE FROM mod_stepup_reg_offers WHERE principal_id = ? AND expires_at > ?',
+    ).run(clean, now).changes > 0;
+  }
+
+  revokeRegistrationOffer(principalId: string): boolean {
+    const clean = principalId.trim();
+    if (!clean) return false;
+    return this.db.query('DELETE FROM mod_stepup_reg_offers WHERE principal_id = ?').run(clean).changes > 0;
+  }
+
+  /**
+   * Begin a real WebAuthn registration ceremony (`webauthn.create`), issuing a single-use challenge.
+   * Always refused over a relay tunnel.
+   */
+  mintRegistrationChallenge(input: {
+    readonly principalId: string;
+    readonly rpId: string;
+    readonly label: string;
+    readonly offeredTo?: string | undefined;
+    readonly viaRelay?: boolean | undefined;
+    readonly ttlMs?: number | undefined;
+  }): StepUpRegistrationChallengeRecord {
+    if (input.viaRelay) {
+      throw new Error('Refused passkey registration over relay tunnel — register passkeys on a direct local connection only.');
+    }
+    const offeredTo = input.offeredTo?.trim();
+    if (input.offeredTo !== undefined) {
+      if (!offeredTo || !this.hasValidRegistrationOffer(offeredTo)) {
+        throw new Error(`No valid passkey registration offer for "${offeredTo || input.principalId}"`);
+      }
+    }
+    const now = this.nowFn();
+    for (const [k, rec] of this.registrationChallenges.entries()) {
+      if (rec.expiresAt <= now) this.registrationChallenges.delete(k);
+    }
+    const extraSecrets = this.getExtraSecrets?.();
+    const principalId = redactLocalText(input.principalId.trim(), extraSecrets) || 'owner';
+    let owned = 0;
+    for (const rec of this.registrationChallenges.values()) {
+      if (rec.principalId === principalId) owned += 1;
+    }
+    if (owned >= MAX_LIVE_STEP_UP_CHALLENGES_PER_PRINCIPAL) {
+      throw new StepUpChallengeLimitError(MAX_LIVE_STEP_UP_CHALLENGES_PER_PRINCIPAL);
+    }
+    if (this.registrationChallenges.size >= MAX_LIVE_STEP_UP_CHALLENGES) {
+      throw new StepUpChallengeLimitError(MAX_LIVE_STEP_UP_CHALLENGES);
+    }
+    const challenge = base64UrlEncode(randomBytes(32));
+    const ttl = Math.max(15_000, Math.min(input.ttlMs ?? 120_000, 300_000));
+    const rec: StepUpRegistrationChallengeRecord = {
+      challenge,
+      principalId,
+      rpId: input.rpId.trim(),
+      label: redactLocalText(input.label.trim(), extraSecrets) || 'Passkey',
+      ...(offeredTo ? { offeredTo } : {}),
+      issuedAt: now,
+      expiresAt: now + ttl,
+    };
+    this.registrationChallenges.set(challenge, rec);
+    return rec;
+  }
+
+  /**
+   * Complete a WebAuthn registration ceremony (`webauthn.create`), verifying the attestationObject/authData,
+   * extracting the embedded COSE public key, and persisting the credential locally.
+   */
+  completeRegistration(input: {
+    readonly challenge: string;
+    readonly registration: WebAuthnRegistrationInput;
+    readonly expectedOrigin: string | readonly string[];
+    readonly callerPrincipalId?: string | undefined;
+    readonly callerIsNonOwner?: boolean | undefined;
+    readonly viaRelay?: boolean | undefined;
+    readonly requireUserVerification?: boolean | undefined;
+  }): StepUpCredentialRecord {
+    if (input.viaRelay) {
+      throw new Error('Refused passkey registration over relay tunnel — register passkeys on a direct local connection only.');
+    }
+    const now = this.nowFn();
+    const pending = this.registrationChallenges.get(input.challenge.trim());
+    if (!pending || pending.expiresAt <= now) {
+      this.registrationChallenges.delete(input.challenge.trim());
+      throw new Error('WebAuthn registration challenge not found, expired, or already used');
+    }
+    const callerPrincipal = input.callerPrincipalId?.trim() || undefined;
+    if (pending.offeredTo !== undefined) {
+      if (!callerPrincipal || callerPrincipal !== pending.offeredTo) {
+        throw new Error('Forbidden: WebAuthn registration challenge belongs to a different principal');
+      }
+      if (!this.hasValidRegistrationOffer(pending.offeredTo)) {
+        this.registrationChallenges.delete(pending.challenge);
+        throw new Error(`Passkey registration offer for "${pending.offeredTo}" is missing or expired`);
+      }
+    } else {
+      if (input.callerIsNonOwner) {
+        throw new Error('Forbidden: paired device cannot complete an owner WebAuthn registration challenge');
+      }
+      if (callerPrincipal !== undefined && callerPrincipal !== pending.principalId) {
+        throw new Error('Forbidden: WebAuthn registration challenge belongs to a different principal');
+      }
+    }
+    // Single-use consume before verification
+    this.registrationChallenges.delete(pending.challenge);
+
+    const verified = verifyWebAuthnRegistration({
+      registration: input.registration,
+      expectedChallengeBase64Url: pending.challenge,
+      expectedOrigin: input.expectedOrigin,
+      expectedRpId: pending.rpId,
+      requireUserVerification: input.requireUserVerification,
+    });
+    if (!verified.ok || !verified.credentialId || !verified.publicKeyCoseBase64Url) {
+      throw new Error(`WebAuthn registration rejected (${verified.refusalCode ?? 'invalid'}): ${verified.reason ?? 'verification failed'}`);
+    }
+    return this.registerCredential({
+      credentialId: verified.credentialId,
+      publicKeyCoseBase64Url: verified.publicKeyCoseBase64Url,
+      label: pending.label,
+      initialSignCount: verified.signCount ?? 0,
+      ...(pending.offeredTo !== undefined ? { offeredTo: pending.offeredTo } : {}),
+      viaRelay: false,
+    });
+  }
+
+  registerCredential(input: {
+    readonly credentialId: string;
+    readonly publicKeyCoseBase64Url: string;
+    readonly label: string;
+    readonly initialSignCount?: number | undefined;
+    readonly offeredTo?: string | undefined;
+    readonly viaRelay?: boolean | undefined;
+  }): StepUpCredentialRecord {
+    // Hard security invariant: passkey registration is ALWAYS forbidden over relay
+    if (input.viaRelay) {
+      throw new Error('Refused passkey registration over relay tunnel — register passkeys on a direct local connection only.');
+    }
+    const decoded = decodeCosePublicKey(base64UrlDecode(input.publicKeyCoseBase64Url));
+    if (!decoded.ok) {
+      throw new Error(`Invalid passkey COSE public key (${decoded.code}): ${decoded.reason}`);
+    }
+    const credentialId = input.credentialId.trim();
+    if (!credentialId) throw new Error('credentialId cannot be empty');
+    const label = redactLocalText(input.label.trim(), this.getExtraSecrets?.()) || 'Passkey';
+    const signCount = Math.max(0, Math.floor(input.initialSignCount ?? 0));
+    const algorithm = decoded.key.algorithm;
+    const offeredTo = input.offeredTo?.trim();
+    return this.db.transaction(() => {
+      if (input.offeredTo !== undefined) {
+        if (!offeredTo || !this.consumeRegistrationOffer(offeredTo)) {
+          throw new Error(`No valid passkey registration offer for "${offeredTo || ''}"`);
+        }
+      }
+      const existing = this.db.query<{ revoked_at: number | null }, [string]>(
+        'SELECT revoked_at FROM mod_stepup_credentials WHERE credential_id = ?',
+      ).get(credentialId);
+      if (existing) {
+        throw new Error(
+          existing.revoked_at !== null
+            ? `Refused re-registering revoked passkey credentialId "${credentialId}"`
+            : `Passkey credentialId "${credentialId}" is already registered`,
+        );
+      }
+      const now = this.nowFn();
+      this.db.query(
+        'INSERT INTO mod_stepup_credentials (credential_id, public_key_cose, algorithm, sign_count, label, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)',
+      ).run(credentialId, input.publicKeyCoseBase64Url.trim(), algorithm, signCount, label, now);
+      return {
+        credentialId,
+        publicKeyCoseBase64Url: input.publicKeyCoseBase64Url.trim(),
+        algorithm,
+        signCount,
+        label,
+        createdAt: now,
+      };
+    })();
+  }
+
+  listCredentials(includeRevoked = false): StepUpCredentialRecord[] {
+    const rows = this.db.query<
+      { credential_id: string; public_key_cose: string; algorithm: string; sign_count: number; label: string; created_at: number; revoked_at: number | null },
+      []
+    >(includeRevoked
+      ? 'SELECT credential_id, public_key_cose, algorithm, sign_count, label, created_at, revoked_at FROM mod_stepup_credentials ORDER BY created_at DESC'
+      : 'SELECT credential_id, public_key_cose, algorithm, sign_count, label, created_at, revoked_at FROM mod_stepup_credentials WHERE revoked_at IS NULL ORDER BY created_at DESC').all();
+    return rows.map((r) => ({
+      credentialId: r.credential_id,
+      publicKeyCoseBase64Url: r.public_key_cose,
+      algorithm: (r.algorithm === 'EdDSA' || r.algorithm === 'RS256' ? r.algorithm : 'ES256') as WebAuthnKeyAlgorithm,
+      signCount: r.sign_count,
+      label: r.label,
+      createdAt: r.created_at,
+      ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
+    }));
+  }
+
+  removeCredential(
+    credentialId: string,
+    options?: { readonly requireStepUp?: boolean | undefined },
+  ): boolean {
+    const stepUpOn = options?.requireStepUp ?? (this.isStepUpRequired?.() === true);
+    return this.db.transaction(() => {
+      const target = this.db.query<{ credential_id: string }, [string]>(
+        'SELECT credential_id FROM mod_stepup_credentials WHERE credential_id = ? AND revoked_at IS NULL',
+      ).get(credentialId);
+      if (!target) return false;
+      if (stepUpOn) {
+        const activeCount = this.db.query<{ c: number }, []>(
+          'SELECT COUNT(*) AS c FROM mod_stepup_credentials WHERE revoked_at IS NULL',
+        ).get()?.c ?? 0;
+        if (activeCount <= 1) {
+          throw new Error(
+            'Refused removing the last active passkey while remote.requireStepUpForMutations is enabled. Disable remote.requireStepUpForMutations or register a replacement passkey first.',
+          );
+        }
+      }
+      return this.db.query('UPDATE mod_stepup_credentials SET revoked_at = ? WHERE credential_id = ? AND revoked_at IS NULL')
+        .run(this.nowFn(), credentialId).changes > 0;
+    })();
+  }
+
+  private pruneChallenges(now: number): void {
+    for (const [k, rec] of this.challenges.entries()) {
+      if (rec.expiresAt <= now) this.challenges.delete(k);
+    }
+  }
+
+  mintChallenge(binding: StepUpChallengeBinding, ttlMs = 120_000): StepUpChallengeRecord {
+    const now = this.nowFn();
+    this.pruneChallenges(now);
+    const clampedTtl = Math.max(5_000, Math.min(ttlMs, 300_000));
+
+    // Refuse once per-principal or global cap is full (never evict another principal's unexpired challenge)
+    let owned = 0;
+    for (const c of this.challenges.values()) {
+      if (c.binding.principalId === binding.principalId) owned += 1;
+    }
+    if (owned >= MAX_LIVE_STEP_UP_CHALLENGES_PER_PRINCIPAL) {
+      throw new StepUpChallengeLimitError(MAX_LIVE_STEP_UP_CHALLENGES_PER_PRINCIPAL);
+    }
+    if (this.challenges.size >= MAX_LIVE_STEP_UP_CHALLENGES) {
+      throw new StepUpChallengeLimitError(MAX_LIVE_STEP_UP_CHALLENGES);
+    }
+
+    const challenge = base64UrlEncode(randomBytes(32));
+    const rec: StepUpChallengeRecord = {
+      challenge,
+      binding: {
+        method: binding.method.trim().toUpperCase(),
+        path: binding.path,
+        principalId: binding.principalId,
+        ...(binding.sessionId ? { sessionId: binding.sessionId } : {}),
+        ...(binding.rendezvousId ? { rendezvousId: binding.rendezvousId } : {}),
+      },
+      issuedAt: now,
+      expiresAt: now + clampedTtl,
+    };
+    this.challenges.set(challenge, rec);
+    return rec;
+  }
+
+  /**
+   * Evaluate WebAuthn step-up policy for a request:
+   * - Only bites when `viaRelay && isMutating && requireStepUp` (where `mutating` can be provided directly
+   *   or derived from `methodFacts` + `binding.method` via `callNeedsStepUp`).
+   * - Single-use consumes the bound challenge and persists the updated `signCount` on success.
+   */
+  async evaluateStepUp(params: {
+    readonly viaRelay: boolean;
+    readonly mutating?: boolean | undefined;
+    readonly methodFacts?: StepUpMethodFacts | null | undefined;
+    readonly requireStepUp: boolean;
+    readonly binding: StepUpChallengeBinding;
+    readonly expectedOrigin: string | readonly string[];
+    readonly expectedRpId: string;
+    readonly assertionHeader?: string | undefined;
+    readonly requireUserVerification?: boolean | undefined;
+  }): Promise<StepUpPolicyDecision> {
+    const needsStepUp = params.mutating !== undefined
+      ? params.mutating
+      : callNeedsStepUp(params.methodFacts, params.binding.method);
+
+    if (!params.viaRelay || !needsStepUp || !params.requireStepUp) {
+      return { allowed: true, required: false, reason: 'Step-up not required for this request.' };
+    }
+
+    const activeCreds = this.listCredentials(false);
+    if (activeCreds.length === 0) {
+      return {
+        allowed: false,
+        required: true,
+        refusalCode: 'no-credentials-registered',
+        ...describeStepUpRefusal('no-credentials-registered'),
+        reason: 'No active passkey registered; register one locally first.',
+      };
+    }
+
+    if (!params.assertionHeader?.trim()) {
+      return {
+        allowed: false,
+        required: true,
+        refusalCode: 'missing-assertion',
+        ...describeStepUpRefusal('missing-assertion'),
+        reason: `Missing ${STEP_UP_ASSERTION_HEADER} header for relayed mutation.`,
+      };
+    }
+
+    const assertion = parseStepUpAssertionHeader(params.assertionHeader);
+    if (!assertion) {
+      return {
+        allowed: false,
+        required: true,
+        refusalCode: 'malformed-client-data',
+        ...describeStepUpRefusal('malformed-client-data'),
+        reason: 'Malformed WebAuthn step-up assertion header.',
+      };
+    }
+
+    const cred = activeCreds.find((c) => c.credentialId === assertion.credentialId);
+    if (!cred) {
+      return {
+        allowed: false,
+        required: true,
+        refusalCode: 'unknown-credential',
+        ...describeStepUpRefusal('unknown-credential'),
+        reason: `Unknown or revoked passkey credential "${assertion.credentialId}".`,
+      };
+    }
+
+    // Extract challenge from clientDataJSON to look up & single-use consume the bound challenge
+    let claimedChallenge = '';
+    try {
+      const cdRaw: unknown = JSON.parse(new TextDecoder().decode(base64UrlDecode(assertion.clientDataJSONBase64Url)));
+      if (!cdRaw || typeof cdRaw !== 'object' || Array.isArray(cdRaw)) {
+        return {
+          allowed: false,
+          required: true,
+          refusalCode: 'malformed-client-data',
+          ...describeStepUpRefusal('malformed-client-data'),
+          reason: 'clientDataJSON must decode to a JSON object',
+        };
+      }
+      const cd = cdRaw as { challenge?: unknown };
+      if (typeof cd.challenge === 'string') claimedChallenge = cd.challenge;
+    } catch {
+      return {
+        allowed: false,
+        required: true,
+        refusalCode: 'malformed-client-data',
+        ...describeStepUpRefusal('malformed-client-data'),
+        reason: 'Unparseable clientDataJSON',
+      };
+    }
+
+    const now = this.nowFn();
+    this.pruneChallenges(now);
+    const stored = this.challenges.get(claimedChallenge);
+    if (!stored || stored.expiresAt <= now) {
+      return {
+        allowed: false,
+        required: true,
+        refusalCode: 'challenge-expired',
+        ...describeStepUpRefusal('challenge-expired'),
+        reason: 'Step-up challenge was not found, expired, or already used.',
+      };
+    }
+
+    // Verify exact request binding BEFORE consuming (fail closed if either side specifies sessionId or rendezvousId)
+    if (
+      stored.binding.method !== params.binding.method.trim().toUpperCase()
+      || stored.binding.path !== params.binding.path
+      || stored.binding.principalId !== params.binding.principalId
+      || ((stored.binding.sessionId || params.binding.sessionId) && stored.binding.sessionId !== params.binding.sessionId)
+      || ((stored.binding.rendezvousId || params.binding.rendezvousId) && stored.binding.rendezvousId !== params.binding.rendezvousId)
+    ) {
+      return {
+        allowed: false,
+        required: true,
+        refusalCode: 'binding-mismatch',
+        ...describeStepUpRefusal('binding-mismatch'),
+        reason: 'Step-up challenge binding does not match this request.',
+      };
+    }
+
+    // Single-use consumption (delete before crypto verify so concurrent replay cannot race)
+    this.challenges.delete(claimedChallenge);
+
+    const verified = await verifyWebAuthnAssertion({
+      assertion,
+      publicKeyCoseBase64Url: cred.publicKeyCoseBase64Url,
+      expectedChallengeBase64Url: stored.challenge,
+      expectedOrigin: params.expectedOrigin,
+      expectedRpId: params.expectedRpId,
+      previousSignCount: cred.signCount,
+      requireUserVerification: params.requireUserVerification,
+    });
+    if (!verified.ok) {
+      const code = verified.refusalCode ?? 'invalid-signature';
+      return {
+        allowed: false,
+        required: true,
+        refusalCode: code,
+        ...describeStepUpRefusal(code),
+        reason: verified.reason ?? 'WebAuthn step-up verification failed.',
+      };
+    }
+
+    if (typeof verified.nextSignCount === 'number' && verified.nextSignCount > cred.signCount) {
+      const updated = this.db.query(
+        'UPDATE mod_stepup_credentials SET sign_count = ? WHERE credential_id = ? AND sign_count < ? AND revoked_at IS NULL',
+      ).run(verified.nextSignCount, cred.credentialId, verified.nextSignCount);
+      if (updated.changes === 0) {
+        const current = this.db.query<{ revoked_at: number | null }, [string]>(
+          'SELECT revoked_at FROM mod_stepup_credentials WHERE credential_id = ?',
+        ).get(cred.credentialId);
+        if (!current || current.revoked_at !== null) {
+          return {
+            allowed: false,
+            required: true,
+            refusalCode: 'unknown-credential',
+            ...describeStepUpRefusal('unknown-credential'),
+            reason: `Unknown or revoked passkey credential "${cred.credentialId}".`,
+          };
+        }
+        return {
+          allowed: false,
+          required: true,
+          refusalCode: 'sign-count-regression',
+          ...describeStepUpRefusal('sign-count-regression'),
+          reason: 'Concurrent or regressed WebAuthn sign_count detected.',
+        };
+      }
+    } else {
+      // Synced passkeys (signCount === 0 -> 0) bypass the atomic UPDATE above; re-check revocation
+      // and concurrent sign_count advance after async crypto verification.
+      const current = this.db.query<{ sign_count: number; revoked_at: number | null }, [string]>(
+        'SELECT sign_count, revoked_at FROM mod_stepup_credentials WHERE credential_id = ?',
+      ).get(cred.credentialId);
+      if (!current || current.revoked_at !== null) {
+        return {
+          allowed: false,
+          required: true,
+          refusalCode: 'unknown-credential',
+          ...describeStepUpRefusal('unknown-credential'),
+          reason: `Unknown or revoked passkey credential "${cred.credentialId}".`,
+        };
+      }
+      if (current.sign_count > 0) {
+        return {
+          allowed: false,
+          required: true,
+          refusalCode: 'sign-count-regression',
+          ...describeStepUpRefusal('sign-count-regression'),
+          reason: 'Concurrent or regressed WebAuthn sign_count detected.',
+        };
+      }
+    }
+
+    return { allowed: true, required: true, reason: 'WebAuthn step-up verified.' };
+  }
+}

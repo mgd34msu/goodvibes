@@ -5,6 +5,13 @@ import { BUILTIN_PROVIDERS } from '../packages/driver-native/src/provider-catalo
 
 const DOC_PARTS = [
   'README.md',
+  'docs/README.md',
+  'docs/installation.md',
+  'docs/terminal-app.md',
+  'docs/providers-and-models.md',
+  'docs/autonomy-and-permissions.md',
+  'docs/web-desktop-and-remote.md',
+  'docs/modules-and-mcp.md',
   'docs/architecture.md',
   'docs/cli-flags.md',
   'docs/exit-codes.md',
@@ -14,7 +21,7 @@ const DOC_PARTS = [
 
 function buildLlmsFull(): string {
   const sections: string[] = [
-    '# GoodVibes Next (v4) — Complete Reference Index',
+    '# GoodVibes v4 — Complete Reference Index',
     '',
     'Generated from repository docs and live registries (`bun run llms:generate`).',
     '',

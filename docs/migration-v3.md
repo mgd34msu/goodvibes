@@ -1,6 +1,8 @@
 # Migrating from GoodVibes v3 to v4
 
-GoodVibes v4 stores all state in an isolated directory (`~/.goodvibes/next` or `$GOODVIBES_HOME`), leaving existing GoodVibes v3 data (`~/.goodvibes`) completely untouched.
+GoodVibes v4 stores all runtime state in an isolated directory (`~/.goodvibes/next` or `$GOODVIBES_HOME`), leaving existing GoodVibes v3 data (`~/.goodvibes`) completely untouched. The final v3 codebase remains accessible on the `v3-archive` branch.
+
+---
 
 ## One-Way Read-Only Import
 
@@ -12,7 +14,9 @@ goodvibes import-v3 --source ~/.goodvibes
 
 Or click **Run v3 Import** under **Settings → Migration** in the WebUI / Desktop app.
 
-The importer is strictly read-only (`{ readonly: true }` for SQLite; zero writes or deletes on `~/.goodvibes/`) and idempotent (`INSERT OR IGNORE`). It migrates v3 store categories into `goodvibes.db`:
+The importer (`packages/import-v3`) is **strictly read-only** (`{ readonly: true }` for SQLite; zero writes or deletes on `~/.goodvibes/`) and **idempotent** (`INSERT OR IGNORE`), so you can safely re-run it at any time.
+
+### What Gets Migrated (14 Store Categories)
 
 1. **Settings & Provider Harness Routing** (`settings.json`, `config.json`, `daemon/`, `shared/`, `tui/`, `agent/` JSON configs)
 2. **Registered Projects** (`projects.json`, `workspaces.json`, `daemon/projects.json`)
@@ -29,5 +33,14 @@ The importer is strictly read-only (`{ readonly: true }` for SQLite; zero writes
 13. **Skills & Prompt Templates** (`skills/`, `templates/`)
 14. **Channel Profiles** (`daemon/channel-profiles.json`, `daemon/channels.json`, `shared/channels.json`)
 
+---
+
+## Post-Import Steps
+
 > [!NOTE]
-> Encrypted v3 `secrets.enc` files are intentionally NOT auto-decrypted during import; re-enter API keys in v4's isolated AES-256-GCM secrets store (`goodvibes secrets set` or Settings → Providers).
+> Encrypted v3 `secrets.enc` files are intentionally **not** auto-decrypted during import.
+
+After importing:
+1. Run `/login` (or `/providers`) in the TUI — or open **Settings → Providers** in WebUI/Desktop — to sign in to subscriptions (OpenAI ChatGPT/Codex OAuth, GitHub Copilot, Claude Code) or store API keys in v4's isolated AES-256-GCM secrets store (`~/.goodvibes/next/secrets.enc`).
+2. Run `/model` to select your default model (persisted automatically in `model.default`).
+3. Verify your workspace and routing with `goodvibes doctor`.

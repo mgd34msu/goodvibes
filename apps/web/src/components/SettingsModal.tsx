@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Cpu, KeyRound, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, ShieldAlert, Trash2, Upload, Volume2, X } from 'lucide-react';
+import { Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, ShieldAlert, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
@@ -71,6 +71,41 @@ interface DecisionFallbackEntry {
   readonly baseUrl: string;
   readonly model?: string | undefined;
 }
+
+const SETTINGS_SECTION_META: Record<SettingsSection, { readonly title: string; readonly subtitle: string }> = {
+  harnesses: {
+    title: 'Harnesses & Routing',
+    subtitle: 'Choose your default driver and concurrent per-provider CLI harnesses.',
+  },
+  providers: {
+    title: 'Providers & API Keys',
+    subtitle: 'Manage subscriptions, OAuth logins, encrypted API keys, and reasoning effort.',
+  },
+  permissions: {
+    title: 'Permissions & Jev',
+    subtitle: 'Autonomy level, permission mode, System One decisions endpoint, and hard-deny rails.',
+  },
+  voice: {
+    title: 'Voice (TTS / STT)',
+    subtitle: 'Configure dictation, speech synthesis, and opt-in hands-free wake word.',
+  },
+  remote: {
+    title: 'Remote & QR Pairing',
+    subtitle: 'Pair mobile devices or remote browsers over your reachable daemon origin.',
+  },
+  modules: {
+    title: 'Modules',
+    subtitle: 'Enable or disable opt-in GoodVibes platform extensions.',
+  },
+  appearance: {
+    title: 'Appearance & Theme',
+    subtitle: 'Switch between Light, Dark, Auto, and GoodVibes Neon themes or adjust density.',
+  },
+  migration: {
+    title: 'v3 Import & System',
+    subtitle: 'Read-only migration from GoodVibes v3 and desktop runtime diagnostics.',
+  },
+};
 
 const SETTINGS_SEARCH_INDEX: ReadonlyArray<{ readonly section: SettingsSection; readonly title: string; readonly keywords: string }> = [
   { section: 'harnesses', title: 'Default Harness & Per-Provider CLI Routing', keywords: 'harness driver claude codex opencode muse acp antigravity subscription routing quota usage' },
@@ -303,37 +338,26 @@ export function SettingsModal(props: {
       || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q)),
   );
 
+  const activeMeta = SETTINGS_SECTION_META[section];
+
   return (
     <>
     <div className="gv-modal-backdrop" onClick={onClose}>
       <div className="gv-modal gv-settings-modal" role="dialog" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
-        <div className="gv-settings-head">
-          <div className="gv-row">
-            <h3>Settings</h3>
-            <div className="gv-search-pill">
-              <Search size={14} />
-              <input placeholder="Filter settings, providers, modules..." value={search} onChange={(e) => setSearch(e.target.value)} />
-            </div>
-          </div>
-          <div className="gv-row">
-            {onSignOut && (
-              <button
-                type="button"
-                className="gv-btn gv-btn-danger"
-                onClick={() => onSignOut()}
-              >
-                Sign Out
-              </button>
-            )}
-            <button type="button" className="gv-icon-btn" onClick={onClose}><X size={16} /></button>
-          </div>
-        </div>
-
         <div className="gv-settings-body">
-          <nav className="gv-settings-nav">
+          <nav className="gv-settings-nav" aria-label="Settings sections">
+            <div className="gv-settings-search">
+              <Search size={14} className="gv-settings-search-icon" />
+              <input
+                placeholder="Search settings"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
+
             {([
               ['harnesses', 'Harnesses & Routing', Cpu],
-              ['providers', `Providers (${providers.length || 50})`, Cpu],
+              ['providers', `Providers (${providers.length || 50})`, KeyRound],
               ['permissions', 'Permissions & Jev', Shield],
               ['voice', 'Voice (TTS / STT)', Volume2],
               ['remote', 'Remote & QR Pairing', QrCode],
@@ -360,9 +384,33 @@ export function SettingsModal(props: {
                 </button>
               );
             })}
+
+            {onSignOut && (
+              <div className="gv-settings-nav-footer">
+                <button
+                  type="button"
+                  className="gv-nav-item"
+                  style={{ color: 'var(--bad)' }}
+                  onClick={() => onSignOut()}
+                >
+                  <span className="gv-row"><LogOut size={14} /> Sign Out</span>
+                </button>
+              </div>
+            )}
           </nav>
 
-          <div className="gv-settings-pane">
+          <div className="gv-settings-main">
+            <div className="gv-settings-pane-head">
+              <div>
+                <h3 className="gv-settings-pane-title">{activeMeta.title}</h3>
+                <p className="gv-settings-pane-sub">{activeMeta.subtitle}</p>
+              </div>
+              <button type="button" className="gv-icon-btn" aria-label="Close settings" onClick={onClose}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="gv-settings-pane">
             {q && (
               <div className="gv-card" style={{ marginBottom: 12 }}>
                 <strong>Matching Settings Sections</strong>
@@ -385,25 +433,51 @@ export function SettingsModal(props: {
             {section === 'appearance' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
-                  <strong>Theme</strong>
-                  <div className="gv-row-wrap">
-                    {(['dark', 'light', 'auto', 'neon'] as const).map((t) => (
-                      <button
-                        key={t}
-                        type="button"
-                        className={`gv-btn ${theme === t ? 'gv-btn-accent' : ''}`}
-                        onClick={() => onChangeTheme(t)}
-                      >
-                        {t === 'neon' ? 'GoodVibes Neon' : t[0]!.toUpperCase() + t.slice(1)}
-                      </button>
-                    ))}
+                  <div className="gv-row-between">
+                    <div>
+                      <strong>Theme</strong>
+                      <div className="gv-muted" style={{ fontSize: 12 }}>Choose your default light or dark palette.</div>
+                    </div>
+                    <div className="gv-segmented" role="group" aria-label="Theme">
+                      {(['light', 'dark', 'auto'] as const).map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          className={`gv-segmented-btn ${theme === t ? 'active' : ''}`}
+                          onClick={() => onChangeTheme(t)}
+                        >
+                          {t[0]!.toUpperCase() + t.slice(1)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="gv-row-between" style={{ paddingTop: 8, borderTop: '1px solid var(--line)' }}>
+                    <div className="gv-row">
+                      <Sparkles size={15} style={{ color: theme === 'neon' ? 'var(--accent)' : 'var(--text-3)' }} />
+                      <div>
+                        <strong>GoodVibes Neon</strong>
+                        <div className="gv-muted" style={{ fontSize: 12 }}>Deep midnight obsidian with cyan &amp; magenta synthwave glow.</div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={theme === 'neon'}
+                      aria-label="Toggle GoodVibes Neon"
+                      className="gv-switch"
+                      onClick={() => onChangeTheme(theme === 'neon' ? 'dark' : 'neon')}
+                    >
+                      <span className="gv-switch-thumb" />
+                    </button>
                   </div>
                 </div>
                 <div className="gv-card">
                   <strong>Density &amp; Motion</strong>
                   <div className="gv-row-wrap">
-                    <button type="button" className={`gv-btn ${density === 'comfortable' ? 'gv-btn-accent' : ''}`} onClick={() => onChangeDensity('comfortable')}>Comfortable</button>
-                    <button type="button" className={`gv-btn ${density === 'compact' ? 'gv-btn-accent' : ''}`} onClick={() => onChangeDensity('compact')}>Compact</button>
+                    <div className="gv-segmented" role="group" aria-label="Density">
+                      <button type="button" className={`gv-segmented-btn ${density === 'comfortable' ? 'active' : ''}`} onClick={() => onChangeDensity('comfortable')}>Comfortable</button>
+                      <button type="button" className={`gv-segmented-btn ${density === 'compact' ? 'active' : ''}`} onClick={() => onChangeDensity('compact')}>Compact</button>
+                    </div>
                     <label className="gv-check-label">
                       <input type="checkbox" checked={reducedMotion} onChange={(e) => onChangeReducedMotion(e.target.checked)} />
                       Reduced motion
@@ -1300,6 +1374,7 @@ export function SettingsModal(props: {
                 )}
               </div>
             )}
+            </div>
           </div>
         </div>
       </div>

@@ -1,60 +1,201 @@
+/* App shell — v3 Sidebar (260px / 56px icon rail), 48px Header, Account Footer & Popover */
+
 .gv-shell {
   display: grid;
-  grid-template-columns: 264px 1fr auto;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr) auto;
   height: 100vh;
   height: 100dvh;
   overflow: hidden;
+  background-color: var(--canvas);
+  background-image: var(--page-art);
+  background-size: var(--page-art-size, auto);
+  transition: grid-template-columns var(--motion-rail) var(--ease-standard);
 }
 
 .gv-shell.sidebar-collapsed {
-  grid-template-columns: 1fr auto;
+  grid-template-columns: var(--sidebar-width-collapsed) minmax(0, 1fr) auto;
+}
+
+.gv-shell[data-signed-out='true'] {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .gv-sidebar {
-  background: var(--bg-surface);
-  border-right: 1px solid var(--border);
+  position: relative;
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  padding: 12px;
-  gap: 10px;
-  overflow: hidden;
+  padding: 10px;
+  gap: 2px;
+  overflow: visible;
+  min-width: 0;
+  z-index: 30;
+}
+
+.gv-sidebar.rail {
+  align-items: center;
+  padding: 10px 6px;
 }
 
 .gv-brand {
   display: flex;
+  flex: none;
   align-items: center;
-  justify-content: space-between;
-  padding: 2px 4px;
-  font-weight: 700;
-  font-size: 15px;
+  gap: 8px;
+  height: 36px;
+  margin-bottom: 6px;
+  padding: 0 2px 0 8px;
+  font-weight: var(--weight-semibold);
+  font-size: var(--text-md);
+  letter-spacing: -0.015em;
+  color: var(--text);
+  white-space: nowrap;
 }
 
-.gv-brand-dot { color: var(--accent); margin-right: 6px; }
+.gv-sidebar.rail .gv-brand {
+  justify-content: center;
+  padding: 0;
+}
+
+.gv-brand-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.gv-brand-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
 
 .gv-dest-nav {
   display: flex;
+  flex: none;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
+  width: 100%;
+}
+
+.gv-sidebar.rail .gv-dest-nav {
+  align-items: center;
+  gap: 4px;
+}
+
+.gv-sidebar.rail .gv-nav-item {
+  width: 40px;
+  height: 36px;
+  justify-content: center;
+  padding: 0;
+  position: relative;
+}
+
+.gv-work-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: var(--radius-full);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.gv-work-badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+
+.gv-rail-badge {
+  position: absolute;
+  top: 6px;
+  right: 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  border: 2px solid var(--sidebar);
+  box-sizing: content-box;
+}
+
+/* Subtle workspace filter row inside sidebar */
+.gv-sidebar-workspace {
+  padding: 6px 4px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gv-sidebar-workspace-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.gv-sidebar-workspace-select {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  font-size: var(--text-xs);
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-3);
+  border-radius: var(--radius-xs);
+}
+
+.gv-sidebar-workspace-select:hover,
+.gv-sidebar-workspace-select:focus {
+  background: var(--surface);
+  border-color: var(--line);
+  color: var(--text);
+}
+
+/* Recent chats list */
+.gv-recent-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 10px 4px;
+}
+
+.gv-recent-label {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  color: var(--text-3);
 }
 
 .gv-session-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
+  padding-right: 2px;
 }
 
 .gv-session-row {
+  position: relative;
   display: flex;
   align-items: center;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding-right: 4px;
+  transition: background var(--motion-fast) ease-out;
 }
 
-.gv-session-row:hover,
+.gv-session-row:hover {
+  background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+}
+
 .gv-session-row.active {
-  background: var(--bg-elevated);
+  background: var(--surface-2);
 }
 
 .gv-session-select {
@@ -64,60 +205,182 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  border: none;
+  border: 0;
   background: transparent;
-  color: var(--text-secondary);
-  padding: 7px 8px;
+  color: var(--text-2);
+  padding: 7px 10px;
   cursor: pointer;
-  font-size: 13px;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
   text-align: left;
+  line-height: 20px;
 }
 
 .gv-session-row.active .gv-session-select,
 .gv-session-row:hover .gv-session-select {
-  color: var(--text-primary);
+  color: var(--text);
 }
 
-.gv-session-meta {
-  font-size: 11px;
-  color: var(--text-muted);
-  flex-shrink: 0;
+.gv-session-running-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
 }
 
 .gv-session-hover-actions {
+  display: none;
+  flex: none;
+  align-items: center;
+  gap: 0;
+  padding-right: 2px;
+}
+
+.gv-session-row:hover .gv-session-hover-actions,
+.gv-session-row:focus-within .gv-session-hover-actions {
   display: flex;
-  gap: 2px;
-  opacity: 0;
-  transition: opacity 120ms ease;
 }
 
-.gv-session-row:hover .gv-session-hover-actions {
-  opacity: 1;
+.gv-session-hover-actions .gv-icon-btn {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 3px;
 }
 
+/* Bottom Account Footer + Floating Popover (v3 AccountMenu) */
 .gv-sidebar-footer {
-  border-top: 1px solid var(--border);
+  position: relative;
+  flex: none;
+  border-top: 1px solid var(--line);
+  margin-top: 6px;
   padding-top: 8px;
+  width: 100%;
 }
 
+.gv-account-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: var(--account-h);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--motion-fast) ease-out;
+}
+
+.gv-account-btn:hover {
+  background: color-mix(in srgb, var(--surface-2) 65%, transparent);
+}
+
+.gv-sidebar.rail .gv-account-btn {
+  justify-content: center;
+  padding: 0;
+}
+
+.gv-avatar {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  display: inline-grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: var(--weight-semibold);
+  flex: none;
+}
+
+.gv-avatar-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text-3);
+  border: 2px solid var(--sidebar);
+}
+
+.gv-avatar-dot.connected { background: var(--ok); }
+.gv-avatar-dot.connecting { background: var(--warn); }
+
+.gv-account-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  width: 268px;
+  border-radius: var(--radius-md);
+  padding: 6px;
+  z-index: 600;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: gv-rise-in var(--motion-menu) var(--ease-standard);
+}
+
+.gv-account-menu-head {
+  padding: 8px 10px 6px;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+
+.gv-account-menu-divider {
+  height: 1px;
+  background: var(--line);
+  margin: 4px 6px;
+}
+
+.gv-account-menu-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+
+.gv-account-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: var(--text-xs);
+  color: var(--text-2);
+}
+
+/* Main area + Topbar (v3 48px Header) */
 .gv-main {
   display: flex;
   flex-direction: column;
   height: 100vh;
   height: 100dvh;
   min-width: 0;
+  background: transparent;
 }
 
 .gv-topbar {
-  min-height: 52px;
+  min-height: var(--header-h);
   flex-shrink: 0;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-surface);
+  border-bottom: 1px solid var(--line);
+  background-color: transparent;
+  background-image: var(--header-art);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: env(safe-area-inset-top, 0px) 14px 0;
-  gap: 10px;
+  padding: env(safe-area-inset-top, 0px) 16px 0;
+  gap: 12px;
 }
 
 .gv-topbar-group {
@@ -127,9 +390,57 @@
   min-width: 0;
 }
 
+.gv-topbar-group:first-child {
+  flex: 1 1 auto;
+}
+
+.gv-topbar-group:last-child {
+  flex: 0 0 auto;
+}
+
+.gv-topbar-title {
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.gv-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-full);
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 26%, transparent);
+  color: var(--warn);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.gv-mode-chip.safe {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  color: var(--text-2);
+}
+
+.gv-mode-chip.yolo {
+  background: var(--bad-soft);
+  border-color: color-mix(in srgb, var(--bad) 34%, transparent);
+  color: var(--bad);
+}
+
 .gv-conn-banner {
-  background: rgba(251, 191, 36, 0.1);
-  border-bottom: 1px solid var(--warning);
-  padding: 8px 14px;
-  font-size: 13px;
+  background: var(--warn-soft);
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  padding: 8px 16px;
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+/* Visually-hidden sr-only helper (keeps connected badge discoverable cleanly) */
+.gv-sr-pill {
+  font-size: 11px;
+  padding: 1px 6px;
 }

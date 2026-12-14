@@ -3,9 +3,13 @@ import {
   Archive,
   BookOpen,
   Briefcase,
+  ChevronUp,
   FileCode2,
+  Filter,
   GitBranch,
   Globe,
+  Keyboard,
+  LogOut,
   MessageSquare,
   PanelLeft,
   PanelRight,
@@ -14,6 +18,8 @@ import {
   Plus,
   Search,
   Settings,
+  Smartphone,
+  Sparkles,
   SquarePlus,
   Trash2,
   User,
@@ -34,6 +40,7 @@ import {
 import { AutonomySlider } from './components/AutonomySlider.tsx';
 import { ChatView } from './components/ChatView.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
+import { Spark } from './components/Spark.tsx';
 import {
   CommandPalette,
   ConfirmDialog,
@@ -128,7 +135,7 @@ export function SignedOutGate(props: SignedOutGateProps) {
       <main className="gv-main">
         <header className="gv-topbar">
           <div className="gv-topbar-group">
-            <span><span className="gv-brand-dot">◆</span><strong>GoodVibes</strong></span>
+            <span className="gv-brand-name"><Spark size={18} /><strong>GoodVibes</strong></span>
             <span className="gv-pill">signed out</span>
           </div>
         </header>
@@ -142,9 +149,9 @@ export function SignedOutGate(props: SignedOutGateProps) {
           onDismissBlockedExternal={props.onDismissBlockedExternal}
           onReconnect={props.onReconnect}
         />
-        <div className="gv-empty-hero">
-          <div className="gv-hero-gem">◆</div>
-          <h2>Signed out of GoodVibes</h2>
+        <div className="gv-empty-hero" style={{ marginTop: 'auto', marginBottom: 'auto', padding: 24 }}>
+          <div className="gv-hero-gem"><Spark size={28} /></div>
+          <h2 className="gv-greeting-title">Signed out of GoodVibes</h2>
           <p className="gv-muted">
             Your browser session has been revoked and local workspace state has been cleared. Reconnect with a bearer token or pairing code above.
           </p>
@@ -328,8 +335,16 @@ export function App() {
   const [focusApprovalId, setFocusApprovalId] = useState<string | undefined>(undefined);
   const [pendingApprovalAction, setPendingApprovalAction] = useState<PendingApprovalDeepLink | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !isMobileViewport(960));
-  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => !isMobileViewport(960));
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !isMobileViewport(900));
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => isMobileViewport(900));
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState<boolean>(false);
+  const [showFilterInput, setShowFilterInput] = useState<boolean>(false);
+  const [lastBaseTheme, setLastBaseTheme] = useState<'dark' | 'light' | 'auto'>(() => {
+    const saved = safeGetLocalStorage('gv_theme') as UiTheme | null;
+    return saved === 'light' || saved === 'auto' ? saved : 'dark';
+  });
+  const accountFooterRef = useRef<HTMLDivElement | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('fleet');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('harnesses');
@@ -404,6 +419,44 @@ export function App() {
       timers.clear();
     };
   }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onResize = (): void => {
+      setIsNarrowViewport(isMobileViewport(900));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return undefined;
+    const onPointerDown = (ev: MouseEvent): void => {
+      if (accountFooterRef.current && !accountFooterRef.current.contains(ev.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') setAccountMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [accountMenuOpen]);
+
+  const handleSelectTheme = useCallback((next: UiTheme): void => {
+    if (next !== 'neon') {
+      setLastBaseTheme(next);
+    }
+    setTheme(next);
+  }, []);
+
+  const toggleNeonTheme = useCallback((): void => {
+    setTheme((prev) => (prev === 'neon' ? lastBaseTheme : 'neon'));
+  }, [lastBaseTheme]);
 
   // Apply theme, density, and reduced-motion attributes on document root (and track OS changes for 'auto')
   useEffect(() => {
@@ -1013,8 +1066,8 @@ export function App() {
 
   return (
     <ErrorBoundary>
-      <div className={`gv-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
-        {(sidebarOpen || inspectorOpen) && (
+        <div className={`gv-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
+        {((isNarrowViewport && sidebarOpen) || inspectorOpen) && (
           <button
             type="button"
             className="gv-mobile-backdrop"
@@ -1025,204 +1078,434 @@ export function App() {
             }}
           />
         )}
-        {sidebarOpen && (
-          <aside className="gv-sidebar" aria-label="Primary Navigation">
-            <div className="gv-brand">
-              <span><span className="gv-brand-dot">◆</span>GoodVibes</span>
-              <span className={`gv-pill ${state.connection === 'connected' ? 'gv-pill-ok' : ''}`}>{state.connection}</span>
-            </div>
+        {(sidebarOpen || !isNarrowViewport) && (
+          <aside className={`gv-sidebar ${sidebarOpen ? '' : 'rail'}`} aria-label="Primary Navigation">
+            {sidebarOpen ? (
+              <>
+                <div className="gv-brand">
+                  <span className="gv-brand-name">
+                    <Spark size={18} />
+                    <span>GoodVibes</span>
+                  </span>
+                  <div className="gv-brand-tools">
+                    <span className={`gv-pill gv-sr-pill ${state.connection === 'connected' ? 'gv-pill-ok' : ''}`}>
+                      {state.connection}
+                    </span>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      title="Collapse sidebar (Ctrl+B)"
+                      aria-label="Collapse sidebar"
+                      onClick={toggleSidebar}
+                    >
+                      <PanelLeft size={15} />
+                    </button>
+                  </div>
+                </div>
 
-            <div className="gv-row">
-              <button type="button" className="gv-btn gv-btn-accent" style={{ flex: 1 }} onClick={() => void handleNewChat()}>
-                <Plus size={14} /> New Chat
-              </button>
-              <button type="button" className="gv-icon-btn" title="Search / Command Palette (Ctrl+K)" onClick={() => setPaletteOpen(true)}>
-                <Search size={15} />
-              </button>
-            </div>
+                <div className="gv-dest-nav">
+                  <button type="button" className="gv-nav-item" onClick={() => void handleNewChat()}>
+                    <span className="gv-row"><Plus size={15} /> New Chat</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-nav-item"
+                    title="Search / Command Palette (Ctrl+K)"
+                    onClick={() => setPaletteOpen(true)}
+                  >
+                    <span className="gv-row"><Search size={15} /> Search</span>
+                    <kbd className="gv-kbd">Ctrl K</kbd>
+                  </button>
+                </div>
 
-            <nav className="gv-dest-nav">
-              {([
-                ['chat', 'Chat', MessageSquare],
-                ['work', 'Work', Briefcase],
-                ['library', 'Library', BookOpen],
-                ['personal', 'Personal', User],
-                ['places', 'Places', Globe],
-              ] as const).map(([id, label, Icon]) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={`gv-nav-item ${destination === id ? 'active' : ''}`}
-                  onClick={() => navigate(id)}
-                >
-                  <span className="gv-row"><Icon size={15} /> {label}</span>
-                  {id === 'work' && state.approvals.length > 0 && <span className="gv-pill gv-pill-warn">{state.approvals.length}</span>}
-                </button>
-              ))}
-            </nav>
+                <nav className="gv-dest-nav" style={{ marginTop: 4 }}>
+                  {([
+                    ['chat', 'Chat', MessageSquare],
+                    ['work', 'Work', Briefcase],
+                    ['library', 'Library', BookOpen],
+                    ['personal', 'Personal', User],
+                    ['places', 'Places', Globe],
+                  ] as const).map(([id, label, Icon]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`gv-nav-item ${destination === id ? 'active' : ''}`}
+                      aria-current={destination === id ? 'page' : undefined}
+                      onClick={() => navigate(id)}
+                    >
+                      <span className="gv-row"><Icon size={15} /> {label}</span>
+                      {id === 'work' && state.approvals.length > 0 && (
+                        <span className="gv-work-badge">
+                          <span className="gv-work-badge-dot" />
+                          {state.approvals.length}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </nav>
 
-            <div className="gv-section-label">Workspace ({state.projects.length})</div>
-            {state.projects.length > 0 && (
-              <select
-                aria-label="Filter by project"
-                className="gv-select"
-                value={selectedProjectId}
-                onChange={(e) => setSelectedProjectId(e.target.value)}
-              >
-                <option value="all">All Projects ({state.projects.length})</option>
-                {state.projects.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name}</option>
-                ))}
-              </select>
-            )}
-            <div className="gv-row">
-              <input
-                className="gv-input"
-                style={{ flex: 1, minWidth: 0 }}
-                placeholder="/path/to/repo"
-                value={newProjectPath}
-                onChange={(e) => setNewProjectPath(e.target.value)}
-              />
-              <button
-                type="button"
-                className="gv-btn"
-                onClick={async () => {
-                  if (!newProjectPath.trim() || !clientRef.current) return;
-                  const segs = newProjectPath.trim().split('/').filter(Boolean);
-                  try {
-                    await clientRef.current.call('project.upsert', {
-                      name: segs[segs.length - 1] ?? 'Repo',
-                      path: newProjectPath.trim(),
-                    });
-                    setNewProjectPath('');
-                    notify('Added workspace project', 'success');
-                  } catch (err) {
-                    notify(err instanceof Error ? err.message : String(err), 'error');
-                  }
-                }}
-              >
-                Add
-              </button>
-            </div>
-
-            <div className="gv-row-between">
-              <div className="gv-section-label">Recent Chats ({filteredSessions.length})</div>
-              <button
-                type="button"
-                className="gv-icon-btn"
-                title={showArchived ? 'Show active chats' : 'Show archived chats'}
-                onClick={() => setShowArchived((v) => !v)}
-              >
-                <Archive size={12} /> {showArchived ? 'Active' : `Arch (${archivedIds.length})`}
-              </button>
-            </div>
-            <input
-              className="gv-input"
-              placeholder="Filter chats..."
-              value={filterText}
-              onChange={(e) => setFilterText(e.target.value)}
-            />
-            <div className="gv-session-list">
-              {filteredSessions.map((s) => (
-                <div key={s.id} className={`gv-session-row ${s.id === activeSessionId && destination === 'chat' ? 'active' : ''}`}>
-                  {renamingSessionId === s.id ? (
+                <div className="gv-sidebar-workspace">
+                  {state.projects.length > 0 && (
+                    <select
+                      aria-label="Filter by project"
+                      className="gv-sidebar-workspace-select"
+                      value={selectedProjectId}
+                      onChange={(e) => setSelectedProjectId(e.target.value)}
+                    >
+                      <option value="all">All Projects ({state.projects.length})</option>
+                      {state.projects.map((p) => (
+                        <option key={p.id} value={p.id}>{p.name}</option>
+                      ))}
+                    </select>
+                  )}
+                  <div className="gv-sidebar-workspace-row">
                     <input
-                      autoFocus
                       className="gv-input"
-                      style={{ flex: 1, padding: '3px 6px' }}
-                      value={renameText}
-                      onChange={(e) => setRenameText(e.target.value)}
-                      onKeyDown={async (e) => {
-                        if (e.key === 'Enter' && renameText.trim()) {
-                          e.stopPropagation();
-                          try {
-                            await clientRef.current?.call('session.update', { sessionId: s.id, title: renameText.trim() });
-                          } catch (err) {
-                            notify(errMsg(err), 'error');
-                          }
-                          setRenamingSessionId(null);
-                        } else if (e.key === 'Escape') {
-                          e.stopPropagation();
-                          setRenamingSessionId(null);
+                      style={{ flex: 1, minWidth: 0, padding: '4px 8px', fontSize: 12 }}
+                      placeholder="/path/to/repo"
+                      value={newProjectPath}
+                      onChange={(e) => setNewProjectPath(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      style={{ padding: '4px 9px', fontSize: 12 }}
+                      onClick={async () => {
+                        if (!newProjectPath.trim() || !clientRef.current) return;
+                        const segs = newProjectPath.trim().split('/').filter(Boolean);
+                        try {
+                          await clientRef.current.call('project.upsert', {
+                            name: segs[segs.length - 1] ?? 'Repo',
+                            path: newProjectPath.trim(),
+                          });
+                          setNewProjectPath('');
+                          notify('Added workspace project', 'success');
+                        } catch (err) {
+                          notify(err instanceof Error ? err.message : String(err), 'error');
                         }
                       }}
-                      onBlur={() => setRenamingSessionId(null)}
+                    >
+                      Add
+                    </button>
+                  </div>
+                </div>
+
+                <div className="gv-recent-header">
+                  <span className="gv-recent-label">
+                    {showArchived ? `Archived (${filteredSessions.length})` : 'Recent'}
+                  </span>
+                  <div className="gv-row" style={{ gap: 2 }}>
+                    <button
+                      type="button"
+                      className={`gv-icon-btn ${showFilterInput || filterText ? 'active' : ''}`}
+                      style={{ minWidth: 24, minHeight: 24, padding: 3 }}
+                      title="Filter chats"
+                      aria-label="Filter chats"
+                      onClick={() => setShowFilterInput((v) => !v)}
+                    >
+                      <Filter size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`gv-icon-btn ${showArchived ? 'active' : ''}`}
+                      style={{ minWidth: 24, minHeight: 24, padding: 3 }}
+                      title={showArchived ? 'Show active chats' : `Show archived chats (${archivedIds.length})`}
+                      aria-label={showArchived ? 'Show active chats' : 'Show archived chats'}
+                      onClick={() => setShowArchived((v) => !v)}
+                    >
+                      <Archive size={12} />
+                    </button>
+                  </div>
+                </div>
+
+                {(showFilterInput || filterText) && (
+                  <div style={{ padding: '0 4px 6px' }}>
+                    <input
+                      className="gv-input"
+                      style={{ width: '100%', padding: '4px 8px', fontSize: 12 }}
+                      placeholder="Filter chats..."
+                      value={filterText}
+                      onChange={(e) => setFilterText(e.target.value)}
                     />
-                  ) : (
+                  </div>
+                )}
+
+                <div className="gv-session-list">
+                  {filteredSessions.map((s) => (
+                    <div key={s.id} className={`gv-session-row ${s.id === activeSessionId && destination === 'chat' ? 'active' : ''}`}>
+                      {renamingSessionId === s.id ? (
+                        <input
+                          autoFocus
+                          className="gv-input"
+                          style={{ flex: 1, padding: '3px 6px', fontSize: 13 }}
+                          value={renameText}
+                          onChange={(e) => setRenameText(e.target.value)}
+                          onKeyDown={async (e) => {
+                            if (e.key === 'Enter' && renameText.trim()) {
+                              e.stopPropagation();
+                              try {
+                                await clientRef.current?.call('session.update', { sessionId: s.id, title: renameText.trim() });
+                              } catch (err) {
+                                notify(errMsg(err), 'error');
+                              }
+                              setRenamingSessionId(null);
+                            } else if (e.key === 'Escape') {
+                              e.stopPropagation();
+                              setRenamingSessionId(null);
+                            }
+                          }}
+                          onBlur={() => setRenamingSessionId(null)}
+                        />
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="gv-session-select"
+                            onClick={() => {
+                              setActiveSessionId(s.id);
+                              navigate('chat');
+                            }}
+                          >
+                            <span className="gv-truncate">{s.title}</span>
+                            {s.status === 'running' && <span className="gv-session-running-dot" title="Running" />}
+                          </button>
+                          <div className="gv-session-hover-actions">
+                            <button
+                              type="button"
+                              className="gv-icon-btn"
+                              title={pinnedSet.has(s.id) ? 'Unpin chat' : 'Pin chat'}
+                              onClick={() => togglePin(s.id)}
+                            >
+                              <Pin size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="gv-icon-btn"
+                              title="Fork chat"
+                              onClick={async () => {
+                                try {
+                                  const forked = await clientRef.current?.call<SessionRecord>('session.fork', { sessionId: s.id });
+                                  if (forked) { setActiveSessionId(forked.id); navigate('chat'); }
+                                  notify('Forked chat', 'success');
+                                } catch (err) { notify(errMsg(err), 'error'); }
+                              }}
+                            >
+                              <GitBranch size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="gv-icon-btn"
+                              title={archivedSet.has(s.id) ? 'Unarchive chat' : 'Archive chat'}
+                              onClick={() => toggleArchive(s.id)}
+                            >
+                              <Archive size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="gv-icon-btn"
+                              title="Rename chat"
+                              onClick={() => {
+                                setRenamingSessionId(s.id);
+                                setRenameText(s.title);
+                              }}
+                            >
+                              <Pencil size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="gv-icon-btn"
+                              title="Delete chat"
+                              onClick={() => setConfirmDeleteId(s.id)}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="gv-brand">
+                  <button
+                    type="button"
+                    className="gv-icon-btn"
+                    title="Expand sidebar (Ctrl+B)"
+                    aria-label="Expand sidebar"
+                    onClick={toggleSidebar}
+                  >
+                    <Spark size={18} />
+                  </button>
+                </div>
+                <div className="gv-dest-nav">
+                  <button type="button" className="gv-nav-item" title="New Chat (Alt+N)" aria-label="New Chat" onClick={() => void handleNewChat()}>
+                    <Plus size={16} />
+                  </button>
+                  <button type="button" className="gv-nav-item" title="Search (Ctrl+K)" aria-label="Search" onClick={() => setPaletteOpen(true)}>
+                    <Search size={16} />
+                  </button>
+                </div>
+                <nav className="gv-dest-nav" style={{ marginTop: 6 }}>
+                  {([
+                    ['chat', 'Chat', MessageSquare],
+                    ['work', 'Work', Briefcase],
+                    ['library', 'Library', BookOpen],
+                    ['personal', 'Personal', User],
+                    ['places', 'Places', Globe],
+                  ] as const).map(([id, label, Icon]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`gv-nav-item ${destination === id ? 'active' : ''}`}
+                      title={label}
+                      aria-label={label}
+                      aria-current={destination === id ? 'page' : undefined}
+                      onClick={() => navigate(id)}
+                    >
+                      <Icon size={16} />
+                      {id === 'work' && state.approvals.length > 0 && <span className="gv-rail-badge" />}
+                    </button>
+                  ))}
+                </nav>
+                <div style={{ flex: 1 }} />
+              </>
+            )}
+
+            <div className="gv-sidebar-footer" ref={accountFooterRef}>
+              {accountMenuOpen && (
+                <div className="gv-account-menu gv-glass" role="menu" aria-label="Account and appearance">
+                  <div className="gv-account-menu-head">
+                    GoodVibes v4 · {activeProject?.name ?? 'Local Workspace'}
+                  </div>
+                  <button
+                    type="button"
+                    className="gv-nav-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      openSettingsTab();
+                    }}
+                  >
+                    <span className="gv-row"><Settings size={14} /> Settings</span>
+                    <kbd className="gv-kbd">Ctrl ,</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-nav-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      openSettingsTab('remote');
+                    }}
+                  >
+                    <span className="gv-row"><Smartphone size={14} /> Devices and pairing</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-nav-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      setShortcutsOpen(true);
+                    }}
+                  >
+                    <span className="gv-row"><Keyboard size={14} /> Keyboard shortcuts</span>
+                    <kbd className="gv-kbd">?</kbd>
+                  </button>
+
+                  <div className="gv-account-menu-divider" />
+
+                  <div className="gv-account-menu-row">
+                    <span>Theme</span>
+                    <div className="gv-segmented" role="group" aria-label="Theme">
+                      {(['light', 'dark', 'auto'] as const).map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          className={`gv-segmented-btn ${theme === t ? 'active' : ''}`}
+                          onClick={() => handleSelectTheme(t)}
+                        >
+                          {t[0]!.toUpperCase() + t.slice(1)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="gv-account-menu-row">
+                    <span className="gv-row" style={{ gap: 6 }}>
+                      <Sparkles size={13} style={{ color: theme === 'neon' ? 'var(--accent)' : 'var(--text-3)' }} />
+                      GoodVibes Neon
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={theme === 'neon'}
+                      aria-label="Toggle GoodVibes Neon theme"
+                      className="gv-switch"
+                      onClick={toggleNeonTheme}
+                    >
+                      <span className="gv-switch-thumb" />
+                    </button>
+                  </div>
+
+                  <div className="gv-account-menu-divider" />
+
+                  <div className="gv-account-status-row">
+                    <span className={`gv-dot ${state.connection === 'connected' ? 'done' : 'running'}`} />
+                    <span>
+                      Daemon {state.connection}
+                      {state.approvals.length > 0 ? ` · ${state.approvals.length} waiting` : ''}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="gv-nav-item"
+                    role="menuitem"
+                    style={{ color: 'var(--bad)' }}
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      handleSignOut();
+                    }}
+                  >
+                    <span className="gv-row"><LogOut size={14} /> Sign out</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="gv-row" style={{ gap: 4 }}>
+                <button
+                  type="button"
+                  className="gv-account-btn"
+                  style={{ flex: 1, minWidth: 0 }}
+                  aria-expanded={accountMenuOpen}
+                  aria-haspopup="menu"
+                  title="Account & Theme"
+                  onClick={() => setAccountMenuOpen((v) => !v)}
+                >
+                  <span className="gv-avatar">
+                    G
+                    <span className={`gv-avatar-dot ${state.connection === 'connected' ? 'connected' : 'connecting'}`} />
+                  </span>
+                  {sidebarOpen && (
                     <>
-                      <button
-                        type="button"
-                        className="gv-session-select"
-                        onClick={() => {
-                          setActiveSessionId(s.id);
-                          navigate('chat');
-                        }}
-                      >
-                        <span className="gv-truncate">{s.title}</span>
-                        <span className="gv-session-meta">{s.status === 'running' ? '●' : s.driverId}</span>
-                      </button>
-                      <div className="gv-session-hover-actions">
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          title={pinnedSet.has(s.id) ? 'Unpin chat' : 'Pin chat'}
-                          onClick={() => togglePin(s.id)}
-                        >
-                          <Pin size={11} />
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          title="Fork chat"
-                          onClick={async () => {
-                            try {
-                              const forked = await clientRef.current?.call<SessionRecord>('session.fork', { sessionId: s.id });
-                              if (forked) { setActiveSessionId(forked.id); navigate('chat'); }
-                              notify('Forked chat', 'success');
-                            } catch (err) { notify(errMsg(err), 'error'); }
-                          }}
-                        >
-                          <GitBranch size={11} />
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          title={archivedSet.has(s.id) ? 'Unarchive chat' : 'Archive chat'}
-                          onClick={() => toggleArchive(s.id)}
-                        >
-                          <Archive size={11} />
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          title="Rename chat"
-                          onClick={() => {
-                            setRenamingSessionId(s.id);
-                            setRenameText(s.title);
-                          }}
-                        >
-                          <Pencil size={11} />
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          title="Delete chat"
-                          onClick={() => setConfirmDeleteId(s.id)}
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </div>
+                      <span className="gv-truncate" style={{ flex: 1 }}>GoodVibes</span>
+                      <ChevronUp size={14} style={{ color: 'var(--text-3)' }} />
                     </>
                   )}
-                </div>
-              ))}
-            </div>
-
-            <div className="gv-sidebar-footer">
-              <button type="button" className="gv-nav-item" onClick={() => openSettingsTab()}>
-                <span className="gv-row"><Settings size={15} /> Settings &amp; Harnesses</span>
-                <kbd className="gv-kbd">Ctrl+,</kbd>
-              </button>
+                </button>
+                {sidebarOpen && (
+                  <button
+                    type="button"
+                    className="gv-icon-btn"
+                    title="Settings (Ctrl+,)"
+                    aria-label="Settings"
+                    onClick={() => openSettingsTab()}
+                  >
+                    <Settings size={15} />
+                  </button>
+                )}
+              </div>
             </div>
           </aside>
         )}
@@ -1230,18 +1513,25 @@ export function App() {
         <main className="gv-main">
           <header className="gv-topbar">
             <div className="gv-topbar-group">
-              <button type="button" className="gv-icon-btn" title="Toggle sidebar (Ctrl+B)" onClick={toggleSidebar}>
+              <button
+                type="button"
+                className="gv-icon-btn"
+                title="Toggle sidebar (Ctrl+B)"
+                aria-label="Toggle sidebar"
+                onClick={toggleSidebar}
+              >
                 <PanelLeft size={16} />
               </button>
-              <strong className="gv-truncate">{destination === 'chat' ? (activeSession?.title ?? 'GoodVibes') : destination[0]!.toUpperCase() + destination.slice(1)}</strong>
-              {activeProject && <span className="gv-pill">{activeProject.name}</span>}
-              {activeSession?.branchName && <span className="gv-pill">{activeSession.branchName}</span>}
+              <span className="gv-topbar-title gv-truncate">
+                {destination === 'chat'
+                  ? (activeSession?.title ?? 'GoodVibes')
+                  : destination[0]!.toUpperCase() + destination.slice(1)}
+              </span>
+              {activeProject && <span className="gv-pill gv-topbar-secondary">{activeProject.name}</span>}
+              {activeSession?.branchName && <span className="gv-pill gv-topbar-secondary">{activeSession.branchName}</span>}
             </div>
 
             <div className="gv-topbar-group">
-              <button type="button" className="gv-btn" onClick={() => setPaletteOpen(true)} title="Command Palette (Ctrl+K)">
-                <Search size={13} /> Search <kbd className="gv-kbd">Ctrl+K</kbd>
-              </button>
               <AutonomySlider
                 value={state.autonomyLevel}
                 variant="compact"
@@ -1250,25 +1540,48 @@ export function App() {
               />
               <button
                 type="button"
-                className="gv-btn"
-                title="Session Artifacts (Ctrl+Shift+A)"
-                onClick={() => setArtifactsOpen(true)}
+                className="gv-icon-btn gv-topbar-secondary"
+                title="Command Palette (Ctrl+K)"
+                aria-label="Search commands"
+                onClick={() => setPaletteOpen(true)}
               >
-                <FileCode2 size={13} /> Artifacts
+                <Search size={15} />
               </button>
               <button
                 type="button"
-                className="gv-btn"
+                className="gv-icon-btn gv-topbar-secondary"
+                title="Session Artifacts (Ctrl+Shift+A)"
+                aria-label="Session Artifacts"
+                onClick={() => setArtifactsOpen(true)}
+              >
+                <FileCode2 size={15} />
+              </button>
+              <button
+                type="button"
+                className="gv-btn gv-btn-ghost gv-topbar-secondary"
+                style={{ padding: '4px 8px', fontSize: 12 }}
                 onClick={() => openInspector('fleet')}
               >
-                Fleet {activeFleetCount > 0 ? `· ${activeFleetCount}` : ''}
+                Fleet{activeFleetCount > 0 ? ` · ${activeFleetCount}` : ''}
               </button>
               {isTauriDesktop() && (
-                <button type="button" className="gv-icon-btn" title="Open new window" onClick={() => void openNewDesktopWindow(`#/${destination}`)}>
+                <button
+                  type="button"
+                  className="gv-icon-btn"
+                  title="Open new window"
+                  aria-label="Open new window"
+                  onClick={() => void openNewDesktopWindow(`#/${destination}`)}
+                >
                   <SquarePlus size={15} />
                 </button>
               )}
-              <button type="button" className="gv-icon-btn" title="Toggle Developer Cockpit" onClick={toggleInspector}>
+              <button
+                type="button"
+                className={`gv-icon-btn ${inspectorOpen ? 'active' : ''}`}
+                title="Toggle Developer Cockpit (Ctrl+J)"
+                aria-label="Toggle Developer Cockpit"
+                onClick={toggleInspector}
+              >
                 <PanelRight size={16} />
               </button>
             </div>
@@ -1389,7 +1702,7 @@ export function App() {
             density={density}
             reducedMotion={reducedMotion}
             reasoningEffort={reasoningEffort}
-            onChangeTheme={setTheme}
+            onChangeTheme={handleSelectTheme}
             onChangeDensity={setDensity}
             onChangeReducedMotion={setReducedMotion}
             onChangeReasoningEffort={(eff) => {

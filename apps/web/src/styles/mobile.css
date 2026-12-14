@@ -1,21 +1,22 @@
-/* Responsive mobile / tablet layout + safe-area insets + 44px WCAG/Apple touch targets */
+/* Responsive phone / tablet layout + safe-area insets + 44px WCAG/Apple touch targets (v3 phone-drawer.png / phone-conversation.png) */
 
 .gv-mobile-backdrop {
   display: none;
 }
 
-@media (max-width: 960px) {
+@media (max-width: 900px) {
   .gv-model-picker-steps { grid-template-columns: 1fr; }
-  .gv-shell { grid-template-columns: 1fr; }
+  .gv-shell,
+  .gv-shell.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
 
   .gv-mobile-backdrop {
     display: block;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.52);
-    backdrop-filter: blur(2px);
+    background: var(--scrim);
+    backdrop-filter: blur(6px);
     z-index: 880;
-    border: none;
+    border: 0;
     padding: 0;
     margin: 0;
     cursor: pointer;
@@ -30,37 +31,96 @@
     z-index: 900;
     padding-top: calc(12px + env(safe-area-inset-top, 0px));
     padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
-    box-shadow: 12px 0 40px rgba(0, 0, 0, 0.5);
+    background: var(--glass-solid);
+    border-right: 1px solid var(--line-strong);
+    box-shadow: var(--shadow);
+  }
+
+  @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    .gv-sidebar {
+      background: var(--glass);
+      -webkit-backdrop-filter: blur(22px) saturate(1.4);
+      backdrop-filter: blur(22px) saturate(1.4);
+    }
   }
 
   .gv-inspector {
     position: fixed;
     right: 0;
-    top: calc(52px + env(safe-area-inset-top, 0px));
+    top: calc(var(--header-h-phone) + env(safe-area-inset-top, 0px));
     bottom: 0;
     height: auto;
     width: min(94vw, 420px);
     z-index: 890;
     padding-bottom: env(safe-area-inset-bottom, 0px);
-    box-shadow: -12px 0 40px rgba(0, 0, 0, 0.5);
+    box-shadow: var(--shadow);
+  }
+
+  .gv-settings-modal {
+    width: 100vw;
+    height: 100dvh;
+    max-width: 100vw;
+    max-height: 100dvh;
+    border-radius: 0;
   }
 
   .gv-settings-body { grid-template-columns: 1fr; }
-  .gv-settings-nav { border-right: none; border-bottom: 1px solid var(--border); flex-direction: row; overflow-x: auto; }
-  .gv-topbar { overflow-x: auto; }
+  .gv-settings-nav {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    flex-direction: row;
+    overflow-x: auto;
+    flex: none;
+  }
+  .gv-settings-search { display: none; }
+  .gv-settings-nav-footer { display: none; }
+  .gv-topbar {
+    min-height: var(--header-h-phone);
+    overflow: hidden;
+    padding: env(safe-area-inset-top, 0px) 10px 0;
+    gap: 8px;
+  }
+
+  .gv-topbar-secondary {
+    display: none;
+  }
+
+  .gv-autonomy-slider.compact {
+    flex-shrink: 0;
+    padding: 3px 8px;
+    gap: 6px;
+  }
+
+  .gv-autonomy-slider.compact .gv-autonomy-track-wrap {
+    width: 66px;
+    height: 28px;
+  }
+
+  .gv-autonomy-slider.compact .gv-autonomy-range {
+    height: 28px;
+  }
+
+  .gv-chat-root[data-state='new'] {
+    justify-content: flex-start;
+    padding-bottom: 0;
+  }
+  .gv-chat-root[data-state='new'] .gv-chat-scroll {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+  .gv-greeting-title { font-size: var(--text-2xl); line-height: 32px; }
+  .gv-message.user { max-width: 88%; }
 }
 
-/* Safe-area padding for composer & destination views on notched / home-indicator devices */
 .gv-composer-wrap {
-  padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
 }
 
 .gv-dest-root {
-  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
 }
 
 @media (pointer: coarse), (max-width: 720px) {
-  /* Core navigation, topbar, composer, diff, terminal, approvals, queues */
   .gv-topbar .gv-btn,
   .gv-topbar .gv-icon-btn,
   .gv-sidebar .gv-nav-item,
@@ -77,7 +137,6 @@
   .gv-diff-line.hunk .gv-icon-btn,
   .gv-xterm-shortcuts .gv-btn,
   .gv-tab,
-  /* Developer Cockpit / Inspector, Chat controls, codeblocks, thinking & tool cards */
   .gv-inspector .gv-btn,
   .gv-inspector .gv-icon-btn,
   .gv-inspector .gv-pill,
@@ -90,12 +149,10 @@
   .gv-approval-card .gv-btn,
   .gv-queued-item .gv-btn,
   .gv-queued-item .gv-icon-btn,
-  /* Destination pages (Work, Library, Personal, Places, PhoneNodeView, Automation, Infra) */
   .gv-dest-root .gv-btn,
   .gv-dest-root .gv-icon-btn,
   .gv-dest-root .gv-nav-item,
   .gv-dest-root button.gv-pill,
-  /* Interactive pills, selects & inline cards */
   .gv-select,
   .gv-wake-chip,
   .gv-memory-provenance-btn,
@@ -103,7 +160,6 @@
   .gv-turn-failure-row .gv-btn,
   .gv-attach-chip button,
   .gv-attach-chip .gv-icon-btn,
-  /* Connection gate, modals, command palette, slash/mention menus, toasts */
   .gv-conn-banner .gv-btn,
   .gv-conn-banner .gv-icon-btn,
   .gv-modal .gv-btn,
@@ -117,21 +173,13 @@
     min-height: 44px;
   }
 
-  /* Autonomy slider touch targets */
   .gv-autonomy-track-wrap,
-  .gv-autonomy-slider.full .gv-autonomy-track-wrap {
-    height: 44px;
-  }
-
+  .gv-autonomy-slider.full .gv-autonomy-track-wrap,
   .gv-autonomy-range {
     height: 44px;
   }
 
-  .gv-autonomy-range::-webkit-slider-thumb {
-    width: 24px;
-    height: 24px;
-  }
-
+  .gv-autonomy-range::-webkit-slider-thumb,
   .gv-autonomy-range::-moz-range-thumb {
     width: 24px;
     height: 24px;
@@ -146,8 +194,21 @@
   }
 
   .gv-msg-actions { opacity: 1; }
-  .gv-session-hover-actions { opacity: 1; }
-  .gv-chat-scroll { padding: 12px 12px; }
+  .gv-session-row.active {
+    flex-wrap: wrap;
+    padding-right: 0;
+  }
+  .gv-session-row.active .gv-session-select {
+    flex: 1 0 100%;
+  }
+  .gv-session-row.active .gv-session-hover-actions {
+    display: flex;
+    width: 100%;
+    justify-content: space-around;
+    border-top: 1px solid var(--line);
+    padding: 2px 4px;
+  }
+  .gv-chat-scroll { padding: 14px 14px; }
   .gv-composer-wrap { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
-  .gv-dest-root { padding: 14px 12px calc(16px + env(safe-area-inset-bottom, 0px)); }
+  .gv-dest-root { padding: 16px 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
 }

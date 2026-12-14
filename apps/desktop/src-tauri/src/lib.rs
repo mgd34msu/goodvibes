@@ -664,6 +664,20 @@ pub fn daemon_binary_candidates(
     candidates
 }
 
+fn find_checkout_daemon_entry(start_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut cur = start_dir?.to_path_buf();
+    for _ in 0..8 {
+        let candidate = cur.join("apps").join("daemon").join("src").join("index.ts");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
 #[tauri::command]
 fn start_local_daemon() -> Result<String, String> {
     let exe_dir = std::env::current_exe()
@@ -698,6 +712,36 @@ fn start_local_daemon() -> Result<String, String> {
             return Ok(format!("Started {} (pid {pid})", bin.display()));
         }
     }
+
+    // Checkout fallback: when launched from `apps/desktop/src-tauri/target/...` without
+    // globally installed binaries, auto-start the workspace daemon via `bun`.
+    if let Some(entry) = find_checkout_daemon_entry(exe_dir.as_deref()) {
+        let mut bun_bins: Vec<PathBuf> = Vec::new();
+        if let Some(home) = home_dir.as_deref() {
+            let local_bun = home.join(".bun").join("bin").join(if cfg!(target_os = "windows") { "bun.exe" } else { "bun" });
+            if local_bun.is_file() {
+                bun_bins.push(local_bun);
+            }
+        }
+        bun_bins.push(PathBuf::from(if cfg!(target_os = "windows") { "bun.exe" } else { "bun" }));
+        for bun in bun_bins {
+            let mut cmd = Command::new(&bun);
+            cmd.arg(&entry);
+            if let Ok(mut child) = cmd
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                let pid = child.id();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(format!("Started {} {} (pid {pid})", bun.display(), entry.display()));
+            }
+        }
+    }
+
     Err("Could not find `goodvibes-daemon` or `goodvibes` in sibling dir, ~/.goodvibes/bin, ~/.local/bin, or PATH".to_string())
 }
 

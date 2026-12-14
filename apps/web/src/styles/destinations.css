@@ -1,18 +1,26 @@
-/* Destination Pages (Work, Library, Personal, Places) */
+/* Destination Pages (Work, Library, Personal, Places) — v3 visual design */
+
 .gv-dest-root {
   flex: 1;
   overflow-y: auto;
-  padding: 20px 24px;
+  padding: 28px 32px 32px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 20px;
+}
+
+.gv-dest-root > * {
+  width: 100%;
+  max-width: 1080px;
+  margin-left: auto;
+  margin-right: auto;
 }
 
 .gv-dest-header {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 14px;
+  gap: 16px;
   flex-wrap: wrap;
 }
 
@@ -20,14 +28,17 @@
   margin: 0 0 4px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 18px;
+  gap: 10px;
+  font-size: var(--text-2xl);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.02em;
+  color: var(--text);
 }
 
 .gv-dest-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 14px;
+  gap: 16px;
   align-items: start;
 }
 
@@ -36,52 +47,53 @@
 .gv-kpi-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 10px;
+  gap: 12px;
 }
 
 .gv-kpi {
-  background: var(--bg-canvas);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-.gv-kpi span { font-size: 11px; color: var(--text-muted); }
-.gv-kpi strong { font-size: 18px; }
+.gv-kpi span { font-size: var(--text-xs); color: var(--text-3); }
+.gv-kpi strong { font-size: var(--text-xl); font-weight: var(--weight-semibold); letter-spacing: -0.02em; }
 
 .gv-card {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg-elevated);
-  padding: calc(12px * var(--pad-scale));
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  padding: calc(16px * var(--pad-scale));
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .gv-code {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 12px;
-  background: var(--bg-canvas);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px;
+  font-size: 12.5px;
+  background: var(--code);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 12px;
   overflow-x: auto;
   white-space: pre-wrap;
 }
 
 .gv-banner-warn {
-  border: 1px solid rgba(251, 191, 36, 0.5);
-  background: rgba(251, 191, 36, 0.08);
-  color: var(--warning);
-  border-radius: 8px;
-  padding: 8px 10px;
-  font-size: 12px;
-  line-height: 1.4;
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, transparent);
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 10px 14px;
+  font-size: var(--text-sm);
+  line-height: 1.45;
 }
 
 /* Calendar grid */
@@ -94,24 +106,24 @@
 
 .gv-cal-head {
   text-align: center;
-  font-size: 11px;
-  color: var(--text-muted);
-  padding: 2px 0;
+  font-size: 11.5px;
+  color: var(--text-3);
+  padding: 4px 0;
 }
 
 .gv-cal-cell {
   text-align: center;
-  padding: 5px 2px;
-  border-radius: 6px;
-  font-size: 12px;
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
+  padding: 6px 2px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
+  background: var(--surface-2);
+  color: var(--text-2);
 }
 
 .gv-cal-cell.today {
   border: 1px solid var(--accent);
-  color: var(--text-primary);
-  font-weight: 700;
+  color: var(--text);
+  font-weight: var(--weight-semibold);
 }
 
 .gv-cal-cell.has-event {
@@ -123,14 +135,14 @@
 .gv-attempt-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
 .gv-attempt-card {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-canvas);
-  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -144,11 +156,11 @@
 /* Knowledge Map & Packets */
 .gv-knowledge-svg-frame {
   width: 100%;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-canvas);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--code);
   overflow: auto;
-  padding: 8px;
+  padding: 10px;
 }
 
 .gv-knowledge-svg-img {
@@ -162,16 +174,16 @@
 .gv-cap-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 8px;
+  gap: 10px;
 }
 
 .gv-cap-tile {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-canvas);
-  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 12px;
+  font-size: var(--text-xs);
 }

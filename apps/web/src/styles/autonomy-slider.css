@@ -12,18 +12,18 @@
   flex-direction: row;
   align-items: center;
   gap: 8px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
+  padding: 3px 10px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
 }
 
 .gv-autonomy-slider.full {
   width: 100%;
   padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--bg-canvas);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
 }
 
 .gv-autonomy-slider[data-level='0'] { --autonomy-color: #94a3b8; }
@@ -50,15 +50,16 @@
   position: absolute;
   left: 0;
   right: 0;
-  height: 6px;
+  height: 5px;
   border-radius: 999px;
-  background: var(--bg-hover);
+  background: var(--surface-2);
   overflow: hidden;
   pointer-events: none;
 }
 
 .gv-autonomy-slider.full .gv-autonomy-track-bg {
-  height: 8px;
+  height: 7px;
+  background: var(--canvas);
 }
 
 .gv-autonomy-track-fill {

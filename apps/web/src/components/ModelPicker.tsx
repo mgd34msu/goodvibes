@@ -131,9 +131,18 @@ export function ModelPicker(props: {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [open, onClose]);
 
+  const configuredProviderIds = useMemo(() => {
+    const set = new Set<string>(['multi']);
+    for (const p of providers) {
+      if (p.configured) set.add(p.id.toLowerCase());
+    }
+    return set;
+  }, [providers]);
+
   const visibleModels = useMemo(() => {
     if (q) {
-      // Cross-provider strict bare-model-name search (multi-provider synthetic first, then all matching providers)
+      // Cross-provider strict bare-model-name search: multi-provider synthetic first,
+      // then configured/ready providers before unconfigured providers.
       const out: string[] = [];
       const seen = new Set<string>();
       const synthList = catalogByProvider['multi'] ?? [];
@@ -143,7 +152,8 @@ export function ModelPicker(props: {
           out.push(m);
         }
       }
-      for (const p of providers) {
+      for (const p of allProviders) {
+        if (p.id === 'multi') continue;
         const list = [...new Set([...(discoveredByProvider[p.id] ?? []), ...(catalogByProvider[p.id.toLowerCase()] ?? []), ...(p.defaultModels ?? [])])];
         for (const m of list) {
           const qualified = m.includes('/') ? m : `${p.id}/${m}`;
@@ -159,7 +169,7 @@ export function ModelPicker(props: {
     const discovered = discoveredByProvider[activeProvider.id] ?? [];
     const catalog = catalogByProvider[activeProvider.id.toLowerCase()] ?? [];
     return [...new Set([...discovered, ...catalog, ...(activeProvider.defaultModels ?? [])])];
-  }, [activeProvider, providers, discoveredByProvider, catalogByProvider, q]);
+  }, [activeProvider, allProviders, discoveredByProvider, catalogByProvider, q]);
 
   if (!open) return null;
 
@@ -174,7 +184,7 @@ export function ModelPicker(props: {
           <button type="button" className="gv-icon-btn" onClick={onClose}><X size={16} /></button>
         </div>
 
-        <div className="gv-palette-input-row">
+        <div className="gv-palette-input-row" style={{ padding: '10px 16px' }}>
           <Search size={15} />
           <input
             autoFocus
@@ -212,13 +222,15 @@ export function ModelPicker(props: {
 
           {/* Step 2: Models */}
           <div className="gv-model-col">
-            <div className="gv-row-between gv-section-label">
-              <span>2. Model {activeProvider ? `— ${activeProvider.displayName}` : ''}</span>
+            <div className="gv-row-between gv-section-label" style={{ padding: '6px 6px 4px', gap: 8 }}>
+              <span className="gv-truncate">
+                {q ? `2. Matching Models (${visibleModels.length})` : `2. Model${activeProvider ? ` — ${activeProvider.displayName}` : ''}`}
+              </span>
               {activeProvider && client && (
                 <button
                   type="button"
                   className="gv-btn"
-                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  style={{ fontSize: 11, padding: '2px 8px', whiteSpace: 'nowrap', flexShrink: 0 }}
                   disabled={discovering}
                   onClick={async () => {
                     setDiscovering(true);
@@ -247,6 +259,8 @@ export function ModelPicker(props: {
             <div className="gv-model-list">
               {visibleModels.map((model) => {
                 const qualified = model.includes('/') ? model : `${activeProvider?.id ?? ''}/${model}`;
+                const modelProvider = qualified.includes('/') ? qualified.split('/')[0]!.toLowerCase() : (activeProvider?.id.toLowerCase() ?? '');
+                const isReady = configuredProviderIds.has(modelProvider);
                 const isSelected = currentModel === qualified || currentModel === model;
                 return (
                   <button
@@ -259,7 +273,10 @@ export function ModelPicker(props: {
                     }}
                   >
                     <code className="gv-truncate">{qualified}</code>
-                    {isSelected && <Check size={13} className="gv-text-success" />}
+                    <span className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
+                      {q && isReady && <span className="gv-pill gv-pill-ok">ready</span>}
+                      {isSelected && <Check size={13} className="gv-text-success" />}
+                    </span>
                   </button>
                 );
               })}

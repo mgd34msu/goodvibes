@@ -134,7 +134,7 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
       expect(res.content).toBe('stub-gemini-reply');
       await session.stop();
 
-      // R2 P1-2: sanitizeAntigravityHostEnvironment strips all forbidden proxy/GCP/agy vars & respects case-insensitive SSL_CERT_FILE
+      // Regression and security verification tests
       const { sanitizeAntigravityHostEnvironment } = await import('./index.ts');
       const cleaned = sanitizeAntigravityHostEnvironment({
         HOME: '/home/dev',
@@ -295,7 +295,7 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
     expect(withDirOverride['SSL_CERT_FILE']).toBeUndefined();
   });
 
-  test('R8: parseAntigravityUsageJson guards non-object and non-array nested fields without spreading strings', () => {
+  test('parseAntigravityUsageJson guards non-object and non-array nested fields without spreading strings', () => {
     expect(parseAntigravityUsageJson('null')).toEqual({
       driverId: 'antigravity',
       available: false,

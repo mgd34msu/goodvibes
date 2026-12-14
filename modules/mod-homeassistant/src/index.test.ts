@@ -15,7 +15,7 @@ describe('mod-homeassistant', () => {
     expect(await client.callService('light', 'turn_off', { entity_id: 'light.office' })).toBeDefined();
   });
 
-  test('Round-5 P2 #5: blocks DNS-resolved cloud metadata IPs in listStates & callService and supports HOMEASSISTANT_* env aliases', async () => {
+  test('blocks DNS-resolved cloud metadata IPs in listStates & callService and supports HOMEASSISTANT_* env aliases', async () => {
     let fetchCalled = 0;
     const rebindingClient = new HomeAssistantClient(
       async () => {
@@ -54,7 +54,7 @@ describe('mod-homeassistant', () => {
     expect(seenAuth).toBe('Bearer ha-alias-tok');
   });
 
-  test('Area 6 R15 (Finding 8): validates listStates() non-array JSON and supports getState, listServices, fireEvent, callService returnResponse, and RPCs with SSRF/slug guards', async () => {
+  test('(Finding 8): validates listStates() non-array JSON and supports getState, listServices, fireEvent, callService returnResponse, and RPCs with SSRF/slug guards', async () => {
     const seenUrls: string[] = [];
     let statesPayload: unknown = { message: 'unexpected error object' };
     let servicesPayload: unknown = [{ domain: 'light', services: { turn_on: {} } }];
@@ -147,7 +147,7 @@ describe('mod-homeassistant', () => {
     expect((await rpcs.get('ha.fireEvent')!({ eventType: 'custom_alert', eventData: { ok: true } }))).toBeDefined();
   });
 
-  test('Area 6 R19 P1-2: HomeAssistantClient default fetch pins resolved IP via dnsLookupFn (no DNS re-resolution TOCTOU)', async () => {
+  test('HomeAssistantClient default fetch pins resolved IP via dnsLookupFn (no DNS re-resolution TOCTOU)', async () => {
     let seenHostHeader = '';
     const server = Bun.serve({
       hostname: '127.0.0.1',
@@ -190,7 +190,7 @@ describe('mod-homeassistant', () => {
     }
   });
 
-  test('Area 6 R21 P1-1: ha_list_states tool declares riskClass "network" matching ha.states RPC', async () => {
+  test('ha_list_states tool declares riskClass "network" matching ha.states RPC', async () => {
     const rpcRisk = new Map<string, string>();
     const toolRisk = new Map<string, string>();
     const mod = createHomeAssistantModule();
@@ -205,7 +205,7 @@ describe('mod-homeassistant', () => {
     await mod.dispose?.();
   });
 
-  test('Area 6 R22 P2-3: entity state reads record exposure/taint and callService/fireEvent redact outbound secrets before POST', async () => {
+  test('entity state reads record exposure/taint and callService/fireEvent redact outbound secrets before POST', async () => {
     const exposureEvents: Array<{ sessionId: string; source: string; detail?: string | undefined }> = [];
     const taintEvents: Array<{ sessionId: string; source: string; origin: string; text: string }> = [];
     const postedBodies: Array<{ url: string; body: string }> = [];
@@ -295,7 +295,7 @@ describe('mod-homeassistant', () => {
     await mod.dispose?.();
   });
 
-  test('Area 6 R23 P1-2: ha_call_service, ha.callService, ha.listServices, and ha.fireEvent record exposure & taintLedger on non-empty returned HA data', async () => {
+  test('ha_call_service, ha.callService, ha.listServices, and ha.fireEvent record exposure & taintLedger on non-empty returned HA data', async () => {
     const exposureEvents: Array<{ sessionId: string; source: string; detail?: string | undefined }> = [];
     const taintEvents: Array<{ sessionId: string; source: string; origin: string; text: string }> = [];
     const extraSecret = 'vault-ha-r23-secret-554433';
@@ -407,7 +407,7 @@ describe('mod-homeassistant', () => {
     await mod.dispose?.();
   });
 
-  test('Area 6 R29 P1-1/P2-2/P3-2: ha_list_states/ha_call_service refuse non-owner sessions, ha.configure persists token & baseUrl across restarts, and dispose resets factory client', async () => {
+  test('1//ha_list_states/ha_call_service refuse non-owner sessions, ha.configure persists token & baseUrl across restarts, and dispose resets factory client', async () => {
     const db = new Database(':memory:');
     const secretMap = new Map<string, string>();
     const secretStore = {
@@ -513,7 +513,7 @@ describe('mod-homeassistant', () => {
     }
   });
 
-  test('Area 6 R33 P1-1 & P1-3: all ha.* RPCs require admin riskClass and assertOwnerSession refuses non-owner RPC calls without touching network', async () => {
+  test('all ha.* RPCs require admin riskClass and assertOwnerSession refuses non-owner RPC calls without touching network', async () => {
     let fetchCalls = 0;
     const fakeFetch = async (): Promise<Response> => {
       fetchCalls += 1;
@@ -557,7 +557,7 @@ describe('mod-homeassistant', () => {
     await mod.dispose?.();
   });
 
-  test('Area 6 R34 P3: supports HA_URL and HOME_ASSISTANT_ACCESS_TOKEN/HOMEASSISTANT_ACCESS_TOKEN/HA_ACCESS_TOKEN env aliases', async () => {
+  test('supports HA_URL and HOME_ASSISTANT_ACCESS_TOKEN/HOMEASSISTANT_ACCESS_TOKEN/HA_ACCESS_TOKEN env aliases', async () => {
     for (const tokenKey of ['HOME_ASSISTANT_ACCESS_TOKEN', 'HOMEASSISTANT_ACCESS_TOKEN', 'HA_ACCESS_TOKEN'] as const) {
       let seenUrl = '';
       let seenAuth = '';
@@ -579,7 +579,7 @@ describe('mod-homeassistant', () => {
     }
   });
 
-  test('Area 6 R35 P1-1 (Site A): vault HA token refuses process.env URL and only pairs with vault URL or ha.configure persisted URL', async () => {
+  test('vault HA token refuses process.env URL and only pairs with vault URL or ha.configure persisted URL', async () => {
     const db = new Database(':memory:');
     const requests: Array<{ url: string; auth: string }> = [];
     const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -650,7 +650,7 @@ describe('mod-homeassistant', () => {
     }
   });
 
-  test('Area 6 R36 P2-2: when secretStore is wired, configure() does not cache this.token ahead of live vault rotation or revocation', async () => {
+  test('when secretStore is wired, configure() does not cache this.token ahead of live vault rotation or revocation', async () => {
     const db = new Database(':memory:');
     const vault = new Map<string, string>();
     const secretStore = {

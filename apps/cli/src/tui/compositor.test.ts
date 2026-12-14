@@ -258,7 +258,7 @@ describe('TUI double-buffered full-screen compositor & input decoder', () => {
     expect(writes[writes.length - 1]).toBe(ALT_SCREEN_LEAVE);
   });
 
-  test('F-R7 P2-2: maxScroll accounts for Back-to-bottom pill so scrollToTop(), scrollToHistoryRow(0), and Ctrl+F match on line 0 all visibly render line-0 with scrollTop === 0', () => {
+  test('F--2: maxScroll accounts for Back-to-bottom pill so scrollToTop(), scrollToHistoryRow(0), and Ctrl+F match on line 0 all visibly render line-0 with scrollTop === 0', () => {
     const theme = resolveTuiTheme('goodvibes-dark', {});
     const composer = new ComposerBuffer();
     const lines25 = Array.from({ length: 25 }, (_, i) => `line-${i}`);

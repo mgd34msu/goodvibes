@@ -199,7 +199,7 @@ export class VoiceService {
     readonly voice?: string | undefined;
     readonly provider?: 'openai' | 'elevenlabs' | 'google' | 'azure' | 'local-piper' | undefined;
   }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
-    // P1-5 #1: ALWAYS redact local secrets/PANs before forwarding text to any cloud or local TTS endpoint
+    // ALWAYS redact local secrets/PANs before forwarding text to any cloud or local TTS endpoint
     const safeText = redactLocalText(input.text, this.extraSecrets?.());
 
     const provider = input.provider

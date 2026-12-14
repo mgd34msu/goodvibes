@@ -196,7 +196,7 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
     }
   });
 
-  test('Milestone 17: daemon expands @file mentions, supplies default workspace system prompt, preserves partial content on turn.failed, and blocks live antigravity routing', async () => {
+  test('daemon expands @file mentions, supplies default workspace system prompt, preserves partial content on turn.failed, and blocks live antigravity routing', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'gv-daemon-m17-'));
     const wsDir = mkdtempSync(join(tmpdir(), 'gv-ws-m17-'));
     let capturedSystemPrompt = '';
@@ -388,7 +388,7 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
     }
   });
 
-  test('A-R6 #3, G-R4 #1/#5 & D-R5 #9: cookie-bound ws-tickets revoke on logout, Bearer-only logout checks Origin, CSP allows https images, and conflicting session overrides fail', async () => {
+  test('cookie-bound ws-tickets revoke on logout, Bearer-only logout checks Origin, CSP allows https images, and conflicting session overrides fail', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'gv-daemon-ar6-'));
     const daemon = await startDaemon({
       port: 0,

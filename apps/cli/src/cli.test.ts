@@ -354,7 +354,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
     }
   });
 
-  test('Milestone 16: slimmed slash core, TUI palette/streaming/themes, strict flags, per-session overrides, MCP serve, and schema validation', async () => {
+  test('slimmed slash core, TUI palette/streaming/themes, strict flags, per-session overrides, MCP serve, and schema validation', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-cli-m16-'));
     try {
       // 1. Slimmed core slash commands + flag-value history redaction
@@ -577,7 +577,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
       })).toBe(1);
       expect(JSON.parse(schemaArrayBad).stopReason).toBe('schema_error');
 
-      // Milestone 17 CLI/TUI regression checks:
+      // Regression and security verification tests
       // - `doctor explain` runs live PolicyGate evaluation and exits 2 when target missing
       let explainOut = '';
       expect(await runCli({ argv: ['doctor', 'explain', 'rm -rf /', '--output=json'], cwd: dir, stdout: (s) => { explainOut += s; } })).toBe(0);
@@ -606,7 +606,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
       })).toBe(0);
       expect(JSON.parse(oneWaveOut).stopReason).toBe('completed');
 
-      // Milestone 18 CLI/TUI regression checks:
+      // Regression and security verification tests
       // - `--no-alt-screen`, `--inline`, `--watch`, `-a`, `--hostname`, `--open` flags parse cleanly
       expect(parseCliArgs(['--no-alt-screen']).noAltScreen).toBe(true);
       expect(parseCliArgs(['--inline']).noAltScreen).toBe(true);

@@ -430,7 +430,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     }
   });
 
-  test('Area 7 R5 F8: gateToolAction settles cleanly when sink closes before abort() or dispose()', async () => {
+  test('F8: gateToolAction settles cleanly when sink closes before abort() or dispose()', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-r5-f8-'));
     try {
       // Case 1: sink.close() precedes controller.abort() while awaiting owner approval
@@ -542,7 +542,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     }
   });
 
-  test('Area 7 R6: SessionEngine blocks unsafe remembered prefix widening, guards post-await disposal, and KernelWsHub enforces authorizeSubscribe on chunked frames', async () => {
+  test('SessionEngine blocks unsafe remembered prefix widening, guards post-await disposal, and KernelWsHub enforces authorizeSubscribe on chunked frames', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-r6-'));
     try {
       // --- Finding 2 [P1]: SessionEngine.gateToolAction never widens unsafe/flag prefixes ---
@@ -761,7 +761,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     }
   });
 
-  test('Area 7 R7 Finding 6: SessionEngine.gateToolAction preserves full command when leading token is an env assignment', async () => {
+  test('SessionEngine.gateToolAction preserves full command when leading token is an env assignment', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-r7-'));
     try {
       const sink = new EventSink(join(dir, 'r7-f6.db'));
@@ -1087,7 +1087,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     }
   });
 
-  test('Area 7 R11 Finding 5: SessionEngine never truncates compound commands or widens container/orchestrator/runner prefixes', async () => {
+  test('SessionEngine never truncates compound commands or widens container/orchestrator/runner prefixes', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-r11-'));
     try {
       const sink = new EventSink(':memory:');
@@ -1212,7 +1212,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     }
   });
 
-  test('Area 7 R14 P2-2 & P3-4: SessionEngine clamps unsafe runners/mutators/network approvals to once and sweepStaleWebSocketOutboxes never deletes live PIDs', async () => {
+  test('SessionEngine clamps unsafe runners/mutators/network approvals to once and sweepStaleWebSocketOutboxes never deletes live PIDs', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-r14-'));
     try {
       // --- P2-2: SessionEngine.resolveApproval clamps uv/cp/tee AND network tools (fetch, email_send) to once ---
@@ -1322,7 +1322,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     }
   });
 
-  test('Area 7 R16 P1-2: forkSession flushes & redacts mid-stream split-chunk secrets, normalizes streaming deliveryState, and throws on unknown upToMessageId', () => {
+  test('forkSession flushes & redacts mid-stream split-chunk secrets, normalizes streaming deliveryState, and throws on unknown upToMessageId', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-r16-'));
     try {
       const sink = new EventSink(join(dir, 'r16-fork.db'));

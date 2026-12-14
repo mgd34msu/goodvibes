@@ -193,7 +193,7 @@ describe('@goodvibes/secrets', () => {
     }
   });
 
-  test('rejects prototype-pollution secret keys and uses own-property lookup in resolveRef (Area 7 R4 Finding 6)', () => {
+  test('rejects prototype-pollution secret keys and uses own-property lookup in resolveRef', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-r4-'));
     try {
       const store = new EncryptedSecretsStore(dir);
@@ -221,7 +221,7 @@ describe('@goodvibes/secrets', () => {
     }
   });
 
-  test('Area 7 R7 Finding 8: extracts space-delimited JSON vault keys into allSecretValuesForRedaction()', () => {
+  test('extracts space-delimited JSON vault keys into allSecretValuesForRedaction()', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-r7-'));
     try {
       const store = new EncryptedSecretsStore(dir);
@@ -249,7 +249,7 @@ describe('@goodvibes/secrets', () => {
     }
   });
 
-  test('Area 7 R14 P2-4: refuses write on swapped secrets.key without corrupting secrets.enc and atomically restores deleted secrets.key from cached masterKey', () => {
+  test('refuses write on swapped secrets.key without corrupting secrets.enc and atomically restores deleted secrets.key from cached masterKey', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-r14-'));
     try {
       const store = new EncryptedSecretsStore(dir);
@@ -290,7 +290,7 @@ describe('@goodvibes/secrets', () => {
     }
   });
 
-  test('Area 7 R16 P3-2: collectRedactionStringsFromValue extracts bare Bearer and Basic tokens while skipping benign enum words', () => {
+  test('collectRedactionStringsFromValue extracts bare Bearer and Basic tokens while skipping benign enum words', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-r16-'));
     try {
       const store = new EncryptedSecretsStore(dir);

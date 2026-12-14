@@ -135,7 +135,7 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(exp).toContain('/home/[REDACTED]/work');
     expect(exp).not.toContain('ALICE');
 
-    // Milestone A R3 #5: prefixed credential keys, trailing-word Auth scheme rewind, and Error throwing own getter
+    // Regression and security verification tests
     const prefVal1 = ['pref', 'secret', 'openai', '111'].join('_');
     const prefVal2 = ['pref', 'dbpass', '222'].join('_');
     const prefVal3 = ['pref', 'ghtok', '333'].join('_');
@@ -532,7 +532,7 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(redactLocalText('DISCCSC=123 V2CSC=123')).toBe('DISCCSC=123 V2CSC=123');
   });
 
-  test('Area 7 R12 Finding 5: redactValue preserves ALL sibling key prefixes regardless of property order', () => {
+  test('redactValue preserves ALL sibling key prefixes regardless of property order', () => {
     const orderedA = redactValue(
       { name: 'display', key: 'card', value: { expiry: '12/28', cardholderName: 'Alice' } },
       'local',
@@ -555,7 +555,7 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(orderedExport.value.cardholderName).toBe('[REDACTED]');
   });
 
-  test('Area 7 R13 Finding 7: ISSUER_PATTERNS redacts Stripe, Slack xapp/webhook, Telegram, and SendGrid credentials', () => {
+  test('ISSUER_PATTERNS redacts Stripe, Slack xapp/webhook, Telegram, and SendGrid credentials', () => {
     const stripeLive = ['sk', 'live', 'aB12'.repeat(6)].join('_');
     const stripeRestricted = ['rk', 'live', 'cD34'.repeat(6)].join('_');
     const stripeTest = ['sk', 'test', 'eF56'.repeat(6)].join('_');
@@ -594,7 +594,7 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     }
   });
 
-  test('Area 7 R14 P2-3: redacts colon/equals Bearer tokens, 4-char Basic tokens, and extended URL credential schemes', () => {
+  test('redacts colon/equals Bearer tokens, 4-char Basic tokens, and extended URL credential schemes', () => {
     const colonBearer = ['key1', 'supersecretvalue999'].join(':');
     const eqBearer = ['tok12345', 'secret6789'].join('=');
     const shortBasic = ['YT', 'pi'].join('');
@@ -622,7 +622,7 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(urlsOut).toContain('nats://pub:[REDACTED]@bus.internal:4222');
   });
 
-  test('Area 7 R15 P3-3: redacts 16-char key- credentials while preserving shorter identifiers', () => {
+  test('redacts 16-char key- credentials while preserving shorter identifiers', () => {
     const key16 = ['key-', '12345678', 'abcdefgh'].join('');
     const key19 = ['key-', 'AbCdEf12', '34567890_xy'].join('');
     const key15 = ['key-', '12345678', 'abcdefg'].join('');
@@ -633,7 +633,7 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(redactExportText(`using ${key16}`, { homeDirectory: '/home/alice', userName: 'alice' })).not.toContain(key16);
   });
 
-  test('Milestone K A7-R17-1: rejects oversized sparse arrays/objects before iteration, skips prototype lookups on holes, and fails closed on array index getters', () => {
+  test('rejects oversized sparse arrays/objects before iteration, skips prototype lookups on holes, and fails closed on array index getters', () => {
     // 1. Huge sparse array rejected O(1) without allocating/iterating 10M slots
     const hugeSparse = new Array<unknown>(10_000_000);
     expect(redactValue(hugeSparse, 'local')).toBe('[REDACTED_TRUNCATED]');
@@ -678,7 +678,7 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     }
   });
 
-  test('Milestone K K1-P2: repeated references to fast-path objects and mid-loop truncation stay strictly bounded by MAX_STRUCTURED_REDACTION_NODES', () => {
+  test('K1-P2: repeated references to fast-path objects and mid-loop truncation stay strictly bounded by MAX_STRUCTURED_REDACTION_NODES', () => {
     const countTotalKeys = (val: unknown): number => {
       if (Array.isArray(val)) {
         let sum = 0;

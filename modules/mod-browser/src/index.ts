@@ -733,7 +733,7 @@ export class BrowserController {
       await cdp.send('Page.enable');
       await cdp.send('Runtime.enable');
 
-      // P0-4: Network-layer SSRF / cloud-metadata interception for ALL requests (redirects, subresources, iframes, fetch, XHR)
+      // Network-layer SSRF / cloud-metadata interception for ALL requests (redirects, subresources, iframes, fetch, XHR)
       const activeCdp = cdp;
       activeCdp.onEvent('Fetch.requestPaused', (params) => {
         const requestId = typeof params['requestId'] === 'string' ? params['requestId'] : '';

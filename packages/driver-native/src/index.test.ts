@@ -655,7 +655,7 @@ describe('driver-native', () => {
     expect(oauthStart.expiresInSec).toBe(900);
   });
 
-  test('R8: guards malformed nested JSON fields across all 4 adapters and gates pollDeviceCodeOAuth authorized status on resp.ok', async () => {
+  test('guards malformed nested JSON fields across all 4 adapters and gates pollDeviceCodeOAuth authorized status on resp.ok', async () => {
     const publicDns = async () => [{ address: '93.184.216.34' }];
     const expect502 = async (p: Promise<unknown>): Promise<void> => {
       let caught: unknown;
@@ -820,7 +820,7 @@ describe('driver-native', () => {
     expect(gemBodies[1]).toContain('[Completion Repair]');
   });
 
-  test('R9: guards non-string error/usage/SSE fields and malformed discoverProviderModels catalogs', async () => {
+  test('guards non-string error/usage/SSE fields and malformed discoverProviderModels catalogs', async () => {
     const publicDns = async () => [{ address: '93.184.216.34', family: 4 as const }];
     const tools = new ToolRegistry();
     const enc = new TextEncoder();
@@ -1049,7 +1049,7 @@ describe('driver-native', () => {
     ]);
   });
 
-  test('R10: Gemini error/usageMetadata guards and OpenAI Chat Completions empty-name tool_calls filtering', async () => {
+  test('Gemini error/usageMetadata guards and OpenAI Chat Completions empty-name tool_calls filtering', async () => {
     const publicDns = async () => [{ address: '93.184.216.34', family: 4 as const }];
     const tools = new ToolRegistry();
     const enc = new TextEncoder();
@@ -1272,7 +1272,7 @@ describe('driver-native', () => {
     expect(oaiSse.toolCallsSeen).toEqual([]);
     expect(oaiSse.toolResultsSeen).toEqual([]);
 
-    // R11 P3: OpenAI Responses SSE response.output_item.done with empty name "" must NOT clobber accumulated tool name
+    // Regression and security verification tests
     let respDoneTurn = 0;
     const executedTools: string[] = [];
     const respTools = new ToolRegistry();
@@ -1315,7 +1315,7 @@ describe('driver-native', () => {
     respDriver.dispose();
   });
 
-  test('R12: partial resolveEndpoint does not mark unauthenticated fallback models as ready, and Responses output_item.done reconciles fnAccum keys without duplicating tool calls', async () => {
+  test('partial resolveEndpoint does not mark unauthenticated fallback models as ready, and Responses output_item.done reconciles fnAccum keys without duplicating tool calls', async () => {
     const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
     const localResolver = (m: string): NativeProviderEndpoint | undefined =>
       m.startsWith('my-local/')
@@ -1503,7 +1503,7 @@ describe('driver-native', () => {
     driverB.dispose();
   });
 
-  test('R14: regional anthropic-vertex and enterprise GHE github-copilot do not prematurely DNS-resolve global/public default hosts', async () => {
+  test('regional anthropic-vertex and enterprise GHE github-copilot do not prematurely DNS-resolve global/public default hosts', async () => {
     const queriedHosts: string[] = [];
     const regionalDns = async (hostname: string): Promise<Array<{ address: string }>> => {
       queriedHosts.push(hostname.toLowerCase());
@@ -1691,7 +1691,7 @@ describe('driver-native', () => {
     privateGheDriver.dispose();
   });
 
-  test('Milestone K A4-R18-1: pre-aborted sendTurn short-circuits cleanly without DNS/fetch I/O or history mutation, and exports DEFAULT_FALLBACK_CONTEXT_WINDOW', async () => {
+  test('pre-aborted sendTurn short-circuits cleanly without DNS/fetch I/O or history mutation, and exports DEFAULT_FALLBACK_CONTEXT_WINDOW', async () => {
     expect(DEFAULT_FALLBACK_CONTEXT_WINDOW).toBe(8_192);
     const emptyTools = new ToolRegistry();
     let dnsCalls = 0;

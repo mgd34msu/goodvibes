@@ -3327,7 +3327,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   });
   autoUpdaterCleanupRef = autoUpdater;
 
-  // Opt-in module catalog (built-in Milestone 2–6 opt-in modules + any caller-supplied modules)
+  // Opt-in module catalog (built-in opt-in modules + any caller-supplied modules)
   const optInMap = new Map<string, OptInModuleEntry>();
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,

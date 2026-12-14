@@ -1,0 +1,860 @@
+import { Database } from 'bun:sqlite';
+import { describe, expect, test } from 'bun:test';
+import { createWorkflowsModule, WorkflowEngine } from './index.ts';
+
+describe('mod-workflows SQLite persistence, parallel DAG, file serialization, conditionals, retries & cancel', () => {
+  test('executes independent DAG branches in parallel while serializing overlapping file targets', async () => {
+    const db = new Database(':memory:');
+    const engine = new WorkflowEngine(db);
+    const wf = engine.define({
+      id: 'wf_parallel',
+      name: 'Parallel + File-Locked DAG',
+      maxConcurrency: 4,
+      steps: [
+        { id: 'root', name: 'Root', prompt: 'Init' },
+        { id: 'p1', name: 'Parallel A', prompt: 'Work A', dependsOn: ['root'], files: ['src/a.ts'] },
+        { id: 'p2', name: 'Parallel B', prompt: 'Work B', dependsOn: ['root'], files: ['src/b.ts'] },
+        { id: 'c1', name: 'Conflict 1', prompt: 'Edit shared 1', dependsOn: ['root'], files: ['src/shared.ts'] },
+        { id: 'c2', name: 'Conflict 2', prompt: 'Edit shared 2', dependsOn: ['root'], files: ['src/shared.ts'] },
+        { id: 'join', name: 'Join', prompt: 'Finish', dependsOn: ['p1', 'p2', 'c1', 'c2'] },
+      ],
+    });
+
+    let activeShared = 0;
+    let maxSharedOverlap = 0;
+    let p1Started = false;
+    let p2Started = false;
+    let parallelOverlapObserved = false;
+    let releaseP1!: () => void;
+    let releaseP2!: () => void;
+    const p1Gate = new Promise<void>((r) => { releaseP1 = r; });
+    const p2Gate = new Promise<void>((r) => { releaseP2 = r; });
+
+    const run = await engine.run(wf.id, async (step) => {
+      if (step.id === 'p1') {
+        p1Started = true;
+        if (p2Started) {
+          parallelOverlapObserved = true;
+          releaseP2();
+          releaseP1();
+        } else {
+          await p1Gate;
+        }
+        return 'p1-done';
+      }
+      if (step.id === 'p2') {
+        p2Started = true;
+        if (p1Started) {
+          parallelOverlapObserved = true;
+          releaseP1();
+          releaseP2();
+        } else {
+          await p2Gate;
+        }
+        return 'p2-done';
+      }
+      if (step.id === 'c1' || step.id === 'c2') {
+        activeShared += 1;
+        maxSharedOverlap = Math.max(maxSharedOverlap, activeShared);
+        await Promise.resolve();
+        activeShared -= 1;
+        return `${step.id}-done`;
+      }
+      return `${step.id}-ok`;
+    });
+
+    expect(run.status).toBe('completed');
+    expect(parallelOverlapObserved).toBe(true);
+    expect(maxSharedOverlap).toBe(1);
+    expect(run.results.length).toBe(6);
+
+    const persisted = engine.getRunDetail(run.runId)!;
+    expect(persisted.status).toBe('completed');
+    expect(persisted.results.every((s) => s.status === 'done')).toBe(true);
+    db.close();
+  });
+
+  test('supports deterministic conditional branching, retries with backoff, and onDependencyFailure', async () => {
+    const db = new Database(':memory:');
+    const engine = new WorkflowEngine(db);
+    const wf = engine.define({
+      id: 'wf_cond_retry',
+      name: 'Conditional + Retry DAG',
+      steps: [
+        {
+          id: 'flaky',
+          name: 'Flaky check',
+          prompt: 'Run check',
+          retry: { maxAttempts: 3, backoffMs: 10 },
+        },
+        {
+          id: 'on_ok',
+          name: 'Deploy branch',
+          prompt: 'Deploy',
+          dependsOn: ['flaky'],
+          when: { stepId: 'flaky', op: 'contains', value: 'READY' },
+        },
+        {
+          id: 'on_skip',
+          name: 'Skipped branch',
+          prompt: 'Should skip',
+          dependsOn: ['flaky'],
+          when: { stepId: 'flaky', op: 'equals', value: 'NEVER' },
+        },
+      ],
+    });
+
+    let attempts = 0;
+    const sleepCalls: number[] = [];
+    const run = await engine.run(
+      wf.id,
+      async (step) => {
+        if (step.id === 'flaky') {
+          attempts += 1;
+          if (attempts < 3) throw new Error(`transient error ${attempts}`);
+          return 'BUILD_READY';
+        }
+        return `ran-${step.id}`;
+      },
+      {
+        sleep: async (ms) => { sleepCalls.push(ms); },
+      },
+    );
+
+    expect(run.status).toBe('completed');
+    expect(attempts).toBe(3);
+    expect(sleepCalls).toEqual([10, 20]);
+    const byId = new Map(run.results.map((s) => [s.stepId, s]));
+    expect(byId.get('flaky')!.attempts).toBe(3);
+    expect(byId.get('on_ok')!.status).toBe('done');
+    expect(byId.get('on_skip')!.status).toBe('skipped');
+    db.close();
+  });
+
+  test('recovers orphaned running workflow runs on startup and supports live cancellation', async () => {
+    const db = new Database(':memory:');
+    const engine1 = new WorkflowEngine(db);
+    const wf = engine1.define({
+      id: 'wf_cancel',
+      name: 'Cancellable workflow',
+      steps: [
+        { id: 's1', name: 'Step 1', prompt: 'Wait' },
+        { id: 's2', name: 'Step 2', prompt: 'After', dependsOn: ['s1'] },
+      ],
+    });
+
+    // Simulate an orphaned in-flight run persisted before a crash
+    db.query(`
+      INSERT INTO mod_workflow_runs (run_id, workflow_id, status, started_at, finished_at, results_json, context_json)
+      VALUES ('wfr_orphan', ?, 'running', ?, 0, '[]', '{}')
+    `).run(wf.id, Date.now() - 10_000);
+
+    const engine2 = new WorkflowEngine(db);
+    const recovered = engine2.getRunDetail('wfr_orphan')!;
+    expect(recovered.status).toBe('failed');
+
+    // Live cancellation aborts active step via AbortSignal
+    let sawAbort = false;
+    const runPromise = engine2.run(wf.id, async (_step, _prior, signal) => {
+      return new Promise<string>((_res, rej) => {
+        signal?.addEventListener('abort', () => {
+          sawAbort = true;
+          rej(new Error('Aborted cleanly'));
+        }, { once: true });
+      });
+    });
+
+    await Promise.resolve();
+    const activeRuns = engine2.listRuns(wf.id).filter((r) => r.status === 'running');
+    expect(activeRuns.length).toBe(1);
+    expect(engine2.cancelRun(activeRuns[0]!.runId)).toBe(true);
+
+    const finished = await runPromise;
+    expect(sawAbort).toBe(true);
+    expect(finished.status).toBe('cancelled');
+
+    // Non-regular regexes & giant NFA expansions are rejected at define() time; hostile backtracking patterns execute in O(N) linear time
+    for (const badPattern of ['(a)\\1', '(?=foo)bar', '(?i:foo)', 'a{0,50}'.repeat(15) + '!']) {
+      expect(() => engine2.define({
+        id: 'wf_redos',
+        name: 'Unsafe regex workflow',
+        steps: [
+          { id: 'a', name: 'A', prompt: 'a' },
+          { id: 'b', name: 'B', prompt: 'b', dependsOn: ['a'], when: { stepId: 'a', op: 'matches', value: badPattern } },
+        ],
+      })).toThrow();
+    }
+    const wfHostile = engine2.define({
+      id: 'wf_linear_regex',
+      name: 'Linear NFA regex workflow',
+      steps: [
+        { id: 'a', name: 'A', prompt: 'a' },
+        { id: 'b', name: 'B', prompt: 'b', dependsOn: ['a'], when: { stepId: 'a', op: 'matches', value: '(a+)+$' } },
+      ],
+    });
+    const t0 = performance.now();
+    const linRun = await engine2.run(wfHostile.id, async (step) => (step.id === 'a' ? `${'a'.repeat(4000)}!` : 'ran'));
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(linRun.results.find((r) => r.stepId === 'b')!.status).toBe('skipped');
+
+    // Failure-handler step with `when: { op: 'failed' }` runs cleanly without explicit onDependencyFailure:'run', and getRunDetail returns inputs
+    const wfFail = engine2.define({
+      id: 'wf_fail_handler',
+      name: 'Failure handler',
+      steps: [
+        { id: 'boom', name: 'Boom', prompt: 'Fail' },
+        { id: 'recover', name: 'Recover', prompt: 'Handle failure', dependsOn: ['boom'], when: { stepId: 'boom', op: 'failed' } },
+      ],
+    });
+    const failRun = await engine2.run(
+      wfFail.id,
+      async (step) => {
+        if (step.id === 'boom') throw new Error('expected boom');
+        return 'recovered-ok';
+      },
+      { inputs: { env: 'staging' } },
+    );
+    const recoverStep = failRun.results.find((r) => r.stepId === 'recover')!;
+    expect(recoverStep.status).toBe('done');
+    expect(recoverStep.output).toBe('recovered-ok');
+    expect(engine2.getRunDetail(failRun.runId)?.inputs).toEqual({ env: 'staging' });
+    db.close();
+  });
+
+  test('redacts persisted secrets, enforces skipped explicit deps despite unrelated when, normalizes file locks, interpolates inputs, and guards malformed results_json', async () => {
+    const db = new Database(':memory:');
+    try {
+      const engine = new WorkflowEngine(db);
+      const syntheticSecret = ['pass', 'word', '=', 'wf_secret_9911'].join('');
+
+      // 1. Secrets in workflow name, prompts, inputs, outputs, and errors are redacted before SQLite persistence
+      const wfSec = engine.define({
+        id: 'wf_redact',
+        name: `Deploy with ${syntheticSecret}`,
+        steps: [
+          { id: 's_ok', name: 'Ok step', prompt: `Use {{inputs.target}} and ${syntheticSecret}` },
+          { id: 's_err', name: 'Err step', prompt: 'Fail with secret', dependsOn: ['s_ok'] },
+        ],
+      });
+      const seenPrompts: string[] = [];
+      const secRun = await engine.run(
+        wfSec.id,
+        async (step) => {
+          seenPrompts.push(step.prompt);
+          if (step.id === 's_ok') return `done ${syntheticSecret}`;
+          throw new Error(`failed ${syntheticSecret}`);
+        },
+        { inputs: { target: 'prod-cluster', secret: syntheticSecret } },
+      );
+      expect(seenPrompts[0]).toContain('prod-cluster');
+      expect(seenPrompts[0]).not.toContain('wf_secret_9911');
+
+      const wfRow = db.query<{ name: string; steps_json: string }, [string]>('SELECT name, steps_json FROM mod_workflows WHERE id = ?').get(wfSec.id)!;
+      expect(wfRow.name).not.toContain('wf_secret_9911');
+      expect(wfRow.steps_json).not.toContain('wf_secret_9911');
+
+      const runRow = db.query<{ results_json: string; context_json: string }, [string]>('SELECT results_json, context_json FROM mod_workflow_runs WHERE run_id = ?').get(secRun.runId)!;
+      expect(runRow.results_json).not.toContain('wf_secret_9911');
+      expect(runRow.context_json).not.toContain('wf_secret_9911');
+
+      const stepRows = db.query<{ output: string | null; error: string | null }, [string]>('SELECT output, error FROM mod_workflow_step_runs WHERE run_id = ?').all(secRun.runId);
+      for (const sr of stepRows) {
+        expect(sr.output ?? '').not.toContain('wf_secret_9911');
+        expect(sr.error ?? '').not.toContain('wf_secret_9911');
+      }
+
+      // 2. Skipped explicit dependency skips downstream even if step has an unrelated `when` condition (Finding #15)
+      const wfSkip = engine.define({
+        id: 'wf_skip_when',
+        name: 'Skipped dep with unrelated when',
+        steps: [
+          { id: 'x', name: 'X', prompt: 'Run X' },
+          { id: 'a', name: 'A', prompt: 'Skip A', dependsOn: ['x'], when: { stepId: 'x', op: 'equals', value: 'NEVER' } },
+          {
+            id: 'b',
+            name: 'B',
+            prompt: 'Depends on A with unrelated when on X',
+            dependsOn: ['a'],
+            when: { stepId: 'x', op: 'equals', value: 'MATCH' },
+          },
+          {
+            id: 'c',
+            name: 'C',
+            prompt: 'Explicitly opts into running after skipped dep',
+            dependsOn: ['a'],
+            onDependencyFailure: 'run',
+            when: { stepId: 'x', op: 'equals', value: 'MATCH' },
+          },
+        ],
+      });
+      const skipRun = await engine.run(wfSkip.id, async (step) => (step.id === 'x' ? 'MATCH' : `ran-${step.id}`));
+      const byId = new Map(skipRun.results.map((r) => [r.stepId, r]));
+      expect(byId.get('a')!.status).toBe('skipped');
+      expect(byId.get('b')!.status).toBe('skipped');
+      expect(byId.get('c')!.status).toBe('done');
+
+      // 3. Equivalent file paths (`./src/a.ts`, `src/a.ts`, `src\\a.ts`) serialize cleanly
+      const wfFiles = engine.define({
+        id: 'wf_norm_files',
+        name: 'Normalized file locks',
+        maxConcurrency: 4,
+        steps: [
+          { id: 'f1', name: 'F1', prompt: 'edit 1', files: ['./src/a.ts'] },
+          { id: 'f2', name: 'F2', prompt: 'edit 2', files: ['src/a.ts'] },
+          { id: 'f3', name: 'F3', prompt: 'edit 3', files: ['src\\a.ts'] },
+        ],
+      });
+      let active = 0;
+      let maxOverlap = 0;
+      const order: string[] = [];
+      await engine.run(wfFiles.id, async (step) => {
+        active += 1;
+        maxOverlap = Math.max(maxOverlap, active);
+        order.push(step.id);
+        await Promise.resolve();
+        active -= 1;
+        return step.id;
+      });
+      expect(maxOverlap).toBe(1);
+      expect(order).toEqual(['f1', 'f2', 'f3']);
+
+      // 4. Corrupted results_json in mod_workflow_runs does not crash listRuns / getRunDetail (Finding #17)
+      db.query('DELETE FROM mod_workflow_step_runs WHERE run_id = ?').run(secRun.runId);
+      db.query('UPDATE mod_workflow_runs SET results_json = ? WHERE run_id = ?').run('{broken-json', secRun.runId);
+      const detail = engine.getRunDetail(secRun.runId)!;
+      expect(detail.results).toEqual([]);
+      expect(() => engine.listRuns(wfSec.id)).not.toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Round-2 audit regressions: listRuns() hydrates live & crash-recovered step runs and in-memory redaction covers step.when.value and record.inputs', async () => {
+    const db = new Database(':memory:');
+    try {
+      const engine = new WorkflowEngine(db);
+
+      // 1. In-memory redaction covers step.when.value AND returned/in-memory record.inputs
+      const fakeSecret = ['wf', 'live', 'tok', '8844'].join('_');
+      const memOnly = new WorkflowEngine();
+      const memDef = memOnly.define({
+        id: 'wf_mem_redact',
+        name: `Check password=${fakeSecret}`,
+        steps: [
+          { id: 's1', name: 'S1', prompt: 'Emit output' },
+          {
+            id: 's2',
+            name: 'S2',
+            prompt: 'Match value',
+            dependsOn: ['s1'],
+            when: { stepId: 's1', op: 'contains', value: `password=${fakeSecret}` },
+          },
+        ],
+      });
+      expect(memDef.steps[1]!.when?.value).not.toContain(fakeSecret);
+      const memRun = await memOnly.run(
+        memDef.id,
+        async () => 'ok',
+        { inputs: { password: fakeSecret, safe: 'hello' } },
+      );
+      expect(memRun.inputs?.password).not.toContain(fakeSecret);
+      expect(memOnly.listRuns(memDef.id)[0]!.inputs?.password).not.toContain(fakeSecret);
+
+      // 2. Live listRuns() reflects real-time mod_workflow_step_runs progress (not stale initial 'pending')
+      engine.define({
+        id: 'wf_live_hydrate',
+        name: 'Live hydration test',
+        steps: [
+          { id: 'step_a', name: 'A', prompt: 'Run A' },
+          { id: 'step_b', name: 'B', prompt: 'Run B', dependsOn: ['step_a'] },
+        ],
+      });
+      let releaseB: (() => void) | null = null;
+      const gateB = new Promise<void>((resolve) => { releaseB = resolve; });
+      let stepBStartedResolve: (() => void) | null = null;
+      const stepBStarted = new Promise<void>((resolve) => { stepBStartedResolve = resolve; });
+
+      const runPromise = engine.run('wf_live_hydrate', async (step) => {
+        if (step.id === 'step_a') return 'alpha-done';
+        stepBStartedResolve?.();
+        await gateB;
+        return 'beta-done';
+      });
+      await stepBStarted;
+
+      const liveListed = engine.listRuns('wf_live_hydrate')[0]!;
+      const liveDetail = engine.getRunDetail(liveListed.runId)!;
+      expect(liveListed.results).toEqual(liveDetail.results);
+      expect(liveListed.results.find((r) => r.stepId === 'step_a')?.status).toBe('done');
+      expect(liveListed.results.find((r) => r.stepId === 'step_b')?.status).toBe('running');
+
+      releaseB!();
+      await runPromise;
+
+      // 3. Crash recovery: orphaned 'running' run + step rows match identically between listRuns() and getRunDetail()
+      const crashRunId = 'wfrun_crash_r2';
+      const now = Date.now();
+      db.query(`
+        INSERT INTO mod_workflow_runs (run_id, workflow_id, status, started_at, finished_at, results_json, context_json)
+        VALUES (?, ?, 'running', ?, NULL, ?, '{}')
+      `).run(
+        crashRunId,
+        'wf_live_hydrate',
+        now,
+        JSON.stringify([
+          { stepId: 'step_a', status: 'pending', attempts: 0 },
+          { stepId: 'step_b', status: 'pending', attempts: 0 },
+        ]),
+      );
+      db.query(`
+        INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, output, error, started_at, finished_at)
+        VALUES (?, 'step_a', 'done', 1, 'ok-a', NULL, ?, ?),
+               (?, 'step_b', 'running', 1, NULL, NULL, ?, NULL)
+      `).run(crashRunId, now, now + 10, crashRunId, now + 10);
+
+      const recoveredEngine = new WorkflowEngine(db);
+      const recDetail = recoveredEngine.getRunDetail(crashRunId)!;
+      const recList = recoveredEngine.listRuns('wf_live_hydrate').find((r) => r.runId === crashRunId)!;
+      expect(recDetail.status).toBe('failed');
+      expect(recList.status).toBe('failed');
+      expect(recList.results).toEqual(recDetail.results);
+      expect(recList.results.find((r) => r.stepId === 'step_a')?.status).toBe('done');
+      expect(recList.results.find((r) => r.stepId === 'step_b')?.status).toBe('failed');
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Closure Audit R2 regression: workflows_run refuses non-owner sessions fail-closed without invoking defaultRunner while allowing owner runs', async () => {
+    const db = new Database(':memory:');
+    try {
+      const engine = new WorkflowEngine(db);
+      engine.define({
+        id: 'wf_owner_deploy',
+        name: 'Owner Production Deploy',
+        steps: [
+          { id: 'build', name: 'Build', prompt: 'Build release' },
+          { id: 'ship', name: 'Ship', prompt: 'Ship release', dependsOn: ['build'] },
+        ],
+      });
+
+      const runnerCalls: string[] = [];
+      const mod = createWorkflowsModule(
+        engine,
+        async (step) => {
+          runnerCalls.push(step.id);
+          return `ran:${step.id}`;
+        },
+        {
+          isNonOwnerSession: (sid) => sid === 'sess_ext_1',
+        },
+      );
+
+      const tools = new Map<
+        string,
+        (input: unknown, ctx: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<{ output: string; isError?: boolean; detail?: string }>
+      >();
+      mod.setup({
+        registerRpc: () => {},
+        registerTool: (t) => {
+          tools.set(t.name, (input, ctx) => t.execute(input, ctx));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const runTool = tools.get('workflows_run')!;
+      expect(runTool).toBeDefined();
+
+      // Non-owner session MUST fail closed without running steps or persisting a run
+      const denied = await runTool(
+        { workflowId: 'wf_owner_deploy' },
+        { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_1' },
+      );
+      expect(denied.isError).toBe(true);
+      expect(denied.output).toBe('Non-owner session cannot run owner workflows.');
+      expect(runnerCalls).toEqual([]);
+      expect(engine.listRuns('wf_owner_deploy')).toHaveLength(0);
+
+      // Owner session executes normally
+      const allowed = await runTool(
+        { workflowId: 'wf_owner_deploy' },
+        { cwd: '.', workspaceRoot: '.', sessionId: 'sess_owner_1' },
+      );
+      expect(allowed.isError).toBe(false);
+      expect(allowed.output).toContain('wf_owner_deploy completed');
+      expect(runnerCalls).toEqual(['build', 'ship']);
+      expect(engine.listRuns('wf_owner_deploy')).toHaveLength(1);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('regressions: interpolateWorkflowPrompt caps amplified prompts and same-ms listRuns tie-breaks by rowid DESC', async () => {
+    const db = new Database(':memory:');
+    try {
+      const engine = new WorkflowEngine(db);
+      engine.define({
+        id: 'wf_prompt_cap',
+        name: 'Prompt Cap Workflow',
+        steps: [{ id: 's1', name: 'Amplified step', prompt: '{{x}}'.repeat(60) }],
+      });
+
+      // 1. Input amplification exceeding 262_144 chars fails cleanly without invoking runner
+      let runnerInvoked = false;
+      const failedRun = await engine.run(
+        'wf_prompt_cap',
+        async () => {
+          runnerInvoked = true;
+          return 'unexpected';
+        },
+        { inputs: { x: 'a'.repeat(5_000) } },
+      );
+      expect(runnerInvoked).toBe(false);
+      expect(failedRun.status).toBe('failed');
+      expect(failedRun.results[0]!.status).toBe('failed');
+      expect(failedRun.results[0]!.error).toMatch(/maximum size/i);
+
+      // 2. Within-cap interpolation succeeds cleanly
+      let receivedLen = 0;
+      const okRun = await engine.run(
+        'wf_prompt_cap',
+        async (step) => {
+          receivedLen = step.prompt.length;
+          return 'ok';
+        },
+        { inputs: { x: 'b'.repeat(4_000) } },
+      );
+      expect(okRun.status).toBe('completed');
+      expect(receivedLen).toBe(240_000);
+
+      // 3. Same-millisecond started_at tie-breaker returns later-inserted run first
+      db.query('UPDATE mod_workflow_runs SET started_at = ? WHERE run_id IN (?, ?)').run(
+        1_700_000_000_000,
+        failedRun.runId,
+        okRun.runId,
+      );
+      const byWf = engine.listRuns('wf_prompt_cap', 10);
+      expect(byWf[0]!.runId).toBe(okRun.runId);
+      expect(byWf[1]!.runId).toBe(failedRun.runId);
+      const allRuns = engine.listRuns(undefined, 10);
+      expect(allRuns[0]!.runId).toBe(okRun.runId);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('regression: WorkflowEngine.define() and workflows.define RPC reject step prompt exceeding MAX_WORKFLOW_PROMPT_CHARS', async () => {
+    const db = new Database(':memory:');
+    try {
+      const engine = new WorkflowEngine(db);
+      const oversizedPrompt = 'x'.repeat(262_145);
+      const maxPrompt = 'x'.repeat(262_144);
+
+      // 1. Direct define() rejects oversized raw prompt
+      expect(() =>
+        engine.define({
+          id: 'wf_too_big_raw',
+          name: 'Oversized Raw Prompt',
+          steps: [{ id: 's1', name: 'S1', prompt: oversizedPrompt }],
+        }),
+      ).toThrow(/maximum size/i);
+      expect(engine.list().some((w) => w.id === 'wf_too_big_raw')).toBe(false);
+
+      // 2. Direct define() rejects prompt that crosses cap after redaction expansion
+      const secretToken = ['pw', 'r11', 'tok', '1'].join('');
+      const secretAssign = `password=${secretToken}`;
+      const padLen = 262_144 - secretAssign.length;
+      const expandedPrompt = `${'a'.repeat(padLen)}${secretAssign}`;
+      expect(expandedPrompt.length).toBe(262_144);
+      expect(() =>
+        engine.define({
+          id: 'wf_too_big_redacted',
+          name: 'Oversized Redacted Prompt',
+          steps: [{ id: 's1', name: 'S1', prompt: expandedPrompt }],
+        }),
+      ).toThrow(/maximum size/i);
+      expect(engine.list().some((w) => w.id === 'wf_too_big_redacted')).toBe(false);
+
+      // 3. Direct define() accepts exact 262,144-char prompt
+      const okDef = engine.define({
+        id: 'wf_exact_cap',
+        name: 'Exact Cap Prompt',
+        steps: [{ id: 's1', name: 'S1', prompt: maxPrompt }],
+      });
+      expect(okDef.steps[0]!.prompt.length).toBe(262_144);
+
+      // 4. workflows.define RPC inputSchema rejects > 262,144 chars and accepts 262,144 chars
+      const rpcSchemas = new Map<string, { safeParse: (input: unknown) => { success: boolean } }>();
+      const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>();
+      const mod = createWorkflowsModule(engine);
+      mod.setup({
+        registerRpc: (def) => {
+          if (def.inputSchema) {
+            rpcSchemas.set(def.method, def.inputSchema);
+          }
+          rpcHandlers.set(def.method, def.handler as (input: unknown) => Promise<unknown>);
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const defineSchema = rpcSchemas.get('workflows.define')!;
+      expect(defineSchema).toBeDefined();
+      const rejectedParse = defineSchema.safeParse({
+        id: 'wf_rpc_oversized',
+        name: 'RPC Oversized',
+        steps: [{ id: 's1', name: 'S1', prompt: oversizedPrompt }],
+      });
+      expect(rejectedParse.success).toBe(false);
+
+      const acceptedParse = defineSchema.safeParse({
+        id: 'wf_rpc_ok',
+        name: 'RPC Exact Cap',
+        steps: [{ id: 's1', name: 'S1', prompt: maxPrompt }],
+      });
+      expect(acceptedParse.success).toBe(true);
+
+      await expect(
+        rpcHandlers.get('workflows.define')!({
+          id: 'wf_rpc_oversized_handler',
+          name: 'RPC Oversized Handler',
+          steps: [{ id: 's1', name: 'S1', prompt: oversizedPrompt }],
+        }),
+      ).rejects.toThrow(/maximum size/i);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('regression: dispose() prevents post-dispose SQLite writes, in-memory resurrection, and UnhandledPromiseRejection', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // 1. In-flight run disposed + DB closed while runner ignores AbortSignal -> zero closed-DB error & zero UnhandledPromiseRejection
+      const db1 = new Database(':memory:');
+      try {
+        const eng1 = new WorkflowEngine(db1);
+        eng1.define({
+          id: 'wf_r15_closed',
+          name: 'R15 Closed DB',
+          steps: [
+            { id: 's1', name: 'Step 1', prompt: 'Do step 1' },
+            { id: 's2', name: 'Step 2', prompt: 'Do step 2', dependsOn: ['s1'] },
+          ],
+        });
+        let enteredStep1!: () => void;
+        const step1Started = new Promise<void>((r) => { enteredStep1 = r; });
+        let releaseStep1!: (v: string) => void;
+        const step1Gate = new Promise<string>((r) => { releaseStep1 = r; });
+        let s2Calls = 0;
+
+        const runPromise = eng1.run('wf_r15_closed', async (step) => {
+          if (step.id === 's1') {
+            enteredStep1();
+            return step1Gate;
+          }
+          s2Calls += 1;
+          return 's2-out';
+        });
+
+        await step1Started;
+        eng1.dispose();
+        db1.close();
+        releaseStep1('late-step1-output');
+
+        const res = await runPromise;
+        expect(res.status).toBe('cancelled');
+        expect(s2Calls).toBe(0);
+        expect(eng1.list()).toEqual([]);
+        expect(eng1.listRuns()).toEqual([]);
+        expect(() => eng1.define({
+          id: 'wf_after_dispose',
+          name: 'After Dispose',
+          steps: [{ id: 's1', name: 'S1', prompt: 'p' }],
+        })).toThrow(/disposed/i);
+      } finally {
+        try { db1.close(); } catch { /* already closed */ }
+      }
+
+      // 2. Open DB: dispose() during in-flight run prevents ANY post-dispose SQLite write to runs or step_runs
+      const db2 = new Database(':memory:');
+      try {
+        const eng2 = new WorkflowEngine(db2);
+        eng2.define({
+          id: 'wf_r15_open',
+          name: 'R15 Open DB',
+          steps: [{ id: 's1', name: 'Step 1', prompt: 'Do step 1' }],
+        });
+        let entered!: () => void;
+        const started = new Promise<void>((r) => { entered = r; });
+        let release!: (v: string) => void;
+        const gate = new Promise<string>((r) => { release = r; });
+
+        const runPromise = eng2.run('wf_r15_open', async () => {
+          entered();
+          return gate;
+        });
+
+        await started;
+        const beforeRun = db2.query<{ status: string; finished_at: number | null }, []>(
+          'SELECT status, finished_at FROM mod_workflow_runs',
+        ).get()!;
+        const beforeStep = db2.query<{ status: string; output: string | null }, [string]>(
+          'SELECT status, output FROM mod_workflow_step_runs WHERE step_id = ?',
+        ).get('s1')!;
+        expect(beforeRun.status).toBe('running');
+        expect(beforeStep.status).toBe('running');
+
+        eng2.dispose();
+        release('must-not-be-persisted');
+        await runPromise;
+
+        const afterRun = db2.query<{ status: string; finished_at: number | null }, []>(
+          'SELECT status, finished_at FROM mod_workflow_runs',
+        ).get()!;
+        const afterStep = db2.query<{ status: string; output: string | null }, [string]>(
+          'SELECT status, output FROM mod_workflow_step_runs WHERE step_id = ?',
+        ).get('s1')!;
+        expect(afterRun).toEqual(beforeRun);
+        expect(afterStep).toEqual(beforeStep);
+      } finally {
+        db2.close();
+      }
+
+      // 3. In-memory engine: clear() prevents in-memory resurrection in this.runs, and cancelRun() marks late-resolving step as skipped
+      const memEng = new WorkflowEngine();
+      memEng.define({
+        id: 'wf_r15_mem',
+        name: 'R15 Mem',
+        steps: [{ id: 's1', name: 'S1', prompt: 'p' }],
+      });
+      let memEntered!: () => void;
+      const memStarted = new Promise<void>((r) => { memEntered = r; });
+      let memRelease!: (v: string) => void;
+      const memGate = new Promise<string>((r) => { memRelease = r; });
+      const memPromise = memEng.run('wf_r15_mem', async () => {
+        memEntered();
+        return memGate;
+      });
+      await memStarted;
+      memEng.clear();
+      memRelease('late-mem-output');
+      await memPromise;
+      expect(memEng.listRuns()).toEqual([]);
+
+      // 4. cancelRun() on active engine while runner ignores AbortSignal records 'skipped', never 'done'
+      const cancelEng = new WorkflowEngine();
+      cancelEng.define({
+        id: 'wf_r15_cancel',
+        name: 'R15 Cancel',
+        steps: [{ id: 's1', name: 'S1', prompt: 'p' }],
+      });
+      let cancelEntered!: () => void;
+      const cancelStarted = new Promise<void>((r) => { cancelEntered = r; });
+      let cancelRelease!: (v: string) => void;
+      const cancelGate = new Promise<string>((r) => { cancelRelease = r; });
+      const ac = new AbortController();
+      const cancelPromise = cancelEng.run(
+        'wf_r15_cancel',
+        async () => {
+          cancelEntered();
+          return cancelGate;
+        },
+        { signal: ac.signal },
+      );
+      await cancelStarted;
+      ac.abort(new Error('operator cancelled'));
+      cancelRelease('ignored-output');
+      const cancelledRec = await cancelPromise;
+      expect(cancelledRec.status).toBe('cancelled');
+      expect(cancelledRec.results[0]!.status).toBe('skipped');
+      expect(cancelledRec.results[0]!.output).toBeUndefined();
+
+      await Promise.resolve();
+      await new Promise<void>((r) => { setImmediate(r); });
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  test('6 regression: createWorkflowsModule guards all 6 RPCs and workflows_run tool with disposed + generation assertActive()', async () => {
+    const db = new Database(':memory:');
+    try {
+      let runnerGate: Promise<string> | null = null;
+      let releaseRunner: ((v: string) => void) | null = null;
+      let runnerEntered: (() => void) | null = null;
+
+      const mod = createWorkflowsModule(db, async (step) => {
+        if (runnerGate) {
+          runnerEntered?.();
+          return runnerGate;
+        }
+        return `ok:${step.id}`;
+      });
+
+      const mount = () => {
+        const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+        const tools = new Map<string, (p: unknown, ctx?: { cwd: string; workspaceRoot: string; sessionId: string }) => Promise<unknown>>();
+        mod.setup({
+          registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+          registerTool: (t) => { tools.set(t.name, (p, ctx) => t.execute(p, ctx ?? { cwd: '.', workspaceRoot: '.', sessionId: 'owner' })); },
+          publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+        });
+        return { rpcs, tools };
+      };
+
+      const gen1 = mount();
+      await gen1.rpcs.get('workflows.define')!({
+        id: 'wf_r19_6',
+        name: 'R19-6 Flow',
+        steps: [{ id: 's1', name: 'Step 1', prompt: 'run step 1' }],
+      });
+      const initialRun = (await gen1.rpcs.get('workflows.run')!({ workflowId: 'wf_r19_6' })) as { runId: string };
+
+      // 1. Dispose during in-flight workflows.run rejects post-await assertActive()
+      const entered = new Promise<void>((r) => { runnerEntered = r; });
+      runnerGate = new Promise<string>((r) => { releaseRunner = r; });
+      const inFlight = gen1.rpcs.get('workflows.run')!({ workflowId: 'wf_r19_6' });
+      await entered;
+      mod.dispose?.();
+      releaseRunner!('late');
+      runnerGate = null;
+      await expect(inFlight).rejects.toThrow(/disposed/i);
+
+      // 2. Post-dispose: all 6 RPCs + workflows_run tool reject with /disposed/i
+      expect(gen1.rpcs.size).toBe(6);
+      const rpcCalls: Array<[string, unknown]> = [
+        ['workflows.define', { id: 'wf_post', name: 'Post', steps: [{ id: 's1', name: 'S', prompt: 'p' }] }],
+        ['workflows.list', {}],
+        ['workflows.run', { workflowId: 'wf_r19_6' }],
+        ['workflows.runs', {}],
+        ['workflows.runDetail', { runId: initialRun.runId }],
+        ['workflows.cancel', { runId: initialRun.runId }],
+      ];
+      for (const [method, input] of rpcCalls) {
+        await expect(gen1.rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
+      }
+      await expect(gen1.tools.get('workflows_run')!({ workflowId: 'wf_r19_6' })).rejects.toThrow(/disposed/i);
+
+      // 3. Re-setup creates gen-2: gen-2 works, stale gen-1 handlers STILL reject with /disposed/i!
+      const gen2 = mount();
+      const listed = (await gen2.rpcs.get('workflows.list')!({})) as { workflows: Array<{ id: string }> };
+      expect(listed.workflows.some((w) => w.id === 'wf_r19_6')).toBe(true);
+      for (const [method, input] of rpcCalls) {
+        await expect(gen1.rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
+      }
+      await expect(gen1.tools.get('workflows_run')!({ workflowId: 'wf_r19_6' })).rejects.toThrow(/disposed/i);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+});

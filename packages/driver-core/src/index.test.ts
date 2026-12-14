@@ -83,7 +83,7 @@ describe('driver-core routing and anti-ban guards', () => {
     expect(buf.push('2}\r\n')).toEqual(['{"b":2}']);
   });
 
-  test('inferProviderFamily distinguishes custom colon proxies from Ollama bare model tags (B-R8 P1-2)', () => {
+  test('inferProviderFamily distinguishes custom colon proxies from Ollama bare model tags (B--2)', () => {
     // Custom proxy prefixes containing model tokens MUST return undefined (never hijack to vendor CLI)
     expect(inferProviderFamily('claude-proxy:claude-sonnet-4')).toBeUndefined();
     expect(inferProviderFamily('gpt-proxy:gpt-4o')).toBeUndefined();
@@ -100,7 +100,7 @@ describe('driver-core routing and anti-ban guards', () => {
     expect(inferProviderFamily('deepseek-r1:latest')).toBeUndefined();
   });
 
-  test('inferProviderFamily ignores Object.prototype keys in slash and colon prefixes (Area 7 R3 sibling)', () => {
+  test('inferProviderFamily ignores Object.prototype keys in slash and colon prefixes', () => {
     for (const protoModel of [
       'constructor/foo',
       '__proto__/foo',
@@ -127,7 +127,7 @@ describe('driver-core routing and anti-ban guards', () => {
     ).toBe('native');
   });
 
-  test('assertProviderDriverCompatible validates keys, canonicalizes aliases, and rejects vendor mismatches (C-R9 #7)', () => {
+  test('assertProviderDriverCompatible validates keys, canonicalizes aliases, and rejects vendor mismatches', () => {
     // Reject empty, prototype keys, and invalid characters
     for (const bad of ['', '   ', '__proto__', 'prototype', 'constructor', 'bad/provider', 'bad provider', '-leading', 'a:b']) {
       expect(() => assertProviderDriverCompatible(bad, 'native')).toThrow();
@@ -157,7 +157,7 @@ describe('driver-core routing and anti-ban guards', () => {
     }
   });
 
-  test('DriverSession supports optional setReasoningEffort (B-R9 P2-3)', async () => {
+  test('DriverSession supports optional setReasoningEffort (B--3)', async () => {
     let observed: string | undefined;
     const session: DriverSession = {
       driverId: 'native',

@@ -425,7 +425,7 @@ describe('@goodvibes/sandbox', () => {
     expect(m20?.groups[19]).toBe('t');
   });
 
-  test('A-R9 #2 & E-R6 P1-3: blocks /run, /var/{run,log,lib}, /home, /Users in workspace & extraRwBinds and strips RIPGREP_CONFIG_PATH', () => {
+  test('blocks /run, /var/{run,log,lib}, /home, /Users in workspace & extraRwBinds and strips RIPGREP_CONFIG_PATH', () => {
     for (const bad of ['/run', '/var/run', '/var/log', '/var/lib', '/home', '/Users']) {
       expect(() => assertSafeWorkspaceDir(bad)).toThrow();
     }
@@ -492,7 +492,7 @@ describe('@goodvibes/sandbox', () => {
     expect(cleanedEnv['SAFE_KEEP']).toBe('ok');
   });
 
-  test('Area 7 R9 Finding 3 & Finding 7: buildSeatbeltProfile separates extraRoBinds (read-only) from extraRwBinds (read-write) and strips RSYNC_RSH / RSYNC_CONNECT_PROG', () => {
+  test('Finding 3 & Finding 7: buildSeatbeltProfile separates extraRoBinds (read-only) from extraRwBinds (read-write) and strips RSYNC_RSH / RSYNC_CONNECT_PROG', () => {
     const profile = buildSeatbeltProfile('/tmp/work', false, '/Users/tester', '/tmp/gv-sb-r9', {
       extraRoBinds: ['/Users/tester/.cache/ro-only-dir'],
       extraRwBinds: ['/Users/tester/.cache/rw-allowed-dir'],
@@ -516,7 +516,7 @@ describe('@goodvibes/sandbox', () => {
     expect(cleanedRsyncEnv['KEEP_ME']).toBe('yes');
   });
 
-  test('Area 7 R10 Finding 8 & Finding 9: Seatbelt/bwrap extra-bind forbidden-path enforcement & AWS instance-data SSRF aliases', () => {
+  test('Finding 8 & Finding 9: Seatbelt/bwrap extra-bind forbidden-path enforcement & AWS instance-data SSRF aliases', () => {
     // Finding 8: Seatbelt filterExtraBind must enforce forbidden paths on BOTH extraRoBinds and extraRwBinds
     const sbProfile = buildSeatbeltProfile('/tmp/work', false, '/Users/tester', '/tmp/gv-sb-r10', {
       extraRoBinds: [
@@ -625,7 +625,7 @@ describe('@goodvibes/sandbox', () => {
     expect(() => assertSafeServiceBaseUrl('http://instance-data.ec2.internal/', 'test')).toThrow();
   });
 
-  test('Area 7 R11 Burn-Down: bwrap absent dotfiles & dangling symlinks, argv[0] symlink auto-bind, Seatbelt /dev/null & worktrees, and SSRF public IPv6/domains', async () => {
+  test('bwrap absent dotfiles & dangling symlinks, argv[0] symlink auto-bind, Seatbelt /dev/null & worktrees, and SSRF public IPv6/domains', async () => {
     // --- Finding 8 [P2]: isCloudMetadataHost does not falsely block public IPv6 or domains ---
     for (const safeHost of [
       '2001:4860:a9fe::1',
@@ -765,7 +765,7 @@ describe('@goodvibes/sandbox', () => {
     }
   });
 
-  test('Area 7 R12 Burn-Down: Seatbelt sensitive-dir write deny, wrapContainedCommand sensitive cwd refusal, .cargo/credentials isolation, and 19 missing home secrets', async () => {
+  test('Seatbelt sensitive-dir write deny, wrapContainedCommand sensitive cwd refusal, .cargo/credentials isolation, and 19 missing home secrets', async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'gv-r12-sb-'));
     try {
       const fakeHome = join(tmpRoot, 'home');
@@ -947,7 +947,7 @@ describe('@goodvibes/sandbox', () => {
     }
   });
 
-  test('Area 7 R14 P1-3, P1-4, P1-5 & P3-3: bwrap symlinked dotfiles + relocated env covers, strict redirect header allowlist & statuses, and v4-only worktree carve-out & Seatbelt precedence', async () => {
+  test('bwrap symlinked dotfiles + relocated env covers, strict redirect header allowlist & statuses, and v4-only worktree carve-out & Seatbelt precedence', async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'gv-r14-sb-'));
     const envKeysToRestore = [
       'HOME',
@@ -1194,7 +1194,7 @@ describe('@goodvibes/sandbox', () => {
     }
   });
 
-  test('Area 7 R15 P2-1, P2-2, P3-1 & P3-2: bwrap /tmp/<subdir> single-file argv[0] bind, symlinked HOME lexical+real protection, RO system symlink covers, and 204/205/304 error handler', async () => {
+  test('bwrap /tmp/<subdir> single-file argv[0] bind, symlinked HOME lexical+real protection, RO system symlink covers, and 204/205/304 error handler', async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'gv-r15-sb-'));
     const savedHome = process.env['HOME'];
     try {
@@ -1260,7 +1260,7 @@ describe('@goodvibes/sandbox', () => {
     }
   });
 
-  test('Area 7 R16 P1-3 & P2-1: 14 host-persistence subpaths in Seatbelt & bwrap, symlinked ~/.config parent overlay, and workspace-internal extraRoBinds ordering', async () => {
+  test('14 host-persistence subpaths in Seatbelt & bwrap, symlinked ~/.config parent overlay, and workspace-internal extraRoBinds ordering', async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'gv-r16-sb-'));
     const savedHome = process.env['HOME'];
     try {
@@ -1387,7 +1387,7 @@ describe('@goodvibes/sandbox', () => {
     }
   });
 
-  test('Milestone K A7-R17-2: listV4GoodVibesWorktreeRoots rejects v3 ~/.goodvibes and nested v3 paths (lexical & realpath) while allowing v4 ~/.goodvibes/v4 and external homes', () => {
+  test('listV4GoodVibesWorktreeRoots rejects v3 ~/.goodvibes and nested v3 paths (lexical & realpath) while allowing v4 ~/.goodvibes/v4 and external homes', () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-k-a7-v3home-'));
     try {
       const fakeHome = join(root, 'home');

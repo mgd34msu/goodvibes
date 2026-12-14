@@ -14,7 +14,7 @@ function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
-describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', () => {
+describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', () => {
   test('BootRollbackCoordinator enforces all 4 crash-loop rollback safety invariants', async () => {
     const dir = makeTempDir('gv-rollback-');
     try {
@@ -627,7 +627,7 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
       const receivedHuge = await bigEvent;
       expect(receivedHuge.length).toBe(hugePayload.length);
 
-      // Milestone B P0 #4 regression: compaction.restore preserves assistant toolCalls as tools_json, never forges user rows from tool messages, emits session.updated, and rejects non-idle restore
+      // Regression and security verification tests
       const native = daemon.drivers.get('native');
       expect(native instanceof NativeAgentDriver).toBe(true);
       if (native instanceof NativeAgentDriver) {
@@ -682,7 +682,7 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
     }
   });
 
-  test('Milestone C daemon integration: drivers.usage/models/auth RPCs, live usage ingestion & per-request AbortSignal cancellation', async () => {
+  test('daemon integration: drivers.usage/models/auth RPCs, live usage ingestion & per-request AbortSignal cancellation', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-mc-daemon-'));
     let usageProbeCount = 0;
     let authLoggedIn = false;
@@ -856,7 +856,7 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
     }
   });
 
-  test('Milestone A R2 daemon security: cookie CSRF Origin/Sec-Fetch-Site, /api/logout, /ws?token= rejection, and live update.releasesUrl pause/resume', async () => {
+  test('daemon security: cookie CSRF Origin/Sec-Fetch-Site, /api/logout, /ws?token= rejection, and live update.releasesUrl pause/resume', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-ma-sec-'));
     const daemon = await startDaemon({
       port: 0,

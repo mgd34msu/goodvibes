@@ -281,7 +281,7 @@ function createSwHarness(): SwHarness {
   };
 }
 
-describe('apps/web/public/sw.js service worker honesty line & push parity', () => {
+describe('apps/web/public/sw.js service line & push parity', () => {
   test('install precaches shell assets and activate prunes only stale goodvibes-* caches', async () => {
     const sw = createSwHarness();
     await sw.caches.open('goodvibes-v4-shell-v1');

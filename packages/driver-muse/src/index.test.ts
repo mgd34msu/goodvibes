@@ -664,7 +664,7 @@ describe('driver-muse', () => {
     await session.stop();
   });
 
-  test('R8: sync stdin.write throw fails fast in startSession and probeModels falls back cleanly on spawn throw', async () => {
+  test('sync stdin.write throw fails fast in startSession and probeModels falls back cleanly on spawn throw', async () => {
     // 1. Sync stdin.write throw on initialize fails immediately without waiting for 15s timeout
     const t0 = Date.now();
     const brokenDriver = new MuseAgentDriver({
@@ -694,7 +694,7 @@ describe('driver-muse', () => {
     expect(fallbackFromSpawn).toEqual([]);
   });
 
-  test('R12: startSession rejects when Muse disconnects during resumed session/setApprovalMode, while ignoring non-fatal RPC errors', async () => {
+  test('startSession rejects when Muse disconnects during resumed session/setApprovalMode, while ignoring non-fatal RPC errors', async () => {
     const makeDriver = (mode: 'crash' | 'rpc-error') => {
       let killed = 0;
       const driver = new MuseAgentDriver({
@@ -755,7 +755,7 @@ describe('driver-muse', () => {
     await session.stop();
   });
 
-  test('R15 Burn-Down: sessionId scoping, view/gap recovery failure, and bounded item text/map tracking', async () => {
+  test('sessionId scoping, view/gap recovery failure, and bounded item text/map tracking', async () => {
     // 1. Foreign sessionId notifications & server requests are isolated; account-wide usage/changed still delivers; view/gap fails session cleanly
     {
       const rpcReplies = new Map<number | string, Record<string, unknown>>();

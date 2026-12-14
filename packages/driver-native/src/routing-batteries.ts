@@ -10,7 +10,7 @@ import {
 
 /**
  * Native LLM Routing & Model Readiness System One decision batteries lifted from
- * `main@0793f5bee:platform/llm/**`, plus registration of Milestone B's 5 compaction batteries.
+ * Provider routing batteries and context compaction batteries.
  */
 
 export const modelReadinessBattery = defineBattery({

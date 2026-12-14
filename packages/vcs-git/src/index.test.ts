@@ -300,7 +300,7 @@ describe('vcs-git', () => {
     }
   });
 
-  test('round-4 P3 #9: restoreHiddenCheckpoint skips intermediate symlink directories and handles directory replacement without EISDIR', async () => {
+  test('restoreHiddenCheckpoint skips intermediate symlink directories and handles directory replacement without EISDIR', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-r4-'));
     const outside = mkdtempSync(join(tmpdir(), 'gv-git-r4-out-'));
     try {
@@ -349,7 +349,7 @@ describe('vcs-git', () => {
     }
   });
 
-  test('round-6 P3-3: checkpoint create and restore use private temp dirs and leave zero gv-git-idx temp dirs behind', async () => {
+  test('checkpoint create and restore use private temp dirs and leave zero gv-git-idx temp dirs behind', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-r6-'));
     try {
       await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });

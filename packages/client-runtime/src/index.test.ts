@@ -200,7 +200,7 @@ describe('client-runtime state reducer', () => {
     expect(state.thinkingByMessage['a1']).toBeUndefined();
   });
 
-  test('Milestone A R3 #12: applySessionDetail preserves global cursor, gap clears caches, deduplicateDelta handles partial overlap, WS chunking & SSE error/disconnect guards', async () => {
+  test('#12: applySessionDetail preserves global cursor, gap clears caches, deduplicateDelta handles partial overlap, WS chunking & SSE error/disconnect guards', async () => {
     // 1. applySessionDetail MUST NOT advance or regress global state.cursor
     let state = createInitialClientState();
     state = applyShellSnapshot(state, {
@@ -820,7 +820,7 @@ describe('client-runtime state reducer', () => {
     }
   });
 
-  test('A-R9 #3 & G-R6 #4: session.rewound truncates/clears messages & thinking, blocks stale session.detail resurrection, and converges on reconnect replay', async () => {
+  test('session.rewound truncates/clears messages & thinking, blocks stale session.detail resurrection, and converges on reconnect replay', async () => {
     const sess1 = {
       id: 's1',
       projectId: 'p1',
@@ -1070,7 +1070,7 @@ describe('client-runtime state reducer', () => {
     clientB.disconnect();
   });
 
-  test('A-R9 #5: late turn.thinking_delta ignored for settled/deleted sessions and applyShellSnapshot(..., false) prunes deleted-session thinking', () => {
+  test('late turn.thinking_delta ignored for settled/deleted sessions and applyShellSnapshot(..., false) prunes deleted-session thinking', () => {
     const s1 = {
       id: 's1',
       projectId: 'p1',
@@ -1226,7 +1226,7 @@ describe('client-runtime state reducer', () => {
     expect(afterLate.thinkingByMessage['a1']).toBeUndefined();
   });
 
-  test('A-R9 #6: SSE 401 failure, auto WS->SSE 503 fallback, and stale WS error listener guard', async () => {
+  test('SSE 401 failure, auto WS->SSE 503 fallback, and stale WS error listener guard', async () => {
     // 1. Direct SSE 401 transitions to disconnected, records lastError, and clears sseAbort
     let capturedSseSignal: AbortSignal | undefined;
     const sse401Client = new GoodVibesClient({
@@ -1328,7 +1328,7 @@ describe('client-runtime state reducer', () => {
     expect(wsClient.getState().lastError).toBeUndefined();
   });
 
-  test('G-R6 #1: logout() stops transport immediately, wipes all projected state, bounds /api/logout with AbortSignal, and blocks post-logout detail hydration', async () => {
+  test('logout() stops transport immediately, wipes all projected state, bounds /api/logout with AbortSignal, and blocks post-logout detail hydration', async () => {
     type WsListener = (ev: { data?: string }) => void;
     let activeSock!: FakeLogoutWs;
     class FakeLogoutWs {
@@ -1590,7 +1590,7 @@ describe('client-runtime state reducer', () => {
     expect(sseClient.getState()).toEqual(createInitialClientState());
   });
 
-  test('Area 7 Micro #5: superseded connect() rejects prior openReject & pendingRpc promptly while newer connect() resolves', async () => {
+  test('Micro #5: superseded connect() rejects prior openReject & pendingRpc promptly while newer connect() resolves', async () => {
     type WsListener = (ev: { data?: string }) => void;
     const sockets: FakeReconnectSocket[] = [];
     class FakeReconnectSocket {
@@ -1649,7 +1649,7 @@ describe('client-runtime state reducer', () => {
     client.disconnect();
   });
 
-  test('Area 7 Closure R2 #4: stale session.detail after session.deleted does not resurrect session or leak deliveredDeltaLen', async () => {
+  test('Closure R2 #4: stale session.detail after session.deleted does not resurrect session or leak deliveredDeltaLen', async () => {
     const sess = {
       id: 's_del',
       projectId: 'p1',
@@ -1861,7 +1861,7 @@ describe('client-runtime state reducer', () => {
     client.disconnect();
   });
 
-  test('Area 7 R12 Finding 6: stale applySessionDetail preserves live streaming tools and newer non-streaming messages', () => {
+  test('stale applySessionDetail preserves live streaming tools and newer non-streaming messages', () => {
     const sess = {
       id: 's_r12',
       projectId: 'p1',
@@ -2023,7 +2023,7 @@ describe('client-runtime state reducer', () => {
     expect(state.thinkingByMessage['m_done']).toBeUndefined();
   });
 
-  test('Area 7 R14 P3-1: WS message listener guards non-object/throwing frames and call() rejects after disconnect()', async () => {
+  test('WS message listener guards non-object/throwing frames and call() rejects after disconnect()', async () => {
     class LocalFakeSocket {
       static readonly OPEN = 1;
       readyState = 1;

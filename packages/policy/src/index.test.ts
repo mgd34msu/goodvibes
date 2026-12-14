@@ -221,7 +221,7 @@ describe('@goodvibes/policy', () => {
     }
   });
 
-  test('Milestone 17: createJudgmentPolicyEvaluator supplies owning AbortSignal to real createSystemOnePort and withholds credential-bearing payloads', async () => {
+  test('createJudgmentPolicyEvaluator supplies owning AbortSignal to real createSystemOnePort and withholds credential-bearing payloads', async () => {
     // 1. Live loopback System One server proves `signal` is supplied (never hitting `no-owner-signal`)
     let receivedAuth = '';
     const srv = Bun.serve({

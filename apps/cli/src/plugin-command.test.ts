@@ -129,7 +129,7 @@ describe('CLI `goodvibes plugin` & `goodvibes plugin bundles`', () => {
     expect(JSON.parse(listFinal.stdout).bundles.length).toBe(0);
   });
 
-  test('F-R7 P1-2: plugin trust rejects manifest name mismatch across all tiers and requires matching manifest.json for signed-manifest trust', async () => {
+  test('F--2: plugin trust rejects manifest name mismatch across all tiers and requires matching manifest.json for signed-manifest trust', async () => {
     const work = makeTmp('gv-cli-trust-bind-');
     const dataDir = makeTmp('gv-cli-trust-bind-home-');
 
@@ -210,7 +210,7 @@ describe('CLI `goodvibes plugin` & `goodvibes plugin bundles`', () => {
     });
   });
 
-  test('F-R7 P2-1: boolean flags reject --flag=false and never confirm/commit or enable JSON/digests', async () => {
+  test('F--1: boolean flags reject --flag=false and never confirm/commit or enable JSON/digests', async () => {
     const work = makeTmp('gv-cli-bool-');
     const dataDir = makeTmp('gv-cli-bool-home-');
 
@@ -327,7 +327,7 @@ describe('CLI `goodvibes plugin` & `goodvibes plugin bundles`', () => {
     expect(JSON.parse(trustTierForm.stdout)).toMatchObject({ ok: false, code: 'security_refusal' });
   });
 
-  test('F-R7 E-R6 P1-2 sibling: plugin bundles browse resolves public DNS and uses IP-pinned request (no TOCTOU / no redirects)', async () => {
+  test('plugin bundles browse resolves public DNS and uses IP-pinned request (no TOCTOU / no redirects)', async () => {
     const work = makeTmp('gv-cli-browse-pin-');
     const dataDir = makeTmp('gv-cli-browse-pin-home-');
 

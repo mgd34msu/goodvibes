@@ -117,7 +117,7 @@ describe('driver-opencode', () => {
     ]);
   });
 
-  test('R8: honors explicit transport: http without ACP fallback, falls back to ACP when transport is unset, and guards non-string SSE fields', async () => {
+  test('honors explicit transport: http without ACP fallback, falls back to ACP when transport is unset, and guards non-string SSE fields', async () => {
     // 1. Explicit transport: 'http' NEVER silently falls back to ACP even if local opencode spawn fails
     let acpCalledForExplicitHttp = false;
     const explicitHttpDriver = new OpenCodeAgentDriver({
@@ -220,7 +220,7 @@ describe('driver-opencode', () => {
     await sseSession.stop();
   });
 
-  test('R9: probeModels returns [] cleanly when binary spawn throws, while invalid explicit baseUrl still throws', async () => {
+  test('probeModels returns [] cleanly when binary spawn throws, while invalid explicit baseUrl still throws', async () => {
     const missingBinDriver = new OpenCodeAgentDriver({
       binaryPath: '/nonexistent/opencode-r9-missing-bin',
     });
@@ -233,7 +233,7 @@ describe('driver-opencode', () => {
     await expect(invalidBaseDriver.probeModels()).rejects.toThrow(/loopback/i);
   });
 
-  test('R12: suppresses >64 KiB tail backfill duplication on JSON, POST SSE, and reconnected event-bus streams while preserving <64 KiB backfill', async () => {
+  test('suppresses >64 KiB tail backfill duplication on JSON, POST SSE, and reconnected event-bus streams while preserving <64 KiB backfill', async () => {
     const encoder = new TextEncoder();
     const head64k = 'A'.repeat(64 * 1024);
     const tail6k = 'B'.repeat(6 * 1024);
@@ -496,7 +496,7 @@ describe('driver-opencode', () => {
     await divSess.stop();
   });
 
-  test('R14: preserves seenPartText and sawExplicitDelta across /event SSE reconnects without duplicating streamed text', async () => {
+  test('preserves seenPartText and sawExplicitDelta across /event SSE reconnects without duplicating streamed text', async () => {
     const encoder = new TextEncoder();
 
     // 1. Cumulative message.part.updated across /event disconnect + reconnect + JSON backfill
@@ -863,7 +863,7 @@ describe('driver-opencode', () => {
     await session.stop();
   });
 
-  test('Milestone K A4-R18-2: encodeOpenCodeDirectoryHeader percent-encodes non-ASCII and control bytes on x-opencode-directory', async () => {
+  test('encodeOpenCodeDirectoryHeader percent-encodes non-ASCII and control bytes on x-opencode-directory', async () => {
     expect(encodeOpenCodeDirectoryHeader('/tmp/ascii-workspace')).toBe('/tmp/ascii-workspace');
     expect(encodeOpenCodeDirectoryHeader('/tmp/プロジェクト/café')).toBe(encodeURIComponent('/tmp/プロジェクト/café'));
     expect(encodeOpenCodeDirectoryHeader('/tmp/evil\r\nX-Injected: 1')).toBe(encodeURIComponent('/tmp/evil\r\nX-Injected: 1'));

@@ -234,7 +234,7 @@ export class EventSink {
       );
       CREATE INDEX IF NOT EXISTS idx_session_exposure_session ON session_exposure(session_id);
     `);
-    // Safe additive migrations for existing SQLite databases created before Milestone 9
+    // Safe additive schema migrations for existing SQLite databases
     const permCols = new Set(
       this.db.query<{ name: string }, []>('PRAGMA table_info(permission_rules)').all().map((c) => c.name),
     );

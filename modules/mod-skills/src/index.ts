@@ -157,7 +157,7 @@ const BLOCKED_SKILL_ENV_KEYS = new Set([
 ]);
 
 /**
- * Strict allowlist for `skills.readiness` secret/env checks (P1-2 #2 & R36 P2-3):
+ * Strict allowlist for `skills.readiness` secret/env checks:
  * Prevents probing existence of internal encrypted vault keys (`payments.card.*`, `email.account.*`,
  * `calendar.account.*`, `mcp.*`, `GOODVIBES_*`, `OTEL_*`), secret-patterned env/vault keys
  * (`STRIPE_SECRET_KEY`, `DATABASE_URL`, `NPM_TOKEN`, `JWT_SECRET`, `CUSTOM_API_KEY`, etc.),
@@ -676,7 +676,7 @@ export class SkillRegistry {
     this.loadFromDb();
     const skill = this.skills.get(id);
     if (!skill) throw new Error(`Unknown skill: ${id}`);
-    // P1-8 #1: Enforce governance on read so disabled, draft, or rejected skills cannot be bypassed by ID
+    // Enforce governance on read so disabled, draft, or rejected skills cannot be bypassed by ID
     if (!options?.allowUnapproved && (!skill.enabled || skill.reviewState !== 'approved')) {
       throw new Error(
         `Refused reading skill "${id}": skill is ${!skill.enabled ? 'disabled' : `not approved (reviewState="${skill.reviewState}")`}.`,
@@ -695,7 +695,7 @@ export class SkillRegistry {
       throw new Error(`Skill file "${id}" is not a readable regular file within size limit`);
     }
     const content = readFileSync(safePath, 'utf8');
-    // R36 P1-1: Close post-approval disk-file tampering TOCTOU for non-builtin disk-backed skills
+    // Close post-approval disk-file tampering TOCTOU for non-builtin disk-backed skills
     if (skill.sourceTier !== 'builtin' && !options?.allowUnapproved) {
       const expectedBody = this.diskBodies.get(id);
       if (expectedBody === undefined || content !== expectedBody) {
@@ -708,7 +708,7 @@ export class SkillRegistry {
         );
       }
     }
-    // P1-8 #2: Re-check secret literals on live disk read to close post-discovery TOCTOU bypass
+    // Re-check secret literals on live disk read to close post-discovery TOCTOU bypass
     assertNoSecretLiteralsInSkill(content, extra);
     return { skill: this.stripInlineContent(skill), content };
   }

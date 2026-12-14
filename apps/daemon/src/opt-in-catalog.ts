@@ -237,7 +237,7 @@ export function createDefaultOptInCatalog(deps: {
     deps.taintLedger?.recordRead(info.sessionId, 'mcp', info.origin, info.content);
   };
   const factories = [
-    // Milestone 2 — Intelligence, Browser & Automation
+    // Intelligence, Browser & Automation
     () => createMemoryModule(deps.db, {
       judgmentPort: deps.judgmentPort,
       isIdle: deps.isIdle,
@@ -297,7 +297,7 @@ export function createDefaultOptInCatalog(deps: {
       getExtraSecrets: deps.getExtraSecrets,
       secretStore: deps.secretPort,
     }),
-    // Milestone 3 — Personal Ops & Channels
+    // Personal Ops & Channels
     () => createEmailModule(deps.db, effectiveExposure, undefined, {
       secretResolver: vaultSecretResolver,
       secretStore: deps.secretPort,
@@ -399,7 +399,7 @@ export function createDefaultOptInCatalog(deps: {
         getExtraSecrets: deps.getExtraSecrets,
       },
     ),
-    // Milestone 4 — Multi-Environment, Remote, Cluster & Extra Forges/Trackers
+    // Multi-Environment, Remote, Cluster & Extra Forges/Trackers
     () => createTailscaleModule(),
     () => createCloudflareModule(undefined, {
       managerOptions: {
@@ -456,7 +456,7 @@ export function createDefaultOptInCatalog(deps: {
     () => createLinearTrackerModule(new LinearTrackerService(fetch, secretEnv)),
     () => createJiraTrackerModule(new JiraTrackerService(fetch, secretEnv)),
     () => createOnePasswordModule(new OnePasswordService(undefined, secretEnv)),
-    // Milestone 6 — Work Contracts, Power & Observability
+    // Work Contracts, Power & Observability
     () => createContractsModule(deps.db, {
       launchAttempt: deps.launchContractAttempt,
       judgmentPort: deps.judgmentPort,

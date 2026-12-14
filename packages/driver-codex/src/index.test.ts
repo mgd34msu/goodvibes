@@ -329,7 +329,7 @@ describe('driver-codex', () => {
     await session.stop();
   });
 
-  test('R8: sync stdin.write throw fails fast in startSession/sendTurn and probe; probe handles spawn throw, missing pipes, reader cancel; failed turn does not burn maxTurns', async () => {
+  test('sync stdin.write throw fails fast in startSession/sendTurn and probe; probe handles spawn throw, missing pipes, reader cancel; failed turn does not burn maxTurns', async () => {
     // 1. startSession rejects immediately on sync stdin.write throw (never waits for 60s handshake timeout)
     const t0 = Date.now();
     const brokenStartDriver = new CodexAgentDriver({
@@ -448,7 +448,7 @@ describe('driver-codex', () => {
     await session.stop();
   });
 
-  test('R12: setModel rethrows when Codex subprocess disconnects on thread/setModel while still ignoring unsupported RPC errors', async () => {
+  test('setModel rethrows when Codex subprocess disconnects on thread/setModel while still ignoring unsupported RPC errors', async () => {
     const makeDriver = (mode: 'crash' | 'rpc-error') => new CodexAgentDriver({
       spawnImpl: () => {
         let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -496,7 +496,7 @@ describe('driver-codex', () => {
     await errSession.stop();
   });
 
-  test('R15 Burn-Down: threadId scoping ignores foreign notifications and declines foreign approval/user-input requests', async () => {
+  test('threadId scoping ignores foreign notifications and declines foreign approval/user-input requests', async () => {
     const rpcReplies = new Map<number | string, Record<string, unknown>>();
     const deltas: string[] = [];
     const toolCalls: string[] = [];

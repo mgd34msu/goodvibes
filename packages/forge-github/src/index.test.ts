@@ -220,7 +220,7 @@ describe('forge-github', () => {
     await expect(svc.push(gvHome, 'origin', 'main')).rejects.toThrow(/Refused access to GoodVibes product home/i);
   });
 
-  test('round-6 P1-2: uses pinned HTTP egress preserving Host header and rejects public api.github.com DNS rebinding', async () => {
+  test('uses pinned HTTP egress preserving Host header and rejects public api.github.com DNS rebinding', async () => {
     let seenHost = '';
     const srv = Bun.serve({
       hostname: '127.0.0.1',

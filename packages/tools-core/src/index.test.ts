@@ -141,7 +141,7 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(JSON.parse(replies[1]!).result.tools.some((t: { name: string }) => t.name === 'delegate_wait')).toBe(true);
       expect(JSON.parse(replies[2]!).result.content.some((c: { type: string }) => c.type === 'image')).toBe(true);
 
-      // Milestone 17 AX: read line-truncation notice, friendly ENOENT/EISDIR hints, edit hint, shared @file expansion
+      // Regression and security verification tests
       writeFileSync(join(root, 'big.txt'), Array.from({ length: 450 }, (_, i) => `line-${i + 1}`).join('\n'), 'utf8');
       const bigRead = await readTool.execute({ path: 'big.txt' }, { sessionId: 's1', workspaceRoot: root, signal: new AbortController().signal });
       expect(bigRead.ok).toBe(true);
@@ -390,7 +390,7 @@ for await (const chunk of Bun.stdin.stream()) {
     }
   });
 
-  test('round-4 P1 #1: component-walk symlink guard across write, edit, multi_edit, and undo_edit', async () => {
+  test('component-walk symlink guard across write, edit, multi_edit, and undo_edit', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-tools-r4-ws-'));
     const outside = mkdtempSync(join(tmpdir(), 'gv-tools-r4-out-'));
     try {

@@ -439,7 +439,7 @@ describe('driver-acp', () => {
     await host.dispose();
   });
 
-  test('R8: sync stdin.write throw rejects request immediately and resets turn state', async () => {
+  test('sync stdin.write throw rejects request immediately and resets turn state', async () => {
     // 1. Handshake fails fast on sync stdin.write throw
     const t0 = Date.now();
     const brokenInit = new AcpAgentDriver({
@@ -491,7 +491,7 @@ describe('driver-acp', () => {
     await session.stop();
   });
 
-  test('R9: createAcpStdioHost throwing writeLine cleans up pendingClientResponses, timer, and AbortSignal listener immediately', async () => {
+  test('createAcpStdioHost throwing writeLine cleans up pendingClientResponses, timer, and AbortSignal listener immediately', async () => {
     const t0 = Date.now();
     const host = createAcpStdioHost(
       {
@@ -538,7 +538,7 @@ describe('driver-acp', () => {
     await host.dispose();
   });
 
-  test('R11: createAcpStdioHost ignores post-dispose handleLine and cleans up in-flight session/load racing dispose()', async () => {
+  test('createAcpStdioHost ignores post-dispose handleLine and cleans up in-flight session/load racing dispose()', async () => {
     let loadCalls = 0;
     let createCalls = 0;
     let promptCalls = 0;
@@ -589,7 +589,7 @@ describe('driver-acp', () => {
     expect(outLines).toEqual([]);
   });
 
-  test('R12: AcpPermissionWire never writes cancelled on rpcId superseded by a newer live ask', () => {
+  test('AcpPermissionWire never writes cancelled on rpcId superseded by a newer live ask', () => {
     const refused: Array<{ reason: string; rpcId: string | number }> = [];
     const sentFrames: Array<Record<string, unknown>> = [];
     const send = (frame: Record<string, unknown>): void => { sentFrames.push(frame); };
@@ -634,7 +634,7 @@ describe('driver-acp', () => {
     expect(refused.length).toBeGreaterThanOrEqual(2);
   });
 
-  test('R12: startSession rejects and cleans up when ACP subprocess disconnects during model-config, set_model fallback, or thought_level', async () => {
+  test('startSession rejects and cleans up when ACP subprocess disconnects during model-config, set_model fallback, or thought_level', async () => {
     const makeCrashOnMethod = (crashMethod: string, rejectFirstConfig = false) => {
       let killed = 0;
       const driver = new AcpAgentDriver({
@@ -720,7 +720,7 @@ describe('driver-acp', () => {
     await okSession.stop();
   });
 
-  test('R15 Burn-Down: sessionId scoping on updates/permissions and cancelled tool_call_update terminal status', async () => {
+  test('sessionId scoping on updates/permissions and cancelled tool_call_update terminal status', async () => {
     const rpcReplies = new Map<number | string, Record<string, unknown>>();
     const deltas: string[] = [];
     const toolCalls: Array<{ callId: string; status: string }> = [];

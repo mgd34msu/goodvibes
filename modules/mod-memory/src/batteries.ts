@@ -123,7 +123,7 @@ export const knowledgeRelevanceBattery = defineBattery({
   fixtures: [
     {
       name: 'relevant project constraint',
-      state: { query: 'Commit our Milestone H changes on goodvibes-next', candidate: { title: 'Commit trailers', content: 'Never add Co-authored-by trailers in git commits.', scope: 'project' } },
+      state: { query: 'Commit our recent changes on main', candidate: { title: 'Commit trailers', content: 'Never add Co-authored-by trailers in git commits.', scope: 'project' } },
       expect: { relevant: 'yes', task_match: 'yes', scope_match: 'yes' },
     },
     {

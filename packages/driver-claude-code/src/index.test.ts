@@ -281,7 +281,7 @@ describe('driver-claude-code', () => {
     await session.stop();
   });
 
-  test('R8: sync stdin.write throw in sendTurn rejects immediately, clears activeTurn, and detaches abort listener', async () => {
+  test('sync stdin.write throw in sendTurn rejects immediately, clears activeTurn, and detaches abort listener', async () => {
     let writeCalls = 0;
     let interruptWrites = 0;
     const driver = new ClaudeCodeAgentDriver({
@@ -315,7 +315,7 @@ describe('driver-claude-code', () => {
     await session.stop();
   });
 
-  test('R9: ClaudeAuthFlowManager.submitCode rejects without locking state on missing stdin or write throw, and probeClaudeCapabilities handles spawn throw', async () => {
+  test('ClaudeAuthFlowManager.submitCode rejects without locking state on missing stdin or write throw, and probeClaudeCapabilities handles spawn throw', async () => {
     // 1. Missing stdin rejects without setting codeSubmitted or status: 'pending'
     let resolveExit1!: (code: number) => void;
     const missingStdinMgr = new ClaudeAuthFlowManager({
@@ -404,7 +404,7 @@ describe('driver-claude-code', () => {
     expect(emptySnap.usage.windows).toEqual([]);
   });
 
-  test('R10: steer() and setModel() reject on sync stdin.write throw and setModel does not mutate activeModel on failure', async () => {
+  test('steer() and setModel() reject on sync stdin.write throw and setModel does not mutate activeModel on failure', async () => {
     const spawnedCmds: string[][] = [];
     const closeStreams: Array<() => void> = [];
     let throwOnSteer = false;

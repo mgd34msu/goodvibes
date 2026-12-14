@@ -1021,7 +1021,7 @@ describe('Area 1 (apps/cli) R13 Burn-Down', () => {
     expect(CLI_PARAMETERIZED_SLASH_COMMANDS).toBe(PARAMETERIZED_SLASH_COMMANDS);
     const builtins = createBuiltinSlashCommands();
     const builtinNames = new Set(builtins.map((c) => c.name));
-    for (const expected of ['model', 'driver', 'mode', 'effort', 'switch', 'rename', 'rewind', 'steer', 'queue', 'search', 'delegate', 'approve', 'deny', 'rollback', 'settings', 'secret', 'login']) {
+    for (const expected of ['driver', 'mode', 'effort', 'switch', 'rename', 'rewind', 'steer', 'queue', 'search', 'delegate', 'approve', 'deny', 'rollback', 'secret', 'login']) {
       expect(PARAMETERIZED_SLASH_COMMANDS.has(expected)).toBe(true);
       expect(builtinNames.has(expected)).toBe(true);
     }

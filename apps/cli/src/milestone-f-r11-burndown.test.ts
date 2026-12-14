@@ -526,25 +526,25 @@ describe('Area 1 (apps/cli) R11 Burn-Down', () => {
         queueMicrotask(() => { stdin.write('/menu\n'); });
       } else if (stage === 1 && stdoutBuf.includes('Enter number or filter text (blank to cancel): ')) {
         stage = 2;
-        // Filter specifically to the parameterized `/model` slash command (label `/model`, category differs from `Model Workspace`)
-        queueMicrotask(() => { stdin.write('/model\n'); });
-      } else if (stage === 2 && stdoutBuf.includes('Arguments for /model (blank to cancel): ')) {
+        // Filter specifically to the parameterized `/effort` slash command
+        queueMicrotask(() => { stdin.write('/effort\n'); });
+      } else if (stage === 2 && stdoutBuf.includes('Arguments for /effort (blank to cancel): ')) {
         stage = 3;
         // Blank line cancels cleanly without polluting readline's buffer
         queueMicrotask(() => { stdin.write('\n'); });
       } else if (stage === 3 && stdoutBuf.includes('Cancelled.\n') && stdoutBuf.split('gv> ').length >= 3) {
         stage = 4;
-        // Re-open `/menu`, pick `/model`, and provide a real argument linearly
+        // Re-open `/menu`, pick `/effort`, and provide a real argument linearly
         queueMicrotask(() => { stdin.write('/menu\n'); });
       } else if (stage === 4 && stdoutBuf.split('Enter number or filter text (blank to cancel): ').length >= 3) {
         stage = 5;
-        queueMicrotask(() => { stdin.write('/model\n'); });
-      } else if (stage === 5 && stdoutBuf.split('Arguments for /model (blank to cancel): ').length >= 3) {
+        queueMicrotask(() => { stdin.write('/effort\n'); });
+      } else if (stage === 5 && stdoutBuf.split('Arguments for /effort (blank to cancel): ').length >= 3) {
         stage = 6;
-        queueMicrotask(() => { stdin.write('openai/gpt-4.1\n'); });
-      } else if (stage === 6 && stdoutBuf.includes('openai/gpt-4.1') && stdoutBuf.split('gv> ').length >= 4) {
+        queueMicrotask(() => { stdin.write('high\n'); });
+      } else if (stage === 6 && stdoutBuf.includes('high') && stdoutBuf.split('gv> ').length >= 4) {
         stage = 7;
-        // `/quit` must execute cleanly as `/quit` (NOT `/model /quit`!)
+        // `/quit` must execute cleanly as `/quit` (NOT `/effort /quit`!)
         queueMicrotask(() => { stdin.write('/quit\n'); });
       }
     };
@@ -561,9 +561,9 @@ describe('Area 1 (apps/cli) R11 Burn-Down', () => {
 
     expect(code).toBe(0);
     expect(stage).toBe(7);
-    expect(stdoutBuf).toContain('Arguments for /model (blank to cancel): ');
+    expect(stdoutBuf).toContain('Arguments for /effort (blank to cancel): ');
     expect(stdoutBuf).toContain('Cancelled.');
-    expect(stdoutBuf).toContain('openai/gpt-4.1');
+    expect(stdoutBuf).toContain('high');
     expect(stdoutBuf).not.toContain('\x1b[');
     expect(sentPrompts).toEqual([]);
   });

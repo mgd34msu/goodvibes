@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { defineModule, type SessionRecord } from '@goodvibes/contracts';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AgentDriver } from '@goodvibes/driver-core';
-import { startDaemon } from './server.ts';
+import { bindDualStackLoopbackCallbackServer, startDaemon } from './server.ts';
 
 describe('daemon + client-runtime end-to-end WebSocket sync', () => {
   test('streams deltas, shows queued follow-ups live, enforces bearer auth, and toggles opt-in modules', async () => {
@@ -480,6 +480,116 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       expect(conflictBody.ok).toBe(false);
     } finally {
       await daemon.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('bindDualStackLoopbackCallbackServer serves OAuth callback on BOTH 127.0.0.1 and [::1] and flushes HTTP 200 cleanly on graceful stop (zero ECONNRESET / ECONNREFUSED)', async () => {
+    let stopRef: ((graceful: boolean) => void) | undefined;
+    const bound = bindDualStackLoopbackCallbackServer(0, (req) => {
+      const url = new URL(req.url);
+      if (url.pathname !== '/auth/callback') {
+        return new Response('Not found', { status: 404, headers: { connection: 'close' } });
+      }
+      if (url.searchParams.get('finish') === '1') {
+        stopRef?.(true);
+      }
+      return new Response('<h2>Signed in to GoodVibes</h2>', {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8', connection: 'close' },
+      });
+    });
+    stopRef = bound.stop;
+    try {
+      expect(bound.servers.length).toBeGreaterThanOrEqual(1);
+      expect(bound.boundPort).toBeGreaterThan(0);
+
+      // IPv4 callback succeeds cleanly
+      const r4 = await fetch(`http://127.0.0.1:${bound.boundPort}/auth/callback?code=v4`);
+      expect(r4.status).toBe(200);
+      expect(await r4.text()).toContain('Signed in to GoodVibes');
+
+      // IPv6 callback (when ::1 bound) ALSO succeeds AND graceful stop MUST flush HTTP 200 without ECONNRESET!
+      if (bound.servers.length >= 2) {
+        const r6 = await fetch(`http://[::1]:${bound.boundPort}/auth/callback?code=v6&finish=1`);
+        expect(r6.status).toBe(200);
+        expect(await r6.text()).toContain('Signed in to GoodVibes');
+      } else {
+        const r4Finish = await fetch(`http://127.0.0.1:${bound.boundPort}/auth/callback?code=v4&finish=1`);
+        expect(r4Finish.status).toBe(200);
+        expect(await r4Finish.text()).toContain('Signed in to GoodVibes');
+      }
+    } finally {
+      bound.stop(false);
+    }
+  });
+
+  test('model.default and drivers.default persist across daemon restarts and apply automatically to new sessions', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'gv-model-persist-'));
+    let daemon1 = await startDaemon({ dataDir, port: 0, host: '127.0.0.1' });
+    try {
+      const proj = daemon1.engine.upsertProject({ name: 'persist-proj', path: dataDir });
+      // Persist model.default and drivers.default via settings.set
+      const setModelRes = await fetch(`${daemon1.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
+        body: JSON.stringify({ method: 'settings.set', params: { key: 'model.default', value: 'openai-codex/gpt-6.2-sol' } }),
+      });
+      expect(((await setModelRes.json()) as { ok: boolean }).ok).toBe(true);
+      const setDrvRes = await fetch(`${daemon1.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
+        body: JSON.stringify({ method: 'settings.set', params: { key: 'drivers.default', value: 'codex' } }),
+      });
+      expect(((await setDrvRes.json()) as { ok: boolean }).ok).toBe(true);
+
+      // New session without explicit model/driver inherits persisted defaults
+      const s1Res = await fetch(`${daemon1.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
+        body: JSON.stringify({ method: 'session.create', params: { projectId: proj.id, title: 'Inherited' } }),
+      });
+      const s1 = ((await s1Res.json()) as { result: SessionRecord }).result;
+      expect(s1.model).toBe('openai-codex/gpt-6.2-sol');
+      expect(s1.driverId).toBe('codex');
+
+      // Explicit per-session override wins without mutating defaults
+      const s2Res = await fetch(`${daemon1.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
+        body: JSON.stringify({ method: 'session.create', params: { projectId: proj.id, title: 'Override', model: 'anthropic/claude-sonnet-4-6', driverId: 'native' } }),
+      });
+      const s2 = ((await s2Res.json()) as { result: SessionRecord }).result;
+      expect(s2.model).toBe('anthropic/claude-sonnet-4-6');
+      expect(s2.driverId).toBe('native');
+
+      // Full daemon restart against the same SQLite dataDir preserves defaults!
+      await daemon1.stop();
+      daemon1 = await startDaemon({ dataDir, port: 0, host: '127.0.0.1' });
+      const s3Res = await fetch(`${daemon1.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
+        body: JSON.stringify({ method: 'session.create', params: { projectId: proj.id, title: 'After Restart' } }),
+      });
+      const s3 = ((await s3Res.json()) as { result: SessionRecord }).result;
+      expect(s3.model).toBe('openai-codex/gpt-6.2-sol');
+      expect(s3.driverId).toBe('codex');
+
+      // Resetting model.default to null clears the default cleanly
+      await fetch(`${daemon1.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
+        body: JSON.stringify({ method: 'settings.set', params: { key: 'model.default', value: null } }),
+      });
+      const s4Res = await fetch(`${daemon1.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon1.token}` },
+        body: JSON.stringify({ method: 'session.create', params: { projectId: proj.id, title: 'Cleared Default' } }),
+      });
+      const s4 = ((await s4Res.json()) as { result: SessionRecord }).result;
+      expect(s4.model).toBeUndefined();
+    } finally {
+      await daemon1.stop();
       rmSync(dataDir, { recursive: true, force: true });
     }
   });

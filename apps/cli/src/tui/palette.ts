@@ -29,10 +29,14 @@ export function fuzzyScore(query: string, text: string): number {
 export function filterPickerItems(items: readonly PickerItem[], query: string): PickerItem[] {
   const q = query.trim();
   if (!q) return [...items];
+  const qLower = q.toLowerCase();
   return items
     .map((item) => {
-      const hay = `${item.label} ${item.category ?? ''} ${item.detail ?? ''} ${item.id}`;
-      return { item, score: fuzzyScore(q, hay) };
+      const labelScore = fuzzyScore(q, item.label);
+      const idScore = fuzzyScore(q, item.id);
+      const catScore = item.category?.toLowerCase().includes(qLower) ? 55 : 0;
+      const detailScore = item.detail?.toLowerCase().includes(qLower) ? 45 : 0;
+      return { item, score: Math.max(labelScore, idScore, catScore, detailScore) };
     })
     .filter((x) => x.score > 0)
     .sort((a, b) => b.score - a.score)

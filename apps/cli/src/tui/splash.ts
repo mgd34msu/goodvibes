@@ -139,13 +139,13 @@ export function buildSplashLines(
   }
   const hintText = opts.hint !== undefined
     ? sanitizeDisplayText(opts.hint)
-    : 'Ctrl+K commands · Ctrl+R history · Ctrl+F search · Shift+Tab mode · F2 fleet';
+    : 'Ctrl+K commands  /  ? help  /  F2 agents';
   rows.push({ text: metaLine(hintText, columns), style: 'hint' });
   return rows;
 }
 
 /** Paint a single horizontal gradient row from `#00ffff` to `#d000ff` across its non-padding span. */
-function paintGradientRow(line: string): string {
+function paintGradientRow(line: string, bold = true): string {
   const trimmedStart = line.length - line.trimStart().length;
   const content = line.trim();
   if (!content) return line;
@@ -160,7 +160,7 @@ function paintGradientRow(line: string): string {
     } else {
       const factor = totalWidth > 1 ? col / (totalWidth - 1) : 0;
       const rgb = interpolateHexRgb(SPLASH_GRADIENT.start, SPLASH_GRADIENT.end, factor);
-      out += `\x1b[1;38;2;${rgb.r};${rgb.g};${rgb.b}m${ch}`;
+      out += `\x1b[${bold ? '1;' : ''}38;2;${rgb.r};${rgb.g};${rgb.b}m${ch}`;
     }
     col += Math.max(1, cw);
   }
@@ -179,13 +179,14 @@ export function renderSplashAnsi(
   const noColor = Boolean(opts.noColor || env['NO_COLOR'] || env['TERM'] === 'dumb');
   const specs = buildSplashLines(Math.max(20, columns), opts, env);
   const isLight = Boolean(opts.isLightTheme);
-  const metaCode = isLight ? '\x1b[38;5;238m' : '\x1b[38;5;250m';
-  const hintCode = isLight ? '\x1b[38;5;242m' : '\x1b[38;5;244m';
+  const metaCode = isLight ? '\x1b[38;5;238m' : '';
+  const hintCode = isLight ? '\x1b[38;5;242m' : '\x1b[38;2;161;159;172m';
   return specs.map((spec) => {
     if (spec.style === 'blank') return '';
     if (noColor) return spec.text;
-    if (spec.style === 'gradient') return paintGradientRow(spec.text);
+    if (spec.style === 'gradient') return paintGradientRow(spec.text, true);
     if (spec.style === 'hint') return `${hintCode}${spec.text}\x1b[0m`;
-    return `${metaCode}${spec.text}\x1b[0m`;
+    if (isLight) return `${metaCode}${spec.text}\x1b[0m`;
+    return paintGradientRow(spec.text, false);
   });
 }

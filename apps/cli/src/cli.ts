@@ -36,10 +36,13 @@ import {
   CORE_SLASH_COMMANDS,
   createBuiltinSlashCommands,
   defineCommand,
+  executeWriteQuit,
   PARAMETERIZED_SLASH_COMMANDS,
   redactCommandLineForHistory,
   type SlashCommandContext,
   type SlashCommandDef,
+  type WorkspaceModalKind,
+  type WorkspaceModalOptions,
 } from './commands.ts';
 import { generateServiceConfig, handleExtendedSubcommand, handleServiceSubcommand } from './subcommands.ts';
 import {
@@ -3066,6 +3069,20 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         return;
       }
 
+      if (trimmed === ':wq') {
+        await executeWriteQuit(hooks.buildContext());
+        return;
+      }
+      if (trimmed === ':q') {
+        const quitCmd = slashMap.get('quit');
+        if (quitCmd) {
+          await quitCmd.run([], hooks.buildContext());
+        } else {
+          hooks.buildContext().exit();
+        }
+        return;
+      }
+
       if (trimmed.startsWith('/')) {
         const [cmdName, ...rest] = trimmed.slice(1).split(/\s+/);
         const cmd = cmdName ? slashMap.get(cmdName.toLowerCase()) : undefined;
@@ -3538,7 +3555,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const liveHistory: string[] = [...persistedHistory];
 
       const openInlineWorkspaceSummary = async (
-        kind: 'context' | 'compaction' | 'changes' | 'bookmarks' | 'mcp' | 'model' | 'setup',
+        kind: WorkspaceModalKind,
+        opts?: WorkspaceModalOptions,
       ): Promise<void> => {
         if (kind === 'context') {
           const msgs = activeClient.getState().messagesBySession[activeSessionId] ?? [];
@@ -3551,8 +3569,13 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             ? 'Compaction History: no snapshots recorded yet.\n'
             : `Compaction History (${snaps.length}):\n${snaps.map((s) => `  - ${sanitizeDisplayText(s.snapshotId)} [${sanitizeDisplayText(s.trigger)}] ${s.messagesBefore}→${s.messagesAfter} msgs`).join('\n')}\n`);
         } else if (kind === 'changes') {
-          const diffCmd = slashMap.get('diff');
-          if (diffCmd) await diffCmd.run([], buildCmdContext());
+          const st = await activeClient.call<{ branch: string; totalAdditions: number; totalDeletions: number; files: Array<{ path: string; additions: number; deletions: number }> }>('git.status', { cwd }).catch(() => null);
+          if (!st) {
+            writeInline('Git status unavailable.\n');
+          } else {
+            writeInline(`Branch: ${sanitizeDisplayText(st.branch)} (+${st.totalAdditions} / -${st.totalDeletions})\n`);
+            for (const f of st.files) writeInline(`  ${sanitizeDisplayText(f.path)} (+${f.additions}/-${f.deletions})\n`);
+          }
         } else if (kind === 'bookmarks') {
           const store = new BookmarkStore(join(dataDir, 'bookmarks.json'), join(dataDir, 'saved-blocks'));
           const items = store.list();
@@ -3567,15 +3590,28 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             : `MCP Workspace (${list.length}):\n${list.map((s) => `  - ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport ?? 'stdio')}) · ${s.toolCount ?? 0} tools`).join('\n')}\n`);
         } else if (kind === 'model') {
           await runWithModalPaused(async () => {
-            const provRes = await activeClient.call<{ providers: Array<{ id: string; displayName?: string; configured: boolean; defaultModels: readonly string[] }> }>('providers.list', {}).catch(() => ({ providers: [] }));
-            const modelItems: PickerItem[] = provRes.providers.flatMap((p) =>
-              p.defaultModels.map((m) => ({
-                id: m,
-                label: m,
-                category: p.configured ? `${p.id} ✓` : p.id,
-                ...(p.displayName ? { detail: p.displayName } : {}),
-              })),
-            );
+            const catRes = await activeClient.call<{
+              models: Array<{ id: string; provider: string; displayName?: string; available: boolean }>;
+            }>('models.catalog', {}).catch(() => null);
+            let modelItems: PickerItem[] = [];
+            if (catRes && Array.isArray(catRes.models) && catRes.models.length > 0) {
+              modelItems = catRes.models.map((m) => ({
+                id: m.id,
+                label: m.id,
+                category: m.available ? `${m.provider} ✓` : m.provider,
+                ...(m.displayName && m.displayName !== m.id ? { detail: m.displayName } : {}),
+              }));
+            } else {
+              const provRes = await activeClient.call<{ providers: Array<{ id: string; displayName?: string; configured: boolean; defaultModels: readonly string[] }> }>('providers.list', {}).catch(() => ({ providers: [] }));
+              modelItems = provRes.providers.flatMap((p) =>
+                p.defaultModels.map((m) => ({
+                  id: m,
+                  label: m,
+                  category: p.configured ? `${p.id} ✓` : p.id,
+                  ...(p.displayName ? { detail: p.displayName } : {}),
+                })),
+              );
+            }
             const picked = await invokePicker({
               title: 'Model Workspace',
               items: modelItems,
@@ -3586,12 +3622,49 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             });
             if (picked) {
               await activeClient.call('session.update', { sessionId: activeSessionId, model: picked.id });
+              await activeClient.call('settings.set', { key: 'model.default', value: picked.id }).catch(() => {});
               printStatus();
               writeInline(`Session model set to "${sanitizeDisplayText(picked.id)}".\n`);
             }
           });
+        } else if (kind === 'settings') {
+          writeInline('Settings: use /settings get <key> or /settings set <key> <value>, or run without --inline for the interactive Settings modal.\n');
+        } else if (kind === 'autonomy') {
+          const res = await activeClient.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', {}).catch(() => null);
+          writeInline(res ? `Autonomy: ${res.spec.label} (${res.level}) — ${res.spec.description}\n` : 'Autonomy: use /autonomy <off|low|medium|high|max|yolo>.\n');
+        } else if (kind === 'theme') {
+          const lines = getAllTuiThemes(dataDir).map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
+          writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
+        } else if (kind === 'sessions') {
+          const sessions = activeClient.getState().sessions;
+          writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.slice(0, 20).map((s) => `  ${s.id === activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}`).join('\n')}\n`);
+        } else if (kind === 'modules') {
+          const res = await activeClient.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {}).catch(() => ({ modules: [] }));
+          writeInline(`Modules:\n${res.modules.map((m) => `  [${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id)} — ${sanitizeDisplayText(m.name)}`).join('\n')}\n`);
+        } else if (kind === 'help') {
+          const helpCmd = slashMap.get('help');
+          if (helpCmd) await helpCmd.run(['all'], buildCmdContext());
         } else if (kind === 'setup') {
           writeInline('Onboarding & Setup: use /model, /driver, /autonomy, /theme, or /settings (or run without --inline for the full-screen wizard).\n');
+        } else {
+          const cmdName =
+            kind === 'checkpoints'
+              ? 'checkpoint'
+              : kind === 'permissions' && opts?.initialTab === 'exposure'
+                ? 'exposure'
+                : kind;
+          const cmd = slashMap.get(cmdName);
+          if (cmd) {
+            const fallbackArgs =
+              kind === 'checkpoints'
+                ? ['list']
+                : kind === 'permissions' && opts?.initialTab === 'never-run'
+                  ? ['never-run', 'list']
+                  : opts?.initialQuery
+                    ? [opts.initialQuery]
+                    : [];
+            await cmd.run(fallbackArgs, { ...buildCmdContext(), openWorkspaceModal: undefined });
+          }
         }
       };
 
@@ -3790,6 +3863,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             });
             if (dPicked) {
               await activeClient.call('session.update', { sessionId: activeSessionId, driverId: dPicked.id as DriverId });
+              await activeClient.call('settings.set', { key: 'drivers.default', value: dPicked.id }).catch(() => {});
               printStatus();
               writeInline(`Session driver set to "${dPicked.id}".\n`);
             }

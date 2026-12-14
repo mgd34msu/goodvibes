@@ -12,7 +12,13 @@ import {
   type TerminalCapabilities,
 } from './cell-grid.ts';
 import { ComposerBuffer } from './composer.ts';
+import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
+import {
+  buildComposerPopupLayer,
+  type KitRow,
+  type SurfaceHitTarget,
+} from './surface-kit.ts';
 import {
   createTerminalLifecycle,
   TERM_ALT_ENTER,
@@ -30,7 +36,14 @@ import {
   type TerminalLifecycleController,
 } from './selection-clipboard.ts';
 import { renderSplashAnsi, type SplashOptions } from './splash.ts';
-import { ansiBold, ansiWrap, type TuiThemePalette } from './themes.ts';
+import {
+  getThemeTokens,
+  hexToBgSgr,
+  hexToFgSgr,
+  paintGradientText,
+  type TuiThemePalette,
+  type TuiThemeTokens,
+} from './themes.ts';
 import { fitDisplayWidth, getDisplayWidth, stripAnsi, truncateDisplay, wrapAnsiLineDetailed } from './width.ts';
 
 export const SYNC_OUTPUT_START = '\x1b[?2026h';
@@ -574,11 +587,45 @@ export interface CompositorHeaderState {
   readonly permissionMode: PermissionMode;
   readonly autonomyLevel?: AutonomyLevel | undefined;
   readonly gitBranch?: string | undefined;
+  readonly gitDirty?: boolean | undefined;
   readonly activeFleetCount: number;
   readonly pendingApprovals: number;
   readonly queuedCount: number;
   readonly turnRunning: boolean;
   readonly statusMessage?: string | undefined;
+  readonly sessionTitle?: string | undefined;
+  readonly version?: string | undefined;
+  readonly where?: string | undefined;
+  readonly contextPercent?: number | undefined;
+  readonly fallbackActive?: boolean | undefined;
+  readonly throbberText?: string | undefined;
+  readonly throbberElapsedMs?: number | undefined;
+  readonly failoverNote?: string | undefined;
+}
+
+export interface FooterHitTarget {
+  readonly id: 'autonomy' | 'changes' | 'context' | 'model' | 'palette' | 'fleet';
+  readonly row: number;
+  readonly startCol: number;
+  readonly endCol: number;
+}
+
+export interface ModalScreenHitTarget {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface SlashCompletionItem {
+  readonly command: string;
+  readonly summary: string;
+}
+
+export interface SlashCompletionOverlayState {
+  readonly items: readonly SlashCompletionItem[];
+  readonly selectedIndex: number;
 }
 
 export interface CompositorModalState {
@@ -611,6 +658,7 @@ export interface CompositorRenderState {
   readonly fleetNodes: readonly FleetNodeRecord[];
   readonly modal?: CompositorModalState | null | undefined;
   readonly search?: CompositorSearchState | undefined;
+  readonly slashCompletions?: SlashCompletionOverlayState | undefined;
   readonly theme: TuiThemePalette;
   readonly noColor?: boolean | undefined;
   readonly isLightTheme?: boolean | undefined;
@@ -644,6 +692,8 @@ export interface ScreenFrame {
   readonly scrollOffset: number;
   readonly maxScrollOffset: number;
   readonly searchMatchCount: number;
+  readonly footerTargets?: readonly FooterHitTarget[] | undefined;
+  readonly modalHitTargets?: readonly ModalScreenHitTarget[] | undefined;
 }
 
 /** Highlight case-insensitive search hits on a plain or ANSI-stripped transcript row. */
@@ -681,9 +731,100 @@ function sanitizeInputPreview(text: string): string {
   return stripAllAnsi(text).replace(/[\r\n\t]+/g, ' ');
 }
 
+const AUTONOMY_ORDER: readonly AutonomyLevel[] = ['off', 'low', 'medium', 'high', 'max', 'yolo'];
+
+function autonomyBarColor(level: AutonomyLevel | undefined, tokens: TuiThemeTokens, spinnerTick: number): string {
+  switch (level) {
+    case 'off': return tokens.info;
+    case 'low': return tokens.primary;
+    case 'medium': return tokens.accent;
+    case 'high': return tokens.warning;
+    case 'max': return '#f5a97a';
+    case 'yolo': return spinnerTick % 2 === 0 ? tokens.error : '#ff4fd8';
+    default: return tokens.primary;
+  }
+}
+
+function renderKeycapPill(label: string, tokens: TuiThemeTokens, colorOn: boolean): string {
+  if (!colorOn) return `[${label}]`;
+  return `${hexToBgSgr(tokens.backgroundElement)}${hexToFgSgr(tokens.text)} ${label} \x1b[0m`;
+}
+
 /**
- * Pure frame builder: computes the exact full-screen row array, viewport scroll clamping,
- * search highlights, centered vaporwave splash, pinned header/footer, and modal overlay.
+ * Render a user prompt message as a sleek borderless tinted card matching `main-tui-cockpit.png`:
+ * col 2 `┃` in theme `secondary` (`╻`/`╹` on cap rows), cols `3..cols-3` filled with
+ * `backgroundElement` (`▄`/`▀` half-row caps), clean indented text starting at col 5.
+ */
+export function renderUserMessageCard(
+  text: string,
+  colsRaw: number,
+  theme: TuiThemePalette,
+  noColor = false,
+): string[] {
+  const cols = Math.max(40, colsRaw);
+  const colorOn = !noColor && Boolean(theme.accent);
+  const tokens = getThemeTokens(theme);
+  const fillWidth = Math.max(10, cols - 5);
+  const innerWidth = Math.max(6, fillWidth - 4);
+  const cleanLines = stripAllAnsi(text).replace(/\r\n?/g, '\n').split('\n');
+  const wrapped: string[] = [];
+  for (const raw of cleanLines) {
+    const segs = wrapAnsiLineDetailed(raw, innerWidth);
+    if (segs.length === 0) wrapped.push('');
+    else for (const s of segs) wrapped.push(s.text);
+  }
+  if (wrapped.length === 0) wrapped.push('');
+
+  if (!colorOn) {
+    return [
+      '',
+      ...wrapped.map((line) => `  ┃  ${line}`),
+      '',
+    ];
+  }
+
+  const barFg = hexToFgSgr(tokens.secondary);
+  const capFillFg = hexToFgSgr(tokens.backgroundElement);
+  const fillBg = hexToBgSgr(tokens.backgroundElement);
+  const textFg = hexToFgSgr(tokens.text);
+  const rows: string[] = [];
+  rows.push(`  ${barFg}╻\x1b[0m${capFillFg}${'▄'.repeat(fillWidth)}\x1b[0m`);
+  for (const line of wrapped) {
+    const fitted = fitDisplayWidth(line, innerWidth);
+    rows.push(`  ${barFg}┃\x1b[0m${fillBg}${textFg}  ${fitted}  \x1b[0m`);
+  }
+  rows.push(`  ${barFg}╹\x1b[0m${capFillFg}${'▀'.repeat(fillWidth)}\x1b[0m`);
+  rows.push('');
+  return rows;
+}
+
+/** Render a thinking / reasoning line matching `main:thinking.ts` (`▌` reasoning marker + italic faint text). */
+export function renderThinkingLine(text: string, theme: TuiThemePalette, noColor = false): string {
+  const safe = stripAllAnsi(text);
+  if (noColor || !theme.accent) return `  ▌ ${safe}`;
+  const t = getThemeTokens(theme);
+  return `  ${hexToFgSgr(t.reasoning)}▌\x1b[0m ${hexToFgSgr(t.textFaint, { italic: true })}${safe}\x1b[0m`;
+}
+
+/** Render a clean turn-failure block matching `main:turn-failure-row.ts`. */
+export function renderTurnFailureLines(message: string, theme: TuiThemePalette, noColor = false): string[] {
+  const safe = sanitizeDisplayText(message);
+  if (noColor || !theme.accent) {
+    return ['', `  ✕ ${safe}`, '    /retry try again  ·  /model switch model', ''];
+  }
+  const t = getThemeTokens(theme);
+  return [
+    '',
+    `  ${hexToFgSgr(t.error, { bold: true })}✕ ${safe}\x1b[0m`,
+    `    ${renderKeycapPill('/retry', t, true)} ${hexToFgSgr(t.textFaint)}try again\x1b[0m   ${renderKeycapPill('/model', t, true)} ${hexToFgSgr(t.textFaint)}switch model\x1b[0m`,
+    '',
+  ];
+}
+
+/**
+ * Pure frame builder: computes the exact full-screen row array, bottom-aligned viewport,
+ * search highlights, centered vaporwave splash, 1-row gradient header, borderless tinted
+ * surface composer, keycap status bar with Autonomy Slider, and dimmed borderless modals.
  */
 export function buildScreenFrame(
   colsRaw: number,
@@ -697,86 +838,122 @@ export function buildScreenFrame(
   const theme = state.theme;
   const noColor = Boolean(state.noColor || !theme.accent);
   const colorOn = !noColor;
+  const tokens = getThemeTokens(theme);
 
-  const AUTONOMY_ORDER: readonly AutonomyLevel[] = ['off', 'low', 'medium', 'high', 'max', 'yolo'];
-  const renderAutonomyDial = (lvl: AutonomyLevel | undefined): string => {
-    if (!lvl) return `mode:${ansiWrap(theme.warning, state.header.permissionMode)}`;
-    const idx = AUTONOMY_ORDER.indexOf(lvl);
-    const bar = AUTONOMY_ORDER.map((_, i) => (i <= idx ? '━' : '┄')).join('');
-    const label = lvl === 'yolo' ? 'YOLO!' : lvl === 'off' ? 'off(plan)' : lvl;
-    const styledLabel = lvl === 'yolo'
-      ? ansiWrap(theme.danger, ansiBold(label, colorOn))
-      : ansiWrap(theme.warning, label);
-    return `autonomy:[${ansiWrap(lvl === 'yolo' ? theme.danger : theme.accent, bar)}] ${styledLabel}`;
-  };
+  const fg = (hex: string, opts?: { readonly bold?: boolean | undefined; readonly dim?: boolean | undefined }): string =>
+    colorOn ? hexToFgSgr(hex, opts) : '';
+  const bg = (hex: string): string => (colorOn ? hexToBgSgr(hex) : '');
+  const rst = colorOn ? '\x1b[0m' : '';
 
-  // 1. Build Pinned Header (2 rows)
-  const spinGlyph = state.header.turnRunning
-    ? ansiWrap(theme.accent, `${SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]} `)
-    : ansiWrap(theme.accent, '◆ ');
-  const safeDriver = sanitizeDisplayText(state.header.driverId);
-  const safeModel = state.header.model ? sanitizeDisplayText(state.header.model) : '';
-  const safeBranch = state.header.gitBranch ? sanitizeDisplayText(state.header.gitBranch) : '';
-  const headerParts = [
-    `${spinGlyph}${ansiBold('GoodVibes v4', colorOn)}`,
-    ansiBold(`${safeDriver}${safeModel ? `:${safeModel}` : ''}`, colorOn),
-    renderAutonomyDial(state.header.autonomyLevel),
-    ...(safeBranch ? [`git:${ansiWrap(theme.success, safeBranch)}`] : []),
-    ...(state.header.activeFleetCount > 0 ? [`fleet:${ansiWrap(theme.accent, String(state.header.activeFleetCount))}`] : []),
-    ...(state.header.pendingApprovals > 0 ? [`approvals:${ansiWrap(theme.danger, String(state.header.pendingApprovals))}`] : []),
-    ...(state.header.queuedCount > 0 ? [`queued:${ansiWrap(theme.accent, String(state.header.queuedCount))}`] : []),
-  ];
-  const headerRow1 = fitDisplayWidth(` ${headerParts.join(ansiWrap(theme.border, ' │ '))}`, cols);
-  const headerRule = ansiWrap(theme.border, '─'.repeat(cols));
-  const headerRows = [headerRow1, headerRule];
+  // 1. Build 1-Row Gradient Header + 1 Blank Gap Row (NO horizontal rule — matches main-tui-cockpit.png)
+  const brandWord = paintGradientText('GoodVibes', tokens.brand, tokens.brandEnd, { bold: true, noColor });
+  const versionStr = sanitizeDisplayText(state.header.version ?? state.splash.version ?? '4.0.0-alpha.1');
+  const safeTitle = state.header.sessionTitle ? sanitizeDisplayText(state.header.sessionTitle) : '';
+  const whereText = state.header.failoverNote
+    ? sanitizeDisplayText(state.header.failoverNote)
+    : sanitizeDisplayText(state.header.where ?? 'this computer');
+  const isDaemonConnected = !state.header.failoverNote && whereText.toLowerCase().includes('daemon');
+  const rightStr = state.header.failoverNote
+    ? `${fg(tokens.warning, { bold: true })}▲ ${whereText}${rst}`
+    : isDaemonConnected
+      ? `${fg(tokens.success)}●${rst} ${fg(tokens.textFaint)}${whereText}${rst}`
+      : `${fg(tokens.textFaint)}${whereText}${rst}`;
+  const rightWidth = getDisplayWidth(stripAnsi(rightStr));
 
-  // 2. Build Pinned Footer (approval bar + queued tray + fleet drawer + search bar + composer box + hints)
+  const leftBase = ` ${brandWord} ${fg(tokens.textFaint)}${versionStr}${rst}`;
+  const leftBaseWidth = 1 + 'GoodVibes'.length + 1 + getDisplayWidth(versionStr);
+  const availableTitleWidth = cols - leftBaseWidth - rightWidth - 6;
+  const titlePart = safeTitle && availableTitleWidth >= 8
+    ? `  ${fg(tokens.textMuted)}${truncateDisplay(safeTitle, availableTitleWidth)}${rst}`
+    : '';
+  const leftFull = `${leftBase}${titlePart}`;
+  const leftFullWidth = getDisplayWidth(stripAnsi(leftFull));
+  const headerGap = cols - leftFullWidth - rightWidth - 2;
+  const headerRow1 = headerGap >= 2
+    ? fitDisplayWidth(`${leftFull}${' '.repeat(headerGap)}${rightStr}  `, cols)
+    : fitDisplayWidth(leftFull, cols);
+  const headerRows = [headerRow1, ' '.repeat(cols)];
+
+  // 2. Build Pre-Composer Bars (fleet drawer, approval bar, queued tray, slash autocomplete)
   const searchBarHeight = state.search?.active ? 1 : 0;
-  const reservedNonFleetFooterPre = (state.pendingApproval ? 2 : 0) + (state.queued.length > 0 ? 1 : 0);
+  const useComposerPadRows = height > 15;
+  const composerChromeRows = 2 + (useComposerPadRows ? 2 : 0); // top cap + bottom cap + optional top/bottom pad
+  const reservedNonFleetFooterPre = (state.pendingApproval ? 3 : 0) + (state.queued.length > 0 ? 1 : 0);
   const footerPreRows: string[] = [];
 
   if (state.fleetPaneOpen) {
-    // Guarantee room for header (2) + min viewport (1) + non-fleet footerPre + search + min composer (3) + hint (1)
-    const fleetBudget = height - headerRows.length - 1 - reservedNonFleetFooterPre - searchBarHeight - 3 - 1;
+    const fleetBudget = height - headerRows.length - 1 - reservedNonFleetFooterPre - searchBarHeight - (composerChromeRows + 1) - 1;
+    const fillW = Math.max(10, cols - 5);
+    const innerW = Math.max(6, fillW - 4);
     if (fleetBudget >= 3) {
-      const title = '─ Agent / Autonomy & Fleet Cockpit ';
-      footerPreRows.push(ansiWrap(theme.accent, `┌${title}${'─'.repeat(Math.max(2, cols - title.length - 2))}┐`));
+      const barFg = fg(tokens.primary);
+      const panelBg = bg(tokens.backgroundPanel);
+      const capFg = fg(tokens.backgroundPanel);
+      if (colorOn) footerPreRows.push(fitDisplayWidth(`  ${barFg}╻${rst}${capFg}${'▄'.repeat(fillW)}${rst}`, cols));
+      const runCount = state.fleetNodes.filter((n) => n.status === 'running').length;
+      const hdrLeft = `${fg(tokens.primary, { bold: true })}✦ Active Agents & Fleet${rst}  ${fg(tokens.textFaint)}${runCount} running · ${state.fleetNodes.length} total${rst}`;
+      const hdrRight = `${renderKeycapPill('F2', tokens, colorOn)} ${fg(tokens.textFaint)}close${rst}`;
+      const hdrGap = innerW - getDisplayWidth(stripAnsi(hdrLeft)) - getDisplayWidth(stripAnsi(hdrRight));
+      const hdr = hdrGap >= 2 ? `${hdrLeft}${' '.repeat(hdrGap)}${hdrRight}` : fitDisplayWidth(hdrLeft, innerW);
+      footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${fitDisplayWidth(hdr, innerW)}  ${rst}` : `  ┃  Active Agents & Fleet`, cols));
       if (state.fleetNodes.length === 0) {
-        footerPreRows.push(fitDisplayWidth(`${ansiWrap(theme.accent, '│')} ${ansiWrap(theme.muted, 'No active subagents or external harnesses running.')}`, cols));
+        const emptyRow = fitDisplayWidth(`${fg(tokens.textFaint)}No active subagents or external harnesses running. Spawn agents via /agents or subagent tools.${rst}`, innerW);
+        footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${emptyRow}  ${rst}` : `  ┃  No active subagents or external harnesses running.`, cols));
       } else {
-        const maxFleetRows = Math.min(4, fleetBudget - 2);
+        const maxFleetRows = Math.min(4, Math.max(1, fleetBudget - 3));
         for (const n of state.fleetNodes.slice(0, maxFleetRows)) {
-          const dot = n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○');
-          const line = `${ansiWrap(theme.accent, '│')} ${dot} ${singleLine(n.label)} [${singleLine(n.status)}] (${singleLine(n.driverId ?? n.kind)})`;
-          footerPreRows.push(fitDisplayWidth(line, cols));
+          const dot = n.status === 'running'
+            ? `${fg(tokens.success)}●${rst}`
+            : n.status === 'error'
+              ? `${fg(tokens.error)}✕${rst}`
+              : `${fg(tokens.textFaint)}○${rst}`;
+          const content = fitDisplayWidth(
+            `${dot} ${fg(tokens.text, { bold: n.status === 'running' })}${singleLine(n.label)}${rst}  ${fg(tokens.brand)}${singleLine(n.driverId ?? n.kind)}${rst}  ${fg(tokens.textFaint)}${singleLine(n.status)}${rst}`,
+            innerW,
+          );
+          footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${content}  ${rst}` : `  ┃  ${singleLine(n.label)} [${singleLine(n.status)}]`, cols));
         }
       }
-      footerPreRows.push(ansiWrap(theme.accent, `└${'─'.repeat(Math.max(2, cols - 2))}┘`));
+      if (colorOn) footerPreRows.push(fitDisplayWidth(`  ${barFg}╹${rst}${capFg}${'▀'.repeat(fillW)}${rst}`, cols));
     } else if (fleetBudget >= 1) {
       footerPreRows.push(
         fitDisplayWidth(
-          ` ${ansiWrap(theme.accent, `▸ Fleet (${state.fleetNodes.length}):`)} ${ansiWrap(theme.muted, 'expand terminal height to view details')}`,
+          `   ${fg(tokens.primary)}▸ Fleet (${state.fleetNodes.length})${rst} ${fg(tokens.textFaint)}expand terminal height to view details${rst}`,
           cols,
         ),
       );
     }
   }
 
+  let approvalActionRowOffset: number | null = null;
   if (state.pendingApproval) {
     const a = state.pendingApproval;
-    const summary = truncateDisplay(singleLine(redactLocalText(a.summary)), Math.max(16, cols - 32));
-    footerPreRows.push(
-      fitDisplayWidth(
-        ` ${ansiWrap(theme.warning, '▲ Approval:')} ${ansiBold(singleLine(a.toolName), colorOn)} (${singleLine(a.riskClass)}) — ${summary}`,
-        cols,
-      ),
+    const fillW = Math.max(10, cols - 5);
+    const innerW = Math.max(6, fillW - 4);
+    const summary = truncateDisplay(singleLine(redactLocalText(a.summary)), Math.max(16, innerW - 30));
+    const isHighRisk = a.riskClass === 'admin' || a.riskClass === 'exec';
+    const barHex = isHighRisk ? tokens.error : tokens.warning;
+    const barFg = fg(barHex);
+    const elemBg = bg(tokens.backgroundElement);
+    const riskFg = fg(isHighRisk ? tokens.error : tokens.warning, { bold: true });
+    const row1Inner = fitDisplayWidth(
+      `${riskFg}▲ Approval:${rst} ${fg(tokens.text, { bold: true })}${singleLine(a.toolName)}${rst} ${riskFg}[${singleLine(a.riskClass)}]${rst} ${fg(tokens.textMuted)}— ${summary}${rst}`,
+      innerW,
     );
-    footerPreRows.push(
-      fitDisplayWidth(
-        `   [${ansiWrap(theme.success, 'y')}] once  [${ansiWrap(theme.accent, 'a')}] session  [${ansiWrap(theme.accent, 'w')}] workspace  [${ansiWrap(theme.danger, 'n')}] deny`,
-        cols,
-      ),
+    const row2Inner = fitDisplayWidth(
+      `${renderKeycapPill('y', tokens, colorOn)} ${fg(tokens.success)}once${rst}  ${renderKeycapPill('a', tokens, colorOn)} ${fg(tokens.primary)}session${rst}  ${renderKeycapPill('w', tokens, colorOn)} ${fg(tokens.primary)}workspace${rst}  ${renderKeycapPill('n', tokens, colorOn)} ${fg(tokens.error)}deny${rst}`,
+      innerW,
     );
+    if (colorOn) {
+      footerPreRows.push(fitDisplayWidth(`  ${barFg}╻${'▄'.repeat(fillW)}${rst}`, cols));
+      footerPreRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${row1Inner}  ${rst}`, cols));
+      approvalActionRowOffset = footerPreRows.length;
+      footerPreRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${row2Inner}  ${rst}`, cols));
+    } else {
+      footerPreRows.push(fitDisplayWidth(`  ┃  Approval: ${singleLine(a.toolName)} (${singleLine(a.riskClass)}) — ${summary}`, cols));
+      approvalActionRowOffset = footerPreRows.length;
+      footerPreRows.push(fitDisplayWidth(`  ┃  [y] once  [a] session  [w] workspace  [n] deny`, cols));
+    }
   }
 
   if (state.queued.length > 0) {
@@ -785,44 +962,160 @@ export function buildScreenFrame(
       .map((q, i) => `#${i + 1} ${truncateDisplay(singleLine(q.content), 36)}`)
       .join(' · ');
     footerPreRows.push(
-      fitDisplayWidth(` ${ansiWrap(theme.accent, `▸ Queued (${state.queued.length}):`)} ${preview}`, cols),
+      fitDisplayWidth(`   ${fg(tokens.accent)}▸ Queued (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),
     );
   }
 
-  // Composer box (up to 4 visible lines inside border)
-  const composerInnerWidth = Math.max(12, cols - 6);
+  // Live Throbber Row directly above composer when a turn is active (`main:throbber.ts`)
+  if ((state.header.turnRunning || state.header.throbberText) && !state.pendingApproval) {
+    const glyph = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]!;
+    const phrase = sanitizeDisplayText(state.header.throbberText ?? 'Thinking…');
+    const elapsed = typeof state.header.throbberElapsedMs === 'number' && state.header.throbberElapsedMs >= 100
+      ? ` · ${(state.header.throbberElapsedMs / 1000).toFixed(1)}s`
+      : '';
+    const escHint = `${renderKeycapPill('esc', tokens, colorOn)} ${fg(tokens.textFaint)}interrupt${rst}`;
+    const leftThrob = `   ${paintGradientText(glyph, tokens.brand, tokens.brandEnd, { bold: true, noColor })}  ${fg(tokens.textMuted)}${phrase}${rst}${fg(tokens.textFaint)}${elapsed}${rst}`;
+    const throbGap = cols - getDisplayWidth(stripAnsi(leftThrob)) - getDisplayWidth(stripAnsi(escHint)) - 3;
+    footerPreRows.push(
+      throbGap >= 2
+        ? fitDisplayWidth(`${leftThrob}${' '.repeat(throbGap)}${escHint}   `, cols)
+        : fitDisplayWidth(leftThrob, cols),
+    );
+  }
+
+  // 3. Borderless Tinted Surface Composer (matches main-tui-cockpit.png & main:composer.ts)
+  const composerFillWidth = Math.max(10, cols - 5);
+  const composerInnerWidth = Math.max(6, composerFillWidth - 4);
   const wrappedComposer = state.composer.renderWrappedLines(composerInnerWidth);
-  const maxComposerLines = Math.min(4, Math.max(1, height - headerRows.length - footerPreRows.length - searchBarHeight - 4));
+  const maxComposerLines = Math.min(4, Math.max(1, height - headerRows.length - footerPreRows.length - searchBarHeight - composerChromeRows - 2));
   let visibleStart = 0;
   if (wrappedComposer.cursorRow >= maxComposerLines) {
     visibleStart = wrappedComposer.cursorRow - maxComposerLines + 1;
   }
   const visibleComposerLines = wrappedComposer.lines.slice(visibleStart, visibleStart + maxComposerLines);
-  const composerBoxRows: string[] = [];
-  const topLabel = state.header.turnRunning ? '─ Type follow-up (queued) or Esc to cancel ' : '─ Prompt (Enter send · Shift+Enter newline · Alt+E $EDITOR) ';
-  composerBoxRows.push(
-    ansiWrap(theme.border, `╭${truncateDisplay(topLabel, Math.max(4, cols - 2))}${'─'.repeat(Math.max(0, cols - 2 - getDisplayWidth(truncateDisplay(topLabel, Math.max(4, cols - 2)))))}╮`),
-  );
-  visibleComposerLines.forEach((line, idx) => {
-    const prefix = idx === 0 && visibleStart === 0 ? ansiWrap(theme.accent, '❯') : ansiWrap(theme.muted, '·');
-    const content = line.length === 0 && idx === 0 && state.composer.isEmpty()
-      ? ansiWrap(theme.muted, 'Ask GoodVibes anything, @file to attach, or Ctrl+K for commands...')
-      : stripAllAnsi(line);
-    const inner = fitDisplayWidth(content, composerInnerWidth);
-    composerBoxRows.push(`${ansiWrap(theme.border, '│')} ${prefix} ${inner} ${ansiWrap(theme.border, '│')}`);
-  });
-  composerBoxRows.push(ansiWrap(theme.border, `╰${'─'.repeat(Math.max(2, cols - 2))}╯`));
+  const modeBarHex = autonomyBarColor(state.header.autonomyLevel, tokens, spinnerTick);
+  const barFg = fg(modeBarHex);
+  const fillBg = bg(tokens.backgroundElement);
+  const capFillFg = fg(tokens.backgroundElement);
+  const placeholderText = state.header.turnRunning
+    ? 'Type a follow-up (queued) or press Esc to cancel'
+    : 'Ask anything, or type / for commands and @ for files';
 
-  // Search bar or hint line
-  const statusNotice = state.header.statusMessage ? ` ${ansiWrap(theme.warning, truncateDisplay(singleLine(state.header.statusMessage), Math.floor(cols / 2)))} │ ` : ' ';
-  const defaultHint = state.pendingApproval
-    ? ansiWrap(theme.warning, 'Keys: y once · a session · w workspace · n deny · Ctrl+K palette')
-    : ansiWrap(theme.muted, 'Ctrl+K Palette · Ctrl+R History · Ctrl+F Search · Shift+Tab Mode · F2 Fleet · ? Help');
-  const hintRow = fitDisplayWidth(`${statusNotice}${defaultHint}`, cols);
+  const composerBoxRows: string[] = [];
+  if (colorOn) {
+    composerBoxRows.push(fitDisplayWidth(`  ${barFg}╻${rst}${capFillFg}${'▄'.repeat(composerFillWidth)}${rst}`, cols));
+    if (useComposerPadRows) {
+      composerBoxRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${fillBg}${' '.repeat(composerFillWidth)}${rst}`, cols));
+    }
+    visibleComposerLines.forEach((line, idx) => {
+      const isPlaceholder = line.length === 0 && idx === 0 && state.composer.isEmpty();
+      const rawText = isPlaceholder ? placeholderText : stripAllAnsi(line);
+      const textFg = isPlaceholder ? fg(tokens.textFaint) : fg(tokens.text);
+      const fitted = fitDisplayWidth(rawText, composerInnerWidth);
+      composerBoxRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${fillBg}${textFg}  ${fitted}  ${rst}`, cols));
+    });
+    if (useComposerPadRows) {
+      composerBoxRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${fillBg}${' '.repeat(composerFillWidth)}${rst}`, cols));
+    }
+    composerBoxRows.push(fitDisplayWidth(`  ${barFg}╹${rst}${capFillFg}${'▀'.repeat(composerFillWidth)}${rst}`, cols));
+  } else {
+    composerBoxRows.push(fitDisplayWidth(`  ╻${'─'.repeat(composerFillWidth)}`, cols));
+    visibleComposerLines.forEach((line, idx) => {
+      const isPlaceholder = line.length === 0 && idx === 0 && state.composer.isEmpty();
+      const rawText = isPlaceholder ? placeholderText : stripAllAnsi(line);
+      composerBoxRows.push(fitDisplayWidth(`  ┃  ${fitDisplayWidth(rawText, composerInnerWidth)}`, cols));
+    });
+    composerBoxRows.push(fitDisplayWidth(`  ╹${'─'.repeat(composerFillWidth)}`, cols));
+  }
+
+  // 4. Crisp 1-Row Bottom Status Bar with Progressive Autonomy Slider + Keycap Pills (matches main-tui-cockpit.png)
+  const renderAutonomySlider = (lvl: AutonomyLevel | undefined): string => {
+    if (!lvl) {
+      return `${fg(tokens.textFaint)}Permissions:${rst} ${fg(tokens.text)}${sanitizeDisplayText(state.header.permissionMode)}${rst}`;
+    }
+    const idx = AUTONOMY_ORDER.indexOf(lvl);
+    const stopColors = [tokens.info, tokens.primary, tokens.accent, tokens.warning, '#f5a97a', tokens.error];
+    const bar = AUTONOMY_ORDER.map((_, i) => {
+      if (i > idx) return `${fg(tokens.borderActive)}┄${rst}`;
+      if (lvl === 'yolo') {
+        const pulseHex = (i + spinnerTick) % 2 === 0 ? tokens.error : '#ff4fd8';
+        return `${fg(pulseHex, { bold: true })}━${rst}`;
+      }
+      return `${fg(stopColors[i] ?? tokens.primary)}━${rst}`;
+    }).join('');
+    const labelText = lvl === 'yolo'
+      ? 'YOLO!'
+      : lvl === 'off'
+        ? 'off (plan)'
+        : state.header.fallbackActive
+          ? `${lvl}→low`
+          : lvl;
+    const labelStyled = lvl === 'yolo'
+      ? `${fg(spinnerTick % 2 === 0 ? tokens.error : '#ff4fd8', { bold: true })}${labelText}${rst}`
+      : state.header.fallbackActive
+        ? `${fg(tokens.warning)}${labelText}${rst}`
+        : `${fg(tokens.text)}${labelText}${rst}`;
+    return `${fg(tokens.textFaint)}Autonomy:${rst} ${bar} ${labelStyled}`;
+  };
+
+  const leftParts: string[] = [
+    renderAutonomySlider(state.header.autonomyLevel),
+    renderKeycapPill('shift+tab', tokens, colorOn),
+  ];
+  if (state.header.pendingApprovals > 0) {
+    leftParts.push(`${fg(tokens.error, { bold: true })}! ${state.header.pendingApprovals} approval${state.header.pendingApprovals === 1 ? '' : 's'}${rst}`);
+  }
+  if (state.header.activeFleetCount > 0) {
+    leftParts.push(`${fg(tokens.primary)}${state.header.activeFleetCount} agent${state.header.activeFleetCount === 1 ? '' : 's'}${rst}`);
+  }
+  if (state.header.statusMessage) {
+    leftParts.push(`${fg(tokens.warning)}${truncateDisplay(singleLine(state.header.statusMessage), Math.max(16, Math.floor(cols * 0.42)))}${rst}`);
+  }
+
+  const safeBranch = state.header.gitBranch ? sanitizeDisplayText(state.header.gitBranch) : '';
+  const safeModelLabel = sanitizeDisplayText(state.header.model || state.header.driverId);
+  const rightCandidates: Array<{ readonly priority: number; readonly rendered: string }> = [];
+  if (safeBranch) {
+    const dirtySuffix = state.header.gitDirty ? `${fg(tokens.warning)}, changed${rst}` : '';
+    rightCandidates.push({ priority: 2, rendered: `${fg(tokens.textFaint)}branch ${safeBranch}${rst}${dirtySuffix}` });
+  }
+  if (typeof state.header.contextPercent === 'number' && Number.isFinite(state.header.contextPercent)) {
+    const pct = Math.max(0, Math.min(100, Math.round(state.header.contextPercent)));
+    const ctxColor = pct >= 80 ? tokens.error : pct >= 65 ? tokens.warning : tokens.textFaint;
+    rightCandidates.push({ priority: 3, rendered: `${fg(ctxColor)}context ${pct}%${rst}` });
+  }
+  rightCandidates.push({ priority: 4, rendered: `${fg(tokens.textFaint)}model ${truncateDisplay(safeModelLabel, 28)}${rst}` });
+  rightCandidates.push({ priority: 5, rendered: `${renderKeycapPill('ctrl+k', tokens, colorOn)} ${fg(tokens.textFaint)}menu${rst}` });
+
+  const leftStr = `   ${leftParts.join('  ')}`;
+  const leftWidth = getDisplayWidth(stripAnsi(leftStr));
+  const selectedRight: string[] = [];
+  // Include right segments in order while they fit cleanly with >= 3 cols gap
+  let rightBudget = cols - leftWidth - 6;
+  const kept = [...rightCandidates];
+  while (kept.length > 0) {
+    const joined = kept.map((k) => k.rendered).join('  ');
+    if (getDisplayWidth(stripAnsi(joined)) <= rightBudget) {
+      selectedRight.push(...kept.map((k) => k.rendered));
+      break;
+    }
+    // Drop lowest priority segment first
+    let dropIdx = 0;
+    for (let i = 1; i < kept.length; i += 1) {
+      if (kept[i]!.priority < kept[dropIdx]!.priority) dropIdx = i;
+    }
+    kept.splice(dropIdx, 1);
+  }
+  const rightStatusStr = selectedRight.join('  ');
+  const rightStatusWidth = getDisplayWidth(stripAnsi(rightStatusStr));
+  const statusGap = cols - leftWidth - rightStatusWidth - 3;
+  const hintRow = rightStatusStr && statusGap >= 2
+    ? fitDisplayWidth(`${leftStr}${' '.repeat(statusGap)}${rightStatusStr}   `, cols)
+    : fitDisplayWidth(leftStr, cols);
 
   const footerTotalHeight = footerPreRows.length + searchBarHeight + composerBoxRows.length + 1;
 
-  // 3. Build Scrollable Viewport (either centered vaporwave splash OR transcript + search + scrollback)
+  // 5. Build Scrollable Viewport (centered vaporwave splash when empty; BOTTOM-ALIGNED transcript when active!)
   const viewportHeight = Math.max(1, height - headerRows.length - footerTotalHeight);
   const viewportRows: string[] = [];
   const viewportCellLines: Line[] = [];
@@ -857,14 +1150,25 @@ export function buildScreenFrame(
       readonly line: Line;
     }
     const wrappedTranscript: WrappedTranscriptRow[] = [];
-    const innerCols = Math.max(20, cols - 2);
+    const innerCols = Math.max(20, cols - 4);
     for (const rawLine of state.transcriptLines) {
       const plainRaw = stripAnsi(rawLine);
+      // Preserve pre-formatted full-width user cards (`  ╻▄...`, `  ┃  ...`, `  ╹▀...`) verbatim
+      const isCardRow = /^ {2}[╻┃╹]/.test(plainRaw);
+      if (isCardRow) {
+        const fitted = fitDisplayWidth(rawLine, cols);
+        const cellLine = stringToLine(fitted, { width: cols, padChrome: true });
+        for (let c = 0; c < Math.min(5, cellLine.length); c += 1) {
+          if (cellLine[c]) cellLine[c]!.chrome = true;
+        }
+        wrappedTranscript.push({ text: fitted, line: cellLine });
+        continue;
+      }
       const isCodeBorder = /^[┌└]─/.test(plainRaw);
       const isCodeBody = plainRaw.startsWith('│ ');
       const segs = wrapAnsiLineDetailed(rawLine, innerCols);
       segs.forEach((seg, segIdx) => {
-        const text = ` ${seg.text}`;
+        const text = `   ${seg.text}`;
         const joinMeta = segIdx > 0 && !isCodeBorder
           ? { wrapJoin: seg.wrapJoin ?? ('' as const) }
           : {};
@@ -875,12 +1179,12 @@ export function buildScreenFrame(
           verbatim: isCodeBody,
           ...joinMeta,
         });
-        if (cellLine[0]) cellLine[0].chrome = true;
-        // Only the first segment of a code-block line carries the leading `│ ` gutter;
-        // wrapped continuation segments have code content starting at column 1.
+        for (let c = 0; c < Math.min(3, cellLine.length); c += 1) {
+          if (cellLine[c]) cellLine[c]!.chrome = true;
+        }
         if (isCodeBody && segIdx === 0) {
-          if (cellLine[1]) cellLine[1].chrome = true;
-          if (cellLine[2]) cellLine[2].chrome = true;
+          if (cellLine[3]) cellLine[3].chrome = true;
+          if (cellLine[4]) cellLine[4].chrome = true;
         }
         wrappedTranscript.push({ text, line: cellLine });
       });
@@ -934,6 +1238,13 @@ export function buildScreenFrame(
     scrollTop = startIndex;
     const slice = wrappedTranscript.slice(startIndex, endIndex);
 
+    // BOTTOM-ALIGN transcript content (pad blank rows at TOP, matching main:conversation-layout.ts!)
+    const topBlankRows = Math.max(0, transcriptSliceHeight - slice.length);
+    for (let i = 0; i < topBlankRows; i += 1) {
+      viewportRows.push(' '.repeat(cols));
+      viewportCellLines.push(stringToLine('', { width: cols, chrome: true }));
+    }
+
     for (let i = 0; i < slice.length; i += 1) {
       const absIdx = startIndex + i;
       const item = slice[i]!;
@@ -946,15 +1257,13 @@ export function buildScreenFrame(
         viewportCellLines.push(item.line);
       }
     }
-    while (viewportRows.length < transcriptSliceHeight) {
-      viewportRows.push(' '.repeat(cols));
-      viewportCellLines.push(stringToLine('', { width: cols, chrome: true }));
-    }
 
     if (hasScrollPill) {
       const pillPlain = ` ↓ Back to bottom (${clampedScroll} line${clampedScroll === 1 ? '' : 's'} below · End) `;
-      const pill = noColor ? pillPlain : `\x1b[1;30;46m${pillPlain}\x1b[0m`;
-      const padLeft = Math.max(0, cols - getDisplayWidth(pillPlain) - 1);
+      const pill = noColor
+        ? pillPlain
+        : `${bg(tokens.backgroundSelected)}${fg(tokens.primary, { bold: true })}${pillPlain}${rst}`;
+      const padLeft = Math.max(0, cols - getDisplayWidth(pillPlain) - 3);
       const pillRow = fitDisplayWidth(`${' '.repeat(padLeft)}${pill}`, cols);
       viewportRows.push(pillRow);
       viewportCellLines.push(stringToLine(pillRow, { width: cols, chrome: true }));
@@ -968,7 +1277,7 @@ export function buildScreenFrame(
         : '0/0'
       : 'type to search';
     searchStatusRow = fitDisplayWidth(
-      ` ${ansiWrap(theme.accent, 'Search (Ctrl+F):')} ${sanitizeInputPreview(state.search.query)}  ${ansiWrap(theme.muted, `[${matchInfo} · Enter next · Esc close]`)}`,
+      `   ${fg(tokens.primary, { bold: true })}Search:${rst} ${fg(tokens.text)}${sanitizeInputPreview(state.search.query)}${rst}  ${fg(tokens.textFaint)}[${matchInfo} · Enter next · Esc close]${rst}`,
       cols,
     );
   }
@@ -985,19 +1294,25 @@ export function buildScreenFrame(
   while (rows.length < height) rows.push(' '.repeat(cols));
   if (rows.length > height) rows.length = height;
 
-  // Compute hardware cursor inside composer box (1-based)
-  const composerFirstContentRow = headerRows.length + viewportRows.length + footerPreRows.length + searchBarHeight + 2; // +1 border, +1 1-based
+  // Compute hardware cursor inside borderless surface composer (1-based)
+  const composerFirstContentRow =
+    headerRows.length
+    + viewportRows.length
+    + footerPreRows.length
+    + searchBarHeight
+    + 1 // top cap row
+    + (colorOn && useComposerPadRows ? 1 : 0)
+    + 1; // 1-based row index
   const cursorVisibleRow = Math.max(0, Math.min(visibleComposerLines.length - 1, wrappedComposer.cursorRow - visibleStart));
   let cursor: CursorPosition = {
     row: Math.min(height, composerFirstContentRow + cursorVisibleRow),
-    col: Math.min(cols - 2, 5 + wrappedComposer.cursorCol), // "│ ❯ " = 4 cols, +1 1-based
+    col: Math.min(cols - 3, 6 + wrappedComposer.cursorCol), // "  ┃  " = 5 cols -> 1-based col 6
     visible: !state.modal && !state.search?.active,
   };
 
   // Populate 2D typed Cell-grid from base screen rows (before modal overlay so dimming works cleanly!)
   const grid = new TerminalBuffer(cols, height);
   const transcriptStartRow = headerRows.length;
-  // Exclude the non-transcript "Back to bottom" pill row from SelectionManager's selectable height
   const hasBottomPill = hasTranscript && clampedScroll > 0 && viewportHeight > 1;
   const transcriptHeight = hasBottomPill ? viewportRows.length - 1 : viewportRows.length;
   for (let y = 0; y < height; y += 1) {
@@ -1017,74 +1332,135 @@ export function buildScreenFrame(
     historyLength: historyLines.length,
   });
 
-  // 4. Overlay Centered Modal Layer if active (both on `rows` for string callers AND as dimmed `SurfaceLayer` on `grid`)
+  // 6. Overlay Composer Popup (slash / @file) & Borderless Dimmed Surface-Kit Modals
   const layersToCompose: SurfaceLayer[] = [...(state.extraLayers ?? [])];
+  const modalHitTargets: ModalScreenHitTarget[] = [];
+
+  const registerLayerHits = (layer: SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined }): void => {
+    for (const h of layer.hitTargets ?? []) {
+      modalHitTargets.push({
+        id: h.id,
+        x: layer.x + h.x,
+        y: layer.y + h.y,
+        width: h.width,
+        height: h.height,
+      });
+    }
+  };
+
+  // Register clickable approval buttons when an approval card is visible
+  if (approvalActionRowOffset !== null && !state.modal) {
+    const approvalRowY = headerRows.length + viewportRows.length + approvalActionRowOffset;
+    const plainApprovalRow = stripAnsi(footerPreRows[approvalActionRowOffset] ?? '');
+    for (const [key, label] of [['y', 'once'], ['a', 'session'], ['w', 'workspace'], ['n', 'deny']] as const) {
+      const needle = `${key}  ${label}`;
+      const altNeedle = `[${key}] ${label}`;
+      const pos = plainApprovalRow.indexOf(needle) >= 0 ? plainApprovalRow.indexOf(needle) : plainApprovalRow.indexOf(altNeedle);
+      if (pos >= 0) {
+        const span = plainApprovalRow.indexOf(needle) >= 0 ? needle.length + 2 : altNeedle.length;
+        modalHitTargets.push({ id: `approval:${key}`, x: Math.max(0, pos - 1), y: approvalRowY, width: span, height: 1 });
+      }
+    }
+  }
+
+  if (state.slashCompletions && state.slashCompletions.items.length > 0 && !state.modal) {
+    const items = state.slashCompletions.items;
+    const clampedSel = Math.max(0, Math.min(items.length - 1, state.slashCompletions.selectedIndex));
+    const isAtFile = items[0]?.command.startsWith('@') ?? false;
+    const popupRows: KitRow[] = items.map((item, idx) => ({
+      label: item.command.startsWith('@') ? item.command : `/${item.command}`,
+      desc: item.summary,
+      selected: idx === clampedSel,
+      hitId: `popup:${idx}`,
+    }));
+    const anchorY = headerRows.length + viewportRows.length;
+    const popupLayer = buildComposerPopupLayer({
+      rows: popupRows,
+      screenWidth: cols,
+      anchorY,
+      maxRows: 8,
+      title: isAtFile ? 'workspace files' : 'commands',
+      hint: '↑↓ move · tab complete · ⏎ run',
+      tokens,
+      isLight: state.isLightTheme,
+    });
+    if (popupLayer) {
+      layersToCompose.push(popupLayer);
+      registerLayerHits(popupLayer);
+      // Mirror popup plain text onto `rows` for string-based assertions
+      popupLayer.lines.forEach((line, idx) => {
+        const targetY = popupLayer.y + idx;
+        if (targetY >= 0 && targetY < rows.length) {
+          const plain = line.map((c) => c.char || ' ').join('');
+          rows[targetY] = fitDisplayWidth(`${' '.repeat(popupLayer.x)}${plain}`, cols);
+        }
+      });
+    }
+  }
+
   if (state.modal) {
     const modal = state.modal;
     if (modal.kind === 'surface' && modal.surfaceLayer) {
       layersToCompose.push(modal.surfaceLayer);
+      registerLayerHits(modal.surfaceLayer as SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined });
+      cursor = { row: 1, col: 1, visible: false };
+    } else if (modal.kind === 'picker') {
+      const filtered = filterPickerItems(modal.items, modal.query);
+      const layer = buildCommandPaletteModal({
+        title: modal.title,
+        placeholder: modal.placeholder,
+        query: modal.query,
+        items: filtered,
+        totalItemCount: modal.items.length,
+        selectedIndex: modal.selectedIndex,
+        cols,
+        rows: height,
+        isLight: state.isLightTheme,
+        tokens,
+      });
+      layersToCompose.push(layer);
+      registerLayerHits(layer as SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined });
+      layer.lines.forEach((line, idx) => {
+        const targetY = layer.y + idx;
+        if (targetY >= 0 && targetY < rows.length) {
+          rows[targetY] = fitDisplayWidth(`${' '.repeat(layer.x)}${line.map((c) => c.char || ' ').join('')}`, cols);
+        }
+      });
+      cursor = { row: 1, col: 1, visible: false };
+    } else if (modal.kind === 'shortcuts') {
+      const layer = buildShortcutsHelpModal({
+        cols,
+        rows: height,
+        isLight: state.isLightTheme,
+        tokens,
+      });
+      layersToCompose.push(layer);
+      registerLayerHits(layer as SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined });
+      layer.lines.forEach((line, idx) => {
+        const targetY = layer.y + idx;
+        if (targetY >= 0 && targetY < rows.length) {
+          rows[targetY] = fitDisplayWidth(`${' '.repeat(layer.x)}${line.map((c) => c.char || ' ').join('')}`, cols);
+        }
+      });
       cursor = { row: 1, col: 1, visible: false };
     } else {
-      const modalWidth = Math.max(36, Math.min(cols - 4, 76));
-      const innerWidth = modalWidth - 4;
-      const modalRows: string[] = [];
-      const titleStr = `─ ${truncateDisplay(singleLine(modal.title), innerWidth - 2)} `;
-      modalRows.push(ansiWrap(theme.accent, `╭${titleStr}${'─'.repeat(Math.max(0, modalWidth - 2 - getDisplayWidth(titleStr)))}╮`));
-
-      if (modal.kind === 'picker') {
-        const safeQuery = sanitizeInputPreview(modal.query);
-        const searchText = safeQuery
-          ? `${ansiWrap(theme.accent, '>')} ${safeQuery}`
-          : `${ansiWrap(theme.accent, '>')} ${ansiWrap(theme.muted, singleLine(modal.placeholder ?? 'Type to filter...'))}`;
-        modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(searchText, innerWidth)} ${ansiWrap(theme.accent, '│')}`);
-        modalRows.push(ansiWrap(theme.border, `├${'─'.repeat(modalWidth - 2)}┤`));
-        const filtered = filterPickerItems(modal.items, modal.query);
-        const maxRows = Math.max(3, Math.min(10, height - 10));
-        const clampedSel = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, modal.selectedIndex)) : 0;
-        const winStart = clampedSel >= maxRows ? clampedSel - maxRows + 1 : 0;
-        const windowItems = filtered.slice(winStart, winStart + maxRows);
-        if (windowItems.length === 0) {
-          modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(ansiWrap(theme.muted, 'No matching items.'), innerWidth)} ${ansiWrap(theme.accent, '│')}`);
-        } else {
-          windowItems.forEach((item, idx) => {
-            const isSel = winStart + idx === clampedSel;
-            const cat = item.category ? `[${singleLine(item.category)}] ` : '';
-            const det = item.detail ? ` — ${singleLine(item.detail)}` : '';
-            const plain = truncateDisplay(`${isSel ? '▸ ' : '  '}${cat}${singleLine(item.label)}${det}`, innerWidth);
-            const styled = isSel
-              ? (noColor ? fitDisplayWidth(`> ${plain.slice(2)}`, innerWidth) : `\x1b[1;30;46m${fitDisplayWidth(plain, innerWidth)}\x1b[0m`)
-              : fitDisplayWidth(plain, innerWidth);
-            modalRows.push(`${ansiWrap(theme.accent, '│')} ${styled} ${ansiWrap(theme.accent, '│')}`);
-          });
-        }
-        modalRows.push(ansiWrap(theme.border, `├${'─'.repeat(modalWidth - 2)}┤`));
-        modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(ansiWrap(theme.muted, '↑/↓ move · Enter select · Esc cancel'), innerWidth)} ${ansiWrap(theme.accent, '│')}`);
-      } else {
-        for (const line of (modal.bodyLines ?? []).slice(0, Math.max(4, height - 8))) {
-          modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(line, innerWidth)} ${ansiWrap(theme.accent, '│')}`);
-        }
-        modalRows.push(ansiWrap(theme.border, `├${'─'.repeat(modalWidth - 2)}┤`));
-        modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(ansiWrap(theme.muted, 'Press Esc or Enter to close'), innerWidth)} ${ansiWrap(theme.accent, '│')}`);
-      }
-      modalRows.push(ansiWrap(theme.accent, `╰${'─'.repeat(modalWidth - 2)}╯`));
-
-      const startRow = Math.max(1, Math.floor((height - modalRows.length) / 2));
-      const startCol = Math.max(0, Math.floor((cols - modalWidth) / 2));
-      const leftPad = ' '.repeat(startCol);
-      const rightPad = ' '.repeat(Math.max(0, cols - startCol - modalWidth));
-      const layerLines: Line[] = [];
-      modalRows.forEach((mRow, idx) => {
-        const targetRow = startRow + idx;
-        if (targetRow >= 0 && targetRow < rows.length) {
-          rows[targetRow] = `${leftPad}${mRow}${rightPad}`;
-        }
-        const parsedRow = stringToLine(mRow, { width: modalWidth, chrome: true });
-        for (const cell of parsedRow) {
-          if (!cell.bg) cell.bg = state.isLightTheme ? '#f6f8fa' : '#161b22';
-        }
-        layerLines.push(parsedRow);
+      const layer = buildSurfaceModalLayer({
+        title: modal.title,
+        cols,
+        rows: height,
+        bodyLines: modal.bodyLines ?? [],
+        footerHint: 'esc close · ⏎ close',
+        isLight: state.isLightTheme,
+        tokens,
       });
-      layersToCompose.push({ x: startCol, y: startRow, lines: layerLines, dim: true });
+      layersToCompose.push(layer);
+      registerLayerHits(layer as SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined });
+      layer.lines.forEach((line, idx) => {
+        const targetY = layer.y + idx;
+        if (targetY >= 0 && targetY < rows.length) {
+          rows[targetY] = fitDisplayWidth(`${' '.repeat(layer.x)}${line.map((c) => c.char || ' ').join('')}`, cols);
+        }
+      });
       cursor = { row: 1, col: 1, visible: false };
     }
   }
@@ -1095,6 +1471,35 @@ export function buildScreenFrame(
       terminalBg: state.terminalBg,
       terminalFg: state.terminalFg,
     });
+  }
+
+  // Compute clickable status-bar regions (`main:footer-targets.ts`) on row `height - 1`
+  const statusRowIdx = height - 1;
+  const plainStatus = stripAnsi(hintRow);
+  const footerTargets: FooterHitTarget[] = [];
+  const addFooterRange = (id: FooterHitTarget['id'], startNeedle: string, endNeedle?: string): void => {
+    const startCol = plainStatus.indexOf(startNeedle);
+    if (startCol < 0) return;
+    let endCol = startCol + startNeedle.length - 1;
+    if (endNeedle) {
+      const endPos = plainStatus.indexOf(endNeedle, startCol);
+      if (endPos >= startCol) endCol = endPos + endNeedle.length - 1;
+    }
+    footerTargets.push({ id, row: statusRowIdx, startCol, endCol });
+  };
+  addFooterRange('autonomy', 'Autonomy:', 'shift+tab');
+  if (safeBranch) {
+    const fullBranch = `branch ${safeBranch}${state.header.gitDirty ? ', changed' : ''}`;
+    addFooterRange('changes', fullBranch);
+  }
+  if (typeof state.header.contextPercent === 'number' && Number.isFinite(state.header.contextPercent)) {
+    const pct = Math.max(0, Math.min(100, Math.round(state.header.contextPercent)));
+    addFooterRange('context', `context ${pct}%`);
+  }
+  addFooterRange('model', `model ${truncateDisplay(safeModelLabel, 28)}`);
+  addFooterRange('palette', 'ctrl+k', 'menu');
+  if (state.header.activeFleetCount > 0) {
+    addFooterRange('fleet', `${state.header.activeFleetCount} agent${state.header.activeFleetCount === 1 ? '' : 's'}`);
   }
 
   return {
@@ -1110,6 +1515,8 @@ export function buildScreenFrame(
     scrollOffset: clampedScroll,
     maxScrollOffset: maxScroll,
     searchMatchCount,
+    footerTargets,
+    modalHitTargets,
   };
 }
 
@@ -1232,6 +1639,10 @@ export class TuiCompositor {
 
   tickSpinner(): void {
     this.spinnerTick = (this.spinnerTick + 1) % SPINNER_FRAMES.length;
+  }
+
+  getSpinnerTick(): number {
+    return this.spinnerTick;
   }
 
   render(state: CompositorRenderState): ScreenFrame {

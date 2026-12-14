@@ -1,4 +1,4 @@
-import { createHash, createHmac, createSign } from 'node:crypto';
+import { createHash, createHmac, createSign, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -761,8 +761,136 @@ export async function listVertexAnthropicModels(options: {
 // ---------------------------------------------------------------------------
 
 export const OPENAI_CODEX_OAUTH_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
+export const OPENAI_CODEX_AUTH_URL = 'https://auth.openai.com/oauth/authorize';
 export const OPENAI_CODEX_TOKEN_URL = 'https://auth.openai.com/oauth/token';
+export const OPENAI_CODEX_REDIRECT_URI = 'http://localhost:1455/auth/callback';
 export const SUBSCRIPTION_EXPIRY_SKEW_MS = 60_000;
+
+export interface OpenAiCodexPkceFlow {
+  readonly state: string;
+  readonly codeVerifier: string;
+  readonly codeChallenge: string;
+  readonly redirectUri: string;
+  readonly authorizationUrl: string;
+  readonly expiresAt: number;
+}
+
+function toBase64Url(buf: Uint8Array): string {
+  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** Build a PKCE S256 OpenAI ChatGPT / Codex OAuth authorization flow matching GoodVibes v3. */
+export function createOpenAiCodexPkceFlow(options?: {
+  readonly redirectUri?: string | undefined;
+  readonly clientId?: string | undefined;
+  readonly now?: (() => number) | undefined;
+}): OpenAiCodexPkceFlow {
+  const redirectUri = options?.redirectUri ?? OPENAI_CODEX_REDIRECT_URI;
+  const clientId = options?.clientId ?? OPENAI_CODEX_OAUTH_CLIENT_ID;
+  const codeVerifier = toBase64Url(randomBytes(32));
+  const codeChallenge = toBase64Url(createHash('sha256').update(codeVerifier).digest());
+  const state = toBase64Url(randomBytes(24));
+  const url = new URL(OPENAI_CODEX_AUTH_URL);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('client_id', clientId);
+  url.searchParams.set('redirect_uri', redirectUri);
+  url.searchParams.set('scope', 'openid profile email offline_access');
+  url.searchParams.set('code_challenge', codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
+  url.searchParams.set('state', state);
+  url.searchParams.set('id_token_add_organizations', 'true');
+  url.searchParams.set('codex_cli_simplified_flow', 'true');
+  url.searchParams.set('originator', 'goodvibes');
+  const now = (options?.now ?? Date.now)();
+  return {
+    state,
+    codeVerifier,
+    codeChallenge,
+    redirectUri,
+    authorizationUrl: url.toString(),
+    expiresAt: now + 10 * 60 * 1000,
+  };
+}
+
+/** Parse either a full callback URL (`http://localhost:1455/auth/callback?code=...&state=...`) or a bare authorization code. */
+export function parseOpenAiCodexCallbackInput(
+  rawInput: string,
+  expectedState: string,
+): { readonly code: string } {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new Error('Authorization code or callback URL is empty');
+  }
+  if (/^https?:\/\//i.test(trimmed) || trimmed.includes('code=')) {
+    const parsed = /^https?:\/\//i.test(trimmed)
+      ? new URL(trimmed)
+      : new URL(`http://localhost:1455/auth/callback?${trimmed.replace(/^\?/, '')}`);
+    const errCode = parsed.searchParams.get('error');
+    if (errCode) {
+      const desc = parsed.searchParams.get('error_description') ?? errCode;
+      throw new Error(`OAuth sign-in declined: ${desc}`);
+    }
+    const state = parsed.searchParams.get('state');
+    if (state && state !== expectedState) {
+      throw new Error('OAuth state mismatch — please restart sign-in');
+    }
+    const code = parsed.searchParams.get('code')?.trim();
+    if (!code) {
+      throw new Error('Callback URL does not contain an authorization code');
+    }
+    return { code };
+  }
+  return { code: trimmed };
+}
+
+/** Exchange an OpenAI Codex OAuth PKCE authorization code for an access + refresh token bundle. */
+export async function exchangeOpenAiCodexAuthCode(input: {
+  readonly code: string;
+  readonly codeVerifier: string;
+  readonly redirectUri?: string | undefined;
+  readonly clientId?: string | undefined;
+  readonly tokenUrl?: string | undefined;
+  readonly fetchImpl?: CloudAuthFetchLike | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly now?: (() => number) | undefined;
+}): Promise<CodexTokenBundle> {
+  const fetchFn = input.fetchImpl ?? fetch;
+  const tokenUrl = input.tokenUrl ?? OPENAI_CODEX_TOKEN_URL;
+  const validatedUrl = await assertSafePublicHttpUrlResolved(tokenUrl, input.dnsLookupFn);
+  const form = new URLSearchParams({
+    grant_type: 'authorization_code',
+    client_id: input.clientId ?? OPENAI_CODEX_OAUTH_CLIENT_ID,
+    code: input.code,
+    code_verifier: input.codeVerifier,
+    redirect_uri: input.redirectUri ?? OPENAI_CODEX_REDIRECT_URI,
+  });
+  const res = await fetchFn(validatedUrl, {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: form.toString(),
+  });
+  if (!res.ok) {
+    const rawBody = await readBoundedTextStrict(res, 64 * 1024, 'OpenAI OAuth exchange error').catch(() => '');
+    const safeBody = redactLocalText(rawBody, [input.code, input.codeVerifier]);
+    throw new Error(`OpenAI subscription code exchange failed (${res.status}): ${safeBody.slice(0, 200)}`);
+  }
+  const rawJson = await readBoundedJsonStrict(res, 1024 * 1024, 'OpenAI OAuth exchange');
+  const json = asRecord(rawJson);
+  if (!json || typeof json['access_token'] !== 'string' || !json['access_token']) {
+    throw new Error('OpenAI OAuth exchange response missing access_token');
+  }
+  const now = (input.now ?? Date.now)();
+  const expiresAt = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in'])
+    ? now + json['expires_in'] * 1000
+    : extractJwtExpiryMs(json['access_token']);
+  return {
+    accessToken: json['access_token'],
+    ...(typeof json['refresh_token'] === 'string' && json['refresh_token'] ? { refreshToken: json['refresh_token'] } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+  };
+}
 
 export interface CodexTokenBundle {
   readonly accessToken: string;

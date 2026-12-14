@@ -1,0 +1,777 @@
+import { sanitizeDisplayText } from './ansi-sanitize.ts';
+import { createEmptyCell, type Cell, type Line, type SurfaceLayer } from './cell-grid.ts';
+import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
+import { getDisplayWidth, truncateDisplay } from './width.ts';
+
+/**
+ * Full port of GoodVibes v3 (`main:terminal-shell/src/renderer/surface-kit*.ts`):
+ *
+ * - Modal geometry: 86% of terminal width (max 124 cols), top at 8% height; below 90 cols full width - 2.
+ * - Soft caps: `▄` top cap in horizontal `brand -> brandEnd` RGB gradient (or warning/danger),
+ *   `▀` bottom cap in `backgroundPanel`. Zero box-drawing frames.
+ * - 4 cols inner horizontal padding, 2 cols row-marker / selection-gradient inset.
+ * - Selected list rows painted with horizontal `brand -> brandEnd` RGB gradient bar and
+ *   `selectedListItemText` bold ink (or `error` fill for danger rows).
+ * - Two-column split layouts with elevated `inset(...)` (`backgroundElement`) detail/help panes.
+ * - Live `▏` search row, `✦` lowercase section headers, bold keycap hint chips, and hit targets.
+ */
+
+export interface SurfaceHitTarget {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly keys?: readonly string[] | undefined;
+  readonly onClick?: (() => void) | undefined;
+}
+
+export interface KitStyle {
+  readonly fg?: string | undefined;
+  readonly bg?: string | undefined;
+  readonly bold?: boolean | undefined;
+  readonly italic?: boolean | undefined;
+  readonly underline?: boolean | undefined;
+  readonly strikethrough?: boolean | undefined;
+  readonly dim?: boolean | undefined;
+}
+
+export type KitHint = readonly [key: string, action: string];
+
+export interface KitSpan {
+  readonly text: string;
+  readonly fg?: string | undefined;
+  readonly bold?: boolean | undefined;
+  readonly italic?: boolean | undefined;
+  readonly strikethrough?: boolean | undefined;
+}
+
+export interface KitRow {
+  readonly header?: string | undefined;
+  readonly headerAsWritten?: boolean | undefined;
+  readonly headerRight?: string | undefined;
+  readonly label?: string | undefined;
+  readonly spans?: readonly KitSpan[] | undefined;
+  readonly desc?: string | undefined;
+  readonly sub?: string | undefined;
+  readonly right?: string | undefined;
+  readonly rightFg?: string | undefined;
+  readonly mark?: string | undefined;
+  readonly markFg?: string | undefined;
+  readonly selected?: boolean | undefined;
+  readonly current?: boolean | undefined;
+  readonly danger?: boolean | undefined;
+  readonly labelFg?: string | undefined;
+  readonly bold?: boolean | undefined;
+  readonly muted?: boolean | undefined;
+  readonly hitId?: string | undefined;
+}
+
+export const NARROW_MODAL_BREAKPOINT = 90;
+const MAX_MODAL_WIDTH = 124;
+export const MODAL_PAD_X = 4;
+export const MODAL_MARK_INSET = 2;
+const INSET_PAD_X = 2;
+const HINT_GAP = 3;
+const HINT_RIGHT_RESERVE = 14;
+
+function parseHex(hex: string): [number, number, number] {
+  const clean = hex.startsWith('#') ? hex.slice(1) : hex;
+  if (clean.length !== 6) return [128, 128, 128];
+  const r = Number.parseInt(clean.slice(0, 2), 16);
+  const g = Number.parseInt(clean.slice(2, 4), 16);
+  const b = Number.parseInt(clean.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return [128, 128, 128];
+  return [r, g, b];
+}
+
+function toHex(r: number, g: number, b: number): string {
+  const clamp = (n: number): string => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  return `#${clamp(r)}${clamp(g)}${clamp(b)}`;
+}
+
+export function mixHex(from: string, to: string, t: number): string {
+  const f = Math.max(0, Math.min(1, t));
+  const [r1, g1, b1] = parseHex(from);
+  const [r2, g2, b2] = parseHex(to);
+  return toHex(r1 + (r2 - r1) * f, g1 + (g2 - g1) * f, b1 + (b2 - b1) * f);
+}
+
+export function gradientAt(from: string, to: string, k: number, n: number): string {
+  return mixHex(from, to, n > 1 ? k / (n - 1) : 0);
+}
+
+export function resolveKitTokens(tokens?: TuiThemeTokens | undefined, isLight?: boolean | undefined): TuiThemeTokens {
+  return tokens ?? (isLight ? DEFAULT_LIGHT_TOKENS : DEFAULT_DARK_TOKENS);
+}
+
+export function clipText(text: string, width: number): string {
+  if (width <= 0) return '';
+  return truncateDisplay(sanitizeDisplayText(text), width);
+}
+
+export function tailText(text: string, width: number): string {
+  if (width <= 0) return '';
+  const safe = sanitizeDisplayText(text);
+  const chars = [...safe];
+  let used = 0;
+  let start = chars.length;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const w = getDisplayWidth(chars[i]!);
+    if (used + w > width) break;
+    used += w;
+    start = i;
+  }
+  return chars.slice(start).join('');
+}
+
+export function wrapLines(text: string, width: number): string[] {
+  if (width <= 0) return [];
+  const safe = sanitizeDisplayText(text);
+  if (!safe) return [''];
+  const out: string[] = [];
+  for (const para of safe.split('\n')) {
+    if (!para.trim()) {
+      out.push('');
+      continue;
+    }
+    const words = para.split(/\s+/);
+    let line = '';
+    for (const word of words) {
+      if (!word) continue;
+      if (!line) {
+        if (getDisplayWidth(word) <= width) {
+          line = word;
+        } else {
+          out.push(truncateDisplay(word, width));
+        }
+      } else if (getDisplayWidth(line) + 1 + getDisplayWidth(word) <= width) {
+        line += ` ${word}`;
+      } else {
+        out.push(line);
+        line = getDisplayWidth(word) <= width ? word : truncateDisplay(word, width);
+      }
+    }
+    if (line) out.push(line);
+  }
+  return out.length > 0 ? out : [''];
+}
+
+export function scrollCountText(above: number, below: number): string {
+  if (above > 0 && below > 0) return `${above} ↑ · ${below} ↓`;
+  if (below > 0) return `${below} more ↓`;
+  if (above > 0) return `${above} more ↑`;
+  return '';
+}
+
+export class SurfaceCanvas {
+  readonly hitTargets: SurfaceHitTarget[] = [];
+  readonly lines: Line[];
+  compact = false;
+
+  constructor(
+    readonly width: number,
+    readonly height: number,
+    readonly tokens: TuiThemeTokens,
+  ) {
+    this.lines = Array.from({ length: Math.max(0, height) }, () =>
+      Array.from({ length: Math.max(0, width) }, () => ({ ...createEmptyCell(), chrome: true })),
+    );
+  }
+
+  cell(x: number, y: number): Cell | undefined {
+    return this.lines[y]?.[x];
+  }
+
+  fill(x: number, y: number, w: number, h: number, bg: string): void {
+    for (let dy = 0; dy < h; dy += 1) {
+      const row = this.lines[y + dy];
+      if (!row) continue;
+      for (let dx = 0; dx < w; dx += 1) {
+        const cx = x + dx;
+        if (cx < 0 || cx >= this.width) continue;
+        row[cx] = { ...createEmptyCell(), char: ' ', bg, chrome: true };
+      }
+    }
+  }
+
+  tint(x: number, y: number, w: number, bg: string): void {
+    const row = this.lines[y];
+    if (!row) return;
+    for (let dx = 0; dx < w; dx += 1) {
+      const cx = x + dx;
+      const c = row[cx];
+      if (c) row[cx] = { ...c, bg };
+    }
+  }
+
+  grad(x: number, y: number, w: number, from: string, to: string): void {
+    const row = this.lines[y];
+    if (!row) return;
+    for (let dx = 0; dx < w; dx += 1) {
+      const cx = x + dx;
+      const c = row[cx];
+      if (c) row[cx] = { ...c, bg: gradientAt(from, to, dx, w) };
+    }
+  }
+
+  put(x: number, y: number, text: string, style: KitStyle = {}): number {
+    const row = this.lines[y];
+    if (!row) return x;
+    let cx = x;
+    const safe = sanitizeDisplayText(text);
+    for (const ch of safe) {
+      const w = getDisplayWidth(ch);
+      if (w <= 0) continue;
+      if (cx >= 0 && cx + w - 1 < this.width) {
+        const prev = row[cx]!;
+        const nextBg = style.bg !== undefined ? style.bg : prev.bg;
+        row[cx] = {
+          char: ch,
+          fg: style.fg ?? this.tokens.text,
+          bg: nextBg,
+          bold: style.bold ?? false,
+          dim: style.dim ?? false,
+          italic: style.italic ?? false,
+          underline: style.underline ?? false,
+          strikethrough: style.strikethrough ?? false,
+          chrome: true,
+        };
+        if (w === 2 && cx + 1 < this.width) {
+          row[cx + 1] = { ...row[cx]!, char: '' };
+        }
+      }
+      cx += w;
+    }
+    return cx;
+  }
+
+  right(xRight: number, y: number, text: string, style: KitStyle = {}): number {
+    const safe = sanitizeDisplayText(text);
+    const w = getDisplayWidth(safe);
+    const startX = xRight - w + 1;
+    return this.put(startX, y, safe, style);
+  }
+
+  gradFg(x: number, y: number, text: string, from: string, to: string, style: KitStyle = {}): number {
+    const chars = [...sanitizeDisplayText(text)];
+    let cx = x;
+    chars.forEach((ch, idx) => {
+      cx = this.put(cx, y, ch, { ...style, fg: gradientAt(from, to, idx, chars.length) });
+    });
+    return cx;
+  }
+}
+
+export interface ModalGeometry {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
+export interface ModalOptions {
+  readonly title: string;
+  readonly crumbs?: readonly string[] | undefined;
+  readonly sub?: string | undefined;
+  readonly cap?: 'brand' | 'warning' | 'danger' | undefined;
+  readonly hints?: readonly KitHint[] | undefined;
+  readonly escKey?: boolean | undefined;
+  readonly dim?: boolean | undefined;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
+  readonly center?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+  readonly isLight?: boolean | undefined;
+}
+
+export interface ModalFrame {
+  readonly canvas: SurfaceCanvas;
+  readonly tokens: TuiThemeTokens;
+  readonly geometry: ModalGeometry;
+  readonly l: number;
+  readonly r: number;
+  readonly t: number;
+  readonly top: number;
+  readonly bottom: number;
+  readonly hintTop: number;
+  readonly hintRows: readonly (readonly KitHint[])[];
+  readonly dim: boolean;
+  hintRight: string;
+}
+
+export function modalGeometry(
+  screenW: number,
+  screenH: number,
+  options: Pick<ModalOptions, 'width' | 'height' | 'center'> = {},
+): ModalGeometry {
+  const maxW = Math.min(screenW, Math.max(4, screenW - 2));
+  const stdW = screenW < NARROW_MODAL_BREAKPOINT
+    ? maxW
+    : Math.min(MAX_MODAL_WIDTH, Math.round(screenW * 0.86), maxW);
+  const w = Math.min(screenW, Math.max(4, Math.min(options.width ?? stdW, maxW)));
+  const x = Math.max(0, Math.floor((screenW - w) / 2));
+  const top = Math.max(1, Math.round(screenH * 0.08));
+  const maxH = Math.max(5, screenH - 2 * top);
+  const h = Math.max(5, Math.min(options.height ?? maxH, maxH));
+  const y = options.center
+    ? Math.max(top, Math.min(screenH - h - 1, Math.round((screenH - h) / 2)))
+    : top;
+  return { x, y, w, h };
+}
+
+function keycapWidth(key: string): number {
+  return getDisplayWidth(key) + 2;
+}
+
+export function drawKeycap(canvas: SurfaceCanvas, x: number, y: number, key: string): number {
+  const t = canvas.tokens;
+  return canvas.put(x, y, ` ${key} `, { fg: t.text, bg: t.border, bold: true });
+}
+
+function layoutHintRows(hints: readonly KitHint[], maxWidth: number): KitHint[][] {
+  const rows: KitHint[][] = [];
+  let current: KitHint[] = [];
+  let used = 0;
+  for (const hint of hints) {
+    const w = keycapWidth(hint[0]) + 1 + getDisplayWidth(hint[1]);
+    const gap = current.length > 0 ? HINT_GAP : 0;
+    if (current.length > 0 && used + gap + w > maxWidth) {
+      rows.push(current);
+      current = [hint];
+      used = w;
+    } else {
+      current.push(hint);
+      used += gap + w;
+    }
+  }
+  if (current.length > 0) rows.push(current);
+  return rows.slice(0, 2);
+}
+
+function drawHintRow(canvas: SurfaceCanvas, x: number, y: number, row: readonly KitHint[]): number {
+  const t = canvas.tokens;
+  let cx = x;
+  row.forEach(([key, action], idx) => {
+    if (idx > 0) cx += HINT_GAP;
+    if (key) {
+      cx = drawKeycap(canvas, cx, y, key);
+      cx += 1;
+    }
+    cx = canvas.put(cx, y, action, { fg: t.textMuted });
+  });
+  return cx;
+}
+
+export function beginModal(screenW: number, screenH: number, options: ModalOptions): ModalFrame {
+  const t = resolveKitTokens(options.tokens, options.isLight);
+  const geometry = modalGeometry(screenW, screenH, options);
+  const { w, h } = geometry;
+  const canvas = new SurfaceCanvas(w, h + 2, t);
+  canvas.compact = screenW < NARROW_MODAL_BREAKPOINT;
+  canvas.fill(0, 1, w, h, t.backgroundPanel);
+
+  // Soft half-block caps: `▄` above in brand gradient (or warning/danger), `▀` below in panel fill
+  const capFrom = options.cap === 'warning' ? t.warning : options.cap === 'danger' ? t.error : t.brand;
+  const capTo = options.cap === 'warning' ? t.warning : options.cap === 'danger' ? t.error : t.brandEnd;
+  for (let q = 0; q < w; q += 1) {
+    canvas.lines[0]![q] = { ...createEmptyCell(), char: '▄', fg: gradientAt(capFrom, capTo, q, w), bg: '', chrome: true };
+    canvas.lines[h + 1]![q] = { ...createEmptyCell(), char: '▀', fg: t.backgroundPanel, bg: '', chrome: true };
+  }
+
+  const l = Math.min(MODAL_PAD_X, Math.max(1, Math.floor((w - 6) / 2)));
+  const r = Math.max(l + 1, w - l - 1);
+  const titleRow = 2;
+  const hints = options.hints ?? [];
+  const innerW = r - l + 1;
+  const hintBudget = innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
+  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget)) : [];
+  const lastHintRow = h - 1;
+  const hintTop = hintRows.length > 0 ? lastHintRow - hintRows.length + 1 : lastHintRow;
+  const bottom = hintRows.length > 0 ? hintTop - 2 : lastHintRow;
+
+  const escW = options.escKey === false ? 0 : keycapWidth('esc') + 2;
+  let tx = l;
+  tx = canvas.gradFg(tx, titleRow, '✦', capFrom, capTo);
+  const titleRoom = Math.max(1, r - escW - tx - 1);
+  tx = canvas.put(tx + 1, titleRow, clipText(options.title, titleRoom), { fg: t.text, bold: true });
+  for (const crumb of options.crumbs ?? []) {
+    if (tx + 4 > r - escW) break;
+    canvas.put(tx + 1, titleRow, '›', { fg: t.textFaint });
+    tx = canvas.put(tx + 3, titleRow, clipText(crumb, Math.max(1, r - escW - tx - 3)), { fg: t.textMuted });
+  }
+  if (options.sub && tx + 2 + getDisplayWidth(options.sub) <= r - escW) {
+    tx = canvas.put(tx + 2, titleRow, options.sub, { fg: t.textMuted });
+  }
+  if (options.escKey !== false && r - keycapWidth('esc') + 1 > l) {
+    const ex = r - keycapWidth('esc') + 1;
+    drawKeycap(canvas, ex, titleRow, 'esc');
+    canvas.hitTargets.push({ id: 'escape', x: ex, y: titleRow, width: keycapWidth('esc'), height: 1, keys: ['escape'] });
+  }
+
+  return {
+    canvas,
+    tokens: t,
+    geometry,
+    l,
+    r,
+    t: titleRow,
+    top: titleRow + 2,
+    bottom: Math.max(titleRow + 2, bottom),
+    hintTop,
+    hintRows,
+    dim: options.dim !== false,
+    hintRight: '',
+  };
+}
+
+export function finishModal(frame: ModalFrame): SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined } {
+  const t = frame.tokens;
+  let lastEnd = frame.l;
+  frame.hintRows.forEach((row, k) => {
+    lastEnd = drawHintRow(frame.canvas, frame.l, frame.hintTop + k, row);
+  });
+  if (frame.hintRight) {
+    const rightText = clipText(frame.hintRight, Math.max(1, frame.r - frame.l + 1));
+    const width = getDisplayWidth(rightText);
+    const lastRow = frame.hintRows.length > 0 ? frame.hintTop + frame.hintRows.length - 1 : frame.hintTop;
+    const fits = frame.hintRows.length === 0 || frame.r - width + 1 > lastEnd + 2;
+    frame.canvas.right(frame.r, fits ? lastRow : Math.max(frame.top, frame.hintTop - 1), rightText, { fg: t.textFaint });
+  }
+  return {
+    x: frame.geometry.x,
+    y: Math.max(0, frame.geometry.y - 1),
+    lines: frame.canvas.lines,
+    dim: frame.dim,
+    hitTargets: frame.canvas.hitTargets,
+  };
+}
+
+export function searchRow(
+  frame: ModalFrame,
+  y: number,
+  query: string,
+  placeholder: string,
+  countText?: string | undefined,
+): void {
+  const t = frame.tokens;
+  const { canvas, l, r } = frame;
+  const inner = r - l + 1;
+  let count = countText;
+  if (count && getDisplayWidth(count) > Math.floor(inner / 2)) {
+    count = clipText(count, Math.floor(inner / 2));
+  }
+  const countW = count ? getDisplayWidth(count) + 2 : 0;
+  const room = Math.max(1, inner - countW - 1);
+  if (query.length > 0) {
+    const shown = tailText(query, room);
+    const end = canvas.put(l, y, shown, { fg: t.text });
+    canvas.put(end, y, '▏', { fg: t.brand });
+  } else {
+    canvas.put(l, y, '▏', { fg: t.brand });
+    canvas.put(l + 1, y, clipText(placeholder, Math.max(0, room - 1)), { fg: t.textFaint });
+  }
+  if (count) canvas.right(r, y, count, { fg: t.textFaint });
+}
+
+export interface KitInset {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly l: number;
+  readonly r: number;
+  readonly top: number;
+  readonly bottom: number;
+  readonly bg: string;
+}
+
+export function inset(
+  canvas: SurfaceCanvas,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  bg = canvas.tokens.backgroundElement,
+): KitInset {
+  canvas.fill(x, y, w, h, bg);
+  return {
+    x,
+    y,
+    w,
+    h,
+    l: x + INSET_PAD_X,
+    r: x + w - 1 - INSET_PAD_X,
+    top: y + 1,
+    bottom: y + h - 2,
+    bg,
+  };
+}
+
+export interface InsetLine {
+  readonly text: string;
+  readonly style?: KitStyle | undefined;
+}
+
+export function insetLines(
+  canvas: SurfaceCanvas,
+  p: KitInset,
+  x: number,
+  y: number,
+  paragraphs: readonly InsetLine[],
+): number {
+  const t = canvas.tokens;
+  const maxW = Math.max(1, p.r - x + 1);
+  const lines: InsetLine[] = [];
+  for (const para of paragraphs) {
+    if (para.text === '') {
+      lines.push(para);
+    } else {
+      for (const wrapped of wrapLines(para.text, maxW)) {
+        lines.push({ text: wrapped, style: para.style });
+      }
+    }
+  }
+  const room = Math.max(0, p.bottom - y + 1);
+  const overflow = lines.length > room;
+  const shown = overflow ? lines.slice(0, Math.max(0, room - 1)) : lines;
+  let yy = y;
+  for (const line of shown) {
+    if (yy > p.bottom) break;
+    canvas.put(x, yy, line.text, { ...(line.style ?? {}), bg: p.bg });
+    yy += 1;
+  }
+  if (overflow && room > 0 && yy <= p.bottom) {
+    canvas.put(x, yy, `${lines.length - shown.length} more lines`, { fg: t.textFaint, bg: p.bg });
+    yy += 1;
+  }
+  return yy;
+}
+
+/** Paint a single row (header or item) with `brand -> brandEnd` horizontal gradient highlight on selection. */
+export function drawRow(
+  canvas: SurfaceCanvas,
+  y: number,
+  row: KitRow,
+  x0: number,
+  x1: number,
+): number {
+  const t = canvas.tokens;
+  if (row.header !== undefined) {
+    const label = row.headerAsWritten ? row.header : row.header.toLowerCase();
+    canvas.put(Math.max(0, x0 - MODAL_MARK_INSET), y, '✦', { fg: t.brandEnd });
+    canvas.put(x0, y, clipText(label, Math.max(1, x1 - x0 + 1)), { fg: t.accent, bold: true });
+    if (row.headerRight) canvas.right(x1, y, row.headerRight, { fg: t.textFaint });
+    return 1;
+  }
+
+  const sel = row.selected === true;
+  const ink = t.selectedListItemText;
+  const markX = Math.max(0, x0 - MODAL_MARK_INSET);
+  const span = Math.min(canvas.width - markX, x1 - markX + 1 + MODAL_MARK_INSET);
+
+  if (row.hitId) {
+    canvas.hitTargets.push({ id: row.hitId, x: markX, y, width: Math.max(1, span), height: 1 });
+  }
+
+  if (sel) {
+    if (row.danger) canvas.tint(markX, y, span, t.error);
+    else canvas.grad(markX, y, span, t.brand, t.brandEnd);
+  }
+
+  if (row.mark) {
+    canvas.put(markX, y, row.mark, { fg: sel ? ink : (row.markFg ?? t.brand), bold: sel });
+  }
+
+  const rightW = row.right ? getDisplayWidth(row.right) + 2 : 0;
+  const labelBudget = Math.max(4, x1 - x0 + 1 - rightW);
+  const baseFg = sel
+    ? ink
+    : row.danger
+      ? t.error
+      : row.current
+        ? t.brand
+        : row.muted
+          ? t.textFaint
+          : (row.labelFg ?? t.text);
+
+  if (row.spans && row.spans.length > 0) {
+    let cx = x0;
+    const maxX = x0 + labelBudget;
+    for (const sp of row.spans) {
+      if (cx >= maxX) break;
+      const piece = clipText(sp.text, maxX - cx);
+      cx = canvas.put(cx, y, piece, {
+        fg: sel ? ink : (sp.fg ?? baseFg),
+        bold: sel || sp.bold === true,
+        italic: sp.italic,
+        strikethrough: sp.strikethrough,
+      });
+    }
+  } else {
+    const labelText = clipText(row.label ?? '', labelBudget);
+    const endX = canvas.put(x0, y, labelText, { fg: baseFg, bold: sel || row.bold === true });
+    if (row.desc && endX + 2 < x0 + labelBudget) {
+      const descText = clipText(row.desc, x0 + labelBudget - endX - 2);
+      canvas.put(endX + 2, y, descText, { fg: sel ? ink : t.textMuted });
+    }
+  }
+
+  if (row.right) {
+    canvas.right(x1, y, clipText(row.right, Math.max(1, x1 - x0 + 1)), {
+      fg: sel ? ink : (row.rightFg ?? t.textFaint),
+      bold: false,
+    });
+  }
+  return 1;
+}
+
+export interface KitListResult {
+  readonly above: number;
+  readonly below: number;
+  readonly rendered: number;
+}
+
+export function drawList(
+  canvas: SurfaceCanvas,
+  opts: {
+    readonly rows: readonly KitRow[];
+    readonly top: number;
+    readonly bottom: number;
+    readonly x0: number;
+    readonly x1: number;
+  },
+): KitListResult {
+  const capacity = Math.max(0, opts.bottom - opts.top + 1);
+  if (capacity === 0 || opts.rows.length === 0) {
+    return { above: 0, below: 0, rendered: 0 };
+  }
+  const selIdx = opts.rows.findIndex((r) => r.selected === true);
+  let start = 0;
+  if (opts.rows.length > capacity && selIdx >= 0) {
+    start = Math.max(0, Math.min(opts.rows.length - capacity, selIdx - Math.floor(capacity / 2)));
+    // Keep preceding section header visible when selection sits immediately beneath it
+    if (start > 0 && opts.rows[start - 1]?.header !== undefined && selIdx === start) {
+      start -= 1;
+    }
+  }
+  const end = Math.min(opts.rows.length, start + capacity);
+  let y = opts.top;
+  let rendered = 0;
+  for (let i = start; i < end && y <= opts.bottom; i += 1) {
+    const used = drawRow(canvas, y, opts.rows[i]!, opts.x0, opts.x1);
+    y += used;
+    rendered += 1;
+  }
+  const countItems = (slice: readonly KitRow[]): number => slice.filter((r) => r.header === undefined).length;
+  return {
+    above: countItems(opts.rows.slice(0, start)),
+    below: countItems(opts.rows.slice(end)),
+    rendered,
+  };
+}
+
+/** Paint horizontal tab pills (active tab carries the `brand -> brandEnd` gradient). */
+export function drawTabs(
+  canvas: SurfaceCanvas,
+  x: number,
+  y: number,
+  tabs: readonly { readonly id: string; readonly label: string; readonly active: boolean }[],
+  maxX: number,
+): number {
+  const t = canvas.tokens;
+  let cx = x;
+  for (const tab of tabs) {
+    const pill = ` ${tab.label} `;
+    const w = getDisplayWidth(pill);
+    if (cx + w > maxX + 1) break;
+    if (tab.active) {
+      canvas.grad(cx, y, w, t.brand, t.brandEnd);
+      canvas.put(cx, y, pill, { fg: t.selectedListItemText, bold: true });
+    } else {
+      canvas.fill(cx, y, w, 1, t.backgroundElement);
+      canvas.put(cx, y, pill, { fg: t.textMuted });
+    }
+    canvas.hitTargets.push({ id: `tab:${tab.id}`, x: cx, y, width: w, height: 1 });
+    cx += w + 1;
+  }
+  return cx;
+}
+
+/** Paint a sleek ▰▱ progress meter with progressive color. */
+export function drawMeter(
+  canvas: SurfaceCanvas,
+  x: number,
+  y: number,
+  width: number,
+  fraction: number,
+  opts?: { readonly fillColor?: string | undefined; readonly gradient?: boolean | undefined },
+): void {
+  const t = canvas.tokens;
+  const clamped = Math.max(0, Math.min(1, fraction));
+  const filled = Math.round(width * clamped);
+  for (let i = 0; i < width; i += 1) {
+    if (i < filled) {
+      const fg = opts?.gradient ? gradientAt(t.brand, t.brandEnd, i, width) : (opts?.fillColor ?? t.brand);
+      canvas.put(x + i, y, '▰', { fg });
+    } else {
+      canvas.put(x + i, y, '▱', { fg: t.borderActive });
+    }
+  }
+}
+
+/** Paint a composer-anchored popup (slash commands / @file): no backdrop dim, ┃ left bar, crisp header, brand gradient selection, clickable rows. */
+export function buildComposerPopupLayer(opts: {
+  readonly rows: readonly KitRow[];
+  readonly screenWidth: number;
+  readonly anchorY: number; // row directly above composer top cap
+  readonly maxRows?: number | undefined;
+  readonly title?: string | undefined;
+  readonly hint?: string | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+  readonly isLight?: boolean | undefined;
+}): (SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined }) | null {
+  if (opts.rows.length === 0) return null;
+  const t = resolveKitTokens(opts.tokens, opts.isLight);
+  const showHeader = Boolean(opts.title) && opts.anchorY >= 5;
+  const headerRows = showHeader ? 1 : 0;
+  const visible = Math.min(opts.maxRows ?? 7, opts.rows.length, Math.max(1, opts.anchorY - 2 - headerRows));
+  if (visible <= 0) return null;
+  const x = 2;
+  const w = Math.max(24, opts.screenWidth - 4);
+  const bodyRows = visible + headerRows;
+  const h = bodyRows + 2; // 1 cap top + header? + visible rows + 1 cap bottom
+  const canvas = new SurfaceCanvas(w, h, t);
+  canvas.fill(1, 1, w - 1, bodyRows, t.backgroundPanel);
+  for (let q = 1; q < w; q += 1) {
+    canvas.lines[0]![q] = { ...createEmptyCell(), char: '▄', fg: t.backgroundPanel, bg: '', chrome: true };
+    canvas.lines[h - 1]![q] = { ...createEmptyCell(), char: '▀', fg: t.backgroundPanel, bg: '', chrome: true };
+  }
+  canvas.put(0, 0, '╻', { fg: t.brand, bg: '' });
+  for (let r = 1; r <= bodyRows; r += 1) {
+    canvas.put(0, r, '┃', { fg: t.brand, bg: '' });
+  }
+  canvas.put(0, h - 1, '╹', { fg: t.brand, bg: '' });
+  if (showHeader && opts.title) {
+    let hx = canvas.gradFg(3, 1, '✦', t.brand, t.brandEnd);
+    hx = canvas.put(hx + 1, 1, opts.title, { fg: t.accent, bold: true });
+    canvas.put(hx + 2, 1, `${opts.rows.length}`, { fg: t.textFaint });
+    if (opts.hint) {
+      canvas.right(w - 3, 1, opts.hint, { fg: t.textFaint });
+    }
+  }
+  drawList(canvas, {
+    rows: opts.rows,
+    top: 1 + headerRows,
+    bottom: bodyRows,
+    x0: 4,
+    x1: w - 3,
+  });
+  return {
+    x,
+    y: Math.max(2, opts.anchorY - h),
+    lines: canvas.lines,
+    dim: false,
+    hitTargets: canvas.hitTargets,
+  };
+}

@@ -358,12 +358,12 @@ describe('Milestone F Round-2 Burn-Down — All 12 Findings', () => {
         },
       });
       await readyPromise;
-      expect(stripAnsi(ctrl!.getLastFrame()!.rows[0] ?? '')).toContain('high');
+      expect(stripAnsi(ctrl!.getLastFrame()!.rows.at(-1) ?? '')).toContain('high');
       ctrl!.feedInput('/mode jev-decides');
       ctrl!.feedInput('\r');
       await modeDonePromise;
-      const hdrLine = stripAnsi(ctrl!.getLastFrame()!.rows[0] ?? '');
-      expect(hdrLine).toContain('medium');
+      const statusLine = stripAnsi(ctrl!.getLastFrame()!.rows.at(-1) ?? '');
+      expect(statusLine).toContain('medium');
       ctrl!.exit();
       await loopPromise;
     } finally {
@@ -914,8 +914,8 @@ describe('Milestone F Round-2 Burn-Down — All 12 Findings', () => {
     await readyPromise;
 
     await ctrl!.openWorkspaceModal('mcp');
-    // Press 'e' to edit 'srv-one' in place: form must prefill target 'https://mcp.example.com/v1'
-    ctrl!.feedInput('e');
+    // Press Ctrl+E to edit 'srv-one' in place: form must prefill target 'https://mcp.example.com/v1'
+    ctrl!.feedInput('\x05');
     const editFormText = ctrl!.getLastFrame()!.grid.cells.map((row) => row.map((c) => c.char).join('')).join('\n');
     expect(editFormText).toContain('https://mcp.example.com/v1');
 
@@ -935,7 +935,7 @@ describe('Milestone F Round-2 Burn-Down — All 12 Findings', () => {
 
     // Now edit again and rename 'srv-one' -> 'srv-one2': must call add BEFORE remove
     rpcLog.length = 0;
-    ctrl!.feedInput('e');
+    ctrl!.feedInput('\x05');
     ctrl!.feedInput('2'); // appends '2' to Name field (formField === 0)
     ctrl!.feedInput('\r');
     await flushMicrotasks();

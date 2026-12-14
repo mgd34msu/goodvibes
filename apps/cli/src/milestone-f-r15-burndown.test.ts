@@ -220,12 +220,12 @@ describe('Area 1 R15 Burn-Down', () => {
       probeSub!(buildFullOscReplies('rgb:ffff/ffff/ffff', 'rgb:0000/0000/0000'));
       await flushMicrotasks();
 
-      // Open Context Inspector modal and verify dark modal background (`#161b22`), NOT light (`#f6f8fa`)
+      // Open Context Inspector modal and verify dark modal background (`#232438`), NOT light (`#ffffff`)
       await ctrl!.openWorkspaceModal('context');
       const frame = ctrl!.getLastFrame()!;
       const modalBgs = new Set(frame.grid.cells.flatMap((row) => row.map((c) => c.bg)).filter(Boolean));
-      expect(modalBgs.has('#161b22')).toBe(true);
-      expect(modalBgs.has('#f6f8fa')).toBe(false);
+      expect(modalBgs.has('#232438')).toBe(true);
+      expect(modalBgs.has('#ffffff')).toBe(false);
 
       ctrl!.exit();
       await loop;
@@ -280,8 +280,8 @@ describe('Area 1 R15 Burn-Down', () => {
       await ctrl!.openWorkspaceModal('context');
       const frame = ctrl!.getLastFrame()!;
       const modalBgs = new Set(frame.grid.cells.flatMap((row) => row.map((c) => c.bg)).filter(Boolean));
-      expect(modalBgs.has('#f6f8fa')).toBe(true);
-      expect(modalBgs.has('#161b22')).toBe(false);
+      expect(modalBgs.has('#ffffff')).toBe(true);
+      expect(modalBgs.has('#232438')).toBe(false);
 
       ctrl!.exit();
       await loop;
@@ -350,7 +350,7 @@ describe('Area 1 R15 Burn-Down', () => {
       await ctrl!.openWorkspaceModal('context');
       const lightFrame = ctrl!.getLastFrame()!;
       const lightBgs = new Set(lightFrame.grid.cells.flatMap((row) => row.map((c) => c.bg)).filter(Boolean));
-      expect(lightBgs.has('#f6f8fa')).toBe(true);
+      expect(lightBgs.has('#ffffff')).toBe(true);
 
       // Once a real OSC 11 dark bg reply arrives, `auto` switches to dark!
       ctrl!.feedInput('\x1b]11;rgb:0d0d/1111/1717\x1b\\');
@@ -806,16 +806,16 @@ describe('Area 1 R15 Burn-Down', () => {
 
     await ctrl!.openWorkspaceModal('model');
     expect(gridText()).toContain('Model Workspace');
-    expect(gridText()).toContain('openai/gpt-5');
-    expect(gridText()).toContain('anthropic/claude-sonnet-4');
+    expect(gridText()).toContain('openai');
+    expect(gridText()).toContain('anthropic');
 
     // Feed Ctrl+Space (\x00), FS (\x1c), and C1 (\x85) while Model Workspace modal is focused
     ctrl!.feedInput('\x00\x1c\x85');
     const afterFrame = gridText();
     expect(afterFrame).toContain('Model Workspace');
-    expect(afterFrame).toContain('openai/gpt-5');
-    expect(afterFrame).toContain('anthropic/claude-sonnet-4');
-    expect(afterFrame).not.toContain('No models match');
+    expect(afterFrame).toContain('openai');
+    expect(afterFrame).toContain('anthropic');
+    expect(afterFrame).not.toContain('No providers or models match');
 
     ctrl!.exit();
     await loop;

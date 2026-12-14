@@ -51,8 +51,11 @@ import { MuseAgentDriver } from '@goodvibes/driver-muse';
 import {
   BUILTIN_PROVIDERS,
   compactConversationHistory,
+  createOpenAiCodexPkceFlow,
   estimateConversationTokens,
+  exchangeOpenAiCodexAuthCode,
   NativeAgentDriver,
+  parseOpenAiCodexCallbackInput,
   pollCopilotDeviceAuth,
   pollDeviceCodeOAuth,
   startCopilotDeviceAuth,
@@ -238,6 +241,60 @@ export function isValidWildcardOriginPattern(entry: string): boolean {
   const labels = suffix.split('.');
   // Require at least 2 non-empty domain labels after `*.` (e.g. `*.example.com`, `*.tailnet.ts.net`), blocking `*.com`, trailing/double dots, & public suffixes
   return labels.length >= 2 && labels.every((l) => /^[a-z0-9-]+$/.test(l));
+}
+
+/**
+ * Bind an OAuth callback HTTP listener on BOTH IPv4 (`127.0.0.1`) and IPv6 (`::1`) loopback
+ * on the same port so `http://localhost:<port>/auth/callback` works regardless of whether a
+ * browser resolves `localhost` to IPv4 or IPv6. When `port === 0`, binds IPv4 first and
+ * mirrors the assigned ephemeral port on `::1`.
+ */
+export function bindDualStackLoopbackCallbackServer(
+  port: number,
+  fetchHandler: (req: Request) => Response | Promise<Response>,
+): {
+  readonly servers: Array<{ readonly port?: number | undefined; stop: (closeActive?: boolean) => void }>;
+  readonly boundPort: number;
+  readonly stop: (graceful: boolean) => void;
+} {
+  const servers: Array<{ readonly port?: number | undefined; stop: (closeActive?: boolean) => void }> = [];
+  let resolvedPort = port;
+  for (const bindHost of ['127.0.0.1', '::1'] as const) {
+    try {
+      const srv = Bun.serve({
+        hostname: bindHost,
+        port: resolvedPort,
+        fetch: fetchHandler,
+      });
+      if (resolvedPort === 0 && typeof srv.port === 'number' && srv.port > 0) {
+        resolvedPort = srv.port;
+      }
+      servers.push(srv);
+    } catch {
+      // Best-effort per address family (e.g. IPv6 disabled or stack already bound)
+    }
+  }
+  const stop = (graceful: boolean): void => {
+    if (graceful) {
+      const drainTimer = setTimeout(() => {
+        for (const srv of servers) {
+          try { srv.stop(false); } catch { /* ignore */ }
+        }
+        const forceTimer = setTimeout(() => {
+          for (const srv of servers) {
+            try { srv.stop(true); } catch { /* ignore */ }
+          }
+        }, 2_000);
+        (forceTimer as unknown as { unref?: () => void }).unref?.();
+      }, 250);
+      (drainTimer as unknown as { unref?: () => void }).unref?.();
+    } else {
+      for (const srv of servers) {
+        try { srv.stop(true); } catch { /* ignore */ }
+      }
+    }
+  };
+  return { servers, boundPort: resolvedPort, stop };
 }
 
 export function ownBrowserOrigins(
@@ -535,6 +592,7 @@ const PEER_ALLOWED_READ_METHODS = new Set([
   'drivers.status',
   'drivers.models',
   'providers.list',
+  'models.catalog',
   'fleet.list',
   'contracts.list',
   'contracts.detail',
@@ -697,6 +755,66 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   let mcpClientsCleanupRef: Map<string, { readonly client: McpStdioPluginClient | McpHttpClient; readonly toolNames: string[] }> | null = null;
   let universalHttpMcpCleanupRef: ReturnType<typeof createUniversalHttpMcpHandler> | null = null;
   let driversCleanupRef: DriverRegistry | null = null;
+  const activeSubscriptionFlows = new Map<string, {
+    readonly flowId: string;
+    readonly provider: 'openai-codex' | 'github-copilot' | 'claude-code' | 'codex';
+    readonly kind: 'pkce' | 'device-code' | 'harness';
+    status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
+    message?: string | undefined;
+    authorizationUrl?: string | undefined;
+    verificationUri?: string | undefined;
+    userCode?: string | undefined;
+    redirectUri?: string | undefined;
+    localCallbackListening?: boolean | undefined;
+    readonly expiresAt: number;
+    readonly state?: string | undefined;
+    readonly codeVerifier?: string | undefined;
+    readonly deviceCode?: string | undefined;
+    readonly domain?: string | undefined;
+    readonly harnessFlowId?: string | undefined;
+    callbackServers?: Array<{ stop: (closeActive?: boolean) => void }> | undefined;
+    callbackStopTimer?: ReturnType<typeof setTimeout> | undefined;
+    timeoutTimer?: ReturnType<typeof setTimeout> | undefined;
+  }>();
+
+  const cleanupSubscriptionFlow = (flowId: string, opts?: { readonly graceful?: boolean | undefined }): void => {
+    const f = activeSubscriptionFlows.get(flowId);
+    if (!f) return;
+    if (f.timeoutTimer) {
+      clearTimeout(f.timeoutTimer);
+      f.timeoutTimer = undefined;
+    }
+    if (f.callbackStopTimer) {
+      clearTimeout(f.callbackStopTimer);
+      f.callbackStopTimer = undefined;
+    }
+    const servers = f.callbackServers;
+    if (servers && servers.length > 0) {
+      f.callbackServers = undefined;
+      f.localCallbackListening = false;
+      if (opts?.graceful) {
+        // Let Bun.serve finish flushing the HTTP 200/400 HTML response to the browser BEFORE closing sockets
+        const drainTimer = setTimeout(() => {
+          for (const srv of servers) {
+            try { srv.stop(false); } catch { /* ignore */ }
+          }
+          const forceTimer = setTimeout(() => {
+            for (const srv of servers) {
+              try { srv.stop(true); } catch { /* ignore */ }
+            }
+          }, 2_000);
+          (forceTimer as unknown as { unref?: () => void }).unref?.();
+        }, 250);
+        (drainTimer as unknown as { unref?: () => void }).unref?.();
+        f.callbackStopTimer = drainTimer;
+      } else {
+        for (const srv of servers) {
+          try { srv.stop(true); } catch { /* ignore */ }
+        }
+      }
+    }
+  };
+
   let nativeDriverCleanupRef: NativeAgentDriver | undefined;
   let claudeDriverCleanupRef: ClaudeCodeAgentDriver | undefined;
   const daemonShutdownAbort = new AbortController();
@@ -1763,6 +1881,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       customProvidersPath: join(dataDir, 'providers.json'),
       compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
+      modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
       fallbackModels: () => {
         const raw = sink.getSetting<unknown>('model.fallbackChain', []);
         return Array.isArray(raw) ? raw.filter((m): m is string => typeof m === 'string' && m.trim().length > 0) : [];
@@ -2391,9 +2510,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
       const providerDrivers = sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
       const defaultDriver = sink.getSetting<DriverId>('drivers.default', 'native');
+      const rawDefaultModel = sink.getSetting<unknown>('model.default', null);
+      const fallbackDefaultModel = typeof rawDefaultModel === 'string' && rawDefaultModel.trim().length > 0 && rawDefaultModel.trim().toLowerCase() !== 'auto'
+        ? rawDefaultModel.trim()
+        : undefined;
+      const effectiveModel = ctx.session.model ?? fallbackDefaultModel;
       const driver = drivers.resolveForTurn({
         sessionDriverId: ctx.session.driverId,
-        model: ctx.session.model,
+        model: effectiveModel,
         defaultDriver,
         providerDrivers,
       });
@@ -2453,7 +2577,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ): boolean => {
         if (!entry) return false;
         const needsReasoningRecreate = entry.reasoningEffort !== sec.reasoning && !entry.session.setReasoningEffort;
-        const needsModelRecreate = entry.model !== ctx.session.model && (!ctx.session.model || !entry.session.setModel);
+        const needsModelRecreate = entry.model !== effectiveModel && (!effectiveModel || !entry.session.setModel);
         return (
           entry.session.driverId === driver.id
           && (driver.id === 'native' || entry.mcpGeneration === mcpConfigGeneration)
@@ -2471,11 +2595,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const candidate = cached;
         let awaitedUpdate = false;
         let updateFailedWhileEvicted = false;
-        if (ctx.session.model && ctx.session.model !== candidate.model) {
+        if (effectiveModel && effectiveModel !== candidate.model) {
           awaitedUpdate = true;
           try {
-            await candidate.session.setModel?.(ctx.session.model);
-            candidate.model = ctx.session.model;
+            await candidate.session.setModel?.(effectiveModel);
+            candidate.model = effectiveModel;
           } catch (err) {
             if (activeDriverSessions.get(ctx.session.id) === candidate) {
               throw err;
@@ -2524,7 +2648,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             && activeDriverSessions.get(ctx.session.id) === candidate
             && canReuseCached(candidate, liveSec)
             && candidate.reasoningEffort === liveSec.reasoning
-            && (!ctx.session.model || candidate.model === ctx.session.model)
+            && (!effectiveModel || candidate.model === effectiveModel)
           ) {
             reusedCached = true;
           }
@@ -2569,7 +2693,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           const started = await driver.startSession({
             sessionId: ctx.session.id,
             cwd,
-            model: ctx.session.model,
+            model: effectiveModel,
             permissionMode: attemptPermMode,
             ...(attemptOv?.turnInputParty ? { turnInputParty: attemptOv.turnInputParty } : {}),
             ...(attemptReasoning ? { reasoningEffort: attemptReasoning } : {}),
@@ -2624,7 +2748,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
         cached = {
           session: startedSession,
-          model: ctx.session.model,
+          model: effectiveModel,
           cwd,
           reasoningEffort: liveSec.reasoning,
           systemPrompt: liveSec.systemPrompt,
@@ -4863,6 +4987,60 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }),
       });
       ctx.registerRpc({
+        method: 'models.catalog',
+        riskClass: 'read',
+        description: 'Return unified model catalog merged from live provider discovery, models.dev cache, and built-in defaults',
+        inputSchema: z.object({
+          providerId: z.string().min(1).optional(),
+          includeUnconfigured: z.boolean().optional(),
+        }).optional(),
+        handler: async (p) => {
+          if (!nativeDriver) {
+            return {
+              models: [],
+              fetchedAt: null,
+              stale: false,
+              sources: { modelsDev: 0, liveProviders: 0, builtin: 0 },
+              reports: [],
+            };
+          }
+          return nativeDriver.modelCatalog.getSnapshot({
+            ...(p?.providerId ? { providerId: p.providerId } : {}),
+            ...(p?.includeUnconfigured !== undefined ? { includeUnconfigured: p.includeUnconfigured } : {}),
+          });
+        },
+      });
+      ctx.registerRpc({
+        method: 'models.refresh',
+        riskClass: 'network',
+        description: 'Refresh live models from models.dev, all configured providers, and local OpenAI-compatible runtimes',
+        inputSchema: z.object({
+          force: z.boolean().optional(),
+          providerId: z.string().min(1).optional(),
+          includeModelsDev: z.boolean().optional(),
+        }).optional(),
+        handler: async (p) => {
+          if (!nativeDriver) {
+            return {
+              models: [],
+              fetchedAt: null,
+              stale: false,
+              sources: { modelsDev: 0, liveProviders: 0, builtin: 0 },
+              reports: [],
+              refreshedProviders: 0,
+              added: 0,
+              removed: 0,
+              modelsDevStatus: 'unavailable' as const,
+            };
+          }
+          return nativeDriver.modelCatalog.refresh({
+            ...(p?.force !== undefined ? { force: p.force } : {}),
+            ...(p?.providerId ? { providerId: p.providerId } : {}),
+            ...(p?.includeModelsDev !== undefined ? { includeModelsDev: p.includeModelsDev } : {}),
+          });
+        },
+      });
+      ctx.registerRpc({
         method: 'providers.discoverLocal',
         riskClass: 'read',
         description: 'Open local runtime discovery across loopback OpenAI-compatible servers (defaults + custom endpoints) for both main LLMs and local System One models',
@@ -5054,6 +5232,331 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         },
       });
       ctx.registerRpc({
+        method: 'auth.subscription.start',
+        riskClass: 'admin',
+        description: 'Start a subscription OAuth sign-in flow (OpenAI ChatGPT/Codex PKCE + local callback, GitHub Copilot device flow, or Claude Code / Codex CLI harness)',
+        inputSchema: z.object({
+          provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex']),
+          domain: z.string().min(1).optional(),
+          remote: z.boolean().optional(),
+        }),
+        handler: async (p) => {
+          const flowId = `sub_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+          if (p.provider === 'openai-codex') {
+            // Release any prior pending OpenAI Codex callback listener on port 1455 so retries never hit EADDRINUSE or stale state
+            for (const [oldId, oldRec] of activeSubscriptionFlows.entries()) {
+              if (oldRec.provider === 'openai-codex') {
+                if (oldRec.status === 'pending') {
+                  oldRec.status = 'cancelled';
+                  oldRec.message = 'Superseded by a newer sign-in attempt.';
+                }
+                cleanupSubscriptionFlow(oldId);
+              }
+            }
+            const pkce = createOpenAiCodexPkceFlow();
+            const rec: {
+              readonly flowId: string;
+              readonly provider: 'openai-codex';
+              readonly kind: 'pkce';
+              status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
+              message?: string | undefined;
+              authorizationUrl: string;
+              redirectUri: string;
+              localCallbackListening: boolean;
+              readonly expiresAt: number;
+              readonly state: string;
+              readonly codeVerifier: string;
+              callbackServers?: Array<{ stop: (closeActive?: boolean) => void }> | undefined;
+              callbackStopTimer?: ReturnType<typeof setTimeout> | undefined;
+              timeoutTimer?: ReturnType<typeof setTimeout> | undefined;
+            } = {
+              flowId,
+              provider: 'openai-codex',
+              kind: 'pkce',
+              status: 'pending',
+              authorizationUrl: pkce.authorizationUrl,
+              redirectUri: pkce.redirectUri,
+              localCallbackListening: false,
+              expiresAt: pkce.expiresAt,
+              state: pkce.state,
+              codeVerifier: pkce.codeVerifier,
+            };
+            // Bind dual-stack loopback listeners (127.0.0.1:1455 + [::1]:1455) so `http://localhost:1455/auth/callback`
+            // works in every browser regardless of IPv4 vs IPv6 localhost resolution (falls back to paste if port busy).
+            if (!p.remote) {
+              let handlingCallback = false;
+              const handleOAuthCallback = async (req: Request): Promise<Response> => {
+                const url = new URL(req.url);
+                if (url.pathname === '/favicon.ico') {
+                  return new Response(null, { status: 204, headers: { connection: 'close' } });
+                }
+                if (url.pathname !== '/auth/callback') {
+                  return new Response('Not found', { status: 404, headers: { connection: 'close' } });
+                }
+                if (rec.status === 'authorized') {
+                  return new Response(
+                    '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in to GoodVibes</h2><p>OpenAI ChatGPT / Codex subscription connected. You can close this browser tab.</p></body></html>',
+                    { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+                  );
+                }
+                if (handlingCallback) {
+                  return new Response(
+                    '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Completing sign-in…</h2><p>GoodVibes is finishing your OpenAI ChatGPT / Codex sign-in. You can return to GoodVibes.</p></body></html>',
+                    { status: 202, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+                  );
+                }
+                handlingCallback = true;
+                try {
+                  const parsed = parseOpenAiCodexCallbackInput(url.toString(), rec.state);
+                  const bundle = await exchangeOpenAiCodexAuthCode({
+                    code: parsed.code,
+                    codeVerifier: rec.codeVerifier,
+                    redirectUri: rec.redirectUri,
+                  });
+                  secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
+                  if (bundle.refreshToken) {
+                    secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
+                  }
+                  nativeDriver?.providerHealth.clearProvider('openai-codex');
+                  rec.status = 'authorized';
+                  rec.message = 'Signed in to OpenAI ChatGPT / Codex subscription.';
+                  void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
+                  cleanupSubscriptionFlow(flowId, { graceful: true });
+                  return new Response(
+                    '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in to GoodVibes</h2><p>OpenAI ChatGPT / Codex subscription connected. You can close this browser tab.</p></body></html>',
+                    { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+                  );
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  rec.status = 'error';
+                  rec.message = msg;
+                  cleanupSubscriptionFlow(flowId, { graceful: true });
+                  return new Response(
+                    `<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in failed</h2><p>${msg.replace(/</g, '&lt;')}</p></body></html>`,
+                    { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
+                  );
+                } finally {
+                  handlingCallback = false;
+                }
+              };
+              const bound = bindDualStackLoopbackCallbackServer(1455, handleOAuthCallback);
+              if (bound.servers.length > 0) {
+                rec.callbackServers = bound.servers;
+                rec.localCallbackListening = true;
+              } else {
+                rec.localCallbackListening = false;
+              }
+            }
+            rec.timeoutTimer = setTimeout(() => {
+              if (rec.status === 'pending') {
+                rec.status = 'expired';
+                rec.message = 'Sign-in flow expired; restart to try again.';
+              }
+              cleanupSubscriptionFlow(flowId);
+            }, 10 * 60 * 1000);
+            (rec.timeoutTimer as unknown as { unref?: () => void }).unref?.();
+            activeSubscriptionFlows.set(flowId, rec);
+            return {
+              flowId,
+              provider: rec.provider,
+              kind: rec.kind,
+              status: rec.status,
+              authorizationUrl: rec.authorizationUrl,
+              redirectUri: rec.redirectUri,
+              localCallbackListening: rec.localCallbackListening,
+              expiresInSec: 600,
+            };
+          }
+
+          if (p.provider === 'github-copilot') {
+            const flow = await startCopilotDeviceAuth({ domain: p.domain });
+            activeSubscriptionFlows.set(flowId, {
+              flowId,
+              provider: 'github-copilot',
+              kind: 'device-code',
+              status: 'pending',
+              verificationUri: flow.verificationUri,
+              userCode: flow.userCode,
+              deviceCode: flow.deviceCode,
+              domain: p.domain,
+              expiresAt: Date.now() + flow.expiresInSec * 1000,
+            });
+            return {
+              flowId,
+              provider: 'github-copilot' as const,
+              kind: 'device-code' as const,
+              status: 'pending' as const,
+              verificationUri: flow.verificationUri,
+              userCode: flow.userCode,
+              intervalSec: flow.intervalSec,
+              expiresInSec: flow.expiresInSec,
+            };
+          }
+
+          const started = await harnessProviderService.startAuthLogin(p.provider, { remote: p.remote });
+          activeSubscriptionFlows.set(flowId, {
+            flowId,
+            provider: p.provider,
+            kind: 'harness',
+            status: started.status === 'succeeded' ? 'authorized' : started.status === 'failed' ? 'error' : 'pending',
+            authorizationUrl: started.authUrl,
+            message: started.error,
+            harnessFlowId: started.flowId,
+            expiresAt: Date.now() + 10 * 60 * 1000,
+          });
+          return {
+            flowId,
+            provider: p.provider,
+            kind: 'harness' as const,
+            status: started.status === 'succeeded' ? 'authorized' : started.status === 'failed' ? 'error' : 'pending',
+            authorizationUrl: started.authUrl,
+            message: started.error,
+            expiresInSec: 600,
+          };
+        },
+      });
+      ctx.registerRpc({
+        method: 'auth.subscription.status',
+        riskClass: 'admin',
+        description: 'Poll or read the live state of an active subscription OAuth sign-in flow',
+        inputSchema: z.object({ flowId: z.string().min(1) }),
+        handler: async (p) => {
+          const rec = activeSubscriptionFlows.get(p.flowId);
+          if (!rec) {
+            return { flowId: p.flowId, status: 'expired' as const, message: 'Sign-in flow not found or expired.' };
+          }
+          if (rec.status === 'pending' && Date.now() > rec.expiresAt) {
+            rec.status = 'expired';
+            rec.message = 'Sign-in flow expired.';
+            cleanupSubscriptionFlow(p.flowId);
+          }
+          if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode) {
+            const polled = await pollCopilotDeviceAuth({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err) => ({
+              status: 'error' as const,
+              error: err instanceof Error ? err.message : String(err),
+            }));
+            if (polled.status === 'authorized') {
+              const targetKey = 'GITHUB_COPILOT_TOKEN';
+              const valueToStore = polled.domain !== 'github.com'
+                ? JSON.stringify({ token: polled.accessToken, domain: polled.domain })
+                : polled.accessToken;
+              secrets.set(targetKey, valueToStore, 'daemon-needed');
+              nativeDriver?.providerHealth.clearProvider('github-copilot');
+              rec.status = 'authorized';
+              rec.message = 'Signed in to GitHub Copilot.';
+              void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'github-copilot' }).catch(() => {});
+            } else if (polled.status === 'error') {
+              rec.status = 'error';
+              rec.message = polled.error || 'GitHub Copilot sign-in failed.';
+            }
+          } else if (rec.status === 'pending' && rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
+            const snap = harnessProviderService.getAuthFlow(rec.provider, rec.harnessFlowId);
+            if (snap) {
+              if (snap.authUrl) rec.authorizationUrl = snap.authUrl;
+              if (snap.status === 'succeeded') {
+                rec.status = 'authorized';
+                rec.message = `Signed in to ${rec.provider}.`;
+              } else if (snap.status === 'failed') {
+                rec.status = 'error';
+                rec.message = snap.error ?? 'Sign-in failed.';
+              } else if (snap.status === 'cancelled') {
+                rec.status = 'cancelled';
+                rec.message = 'Sign-in cancelled.';
+              }
+            }
+          }
+          return {
+            flowId: rec.flowId,
+            provider: rec.provider,
+            kind: rec.kind,
+            status: rec.status,
+            ...(rec.message ? { message: rec.message } : {}),
+            ...(rec.authorizationUrl ? { authorizationUrl: rec.authorizationUrl } : {}),
+            ...(rec.verificationUri ? { verificationUri: rec.verificationUri } : {}),
+            ...(rec.userCode ? { userCode: rec.userCode } : {}),
+            ...(rec.localCallbackListening !== undefined ? { localCallbackListening: rec.localCallbackListening } : {}),
+          };
+        },
+      });
+      ctx.registerRpc({
+        method: 'auth.subscription.complete',
+        riskClass: 'admin',
+        description: 'Complete a subscription OAuth flow by submitting a pasted callback URL or authorization code',
+        inputSchema: z.object({
+          flowId: z.string().min(1),
+          codeOrUrl: z.string().min(1),
+        }),
+        handler: async (p) => {
+          const rec = activeSubscriptionFlows.get(p.flowId);
+          if (!rec) throw new Error('Sign-in flow not found or expired');
+          if (rec.kind === 'pkce' && rec.provider === 'openai-codex' && rec.state && rec.codeVerifier) {
+            const parsed = parseOpenAiCodexCallbackInput(p.codeOrUrl, rec.state);
+            const bundle = await exchangeOpenAiCodexAuthCode({
+              code: parsed.code,
+              codeVerifier: rec.codeVerifier,
+              redirectUri: rec.redirectUri,
+            });
+            secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
+            if (bundle.refreshToken) {
+              secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
+            }
+            nativeDriver?.providerHealth.clearProvider('openai-codex');
+            rec.status = 'authorized';
+            rec.message = 'Signed in to OpenAI ChatGPT / Codex subscription.';
+            cleanupSubscriptionFlow(p.flowId);
+            void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
+            return { status: 'authorized' as const, provider: rec.provider, message: rec.message };
+          }
+          if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
+            const res = await harnessProviderService.submitAuthCode(rec.provider, rec.harnessFlowId, p.codeOrUrl.trim());
+            rec.status = res.status === 'succeeded' ? 'authorized' : res.status === 'failed' ? 'error' : 'pending';
+            rec.message = res.error ?? (rec.status === 'authorized' ? `Signed in to ${rec.provider}.` : undefined);
+            return { status: rec.status, provider: rec.provider, ...(rec.message ? { message: rec.message } : {}) };
+          }
+          throw new Error(`Flow "${p.flowId}" does not accept manual code completion`);
+        },
+      });
+      ctx.registerRpc({
+        method: 'auth.subscription.cancel',
+        riskClass: 'admin',
+        description: 'Cancel an active subscription OAuth sign-in flow and close any callback listener',
+        inputSchema: z.object({ flowId: z.string().min(1) }),
+        handler: async (p) => {
+          const rec = activeSubscriptionFlows.get(p.flowId);
+          if (!rec) return { cancelled: false };
+          rec.status = 'cancelled';
+          cleanupSubscriptionFlow(p.flowId);
+          if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
+            await harnessProviderService.cancelAuthLogin(rec.provider, rec.harnessFlowId).catch(() => {});
+          }
+          activeSubscriptionFlows.delete(p.flowId);
+          return { cancelled: true };
+        },
+      });
+      ctx.registerRpc({
+        method: 'auth.subscription.logout',
+        riskClass: 'admin',
+        description: 'Sign out of a subscription provider and remove stored encrypted tokens',
+        inputSchema: z.object({
+          provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex']),
+        }),
+        handler: async (p) => {
+          if (p.provider === 'openai-codex') {
+            secrets.delete('OPENAI_CODEX_ACCESS_TOKEN');
+            secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
+            nativeDriver?.providerHealth.clearProvider('openai-codex');
+            return { loggedOut: true, provider: p.provider };
+          }
+          if (p.provider === 'github-copilot') {
+            secrets.delete('GITHUB_COPILOT_TOKEN');
+            nativeDriver?.providerHealth.clearProvider('github-copilot');
+            return { loggedOut: true, provider: p.provider };
+          }
+          await harnessProviderService.logoutAuth(p.provider);
+          return { loggedOut: true, provider: p.provider };
+        },
+      });
+      ctx.registerRpc({
         method: 'drivers.status',
         riskClass: 'read',
         description: 'Probe status of all registered AgentDrivers',
@@ -5215,6 +5718,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           }
           if (p.key === 'permissions.neverRun') {
             throw new Error('Use permissions.neverRun.add / permissions.neverRun.remove to modify never-run patterns');
+          }
+          if (p.key === 'model.default') {
+            if (p.value !== null && typeof p.value !== 'string') {
+              throw new Error('model.default must be a string or null');
+            }
+            const nextDefault = engine.setDefaultModel(p.value);
+            notifySettingChanged(p.key, nextDefault);
+            return { ok: true };
           }
           if (p.key === 'model.reasoningEffort') {
             const parsed = ReasoningEffortSchema.safeParse(p.value);
@@ -8053,6 +8564,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
   if (dbPath !== ':memory:') {
     bootRollback.markBootHealthy();
+    if (nativeDriver && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
+      void nativeDriver.modelCatalog.refresh({ force: false }).catch(() => {});
+    }
   }
   autoUpdater.start();
 
@@ -8111,6 +8625,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         try { await ds.session.stop(); } catch { /* ignore */ }
       }
       activeDriverSessions.clear();
+      for (const fid of [...activeSubscriptionFlows.keys()]) {
+        try { cleanupSubscriptionFlow(fid); } catch { /* ignore */ }
+      }
+      activeSubscriptionFlows.clear();
       try { nativeDriver?.dispose(); } catch { /* ignore */ }
       try { claudeDriver?.dispose(); } catch { /* ignore */ }
       for (const d of drivers.list()) {

@@ -572,7 +572,7 @@ describe('Milestone F — Selection, Clipboard, Bookmarks, Palette Probe, Keybin
       },
       0,
     );
-    expect(frame.rows[0]).toContain('YOLO!');
+    expect(frame.rows.at(-1) ?? '').toContain('YOLO!');
   });
 
   test('cell-grid & width hardening: resize clear inside DEC 2026, combining marks on wide glyphs, APC skip, OSC 8 wrap preservation', () => {
@@ -729,16 +729,16 @@ describe('Milestone F — Selection, Clipboard, Bookmarks, Palette Probe, Keybin
 
       expect(controller).toBeDefined();
 
-      // 1. Open interactive Model Workspace, press `g` to switch groupBy, then standalone `Esc` to close!
+      // 1. Open interactive Model Workspace, press `Ctrl+G` to switch groupBy, then standalone `Esc` to close!
       await controller!.openWorkspaceModal('model');
       const modelFrame1 = controller!.getLastFrame()!;
       const gridText1 = modelFrame1.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
       expect(gridText1).toContain('Model Workspace');
-      expect(gridText1).toContain('[group:provider]');
+      expect(gridText1).toContain('group: provider');
 
-      controller!.feedInput('g');
+      controller!.feedInput('\x07'); // Ctrl+G cycles groupBy (bare 'g' types into search bar!)
       const gridText2 = controller!.getLastFrame()!.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
-      expect(gridText2).toContain('[group:family]');
+      expect(gridText2).toContain('group: family');
 
       // Standalone Esc MUST close modal immediately (never swallowed)
       controller!.feedInput('\x1b');
@@ -747,12 +747,26 @@ describe('Milestone F — Selection, Clipboard, Bookmarks, Palette Probe, Keybin
 
       // 2. Open Changes modal with real computeSemanticDiff chip and cycle scope with `v`
       await controller!.openWorkspaceModal('changes');
-      const chg1 = controller!.getLastFrame()!.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
-      expect(chg1).toContain('Scope: [working]');
+      const chg1Frame = controller!.getLastFrame()!;
+      const chg1 = chg1Frame.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
+      expect(chg1).toContain('working');
+      expect(chg1).toContain('staged');
       expect(chg1).toContain('+function b');
+      // Active `working` tab has bold selected ink; cycling `v` activates `staged` tab
+      const findTabBold = (frame: typeof chg1Frame, label: string): boolean => {
+        for (const row of frame.grid.cells) {
+          const text = row.map((c) => c.char || ' ').join('');
+          const idx = text.indexOf(label);
+          if (idx >= 0 && row[idx]?.bold) return true;
+        }
+        return false;
+      };
+      expect(findTabBold(chg1Frame, 'working')).toBe(true);
+      expect(findTabBold(chg1Frame, 'staged')).toBe(false);
       controller!.feedInput('v');
-      const chg2 = controller!.getLastFrame()!.grid.cells.map((r) => r.map((c) => c.char).join('')).join('\n');
-      expect(chg2).toContain('Scope: [staged]');
+      const chg2Frame = controller!.getLastFrame()!;
+      expect(findTabBold(chg2Frame, 'staged')).toBe(true);
+      expect(findTabBold(chg2Frame, 'working')).toBe(false);
       controller!.feedInput('\x1b');
 
       // 3. Emit streamed delta + usage + completed and verify `[usage: ...]` is NOT wiped by stream commit!

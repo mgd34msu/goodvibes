@@ -177,7 +177,7 @@ describe('Milestone K Area 1 Burndown (A1-R17-1..5)', () => {
     emitEvent(makeEnvelope(11, s1.id, { type: 'turn.failed', sessionId: s1.id, turnId: 't3', assistantMessageId: 'a3', error: 'upstream boom' }));
     const failText = readHistoryText(ctrl);
     expect(failText).toContain('[usage: 77 in / 3 out]');
-    expect(failText).toContain('Error: upstream boom');
+    expect(failText).toContain('✕ upstream boom');
 
     // 4. Out-of-band usage when !turnActive renders immediately
     emitEvent(makeEnvelope(12, s1.id, { type: 'turn.usage', sessionId: s1.id, turnId: 't3', usage: { inputTokens: 9, outputTokens: 1 } }));
@@ -252,8 +252,8 @@ describe('Milestone K Area 1 Burndown (A1-R17-1..5)', () => {
     await flushMicrotasks();
     expect(executedLines).toEqual(['Inspect @missing-file.ts please']);
     const histText = readHistoryText(ctrl);
-    // User prompt echoed into transcript (which also dismisses splash) and @file warning surfaced
-    expect(histText).toContain('❯ Inspect @missing-file.ts please');
+    // User prompt echoed into transcript as a sleek tinted card (dismissing splash) and @file warning surfaced
+    expect(histText).toContain('┃  Inspect @missing-file.ts please');
     expect(histText).toContain('Warning: @missing-file.ts not found');
 
     ctrl!.exit();

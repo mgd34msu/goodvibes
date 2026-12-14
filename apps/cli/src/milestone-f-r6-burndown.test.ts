@@ -201,11 +201,11 @@ describe('Milestone F Round 6 Clean-Room Audit Burn-Down (All 8 Findings)', () =
     expect(hostState.modeOverride).toBe('plan');
     expect(hostState.autonomyLevel).toBe('off');
 
-    // 3. Command Palette -> `__modal:autonomy` -> switch to `high`
+    // 3. Command Palette -> `__modal:autonomy` -> interactive Autonomy Slider (`off` -> right x3 -> `high`)
     ctrl!.feedInput('\x0b');
-    ctrl!.feedInput('Autonomy Level Dial\r');
+    ctrl!.feedInput('Autonomy Slider\r');
     await flushMicrotasks();
-    ctrl!.feedInput('high\r');
+    ctrl!.feedInput('\x1b[C\x1b[C\x1b[C\r');
     await flushMicrotasks();
     expect(hostState.autonomyLevel).toBe('high');
     expect(hostState.modeOverride).toBe('jev-decides');
@@ -459,16 +459,16 @@ describe('Milestone F Round 6 Clean-Room Audit Burn-Down (All 8 Findings)', () =
     ctrl!.feedInput('\x1b]');
     ctrl!.feedInput('1');
     ctrl!.feedInput('a');
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'))).toContain('❯ 1a');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'))).toContain('┃  1a');
 
     // Truncated late OSC 11 followed by Esc clears composer cleanly instead of swallowing Esc
     ctrl!.feedInput('\x1b]11;rgb:0000');
     ctrl!.feedInput('\x1b');
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'))).not.toContain('❯ 1a');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'))).not.toContain('┃  1a');
 
     // Subsequent typing after truncated OSC + Esc works immediately
     ctrl!.feedInput('hello');
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'))).toContain('❯ hello');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'))).toContain('┃  hello');
 
     ctrl!.exit();
     await loopPromise;

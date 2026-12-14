@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
@@ -43,7 +45,6 @@ export const CORE_SLASH_COMMANDS: ReadonlySet<string> = new Set([
 
 /** Canonical set of slash commands that expect arguments (palette selection prefills `/<cmd> ` instead of executing argumentless). */
 export const PARAMETERIZED_SLASH_COMMANDS: ReadonlySet<string> = new Set([
-  'model',
   'driver',
   'mode',
   'effort',
@@ -57,10 +58,51 @@ export const PARAMETERIZED_SLASH_COMMANDS: ReadonlySet<string> = new Set([
   'approve',
   'deny',
   'rollback',
-  'settings',
   'secret',
   'login',
 ]);
+
+export type ResourceInspectorModalKind =
+  | 'memory'
+  | 'knowledge'
+  | 'skills'
+  | 'hooks'
+  | 'workflows'
+  | 'schedules'
+  | 'channels'
+  | 'templates'
+  | 'browser'
+  | 'ssh'
+  | 'cluster'
+  | 'worktrees'
+  | 'work'
+  | 'checkpoints';
+
+export type WorkspaceModalKind =
+  | 'context'
+  | 'compaction'
+  | 'changes'
+  | 'bookmarks'
+  | 'mcp'
+  | 'model'
+  | 'providers'
+  | 'drivers'
+  | 'permissions'
+  | 'effort'
+  | 'setup'
+  | 'settings'
+  | 'autonomy'
+  | 'theme'
+  | 'sessions'
+  | 'modules'
+  | 'help'
+  | ResourceInspectorModalKind;
+
+export interface WorkspaceModalOptions {
+  readonly initialQuery?: string | undefined;
+  readonly initialTab?: string | undefined;
+  readonly autoConfigure?: boolean | undefined;
+}
 
 export interface SlashCommandContext {
   readonly client: GoodVibesClient;
@@ -77,7 +119,7 @@ export interface SlashCommandContext {
   readonly onModeChanged?: ((mode: PermissionMode) => Promise<void> | void) | undefined;
   readonly onAutonomyChanged?: ((level: AutonomyLevel, mode: PermissionMode) => Promise<void> | void) | undefined;
   readonly openPalette?: (() => Promise<void>) | undefined;
-  readonly openWorkspaceModal?: ((kind: 'context' | 'compaction' | 'changes' | 'bookmarks' | 'mcp' | 'model' | 'setup') => Promise<void> | void) | undefined;
+  readonly openWorkspaceModal?: ((kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void> | void) | undefined;
   readonly clearScreen?: (() => void) | undefined;
   readonly pushUndoPrompt?: (prompt: string) => void;
   readonly popUndoPrompt?: () => string | undefined;
@@ -152,10 +194,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'help',
       aliases: ['?'],
       category: 'system',
-      summary: 'Show essential slash commands and navigation shortcuts (use "/help all" for every palette action)',
+      summary: 'Open interactive help & shortcuts modal (or "/help all" / "/help <cmd>")',
       usage: '/help [all|command]',
-      run(args, ctx) {
+      async run(args, ctx) {
         const filter = args[0]?.replace(/^\//, '').toLowerCase();
+        if (!filter && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('help');
+          return;
+        }
         if (filter === 'all') {
           const lines = commands.map((c) => `  /${c.name.padEnd(14)} ${c.summary} (${c.usage})`);
           ctx.write(`All GoodVibes Actions (${commands.length} — also searchable via Ctrl+K / /menu):\n${lines.join('\n')}\n`);
@@ -211,9 +257,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'sessions',
       aliases: ['ls'],
       category: 'session',
-      summary: 'List recent sessions in the daemon',
+      summary: 'Open interactive Session Picker modal (or list recent sessions)',
       usage: '/sessions',
-      run(_args, ctx) {
+      async run(_args, ctx) {
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('sessions');
+          return;
+        }
         const sessions = ctx.client.getState().sessions;
         if (sessions.length === 0) { ctx.write('No sessions found.\n'); return; }
         const lines = sessions.slice(0, 20).map((s) =>
@@ -626,6 +676,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Created work contract ${sanitizeDisplayText(created.id)} ("${sanitizeDisplayText(created.title)}").\n`);
           return;
         }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('work');
+          return;
+        }
         const res = await callWithAutoEnable<{ contracts: Array<{ id: string; title: string; status: string }> }>(
           ctx,
           'mod-contracts',
@@ -641,16 +695,25 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'driver',
       category: 'model',
-      summary: 'Switch active session AgentDriver',
-      usage: `/driver <${DRIVER_IDS.join('|')}>`,
+      summary: 'Open interactive Drivers & Harnesses modal, or switch active session AgentDriver',
+      usage: `/driver [<${DRIVER_IDS.join('|')}>]`,
       complete: (a) => (a.length <= 1 ? DRIVER_IDS : []),
       async run(args, ctx) {
         const next = args[0] as DriverId | undefined;
-        if (!next || !DRIVER_IDS.includes(next)) {
+        if (!next) {
+          if (ctx.openWorkspaceModal) {
+            await ctx.openWorkspaceModal('drivers');
+            return;
+          }
+          ctx.write(`Usage: /driver <${DRIVER_IDS.join('|')}>\n`);
+          return;
+        }
+        if (!DRIVER_IDS.includes(next)) {
           ctx.write(`Usage: /driver <${DRIVER_IDS.join('|')}>\n`);
           return;
         }
         await ctx.client.call('session.update', { sessionId: ctx.sessionId, driverId: next });
+        await ctx.client.call('settings.set', { key: 'drivers.default', value: next }).catch(() => {});
         ctx.refreshStatus?.();
         ctx.write(`Session driver switched to "${next}".\n`);
       },
@@ -658,9 +721,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'drivers',
       category: 'model',
-      summary: 'Probe installation status and routing of all AgentDrivers',
+      summary: 'Open interactive AgentDrivers & Harnesses modal (or probe installation status)',
       usage: '/drivers',
       async run(_args, ctx) {
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('drivers');
+          return;
+        }
         const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
         for (const d of res.drivers) {
           const authTag = d.authenticated ? ' [auth]' : '';
@@ -670,16 +737,26 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     }),
     defineCommand({
       name: 'model',
+      aliases: ['models'],
       category: 'model',
-      summary: 'Set or clear active session model',
-      usage: '/model <provider/model|default>',
+      summary: 'Open interactive Model Workspace modal, or set active session model directly',
+      usage: '/model [<provider/model|default>]',
       async run(args, ctx) {
         const model = args[0];
-        if (!model) { ctx.write('Usage: /model <provider/model|default>\n'); return; }
+        if (!model) {
+          if (ctx.openWorkspaceModal) {
+            await ctx.openWorkspaceModal('model');
+            return;
+          }
+          ctx.write('Usage: /model <provider/model|default>\n');
+          return;
+        }
+        const nextModel = model === 'default' ? null : model;
         await ctx.client.call('session.update', {
           sessionId: ctx.sessionId,
-          model: model === 'default' ? null : model,
+          model: nextModel,
         });
+        await ctx.client.call('settings.set', { key: 'model.default', value: nextModel }).catch(() => {});
         ctx.refreshStatus?.();
         ctx.write(model === 'default' ? 'Session model reset to default.\n' : `Session model set to "${sanitizeDisplayText(model)}".\n`);
       },
@@ -687,12 +764,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'effort',
       category: 'model',
-      summary: 'Set default reasoning effort level',
-      usage: `/effort <${REASONING_EFFORTS.join('|')}>`,
+      summary: 'Open Reasoning Effort picker modal, or set default reasoning effort directly',
+      usage: `/effort [<${REASONING_EFFORTS.join('|')}>]`,
       complete: (a) => (a.length <= 1 ? REASONING_EFFORTS : []),
       async run(args, ctx) {
         const eff = args[0] as ReasoningEffort | undefined;
-        if (!eff || !REASONING_EFFORTS.includes(eff)) {
+        if (!eff) {
+          if (ctx.openWorkspaceModal) {
+            await ctx.openWorkspaceModal('effort');
+            return;
+          }
+          ctx.write(`Usage: /effort <${REASONING_EFFORTS.join('|')}>\n`);
+          return;
+        }
+        if (!REASONING_EFFORTS.includes(eff)) {
           ctx.write(`Usage: /effort <${REASONING_EFFORTS.join('|')}>\n`);
           return;
         }
@@ -703,12 +788,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'providers',
       category: 'model',
-      summary: 'List all 50 built-in native model providers and configuration status',
+      summary: 'Open interactive Providers & Auth workspace modal across all 50+ providers',
       usage: '/providers [filter]',
       async run(args, ctx) {
-        const filter = (args[0] ?? '').toLowerCase();
+        const filter = args.join(' ').trim();
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('providers', filter ? { initialQuery: filter } : undefined);
+          return;
+        }
+        const q = filter.toLowerCase();
         const res = await ctx.client.call<{ providers: Array<{ id: string; displayName: string; configured: boolean; defaultModels: readonly string[] }> }>('providers.list', {});
-        const matched = res.providers.filter((p) => !filter || p.id.includes(filter) || p.displayName.toLowerCase().includes(filter));
+        const matched = res.providers.filter((p) => !q || p.id.includes(q) || p.displayName.toLowerCase().includes(q));
         for (const p of matched.slice(0, 30)) {
           ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(p.displayName)} (${sanitizeDisplayText(p.defaultModels[0] ?? '')})\n`);
         }
@@ -725,6 +815,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? AUTONOMY_LEVELS : []),
       async run(args, ctx) {
         if (!args[0]) {
+          if (ctx.openWorkspaceModal) {
+            await ctx.openWorkspaceModal('autonomy');
+            return;
+          }
           const res = await ctx.client.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', {});
           ctx.write(`Autonomy: ${res.spec.label} (${res.level}) — ${res.spec.description}\n`);
           ctx.write(`Levels: ${AUTONOMY_LEVEL_SPECS.map((s) => `${s.level} (${s.label})`).join(' | ')}\n`);
@@ -753,7 +847,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? PERMISSION_MODES : []),
       async run(args, ctx) {
         const mode = args[0] as PermissionMode | undefined;
-        if (!mode || !PERMISSION_MODES.includes(mode)) {
+        if (!mode) {
+          if (ctx.openWorkspaceModal) {
+            await ctx.openWorkspaceModal('autonomy');
+            return;
+          }
+          ctx.write(`Usage: /mode <${PERMISSION_MODES.join('|')}>\n`);
+          return;
+        }
+        if (!PERMISSION_MODES.includes(mode)) {
           ctx.write(`Usage: /mode <${PERMISSION_MODES.join('|')}>\n`);
           return;
         }
@@ -766,7 +868,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'permissions',
       category: 'permissions',
-      summary: 'Inspect permission mode, durable rules, and owner never-run patterns',
+      summary: 'Open Permissions & Safety modal (or manage durable rules and never-run patterns)',
       usage: '/permissions [never-run list|never-run add <pattern>|never-run remove <id>]',
       complete: (a) => (a.length <= 1 ? ['never-run'] : a[0] === 'never-run' && a.length === 2 ? ['list', 'add', 'remove'] : []),
       async run(args, ctx) {
@@ -782,8 +884,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write(`Removed never-run pattern ${sanitizeDisplayText(args[2])}.\n`);
             return;
           }
+          if (ctx.openWorkspaceModal) {
+            await ctx.openWorkspaceModal('permissions', { initialTab: 'never-run' });
+            return;
+          }
           const res = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string; label?: string }> }>('permissions.neverRun.list', {});
           for (const p of res.patterns) ctx.write(`  ${sanitizeDisplayText(p.id)}  ${sanitizeDisplayText(p.pattern)}${p.label ? ` (${sanitizeDisplayText(p.label)})` : ''}\n`);
+          return;
+        }
+        if (!args[0] && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('permissions', { initialTab: 'rules' });
           return;
         }
         const st = ctx.client.getState();
@@ -806,6 +916,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             : `Session ${ctx.sessionId} had no active untrusted-content exposure.\n`);
           return;
         }
+        if (!args[0] && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('permissions', { initialTab: 'exposure' });
+          return;
+        }
         const res = await ctx.client.call<{
           sessionId: string;
           exposures: Array<{ surface: string; origin: string; at: number }>;
@@ -825,7 +939,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'rules',
       category: 'permissions',
-      summary: 'List, add, or revoke remembered permission rules',
+      summary: 'Open Permissions Rules modal (or list, add, or revoke remembered rules)',
       usage: '/rules [list|add <allow|deny> <tool> [workspace|always]|revoke <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'revoke'] : a[0] === 'add' && a.length === 2 ? ['allow', 'deny'] : []),
       async run(args, ctx) {
@@ -843,6 +957,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ...(scope === 'workspace' ? { workspaceRoot: ctx.cwd } : {}),
           });
           ctx.write(`Added ${args[1]} rule for "${sanitizeDisplayText(args[2])}" (${scope}).\n`);
+          return;
+        }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('permissions', { initialTab: 'rules' });
           return;
         }
         const res = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string }> }>('permissions.rules.list', {});
@@ -881,9 +999,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'diff',
       category: 'workspace',
-      summary: 'Show Git branch status and working tree diff summary',
+      summary: 'Open interactive Changes & Diff Review modal (or print Git status summary)',
       usage: '/diff',
       async run(_args, ctx) {
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('changes');
+          return;
+        }
         const st = await ctx.client.call<{ branch: string; totalAdditions: number; totalDeletions: number; files: Array<{ path: string; additions: number; deletions: number }> }>('git.status', { cwd: ctx.cwd });
         ctx.write(`Branch: ${sanitizeDisplayText(st.branch)} (+${st.totalAdditions} / -${st.totalDeletions})\n`);
         for (const f of st.files) ctx.write(`  ${sanitizeDisplayText(f.path)} (+${f.additions}/-${f.deletions})\n`);
@@ -892,9 +1014,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'changes',
       category: 'workspace',
-      summary: 'Show full unified Git diff of uncommitted changes',
+      summary: 'Open interactive Changes & Diff Review modal (or print unified Git diff)',
       usage: '/changes',
       async run(_args, ctx) {
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('changes');
+          return;
+        }
         const res = await ctx.client.call<{ diff: string }>('git.diff', { cwd: ctx.cwd });
         const safeDiff = stripAllAnsi(res.diff);
         ctx.write(safeDiff.trim() ? `${safeDiff}\n` : 'Working tree clean.\n');
@@ -908,6 +1034,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['create', 'list', 'restore'] : []),
       async run(args, ctx) {
         if (args[0] === 'list') {
+          if (ctx.openWorkspaceModal) {
+            await ctx.openWorkspaceModal('checkpoints');
+            return;
+          }
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           if (cps.length === 0) { ctx.write('No checkpoints in active session.\n'); return; }
           for (const cp of cps) ctx.write(`  ${sanitizeDisplayText(cp.id)}  ${sanitizeDisplayText(cp.commitSha.slice(0, 8))}  ${sanitizeDisplayText(cp.label)}\n`);
@@ -965,6 +1095,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Removed worktree ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('worktrees');
+          return;
+        }
         const res = await ctx.client.call<{ worktrees: Array<{ branch: string; path: string; isMain: boolean }> }>('git.worktree.list', { cwd: ctx.cwd });
         for (const w of res.worktrees) ctx.write(`  ${sanitizeDisplayText(w.branch)}${w.isMain ? ' (main)' : ''} — ${sanitizeDisplayText(w.path)}\n`);
       },
@@ -981,6 +1115,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if ((args[0] === 'enable' || args[0] === 'disable') && args[1]) {
           await ctx.client.call('modules.setEnabled', { moduleId: args[1], enabled: args[0] === 'enable' });
           ctx.write(`Module "${sanitizeDisplayText(args[1])}" ${args[0]}d.\n`);
+          return;
+        }
+        if (!args[0] && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('modules');
           return;
         }
         const res = await ctx.client.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {});
@@ -1013,6 +1151,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Connected MCP server "${sanitizeDisplayText(args[1])}".\n`);
           return;
         }
+        if (!args[0] && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('mcp');
+          return;
+        }
         const res = await ctx.client.call<{ servers: Array<{ id: string; transport: string; toolCount: number }> }>('mcp.servers.list', {});
         if (res.servers.length === 0) { ctx.write('No MCP servers connected.\n'); return; }
         for (const s of res.servers) ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) — ${s.toolCount} tools\n`);
@@ -1043,9 +1185,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     }),
     defineCommand({
       name: 'settings',
+      aliases: ['config'],
       category: 'system',
-      summary: 'Read or update a daemon setting',
-      usage: '/settings <get|set> <key> [value]',
+      summary: 'Open interactive Settings modal (or read/update a daemon setting directly)',
+      usage: '/settings [get|set <key> [value]]',
       complete: (a) => (a.length <= 1 ? ['get', 'set'] : []),
       async run(args, ctx) {
         if (args[0] === 'get' && args[1]) {
@@ -1060,7 +1203,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Updated setting "${sanitizeDisplayText(args[1])}".\n`);
           return;
         }
-        ctx.write('Usage: /settings <get|set> <key> [value]\n');
+        if (!args[0] && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('settings');
+          return;
+        }
+        ctx.write('Usage: /settings [get|set <key> [value]]\n');
       },
     }),
     defineCommand({
@@ -1086,6 +1233,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const q = args[0] === 'search' ? args.slice(1).join(' ').trim() : (args[0] === 'list' ? '' : args.join(' ').trim());
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('memory', q ? { initialQuery: q } : undefined);
+          return;
+        }
         const res = q
           ? await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.search', { query: q })
           : await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.list', {});
@@ -1115,7 +1266,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Deleted knowledge node ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
-        const query = args[0] === 'search' ? args.slice(1).join(' ') : args.join(' ');
+        const query = args[0] === 'search' ? args.slice(1).join(' ').trim() : args.join(' ').trim();
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('knowledge', query ? { initialQuery: query } : undefined);
+          return;
+        }
         const res = await callWithAutoEnable<{ nodes: Array<{ id: string; title: string; revision: number }> }>(ctx, 'mod-knowledge', 'knowledge.search', { query });
         if (res.nodes.length === 0) { ctx.write('No knowledge nodes found.\n'); return; }
         for (const n of res.nodes.slice(0, 15)) ctx.write(`  [${sanitizeDisplayText(n.id)}] ${sanitizeDisplayText(n.title)} (rev ${n.revision})\n`);
@@ -1136,6 +1291,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'read' && args[1]) {
           const res = await callWithAutoEnable<{ content: string }>(ctx, 'mod-skills', 'skills.read', { id: args[1] });
           ctx.write(`${stripAllAnsi(res.content)}\n`);
+          return;
+        }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('skills');
           return;
         }
         const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string; description: string }> }>(ctx, 'mod-skills', 'skills.list', {});
@@ -1167,6 +1326,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Registered hook ${sanitizeDisplayText(h.id)}.\n`);
           return;
         }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('hooks');
+          return;
+        }
         const res = await callWithAutoEnable<{ hooks: Array<{ id: string; stage: string; toolPattern: string; action: string }> }>(ctx, 'mod-hooks', 'hooks.list', {});
         if (res.hooks.length === 0) { ctx.write('No lifecycle hooks registered.\n'); return; }
         for (const h of res.hooks) ctx.write(`  ${sanitizeDisplayText(h.id)}  [${sanitizeDisplayText(h.stage)}] ${sanitizeDisplayText(h.toolPattern)} -> ${sanitizeDisplayText(h.action)}\n`);
@@ -1187,6 +1350,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'runs') {
           const res = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }> }>(ctx, 'mod-workflows', 'workflows.runs', {});
           for (const r of res.runs.slice(0, 15)) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
+          return;
+        }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('workflows');
           return;
         }
         const res = await callWithAutoEnable<{ workflows: Array<{ id: string; name: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
@@ -1211,6 +1378,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Deleted schedule ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('schedules');
+          return;
+        }
         const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
         if (res.schedules.length === 0) { ctx.write('No schedules configured.\n'); return; }
         for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.cron)}  ${sanitizeDisplayText(s.name)}\n`);
@@ -1226,6 +1397,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'send' && args[1] && args.length >= 3) {
           await callWithAutoEnable(ctx, 'mod-channels', 'channels.send', { channelId: args[1], text: args.slice(2).join(' ') });
           ctx.write(`Sent message to channel ${sanitizeDisplayText(args[1])}.\n`);
+          return;
+        }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('channels');
           return;
         }
         const res = await callWithAutoEnable<{ profiles: Array<{ id: string; kind: string; label: string; enabled: boolean }> }>(ctx, 'mod-channels', 'channels.listProfiles', {});
@@ -1255,6 +1430,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`${stripAllAnsi(res.rendered)}\n`);
           return;
         }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('templates');
+          return;
+        }
         const res = await callWithAutoEnable<{ templates: Array<{ id: string; name: string; variables: readonly string[] }> }>(ctx, 'mod-templates', 'templates.list', {});
         if (res.templates.length === 0) { ctx.write('No templates saved.\n'); return; }
         for (const t of res.templates) ctx.write(`  ${sanitizeDisplayText(t.id)}  ${sanitizeDisplayText(t.name)} (${t.variables.map(sanitizeDisplayText).join(', ') || 'no vars'})\n`);
@@ -1275,6 +1454,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'close' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-browser', 'browser.close', { pageId: args[1] });
           ctx.write(`Closed browser page ${sanitizeDisplayText(args[1])}.\n`);
+          return;
+        }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('browser');
           return;
         }
         const res = await callWithAutoEnable<{ pages: Array<{ pageId: string; title: string; url: string }> }>(ctx, 'mod-browser', 'browser.list', {});
@@ -1315,6 +1498,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`[exit ${res.exitCode}]\n${safeOut}${safeErr ? `\n${safeErr}` : ''}\n`);
           return;
         }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('ssh');
+          return;
+        }
         const res = await callWithAutoEnable<{ hosts: Array<{ id: string; label: string; username: string; host: string; port: number }> }>(ctx, 'mod-ssh', 'ssh.hosts.list', {});
         if (res.hosts.length === 0) { ctx.write('No SSH hosts registered.\n'); return; }
         for (const h of res.hosts) ctx.write(`  ${sanitizeDisplayText(h.id)}  ${sanitizeDisplayText(h.label)} (${sanitizeDisplayText(h.username)}@${sanitizeDisplayText(h.host)}:${h.port})\n`);
@@ -1332,6 +1519,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             requiredCapabilities: args.slice(1),
           });
           ctx.write(res.node ? `Routed to ${sanitizeDisplayText(res.node.label)} (${sanitizeDisplayText(res.node.endpoint)})\n` : 'No matching healthy cluster node available.\n');
+          return;
+        }
+        if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('cluster');
           return;
         }
         const res = await callWithAutoEnable<{ nodes: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(ctx, 'mod-cluster', 'cluster.listNodes', {});
@@ -1353,23 +1544,53 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'login',
       category: 'model',
-      summary: 'Authenticate a provider via OAuth device flow (e.g. github-copilot) or store an API key',
-      usage: '/login [github-copilot|<ENV_KEY> <value>]',
+      summary: 'Sign in to a subscription (OpenAI Codex, GitHub Copilot, Claude) or store an API key',
+      usage: '/login [openai-codex|github-copilot|claude-code|<provider>|<ENV_KEY> <value>]',
       secretArgIndices: [1],
-      complete: (a) => (a.length <= 1 ? ['github-copilot', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY'] : []),
+      complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'openai', 'anthropic', 'google', 'openrouter'] : []),
       async run(args, ctx) {
-        const target = args[0]?.trim() || 'github-copilot';
-        if (target === 'github-copilot') {
-          const flow = await ctx.client.call<{ userCode: string; verificationUri: string; expiresInSec: number }>('auth.deviceFlow.start', { provider: 'github-copilot' });
-          ctx.write(`Open ${sanitizeDisplayText(flow.verificationUri)} and enter code: ${sanitizeDisplayText(flow.userCode)} (expires in ${flow.expiresInSec}s)\n`);
+        const rawTarget = args[0]?.trim();
+        if (!rawTarget && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('providers', { initialTab: 'subscriptions' });
           return;
         }
+        const target = rawTarget || 'github-copilot';
+        const lower = target.toLowerCase();
         if (args[1]) {
           await ctx.client.call('secrets.set', { key: target, value: args.slice(1).join(' ') });
           ctx.write(`Stored encrypted credential "${sanitizeDisplayText(target)}".\n`);
           return;
         }
-        ctx.write('Usage: /login github-copilot  OR  /login <ENV_KEY> <value>\n');
+        if (ctx.openWorkspaceModal) {
+          const aliasMap: Readonly<Record<string, string>> = {
+            codex: 'openai-codex',
+            chatgpt: 'openai-codex',
+            'openai-codex': 'openai-codex',
+            copilot: 'github-copilot',
+            'github-copilot': 'github-copilot',
+            claude: 'claude-code',
+            'claude-code': 'claude-code',
+          };
+          const resolved = aliasMap[lower] ?? target;
+          const isSub = resolved === 'openai-codex' || resolved === 'github-copilot' || resolved === 'claude-code';
+          await ctx.openWorkspaceModal('providers', {
+            initialQuery: resolved,
+            ...(isSub ? { initialTab: 'subscriptions' } : {}),
+            autoConfigure: true,
+          });
+          return;
+        }
+        if (lower === 'github-copilot') {
+          const flow = await ctx.client.call<{ userCode: string; verificationUri: string; expiresInSec: number }>('auth.deviceFlow.start', { provider: 'github-copilot' });
+          ctx.write(`Open ${sanitizeDisplayText(flow.verificationUri)} and enter code: ${sanitizeDisplayText(flow.userCode)} (expires in ${flow.expiresInSec}s)\n`);
+          return;
+        }
+        if (lower === 'openai-codex' || lower === 'codex' || lower === 'chatgpt') {
+          const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string }>('auth.subscription.start', { provider: 'openai-codex' });
+          ctx.write(`Open ${sanitizeDisplayText(flow.authorizationUrl ?? '')} to sign in to OpenAI ChatGPT / Codex subscription (flow ${sanitizeDisplayText(flow.flowId)}).\n`);
+          return;
+        }
+        ctx.write('Usage: /login [openai-codex|github-copilot|claude-code]  OR  /login <ENV_KEY> <value>\n');
       },
     }),
     defineCommand({
@@ -1397,14 +1618,19 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     }),
     defineCommand({
       name: 'theme',
+      aliases: ['themes'],
       category: 'system',
-      summary: 'List or switch terminal ANSI color theme (supports bundled + custom ~/.goodvibes/next/themes/*.json)',
+      summary: 'Open interactive Theme Picker modal with live preview, or switch theme directly',
       usage: `/theme [list|${TUI_THEME_IDS.slice(0, 4).join('|')}|...]`,
       complete: (a) => (a.length <= 1 ? ['list', ...TUI_THEME_IDS] : []),
       async run(args, ctx) {
         const allThemes = getAllTuiThemes(ctx.dataDir);
         const validIds = [...allThemes.map((t) => t.id), 'system', 'auto'];
         const next = args[0]?.toLowerCase();
+        if (!next && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('theme');
+          return;
+        }
         if (!next || next === 'list') {
           const lines = allThemes.map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
           ctx.write(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
@@ -1422,6 +1648,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     }),
     defineCommand({
       name: 'setup',
+      aliases: ['onboarding'],
       category: 'system',
       summary: 'Open the interactive Onboarding & Setup Wizard modal',
       usage: '/setup',
@@ -1484,6 +1711,146 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
   ];
 
   return commands;
+}
+
+/**
+ * Exact v3 Vim composer shortcuts: ONLY bare `:q` (quit) and `:wq` (stage, commit, and quit).
+ */
+export function isVimQuitShortcut(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed === ':q' || trimmed === ':wq';
+}
+
+export interface WriteQuitGitChange {
+  readonly action: 'add' | 'update' | 'delete' | 'rename';
+  readonly path: string;
+  readonly from?: string | undefined;
+  readonly to?: string | undefined;
+}
+
+export interface WriteQuitStatusFile {
+  readonly path: string;
+  readonly oldPath?: string | undefined;
+  readonly indexStatus: string;
+  readonly worktreeStatus: string;
+}
+
+function isInsideGitRepo(cwd: string): boolean {
+  let cur = resolve(cwd);
+  for (;;) {
+    if (existsSync(join(cur, '.git'))) return true;
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
+function formatWriteQuitList(items: readonly string[]): string {
+  if (items.length === 0) return '';
+  if (items.length === 1) return items[0]!;
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+}
+
+function topLevelScope(path: string): string {
+  const normalized = path.replace(/\\/g, '/').replace(/^\.\/+/, '');
+  if (!normalized) return 'root';
+  const [first] = normalized.split('/');
+  return first && first.length > 0 ? first : 'root';
+}
+
+function summarizeWriteQuitScopes(changes: readonly WriteQuitGitChange[]): string | null {
+  const scopes = Array.from(new Set(changes.map((c) => topLevelScope(c.path)).filter(Boolean)));
+  if (scopes.length === 0) return null;
+  if (scopes.length <= 3) {
+    return scopes.length === 1 ? `${scopes[0]} files` : `${formatWriteQuitList(scopes)} files`;
+  }
+  return `${changes.length} files`;
+}
+
+function shortWriteQuitPath(path: string): string {
+  return path.length > 42 ? basename(path) : path;
+}
+
+export function collectWriteQuitChanges(files: readonly WriteQuitStatusFile[]): WriteQuitGitChange[] {
+  const changes = new Map<string, WriteQuitGitChange>();
+  for (const f of files) {
+    const idx = f.indexStatus;
+    const wt = f.worktreeStatus;
+    if (idx === 'R' || wt === 'R') {
+      changes.set(f.path, { action: 'rename', path: f.path, from: f.oldPath ?? f.path, to: f.path });
+    } else if (idx === '?' || wt === '?' || idx === 'A') {
+      if (!changes.has(f.path)) changes.set(f.path, { action: 'add', path: f.path });
+    } else if (idx === 'D' || wt === 'D') {
+      if (!changes.has(f.path)) changes.set(f.path, { action: 'delete', path: f.path });
+    } else if (!changes.has(f.path)) {
+      changes.set(f.path, { action: 'update', path: f.path });
+    }
+  }
+  return Array.from(changes.values()).sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export function buildWriteQuitCommitMessage(changes: readonly WriteQuitGitChange[]): string {
+  if (changes.length === 0) return 'Update working tree';
+  if (changes.length === 1) {
+    const change = changes[0]!;
+    if (change.action === 'rename') {
+      return `Rename ${shortWriteQuitPath(change.from ?? change.path)} to ${shortWriteQuitPath(change.to ?? change.path)}`;
+    }
+    const verb = change.action === 'add' ? 'Add' : change.action === 'delete' ? 'Delete' : 'Update';
+    return `${verb} ${shortWriteQuitPath(change.path)}`;
+  }
+  const uniqueActions = Array.from(new Set(changes.map((c) => c.action)));
+  if (uniqueActions.length === 1) {
+    const action = uniqueActions[0]!;
+    const verb = action === 'add' ? 'Add' : action === 'delete' ? 'Delete' : action === 'rename' ? 'Rename' : 'Update';
+    const scopeLabel = summarizeWriteQuitScopes(changes);
+    return scopeLabel ? `${verb} ${scopeLabel}` : `${verb} ${changes.length} files`;
+  }
+  const scopeLabel = summarizeWriteQuitScopes(changes);
+  return scopeLabel ? `Update ${scopeLabel}` : `Update ${changes.length} files`;
+}
+
+/**
+ * Exact v3 `:wq` shared quit handler: checks for a Git repository, stages all changes,
+ * builds a descriptive commit message, waits for commit completion, and exits.
+ * Non-Git directories quit cleanly; commit failures report the error and keep the session open.
+ */
+export async function executeWriteQuit(ctx: Pick<SlashCommandContext, 'client' | 'cwd' | 'write' | 'exit'>): Promise<void> {
+  if (!isInsideGitRepo(ctx.cwd)) {
+    ctx.exit();
+    return;
+  }
+  try {
+    const status = await ctx.client.call<{ files?: readonly WriteQuitStatusFile[]; dirty?: boolean }>('git.status', { cwd: ctx.cwd });
+    const files = Array.isArray(status?.files) ? status.files : [];
+    if (files.length === 0) {
+      ctx.write('[wq] Working tree clean. Exiting without creating a commit.\n');
+      ctx.exit();
+      return;
+    }
+    const pathsToStage = Array.from(
+      new Set(
+        files
+          .filter((f) => f.worktreeStatus !== ' ' || f.indexStatus === '?')
+          .flatMap((f) => (f.oldPath ? [f.oldPath, f.path] : [f.path])),
+      ),
+    );
+    if (pathsToStage.length > 0) {
+      ctx.write(`[wq] Staging changes in ${sanitizeDisplayText(ctx.cwd)}...\n`);
+      await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: pathsToStage });
+    }
+    const changes = collectWriteQuitChanges(files);
+    const message = buildWriteQuitCommitMessage(changes);
+    ctx.write(`[wq] Committing ${changes.length} change${changes.length === 1 ? '' : 's'}: ${sanitizeDisplayText(message)}\n`);
+    const result = await ctx.client.call<{ sha?: string; summary?: string }>('git.commit', { cwd: ctx.cwd, message });
+    const shortHash = typeof result?.sha === 'string' && result.sha.length > 0 ? result.sha.slice(0, 7) : 'unknown';
+    ctx.write(`[wq] Commit complete: ${shortHash} ${sanitizeDisplayText(message)}\n`);
+    ctx.exit();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    ctx.write(`[wq] Commit failed: ${sanitizeDisplayText(msg)}\n`);
+  }
 }
 
 export function buildSlashCommandMap(commands: readonly SlashCommandDef[]): Map<string, SlashCommandDef> {

@@ -162,6 +162,8 @@ export function SettingsModal(props: {
   const [wakeWordPhrase, setWakeWordPhrase] = useState<string>(getStoredWakePhrase);
   const [showMemProvenance, setShowMemProvenance] = useState<boolean>(() => safeGetLocalStorage('gv_show_memory_provenance') === '1');
   const [copilotFlow, setCopilotFlow] = useState<{ deviceCode: string; userCode: string; verificationUri: string } | null>(null);
+  const [codexSubFlow, setCodexSubFlow] = useState<{ flowId: string; authorizationUrl: string; localCallbackListening?: boolean | undefined } | null>(null);
+  const [codexSubCode, setCodexSubCode] = useState('');
   const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(getDefaultPairingOrigin);
   const [pairCode, setPairCode] = useState('');
   const [pairQrSvg, setPairQrSvg] = useState('');
@@ -501,6 +503,95 @@ export function SettingsModal(props: {
                       {REASONING_EFFORTS.map((e) => <option key={e} value={e}>{e}</option>)}
                     </select>
                   </div>
+                </div>
+                <div className="gv-card">
+                  <div className="gv-row-between">
+                    <div>
+                      <strong>OpenAI ChatGPT / Codex Subscription</strong>
+                      <div className="gv-muted" style={{ fontSize: 11 }}>
+                        Sign in via OpenAI OAuth PKCE (browser callback on localhost:1455 or callback URL/code paste)
+                      </div>
+                    </div>
+                    <div className="gv-row">
+                      {providers.some((p) => p.id === 'openai-codex' && p.configured) && (
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          onClick={async () => {
+                            if (!client) return;
+                            try {
+                              await client.call('auth.subscription.logout', { provider: 'openai-codex' });
+                              const refreshed = await client.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                              setProviders(refreshed.providers);
+                              onNotify('Signed out of OpenAI Codex subscription.', 'info');
+                            } catch (err) { onNotify(errMsg(err), 'error'); }
+                          }}
+                        >
+                          Sign Out
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-accent"
+                        onClick={async () => {
+                          if (!client) return;
+                          try {
+                            const flow = await client.call<{ flowId: string; authorizationUrl?: string; localCallbackListening?: boolean }>('auth.subscription.start', { provider: 'openai-codex' });
+                            if (flow.authorizationUrl) {
+                              setCodexSubFlow({ flowId: flow.flowId, authorizationUrl: flow.authorizationUrl, localCallbackListening: flow.localCallbackListening });
+                              setCodexSubCode('');
+                              window.open(flow.authorizationUrl, '_blank', 'noopener,noreferrer');
+                              onNotify('Opened OpenAI sign-in in a new tab. Complete sign-in or paste the callback URL below.', 'info');
+                            }
+                          } catch (err) { onNotify(errMsg(err), 'error'); }
+                        }}
+                      >
+                        Sign In with OpenAI
+                      </button>
+                    </div>
+                  </div>
+                  {codexSubFlow && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, marginTop: 6 }}>
+                      <div>
+                        <a href={codexSubFlow.authorizationUrl} target="_blank" rel="noreferrer">Open OpenAI Sign-In Link</a>
+                        {codexSubFlow.localCallbackListening ? ' · Listening on localhost:1455/auth/callback' : ''}
+                      </div>
+                      <div className="gv-row">
+                        <input
+                          className="gv-input gv-mono"
+                          style={{ flex: 1 }}
+                          placeholder="Paste callback URL or authorization code (if not auto-completed)..."
+                          value={codexSubCode}
+                          onChange={(e) => setCodexSubCode(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="gv-btn gv-btn-accent"
+                          onClick={async () => {
+                            if (!client) return;
+                            try {
+                              if (codexSubCode.trim()) {
+                                await client.call('auth.subscription.complete', { flowId: codexSubFlow.flowId, codeOrUrl: codexSubCode.trim() });
+                              } else {
+                                const st = await client.call<{ status: string; message?: string }>('auth.subscription.status', { flowId: codexSubFlow.flowId });
+                                if (st.status !== 'authorized') {
+                                  onNotify(`Sign-in status: ${st.status}${st.message ? ` (${st.message})` : ''}`, 'info');
+                                  return;
+                                }
+                              }
+                              setCodexSubFlow(null);
+                              setCodexSubCode('');
+                              const refreshed = await client.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                              setProviders(refreshed.providers);
+                              onNotify('OpenAI ChatGPT / Codex subscription connected!', 'success');
+                            } catch (err) { onNotify(errMsg(err), 'error'); }
+                          }}
+                        >
+                          {codexSubCode.trim() ? 'Complete Sign-In' : 'Check Status'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <div className="gv-card">
                   <div className="gv-row-between">

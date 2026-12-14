@@ -1627,6 +1627,7 @@ export function ChatView(props: {
                     if (!sid || !client) return;
                     try {
                       await client.call('session.update', { sessionId: sid, driverId: nextDriver });
+                      await client.call('settings.set', { key: 'drivers.default', value: nextDriver }).catch(() => {});
                     } catch (err) {
                       onNotify(errMsg(err), 'error');
                     }
@@ -1711,6 +1712,7 @@ export function ChatView(props: {
             if (!sid || !client) return;
             try {
               await client.call('session.update', { sessionId: sid, model });
+              await client.call('settings.set', { key: 'model.default', value: model }).catch(() => {});
               onNotify(`Model set to ${model}`, 'success');
             } catch (err) { onNotify(errMsg(err), 'error'); }
           })();

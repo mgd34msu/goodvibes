@@ -621,7 +621,7 @@ describe('Milestone F Round-3 Audit Burn-Down', () => {
     lastFrame = ctrl!.getLastFrame()!;
     expect(lastFrame.rows.join('\n')).not.toContain('\x1b]8;');
     expect(lastFrame.rows.join('\n')).not.toContain('\x1b[31;8m');
-    expect(stripAnsi(lastFrame.rows.join('\n'))).toContain('Error: boom click HIDDEN');
+    expect(stripAnsi(lastFrame.rows.join('\n'))).toContain('✕ boom click HIDDEN');
 
     ctrl!.exit();
     await loopPromise;
@@ -850,22 +850,22 @@ describe('Milestone F Round-3 Audit Burn-Down', () => {
     // 1. Bookmarks query paste
     await ctrl!.openWorkspaceModal('bookmarks');
     ctrl!.feedInput('\x1b[200~alpha\nbeta\x1b[201~');
-    expect(getModalText()).toContain('> alpha beta');
+    expect(getModalText()).toContain('alpha beta▏');
     ctrl!.feedInput('\x1b');
 
     // 2. Model query paste
     await ctrl!.openWorkspaceModal('model');
     ctrl!.feedInput('\x1b[200~gpt-5\x1b[201~');
-    expect(getModalText()).toContain('> gpt-5');
+    expect(getModalText()).toContain('gpt-5▏');
     ctrl!.feedInput('\x1b');
 
     // 3. MCP browse query + form fields 0 and 3 paste
     await ctrl!.openWorkspaceModal('mcp');
     ctrl!.feedInput('\x1b[200~github\x1b[201~');
-    expect(getModalText()).toContain('> github');
-    // Clear query, press 'a' for add form
+    expect(getModalText()).toContain('github▏');
+    // Clear query, press Ctrl+N for add form
     for (let i = 0; i < 6; i += 1) ctrl!.feedInput('\x7f');
-    ctrl!.feedInput('a');
+    ctrl!.feedInput('\x0e');
     ctrl!.feedInput('\x1b[200~my-srv\x1b[201~');
     expect(getModalText()).toContain('my-srv');
     ctrl!.feedInput('\t\t\t'); // advance to field 3 (Command/URL)
@@ -878,11 +878,11 @@ describe('Milestone F Round-3 Audit Burn-Down', () => {
     await ctrl!.openWorkspaceModal('changes');
     ctrl!.feedInput('c'); // enter comment draft mode
     ctrl!.feedInput('\x1b[200~fix\nedge case\x1b[201~');
-    expect(getModalText()).toContain('Review comment draft: fix edge case');
+    expect(getModalText()).toContain('Comment draft: fix edge case');
     ctrl!.feedInput('\x1b'); // cancel comment draft
     ctrl!.feedInput('g'); // enter commit draft mode
     ctrl!.feedInput('\x1b[200~feat: clean\npaste\x1b[201~');
-    expect(getModalText()).toContain('Commit draft: feat: clean paste');
+    expect(getModalText()).toContain('Commit message: feat: clean paste');
     ctrl!.feedInput('\x1b');
     ctrl!.feedInput('\x1b');
 
@@ -914,10 +914,11 @@ describe('Milestone F Round-3 Audit Burn-Down', () => {
       rows: 18,
     });
     const rendered = layer.lines.map((r) => r.map((c) => c.char).join('')).join('\n');
-    expect(rendered).toContain('Field #13: val-13');
-    expect(rendered).toContain('Description: Desc for #13');
+    expect(rendered).toContain('Field #13');
+    expect(rendered).toContain('val-13');
+    expect(rendered).toContain('Desc for #13');
     expect(rendered).toContain('Error: Bad value on #13');
-    expect(rendered).toContain('above');
+    expect(rendered).toContain('↑');
 
     // 2. Interactive session-loop check: invalid value blocks save + RPC failure keeps modal open & surfaces error!
     const dataDir = makeTmp('gv-setup-r3-');
@@ -1158,9 +1159,9 @@ describe('Milestone F Round-3 Audit Burn-Down', () => {
     }, 0);
     expect(tightFrame.rows.length).toBe(12);
     const plainRows = tightFrame.rows.map((r) => stripAnsi(r));
-    expect(plainRows.some((r) => r.includes('╭─ Prompt'))).toBe(true);
-    expect(plainRows.some((r) => r.includes('❯'))).toBe(true);
-    expect(plainRows.some((r) => r.includes('╰─'))).toBe(true);
+    expect(plainRows.some((r) => r.includes('╻─'))).toBe(true);
+    expect(plainRows.some((r) => r.includes('┃  Ask anything'))).toBe(true);
+    expect(plainRows.some((r) => r.includes('╹─'))).toBe(true);
 
     // 12c & 12d. Session-loop: Ctrl+C cancels real leader chord (Ctrl+G -> 'm' = modal.models) AND Changes modal 'r' surfaces git.revertHunk error without calling git.revertFile!
     const dataDir = makeTmp('gv-r3-12-');
@@ -1234,7 +1235,7 @@ describe('Milestone F Round-3 Audit Burn-Down', () => {
     ctrl!.feedInput('m');
     for (let i = 0; i < 6; i += 1) await flushMicrotasks();
     const afterLeaderCancel = gridText();
-    expect(afterLeaderCancel).toContain('❯ m');
+    expect(afterLeaderCancel).toContain('┃  m');
     expect(afterLeaderCancel).not.toContain('Model Workspace');
 
     // 12d: Changes modal 'r' revert (opens in 'working' scope) -> git.revertHunk fails -> MUST surface error and NEVER call git.revertFile!

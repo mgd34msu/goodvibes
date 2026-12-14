@@ -43,6 +43,7 @@ import {
   KNOWN_COLON_PROVIDER_PREFIXES,
   normalizedAnthropicCapKey,
 } from './catalog.ts';
+import { ModelCatalogService } from './model-catalog-service.ts';
 import {
   assertValidCloudRegion,
   buildVertexAnthropicUrl,
@@ -123,6 +124,7 @@ export {
   type ProviderProtocol,
 } from './provider-catalog.ts';
 export * from './catalog.ts';
+export * from './model-catalog-service.ts';
 export * from './cloud-auth.ts';
 export * from './compaction.ts';
 export * from './routing-batteries.ts';
@@ -178,6 +180,8 @@ export interface NativeDriverOptions {
   readonly customProvidersPath?: string | undefined;
   readonly compactionSnapshotDir?: string | undefined;
   readonly contextWindowOverridesPath?: string | undefined;
+  readonly modelCatalogCacheDir?: string | undefined;
+  readonly modelsDevUrl?: string | undefined;
   readonly cacheConfig?: CacheStrategyConfig | undefined;
   readonly promptCacheWarming?: Partial<PromptCacheWarmingSettings> | undefined;
   readonly preferDistillerCompaction?: boolean | undefined;
@@ -477,6 +481,78 @@ async function readSseLines(
   } finally {
     reader.releaseLock();
   }
+}
+
+/**
+ * Classify a provider HTTP response as SSE, Bedrock EventStream, or JSON.
+ * Handles case-insensitive `Content-Type` headers AND peeks leading bytes when a server
+ * or proxy (e.g. `chatgpt.com/backend-api/codex/responses`) returns SSE framing (`event:` / `data:`)
+ * with an omitted, `text/plain`, `application/octet-stream`, or mismatched `Content-Type` header,
+ * streaming live without full-body buffering.
+ */
+async function classifyResponseStream(resp: Response): Promise<{
+  readonly kind: 'sse' | 'bedrock-eventstream' | 'json';
+  readonly stream: ReadableStream<Uint8Array> | null;
+  readonly jsonResponse: Response;
+}> {
+  const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
+  if (resp.body && ct.includes('text/event-stream')) {
+    return { kind: 'sse', stream: resp.body, jsonResponse: resp };
+  }
+  if (resp.body && ct.includes('application/vnd.amazon.eventstream')) {
+    return { kind: 'bedrock-eventstream', stream: resp.body, jsonResponse: resp };
+  }
+  if (!resp.body) {
+    return { kind: 'json', stream: null, jsonResponse: resp };
+  }
+  const reader = resp.body.getReader();
+  const buffered: Uint8Array[] = [];
+  const decoder = new TextDecoder();
+  let prefixText = '';
+  let done = false;
+  try {
+    while (!done && prefixText.length < 64) {
+      const { value, done: chunkDone } = await reader.read();
+      if (chunkDone) {
+        done = true;
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        buffered.push(value);
+        prefixText += decoder.decode(value, { stream: true });
+        if (prefixText.replace(/^\uFEFF/, '').trimStart().length >= 8) break;
+      }
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  }
+  const reconstructed = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of buffered) controller.enqueue(chunk);
+      if (done) controller.close();
+    },
+    async pull(controller) {
+      if (done) return;
+      const { value, done: nextDone } = await reader.read();
+      if (nextDone) {
+        done = true;
+        controller.close();
+      } else if (value) {
+        controller.enqueue(value);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+  const trimmed = prefixText.replace(/^\uFEFF/, '').trimStart();
+  const looksLikeSse = /^(?:event|data|id|retry)\s*:|^:[^\r\n]*\r?\n/i.test(trimmed);
+  return {
+    kind: looksLikeSse ? 'sse' : 'json',
+    stream: reconstructed,
+    jsonResponse: new Response(reconstructed, { status: resp.status, statusText: resp.statusText, headers: resp.headers }),
+  };
 }
 
 function decodeBedrockEventStreamHeaders(headerBytes: Uint8Array, decoder: TextDecoder): Map<string, string> {
@@ -887,6 +963,7 @@ async function callOpenAiCompatible(
 ): Promise<ParsedLlmResponse> {
   const headers: Record<string, string> = {
     'content-type': 'application/json',
+    accept: 'text/event-stream',
     ...(endpoint.headers ?? {}),
   };
   if (endpoint.apiKey && !endpoint.awsSigV4) {
@@ -1058,9 +1135,9 @@ async function callOpenAiCompatible(
         }
       }
 
-      const contentType = resp.headers.get('content-type') ?? '';
-      if (!contentType.includes('text/event-stream') || !resp.body) {
-        const rawJson = await readBoundedJsonStrict(resp, MAX_NON_SSE_RESPONSE_BYTES, 'OpenAI response');
+      const classified = await classifyResponseStream(resp);
+      if (classified.kind !== 'sse' || !classified.stream) {
+        const rawJson = await readBoundedJsonStrict(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'OpenAI response');
         if (!asRecord(rawJson)) {
           throw new ProviderHttpError(`Provider ${endpoint.kind} returned a non-object JSON response`, { statusCode: 502 });
         }
@@ -1164,7 +1241,7 @@ async function callOpenAiCompatible(
       let usage: (DriverTurnUsage & { readonly cacheWriteTokens?: number | undefined; readonly cacheWriteLongTokens?: number | undefined }) | undefined;
       let finishReason: string | undefined;
 
-      const { sawDone } = await readSseLines(resp.body, (data) => {
+      const { sawDone } = await readSseLines(classified.stream, (data) => {
         let rawChunk: unknown;
         try {
           rawChunk = JSON.parse(data);
@@ -1852,23 +1929,23 @@ async function callAnthropic(
         }
       };
 
-      const respContentType = resp.headers.get('content-type') ?? '';
-      if (resp.body && respContentType.includes('text/event-stream')) {
-        await readSseLines(resp.body, handleAnthropicEvent);
+      const classified = await classifyResponseStream(resp);
+      if (classified.kind === 'sse' && classified.stream) {
+        await readSseLines(classified.stream, handleAnthropicEvent);
         if (!sawMessageStop && finishReason === undefined) {
           throw new ProviderHttpError(`${anthropicLabel} stream ended prematurely before completion`, { statusCode: 502 });
         }
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
-      } else if (resp.body && respContentType.includes('application/vnd.amazon.eventstream')) {
-        await readBedrockEventStream(resp.body, handleAnthropicEvent);
+      } else if (classified.kind === 'bedrock-eventstream' && classified.stream) {
+        await readBedrockEventStream(classified.stream, handleAnthropicEvent);
         if (!sawMessageStop && finishReason === undefined) {
           throw new ProviderHttpError(`${anthropicLabel} stream ended prematurely before completion`, { statusCode: 502 });
         }
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
       } else {
-        const rawJson = await readBoundedJsonStrict(resp, MAX_NON_SSE_RESPONSE_BYTES, 'Anthropic response');
+        const rawJson = await readBoundedJsonStrict(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'Anthropic response');
         if (!asRecord(rawJson)) {
           throw new ProviderHttpError(`${anthropicLabel} returned a non-object JSON response`, { statusCode: 502 });
         }
@@ -1976,6 +2053,7 @@ async function callOpenAiResponses(
 ): Promise<ParsedLlmResponse> {
   const headers: Record<string, string> = {
     'content-type': 'application/json',
+    accept: 'text/event-stream',
     ...(endpoint.headers ?? {}),
   };
   if (endpoint.apiKey) {
@@ -2101,8 +2179,9 @@ async function callOpenAiResponses(
       let finishReason: string | undefined;
       let sawTerminalResponse = false;
 
-      if (resp.body && (resp.headers.get('content-type') ?? '').includes('text/event-stream')) {
-        await readSseLines(resp.body, (data) => {
+      const classified = await classifyResponseStream(resp);
+      if (classified.kind === 'sse' && classified.stream) {
+        await readSseLines(classified.stream, (data) => {
           let rawEv: unknown;
           try {
             rawEv = JSON.parse(data);
@@ -2113,6 +2192,7 @@ async function callOpenAiResponses(
           const ev = rawEv as {
             type?: string;
             delta?: string;
+            text?: string;
             arguments?: string;
             item_id?: string;
             code?: string;
@@ -2160,6 +2240,9 @@ async function callOpenAiResponses(
           if (ev.type === 'response.output_text.delta' && deltaStr) {
             text += deltaStr;
             emitDelta(deltaStr);
+          } else if (ev.type === 'response.output_text.done' && text.length === 0 && typeof ev.text === 'string' && ev.text) {
+            text += ev.text;
+            emitDelta(ev.text);
           } else if ((ev.type === 'response.reasoning_summary_text.delta' || ev.type === 'response.reasoning_text.delta') && deltaStr) {
             emitThinkingDelta(deltaStr);
           } else if (ev.type === 'response.output_item.added' && itemRec?.['type'] === 'function_call') {
@@ -2200,10 +2283,31 @@ async function callOpenAiResponses(
               name: nonEmptyString(itemRec['name']) ?? existing?.name ?? '',
               args: typeof itemRec['arguments'] === 'string' && itemRec['arguments'].length > 0 ? itemRec['arguments'] : (existing?.args ?? ''),
             });
-          } else if (ev.type === 'response.completed' || ev.type === 'response.incomplete') {
+          } else if (ev.type === 'response.completed' || ev.type === 'response.done' || ev.type === 'response.incomplete') {
             sawTerminalResponse = true;
             const respRec = asRecord(ev.response);
             if (respRec) {
+              if (text.length === 0) {
+                const directOut = nonEmptyString(respRec['output_text']);
+                if (directOut) {
+                  text = directOut;
+                  emitDelta(directOut);
+                } else if (Array.isArray(respRec['output'])) {
+                  for (const outItem of respRec['output']) {
+                    const outRec = asRecord(outItem);
+                    if (outRec?.['type'] === 'message' && Array.isArray(outRec['content'])) {
+                      for (const part of outRec['content']) {
+                        const partRec = asRecord(part);
+                        const partText = nonEmptyString(partRec?.['text']);
+                        if (partText) {
+                          text += partText;
+                          emitDelta(partText);
+                        }
+                      }
+                    }
+                  }
+                }
+              }
               const usageRec = asRecord(respRec['usage']);
               if (usageRec) {
                 const inTok = finiteNumber(usageRec['input_tokens']);
@@ -2237,7 +2341,7 @@ async function callOpenAiResponses(
           if (acc.name) toolCalls.push({ id: acc.id, name: acc.name, args, ...(malformedArgs ? { malformedArgs: true } : {}) });
         }
       } else {
-        const rawJson = await readBoundedJsonStrict(resp, MAX_NON_SSE_RESPONSE_BYTES, 'OpenAI Responses response');
+        const rawJson = await readBoundedJsonStrict(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'OpenAI Responses response');
         if (!asRecord(rawJson)) {
           throw new ProviderHttpError('OpenAI Responses returned a non-object JSON response', { statusCode: 502 });
         }
@@ -2593,6 +2697,7 @@ async function callGemini(
 
   const headers: Record<string, string> = {
     'content-type': 'application/json',
+    accept: 'text/event-stream',
     ...(endpoint.headers ?? {}),
   };
   if (endpoint.apiKey) headers['x-goog-api-key'] = endpoint.apiKey;
@@ -2787,8 +2892,9 @@ async function callGemini(
           }
         }
       };
-      if (resp.body && (resp.headers.get('content-type') ?? '').includes('text/event-stream')) {
-        await readSseLines(resp.body, (data) => {
+      const classified = await classifyResponseStream(resp);
+      if (classified.kind === 'sse' && classified.stream) {
+        await readSseLines(classified.stream, (data) => {
           let rawParsed: unknown;
           try {
             rawParsed = JSON.parse(data);
@@ -2803,7 +2909,7 @@ async function callGemini(
           throw new ProviderHttpError('Gemini stream ended without a finish reason; the answer may be truncated', { statusCode: 502 });
         }
       } else {
-        const rawJson = await readBoundedJsonStrict(resp, MAX_NON_SSE_RESPONSE_BYTES, 'Gemini response');
+        const rawJson = await readBoundedJsonStrict(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'Gemini response');
         if (Array.isArray(rawJson)) {
           if (rawJson.length === 0) {
             throw new ProviderHttpError('Gemini returned an empty JSON array response', { statusCode: 502 });
@@ -2860,6 +2966,7 @@ export class NativeAgentDriver implements AgentDriver {
   readonly providerHealth = new ProviderHealthTracker();
   readonly contextWindows: ContextWindowRegistry;
   readonly compactionSnapshots: CompactionSnapshotStore;
+  readonly modelCatalog: ModelCatalogService;
   readonly cacheHits = new CacheHitTracker();
   readonly geminiCache = new GeminiExplicitCacheManager();
   private readonly vertexAuth: GoogleVertexAuthManager;
@@ -2873,6 +2980,15 @@ export class NativeAgentDriver implements AgentDriver {
     });
     this.compactionSnapshots = new CompactionSnapshotStore({
       snapshotDir: options.compactionSnapshotDir,
+    });
+    this.modelCatalog = new ModelCatalogService({
+      cacheDir: options.modelCatalogCacheDir,
+      modelsDevUrl: options.modelsDevUrl,
+      listProviders: () => this.listProviders(),
+      discoverProviderModels: (pid) => this.discoverProviderModels(pid),
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
     });
     this.vertexAuth = new GoogleVertexAuthManager({
       env: options.env,
@@ -3042,13 +3158,14 @@ export class NativeAgentDriver implements AgentDriver {
           ...(refreshToken ? { refreshToken } : {}),
         });
         const accountId = extractChatGptAccountId(fresh.accessToken);
-        const resp = await fetchImpl(`${safeBase.replace(/\/$/, '')}/models?client_version=1.0.0`, {
+        const resp = await fetchImpl(`${safeBase.replace(/\/$/, '')}/models?client_version=4.0.0`, {
           redirect: 'error',
           headers: {
             accept: 'application/json',
             authorization: `Bearer ${fresh.accessToken}`,
             originator: 'goodvibes',
             'OpenAI-Beta': 'responses=experimental',
+            'User-Agent': 'goodvibes/4.0.0',
             ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
           },
           signal: AbortSignal.timeout(8_000),
@@ -3140,7 +3257,7 @@ export class NativeAgentDriver implements AgentDriver {
       const discovered = await discoverOpenAiModels(safeBase, {
         apiKey,
         timeoutMs: 8_000,
-        maxModels: 100,
+        maxModels: 500,
         fetchImpl,
         ...(this.options.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
       });
@@ -3300,6 +3417,7 @@ export class NativeAgentDriver implements AgentDriver {
             ...ep.headers,
             originator: 'goodvibes',
             'OpenAI-Beta': 'responses=experimental',
+            'User-Agent': 'goodvibes/4.0.0',
             ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
           },
         },
@@ -3566,7 +3684,19 @@ export class NativeAgentDriver implements AgentDriver {
         const dynamicFallbacks = typeof this.options.fallbackModels === 'function'
           ? this.options.fallbackModels()
           : (this.options.fallbackModels ?? []);
-        const candidateModels = Array.from(new Set([activeModel, ...dynamicFallbacks]));
+        const expandCandidate = (modelRef: string): string[] => {
+          if (modelRef.trim().toLowerCase().startsWith('multi/')) {
+            const backends = this.modelCatalog.resolveSyntheticBackends(modelRef);
+            if (backends.length > 0) return backends;
+          }
+          return [modelRef];
+        };
+        const candidateModels = Array.from(
+          new Set([
+            ...expandCandidate(activeModel),
+            ...dynamicFallbacks.flatMap((m) => expandCandidate(m)),
+          ]),
+        );
         let resolvedModel = activeModel;
         let endpoint: NativeProviderEndpoint | undefined;
         let firstUnhealthyReady: { ep: NativeProviderEndpoint; model: string } | undefined;

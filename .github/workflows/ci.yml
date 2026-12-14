@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [goodvibes-next]
+    branches: [main, goodvibes-next]
   pull_request:
-    branches: [goodvibes-next]
+    branches: [main, goodvibes-next]
 
 concurrency:
   group: ci-${{ github.ref }}

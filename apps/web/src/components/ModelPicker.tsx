@@ -11,6 +11,18 @@ export interface ProviderCatalogEntry {
   readonly configured: boolean;
 }
 
+function extractBareWebModelName(providerId: string, modelId: string): string {
+  let s = modelId.trim();
+  const prefix = `${providerId.toLowerCase()}/`;
+  if (s.toLowerCase().startsWith(prefix)) s = s.slice(prefix.length);
+  if (s.toLowerCase().startsWith('hf:')) s = s.slice(3);
+  if (s.includes('/')) {
+    const last = s.slice(s.lastIndexOf('/') + 1).trim();
+    if (last) s = last;
+  }
+  return s;
+}
+
 export function ModelPicker(props: {
   readonly open: boolean;
   readonly onClose: () => void;
@@ -25,25 +37,52 @@ export function ModelPicker(props: {
   const [search, setSearch] = useState('');
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
   const [customModel, setCustomModel] = useState('');
+  const [catalogByProvider, setCatalogByProvider] = useState<Record<string, string[]>>({});
+  const [discoveredByProvider, setDiscoveredByProvider] = useState<Record<string, string[]>>({});
+  const [discovering, setDiscovering] = useState(false);
 
   useEffect(() => {
     if (!open || !client) return undefined;
     let cancelled = false;
     setSearch('');
     setCustomModel(currentModel);
-    void client.call<{ providers: ProviderCatalogEntry[] }>('providers.list', {})
-      .then((res) => {
-        if (cancelled) return;
-        setProviders(res.providers ?? []);
-        const currentProv = currentModel.includes('/') ? currentModel.split('/')[0] : undefined;
-        if (currentProv && res.providers?.some((p) => p.id === currentProv)) {
-          setSelectedProviderId(currentProv);
-        } else {
-          const firstCfg = res.providers?.find((p) => p.configured);
-          setSelectedProviderId(firstCfg?.id ?? res.providers?.[0]?.id ?? null);
-        }
-      })
-      .catch(() => {});
+    const applyCatalogModels = (models: ReadonlyArray<{ readonly id: string; readonly provider: string }> | undefined): void => {
+      if (!Array.isArray(models) || models.length === 0) return;
+      const grouped: Record<string, string[]> = {};
+      for (const m of models) {
+        const pid = m.provider.toLowerCase();
+        const arr = grouped[pid] ?? [];
+        arr.push(m.id);
+        grouped[pid] = arr;
+      }
+      setCatalogByProvider(grouped);
+    };
+    void Promise.all([
+      client.call<{ providers: ProviderCatalogEntry[] }>('providers.list', {}).catch(() => ({ providers: [] })),
+      client.call<{ models: Array<{ id: string; provider: string }>; stale?: boolean }>('models.catalog', {}).catch(() => null),
+    ]).then(([provRes, catRes]) => {
+      if (cancelled) return;
+      setProviders(provRes.providers ?? []);
+      if (catRes) applyCatalogModels(catRes.models);
+      const currentProv = currentModel.includes('/') ? currentModel.split('/')[0] : undefined;
+      if (currentProv && provRes.providers?.some((p) => p.id === currentProv)) {
+        setSelectedProviderId(currentProv);
+      } else {
+        const firstCfg = provRes.providers?.find((p) => p.configured);
+        setSelectedProviderId(firstCfg?.id ?? provRes.providers?.[0]?.id ?? null);
+      }
+      if (!catRes || catRes.stale) {
+        setDiscovering(true);
+        void client.call<{ models: Array<{ id: string; provider: string }> }>('models.refresh', { force: false })
+          .then((refreshed) => {
+            if (!cancelled) applyCatalogModels(refreshed.models);
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (!cancelled) setDiscovering(false);
+          });
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -51,23 +90,32 @@ export function ModelPicker(props: {
 
   const q = search.trim().toLowerCase();
 
-  const filteredProviders = useMemo(() => {
+  const allProviders = useMemo(() => {
+    const synthModels = catalogByProvider['multi'] ?? [];
+    const synthEntry: ProviderCatalogEntry[] = synthModels.length > 0
+      ? [{
+          id: 'multi',
+          displayName: 'Multi-Provider Synthetic',
+          defaultModels: synthModels,
+          configured: true,
+        }]
+      : [];
     const sorted = [...providers].sort((a, b) => Number(b.configured) - Number(a.configured) || a.displayName.localeCompare(b.displayName));
-    if (!q) return sorted;
-    return sorted.filter(
-      (p) => p.displayName.toLowerCase().includes(q)
-        || p.id.toLowerCase().includes(q)
-        || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q)),
+    return [...synthEntry, ...sorted];
+  }, [providers, catalogByProvider]);
+
+  const filteredProviders = useMemo(() => {
+    if (!q) return allProviders;
+    // Strict provider-name search: key ONLY off provider ID and display name
+    return allProviders.filter(
+      (p) => p.id !== 'multi' && (p.displayName.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)),
     );
-  }, [providers, q]);
+  }, [allProviders, q]);
 
   const activeProvider = useMemo(
-    () => providers.find((p) => p.id === selectedProviderId) ?? filteredProviders[0] ?? null,
-    [providers, selectedProviderId, filteredProviders],
+    () => allProviders.find((p) => p.id === selectedProviderId) ?? filteredProviders[0] ?? null,
+    [allProviders, selectedProviderId, filteredProviders],
   );
-
-  const [discoveredByProvider, setDiscoveredByProvider] = useState<Record<string, string[]>>({});
-  const [discovering, setDiscovering] = useState(false);
 
   // Capture-phase Escape so closing ModelPicker NEVER cancels an active turn in App.tsx
   useEffect(() => {
@@ -84,13 +132,34 @@ export function ModelPicker(props: {
   }, [open, onClose]);
 
   const visibleModels = useMemo(() => {
+    if (q) {
+      // Cross-provider strict bare-model-name search (multi-provider synthetic first, then all matching providers)
+      const out: string[] = [];
+      const seen = new Set<string>();
+      const synthList = catalogByProvider['multi'] ?? [];
+      for (const m of synthList) {
+        if (extractBareWebModelName('multi', m).toLowerCase().includes(q) && !seen.has(m)) {
+          seen.add(m);
+          out.push(m);
+        }
+      }
+      for (const p of providers) {
+        const list = [...new Set([...(discoveredByProvider[p.id] ?? []), ...(catalogByProvider[p.id.toLowerCase()] ?? []), ...(p.defaultModels ?? [])])];
+        for (const m of list) {
+          const qualified = m.includes('/') ? m : `${p.id}/${m}`;
+          if (extractBareWebModelName(p.id, qualified).toLowerCase().includes(q) && !seen.has(qualified)) {
+            seen.add(qualified);
+            out.push(qualified);
+          }
+        }
+      }
+      if (out.length > 0) return out;
+    }
     if (!activeProvider) return [];
     const discovered = discoveredByProvider[activeProvider.id] ?? [];
-    const models = [...new Set([...discovered, ...(activeProvider.defaultModels ?? [])])];
-    if (!q) return models;
-    const match = models.filter((m) => m.toLowerCase().includes(q));
-    return match.length > 0 ? match : models;
-  }, [activeProvider, discoveredByProvider, q]);
+    const catalog = catalogByProvider[activeProvider.id.toLowerCase()] ?? [];
+    return [...new Set([...discovered, ...catalog, ...(activeProvider.defaultModels ?? [])])];
+  }, [activeProvider, providers, discoveredByProvider, catalogByProvider, q]);
 
   if (!open) return null;
 
@@ -154,13 +223,24 @@ export function ModelPicker(props: {
                   onClick={async () => {
                     setDiscovering(true);
                     try {
-                      const res = await client.call<{ models: string[] }>('providers.discoverModels', { providerId: activeProvider.id });
-                      setDiscoveredByProvider((prev) => ({ ...prev, [activeProvider.id]: res.models ?? [] }));
+                      const [provRes, catRes] = await Promise.all([
+                        client.call<{ models: string[] }>('providers.discoverModels', { providerId: activeProvider.id }).catch(() => ({ models: [] })),
+                        client.call<{ models: Array<{ id: string; provider: string }> }>('models.refresh', { force: true, providerId: activeProvider.id }).catch(() => null),
+                      ]);
+                      const nextModels = [
+                        ...new Set([
+                          ...(provRes.models ?? []),
+                          ...(catRes?.models ?? []).filter((m) => m.provider.toLowerCase() === activeProvider.id.toLowerCase()).map((m) => m.id),
+                        ]),
+                      ];
+                      if (nextModels.length > 0) {
+                        setDiscoveredByProvider((prev) => ({ ...prev, [activeProvider.id]: nextModels }));
+                      }
                     } catch { /* fallback to defaultModels */ }
                     finally { setDiscovering(false); }
                   }}
                 >
-                  {discovering ? 'Discovering...' : 'Discover Live Models'}
+                  {discovering ? 'Refreshing...' : 'Refresh Live Models'}
                 </button>
               )}
             </div>

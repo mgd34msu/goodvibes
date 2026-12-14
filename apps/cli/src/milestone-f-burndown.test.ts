@@ -684,8 +684,8 @@ describe('Milestone F Burn-Down — P1 High Fixes', () => {
     // Allow startup `autonomy.get` microtask to resolve
     await Promise.resolve();
     await Promise.resolve();
-    const headerBefore = stripAnsi(controller!.getLastFrame()!.rows[0] ?? '');
-    expect(headerBefore).toContain('high');
+    const statusBefore = stripAnsi(controller!.getLastFrame()!.rows.at(-1) ?? '');
+    expect(statusBefore).toContain('high');
 
     // Shift+Tab cycles `high` -> `max` via `autonomy.set`
     controller!.feedInput('\x1b[Z');
@@ -709,6 +709,7 @@ describe('Milestone F Burn-Down — P2 & P3 Parity & Edge Cases', () => {
     }));
     const modelLayer = buildModelWorkspaceModal({
       models,
+      selectedProvider: 'openai',
       query: '',
       categoryFilter: 'all',
       availableOnly: false,
@@ -718,7 +719,7 @@ describe('Milestone F Burn-Down — P2 & P3 Parity & Edge Cases', () => {
       rows: 22,
     });
     const modelText = modelLayer.lines.map((r) => r.map((c) => c.char).join('')).join('\n');
-    expect(modelText).toContain('▸ model-40');
+    expect(modelText).toContain('model-40');
 
     const compEntries = Array.from({ length: 30 }, (_, i) => ({
       snapshotId: `snap-${String(i).padStart(2, '0')}-abcdef`,
@@ -730,7 +731,7 @@ describe('Milestone F Burn-Down — P2 & P3 Parity & Edge Cases', () => {
       afterTokens: 2_000,
     }));
     const compLayer = buildCompactionModal({ entries: compEntries, selectedIndex: 25, cols: 100, rows: 22 });
-    expect(compLayer.lines.map((r) => r.map((c) => c.char).join('')).join('\n')).toContain('▸ [manual] snap-25');
+    expect(compLayer.lines.map((r) => r.map((c) => c.char).join('')).join('\n')).toContain('[manual] snap-25');
 
     const files = Array.from({ length: 25 }, (_, i) => ({ path: `src/file-${i}.ts`, added: 3, removed: 1 }));
     const chgLayer = buildChangesModal({ mode: 'workspace', scope: 'working', files, selectedIndex: 22, cols: 100, rows: 24 });
@@ -738,7 +739,7 @@ describe('Milestone F Burn-Down — P2 & P3 Parity & Edge Cases', () => {
 
     const bmItems = Array.from({ length: 25 }, (_, i) => ({ key: `k${i}`, label: `Bookmark ${i}`, createdAt: '2026-01-01' }));
     const bmLayer = buildBookmarksModal({ items: bmItems, query: '', selectedIndex: 23, cols: 100, rows: 22 });
-    expect(bmLayer.lines.map((r) => r.map((c) => c.char).join('')).join('\n')).toContain('▸ Bookmark 23');
+    expect(bmLayer.lines.map((r) => r.map((c) => c.char).join('')).join('\n')).toContain('Bookmark 23');
 
     const mcpFormLayer = buildMcpWorkspaceModal({
       mode: 'form',
@@ -750,7 +751,7 @@ describe('Milestone F Burn-Down — P2 & P3 Parity & Edge Cases', () => {
       rows: 24,
     });
     const mcpFormText = mcpFormLayer.lines.map((r) => r.map((c) => c.char).join('')).join('\n');
-    expect(mcpFormText).toContain('▸ Transport');
+    expect(mcpFormText).toContain('Transport');
     expect(mcpFormText).toContain('sse');
   });
 

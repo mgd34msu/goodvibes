@@ -316,6 +316,18 @@ export class SessionEngine {
     return driverId;
   }
 
+  setDefaultModel(model: string | null): string | null {
+    const cleaned = typeof model === 'string' ? model.trim() : '';
+    if (!cleaned || cleaned.toLowerCase() === 'auto') {
+      this.sink.deleteSetting('model.default');
+      this.emitSettingsUpdated();
+      return null;
+    }
+    this.sink.setSetting('model.default', cleaned);
+    this.emitSettingsUpdated();
+    return cleaned;
+  }
+
   setProviderDriver(provider: string, driverId: DriverId): Record<string, DriverId> {
     const raw = provider.trim().toLowerCase();
     if (!raw || raw === '__proto__' || raw === 'prototype' || raw === 'constructor' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(raw)) {
@@ -357,13 +369,18 @@ export class SessionEngine {
   }): SessionRecord {
     const now = Date.now();
     const driverId = input.driverId ?? this.sink.getSetting<DriverId>('drivers.default', 'native');
+    const rawDefaultModel = this.sink.getSetting<unknown>('model.default', null);
+    const defaultModel = typeof rawDefaultModel === 'string' && rawDefaultModel.trim().length > 0 && rawDefaultModel.trim().toLowerCase() !== 'auto'
+      ? rawDefaultModel.trim()
+      : undefined;
+    const resolvedModel = input.model?.trim() || defaultModel;
     const session: SessionRecord = {
       id: randomUUID(),
       projectId: input.projectId,
       ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
       title: input.title?.trim() || 'New chat',
       driverId,
-      ...(input.model ? { model: input.model } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
       ...(input.branchName ? { branchName: input.branchName } : {}),
       status: 'idle',

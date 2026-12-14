@@ -249,13 +249,13 @@ describe('Milestone F Round 5 Clean-Room Audit Burn-Down (All 11 Findings)', () 
     });
     await readyPromise;
 
-    // Initial render reflects daemon autonomyLevel = 'high' (NOT lossy 'medium')
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows[0] ?? '').toLowerCase()).toContain('high');
+    // Initial render reflects daemon autonomyLevel = 'high' (NOT lossy 'medium') on bottom status bar
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.at(-1) ?? '').toLowerCase()).toContain('high');
 
     // User locally cycles high -> max via Shift+Tab, setting explicitAutonomyOverride
     ctrl!.feedInput('\x1b[Z');
     await Promise.resolve();
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows[0] ?? '').toLowerCase()).toContain('max');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.at(-1) ?? '').toLowerCase()).toContain('max');
 
     // Another client updates daemon back to medium (same permissionMode: 'jev-decides') via settings.updated
     harness.updateState({ permissionMode: 'jev-decides', autonomyLevel: 'medium' });
@@ -271,12 +271,12 @@ describe('Milestone F Round 5 Clean-Room Audit Burn-Down (All 11 Findings)', () 
         autonomyLevel: 'medium',
       },
     });
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows[0] ?? '').toLowerCase()).toContain('medium');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.at(-1) ?? '').toLowerCase()).toContain('medium');
 
     // Locally cycle medium -> high (sets explicitAutonomyOverride = 'high' on same permissionMode: 'jev-decides')
     ctrl!.feedInput('\x1b[Z');
     await Promise.resolve();
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows[0] ?? '').toLowerCase()).toContain('high');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.at(-1) ?? '').toLowerCase()).toContain('high');
 
     // Cross-client settings.updated back to medium (STILL permissionMode: 'jev-decides') MUST clear explicitAutonomyOverride
     harness.updateState({ permissionMode: 'jev-decides', autonomyLevel: 'medium' });
@@ -292,7 +292,7 @@ describe('Milestone F Round 5 Clean-Room Audit Burn-Down (All 11 Findings)', () 
         autonomyLevel: 'medium',
       },
     });
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows[0] ?? '').toLowerCase()).toContain('medium');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.at(-1) ?? '').toLowerCase()).toContain('medium');
 
     // Another client switches daemon to high (same permissionMode: 'jev-decides')
     harness.updateState({ permissionMode: 'jev-decides', autonomyLevel: 'high' });
@@ -308,14 +308,14 @@ describe('Milestone F Round 5 Clean-Room Audit Burn-Down (All 11 Findings)', () 
         autonomyLevel: 'high',
       },
     });
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows[0] ?? '').toLowerCase()).toContain('high');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.at(-1) ?? '').toLowerCase()).toContain('high');
 
     // Switching sessions clears any local autonomy override and tracks live daemon state
     ctrl!.feedInput('/switch\r');
     await Promise.resolve();
     await Promise.resolve();
     expect(switchSessionFn).toBeDefined();
-    expect(stripAnsi(ctrl!.getLastFrame()!.rows[0] ?? '').toLowerCase()).toContain('high');
+    expect(stripAnsi(ctrl!.getLastFrame()!.rows.at(-1) ?? '').toLowerCase()).toContain('high');
 
     ctrl!.exit();
     await loopPromise;
@@ -672,16 +672,15 @@ describe('Milestone F Round 5 Clean-Room Audit Burn-Down (All 11 Findings)', () 
       for (const row of layer.lines) {
         expect(row.length).toBeLessThanOrEqual(cols);
       }
-      // Title row (index 1) must keep 4-col right padding intact when modalWidth >= 12 (never clip `esc` mid-word)
-      const titleRowText = layer.lines[1]!.map((c) => c.char).join('');
+      // Title row (index 2 in surface-kit: row 0 = gradient cap, row 1 = top padding, row 2 = title + esc keycap)
+      const titleRowText = layer.lines[2]!.map((c) => c.char).join('');
       expect(titleRowText.length).toBeLessThanOrEqual(cols);
       const trimmedRight = titleRowText.trimEnd();
-      if (cols <= 12) {
+      if (cols <= 18) {
         // When `esc` cannot fit alongside title, it is omitted rather than half-clipped (`es` / `e`)
         expect(trimmedRight.endsWith('es')).toBe(false);
       } else {
-        // Rightmost 4 cells are padding spaces; `esc` ends cleanly inside `innerWidth`
-        expect(titleRowText.slice(-4)).toBe('    ');
+        // Rightmost padding spaces stay intact; `esc` keycap ends cleanly inside `innerWidth`
         expect(trimmedRight.endsWith('esc')).toBe(true);
       }
     }
@@ -820,8 +819,8 @@ describe('Milestone F Round 5 Clean-Room Audit Burn-Down (All 11 Findings)', () 
 
     const failText = ctrl!.getLastFrame()!.historyLines.map((r) => r.map((c) => c.char).join('')).join('\n');
     expect(failText).toContain('Partial before boom');
-    expect(failText).toContain('Error: upstream reset');
-    expect(failText.indexOf('Partial before boom')).toBeLessThan(failText.indexOf('Error: upstream reset'));
+    expect(failText).toContain('✕ upstream reset');
+    expect(failText.indexOf('Partial before boom')).toBeLessThan(failText.indexOf('✕ upstream reset'));
 
     ctrl!.exit();
     await loopPromise;

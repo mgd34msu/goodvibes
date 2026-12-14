@@ -96,7 +96,7 @@ export async function discoverOpenAiModels(
   });
   const safeBase = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
   const timeoutMs = Math.max(250, Math.min(15_000, options.timeoutMs ?? 2_500));
-  const maxModels = Math.max(1, Math.min(200, options.maxModels ?? 100));
+  const maxModels = Math.max(1, Math.min(1_000, options.maxModels ?? 250));
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('Model discovery timed out')), timeoutMs);
@@ -135,7 +135,7 @@ export async function discoverOpenAiModels(
         await resp.body?.cancel().catch(() => {});
         continue;
       }
-      const data = (await readBoundedJsonStrict(resp, 512 * 1024, 'OpenAI models')) as {
+      const data = (await readBoundedJsonStrict(resp, 4 * 1024 * 1024, 'OpenAI models')) as {
         data?: Array<{ id?: string }>;
         models?: Array<{ id?: string; name?: string }>;
       };

@@ -7,12 +7,14 @@ const port = Number.parseInt(process.env['GOODVIBES_PORT'] ?? '4878', 10) || 487
 const host = process.env['GOODVIBES_HOST'] ?? '127.0.0.1';
 const webDistCandidate = resolve(import.meta.dir, '../../web/dist');
 
+const webDistDir = existsSync(webDistCandidate) ? webDistCandidate : undefined;
+
 let daemon;
 try {
   daemon = await startDaemon({
     host,
     port,
-    webDistDir: existsSync(webDistCandidate) ? webDistCandidate : undefined,
+    ...(webDistDir ? { webDistDir } : {}),
     autoUpdate: {
       requestRestart: async () => {
         // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
@@ -41,6 +43,9 @@ try {
 }
 
 console.log(`GoodVibes v4 daemon listening on ${daemon.url} (ws: ${daemon.wsUrl})`);
+if (webDistDir) {
+  console.log(`WebUI (authenticated): ${daemon.url}/?token=${daemon.token}`);
+}
 
 let shutdownPromise: Promise<void> | null = null;
 const shutdown = (): Promise<void> => {

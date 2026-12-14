@@ -535,5 +535,16 @@ describe('Milestone G component parity & defect regression proofs', () => {
     expect(phoneHtml).toContain('Local Phone-as-Node Runtime');
     expect(phoneHtml).toContain('loopback');
     expect(phoneHtml).toContain('Capability Activity Log');
+
+    const authGateHtml = renderToStaticMarkup(
+      <ConnectionGate
+        connection="disconnected"
+        lastError="SSE connection failed (401)"
+        onReconnect={noop}
+      />,
+    );
+    expect(authGateHtml).toContain('Sign in required');
+    expect(authGateHtml).toContain('goodvibes web --open');
+    expect(authGateHtml).not.toContain('SSE connection failed (401)');
   });
 });

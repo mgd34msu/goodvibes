@@ -386,6 +386,8 @@ export function ConnectionGate(props: {
     }
   };
 
+  const isAuthError = /\b401\b|unauthorized|authentication failed/i.test(props.lastError ?? '');
+
   return (
     <div className="gv-conn-banner">
       {(props.crossOriginWarning || qrCrossOriginWarning || props.blockedExternalNotice) && (
@@ -411,8 +413,12 @@ export function ConnectionGate(props: {
       )}
       <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
         <span>
-          <strong>Daemon: {props.connection}</strong>
-          {props.lastError ? ` — ${props.lastError}` : ''}
+          <strong>{isAuthError ? 'Sign in required' : `Daemon: ${props.connection}`}</strong>
+          {isAuthError
+            ? <> — run <code>goodvibes web --open</code> or paste the bearer token from <code>~/.goodvibes/v4/daemon.json</code></>
+            : props.lastError
+              ? ` — ${props.lastError}`
+              : ''}
           {bootStatus ? ` · ${bootStatus}` : ''}
         </span>
         <div className="gv-row-wrap">
@@ -452,6 +458,12 @@ export function ConnectionGate(props: {
             placeholder="ws://127.0.0.1:4878/ws"
             value={wsUrl}
             onChange={(e) => setWsUrl(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                if (mode === 'direct') connectDirect();
+                else void redeemPairCode();
+              }
+            }}
           />
           {mode === 'direct' ? (
             <>
@@ -462,6 +474,9 @@ export function ConnectionGate(props: {
                 placeholder="Bearer token..."
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') connectDirect();
+                }}
               />
               <button
                 type="button"
@@ -479,6 +494,9 @@ export function ConnectionGate(props: {
                 placeholder="Pairing code"
                 value={pairCode}
                 onChange={(e) => setPairCode(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void redeemPairCode();
+                }}
               />
               <input
                 className="gv-input"

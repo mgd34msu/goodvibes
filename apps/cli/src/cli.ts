@@ -2070,9 +2070,24 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   }
 
   if (parsed.command === 'daemon' || parsed.command === 'web') {
-    const webDistDir = parsed.command === 'web'
-      ? resolve(import.meta.dir, '../../web/dist')
-      : options.standaloneDaemonOptions?.webDistDir;
+    if (parsed.command === 'web' && !parsed.standalone && parsed.port === undefined && parsed.hostname === undefined) {
+      const existing = await readLiveDiscovery(dataDir);
+      if (existing?.url) {
+        const webUrl = `${existing.url.replace(/\/$/, '')}/?token=${existing.token}`;
+        out(`GoodVibes v4 daemon is already running on ${existing.url}\n`);
+        out(`WebUI available at ${webUrl}\n`);
+        if (parsed.openBrowser) {
+          const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
+          if (Bun.which(opener)) {
+            try { launchDetachedCommand([opener, webUrl], { cwd }); } catch { /* best effort */ }
+          }
+        }
+        return 0;
+      }
+    }
+    const defaultWebDist = resolve(import.meta.dir, '../../web/dist');
+    const webDistDir = options.standaloneDaemonOptions?.webDistDir
+      ?? (parsed.command === 'web' || existsSync(defaultWebDist) ? defaultWebDist : undefined);
     const running = await startDaemon({
       host: parsed.hostname ?? '127.0.0.1',
       port: parsed.port ?? 4878,
@@ -2081,10 +2096,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       ...options.standaloneDaemonOptions,
     });
     out(`GoodVibes v4 daemon listening on ${running.url}${parsed.hostname && parsed.hostname !== running.host ? ` (bound ${parsed.hostname})` : ''}\n`);
-    if (parsed.command === 'web') {
+    if (parsed.command === 'web' || webDistDir) {
       const webUrl = `${running.url}/?token=${running.token}`;
       out(`WebUI available at ${webUrl}\n`);
-      if (parsed.openBrowser) {
+      if (parsed.command === 'web' && parsed.openBrowser) {
         const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
         if (Bun.which(opener)) {
           try { launchDetachedCommand([opener, webUrl], { cwd }); } catch { /* best effort */ }

@@ -644,6 +644,24 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
         })).toBe(0);
         expect(existsSync(exportDest)).toBe(true);
       }
+
+      // `goodvibes web` attaches to an already-running local daemon instead of crashing on EADDRINUSE
+      const { startDaemon } = await import('@goodvibes/daemon');
+      const liveDir = mkdtempSync(join(tmpdir(), 'gv-cli-web-attach-'));
+      const liveDaemon = await startDaemon({ port: 0, dataDir: liveDir, writeDiscoveryFile: true });
+      try {
+        let webAttachOut = '';
+        expect(await runCli({
+          argv: ['web'],
+          cwd: liveDir,
+          stdout: (s) => { webAttachOut += s; },
+          standaloneDaemonOptions: { dataDir: liveDir },
+        })).toBe(0);
+        expect(webAttachOut).toContain(`WebUI available at ${liveDaemon.url}/?token=${liveDaemon.token}`);
+      } finally {
+        await liveDaemon.stop();
+        rmSync(liveDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

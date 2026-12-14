@@ -614,7 +614,7 @@ export async function detectTailscale(options?: {
       running: false,
       loggedIn: false,
       tailscaleIps: [],
-      detail: 'Tailscale binary not found on PATH.',
+      detail: redact('Tailscale binary not found on PATH.'),
     };
   }
   const runner = options?.runner ?? defaultTailscaleRunner(options?.getExtraSecrets);
@@ -696,7 +696,7 @@ export async function detectTailscale(options?: {
       running: false,
       loggedIn: false,
       tailscaleIps: [],
-      detail: 'Could not parse `tailscale status --json` output.',
+      detail: redact('Could not parse `tailscale status --json` output.'),
     };
   }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,7 +36,7 @@ import {
 
 describe('@goodvibes/sandbox', () => {
   test('assertWithinWorkspace rejects traversal outside root and resolves inner paths', () => {
-    expect(assertWithinWorkspace('/tmp/proj', 'src/index.ts')).toBe('/tmp/proj/src/index.ts');
+    expect(assertWithinWorkspace('/tmp/proj', 'src/index.ts')).toBe(join(realpathSync('/tmp'), 'proj', 'src', 'index.ts'));
     expect(() => assertWithinWorkspace('/tmp/proj', '../etc/passwd')).toThrow(/escapes workspace root/);
   });
 
@@ -1178,19 +1178,20 @@ describe('@goodvibes/sandbox', () => {
       symlinkSync(realHome, linkHome);
 
       // --- P2-2: Symlinked $HOME includes BOTH lexical and realpath roots in listGoodVibesProductHomes & buildSeatbeltProfile ---
+      const realHomeCanon = realpathSync(realHome);
       const homes = listGoodVibesProductHomes(linkHome, { HOME: linkHome });
       expect(homes).toContain(join(linkHome, '.goodvibes'));
       expect(homes).toContain(join(linkHome, '.goodvibes', 'v4'));
-      expect(homes).toContain(join(realHome, '.goodvibes'));
-      expect(homes).toContain(join(realHome, '.goodvibes', 'v4'));
+      expect(homes).toContain(join(realHomeCanon, '.goodvibes'));
+      expect(homes).toContain(join(realHomeCanon, '.goodvibes', 'v4'));
 
       const sbProfile = buildSeatbeltProfile(wsDir, true, linkHome);
       expect(sbProfile).toContain(`(subpath "${join(linkHome, '.goodvibes')}")`);
-      expect(sbProfile).toContain(`(subpath "${join(realHome, '.goodvibes')}")`);
+      expect(sbProfile).toContain(`(subpath "${join(realHomeCanon, '.goodvibes')}")`);
       expect(sbProfile).toContain(`(subpath "${join(linkHome, '.ssh')}")`);
-      expect(sbProfile).toContain(`(subpath "${join(realHome, '.ssh')}")`);
+      expect(sbProfile).toContain(`(subpath "${join(realHomeCanon, '.ssh')}")`);
       expect(sbProfile).toContain(`(subpath "${join(linkHome, '.aws')}")`);
-      expect(sbProfile).toContain(`(subpath "${join(realHome, '.aws')}")`);
+      expect(sbProfile).toContain(`(subpath "${join(realHomeCanon, '.aws')}")`);
 
       // --- P2-1 & P3-1: bwrap /tmp/<subdir>/tool binds ONLY the executable file (never sibling host files), and covers symlinks into /usr|/bin|/lib ---
       const bwrap = detectBubblewrapPath();
@@ -1219,7 +1220,7 @@ describe('@goodvibes/sandbox', () => {
           symlinkSync('/usr/bin/env', usrLinkDotfile);
           const wrappedHome = wrapContainedCommand(['true'], { cwd: realHome, useBubblewrap: true });
           const homeArgs = wrappedHome.cmd.slice(0, wrappedHome.cmd.indexOf('--'));
-          expect(homeArgs).toContain('/usr/bin/env');
+          expect(homeArgs).toContain(realpathSync('/usr/bin/env'));
         }
       }
     } finally {

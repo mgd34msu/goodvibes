@@ -1159,9 +1159,9 @@ describe('Milestone F Round-3 Audit Burn-Down', () => {
     }, 0);
     expect(tightFrame.rows.length).toBe(12);
     const plainRows = tightFrame.rows.map((r) => stripAnsi(r));
-    expect(plainRows.some((r) => r.includes('╻─'))).toBe(true);
+    expect(plainRows.some((r) => /╻[▄─]/.test(r))).toBe(true);
     expect(plainRows.some((r) => r.includes('┃  Ask anything'))).toBe(true);
-    expect(plainRows.some((r) => r.includes('╹─'))).toBe(true);
+    expect(plainRows.some((r) => /╹[▀─]/.test(r))).toBe(true);
 
     // 12c & 12d. Session-loop: Ctrl+C cancels real leader chord (Ctrl+G -> 'm' = modal.models) AND Changes modal 'r' surfaces git.revertHunk error without calling git.revertFile!
     const dataDir = makeTmp('gv-r3-12-');

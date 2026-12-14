@@ -5541,7 +5541,9 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     });
 
     const homeDir = process.env['HOME']!;
-    const chromeDir = join(homeDir, '.config', 'google-chrome', 'Default');
+    const chromeDir = process.platform === 'darwin'
+      ? join(homeDir, 'Library', 'Application Support', 'Google', 'Chrome', 'Default')
+      : join(homeDir, '.config', 'google-chrome', 'Default');
     mkdirSync(chromeDir, { recursive: true });
     const historyDbPath = join(chromeDir, 'History');
     const hdb = new Database(historyDbPath);

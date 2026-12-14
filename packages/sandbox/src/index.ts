@@ -432,10 +432,12 @@ export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'
 
 /** Ensure `targetPath` resolves cleanly inside `workspaceRoot` AND never targets GoodVibes's own product home. */
 export function assertWithinWorkspace(workspaceRoot: string, targetPath: string): string {
+  const lexicalRoot = resolve(workspaceRoot);
   const root = resolveRealOrParent(workspaceRoot);
-  const lexicalFull = resolve(root, targetPath);
-  const lexRel = relative(root, lexicalFull);
-  if (escapesRelative(lexRel)) {
+  const lexicalFull = isAbsolute(targetPath) ? resolve(targetPath) : resolve(root, targetPath);
+  const lexEscapesReal = escapesRelative(relative(root, lexicalFull));
+  const lexEscapesLex = escapesRelative(relative(lexicalRoot, lexicalFull));
+  if (lexEscapesReal && lexEscapesLex) {
     throw new Error(`Path "${targetPath}" escapes workspace root "${root}"`);
   }
   const realFull = resolveRealOrParent(lexicalFull);
@@ -811,7 +813,11 @@ export function buildSeatbeltProfile(
   isolateNetwork: boolean,
   homeDir: string = homedir(),
   privateTmpDir?: string | undefined,
-  extra?: { readonly extraRoBinds?: readonly string[] | undefined; readonly extraRwBinds?: readonly string[] | undefined },
+  extra?: {
+    readonly extraRoBinds?: readonly string[] | undefined;
+    readonly extraRwBinds?: readonly string[] | undefined;
+    readonly extraRoFiles?: readonly string[] | undefined;
+  },
 ): string {
   const lexicalCwd = resolve(cwd);
   const realCwd = resolveRealOrParent(cwd);
@@ -900,6 +906,41 @@ export function buildSeatbeltProfile(
   };
   const extraRoVariants = (extra?.extraRoBinds ?? []).flatMap((p) => filterExtraBind(p, true));
   const extraRwVariants = (extra?.extraRwBinds ?? []).flatMap((p) => filterExtraBind(p, false));
+  const ownExecPath = process.execPath ? resolve(process.execPath) : '';
+  const ownExecReal = ownExecPath ? resolveRealOrParent(ownExecPath) : '';
+  const expandedDeniedForFiles = deniedHomeTargets.flatMap((d) => {
+    const list = [d];
+    try {
+      const resolved = resolveRealOrParent(d);
+      if (resolved !== d) list.push(resolved);
+    } catch {
+      // ignore
+    }
+    return list;
+  });
+  const extraRoFileLiterals = [
+    ...new Set(
+      (extra?.extraRoFiles ?? []).flatMap((rawPath) => {
+        const abs = resolve(rawPath);
+        const real = resolveRealOrParent(abs);
+        const isOwnRuntime = Boolean(ownExecPath && (abs === ownExecPath || real === ownExecReal));
+        if (!isOwnRuntime && (isForbiddenSystemTarget(abs, true) || isForbiddenSystemTarget(real, true))) {
+          return [];
+        }
+        if (
+          expandedDeniedForFiles.some((d) =>
+            !escapesRelative(relative(d, abs))
+            || !escapesRelative(relative(abs, d))
+            || !escapesRelative(relative(d, real))
+            || !escapesRelative(relative(real, d)),
+          )
+        ) {
+          return [];
+        }
+        return [...macPathVariants(abs), ...macPathVariants(real)];
+      }),
+    ),
+  ];
 
   const readAllowSubpaths = [
     '/usr',
@@ -923,9 +964,17 @@ export function buildSeatbeltProfile(
     ...extraRoVariants,
     ...extraRwVariants,
   ];
-  if (realHome) {
-    for (const rel of SEATBELT_ALLOWED_HOME_TOOLCHAINS) {
-      readAllowSubpaths.push(join(realHome, rel));
+  if (homeRoots.length > 0) {
+    const toolchainSeen = new Set<string>(readAllowSubpaths);
+    for (const h of homeRoots) {
+      for (const rel of SEATBELT_ALLOWED_HOME_TOOLCHAINS) {
+        for (const variant of macPathVariants(join(h, rel))) {
+          if (!toolchainSeen.has(variant)) {
+            toolchainSeen.add(variant);
+            readAllowSubpaths.push(variant);
+          }
+        }
+      }
     }
   }
 
@@ -984,7 +1033,10 @@ export function buildSeatbeltProfile(
     otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
   }
 
-  const readAllowExpr = readAllowSubpaths.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ');
+  const readAllowExpr = [
+    ...readAllowSubpaths.map((p) => `(subpath "${escapeSbplString(p)}")`),
+    ...extraRoFileLiterals.map((p) => `(literal "${escapeSbplString(p)}")`),
+  ].join(' ');
   const writeAllowExpr = [
     ...cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
     ...tmpVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
@@ -1005,6 +1057,7 @@ export function buildSeatbeltProfile(
     '(allow ipc-posix-shm-read-data)',
     '(allow signal (target self))',
     '(allow file-read-metadata)',
+    '(allow file-map-executable)',
     `(allow file-read* ${readAllowExpr})`,
     ...productHomeDenyReadRules,
     ...worktreeReadCarveOut,
@@ -1631,6 +1684,16 @@ export function wrapContainedCommand(
       };
     }
     if (seatbelt) {
+      const seatbeltRoFiles: string[] = [];
+      const firstArg = argv[0];
+      if (firstArg) {
+        const resolvedBin = isAbsolute(firstArg) ? firstArg : Bun.which(firstArg);
+        if (resolvedBin && existsSync(resolvedBin)) {
+          seatbeltRoFiles.push(resolvedBin);
+          const realBin = resolveRealOrParent(resolvedBin);
+          if (realBin !== resolvedBin) seatbeltRoFiles.push(realBin);
+        }
+      }
       return {
         cmd: [
           seatbelt,
@@ -1638,6 +1701,7 @@ export function wrapContainedCommand(
           buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, options.privateTmpDir, {
             extraRoBinds: options.extraRoBinds,
             extraRwBinds: options.extraRwBinds,
+            extraRoFiles: seatbeltRoFiles,
           }),
           '--',
           ...argv,

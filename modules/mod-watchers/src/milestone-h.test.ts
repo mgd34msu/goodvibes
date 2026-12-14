@@ -303,7 +303,7 @@ describe('Milestone H: mod-watchers native fs.watch, glob/directory watching, ow
 
     // Case 1: deleting a WATCHED subdir frees a slot before the cap check and attaches the previously unwatched subdir
     const db1 = new Database(':memory:');
-    const ws1 = mkdtempSync(join(tmpdir(), 'gv-watch-r6-watched-'));
+    const ws1 = realpathSync(mkdtempSync(join(tmpdir(), 'gv-watch-r6-watched-')));
     try {
       const root1 = join(ws1, 'capped');
       const sub1 = join(root1, 'sub1');
@@ -357,7 +357,7 @@ describe('Milestone H: mod-watchers native fs.watch, glob/directory watching, ow
 
     // Case 2: deleting the UNWATCHED subdir leaves zero unwatched dirs -> clears 'degraded' to 'running' at cap=2
     const db2 = new Database(':memory:');
-    const ws2 = mkdtempSync(join(tmpdir(), 'gv-watch-r6-unwatched-'));
+    const ws2 = realpathSync(mkdtempSync(join(tmpdir(), 'gv-watch-r6-unwatched-')));
     try {
       const root2 = join(ws2, 'capped');
       const sub1 = join(root2, 'sub1');

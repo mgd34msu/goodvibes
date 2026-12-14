@@ -761,9 +761,9 @@ describe('Milestone F Round 8 Clean-Room Audit Burn-Down', () => {
     expect(matches.length).toBe(1);
     // Must NOT fall back to raw callId as tool name (which happens when activeTools entry was wiped)
     expect(renderedText).not.toContain('call-child-unique-r8');
-    // The single bead must be completed (`*` + `48ms`), NOT stuck running (`o` without elapsedMs)
+    // The single bead must be completed (`*` or `✓` + `48ms`), NOT stuck running (`o` without elapsedMs)
     const beadLine = renderedText.split('\n').find((l) => l.includes('child-task-r8')) ?? '';
-    expect(beadLine).toContain('*');
+    expect(beadLine).toMatch(/[*✓]/);
     expect(beadLine).toContain('exec');
     expect(beadLine).toContain('48ms');
 

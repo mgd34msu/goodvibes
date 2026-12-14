@@ -6,6 +6,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -176,7 +177,7 @@ describe('mod-cloudflare R10 burn-down regressions', () => {
             autoRestart: false,
           });
           const resolved = connector.resolveWorkingDir();
-          expect(resolved).toBe(resolve(goodCwd));
+          expect(resolved).toBe(realpathSync(goodCwd));
           expect(basename(resolved)).not.toMatch(/^gv-cf-cwd-/);
           await connector.dispose();
           expect(existsSync(goodCwd)).toBe(true);

@@ -14,7 +14,7 @@ GoodVibes is an autonomous coding agent and personal assistant that runs on your
 
 Most AI coding tools live inside a single terminal tab: close the tab and work stops; try to let them run and you either drown in `Allow? [y/N]` prompts or turn safety off completely. GoodVibes is built around a persistent local daemon (`127.0.0.1:4878`), a single event-sourced SQLite log, and a two-model architecture — your frontier model does the real work, while an optional fast decision model (**Jev** / System One) handles routine approvals and guardrails inside real OS sandboxing (`bubblewrap` on Linux, Seatbelt on macOS).
 
-Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Steer running sessions from the Web UI or native Tauri Desktop app, approve high-stakes calls from your phone, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix. Bring your own models — 53 built-in providers (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), automatic same-tier multi-provider failover (`multi/<slug>`), or external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`).
+Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Steer running sessions from the Web UI or native Tauri Desktop app, approve high-stakes calls from your phone, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix. Bring your own models — 53 built-in providers (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), automatic same-tier multi-provider failover (`multi/<slug>`), or external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`).
 
 ---
 
@@ -31,12 +31,11 @@ bun install
 ./scripts/install-from-checkout.sh
 ```
 
-This installs `goodvibes`, `goodvibes-agent`, and `goodvibes-daemon` into `~/.local/bin` and stores all v4 state in `~/.goodvibes/v4/`.
+This installs `goodvibes` and `goodvibes-daemon` into `~/.local/bin` and stores all v4 state in `~/.goodvibes/v4/`.
 
 ```sh
 cd ~/code/my-project
-goodvibes              # interactive coding terminal app (TUI)
-goodvibes-agent        # personal assistant & autonomy/fleet cockpit
+goodvibes              # unified terminal app (coding, personal assistant, autonomy & fleet)
 ```
 
 <details>
@@ -55,13 +54,12 @@ Full options and Desktop build prerequisites: [docs/installation.md](docs/instal
 
 ## What's in the Box
 
-One install ships five surfaces backed by the same local daemon, settings, memory, and control plane:
+One install ships four surfaces backed by the same local daemon, settings, memory, and control plane:
 
 | Surface | Role |
 | --- | --- |
-| **`goodvibes`** | Borderless 2D cell-grid terminal app with interactive workspace modals, parallel worktree agents, checkpoints/rewind, Vim `:q` / `:wq`, MCP/ACP support, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
-| **`goodvibes-agent`** | Terminal personal assistant and autonomy/fleet cockpit for mail, calendar, reminders, notes, memory, and shared knowledge. ([guide](docs/modules-and-mcp.md)) |
-| **`goodvibes-daemon`** | Always-on WAL SQLite control plane (`127.0.0.1:4878`) holding sessions, schedules, watchers, workflows, chat channels, QR remote pairing, E2EE relay, and multi-machine Cluster Mesh. ([guide](docs/architecture.md)) |
+| **`goodvibes`** | Unified borderless terminal app for coding, personal assistant workflows (mail, calendar, notes, memory, knowledge), parallel worktree agents, checkpoints/rewind, MCP/ACP, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
+| **`goodvibes-daemon`** | Always-on local control plane (`127.0.0.1:4878`) holding sessions, schedules, watchers, workflows, chat channels, QR remote pairing, E2EE relay, and multi-machine Cluster Mesh. ([guide](docs/architecture.md)) |
 | **Web UI** | Shared React browser app served by `goodvibes web` and installable on your phone (`goodvibes pair`) for live chat, approvals, fleet steering, xterm PTY, mail, and knowledge. ([guide](docs/web-desktop-and-remote.md)) |
 | **Desktop App** | Native Tauri v2 desktop shell (`apps/desktop`) wrapping the shared Web UI with OS tray, deep links, and daemon lifecycle integration. ([guide](docs/web-desktop-and-remote.md)) |
 
@@ -69,7 +67,7 @@ Inside the TUI:
 - `/login` or `/providers` — sign in to OpenAI ChatGPT/Codex (PKCE OAuth), GitHub Copilot (Device Flow), Claude Code, or configure any of the 53 built-in providers
 - `/model` — provider-first picker with live `models.dev` refresh, separated search (`providers`, `multi-provider synthetic`, `models`), and persisted default selection
 - `/settings` — configure Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System
-- `Ctrl+K` — Command Palette · `Shift+Tab` — cycle Autonomy · `:q` / `:wq` — quit or stage, commit, and quit
+- `Ctrl+K` — Command Palette · `Shift+Tab` — cycle Autonomy · `Ctrl+O` — Fleet & Agents pane
 
 ---
 
@@ -126,14 +124,14 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | --- | --- | --- |
 | `off` | `plan` | Read-only planning & exploration; writes and mutating commands are refused. |
 | `low` | `ask` | Prompts before writes, shell execution, network egress, and admin actions. |
-| `medium` | `jev-decides` | Optional System One / Jev decision engine settles routine calls across 22 security gate batteries (89 platform batteries total); uncertain or high-stakes calls ask you. Falls back safely to `ask` when no decision model is configured. |
+| `medium` | `jev-decides` | Optional System One / Jev decision model settles routine calls; uncertain or high-stakes calls ask you. Falls back safely to `ask` when no decision model is configured. |
 | `high` | `jev-decides` | Broader System One / Jev autonomy with elevated thresholds; high-risk and uncertain actions still ask. |
 | `max` | `just-vibes` | High-autonomy execution; keeps OS sandboxing, SSRF guards, and `never-run` hard-deny rails active. |
 | `yolo` | `yolo` | Skips interactive confirmations while keeping built-in and owner `never-run` hard-deny rails, OS sandboxing, and payment-card containment strictly enforced. |
 
 ### Runs Everywhere You Work
 
-- **35 opt-in modules & MCP:** Lazily loaded `defineModule(...)` extensions with live enable/disable toggles (`/modules`), plus out-of-process MCP servers over stdio/HTTP/SSE with OAuth and SHA-256 tool digest pinning.
+- **35 opt-in modules & MCP:** Lazily loaded extensions with live enable/disable toggles (`/modules`), plus out-of-process MCP servers over stdio/HTTP/SSE with OAuth and SHA-256 tool digest pinning.
 - **Chat & mobile:** Pair your phone via QR over LAN, SSH, Tailscale, Cloudflare Tunnel, or E2EE relay (`goodvibes pair`), or connect Telegram, Slack, Discord, Signal, WhatsApp, and Matrix.
 - **Editors & scripts:** Run as an ACP agent in editors (`goodvibes acp`), or script headless runs with `goodvibes run "..." --output json` and deterministic [exit codes](docs/exit-codes.md).
 - **Multi-machine:** Attach over SSH (`goodvibes --ssh <target>`) or link daemons into a multi-machine Cluster Mesh.
@@ -147,7 +145,7 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | [docs/README.md](docs/README.md) | Complete documentation index |
 | [docs/installation.md](docs/installation.md) | Installing, upgrading, background service setup, Desktop builds, and uninstalling |
 | [docs/migration-v3.md](docs/migration-v3.md) | One-way read-only migration from v3 (`~/.goodvibes/v3/` or `~/.goodvibes/`) to v4 (`~/.goodvibes/v4/`) and `--archive-v3` |
-| [docs/terminal-app.md](docs/terminal-app.md) | Interactive TUI guide, workspace modals, keyboard shortcuts, Work Tree, themes, and `:q`/`:wq` |
+| [docs/terminal-app.md](docs/terminal-app.md) | Interactive TUI guide, workspace modals, keyboard shortcuts, Work Tree, and themes |
 | [docs/providers-and-models.md](docs/providers-and-models.md) | 53 built-in providers, live `models.dev` refresh, subscription OAuth, synthetic `multi/` pools, and CLI harnesses |
 | [docs/autonomy-and-permissions.md](docs/autonomy-and-permissions.md) | 6-stop Autonomy Slider, System One / Jev decision batteries, `never-run` rails, and exposure taint |
 | [docs/web-desktop-and-remote.md](docs/web-desktop-and-remote.md) | WebUI, Tauri Desktop app, QR pairing, E2EE remote relay, Cloudflare Tunnel, and Cluster Mesh |
@@ -176,7 +174,7 @@ Welcome to the GoodVibes v4 documentation. Every guide below reflects the live v
 
 ## Using GoodVibes
 
-- [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, collision-free keyboard shortcuts, Vim `:q` / `:wq`, Work Tree inspection, inline shell (`!` / `!!`), and themes.
+- [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, collision-free keyboard shortcuts, Work Tree inspection, inline shell (`!` / `!!`), and themes.
 - [Providers, Models & Subscriptions](providers-and-models.md) — 53 built-in providers, live `models.dev` catalog refresh, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` synthetic failover pools, persisted defaults, and external CLI harnesses.
 - [Autonomy Slider & Permissions](autonomy-and-permissions.md) — 6-stop Autonomy Slider (`off`–`yolo`), 5 permission modes, System One / Jev decision batteries, `never-run` hard safety rails, and exposure taint boundaries.
 - [WebUI, Desktop App, Remote Access & Cluster](web-desktop-and-remote.md) — Shared React WebUI, Tauri v2 Desktop shell, QR device pairing, E2EE remote relay, Cloudflare Tunnel, Tailscale, Peer Links, and Cluster Mesh.
@@ -184,7 +182,7 @@ Welcome to the GoodVibes v4 documentation. Every guide below reflects the live v
 
 ## Reference & Operations
 
-- [CLI Subcommands & Flags](cli-flags.md) — Authoritative reference for `goodvibes`, `goodvibes-agent`, headless `goodvibes run`, and all flags.
+- [CLI Subcommands & Flags](cli-flags.md) — Authoritative reference for `goodvibes`, headless `goodvibes run`, and all flags.
 - [Exit Codes](exit-codes.md) — Standard exit codes across every GoodVibes binary.
 - [Architecture](architecture.md) — Monorepo layout, spine layering, event-sourced WAL SQLite kernel, wire protocol, and all 12 CI validation gates.
 - [Security Model](security.md) — Sandboxing, SSRF/DNS-rebinding containment, 3-tier redaction, encrypted secrets, and Antigravity safety rules.
@@ -222,10 +220,9 @@ bun install
 ./scripts/install-from-checkout.sh
 ```
 
-This creates three executable shims in `~/.local/bin` (override with `GOODVIBES_BIN_DIR`):
+This creates executable shims in `~/.local/bin` (override with `GOODVIBES_BIN_DIR`):
 
-- `goodvibes` — Unified interactive TUI & CLI (`apps/cli/src/index.ts`)
-- `goodvibes-agent` — Launches directly into the Agent/Autonomy & Fleet cockpit (`apps/cli/src/agent-alias.ts`)
+- `goodvibes` — Unified interactive TUI & CLI (`apps/cli/src/index.ts`, with `goodvibes-agent` kept as a compatibility alias for `goodvibes --agent`)
 - `goodvibes-daemon` — Local background daemon server (`apps/daemon/src/index.ts`)
 
 Ensure `~/.local/bin` is on your `PATH`.
@@ -332,7 +329,7 @@ To also remove v4 state, delete `~/.goodvibes/v4/` (or your custom `$GOODVIBES_H
 <!-- source: docs/terminal-app.md -->
 # Terminal App (TUI) Guide
 
-GoodVibes v4 ships a single unified terminal application (`goodvibes` and `goodvibes-agent`) backed by a 2D cell-grid ANSI compositor, borderless workspace modals, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
+GoodVibes v4 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor, borderless workspace modals, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
 
 ---
 
@@ -340,7 +337,7 @@ GoodVibes v4 ships a single unified terminal application (`goodvibes` and `goodv
 
 ```sh
 goodvibes                    # Full-screen interactive TUI
-goodvibes-agent              # Launch directly with the Agent/Autonomy & Fleet cockpit pane open
+goodvibes --agent            # Launch directly with the Agent/Autonomy & Fleet cockpit pane open
 goodvibes --inline           # Inline scrolling REPL mode (no alternate screen)
 goodvibes --accessible       # Screen-reader / accessible TTY mode
 goodvibes --ssh user@host    # Remote SSH workspace session
@@ -425,17 +422,6 @@ Every modal with a live search box routes **all printable characters directly in
 - **Providers & Auth:** `Tab` cycle tabs (`all`/`subscriptions`/`ready`/`off`) · `Ctrl+O` jump to Model Workspace · `Ctrl+R` refresh · `Ctrl+X` sign out / remove key · `Ctrl+Y` copy OAuth URL or device code
 - **MCP Workspace:** `Ctrl+N` add · `Ctrl+E` edit · `Ctrl+D`/`Del` remove · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload
 - **Bookmarks & Resource Inspectors:** `Ctrl+D`/`Del` remove · `Ctrl+R` refresh
-
----
-
-## Vim Composer Shortcuts (`:q` and `:wq`)
-
-Matching GoodVibes v3, typing bare `:q` or `:wq` in the composer executes editor-style exit handling without sending a prompt to the LLM:
-
-- **`:q`** — Exits the terminal app cleanly.
-- **`:wq`** — Checks whether the current working directory is inside a Git repository:
-  - In a **non-Git directory** or a **clean Git working tree**: exits immediately.
-  - In a **dirty Git repository**: stages all working-tree changes (`git.stage`), generates a scoped descriptive commit message (e.g., `Update src/app.ts`, `Add docs files`, `Rename a.ts to b.ts`), commits via `git.commit`, waits for completion, and exits. If the commit fails (for example, a pre-commit hook error), it prints `[wq] Commit failed: ...` and keeps the session open so no work is lost.
 
 ---
 
@@ -811,7 +797,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 - `apps/daemon` — Single-process WAL SQLite daemon serving HTTP/WS RPCs, cursor-resumable delta streams, bearer + cookie/pairing auth, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, and live module lifecycles.
 - `apps/web` — Code-split React WebUI (Chat, Work, Library, Personal, Places, Fleet, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Mobile PWA).
 - `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP and deep-link validation.
-- `apps/cli` — Unified `goodvibes` + `goodvibes-agent` CLI, 2D cell-grid ANSI TUI compositor, borderless modal kit, 68 declarative slash commands, `--inline`/`--accessible`/`--ssh` modes, and headless `goodvibes run`.
+- `apps/cli` — Unified `goodvibes` CLI/TUI (including `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor, borderless modal kit, 68 declarative slash commands, `--inline`/`--accessible`/`--ssh` modes, and headless `goodvibes run`.
 
 ---
 
@@ -857,7 +843,7 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 <!-- source: docs/cli-flags.md -->
 # GoodVibes v4 CLI Subcommands & Flags
 
-GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus the `goodvibes-agent` alias and `goodvibes-daemon`). Unknown flags or invalid arguments fail immediately with exit code `2`.
+GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the legacy `goodvibes-agent` alias). Unknown flags or invalid arguments fail immediately with exit code `2`.
 
 ---
 
@@ -868,7 +854,7 @@ GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus the `goodvibes-
 | Command | Description |
 | --- | --- |
 | `goodvibes [tui] ["<prompt>"]` | Launch the unified interactive 2D cell-grid TUI (connects to local daemon over WebSocket, or starts an embedded daemon if none is running) |
-| `goodvibes-agent` | Alias for `goodvibes --agent` opening the integrated Agent/Autonomy & Fleet cockpit pane on startup |
+| `goodvibes --agent` | Opens the integrated Agent/Autonomy & Fleet cockpit pane on startup (legacy `goodvibes-agent` shim aliases to this) |
 | `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`) |
 | `goodvibes daemon\|serve [--port 4878]` | Start the standalone local GoodVibes v4 daemon |
 | `goodvibes web [--port 4878]` | Start the daemon serving the built React WebUI |
@@ -959,7 +945,7 @@ GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus the `goodvibes-
 <!-- source: docs/exit-codes.md -->
 # GoodVibes v4 Exit Codes
 
-Every GoodVibes binary (`goodvibes`, `goodvibes-agent`, `goodvibes-daemon`) uses one consistent exit code contract:
+Every GoodVibes binary (`goodvibes`, `goodvibes-daemon`) uses one consistent exit code contract:
 
 | Exit Code | Meaning |
 | --- | --- |

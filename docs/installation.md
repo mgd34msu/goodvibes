@@ -29,10 +29,9 @@ bun install
 ./scripts/install-from-checkout.sh
 ```
 
-This creates three executable shims in `~/.local/bin` (override with `GOODVIBES_BIN_DIR`):
+This creates executable shims in `~/.local/bin` (override with `GOODVIBES_BIN_DIR`):
 
-- `goodvibes` — Unified interactive TUI & CLI (`apps/cli/src/index.ts`)
-- `goodvibes-agent` — Launches directly into the Agent/Autonomy & Fleet cockpit (`apps/cli/src/agent-alias.ts`)
+- `goodvibes` — Unified interactive TUI & CLI (`apps/cli/src/index.ts`, with `goodvibes-agent` kept as a compatibility alias for `goodvibes --agent`)
 - `goodvibes-daemon` — Local background daemon server (`apps/daemon/src/index.ts`)
 
 Ensure `~/.local/bin` is on your `PATH`.

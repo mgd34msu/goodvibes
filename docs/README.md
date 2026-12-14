@@ -9,7 +9,7 @@ Welcome to the GoodVibes v4 documentation. Every guide below reflects the live v
 
 ## Using GoodVibes
 
-- [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, collision-free keyboard shortcuts, Vim `:q` / `:wq`, Work Tree inspection, inline shell (`!` / `!!`), and themes.
+- [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, collision-free keyboard shortcuts, Work Tree inspection, inline shell (`!` / `!!`), and themes.
 - [Providers, Models & Subscriptions](providers-and-models.md) — 53 built-in providers, live `models.dev` catalog refresh, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` synthetic failover pools, persisted defaults, and external CLI harnesses.
 - [Autonomy Slider & Permissions](autonomy-and-permissions.md) — 6-stop Autonomy Slider (`off`–`yolo`), 5 permission modes, System One / Jev decision batteries, `never-run` hard safety rails, and exposure taint boundaries.
 - [WebUI, Desktop App, Remote Access & Cluster](web-desktop-and-remote.md) — Shared React WebUI, Tauri v2 Desktop shell, QR device pairing, E2EE remote relay, Cloudflare Tunnel, Tailscale, Peer Links, and Cluster Mesh.
@@ -17,7 +17,7 @@ Welcome to the GoodVibes v4 documentation. Every guide below reflects the live v
 
 ## Reference & Operations
 
-- [CLI Subcommands & Flags](cli-flags.md) — Authoritative reference for `goodvibes`, `goodvibes-agent`, headless `goodvibes run`, and all flags.
+- [CLI Subcommands & Flags](cli-flags.md) — Authoritative reference for `goodvibes`, headless `goodvibes run`, and all flags.
 - [Exit Codes](exit-codes.md) — Standard exit codes across every GoodVibes binary.
 - [Architecture](architecture.md) — Monorepo layout, spine layering, event-sourced WAL SQLite kernel, wire protocol, and all 12 CI validation gates.
 - [Security Model](security.md) — Sandboxing, SSRF/DNS-rebinding containment, 3-tier redaction, encrypted secrets, and Antigravity safety rules.

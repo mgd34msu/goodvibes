@@ -1,6 +1,6 @@
 # GoodVibes v4 CLI Subcommands & Flags
 
-GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus the `goodvibes-agent` alias and `goodvibes-daemon`). Unknown flags or invalid arguments fail immediately with exit code `2`.
+GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-daemon` and the legacy `goodvibes-agent` alias). Unknown flags or invalid arguments fail immediately with exit code `2`.
 
 ---
 
@@ -11,7 +11,7 @@ GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus the `goodvibes-
 | Command | Description |
 | --- | --- |
 | `goodvibes [tui] ["<prompt>"]` | Launch the unified interactive 2D cell-grid TUI (connects to local daemon over WebSocket, or starts an embedded daemon if none is running) |
-| `goodvibes-agent` | Alias for `goodvibes --agent` opening the integrated Agent/Autonomy & Fleet cockpit pane on startup |
+| `goodvibes --agent` | Opens the integrated Agent/Autonomy & Fleet cockpit pane on startup (legacy `goodvibes-agent` shim aliases to this) |
 | `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`) |
 | `goodvibes daemon\|serve [--port 4878]` | Start the standalone local GoodVibes v4 daemon |
 | `goodvibes web [--port 4878]` | Start the daemon serving the built React WebUI |

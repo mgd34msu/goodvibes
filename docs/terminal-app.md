@@ -1,6 +1,6 @@
 # Terminal App (TUI) Guide
 
-GoodVibes v4 ships a single unified terminal application (`goodvibes` and `goodvibes-agent`) backed by a 2D cell-grid ANSI compositor, borderless workspace modals, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
+GoodVibes v4 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor, borderless workspace modals, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
 
 ---
 
@@ -8,7 +8,7 @@ GoodVibes v4 ships a single unified terminal application (`goodvibes` and `goodv
 
 ```sh
 goodvibes                    # Full-screen interactive TUI
-goodvibes-agent              # Launch directly with the Agent/Autonomy & Fleet cockpit pane open
+goodvibes --agent            # Launch directly with the Agent/Autonomy & Fleet cockpit pane open
 goodvibes --inline           # Inline scrolling REPL mode (no alternate screen)
 goodvibes --accessible       # Screen-reader / accessible TTY mode
 goodvibes --ssh user@host    # Remote SSH workspace session
@@ -93,17 +93,6 @@ Every modal with a live search box routes **all printable characters directly in
 - **Providers & Auth:** `Tab` cycle tabs (`all`/`subscriptions`/`ready`/`off`) · `Ctrl+O` jump to Model Workspace · `Ctrl+R` refresh · `Ctrl+X` sign out / remove key · `Ctrl+Y` copy OAuth URL or device code
 - **MCP Workspace:** `Ctrl+N` add · `Ctrl+E` edit · `Ctrl+D`/`Del` remove · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload
 - **Bookmarks & Resource Inspectors:** `Ctrl+D`/`Del` remove · `Ctrl+R` refresh
-
----
-
-## Vim Composer Shortcuts (`:q` and `:wq`)
-
-Matching GoodVibes v3, typing bare `:q` or `:wq` in the composer executes editor-style exit handling without sending a prompt to the LLM:
-
-- **`:q`** — Exits the terminal app cleanly.
-- **`:wq`** — Checks whether the current working directory is inside a Git repository:
-  - In a **non-Git directory** or a **clean Git working tree**: exits immediately.
-  - In a **dirty Git repository**: stages all working-tree changes (`git.stage`), generates a scoped descriptive commit message (e.g., `Update src/app.ts`, `Add docs files`, `Rename a.ts to b.ts`), commits via `git.commit`, waits for completion, and exits. If the commit fails (for example, a pre-commit hook error), it prints `[wq] Commit failed: ...` and keeps the session open so no work is lost.
 
 ---
 

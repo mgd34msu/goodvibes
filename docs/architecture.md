@@ -56,7 +56,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 - `apps/daemon` — Single-process WAL SQLite daemon serving HTTP/WS RPCs, cursor-resumable delta streams, bearer + cookie/pairing auth, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, and live module lifecycles.
 - `apps/web` — Code-split React WebUI (Chat, Work, Library, Personal, Places, Fleet, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Mobile PWA).
 - `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP and deep-link validation.
-- `apps/cli` — Unified `goodvibes` + `goodvibes-agent` CLI, 2D cell-grid ANSI TUI compositor, borderless modal kit, 68 declarative slash commands, `--inline`/`--accessible`/`--ssh` modes, and headless `goodvibes run`.
+- `apps/cli` — Unified `goodvibes` CLI/TUI (including `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor, borderless modal kit, 68 declarative slash commands, `--inline`/`--accessible`/`--ssh` modes, and headless `goodvibes run`.
 
 ---
 

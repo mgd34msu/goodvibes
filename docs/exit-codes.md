@@ -1,6 +1,6 @@
 # GoodVibes v4 Exit Codes
 
-Every GoodVibes binary (`goodvibes`, `goodvibes-agent`, `goodvibes-daemon`) uses one consistent exit code contract:
+Every GoodVibes binary (`goodvibes`, `goodvibes-daemon`) uses one consistent exit code contract:
 
 | Exit Code | Meaning |
 | --- | --- |

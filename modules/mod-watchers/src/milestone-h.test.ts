@@ -598,9 +598,8 @@ describe('Milestone H: mod-watchers native fs.watch, glob/directory watching, ow
       regLive.noteOwnWrite(join(wsAlias, 'live-del.txt'));
 
       // Yield to I/O loop until live fs.watch processes the deletion and silently clears lastHash to null
-      let spins = 0;
-      while (regLive.get(wLive.id)?.lastHash !== null && spins < 5000) {
-        spins += 1;
+      const delDeadline = Date.now() + 2_000;
+      while (regLive.get(wLive.id)?.lastHash !== null && Date.now() < delDeadline) {
         await new Promise<void>((r) => { setImmediate(r); });
       }
       expect(regLive.get(wLive.id)?.lastHash).toBeNull();
@@ -841,9 +840,8 @@ describe('Milestone H: mod-watchers native fs.watch, glob/directory watching, ow
 
         // Delete subtree so dir-orphan live watcher fires for 'sub-parent' -> must still prune orphaned childSub handle
         rmSync(parentSub, { recursive: true, force: true });
-        let spins = 0;
-        while (orphanHandles.has(childSub) && spins < 5000) {
-          spins += 1;
+        const orphanDeadline = Date.now() + 2_000;
+        while (orphanHandles.has(childSub) && Date.now() < orphanDeadline) {
           await new Promise<void>((r) => { setImmediate(r); });
         }
         expect(orphanHandles.has(childSub)).toBe(false);
@@ -969,9 +967,8 @@ describe('Milestone H: mod-watchers native fs.watch, glob/directory watching, ow
         writeFileSync(join(dir, 'canary-d.txt'), 'drain\n');
         await waitCanaryD;
 
-        let spins = 0;
-        while (internals.debounceTimers.has(dKey) && spins < 5000) {
-          spins += 1;
+        const dDeadline = Date.now() + 2_000;
+        while (internals.debounceTimers.has(dKey) && Date.now() < dDeadline) {
           await new Promise<void>((r) => { setImmediate(r); });
         }
         expect(internals.debounceTimers.has(dKey)).toBe(false);
@@ -988,9 +985,8 @@ describe('Milestone H: mod-watchers native fs.watch, glob/directory watching, ow
         writeFileSync(join(dir, 'canary-sub.txt'), 'drain\n');
         await waitCanarySub;
 
-        spins = 0;
-        while (internals.debounceTimers.has(subFileKey) && spins < 5000) {
-          spins += 1;
+        const subDeadline = Date.now() + 2_000;
+        while (internals.debounceTimers.has(subFileKey) && Date.now() < subDeadline) {
           await new Promise<void>((r) => { setImmediate(r); });
         }
         expect(internals.debounceTimers.has(subFileKey)).toBe(false);

@@ -213,6 +213,8 @@ export class WatcherRegistry {
   private readonly liveHandles = new Map<string, Map<string, FSWatcher>>();
   /** Pending debounce timers keyed by `${watcherId}::${absPath}`. */
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** macOS FSEvents async startup reconciliation timers keyed by `${watcherId}::${tag}`. */
+  private readonly startupReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Own-write state stamps keyed by canonical absolute path. */
   private readonly ownWrites = new Map<string, string>();
   /** Compiled Bun.Glob instances per watcherId. */
@@ -614,6 +616,10 @@ export class WatcherRegistry {
       clearTimeout(timer);
     }
     this.debounceTimers.clear();
+    for (const timer of this.startupReconcileTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.startupReconcileTimers.clear();
     this.watchers.clear();
     this.fileHashes.clear();
     this.compiledGlobs.clear();
@@ -634,6 +640,12 @@ export class WatcherRegistry {
       if (key.startsWith(prefix)) {
         clearTimeout(timer);
         this.debounceTimers.delete(key);
+      }
+    }
+    for (const [key, timer] of [...this.startupReconcileTimers.entries()]) {
+      if (key.startsWith(prefix)) {
+        clearTimeout(timer);
+        this.startupReconcileTimers.delete(key);
       }
     }
   }
@@ -736,6 +748,27 @@ export class WatcherRegistry {
     }
   }
 
+  /**
+   * On macOS, Bun's `fs.watch` uses FSEvents which initializes asynchronously after returning,
+   * so filesystem mutations executed immediately after attach can race ahead of stream start.
+   * Schedule a single unref'd post-attach reconciliation check on darwin so no startup mutation is missed.
+   */
+  private scheduleDarwinStartupReconcile(watcherId: string, tag: string, fn: () => void): void {
+    if (process.platform !== 'darwin' || this.closed) return;
+    const key = `${watcherId}::${tag}`;
+    const prev = this.startupReconcileTimers.get(key);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      this.startupReconcileTimers.delete(key);
+      if (this.closed) return;
+      const current = this.watchers.get(watcherId);
+      if (!current || current.state === 'paused' || current.state === 'stopped') return;
+      fn();
+    }, 60);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.startupReconcileTimers.set(key, timer);
+  }
+
   private attachFileWatch(record: WatcherRecord, fullPath: string, handles: Map<string, FSWatcher>): void {
     const parentDir = dirname(fullPath);
     const baseName = basename(fullPath);
@@ -752,6 +785,19 @@ export class WatcherRegistry {
           if (this.isWatchableRegularFile(record.workspaceRoot, fullPath)) {
             this.attachFileWatch(record, fullPath, handles);
           } else if (this.isWatchableDirectory(record.workspaceRoot, parentDir)) {
+            this.attachParentFallbackWatch(record, parentDir, baseName, fullPath, handles);
+          }
+        }
+        this.schedulePathCheck(record.id, fullPath);
+      });
+      this.scheduleDarwinStartupReconcile(record.id, `file:${fullPath}`, () => {
+        if (!this.isWatchableRegularFile(record.workspaceRoot, fullPath)) {
+          const existing = handles.get(fullPath);
+          if (existing) {
+            try { existing.close(); } catch { /* ignore */ }
+            handles.delete(fullPath);
+          }
+          if (this.isWatchableDirectory(record.workspaceRoot, parentDir)) {
             this.attachParentFallbackWatch(record, parentDir, baseName, fullPath, handles);
           }
         }
@@ -783,6 +829,19 @@ export class WatcherRegistry {
         return;
       }
       if (!filename || filename === baseName) {
+        this.schedulePathCheck(record.id, fullPath);
+      }
+    });
+    this.scheduleDarwinStartupReconcile(record.id, `parent:${fullPath}`, () => {
+      if (this.isWatchableRegularFile(record.workspaceRoot, fullPath)) {
+        const parentHandle = handles.get(parentDir);
+        if (parentHandle) {
+          try { parentHandle.close(); } catch { /* ignore */ }
+          handles.delete(parentDir);
+        }
+        this.attachFileWatch(record, fullPath, handles);
+        this.schedulePathCheck(record.id, fullPath);
+      } else {
         this.schedulePathCheck(record.id, fullPath);
       }
     });
@@ -900,6 +959,29 @@ export class WatcherRegistry {
         }
       }
     }
+    this.scheduleDarwinStartupReconcile(record.id, `dir:${rootDir}`, () => {
+      for (const [watchedDir, h] of [...handles.entries()]) {
+        if (!this.isWatchableDirectory(record.workspaceRoot, watchedDir)) {
+          try { h.close(); } catch { /* ignore */ }
+          handles.delete(watchedDir);
+          this.cancelDebounceTimersForPath(record.id, watchedDir);
+        }
+      }
+      const prefix = `${record.id}::`;
+      for (const key of [...this.debounceTimers.keys()]) {
+        if (!key.startsWith(prefix) || key.startsWith(`${prefix}dir::`)) continue;
+        const targetPath = key.slice(prefix.length);
+        try {
+          const st = lstatSync(targetPath, { throwIfNoEntry: false });
+          if (!st || st.isSymbolicLink()) {
+            this.cancelDebounceTimersForPath(record.id, targetPath);
+          }
+        } catch {
+          this.cancelDebounceTimersForPath(record.id, targetPath);
+        }
+      }
+      this.scheduleDirectoryRescan(record.id, rootDir);
+    });
   }
 
   private cancelDebounceTimersForPath(watcherId: string, targetPath: string): void {

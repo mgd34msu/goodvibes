@@ -64,7 +64,7 @@ sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>] [--from-dir <l
    goodvibes
    ```
 3. **Authenticate a provider or subscription:**
-   - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, or to store an encrypted API key for any of the 53+ built-in providers.
+   - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, or to store an encrypted API key for any of the 53 built-in providers.
    - Run `/model` to pick your default model (automatically persisted in `model.default` across restarts).
    - Run `/setup` for the guided multi-topic Onboarding Wizard.
 
@@ -96,8 +96,8 @@ bun run build:web
 bun run dev:web
 
 # Rust / Tauri desktop tests and lints
-bun run desktop:cargo-test
-bun run desktop:cargo-clippy
+(cd apps/desktop/src-tauri && cargo test)
+(cd apps/desktop/src-tauri && cargo clippy --all-targets -- -D warnings)
 ```
 
 ---

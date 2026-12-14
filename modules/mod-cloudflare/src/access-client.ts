@@ -1,4 +1,4 @@
-import { createPublicKey, verify as cryptoVerify, type JsonWebKey as CryptoJsonWebKey, type KeyObject } from 'node:crypto';
+import { createPublicKey, verify as cryptoVerify, type JsonWebKeyInput, type KeyObject } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -592,7 +592,7 @@ export class CloudflareAccessJwtVerifier {
         if (alg && !ALLOWED_JWT_ALGS.has(alg)) continue;
         try {
           const publicKey = createPublicKey({
-            key: jwk as unknown as CryptoJsonWebKey,
+            key: jwk as unknown as JsonWebKeyInput['key'],
             format: 'jwk',
           });
           keysByKid.set(kid, {

@@ -23,16 +23,13 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 
 GoodVibes does not lock governance to a single vendor. You can point System One at hosted Jev or any self-hosted OpenAI-compatible decision model (`decision.baseUrl`, `decision.model`, `decision.lowStakesBaseUrl`, `decision.fallbacks`):
 
-### 8 Specialized Decision Batteries
+### Decision Batteries (22 Security Gate / 89 Platform Batteries)
 
-1. `tool` — General tool invocation risk evaluation
-2. `shell-exec` — Shell command AST inspection, wrapper unwrapping, and blast-radius assessment
-3. `edit-target` — Sensitive file/path edit review
-4. `link-host` — External URL/domain verification
-5. `egress` — Data exfiltration and outbound payload checks
-6. `payment` — Financial and tokenized payment approval checks
-7. `browser-action` — Interactive browser navigation, form submission, and download checks
-8. `memory-promotion` — Untrusted-to-durable memory promotion review
+GoodVibes ships **22 security gate batteries** (`gateRegistry`) and **89 total System One decision batteries** (`platformDecisionRegistry`) across 19 domains, including:
+
+- **Core security gates (`engine.gate.*`, `engine.security.*`, `engine.redaction.*`, `config.credential-key`)**: Execution purpose, risk family, side effects, policy breadth, sandbox needs/advisories, autonomous disposition, read scope, ledger arguments, link hosts, content derivation, payment-card fields/talk, credential headers, and export privacy.
+- **Daemon & runtime (`engine.daemon.*`, `engine.core.*`, `engine.compaction.*`, `engine.llm.*`, `engine.state.*`, `engine.tools.*`)**: Inbound message & approval-reply triage, surface control, response completion, context compaction fidelity/retention, routing, and tool safety.
+- **Module domains (`engine.browser.*`, `engine.payments.*`, `engine.contracts.*`, `engine.knowledge.*`, `engine.memory.*`, `engine.email.*`, `engine.hooks.*`, `engine.occasions.*`, `engine.owner-profile.*`)**: Browser action safety & credential-page detection, guarded payment checks, deliverable judging, memory/knowledge promotion, and personal-ops guardrails.
 
 ### Fail-Safe & Model-Free Fallback
 

@@ -9,7 +9,7 @@ GoodVibes v4 stores all runtime state in a versioned directory (`~/.goodvibes/v4
   next/     Reserved exclusively for unreleased goodvibes-next branches
 ```
 
-The final v3 codebase remains accessible on the `v3-archive` branch.
+The final v3 codebase remains accessible on the [`v3-archive`](https://github.com/mgd34msu/goodvibes/tree/v3-archive) branch.
 
 ---
 
@@ -18,34 +18,39 @@ The final v3 codebase remains accessible on the `v3-archive` branch.
 Run from the CLI:
 
 ```sh
-# Read-only import (auto-detects ~/.goodvibes/v3 or legacy ~/.goodvibes)
+# Read-only import (auto-detects ~/.goodvibes/v3/ or legacy ~/.goodvibes/)
 goodvibes import-v3
 
 # Import AND cleanly move loose legacy ~/.goodvibes/* files into ~/.goodvibes/v3/
 # (skips v3/, v4/, v5/, next/, and all other versioned directories)
 goodvibes import-v3 --archive-v3
+
+# Import from a custom v3 directory
+goodvibes import-v3 --source /path/to/old-goodvibes
 ```
 
-Or click **Run v3 Import** under **Settings → Migration** in the WebUI / Desktop app.
+Or open **Settings → Migration** in the WebUI / Desktop app, optionally check **Also organize loose legacy `~/.goodvibes/*` v3 files into `~/.goodvibes/v3/` after import**, and click **Run v3 Import**.
 
-By default, `importFromV3` (`packages/import-v3`) is **strictly read-only** (`{ readonly: true }` for SQLite; zero writes or deletes on v3 data) and **idempotent** (`INSERT OR IGNORE`), so you can safely re-run it at any time. Passing `--archive-v3` tidies loose legacy v3 files at the root of `~/.goodvibes/` into `~/.goodvibes/v3/` so `~/.goodvibes/` contains only clean versioned folders (`v3/`, `v4/`, future `v5/`).
+By default, `importFromV3` (`packages/import-v3`) is **strictly read-only** (`{ readonly: true }` for SQLite; zero writes or deletes on v3 data) and **idempotent** (`INSERT OR IGNORE`), so you can safely re-run it at any time. Passing `--archive-v3` (or `archiveV3: true` over RPC) tidies loose legacy v3 files at the root of `~/.goodvibes/` into `~/.goodvibes/v3/` so `~/.goodvibes/` contains only clean versioned folders (`v3/`, `v4/`, future `v5/`). Running `--archive-v3` when v3 files are already inside `~/.goodvibes/v3/` is a safe no-op.
 
-### What Gets Migrated (14 Store Categories)
+### What Gets Migrated (16 Store Categories)
 
-1. **Settings & Provider Harness Routing** (`settings.json`, `config.json`, `daemon/`, `shared/`, `tui/`, `agent/` JSON configs)
-2. **Registered Projects** (`projects.json`, `workspaces.json`, `daemon/projects.json`)
-3. **Companion Chat & CLI Sessions** (`companion-chat/sessions/*.meta.json` & `.jsonl`, `sessions/*.json`)
-4. **Memories, Notes & Knowledge Graphs** (`shared/memory.sqlite`, `shared/knowledge.sqlite`, `daemon/knowledge-wiki.sqlite`, `daemon/knowledge-home-graph.sqlite`, `daemon/knowledge-agent.sqlite`, `agent/notes/notes.json`, `shared/notes.json`)
-5. **Calendar Events** (`daemon/calendar/events.json`, `agent/calendar/events.json`, `calendar/events.json`)
-6. **Durable Permission Rules** (`shared/permission-rules.json`, `tui/permission-rules.json`, `agent/permission-rules.json`)
-7. **Owner Profile** (`daemon/owner-profile.md`, `owner-profile.json`, `shared/owner-profile.md`)
-8. **Bookmarks** (`bookmarks/*.txt`, `bookmarks.json`, `shared/bookmarks.json`, `daemon/bookmarks.json`)
-9. **Occasions** (`daemon/occasions.json`, `agent/occasions.json`, `occasions.json`)
-10. **Schedules & Automation Jobs** (`daemon/automation-jobs.json`, `daemon/schedules/jobs.json`, `schedules/jobs.json`)
-11. **Workflows & Routines** (`agent/routines/routines.json`, `daemon/workflows.json`)
-12. **Watchers** (`shared/watchers.json`, `daemon/watchers.json`, `watchers.json`)
-13. **Skills & Prompt Templates** (`skills/`, `templates/`)
-14. **Channel Profiles** (`daemon/channel-profiles.json`, `daemon/channels.json`, `shared/channels.json`)
+1. **Settings & Provider Harness Routing** (`settings.json`, `config.json`, `shared/settings.json`, `daemon/settings.json`, `tui/settings.json`, `agent/settings.json`)
+2. **Registered Workspaces & Projects** (`projects.json`, `workspaces.json`, `shared/workspace-registrations.json`, `shared/workspaces.json`, `daemon/workspaces.json`)
+3. **Sessions & Companion Chats** (`chats/*.jsonl`, `sessions/*.jsonl`, `companion-chat/sessions/*.jsonl`, `tui/sessions/*.jsonl`, `agent/sessions/*.jsonl`, plus optional `*.meta.json`)
+4. **Memories & Knowledge Graphs** (`shared/memory.sqlite`, `shared/knowledge.sqlite`, `daemon/knowledge-wiki.sqlite`, `daemon/knowledge-home-graph.sqlite`, `daemon/knowledge-agent.sqlite`)
+5. **Calendar Events** (`daemon/calendar/events.json`, `agent/calendar/events.json`)
+6. **Durable Permission Rules** (`shared/permission-rules.json`, `tui/permission-rules.json`, `agent/permission-rules.json`, `permission-rules.json`)
+7. **Owner Profile** (`daemon/owner-profile.md`, `shared/owner-profile.md`, `owner-profile.md`, `daemon/owner-profile.json`, `shared/owner-profile.json`)
+8. **Skills** (`skills/*.md`, `skills/<name>/SKILL.md`, `shared/skills/*.md`, `shared/skills/<name>/SKILL.md`)
+9. **Prompt Templates** (`templates/*.md|.txt`, `shared/templates/*.md|.txt`, `templates.json`, `shared/templates.json`)
+10. **Bookmarks** (`bookmarks/*.txt`, `shared/bookmarks/*.txt`, `bookmarks.json`, `shared/bookmarks.json`)
+11. **Schedules & Automation Jobs** (`daemon/automation-jobs.json`, `daemon/schedules/jobs.json`, `schedules/jobs.json`, `jobs.json`)
+12. **Workflows & Routines** (`agent/routines/routines.json`, `daemon/workflows.json`, `workflows.json`)
+13. **Occasions** (`daemon/occasions-state.json`, `occasions-state.json`, `daemon/occasions.json`)
+14. **Watchers** (`shared/watchers.json`, `daemon/watchers.json`, `watchers.json`)
+15. **Notes** (`agent/notes/notes.json`, `shared/notes.json` — imported into `mod_memories` tagged `["v3-import", "note"]`)
+16. **Channel Profiles** (`daemon/channel-profiles.json`, `daemon/channels.json`, `shared/channels.json`, `channels.json`)
 
 ---
 

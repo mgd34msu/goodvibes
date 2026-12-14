@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
+import { generateKeyPairSync, sign as cryptoSign, type KeyObject } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -54,7 +54,7 @@ function b64url(input: Buffer | string): string {
 function signTestJwt(
   header: Record<string, unknown>,
   payload: Record<string, unknown>,
-  privateKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
+  privateKey: KeyObject,
   alg: 'RS256' | 'ES256',
 ): string {
   const h = b64url(JSON.stringify(header));

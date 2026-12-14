@@ -1,4 +1,4 @@
-import { createECDH, createSign, generateKeyPairSync } from 'node:crypto';
+import { createECDH, createSign, generateKeyPairSync, type KeyObject } from 'node:crypto';
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import type { ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
@@ -2922,7 +2922,7 @@ describe('mod-remote-access Milestone J parity', () => {
       readonly attestationObjectBase64Url: string;
       readonly credentialIdBase64Url: string;
       readonly coseBase64Url: string;
-      readonly privateKey: ReturnType<typeof generateKeyPairSync>['privateKey'];
+      readonly privateKey: KeyObject;
     } => {
       const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
       const spki = pair.publicKey.export({ type: 'spki', format: 'der' }) as Buffer;

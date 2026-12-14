@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { createECDH, createHash, generateKeyPairSync, randomBytes, sign as nodeSign } from 'node:crypto';
+import { createECDH, createHash, generateKeyPairSync, randomBytes, sign as nodeSign, type KeyObject } from 'node:crypto';
 import type { ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
 import {
   PUSH_MAX_PLAINTEXT_BYTES,
@@ -64,7 +64,7 @@ function bigIntToLittleEndian32(val: bigint, signBit: boolean): Uint8Array {
   return out;
 }
 
-function makeEd25519KeyPair(): { readonly rawPub: Uint8Array; readonly coseB64: string; readonly privateKey: ReturnType<typeof generateKeyPairSync>['privateKey'] } {
+function makeEd25519KeyPair(): { readonly rawPub: Uint8Array; readonly coseB64: string; readonly privateKey: KeyObject } {
   const pair = generateKeyPairSync('ed25519');
   const spki = pair.publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
   const rawPub = new Uint8Array(spki.subarray(spki.length - 32));
@@ -78,7 +78,7 @@ function makeEd25519Assertion(params: {
   readonly origin: string;
   readonly rpId: string;
   readonly signCount: number;
-  readonly privateKey: ReturnType<typeof generateKeyPairSync>['privateKey'];
+  readonly privateKey: KeyObject;
   readonly overrideSignature?: Uint8Array | undefined;
 }): WebAuthnAssertionInput {
   const clientDataBytes = new TextEncoder().encode(JSON.stringify({

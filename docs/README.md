@@ -10,7 +10,7 @@ Welcome to the GoodVibes v4 documentation. Every guide below reflects the live v
 ## Using GoodVibes
 
 - [Terminal App (TUI) Guide](terminal-app.md) — Borderless 2D cell-grid TUI, workspace modals, collision-free keyboard shortcuts, Vim `:q` / `:wq`, Work Tree inspection, inline shell (`!` / `!!`), and themes.
-- [Providers, Models & Subscriptions](providers-and-models.md) — 53+ built-in providers, live `models.dev` catalog refresh, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` synthetic failover pools, persisted defaults, and external CLI harnesses.
+- [Providers, Models & Subscriptions](providers-and-models.md) — 53 built-in providers, live `models.dev` catalog refresh, OpenAI ChatGPT/Codex & GitHub Copilot OAuth sign-in, same-tier `multi/<slug>` synthetic failover pools, persisted defaults, and external CLI harnesses.
 - [Autonomy Slider & Permissions](autonomy-and-permissions.md) — 6-stop Autonomy Slider (`off`–`yolo`), 5 permission modes, System One / Jev decision batteries, `never-run` hard safety rails, and exposure taint boundaries.
 - [WebUI, Desktop App, Remote Access & Cluster](web-desktop-and-remote.md) — Shared React WebUI, Tauri v2 Desktop shell, QR device pairing, E2EE remote relay, Cloudflare Tunnel, Tailscale, Peer Links, and Cluster Mesh.
 - [Opt-In Modules, MCP & Extensibility](modules-and-mcp.md) — Directory of all 35 opt-in `defineModule(...)` modules, MCP servers/clients with SHA-256 tool pinning, skills, hooks, and plugins.

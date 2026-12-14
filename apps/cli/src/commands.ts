@@ -1685,7 +1685,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('bookmarks');
           return;
         }
-        ctx.write('Bookmarks are stored in ~/.goodvibes/next/bookmarks.json.\n');
+        ctx.write('Bookmarks are stored in ~/.goodvibes/v4/bookmarks.json.\n');
       },
     }),
     defineCommand({

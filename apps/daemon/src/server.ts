@@ -64,7 +64,7 @@ import {
 import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
 import { createFleetModule, FleetCoordinator } from '@goodvibes/fleet';
 import { createForgeGitHubModule, GitHubForgeService } from '@goodvibes/forge-github';
-import { importFromV3 } from '@goodvibes/import-v3';
+import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import {
   createSystemOnePort,
   DEFAULT_MODEL,
@@ -716,15 +716,19 @@ function authorizePrincipalRpc(
   return `Paired device "${principal.deviceId}" lacks "session:write" scope for "${method}"`;
 }
 
-export function resolveGoodVibesNextHome(): string {
-  return process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'next');
+/** Resolve the canonical GoodVibes v4 state directory (`GOODVIBES_HOME` or `~/.goodvibes/v4`). */
+export function resolveGoodVibesV4Home(): string {
+  return process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'v4');
 }
+
+/** @deprecated Use `resolveGoodVibesV4Home()`. */
+export const resolveGoodVibesNextHome = resolveGoodVibesV4Home;
 
 export async function startDaemon(options: DaemonOptions = {}): Promise<RunningDaemon> {
   const host = options.host ?? '127.0.0.1';
   const requestedPort = options.port ?? 4878;
   const clockNow = options.now ?? Date.now;
-  const dataDir = options.dataDir ?? resolveGoodVibesNextHome();
+  const dataDir = options.dataDir ?? resolveGoodVibesV4Home();
   const custodyRefusal = verifyHomeCustody(dataDir);
   if (custodyRefusal) {
     throw new Error(custodyRefusal);
@@ -5925,11 +5929,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ctx.registerRpc({
         method: 'v3.import',
         riskClass: 'admin',
-        description: 'Run explicit one-way read-only import from GoodVibes v3 (~/.goodvibes)',
-        inputSchema: z.object({ sourceDir: z.string().optional() }).optional(),
+        description: 'Run explicit one-way read-only import from GoodVibes v3 (~/.goodvibes/v3 or ~/.goodvibes), with optional archiveV3 organization',
+        inputSchema: z.object({ sourceDir: z.string().optional(), archiveV3: z.boolean().optional() }).optional(),
         handler: async (p) => {
           const prevMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
           const report = importFromV3({ sourceDir: p?.sourceDir, sink });
+          const archived = p?.archiveV3 ? archiveLegacyV3ToSubdir(p.sourceDir ?? join(homedir(), '.goodvibes')) : undefined;
           policy.reloadRules();
           const nextMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
           if (nextMode !== prevMode) {
@@ -5955,7 +5960,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               await active.session.stop().catch(() => {});
             }
           }
-          return report;
+          return archived ? { ...report, archived } : report;
         },
       });
       ctx.registerRpc({

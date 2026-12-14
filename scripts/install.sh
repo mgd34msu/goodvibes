@@ -4,12 +4,12 @@ set -eu
 # GoodVibes v4 remote release installer (curl -fsSL ... | sh)
 # POSIX sh compatible (dash/ash/bash/zsh). Supports Linux and macOS (x64 / arm64)
 # with mandatory SHA-256 checksum verification and staged atomic binary swap.
-# Isolates v4 runtime state under ~/.goodvibes/next/ and never mutates v3 ~/.goodvibes/.
+# Isolates v4 runtime state under ~/.goodvibes/v4/ and never mutates v3 ~/.goodvibes/.
 
 REPO="${GOODVIBES_RELEASE_REPO:-mgd34msu/goodvibes}"
 VERSION="${GOODVIBES_VERSION:-latest}"
 BIN_DIR="${GOODVIBES_BIN_DIR:-$HOME/.local/bin}"
-INSTALL_DIR="${GOODVIBES_INSTALL_DIR:-$HOME/.goodvibes/next/runtime}"
+INSTALL_DIR="${GOODVIBES_INSTALL_DIR:-$HOME/.goodvibes/v4/runtime}"
 FROM_DIR=""
 YES=0
 

@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { ensurePrivateDir, verifyHomeCustody, writeFileAtomic } from '@goodvibes/sandbox';
 
 /**
- * Single-writer process guard for a GoodVibes v4 state directory (`~/.goodvibes/next/`),
+ * Single-writer process guard for a GoodVibes v4 state directory (`~/.goodvibes/v4/`),
  * lifted from v3 (`home-single-writer.ts` + `process-lock.ts`).
  *
  * Uses a kernel-released SQLite `BEGIN IMMEDIATE` byte-range lock on

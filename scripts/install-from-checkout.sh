@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Install GoodVibes v4 local CLI & daemon shims from the current git checkout.
-# Stores isolated v4 state under ~/.goodvibes/next (never mutates ~/.goodvibes v3 state).
+# Stores isolated v4 state under ~/.goodvibes/v4 (never mutates ~/.goodvibes v3 state).
 
 if [ -z "${HOME:-}" ] && [ -z "${GOODVIBES_BIN_DIR:-}" ]; then
   echo "Error: HOME is unset and GOODVIBES_BIN_DIR was not provided." >&2
@@ -34,4 +34,4 @@ install_shim "goodvibes-agent" "apps/cli/src/agent-alias.ts"
 install_shim "goodvibes-daemon" "apps/daemon/src/index.ts"
 
 echo "Installed goodvibes, goodvibes-agent, and goodvibes-daemon into ${BIN_DIR}"
-echo "State directory: ${GOODVIBES_HOME:-${HOME:-~}/.goodvibes/next}"
+echo "State directory: ${GOODVIBES_HOME:-${HOME:-~}/.goodvibes/v4}"

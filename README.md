@@ -4,7 +4,7 @@ A clean-slate, modular, event-sourced AI coding cockpit and personal autonomy pl
 
 GoodVibes v4 replaces the v3 monolith with **one narrow event-sourced kernel**, **one wire protocol**, **one unified `AgentDriver` contract**, and **35 opt-in modules** — delivering 100% feature parity across the Terminal TUI, WebUI, Tauri Desktop app, and scriptable headless CLI.
 
-> **Looking for v3?** The final v3 codebase is preserved on the [`v3-archive`](https://github.com/mgd34msu/goodvibes/tree/v3-archive) branch, and v4 isolates all runtime state under `~/.goodvibes/next/` (never mutating v3 `~/.goodvibes/`). See [Migrating from v3 to v4](docs/migration-v3.md).
+> **Looking for v3?** The final v3 codebase is preserved on the [`v3-archive`](https://github.com/mgd34msu/goodvibes/tree/v3-archive) branch, and v4 isolates all runtime state under `~/.goodvibes/v4/` (with `~/.goodvibes/next/` reserved strictly for unreleased development branches). See [Migrating from v3 to v4](docs/migration-v3.md).
 
 ---
 
@@ -38,7 +38,7 @@ bun install
 ./scripts/install-from-checkout.sh
 ```
 
-This installs `goodvibes`, `goodvibes-agent`, and `goodvibes-daemon` shims into `~/.local/bin` and stores all v4 state in `~/.goodvibes/next/`.
+This installs `goodvibes`, `goodvibes-agent`, and `goodvibes-daemon` shims into `~/.local/bin` and stores all v4 state in `~/.goodvibes/v4/`.
 
 ### Run Locally in Development
 
@@ -73,7 +73,7 @@ Inside the TUI:
 | [docs/exit-codes.md](docs/exit-codes.md) | Standard process exit codes across all binaries |
 | [docs/architecture.md](docs/architecture.md) | Monorepo layout, spine layering, event sourcing, wire protocol, and 12 CI validation gates |
 | [docs/security.md](docs/security.md) | Threat model, OS sandboxing, SSRF containment, encrypted secrets, and 3-tier redaction |
-| [docs/migration-v3.md](docs/migration-v3.md) | One-way read-only migration from v3 `~/.goodvibes/` to v4 `~/.goodvibes/next/` |
+| [docs/migration-v3.md](docs/migration-v3.md) | One-way read-only migration from v3 (`~/.goodvibes/v3/` or `~/.goodvibes/`) to v4 (`~/.goodvibes/v4/`) |
 | [docs/llms-full.txt](docs/llms-full.txt) | Generated single-file reference index for LLMs (`bun run llms:generate`) |
 
 ---

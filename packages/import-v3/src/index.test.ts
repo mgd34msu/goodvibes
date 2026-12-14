@@ -5,7 +5,7 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { EventSink } from '@goodvibes/kernel';
-import { importFromV3 } from './index.ts';
+import { archiveLegacyV3ToSubdir, importFromV3, resolveDefaultV3SourceDir } from './index.ts';
 
 function snapshotTree(root: string): Record<string, { readonly kind: string; readonly mtimeMs: number; readonly sha256?: string }> {
   const out: Record<string, { readonly kind: string; readonly mtimeMs: number; readonly sha256?: string }> = {};
@@ -428,6 +428,42 @@ describe('import-v3', () => {
     } finally {
       sink.close();
       rmSync(v3Dir, { recursive: true, force: true });
+    }
+  });
+
+  test('archiveLegacyV3ToSubdir moves loose legacy v3 files into v3/ while preserving v4/, v5/, and next/, and resolveDefaultV3SourceDir detects v3/', () => {
+    const gvRoot = mkdtempSync(join(tmpdir(), 'gv-archive-v3-'));
+    try {
+      mkdirSync(join(gvRoot, 'daemon'), { recursive: true });
+      mkdirSync(join(gvRoot, 'v4'), { recursive: true });
+      mkdirSync(join(gvRoot, 'v5'), { recursive: true });
+      mkdirSync(join(gvRoot, 'next'), { recursive: true });
+      writeFileSync(join(gvRoot, 'settings.json'), '{"mode":"ask"}', 'utf8');
+      writeFileSync(join(gvRoot, 'daemon', 'owner-profile.md'), 'Owner', 'utf8');
+      writeFileSync(join(gvRoot, 'v4', 'goodvibes.db'), 'v4-marker', 'utf8');
+      writeFileSync(join(gvRoot, 'next', 'dev.db'), 'next-marker', 'utf8');
+
+      expect(resolveDefaultV3SourceDir(gvRoot)).toBe(gvRoot);
+
+      const res = archiveLegacyV3ToSubdir(gvRoot);
+      expect(res.targetDir).toBe(join(gvRoot, 'v3'));
+      expect([...res.archivedEntries].sort()).toEqual(['daemon', 'settings.json']);
+      expect(res.skippedEntries).toEqual([]);
+
+      // Versioned & next dirs remain untouched at root
+      expect(readdirSync(gvRoot).sort()).toEqual(['next', 'v3', 'v4', 'v5']);
+      expect(readdirSync(join(gvRoot, 'v3')).sort()).toEqual(['daemon', 'settings.json']);
+      expect(resolveDefaultV3SourceDir(gvRoot)).toBe(join(gvRoot, 'v3'));
+
+      // Re-running on root or on the v3/ subdirectory itself is a clean no-op (never nests v3/v3)
+      const secondRun = archiveLegacyV3ToSubdir(gvRoot);
+      expect(secondRun.archivedEntries).toEqual([]);
+      const nestedRun = archiveLegacyV3ToSubdir(join(gvRoot, 'v3'));
+      expect(nestedRun.archivedEntries).toEqual([]);
+      expect(nestedRun.targetDir).toBe(join(gvRoot, 'v3'));
+      expect(readdirSync(join(gvRoot, 'v3')).sort()).toEqual(['daemon', 'settings.json']);
+    } finally {
+      rmSync(gvRoot, { recursive: true, force: true });
     }
   });
 });

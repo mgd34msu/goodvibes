@@ -282,7 +282,7 @@ export const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
   '/private/var/root/',
 ];
 
-/** Return canonical GoodVibes product home roots (`~/.goodvibes`, `~/.goodvibes/next`, and custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME`) resolved through symlinks. */
+/** Return canonical GoodVibes product home roots (`~/.goodvibes`, `~/.goodvibes/v3`, `~/.goodvibes/v4`, `~/.goodvibes/next`, and custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME`) resolved through symlinks. */
 export function listGoodVibesProductHomes(
   homeDir?: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -293,12 +293,14 @@ export function listGoodVibesProductHomes(
     const lexicalHome = resolve(effectiveHome);
     const realHome = resolveRealOrParent(effectiveHome);
     for (const baseHome of new Set([lexicalHome, realHome])) {
-      const v3 = join(baseHome, '.goodvibes');
-      const v4 = join(v3, 'next');
-      set.add(v3);
-      set.add(v4);
-      try { set.add(resolveRealOrParent(v3)); } catch { /* ignore */ }
-      try { set.add(resolveRealOrParent(v4)); } catch { /* ignore */ }
+      const root = join(baseHome, '.goodvibes');
+      const v3 = join(root, 'v3');
+      const v4 = join(root, 'v4');
+      const next = join(root, 'next');
+      for (const p of [root, v3, v4, next]) {
+        set.add(p);
+        try { set.add(resolveRealOrParent(p)); } catch { /* ignore */ }
+      }
     }
   }
   for (const envKey of ['GOODVIBES_HOME', 'GOODVIBES_DAEMON_HOME'] as const) {
@@ -313,9 +315,9 @@ export function listGoodVibesProductHomes(
 }
 
 /**
- * List canonical v4-only GoodVibes worktree root directories (`~/.goodvibes/next/worktrees`
- * plus custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME` worktrees when NOT resolving to v3 `~/.goodvibes`).
- * NEVER includes v3 `~/.goodvibes/worktrees`.
+ * List canonical v4-only GoodVibes worktree root directories (`~/.goodvibes/v4/worktrees`
+ * plus custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME` worktrees when NOT resolving to v3 `~/.goodvibes` or `~/.goodvibes/v3`).
+ * NEVER includes v3 `~/.goodvibes/worktrees` or `~/.goodvibes/v3/worktrees`.
  */
 export function listV4GoodVibesWorktreeRoots(
   homeDir?: string,
@@ -332,7 +334,7 @@ export function listV4GoodVibesWorktreeRoots(
   const roots = new Set<string>();
   if (home) {
     const v3 = resolve(join(home, '.goodvibes'));
-    const v4 = resolve(join(home, '.goodvibes', 'next'));
+    const v4 = resolve(join(home, '.goodvibes', 'v4'));
     for (const variant of macPathVariants(v3)) v3Bases.add(variant);
     try {
       for (const variant of macPathVariants(resolveRealOrParent(v3))) v3Bases.add(variant);
@@ -366,7 +368,7 @@ export function listV4GoodVibesWorktreeRoots(
 
 /**
  * Return true ONLY when both the lexical and symlink-resolved forms of `rawPath`
- * sit strictly inside a v4 GoodVibes worktree root (`~/.goodvibes/next/worktrees/<id>`).
+ * sit strictly inside a v4 GoodVibes worktree root (`~/.goodvibes/v4/worktrees/<id>`).
  * Never matches v3 `~/.goodvibes/worktrees/*` or the `worktrees` parent directory itself.
  */
 export function isV4GoodVibesWorktreePath(
@@ -389,8 +391,8 @@ export function isV4GoodVibesWorktreePath(
 }
 
 /**
- * Refuse any path targeting GoodVibes's own product homes (`~/.goodvibes`, `~/.goodvibes/next`),
- * while carving out legitimate v4 worktrees under `~/.goodvibes/next/worktrees/<id>`.
+ * Refuse any path targeting GoodVibes's own product homes (`~/.goodvibes`, `~/.goodvibes/v4`),
+ * while carving out legitimate v4 worktrees under `~/.goodvibes/v4/worktrees/<id>`.
  * v3 `~/.goodvibes/worktrees/*` remains strictly refused.
  */
 export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'path'): void {
@@ -408,7 +410,7 @@ export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'pat
 
 /**
  * Resolve `rawPath` through symlinks and reject system root directories, system subtrees,
- * or GoodVibes's own product homes (`~/.goodvibes`, `~/.goodvibes/next`).
+ * or GoodVibes's own product homes (`~/.goodvibes`, `~/.goodvibes/v4`).
  * Single canonical home used by daemon, PTY, and policy layers.
  */
 export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'): string {
@@ -955,8 +957,8 @@ export function buildSeatbeltProfile(
   };
 
   // Apple SBPL is last-matching-rule-wins:
-  // 1) Deny GoodVibes product homes (`~/.goodvibes`, `~/.goodvibes/next`, `GOODVIBES_HOME`, `GOODVIBES_DAEMON_HOME`)
-  // 2) Carve out ONLY legitimate v4 worktrees (`~/.goodvibes/next/worktrees/<id>`, NEVER v3 `~/.goodvibes/worktrees/*`)
+  // 1) Deny GoodVibes product homes (`~/.goodvibes`, `~/.goodvibes/v4`, `GOODVIBES_HOME`, `GOODVIBES_DAEMON_HOME`)
+  // 2) Carve out ONLY legitimate v4 worktrees (`~/.goodvibes/v4/worktrees/<id>`, NEVER v3 `~/.goodvibes/worktrees/*`)
   // 3) Deny all non-product-home credentials/state/dotfiles/relocated env-var paths LAST so they ALWAYS win.
   const productHomeDenyReadRules: string[] = [];
   const productHomeDenyWriteRules: string[] = [];

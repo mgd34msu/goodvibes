@@ -444,7 +444,7 @@ describe('mod-cloudflare R6 burn-down regressions', () => {
     try {
       const fakeHome = join(root, 'user-home');
       const v3Home = join(fakeHome, '.goodvibes');
-      const v4Home = join(v3Home, 'next');
+      const v4Home = join(v3Home, 'v4');
       const stubBin = join(root, 'cloudflared-stub.sh');
       mkdirSync(v4Home, { recursive: true });
       chmodSync(fakeHome, 0o755);
@@ -485,7 +485,7 @@ describe('mod-cloudflare R6 burn-down regressions', () => {
       expect(statSync(v3Home).mode & 0o777).toBe(0o755);
       expect(statSync(v4Home).mode & 0o777).toBe(0o755);
       expect(readdirSync(fakeHome)).toEqual(['.goodvibes']);
-      expect(readdirSync(v3Home)).toEqual(['next']);
+      expect(readdirSync(v3Home)).toEqual(['v4']);
       expect(readdirSync(v4Home)).toEqual([]);
     } finally {
       rmSync(root, { recursive: true, force: true });

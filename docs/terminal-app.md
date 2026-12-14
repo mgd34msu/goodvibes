@@ -52,7 +52,7 @@ Every management slash command opens a live, borderless two-column modal instead
 
 ## Keyboard Shortcuts
 
-Keybindings are rebindable via `~/.goodvibes/next/keybindings.json`.
+Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json`.
 
 ### Global & Composer
 

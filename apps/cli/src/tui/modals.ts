@@ -2460,7 +2460,7 @@ export function buildShortcutsHelpModal(input: {
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'GoodVibes Keyboard Shortcuts',
-    sub: 'rebindable via ~/.goodvibes/next/keybindings.json',
+    sub: 'rebindable via ~/.goodvibes/v4/keybindings.json',
     hints: [['esc / ?', 'close']],
     height: fitModalHeight(input.rows, desiredBody),
     center: true,

@@ -153,7 +153,7 @@ export const browserProvisionFailureBattery = defineBattery({
   },
   fixtures: [
     { name: 'missing libnss3', state: { stderr: 'error while loading shared libraries: libnss3.so: cannot open shared object file' }, expect: { cause: 'missing_shared_libs' } },
-    { name: 'eacces', state: { stderr: 'EACCES: permission denied, mkdir ~/.goodvibes/next/browser' }, expect: { cause: 'disk_or_permissions' } },
+    { name: 'eacces', state: { stderr: 'EACCES: permission denied, mkdir ~/.goodvibes/v4/browser' }, expect: { cause: 'disk_or_permissions' } },
   ],
 });
 

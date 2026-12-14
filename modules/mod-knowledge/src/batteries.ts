@@ -100,7 +100,7 @@ export const contentRankBattery = defineBattery({
     ),
   },
   fixtures: [
-    { name: 'exact answer', state: { query: 'How is v4 state isolated from v3?', candidate: 'v4 stores all runtime state in ~/.goodvibes/next/ and never mutates ~/.goodvibes/.' }, expect: { relevance: 3 } },
+    { name: 'exact answer', state: { query: 'How is v4 state isolated from v3?', candidate: 'v4 stores all runtime state in ~/.goodvibes/v4/ and never mutates ~/.goodvibes/v3/.' }, expect: { relevance: 3 } },
     { name: 'unrelated', state: { query: 'How is v4 state isolated from v3?', candidate: 'Home Assistant light entity toggle command.' }, expect: { relevance: 0 } },
   ],
 });

@@ -1,6 +1,13 @@
 # Installation & Setup
 
-GoodVibes v4 runs on **Linux** and **macOS** (`x64` and `arm64`) and stores all runtime state under `~/.goodvibes/next/` (or `$GOODVIBES_HOME`), leaving any existing v3 `~/.goodvibes/` directory untouched.
+GoodVibes v4 runs on **Linux** and **macOS** (`x64` and `arm64`) and stores all runtime state under `~/.goodvibes/v4/` (or `$GOODVIBES_HOME`).
+
+```text
+~/.goodvibes/
+  v3/       Archived v3 configuration (or legacy loose files before --archive-v3)
+  v4/       GoodVibes v4 runtime state (goodvibes.db, secrets.enc, daemon.json, cache/, worktrees/)
+  next/     Reserved exclusively for unreleased goodvibes-next development branches
+```
 
 ---
 
@@ -99,7 +106,7 @@ bun run desktop:cargo-clippy
 
 | Variable | Purpose |
 | --- | --- |
-| `GOODVIBES_HOME` | Override v4 state directory (default: `~/.goodvibes/next`) |
+| `GOODVIBES_HOME` | Override v4 state directory (default: `~/.goodvibes/v4`) |
 | `GOODVIBES_BIN_DIR` | Override shim installation directory (default: `~/.local/bin`) |
 | `EDITOR` / `VISUAL` | External editor launched by `Alt+E` / `Ctrl+G E` for drafting prompts |
 | `NO_COLOR` | Disable ANSI color output (`NO_COLOR=1`) |
@@ -121,10 +128,10 @@ goodvibes doctor --strict
 
 ## Uninstalling
 
-Remove installed shims and binaries without touching your v3 `~/.goodvibes/` directory:
+Remove installed shims and binaries without touching your v3 or v4 user data:
 
 ```sh
 ./scripts/uninstall.sh
 ```
 
-To also remove v4 state, delete `~/.goodvibes/next/` (or your custom `$GOODVIBES_HOME`) after exporting any sessions or backups you want to keep.
+To also remove v4 state, delete `~/.goodvibes/v4/` (or your custom `$GOODVIBES_HOME`) after exporting any sessions or backups you want to keep.

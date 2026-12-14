@@ -8,8 +8,8 @@ GoodVibes v4 supports **53 built-in native providers**, live model catalog disco
 
 `ModelCatalogService` (`packages/driver-native/src/model-catalog-service.ts`) keeps the catalog current automatically:
 
-1. **`models.dev` live sync**: Fetches `https://models.dev/api.json` with a 24-hour TTL, `ETag` / `304 Not Modified` revalidation, and an atomic disk cache at `~/.goodvibes/next/cache/model-catalog.json`.
-2. **Parallel live `/models` discovery**: Queries configured providers (OpenAI-compatible `/models`, Anthropic `/v1/models`, Gemini `/v1beta/models`, OpenAI Codex `/codex/models?client_version=4.0.0`, AWS Bedrock, Google Vertex AI) and caches per-provider results under `~/.goodvibes/next/cache/provider-models/`.
+1. **`models.dev` live sync**: Fetches `https://models.dev/api.json` with a 24-hour TTL, `ETag` / `304 Not Modified` revalidation, and an atomic disk cache at `~/.goodvibes/v4/cache/model-catalog.json`.
+2. **Parallel live `/models` discovery**: Queries configured providers (OpenAI-compatible `/models`, Anthropic `/v1/models`, Gemini `/v1beta/models`, OpenAI Codex `/codex/models?client_version=4.0.0`, AWS Bedrock, Google Vertex AI) and caches per-provider results under `~/.goodvibes/v4/cache/provider-models/`.
 3. **Local loopback runtime probing**: Discovers running local models on **Ollama**, **LM Studio**, **llama.cpp**, **vLLM**, and **SGLang** (`free` / local tier — never misclassified as paid subscriptions).
 4. **On-demand refresh**: Press `Ctrl+R` inside `/model` or `/providers`, or click **Refresh** in WebUI / Desktop.
 

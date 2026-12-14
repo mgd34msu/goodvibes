@@ -90,7 +90,7 @@ describe('mod-cloudflare R2 burn-down regressions', () => {
       { mode: 0o755 },
     );
 
-    const productHomeTokenDir = join(homedir(), '.goodvibes', 'next', 'cloudflare-tokens');
+    const productHomeTokenDir = join(homedir(), '.goodvibes', 'v4', 'cloudflare-tokens');
     const connector = new CloudflareTunnelConnector({
       binary: stubBin,
       cwd: workRoot,

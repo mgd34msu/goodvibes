@@ -133,6 +133,7 @@ export function SettingsModal(props: {
   const [driverUsage, setDriverUsage] = useState<DriverUsageEntry[]>([]);
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
   const [importStatus, setImportStatus] = useState('');
+  const [archiveV3AfterImport, setArchiveV3AfterImport] = useState(false);
   const [confirmYoloMode, setConfirmYoloMode] = useState(false);
 
   // Inline provider API key form
@@ -1250,18 +1251,34 @@ export function SettingsModal(props: {
             {section === 'migration' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
-                  <strong>Import from GoodVibes v3 (`~/.goodvibes`)</strong>
+                  <strong>Import from GoodVibes v3 (`~/.goodvibes/v3` or `~/.goodvibes`)</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    One-way read-only import of v3 settings, projects, companion chat JSONL transcripts, memory, and calendar into isolated `~/.goodvibes/next`.
+                    One-way read-only import of v3 settings, projects, companion chat JSONL transcripts, memory, and calendar into isolated `~/.goodvibes/v4`.
                   </div>
+                  <label className="gv-row" style={{ gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={archiveV3AfterImport}
+                      onChange={(e) => setArchiveV3AfterImport(e.target.checked)}
+                    />
+                    <span>Also organize loose legacy `~/.goodvibes/*` v3 files into `~/.goodvibes/v3/` after import</span>
+                  </label>
                   <button
                     type="button"
                     className="gv-btn gv-btn-accent"
                     onClick={async () => {
                       if (!client) return;
                       try {
-                        const rep = await client.call<{ projectsImported: number; sessionsImported: number; memoriesImported: number }>('v3.import', {});
-                        setImportStatus(`Imported ${rep.projectsImported} projects, ${rep.sessionsImported} sessions, ${rep.memoriesImported} memories`);
+                        const rep = await client.call<{
+                          projectsImported: number;
+                          sessionsImported: number;
+                          memoriesImported: number;
+                          archived?: { archivedEntries: string[] };
+                        }>('v3.import', archiveV3AfterImport ? { archiveV3: true } : {});
+                        const archivedNote = rep.archived && rep.archived.archivedEntries.length > 0
+                          ? ` · archived ${rep.archived.archivedEntries.length} legacy v3 items to ~/.goodvibes/v3`
+                          : '';
+                        setImportStatus(`Imported ${rep.projectsImported} projects, ${rep.sessionsImported} sessions, ${rep.memoriesImported} memories${archivedNote}`);
                         onNotify('Completed GoodVibes v3 import', 'success');
                       } catch (err) {
                         onNotify(errMsg(err), 'error');

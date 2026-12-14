@@ -274,7 +274,7 @@ const runWorker = async (): Promise<void> => {
           env: {
             ...process.env,
             HOME: sandboxHome,
-            GOODVIBES_HOME: join(sandboxHome, '.goodvibes', 'next'),
+            GOODVIBES_HOME: join(sandboxHome, '.goodvibes', 'v4'),
             GOODVIBES_TEST_ISOLATED: '1',
           },
         },

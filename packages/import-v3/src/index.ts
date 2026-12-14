@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import type { EventSink } from '@goodvibes/kernel';
@@ -8,10 +8,73 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { isRestrictedHost } from '@goodvibes/sandbox';
 
 export interface ImportV3Options {
-  /** Source v3 directory (defaults to `~/.goodvibes`). Read-only — NEVER mutated. */
+  /** Source v3 directory (defaults to `~/.goodvibes/v3` if present, else `~/.goodvibes`). Read-only — NEVER mutated. */
   readonly sourceDir?: string | undefined;
-  /** Target v4 EventSink (`~/.goodvibes/next/goodvibes.db`). */
+  /** Target v4 EventSink (`~/.goodvibes/v4/goodvibes.db`). */
   readonly sink: EventSink;
+}
+
+export interface ArchiveV3Result {
+  readonly rootDir: string;
+  readonly targetDir: string;
+  readonly archivedEntries: readonly string[];
+  readonly skippedEntries: readonly string[];
+}
+
+const RESERVED_VERSION_DIR_RE = /^(?:v\d+|next)$/i;
+
+/**
+ * Resolve the default v3 source directory: prefers `~/.goodvibes/v3` when present,
+ * falling back to legacy root `~/.goodvibes`.
+ */
+export function resolveDefaultV3SourceDir(baseRoot = join(homedir(), '.goodvibes')): string {
+  const archived = join(baseRoot, 'v3');
+  if (existsSync(archived)) {
+    try {
+      if (lstatSync(archived).isDirectory()) return archived;
+    } catch {
+      // Fall back to baseRoot
+    }
+  }
+  return baseRoot;
+}
+
+/**
+ * Explicitly organize loose legacy v3 files and folders at `~/.goodvibes/*` into `~/.goodvibes/v3/`,
+ * strictly skipping versioned/reserved subdirectories (`v3`, `v4`, `v5`, ..., `next`).
+ * Only invoked when the owner explicitly opts in (e.g. `goodvibes import-v3 --archive-v3`).
+ */
+export function archiveLegacyV3ToSubdir(goodvibesRoot = join(homedir(), '.goodvibes')): ArchiveV3Result {
+  const archivedEntries: string[] = [];
+  const skippedEntries: string[] = [];
+  if (RESERVED_VERSION_DIR_RE.test(basename(goodvibesRoot))) {
+    return { rootDir: goodvibesRoot, targetDir: goodvibesRoot, archivedEntries, skippedEntries };
+  }
+  const targetDir = join(goodvibesRoot, 'v3');
+  if (!existsSync(goodvibesRoot)) {
+    return { rootDir: goodvibesRoot, targetDir, archivedEntries, skippedEntries };
+  }
+  const entries = readdirSync(goodvibesRoot);
+  const candidates = entries.filter((name) => !RESERVED_VERSION_DIR_RE.test(name));
+  if (candidates.length === 0) {
+    return { rootDir: goodvibesRoot, targetDir, archivedEntries, skippedEntries };
+  }
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  for (const name of candidates) {
+    const src = join(goodvibesRoot, name);
+    const dst = join(targetDir, name);
+    if (existsSync(dst)) {
+      skippedEntries.push(name);
+      continue;
+    }
+    try {
+      renameSync(src, dst);
+      archivedEntries.push(name);
+    } catch {
+      skippedEntries.push(name);
+    }
+  }
+  return { rootDir: goodvibesRoot, targetDir, archivedEntries, skippedEntries };
 }
 
 export interface ImportV3Report {
@@ -226,8 +289,8 @@ function parseMarkdownFrontmatter(raw: string): { readonly meta: Record<string, 
 }
 
 /**
- * Explicit, strictly read-only, one-way migrator from GoodVibes v3 (`~/.goodvibes/`)
- * into GoodVibes v4 (`~/.goodvibes/next/goodvibes.db`).
+ * Explicit, strictly read-only, one-way migrator from GoodVibes v3 (`~/.goodvibes/v3/` or legacy `~/.goodvibes/`)
+ * into GoodVibes v4 (`~/.goodvibes/v4/goodvibes.db`).
  * Supports BOTH real v3 multi-tier disk layouts (`shared/workspace-registrations.json`,
  * `shared/permission-rules.json`, `shared/memory.sqlite` `memory_records` + knowledge graph,
  * `daemon/calendar/events.json` `{ version, events }`, `daemon/owner-profile.md`,
@@ -238,7 +301,7 @@ function parseMarkdownFrontmatter(raw: string): { readonly meta: Record<string, 
  * NEVER modifies or deletes any file in the v3 directory.
  */
 export function importFromV3(options: ImportV3Options): ImportV3Report {
-  const sourceDir = options.sourceDir ?? join(homedir(), '.goodvibes');
+  const sourceDir = options.sourceDir ?? resolveDefaultV3SourceDir();
   const warnings: string[] = [];
   let settingsImported = 0;
   let projectsImported = 0;

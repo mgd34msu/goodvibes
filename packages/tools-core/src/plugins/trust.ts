@@ -494,7 +494,7 @@ interface TrustFileShape {
 }
 
 /**
- * Content-bound plugin trust store (`~/.goodvibes/next/plugin-trust.json`, `0o600`).
+ * Content-bound plugin trust store (`~/.goodvibes/v4/plugin-trust.json`, `0o600`).
  * Automatically degrades trust to `'untrusted'` whenever plugin files change or move directories.
  */
 export class PluginTrustStore {

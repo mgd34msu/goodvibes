@@ -92,7 +92,7 @@ describe('Milestone C: Claude Code Auth, Profile Isolation, Capabilities Probe &
 
       // When stateDir is inside ~/.goodvibes, isolated profile dir is placed outside ~/.goodvibes
       // under ~/.cache/goodvibes-harness-profiles/claude/<sha256> so OS sandboxes can bind it safely
-      const gvHomeDir = join(homedir(), '.goodvibes', 'next');
+      const gvHomeDir = join(homedir(), '.goodvibes', 'v4');
       const gvProfDir = resolveClaudeProfileDir(gvHomeDir, 'sandbox-safe-profile');
       expect(gvProfDir).toBeDefined();
       expect(gvProfDir!.startsWith(join(homedir(), '.goodvibes'))).toBe(false);

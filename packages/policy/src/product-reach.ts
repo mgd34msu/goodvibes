@@ -666,7 +666,7 @@ function resolveDefaultGoodVibesHomes(env?: Readonly<Record<string, string | und
   const homes = new Set<string>();
   const home = env?.['HOME']?.trim() || homedir();
   if (home) {
-    for (const p of [join(home, '.goodvibes'), join(home, '.goodvibes', 'next')]) {
+    for (const p of [join(home, '.goodvibes'), join(home, '.goodvibes', 'v3'), join(home, '.goodvibes', 'v4'), join(home, '.goodvibes', 'next')]) {
       homes.add(resolve(p));
       try { homes.add(resolvePathThroughSymlinks(p)); } catch { /* ignore */ }
     }

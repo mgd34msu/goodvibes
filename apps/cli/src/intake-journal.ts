@@ -408,7 +408,7 @@ interface JournalFileShape {
 }
 
 /**
- * Durable optimistic-concurrency intake journal (`~/.goodvibes/next/headless-intake-journal.json`, `0o600`).
+ * Durable optimistic-concurrency intake journal (`~/.goodvibes/v4/headless-intake-journal.json`, `0o600`).
  * One in-flight record per `(endpoint, projectId, workspace, principalId)` binding; CAS-checked writes.
  */
 export class NativeConversationIntakeJournal {

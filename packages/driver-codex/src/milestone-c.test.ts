@@ -203,8 +203,8 @@ describe('Milestone C: Codex CLI approvalPolicy, requestUserInput, acceptForSess
             method: 'item/permissions/requestApproval',
             params: {
               itemId: 'p1',
-              grantRoot: '/home/dev/.goodvibes/next',
-              permissions: { fileSystem: { write: ['/home/dev/.goodvibes/next/goodvibes.db'] } },
+              grantRoot: '/home/dev/.goodvibes/v4',
+              permissions: { fileSystem: { write: ['/home/dev/.goodvibes/v4/goodvibes.db'] } },
             },
           });
         } else if (id === 'perm_fs') {
@@ -242,7 +242,7 @@ describe('Milestone C: Codex CLI approvalPolicy, requestUserInput, acceptForSess
     ).rejects.toThrow(/rate\/quota limit reached: 429 rate limit exceeded/i);
     expect(sawModelOnTurn).toBe('gpt-5.4');
     expect(sawRealTokens).toBe(150);
-    expect(sawGrantPaths).toContain('/home/dev/.goodvibes/next');
+    expect(sawGrantPaths).toContain('/home/dev/.goodvibes/v4');
     await realSess.stop();
 
     // C-R4 #2 & #5 + C-R6 #13: stale aborted turnId `turn/completed` & approval are ignored/declined even while Turn 2's activeTurnId is still pending!

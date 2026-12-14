@@ -25,7 +25,7 @@ Spine packages form the foundational core and **must never import upward** from 
 | `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, 8 decision batteries, ordered fallbacks, and calibration support |
 | `@goodvibes/policy` | `PolicyGate`, autonomy-to-mode resolution, `never-run` hard-deny rail with wrapper unwrapping, `ExposureTracker`, `UntrustedContentLedger`, and `CredentialScopeRegistry` |
 | `@goodvibes/sandbox` | Canonical process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` & macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, and canonical SSRF / DNS-rebinding guards |
-| `@goodvibes/secrets` | Encrypted AES-256-GCM at-rest secret store (`~/.goodvibes/next/secrets.enc`) with atomic writes and scope enforcement |
+| `@goodvibes/secrets` | Encrypted AES-256-GCM at-rest secret store (`~/.goodvibes/v4/secrets.enc`) with atomic writes and scope enforcement |
 | `@goodvibes/kernel` | Atomic WAL `bun:sqlite` `EventSink`, `SessionEngine`, `EffectWorker`, command receipts, and durable turn/session projections |
 
 ### 2. Unified `AgentDriver` Layer (`packages/driver-*`)

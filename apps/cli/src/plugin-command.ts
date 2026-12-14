@@ -131,7 +131,7 @@ const VALUE_FLAGS = new Set([
 
 /**
  * Local CLI handler for `goodvibes plugin ...` and `goodvibes plugin bundles ...`.
- * Runs directly against `~/.goodvibes/next/` (never requires a running daemon and never touches v3 `~/.goodvibes/`).
+ * Runs directly against `~/.goodvibes/v4/` (never requires a running daemon and never touches v3 `~/.goodvibes/v3/`).
  *
  * Security invariants (parity with `main@0793f5bee`):
  * - Bundles ALWAYS install at `untrusted` (`--trust-tier` on `install` is forbidden).

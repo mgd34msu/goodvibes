@@ -1819,13 +1819,13 @@ describe('Milestone H: mod-memory deep vectors, usage tracking, and scheduled co
         scope: 'project',
         scopeId: 'proj-r12',
         title: 'Live Pair A',
-        content: 'Store runtime state in ~/.goodvibes/next.',
+        content: 'Store runtime state in ~/.goodvibes/v4.',
       });
       const s2 = store.save({
         scope: 'project',
         scopeId: 'proj-r12',
         title: 'Live Pair B',
-        content: 'Runtime v4 state belongs under ~/.goodvibes/next.',
+        content: 'Runtime v4 state belongs under ~/.goodvibes/v4.',
       });
 
       let enteredJudgment!: () => void;

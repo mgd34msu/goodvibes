@@ -22,10 +22,10 @@ import {
   type ShellSnapshot,
   type TurnUsage,
 } from '@goodvibes/contracts';
-import { resolveGoodVibesNextHome, startDaemon, type DaemonOptions, type RunningDaemon } from '@goodvibes/daemon';
+import { resolveGoodVibesV4Home, startDaemon, type DaemonOptions, type RunningDaemon } from '@goodvibes/daemon';
 import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
-import { importFromV3 } from '@goodvibes/import-v3';
+import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { EventSink } from '@goodvibes/kernel';
 import { ExposureTracker, PolicyGate, UntrustedContentLedger, type PolicyDecision, type PolicyRequest } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -511,6 +511,7 @@ export interface ParsedCliArgs {
   readonly openBrowser?: boolean | undefined;
   readonly watch?: boolean | undefined;
   readonly sourceDir?: string | undefined;
+  readonly archiveV3?: boolean | undefined;
   readonly timeoutMs?: number | undefined;
   readonly showAll?: boolean | undefined;
   readonly wide?: boolean | undefined;
@@ -590,7 +591,7 @@ const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
   ].join('\n'),
   secrets: [
     'goodvibes secrets [list|set <KEY> [<VALUE>|--stdin]|delete <KEY>]',
-    'Manage AES-256-GCM encrypted secrets in ~/.goodvibes/next/secrets.enc.',
+    'Manage AES-256-GCM encrypted secrets in ~/.goodvibes/v4/secrets.enc.',
   ].join('\n'),
   remote: [
     'goodvibes remote [discover|pair] | goodvibes pair — Pair mobile/remote devices via single-use QR code',
@@ -659,6 +660,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
   let openBrowser = false;
   let watch = false;
   let sourceDir: string | undefined;
+  let archiveV3 = false;
   let timeoutMs: number | undefined;
   let showAll = false;
   let wide = false;
@@ -971,7 +973,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
         }
         case '--theme': {
           const val = takeVal().toLowerCase();
-          const allowedIds = ['system', 'auto', ...getAllTuiThemes(dataDir ?? resolveGoodVibesNextHome()).map((t) => t.id)];
+          const allowedIds = ['system', 'auto', ...getAllTuiThemes(dataDir ?? resolveGoodVibesV4Home()).map((t) => t.id)];
           if (!allowedIds.includes(val)) {
             return fail(`Invalid --theme "${val}" (expected one of: ${allowedIds.join(', ')})`);
           }
@@ -988,6 +990,9 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
         }
         case '--source':
           sourceDir = takeVal();
+          break;
+        case '--archive-v3':
+          archiveV3 = true;
           break;
         case '--timeout':
           timeoutMs = parseDurationMs(takeVal());
@@ -1141,6 +1146,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     openBrowser,
     watch,
     sourceDir,
+    ...(archiveV3 ? { archiveV3: true } : {}),
     timeoutMs,
     showAll,
     wide,
@@ -1455,7 +1461,7 @@ function emitUsageError(
 export async function runCli(options: CliRunOptions): Promise<number> {
   const out = options.stdout ?? ((s: string) => { process.stdout.write(s); });
   const errOut = options.stderr ?? ((s: string) => { process.stderr.write(s); });
-  const dataDir = options.standaloneDaemonOptions?.dataDir ?? resolveGoodVibesNextHome();
+  const dataDir = options.standaloneDaemonOptions?.dataDir ?? resolveGoodVibesV4Home();
   let parsed = parseCliArgs(options.argv, options.openAgentPaneByDefault ?? false, dataDir);
 
   if (parsed.parseError) {
@@ -1652,7 +1658,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         '  goodvibes modules | secrets [list|set [--stdin]|delete] | config | work [list|show|create]',
         '  goodvibes remote [discover|pair] | pair | support-bundle [export [path]|inspect <path>] | open goodvibes://...',
         '  goodvibes memory | knowledge | skills | hooks | schedules | workflows | channels | tailscale | ssh | cluster | browser | ci',
-        '  goodvibes import-v3 [--source ~/.goodvibes] One-way read-only migration from v3',
+        '  goodvibes import-v3 [--source <dir>] [--archive-v3] One-way read-only migration from v3 (optional archive to ~/.goodvibes/v3)',
         '  goodvibes completion <bash|zsh|fish>       Print shell completions',
         '',
         'Interactive TUI Shortcuts: Ctrl+K Palette/Modals · Ctrl+R History · Shift+Tab Mode · Ctrl+O Fleet · !cmd Shell · /help',
@@ -1676,7 +1682,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     }
   }
 
-  // Durable headless intake journal (`~/.goodvibes/next/headless-intake-journal.json`)
+  // Durable headless intake journal (`~/.goodvibes/v4/headless-intake-journal.json`)
   const intakeJournal = new NativeConversationIntakeJournal(join(dataDir, 'headless-intake-journal.json'));
   const resolveIntakeEndpoint = async (explicitEndpoint?: string): Promise<string> => {
     if (explicitEndpoint) return explicitEndpoint;
@@ -1887,7 +1893,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     const sink = new EventSink(join(dataDir, 'goodvibes.db'));
     try {
       const report = importFromV3({ sourceDir: parsed.sourceDir, sink });
-      out(`${JSON.stringify(report, null, 2)}\n`);
+      const archived = parsed.archiveV3
+        ? archiveLegacyV3ToSubdir(parsed.sourceDir ?? join(homedir(), '.goodvibes'))
+        : undefined;
+      out(`${JSON.stringify(archived ? { ...report, archived } : report, null, 2)}\n`);
       return 0;
     } finally {
       sink.close();
@@ -2127,7 +2136,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       token = embeddedDaemon.token;
     } else if (parsed.sshTarget) {
       // Isolated embedded daemon for --ssh so tool registry overrides never mutate a shared daemon,
-      // while keeping the real persistent dataDir (~/.goodvibes/next) intact (never ephemeral/deleted).
+      // while keeping the real persistent dataDir (~/.goodvibes/v4) intact (never ephemeral/deleted).
       embeddedDaemon = await startDaemon({
         port: 0,
         dataDir,

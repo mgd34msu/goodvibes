@@ -5,7 +5,7 @@ Welcome to the GoodVibes v4 documentation. Every guide below reflects the live v
 ## Getting Started
 
 - [Installation & Setup](installation.md) — Installing from release or checkout, managing the background daemon service, Desktop app prerequisites, and uninstalling.
-- [Migrating from GoodVibes v3](migration-v3.md) — One-way, read-only import from `~/.goodvibes/` into isolated `~/.goodvibes/next/`.
+- [Migrating from GoodVibes v3](migration-v3.md) — One-way, read-only import from v3 (`~/.goodvibes/v3/` or `~/.goodvibes/`) into isolated `~/.goodvibes/v4/` (with optional `--archive-v3`).
 
 ## Using GoodVibes
 

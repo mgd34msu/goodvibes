@@ -45,7 +45,7 @@ pub struct DesktopInfo {
     pub is_desktop: bool,
 }
 
-/// Resolve the isolated GoodVibes v4 state directory (`GOODVIBES_HOME` or `~/.goodvibes/next`).
+/// Resolve the isolated GoodVibes v4 state directory (`GOODVIBES_HOME` or `~/.goodvibes/v4`).
 pub fn resolve_v4_home() -> PathBuf {
     if let Ok(explicit) = std::env::var("GOODVIBES_HOME") {
         if !explicit.trim().is_empty() {
@@ -55,7 +55,7 @@ pub fn resolve_v4_home() -> PathBuf {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".goodvibes").join("next")
+    PathBuf::from(home).join(".goodvibes").join("v4")
 }
 
 /// Normalize a host string for comparison (trim whitespace, strip IPv6 brackets, lowercase).

@@ -62,7 +62,7 @@ for (const [key, value] of Object.entries(process.env)) {
 }
 supervisorEnv['GV_E2E_SUPERVISOR_PORT'] = SUPERVISOR_PORT;
 supervisorEnv['HOME'] = isolatedSupervisorHome;
-supervisorEnv['GOODVIBES_HOME'] = join(isolatedSupervisorHome, '.goodvibes', 'next');
+supervisorEnv['GOODVIBES_HOME'] = join(isolatedSupervisorHome, '.goodvibes', 'v4');
 supervisorEnv['GOODVIBES_TEST_ISOLATED'] = '1';
 supervisorEnv['GV_E2E_SANDBOX_HOME'] = isolatedSupervisorHome;
 

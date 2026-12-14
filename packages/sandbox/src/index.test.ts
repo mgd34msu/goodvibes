@@ -627,11 +627,11 @@ describe('@goodvibes/sandbox', () => {
       expect(isCloudMetadataHost(badHost), `metadata host must remain blocked: ${badHost}`).toBe(true);
     }
 
-    // --- Finding 7 [P2]: Seatbelt symlinked dotfile -> /dev/null or $HOME & ~/.goodvibes/next/worktrees/* carve-out ---
+    // --- Finding 7 [P2]: Seatbelt symlinked dotfile -> /dev/null or $HOME & ~/.goodvibes/v4/worktrees/* carve-out ---
     const sbDir = mkdtempSync(join(tmpdir(), 'gv-r11-sb-'));
     try {
       const fakeHome = join(sbDir, 'home');
-      const wtDir = join(fakeHome, '.goodvibes', 'next', 'worktrees', 'wt-r11');
+      const wtDir = join(fakeHome, '.goodvibes', 'v4', 'worktrees', 'wt-r11');
       mkdirSync(wtDir, { recursive: true });
       symlinkSync('/dev/null', join(fakeHome, '.bashrc'));
       symlinkSync(fakeHome, join(fakeHome, '.gitconfig'));
@@ -646,7 +646,7 @@ describe('@goodvibes/sandbox', () => {
       expect(homeProfile).toContain(`(deny file-read* (subpath "${join(fakeHome, '.bashrc')}")`);
       expect(homeProfile).toContain(`(deny file-write* (subpath "${join(fakeHome, '.gitconfig')}")`);
 
-      // 2. Worktree inside ~/.goodvibes/next/worktrees/* gets read & write carve-outs AFTER denying ~/.goodvibes
+      // 2. Worktree inside ~/.goodvibes/v4/worktrees/* gets read & write carve-outs AFTER denying ~/.goodvibes
       const wtProfile = buildSeatbeltProfile(wtDir, true, fakeHome);
       const denyGvReadIdx = wtProfile.indexOf(`(deny file-read* (subpath "${join(fakeHome, '.goodvibes')}")`);
       const allowWtReadIdx = wtProfile.lastIndexOf(`(allow file-read* (subpath "${wtDir}")`);
@@ -741,7 +741,7 @@ describe('@goodvibes/sandbox', () => {
       const fakeHome = join(tmpRoot, 'home');
       const sshDir = join(fakeHome, '.ssh');
       const awsDir = join(fakeHome, '.aws');
-      const gvNextDir = join(fakeHome, '.goodvibes', 'next');
+      const gvNextDir = join(fakeHome, '.goodvibes', 'v4');
       const wtDir = join(gvNextDir, 'worktrees', 'wt-r12');
       const cargoDir = join(fakeHome, '.cargo');
       const cargoBinDir = join(cargoDir, 'bin');
@@ -942,9 +942,9 @@ describe('@goodvibes/sandbox', () => {
     try {
       const fakeHome = join(tmpRoot, 'home');
       const v3Wt = join(fakeHome, '.goodvibes', 'worktrees', 'wt-v3');
-      const v4Wt = join(fakeHome, '.goodvibes', 'next', 'worktrees', 'wt-1');
-      const v4Config = join(fakeHome, '.goodvibes', 'next', 'config.json');
-      const v4Secret = join(fakeHome, '.goodvibes', 'next', 'secrets.enc');
+      const v4Wt = join(fakeHome, '.goodvibes', 'v4', 'worktrees', 'wt-1');
+      const v4Config = join(fakeHome, '.goodvibes', 'v4', 'config.json');
+      const v4Secret = join(fakeHome, '.goodvibes', 'v4', 'secrets.enc');
       const escapedWtLink = join(v4Wt, 'escape-to-secret');
       const dotfilesDir = join(fakeHome, 'dotfiles');
       const projectDir = join(fakeHome, 'project');
@@ -998,7 +998,7 @@ describe('@goodvibes/sandbox', () => {
       expect(() => assertSafeWorkspaceDir(v4Wt)).not.toThrow();
       expect(() => assertNotGoodVibesProductHome(v3Wt)).toThrow(/GoodVibes product home/);
       expect(() => assertSafeWorkspaceDir(v3Wt)).toThrow(/GoodVibes product home/);
-      expect(() => assertNotGoodVibesProductHome(join(fakeHome, '.goodvibes', 'next', 'worktrees'))).toThrow(/GoodVibes product home/);
+      expect(() => assertNotGoodVibesProductHome(join(fakeHome, '.goodvibes', 'v4', 'worktrees'))).toThrow(/GoodVibes product home/);
       expect(() => assertNotGoodVibesProductHome(v4Config)).toThrow(/GoodVibes product home/);
       expect(() => assertNotGoodVibesProductHome(v4Secret)).toThrow(/GoodVibes product home/);
       expect(() => assertNotGoodVibesProductHome(escapedWtLink)).toThrow(/GoodVibes product home/);
@@ -1180,9 +1180,9 @@ describe('@goodvibes/sandbox', () => {
       // --- P2-2: Symlinked $HOME includes BOTH lexical and realpath roots in listGoodVibesProductHomes & buildSeatbeltProfile ---
       const homes = listGoodVibesProductHomes(linkHome, { HOME: linkHome });
       expect(homes).toContain(join(linkHome, '.goodvibes'));
-      expect(homes).toContain(join(linkHome, '.goodvibes', 'next'));
+      expect(homes).toContain(join(linkHome, '.goodvibes', 'v4'));
       expect(homes).toContain(join(realHome, '.goodvibes'));
-      expect(homes).toContain(join(realHome, '.goodvibes', 'next'));
+      expect(homes).toContain(join(realHome, '.goodvibes', 'v4'));
 
       const sbProfile = buildSeatbeltProfile(wsDir, true, linkHome);
       expect(sbProfile).toContain(`(subpath "${join(linkHome, '.goodvibes')}")`);
@@ -1356,14 +1356,14 @@ describe('@goodvibes/sandbox', () => {
     }
   });
 
-  test('Milestone K A7-R17-2: listV4GoodVibesWorktreeRoots rejects v3 ~/.goodvibes and nested v3 paths (lexical & realpath) while allowing v4 ~/.goodvibes/next and external homes', () => {
+  test('Milestone K A7-R17-2: listV4GoodVibesWorktreeRoots rejects v3 ~/.goodvibes and nested v3 paths (lexical & realpath) while allowing v4 ~/.goodvibes/v4 and external homes', () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-k-a7-v3home-'));
     try {
       const fakeHome = join(root, 'home');
       const v3Dir = join(fakeHome, '.goodvibes');
       const v3Sub = join(v3Dir, 'legacy-profile');
-      const v3NextEvil = join(v3Dir, 'next-evil');
-      const v4Dir = join(v3Dir, 'next');
+      const v3NextEvil = join(v3Dir, 'v4-evil');
+      const v4Dir = join(v3Dir, 'v4');
       const v4Sub = join(v4Dir, 'profile-2');
       const siblingCustom = join(fakeHome, '.goodvibes-custom');
       const externalHome = join(root, 'external-gv');

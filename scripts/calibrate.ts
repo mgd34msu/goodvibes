@@ -216,7 +216,7 @@ if (adapterRaw !== undefined && !VALID_ADAPTERS.has(adapterRaw)) {
   process.exit(1);
 }
 const adapter = adapterRaw !== undefined ? (adapterRaw as JudgmentAdapterKind) : undefined;
-const dataDir = (flags.get('--data-dir') ?? join(homedir(), '.goodvibes', 'next')).trim();
+const dataDir = (flags.get('--data-dir') ?? join(homedir(), '.goodvibes', 'v4')).trim();
 const onlyRaw = flags.get('--only');
 const only = onlyRaw !== undefined
   ? onlyRaw.split(',').map((s) => s.trim()).filter(Boolean)

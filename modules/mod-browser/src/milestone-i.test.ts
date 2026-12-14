@@ -5215,7 +5215,7 @@ exec tail -f /dev/null
     }
   });
 
-  test('Area 6 R25 P1-1 & P1-2: ManagedChromiumManager launches cleanly with default ~/.goodvibes/next/browser/profiles and strips daemon secrets from child env', async () => {
+  test('Area 6 R25 P1-1 & P1-2: ManagedChromiumManager launches cleanly with default ~/.goodvibes/v4/browser/profiles and strips daemon secrets from child env', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'gv-chrome-r25-'));
     const captureFile = join(tmpDir, 'captured.json');
     const stubPath = join(tmpDir, 'fake-chromium.sh');
@@ -5286,7 +5286,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     process.env['DISPLAY'] = ':42';
     process.env['XDG_RUNTIME_DIR'] = '/tmp/gv-r25-xdg';
 
-    // Default constructor uses ~/.goodvibes/next/browser/profiles under the test's sandboxed HOME!
+    // Default constructor uses ~/.goodvibes/v4/browser/profiles under the test's sandboxed HOME!
     const mgr = new ManagedChromiumManager();
     try {
       const ver = await mgr.verifyBinary(stubPath);
@@ -5300,7 +5300,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       });
       expect(status.running).toBe(true);
       expect(status.cdpConnected).toBe(true);
-      expect(status.profileDir).toContain('.goodvibes/next/browser/profiles/default');
+      expect(status.profileDir).toContain('.goodvibes/v4/browser/profiles/default');
       expect(existsSync(captureFile)).toBe(true);
 
       const captured = JSON.parse(readFileSync(captureFile, 'utf8')) as {

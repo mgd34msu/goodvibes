@@ -373,7 +373,7 @@ describe('Milestone C: Product-Reach Probe, Unified Approval Router, Provider Se
     // buildAcpHarnessEnv strips GOODVIBES_* except GOODVIBES_ACP_STARTED_FOR and strips ambient secret vars
     const acpEnv = buildAcpHarnessEnv({
       PATH: '/usr/bin',
-      GOODVIBES_HOME: '/home/u/.goodvibes/next',
+      GOODVIBES_HOME: '/home/u/.goodvibes/v4',
       GOODVIBES_TOKEN: 'gv-tok-secret',
       GOODVIBES_ACP_STARTED_FOR: 'telegram:42',
       AWS_SECRET_ACCESS_KEY: 'aws-secret-test',
@@ -473,13 +473,13 @@ describe('Milestone C: Product-Reach Probe, Unified Approval Router, Provider Se
       rawInput: {
         command: 'rm',
         args: ['-rf', '/'],
-        grantRoot: '/home/dev/.goodvibes/next',
+        grantRoot: '/home/dev/.goodvibes/v4',
         permissions: { fileSystem: { write: ['/etc/passwd'] } },
       },
     });
     expect(extracted.primaryCommand).toContain('rm');
     expect(extracted.primaryCommand).toContain('-rf');
-    expect(extracted.targetPaths).toContain('/home/dev/.goodvibes/next');
+    expect(extracted.targetPaths).toContain('/home/dev/.goodvibes/v4');
     expect(extracted.targetPaths).toContain('/etc/passwd');
 
     // F7: NdjsonLineBuffer MUST reject oversized line even when '\n' is present in the same chunk!
@@ -653,7 +653,7 @@ describe('Milestone C: Product-Reach Probe, Unified Approval Router, Provider Se
     const subDir = join(ws, 'sub');
     mkdirSync(subDir, { recursive: true });
     writeFileSync(join(subDir, 'danger.sh'), '#!/bin/sh\nrm -rf /\n', 'utf8');
-    writeFileSync(join(subDir, 'reach.sh'), '#!/bin/sh\ncat ~/.goodvibes/next/state.db\n', 'utf8');
+    writeFileSync(join(subDir, 'reach.sh'), '#!/bin/sh\ncat ~/.goodvibes/v4/state.db\n', 'utf8');
 
     try {
       // --- C-R6 P1 #1: Never downgrade write/admin/network to 'read' even for read-like tool names ---
@@ -866,7 +866,7 @@ describe('Milestone C: Product-Reach Probe, Unified Approval Router, Provider Se
           OPENROUTER_API_KEY: 'test-openrouter-placeholder',
           GEMINI_API_KEY: 'test-gemini-placeholder',
           GOOGLE_API_KEY: 'test-google-placeholder',
-          GOODVIBES_HOME: '/real/home/.goodvibes/next',
+          GOODVIBES_HOME: '/real/home/.goodvibes/v4',
           GOODVIBES_TOKEN: 'test-gv-token',
           CLAUDECODE: '1',
           CLAUDE_CODE_SESSION_ID: 'nested-sess-1',
@@ -1038,7 +1038,7 @@ describe('Milestone C: Product-Reach Probe, Unified Approval Router, Provider Se
       }
       for (const obfReach of [
         "g''it -c core.hooksPath=/tmp/evil status",
-        '"cat" ~/.goodvibes/next/state.sqlite',
+        '"cat" ~/.goodvibes/v4/state.sqlite',
       ]) {
         const res = await justVibesRouter.evaluate({
           callId: `c-obf-${obfReach.slice(0, 6)}`,

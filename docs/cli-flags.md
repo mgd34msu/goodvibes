@@ -38,14 +38,14 @@ GoodVibes v4 ships one unified CLI/TUI binary (`goodvibes`, plus the `goodvibes-
 | `goodvibes ps\|fleet [list\|inspect\|stop\|clean\|wait]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort <k>`, `-q`, `--all`) |
 | `goodvibes mcp [list\|serve\|import\|remove]` | Manage external MCP servers or run GoodVibes as an MCP stdio server |
 | `goodvibes modules` | List or toggle the 35 opt-in modules |
-| `goodvibes secrets [list\|set [--stdin]\|delete]` | Manage encrypted AES-256-GCM secrets in `~/.goodvibes/next/secrets.enc` |
+| `goodvibes secrets [list\|set [--stdin]\|delete]` | Manage encrypted AES-256-GCM secrets in `~/.goodvibes/v4/secrets.enc` |
 | `goodvibes config` | Read or update daemon settings |
 | `goodvibes work [list\|show\|create]` | Manage workspaces and tasks |
 | `goodvibes plugin` / `goodvibes bundles` / `goodvibes trust` | Scaffold, install, inspect, and trust-gate local plugins and bundles |
 | `goodvibes remote [discover\|pair]` / `goodvibes pair` | Discover remote daemons and generate scoped pairing codes |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |
 | `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI |
-| `goodvibes import-v3 [--source ~/.goodvibes]` | One-way, strictly read-only migration from GoodVibes v3 |
+| `goodvibes import-v3 [--source <dir>] [--archive-v3]` | One-way read-only migration from GoodVibes v3 (pass `--archive-v3` to tidy loose legacy files into `~/.goodvibes/v3/`) |
 | `goodvibes completion <bash\|zsh\|fish>` | Print shell completion scripts |
 
 ---

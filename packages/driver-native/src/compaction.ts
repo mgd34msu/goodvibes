@@ -582,7 +582,7 @@ export const COMPACTION_CONVERSATION_SUBSTANCE_BATTERY = defineBattery({
     ),
   },
   fixtures: [
-    { name: 'substantive', state: { candidate: 'Keep ~/.goodvibes/next isolated from v3 ~/.goodvibes.' }, expect: { selected: 'yes' } },
+    { name: 'substantive', state: { candidate: 'Keep ~/.goodvibes/v4 isolated from v3 ~/.goodvibes/v3.' }, expect: { selected: 'yes' } },
     { name: 'chatter', state: { candidate: 'ok thanks' }, expect: { selected: 'no' } },
   ],
 });

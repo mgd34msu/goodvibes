@@ -3020,7 +3020,7 @@ export class NativeAgentDriver implements AgentDriver {
     this.geminiCache.clear();
   }
 
-  /** Load optional user-defined custom providers from `~/.goodvibes/next/providers.json`. */
+  /** Load optional user-defined custom providers from `~/.goodvibes/v4/providers.json`. */
   private loadCustomProviders(): BuiltinProviderSpec[] {
     const path = this.options.customProvidersPath;
     if (!path || !existsSync(path)) return [];

@@ -405,7 +405,7 @@ function replaceInlineDataImages(rawDetail: string, fallbackLabel: string): stri
 
 /**
  * Safely read a saved bookmark file inside `savedDir` (which legitimately resides under
- * `~/.goodvibes/next/saved-blocks`, so `assertWithinWorkspace` must NOT be used on it).
+ * `~/.goodvibes/v4/saved-blocks`, so `assertWithinWorkspace` must NOT be used on it).
  * Rejects `..` escapes, absolute escapes, symlinks along any segment, and non-regular files.
  */
 export function readSafeSavedBookmarkFile(savedDir: string, savedPath: string): string {

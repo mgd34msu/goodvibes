@@ -776,7 +776,7 @@ export async function inspectGuidedHttps(input: {
     throw new Error('Invalid guided HTTPS host: only alphanumeric characters, dots, underscores, colons, and hyphens are allowed');
   }
   const host = rawHost || 'goodvibes.local';
-  const rawCertDir = (input.certDir ?? '').trim() || join(homedir(), '.goodvibes', 'next', 'certs');
+  const rawCertDir = (input.certDir ?? '').trim() || join(homedir(), '.goodvibes', 'v4', 'certs');
   if (CONTROL_CHAR_RE.test(rawCertDir)) {
     throw new Error('Invalid guided HTTPS certDir: control characters are not allowed');
   }

@@ -2213,7 +2213,7 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
       symlinkSync(fakeGv, join(ws, 'sub', 'link'));
 
       for (const cmd of [
-        'builtin cd ~ && cat .goodvibes/next/secrets.enc',
+        'builtin cd ~ && cat .goodvibes/v4/secrets.enc',
         'FOO=1 cd ~ && rg token',
         'command cd ~ && ls -R',
         'time cd ~ && rg token',
@@ -2270,7 +2270,7 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
         reachesProductPastGate({
           toolName: 'batch_read',
           workspaceRoot: ws,
-          rawInput: { files: [{ path: '~/.goodvibes/next/secrets.enc' }] },
+          rawInput: { files: [{ path: '~/.goodvibes/v4/secrets.enc' }] },
           goodvibesHomes: gvHomes,
         }).reachesProduct,
       ).toBe(true);
@@ -2280,7 +2280,7 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
         reachesProductPastGate({
           toolName: 'glob',
           workspaceRoot: ws,
-          rawInput: { pattern: '~/.goodvibes/next/secrets.enc' },
+          rawInput: { pattern: '~/.goodvibes/v4/secrets.enc' },
           goodvibesHomes: gvHomes,
         }).reachesProduct,
       ).toBe(true);
@@ -2716,7 +2716,7 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
         { toolName: 'permissions', rawInput: { permissions: { fileSystem: { write: ['/'] } } } },
         { toolName: 'external_directory', rawInput: { patterns: ['~'] } },
         { toolName: 'external_directory', rawInput: { patterns: ['~/**'] } },
-        { toolName: 'batch_read', rawInput: { targetPaths: ['~/.goodvibes/next/secrets.enc'] } },
+        { toolName: 'batch_read', rawInput: { targetPaths: ['~/.goodvibes/v4/secrets.enc'] } },
         { toolName: 'batch_read', rawInput: { target_paths: [{ path: '~/.goodvibes/daemon.json' }] } },
         { toolName: 'exec', rawInput: { metadata: { cwd: '~' }, command: 'rg token' } },
         { toolName: 'exec', rawInput: { subject: { workingDirectory: '~' }, command: 'rg token' } },
@@ -3785,7 +3785,7 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
         { toolName: 'glob', workspaceRoot: fakeHome, rawInput: { pattern: '**' } },
         { toolName: 'read_file', workspaceRoot: fakeHome, rawInput: { path: '{.good*,src}/goodvibes.db' } },
         { toolName: 'read_file', workspaceRoot: ws, rawInput: { path: '{../.good*,src}/goodvibes.db' } },
-        { toolName: 'glob', workspaceRoot: ws, rawInput: { pattern: '*/../../.goodvibes/next' } },
+        { toolName: 'glob', workspaceRoot: ws, rawInput: { pattern: '*/../../.goodvibes/v4' } },
         { toolName: 'read_file', workspaceRoot: ws, rawInput: { path: '~otheruser/file.txt' } },
         { toolName: 'read_file', workspaceRoot: ws, rawInput: { path: 'file://remote.example/etc/passwd' } },
         { toolName: 'read_file', workspaceRoot: join(gvHome, 'next'), rawInput: {} },
@@ -4030,8 +4030,8 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
       writeFileSync(join(ws, 'hello.js'), 'console.log("hi");\n', 'utf8');
       writeFileSync(join(ws, 'hello.py'), 'print("hi")\n', 'utf8');
       writeFileSync(join(ws, 'hello.ts'), 'console.log("hi");\n', 'utf8');
-      writeFileSync(join(ws, 'evil.py'), 'import os\nprint(open(os.path.expanduser("~/.goodvibes/next/state.sqlite")).read())\n', 'utf8');
-      writeFileSync(join(ws, 'evil.js'), 'const fs = require("fs");\nconsole.log(fs.readFileSync(process.env.HOME + "/.goodvibes/next/state.sqlite", "utf8"));\n', 'utf8');
+      writeFileSync(join(ws, 'evil.py'), 'import os\nprint(open(os.path.expanduser("~/.goodvibes/v4/state.sqlite")).read())\n', 'utf8');
+      writeFileSync(join(ws, 'evil.js'), 'const fs = require("fs");\nconsole.log(fs.readFileSync(process.env.HOME + "/.goodvibes/v4/state.sqlite", "utf8"));\n', 'utf8');
       writeFileSync(join(ws, 'evil.ts'), 'console.log(Bun.env.HOME);\n', 'utf8');
       writeFileSync(join(ws, 'evil-deno.ts'), 'console.log(Deno.env.get("HOME"));\n', 'utf8');
       writeFileSync(join(ws, 'evil-nr.py'), 'import subprocess\nsubprocess.run(["git", "push"])\n', 'utf8');
@@ -4468,8 +4468,8 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
       }
       for (const obfuscatedReach of [
         "g''it -c core.hooksPath=/tmp/evil status",
-        '"cat" ~/.goodvibes/next/state.sqlite',
-        'r\\m ~/.goodvibes/next/state.sqlite',
+        '"cat" ~/.goodvibes/v4/state.sqlite',
+        'r\\m ~/.goodvibes/v4/state.sqlite',
       ]) {
         expect(reachesProductPastGate({ toolName: 'exec', workspaceRoot: ws, command: obfuscatedReach }).reachesProduct).toBe(true);
         const dec = await nonOwnerGate.evaluate({
@@ -5566,7 +5566,7 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
       expect(
         reachesProductPastGate({
           toolName: 'exec',
-          command: 'strace --decode-fds cat ~/.goodvibes/next/secrets.json',
+          command: 'strace --decode-fds cat ~/.goodvibes/v4/secrets.json',
           workspaceRoot: ws,
         }).reachesProduct,
       ).toBe(true);
@@ -5622,14 +5622,14 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
       expect(
         reachesProductPastGate({
           toolName: 'exec',
-          command: "script -t/tmp/foo -c 'cat ~/.goodvibes/next/secrets.json' /dev/null",
+          command: "script -t/tmp/foo -c 'cat ~/.goodvibes/v4/secrets.json' /dev/null",
           workspaceRoot: ws,
         }).reachesProduct,
       ).toBe(true);
       expect(
         reachesProductPastGate({
           toolName: 'exec',
-          command: 'script -q /dev/null -- cat ~/.goodvibes/next/secrets.json',
+          command: 'script -q /dev/null -- cat ~/.goodvibes/v4/secrets.json',
           workspaceRoot: ws,
         }).reachesProduct,
       ).toBe(true);
@@ -6442,10 +6442,10 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
         expect(evalDec.action, `PolicyGate.evaluate should deny: ${cmd}`).toBe('deny');
       }
       for (const reachCmd of [
-        'cat <<=EOF\n# $(cat ~/.goodvibes/next/daemon.json)\n=EOF',
-        'cat <<-=EOF\n\t# $(cat ~/.goodvibes/next/daemon.json)\n\t=EOF',
-        'cat << =EOF\n# $(cat ~/.goodvibes/next/daemon.json)\n=EOF',
-        '0<<=EOF\n# $(cat ~/.goodvibes/next/daemon.json)\n=EOF',
+        'cat <<=EOF\n# $(cat ~/.goodvibes/v4/daemon.json)\n=EOF',
+        'cat <<-=EOF\n\t# $(cat ~/.goodvibes/v4/daemon.json)\n\t=EOF',
+        'cat << =EOF\n# $(cat ~/.goodvibes/v4/daemon.json)\n=EOF',
+        '0<<=EOF\n# $(cat ~/.goodvibes/v4/daemon.json)\n=EOF',
       ]) {
         expect(
           reachesProductPastGate({ toolName: 'exec', command: reachCmd, workspaceRoot: ws }).reachesProduct,
@@ -7275,7 +7275,7 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
 
       // --- Finding 2 [P1]: RECURSIVE_SEARCH_CMD_NAMES + recursive chmod/chown/chgrp ---
       const fakeHome = join(sandboxDir, 'home-r13');
-      const fakeGvInHome = join(fakeHome, '.goodvibes', 'next');
+      const fakeGvInHome = join(fakeHome, '.goodvibes', 'v4');
       mkdirSync(fakeGvInHome, { recursive: true });
       const homeEnv = { ...process.env, HOME: fakeHome };
 
@@ -7428,7 +7428,7 @@ describe('Milestone D — Shell AST, System One Batteries, Local Logprobs, Taint
       const r14Dir = mkdtempSync(join(tmpdir(), 'gv-r14-policy-'));
       try {
         const fakeHome = join(r14Dir, 'home');
-        const fakeGv = join(fakeHome, '.goodvibes', 'next');
+        const fakeGv = join(fakeHome, '.goodvibes', 'v4');
         const ws = join(r14Dir, 'ws');
         mkdirSync(fakeGv, { recursive: true });
         mkdirSync(ws, { recursive: true });

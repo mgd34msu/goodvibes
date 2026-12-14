@@ -145,7 +145,7 @@ export interface AntigravityProfilePaths {
 
 export function resolveAntigravityProfilePaths(
   profileId = 'default',
-  baseHome = process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'next'),
+  baseHome = process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'v4'),
 ): AntigravityProfilePaths {
   const normalized = profileId.trim() || 'default';
   const safeId = normalized === 'default'

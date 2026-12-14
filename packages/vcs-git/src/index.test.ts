@@ -244,7 +244,7 @@ describe('vcs-git', () => {
   test('round-3 guards: assertSafeWorkspaceDir on git/checkpoints, case-insensitive .git patch guard, dangling symlink cleanup (#5, #10)', async () => {
     // #5: Refuse system root and GoodVibes product home as git cwd
     await expect(getGitStatus('/etc')).rejects.toThrow(/Refused to use system root/i);
-    const gvHome = join(homedir(), '.goodvibes', 'next');
+    const gvHome = join(homedir(), '.goodvibes', 'v4');
     await expect(createHiddenCheckpoint({ cwd: gvHome, sessionId: 's-bad', turnNumber: 1 })).rejects.toThrow(
       /Refused access to GoodVibes product home/i,
     );

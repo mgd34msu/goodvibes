@@ -143,12 +143,12 @@ async function flushMicrotasks(rounds = 8): Promise<void> {
 }
 
 describe('Milestone F Round-2 Burn-Down — All 12 Findings', () => {
-  test('F-R2 #1: readSafeSavedBookmarkFile allows ~/.goodvibes/next/saved-blocks while rejecting .., symlinks, and non-regular files; Changes modal e uses assertWithinWorkspace(cwd, path)', () => {
-    // Saved bookmarks legitimately live under .goodvibes/next/saved-blocks
+  test('F-R2 #1: readSafeSavedBookmarkFile allows ~/.goodvibes/v4/saved-blocks while rejecting .., symlinks, and non-regular files; Changes modal e uses assertWithinWorkspace(cwd, path)', () => {
+    // Saved bookmarks legitimately live under .goodvibes/v4/saved-blocks
     const fakeHome = makeTmp('gv-home-r2-');
-    const savedDir = join(fakeHome, '.goodvibes', 'next', 'saved-blocks');
+    const savedDir = join(fakeHome, '.goodvibes', 'v4', 'saved-blocks');
     mkdirSync(savedDir, { recursive: true });
-    const store = new BookmarkStore(join(fakeHome, '.goodvibes', 'next', 'bookmarks.json'), savedDir);
+    const store = new BookmarkStore(join(fakeHome, '.goodvibes', 'v4', 'bookmarks.json'), savedDir);
     const savedPath = store.saveToFile('const ok = 42;\n', 'ts', 'bk-1');
     expect(readSafeSavedBookmarkFile(savedDir, savedPath)).toBe('const ok = 42;\n');
 

@@ -197,7 +197,7 @@ describe('Milestone D — Full Platform Decision Registry, Wired Domain Batterie
 
       const ranked = await client.call<{ evaluatedBy: string; scope: string; ranked: Array<{ relevance: number }> }>('knowledge.rank', {
         query: 'How is v4 state isolated?',
-        candidates: ['v4 stores state in ~/.goodvibes/next/'],
+        candidates: ['v4 stores state in ~/.goodvibes/v4/'],
       });
       expect(ranked.evaluatedBy).toBe('system-one');
       expect(ranked.scope).toBe('workspace');

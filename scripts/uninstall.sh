@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Remove GoodVibes v4 CLI shims without deleting ~/.goodvibes (v3) or ~/.goodvibes/next user data
+# Remove GoodVibes v4 CLI shims without deleting ~/.goodvibes/v3 or ~/.goodvibes/v4 user data
 # unless --purge-next-state is explicitly passed.
 
 if [ -z "${HOME:-}" ] && [ -z "${GOODVIBES_BIN_DIR:-}" ]; then
@@ -40,7 +40,7 @@ if [ "${PURGE}" -eq 1 ]; then
     echo "Refusing to purge: both GOODVIBES_HOME and HOME are unset." >&2
     exit 2
   fi
-  RAW_STATE="${GOODVIBES_HOME:-${HOME}/.goodvibes/next}"
+  RAW_STATE="${GOODVIBES_HOME:-${HOME}/.goodvibes/v4}"
   case "${RAW_STATE}" in
     /*) ;;
     *)

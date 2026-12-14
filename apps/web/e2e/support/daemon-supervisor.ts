@@ -7,7 +7,7 @@
  * ephemeral loopback port (`port: 0`), serving the real built `apps/web/dist`.
  *
  * Hard safety guarantees:
- * - Never reads or mutates `~/.goodvibes/` or `~/.goodvibes/next/`.
+ * - Never reads or mutates `~/.goodvibes/` or `~/.goodvibes/v4/`.
  * - Never spawns live Antigravity (`agy`) or makes outbound network calls.
  * - Cleans up every daemon and temporary directory on DELETE or process exit.
  */

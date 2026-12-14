@@ -223,7 +223,7 @@ export async function diagnoseProvisionFailure(
 }
 
 /**
- * Manages a local Chromium child process with isolated v4 profiles under `~/.goodvibes/next/browser/profiles/`.
+ * Manages a local Chromium child process with isolated v4 profiles under `~/.goodvibes/v4/browser/profiles/`.
  * Spawns strictly via `@goodvibes/sandbox`'s `spawnContainedProcess(..., { sandboxPolicy: 'host' })`
  * (stripping dynamic-linker env) and tears down via `stopChildGracefully`.
  */
@@ -243,7 +243,7 @@ export class ManagedChromiumManager {
     readonly fetchImpl?: typeof fetch | undefined;
     readonly extraSecrets?: (() => readonly string[]) | undefined;
   }) {
-    this.defaultProfilesRoot = options?.profilesRoot ?? join(homedir(), '.goodvibes', 'next', 'browser', 'profiles');
+    this.defaultProfilesRoot = options?.profilesRoot ?? join(homedir(), '.goodvibes', 'v4', 'browser', 'profiles');
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.extraSecrets = options?.extraSecrets;
   }

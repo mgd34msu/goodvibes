@@ -36,7 +36,7 @@ The Tauri v2 Desktop shell (`apps/desktop/src-tauri`) wraps `apps/web` with stri
 
 ## Device Pairing & Authentication
 
-- **Local Owner Auth**: Daemon writes a `0600` bearer token to `~/.goodvibes/next/daemon.json` and verifies tokens in constant time.
+- **Local Owner Auth**: Daemon writes a `0600` bearer token to `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time.
 - **Scoped QR Device Pairing**: Generate short-lived, single-use, rate-limited pairing codes (`goodvibes pair` or WebUI **Settings → Remote / Devices**) and scan with the built-in mobile QR scanner (`PairingQrScanner`).
 - **Step-Up Authentication & Origin Validation**: Sensitive admin RPCs enforce step-up verification, and WebSocket upgrades / cookie logouts validate `Origin` strictly against allowed loopback and configured remote origins.
 

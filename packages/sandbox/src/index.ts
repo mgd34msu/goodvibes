@@ -1048,16 +1048,29 @@ export function buildSeatbeltProfile(
   const worktreeReadCarveOut = isGoodVibesWorktree ? [`(allow file-read* ${worktreeAllowExpr})`] : [];
   const worktreeWriteCarveOut = isGoodVibesWorktree ? [`(allow file-write* ${worktreeAllowExpr})`] : [];
 
+  const cwdIsAtOrAboveHome = homeVariants.length > 0 && cwdVariants.some((cv) =>
+    homeVariants.some((hv) => cv === hv || !escapesRelative(relative(cv, hv))),
+  );
+  const homeMaskReadDenyRules = !cwdIsAtOrAboveHome && homeVariants.length > 0
+    ? homeVariants
+      .filter((hv) => !isProtectedCoverRoot(hv))
+      .map((hv) => `(deny file-read* (subpath "${escapeSbplString(hv)}"))`)
+    : [];
+
   return [
     '(version 1)',
     '(deny default)',
     '(allow process*)',
     '(allow sysctl-read)',
     '(allow mach-lookup)',
-    '(allow ipc-posix-shm-read-data)',
-    '(allow signal (target self))',
-    '(allow file-read-metadata)',
+    '(allow ipc-posix-shm*)',
+    '(allow signal)',
+    '(allow file-ioctl)',
     '(allow file-map-executable)',
+    '(allow user-preference-read)',
+    '(allow file-read*)',
+    ...homeMaskReadDenyRules,
+    '(allow file-read-metadata)',
     `(allow file-read* ${readAllowExpr})`,
     ...productHomeDenyReadRules,
     ...worktreeReadCarveOut,

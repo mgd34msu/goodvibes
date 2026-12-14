@@ -15,6 +15,7 @@ import {
   buildSeatbeltProfile,
   compileSafeRegex,
   detectBubblewrapPath,
+  detectSeatbeltPath,
   fetchSafePublicText,
   isCloudMetadataHost,
   isRestrictedHost,
@@ -177,6 +178,35 @@ describe('@goodvibes/sandbox', () => {
       expect(bwrapRes.exitCode).toBe(0);
       expect(bwrapRes.stdout.trim()).toBe('bwrap-ok');
       expect(bwrapRes.sandboxBackend).toBe('bwrap');
+    }
+
+    // Exercise real Seatbelt execution whenever available on macOS
+    const seatbelt = detectSeatbeltPath();
+    if (seatbelt) {
+      const sbShellRes = await runContained(['sh', '-c', 'echo seatbelt-ok'], {
+        cwd: process.cwd(),
+        useBubblewrap: true,
+        boundary: 'required',
+        isolateNetwork: true,
+      });
+      expect({ exitCode: sbShellRes.exitCode, stdout: sbShellRes.stdout.trim(), stderr: sbShellRes.stderr.trim() }).toEqual({
+        exitCode: 0,
+        stdout: 'seatbelt-ok',
+        stderr: '',
+      });
+      expect(sbShellRes.sandboxBackend).toBe('seatbelt');
+
+      const sbBunRes = await runContained([process.execPath, '-e', 'console.log("bun-seatbelt-ok")'], {
+        cwd: process.cwd(),
+        useBubblewrap: true,
+        boundary: 'required',
+        isolateNetwork: true,
+      });
+      expect({ exitCode: sbBunRes.exitCode, stdout: sbBunRes.stdout.trim(), stderr: sbBunRes.stderr.trim() }).toEqual({
+        exitCode: 0,
+        stdout: 'bun-seatbelt-ok',
+        stderr: '',
+      });
     }
   });
 

@@ -1058,14 +1058,14 @@ export class EmailService {
     return this.lookupVault(key) ?? this.lookupEnv(key);
   }
 
-  private resolveLegacyImapConfig(): { readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null {
+  private resolveDefaultImapConfig(): { readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null {
     const vaultPass = this.lookupVault('IMAP_PASSWORD');
     if (vaultPass) {
       const vaultHost = this.lookupVault('IMAP_HOST');
       if (!vaultHost) {
         if (this.lookupEnv('IMAP_HOST')) {
           throw new Error(
-            'Refused legacy IMAP connection: vault IMAP_PASSWORD requires vault IMAP_HOST (will not send vault password to process.env IMAP_HOST)',
+            'Refused default IMAP connection: vault IMAP_PASSWORD requires vault IMAP_HOST (will not send vault password to process.env IMAP_HOST)',
           );
         }
         return null;
@@ -1083,14 +1083,14 @@ export class EmailService {
     return { host: envHost, port, user: envUser, pass: envPass };
   }
 
-  private resolveLegacySmtpConfig(): { readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null {
+  private resolveDefaultSmtpConfig(): { readonly host: string; readonly port: number; readonly user: string; readonly pass: string } | null {
     const vaultPass = this.lookupVault('SMTP_PASSWORD');
     if (vaultPass) {
       const vaultHost = this.lookupVault('SMTP_HOST');
       if (!vaultHost) {
         if (this.lookupEnv('SMTP_HOST')) {
           throw new Error(
-            'Refused legacy SMTP connection: vault SMTP_PASSWORD requires vault SMTP_HOST (will not send vault password to process.env SMTP_HOST)',
+            'Refused default SMTP connection: vault SMTP_PASSWORD requires vault SMTP_HOST (will not send vault password to process.env SMTP_HOST)',
           );
         }
         return null;
@@ -1414,14 +1414,14 @@ export class EmailService {
       pass = creds.password;
       resolvedAccountId = targetAccountId;
     } else {
-      const legacyImap = this.resolveLegacyImapConfig();
-      if (!legacyImap) {
+      const defaultImap = this.resolveDefaultImapConfig();
+      if (!defaultImap) {
         throw new Error('No IMAP account configured for draft sync.');
       }
-      host = legacyImap.host;
-      port = legacyImap.port;
-      user = legacyImap.user;
-      pass = legacyImap.pass;
+      host = defaultImap.host;
+      port = defaultImap.port;
+      user = defaultImap.user;
+      pass = defaultImap.pass;
       resolvedAccountId = 'default';
     }
 
@@ -1664,11 +1664,11 @@ export class EmailService {
       return { synced, provider: 'gmail' };
     }
 
-    const legacyImap = this.resolveLegacyImapConfig();
-    if (legacyImap) {
-      const { host: imapHost, port: imapPort, user: imapUser, pass: imapPass } = legacyImap;
-      const legacyAccountId = `legacy-imap:${imapHost}:${imapUser}`;
-      const cursor = this.supervisor.getCursor(legacyAccountId, 'INBOX');
+    const defaultImap = this.resolveDefaultImapConfig();
+    if (defaultImap) {
+      const { host: imapHost, port: imapPort, user: imapUser, pass: imapPass } = defaultImap;
+      const defaultAccountId = `default-imap:${imapHost}:${imapUser}`;
+      const cursor = this.supervisor.getCursor(defaultAccountId, 'INBOX');
       const fetched = await fetchRecentViaImap({
         host: imapHost,
         port: imapPort,
@@ -1714,7 +1714,7 @@ export class EmailService {
       }
       if (maxUid > 0 || uidValidity !== undefined || uidValidityReset) {
         this.supervisor.saveCursor({
-          accountId: legacyAccountId,
+          accountId: defaultAccountId,
           mailbox: 'INBOX',
           ...(uidValidity !== undefined ? { uidValidity } : {}),
           ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
@@ -1901,13 +1901,13 @@ export class EmailService {
         const sentData = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string };
         result = { messageId: sentData.id ?? composed.messageId };
       } else {
-        const legacySmtp = this.resolveLegacySmtpConfig();
-        if (legacySmtp) {
+        const defaultSmtp = this.resolveDefaultSmtpConfig();
+        if (defaultSmtp) {
           result = await sendViaSmtp({
-            host: legacySmtp.host,
-            port: legacySmtp.port,
-            user: legacySmtp.user,
-            pass: legacySmtp.pass,
+            host: defaultSmtp.host,
+            port: defaultSmtp.port,
+            user: defaultSmtp.user,
+            pass: defaultSmtp.pass,
             from: safeFrom,
             to: safeTo,
             subject: safeSubject,

@@ -248,46 +248,9 @@ export class SkillRegistry {
           installed_at INTEGER NOT NULL
         );
       `);
-      this.migrateLegacyUniqueNameConstraint();
       this.ensureAdditiveColumns();
       this.loadFromDb();
     }
-  }
-
-  /** Migrate legacy databases that had `name TEXT NOT NULL UNIQUE` so different IDs with the same display name never crash. */
-  private migrateLegacyUniqueNameConstraint(): void {
-    if (!this.db) return;
-    const tbl = this.db.query<{ sql: string | null }, []>(
-      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'mod_skills'",
-    ).get();
-    if (!tbl?.sql || !/\bname\s+TEXT\s+NOT\s+NULL\s+UNIQUE\b/i.test(tbl.sql)) return;
-    this.ensureAdditiveColumns();
-    this.db.exec(`
-      BEGIN IMMEDIATE;
-      CREATE TABLE mod_skills_v2 (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL,
-        body TEXT NOT NULL,
-        source_path TEXT,
-        root_dir TEXT,
-        source_tier TEXT,
-        updated_at INTEGER NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        review_state TEXT NOT NULL DEFAULT 'approved',
-        triggers_json TEXT NOT NULL DEFAULT '[]',
-        tags_json TEXT NOT NULL DEFAULT '[]',
-        requires_env_json TEXT NOT NULL DEFAULT '[]',
-        requires_cmds_json TEXT NOT NULL DEFAULT '[]'
-      );
-      INSERT INTO mod_skills_v2
-        (id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state, triggers_json, tags_json, requires_env_json, requires_cmds_json)
-      SELECT id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state, triggers_json, tags_json, requires_env_json, requires_cmds_json
-      FROM mod_skills;
-      DROP TABLE mod_skills;
-      ALTER TABLE mod_skills_v2 RENAME TO mod_skills;
-      COMMIT;
-    `);
   }
 
   private ensureAdditiveColumns(): void {

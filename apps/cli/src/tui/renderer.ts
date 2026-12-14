@@ -498,15 +498,17 @@ export class StreamingMarkdownRenderer {
     output += this.flushTable(theme, width);
     if (this.inCodeFence) {
       this.inCodeFence = false;
-      if (this.codeLang === 'mermaid' && this.mermaidBuf.length > 0) {
-        const lines = this.mermaidBuf;
-        this.mermaidBuf = [];
-        const rendered = renderMermaidBlock(lines, Math.max(20, width - 2));
-        const colorOn = Boolean(theme.accent);
-        const body = rendered
-          ? rendered.map((l) => `${ansiWrap(theme.border, '│')} ${lineCellsToAnsi(l, colorOn)}`).join('\n')
-          : lines.map((l) => `${ansiWrap(theme.border, '│')} ${highlightCodeLine(l, 'mermaid', theme)}`).join('\n');
-        output += `${ansiWrap(theme.border, `┌─ mermaid ${'─'.repeat(Math.max(4, width - 12))}`)}\n${body}\n${ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)}\n`;
+      if (this.codeLang === 'mermaid') {
+        if (this.mermaidBuf.length > 0) {
+          const lines = this.mermaidBuf;
+          this.mermaidBuf = [];
+          const rendered = renderMermaidBlock(lines, Math.max(20, width - 2));
+          const colorOn = Boolean(theme.accent);
+          const body = rendered
+            ? rendered.map((l) => `${ansiWrap(theme.border, '│')} ${lineCellsToAnsi(l, colorOn)}`).join('\n')
+            : lines.map((l) => `${ansiWrap(theme.border, '│')} ${highlightCodeLine(l, 'mermaid', theme)}`).join('\n');
+          output += `${ansiWrap(theme.border, `┌─ mermaid ${'─'.repeat(Math.max(4, width - 12))}`)}\n${body}\n${ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)}\n`;
+        }
       } else {
         output += `${ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)}\n`;
       }

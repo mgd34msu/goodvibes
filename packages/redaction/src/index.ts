@@ -428,10 +428,15 @@ function tryUnboxPrimitive(value: object): { readonly unboxed: true; readonly pr
   return { unboxed: false };
 }
 
-function allocateUniqueOutputKey(target: Record<string, unknown>, baseKey: string): string {
+function allocateUniqueOutputKey(
+  target: Record<string, unknown>,
+  baseKey: string,
+  nextSuffixByBase: Map<string, number>,
+): string {
   if (!Object.prototype.hasOwnProperty.call(target, baseKey)) return baseKey;
-  let idx = 2;
+  let idx = nextSuffixByBase.get(baseKey) ?? 2;
   while (Object.prototype.hasOwnProperty.call(target, `${baseKey}_${idx}`)) idx += 1;
+  nextSuffixByBase.set(baseKey, idx + 1);
   return `${baseKey}_${idx}`;
 }
 
@@ -439,7 +444,7 @@ function readOwnSafeDataProperty(record: object, key: string): { readonly ok: tr
   try {
     const desc = Object.getOwnPropertyDescriptor(record, key);
     if (!desc) return { ok: false };
-    if ('get' in desc && desc.get !== undefined) return { ok: false };
+    if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) return { ok: false };
     return { ok: true, value: desc.value };
   } catch {
     return { ok: false };
@@ -560,8 +565,49 @@ function redactValueInternal(
   budget.seen.add(value);
   try {
     if (Array.isArray(value)) {
+      const remaining = MAX_STRUCTURED_REDACTION_NODES - budget.nodes;
+      if (remaining <= 0 || value.length > remaining) {
+        budget.nodes = MAX_STRUCTURED_REDACTION_NODES + 1;
+        return '[REDACTED_TRUNCATED]';
+      }
       const nextPrefix = tier === 'telemetry' ? [...pathPrefix, '[]'] : pathPrefix;
-      return value.map((item) => redactValueInternal(item, tier, ctx, depth + 1, nextPrefix, budget));
+      const arrOut: unknown[] = [];
+      const setSafeIndex = (idx: number, elem: unknown): void => {
+        Object.defineProperty(arrOut, idx, {
+          value: elem,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      };
+      for (let i = 0; i < value.length; i += 1) {
+        if (budget.nodes >= MAX_STRUCTURED_REDACTION_NODES) {
+          setSafeIndex(arrOut.length, '[REDACTED_TRUNCATED]');
+          break;
+        }
+        let desc: PropertyDescriptor | undefined;
+        try {
+          desc = Object.getOwnPropertyDescriptor(value, i);
+        } catch {
+          budget.nodes += 1;
+          setSafeIndex(arrOut.length, '[REDACTED]');
+          continue;
+        }
+        if (!desc) {
+          // Sparse hole: skip prototype lookup so inherited getters/values are never read.
+          budget.nodes += 1;
+          setSafeIndex(arrOut.length, undefined);
+          continue;
+        }
+        if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) {
+          // Own accessor at array index: fail closed without invoking getter.
+          budget.nodes += 1;
+          setSafeIndex(arrOut.length, '[REDACTED]');
+          continue;
+        }
+        setSafeIndex(arrOut.length, redactValueInternal(desc.value, tier, ctx, depth + 1, nextPrefix, budget));
+      }
+      return arrOut;
     }
 
     let keys: string[];
@@ -569,6 +615,11 @@ function redactValueInternal(
       keys = Object.keys(value);
     } catch {
       return '[REDACTED]';
+    }
+    const remainingKeys = MAX_STRUCTURED_REDACTION_NODES - budget.nodes;
+    if (remainingKeys <= 0 || keys.length > remainingKeys) {
+      budget.nodes = MAX_STRUCTURED_REDACTION_NODES + 1;
+      return '[REDACTED_TRUNCATED]';
     }
 
     let siblingSecret = false;
@@ -596,13 +647,25 @@ function redactValueInternal(
     }
 
     const out = Object.create(null) as Record<string, unknown>;
+    const nextSuffixByBase = new Map<string, number>();
     for (const k of keys) {
+      if (budget.nodes >= MAX_STRUCTURED_REDACTION_NODES) {
+        budget.nodes = MAX_STRUCTURED_REDACTION_NODES + 1;
+        const truncKey = allocateUniqueOutputKey(out, '[REDACTED_TRUNCATED]', nextSuffixByBase);
+        Object.defineProperty(out, truncKey, {
+          value: '[REDACTED_TRUNCATED]',
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        break;
+      }
       const prop = readOwnSafeDataProperty(value, k);
       const rawSafeKey = tier !== 'local' ? redactExportText(k, ctx) : redactLocalText(k, ctx.secretValues);
       // In telemetry tier, undeclared object keys are withheld as [REDACTED_KEY] so free-text keys cannot smuggle user content
       const telemetryKeyAllowed = tier !== 'telemetry' || isSafeTelemetryKeyName(k);
       const baseSafeKey = telemetryKeyAllowed ? rawSafeKey : '[REDACTED_KEY]';
-      const safeKey = allocateUniqueOutputKey(out, baseSafeKey);
+      const safeKey = allocateUniqueOutputKey(out, baseSafeKey, nextSuffixByBase);
       const keyRedacted = rawSafeKey !== k;
       const norm = normalizeToken(k);
       const isSiblingVal = SIBLING_VALUE_TOKENS.has(norm);
@@ -610,14 +673,18 @@ function redactValueInternal(
 
       let safeVal: unknown;
       if (!prop.ok) {
+        budget.nodes += 1;
         safeVal = '[REDACTED]';
       } else {
         const v = prop.value;
         if (keyRedacted || directKind === 'secret' || (siblingSecret && isSiblingVal)) {
+          budget.nodes += 1;
           safeVal = '[REDACTED]';
         } else if (directKind === 'profile' || (siblingProfile && isSiblingVal)) {
+          budget.nodes += 1;
           safeVal = '[REDACTED_PROFILE]';
         } else if (tier === 'telemetry' && !telemetryKeyAllowed) {
+          budget.nodes += 1;
           // Non-allowlisted telemetry keys withhold strings and nested subtrees fail-closed;
           // preserve only safe non-identifying scalar primitives or explicit binary/proxy markers.
           if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
@@ -630,8 +697,10 @@ function redactValueInternal(
             safeVal = '[REDACTED_TEXT]';
           }
         } else if (directKind === 'telemetry-text' && typeof v === 'string') {
+          budget.nodes += 1;
           safeVal = '[REDACTED_TEXT]';
         } else if (tier === 'telemetry' && TELEMETRY_ALLOWED_SCALAR_KEYS.has(norm) && !(typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined || v instanceof Date)) {
+          budget.nodes += 1;
           if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
             safeVal = '[REDACTED]';
           } else if (typeof v === 'object' && v !== null && isBinaryLike(v)) {
@@ -645,6 +714,7 @@ function redactValueInternal(
           && !TELEMETRY_ALLOWED_CONTAINER_KEYS.has(norm)
           && !(typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined)
         ) {
+          budget.nodes += 1;
           // String-only allowlisted telemetry keys must never accept arrays or objects (prevents `{ status: ['raw prompt'] }` or `{ status: { status: 'leaked' } }`)
           if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
             safeVal = '[REDACTED]';

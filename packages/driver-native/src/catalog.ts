@@ -33,7 +33,7 @@ export interface UsageCostInput {
 }
 
 export const FALLBACK_CONTEXT_WINDOW = 128_000;
-export const LEGACY_GUESSED_CONTEXT_WINDOW = 8_192;
+export const DEFAULT_FALLBACK_CONTEXT_WINDOW = 8_192;
 export const MIN_LEARNED_CONTEXT_WINDOW = 1_024;
 export const MAX_CONTEXT_WINDOW_OVERRIDE = 10_000_000;
 export const LOCAL_NAME_SUFFIXES = ['.lan', '.internal', '.home.arpa'] as const;

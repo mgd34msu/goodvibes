@@ -25,6 +25,7 @@ import {
   isAllowedBrowserSecretKey,
   isFormSubmittingAction,
   keyCanSubmit,
+  ORDER_SUBMIT_REFUSAL_FIX,
   placesOrder,
   readLocalBrowserHistory,
   sanitizeBrowserHistoryUrl,
@@ -7176,6 +7177,86 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       await expect(ctrl.open('https://example.test/page', 'sess-r38-p33')).rejects.toThrow(/Blocked non-WebSocket CDP/i);
       expect(fallbackFetchCalls).toBe(0);
     } finally {
+      server.stop(true);
+    }
+  });
+
+  test('Area 6 R39-1 regression: ORDER_SUBMIT_REFUSAL_FIX and order-placement refusal name v4 checkout RPC sequence without stale payments.checkout.begin', async () => {
+    expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.verifyCheckout');
+    expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.windows.open');
+    expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.checkout.fillCard');
+    expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.checkout.submit');
+    expect(ORDER_SUBMIT_REFUSAL_FIX).not.toContain('payments.checkout.begin');
+
+    const liveHref = 'https://shop.example.test/checkout';
+    const collectedRaw = JSON.stringify({
+      title: 'Checkout',
+      href: liveHref,
+      text: 'Total $49.00',
+      controls: [
+        { tag: 'button', role: 'button', name: 'Place Order', selector: '#buy', submits: true, inForm: true },
+      ],
+    });
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req, srv) {
+        const u = new URL(req.url);
+        if (u.pathname === '/json/new') {
+          return Response.json({ id: 't-r39-1', webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/devtools/page/r39-1` });
+        }
+        if (u.pathname.startsWith('/json/close/')) return new Response('ok');
+        if (u.pathname === '/devtools/page/r39-1' && srv.upgrade(req)) return undefined;
+        return new Response('not found', { status: 404 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: { expression?: string } };
+          if (msg.method === 'Page.navigate') {
+            ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'f-r39-1' } }));
+            ws.send(JSON.stringify({ method: 'Page.loadEventFired', params: { timestamp: 1 } }));
+            return;
+          }
+          if (msg.method === 'Runtime.evaluate') {
+            const expr = msg.params?.expression ?? '';
+            if (expr === 'String(location.href || "")') {
+              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: liveHref } } }));
+              return;
+            }
+            if (expr.includes('MAX_CONTROLS')) {
+              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: collectedRaw } } }));
+              return;
+            }
+            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: null } } }));
+            return;
+          }
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        },
+      },
+    });
+
+    const ctrl = new BrowserController(undefined, fetch, {
+      cdpBaseUrl: `http://127.0.0.1:${server.port}`,
+      dnsLookupFn: async (host) => (host === '127.0.0.1' ? [{ address: '127.0.0.1' }] : [{ address: '93.184.216.34' }]),
+    });
+    try {
+      const page = await ctrl.open(liveHref, 'sess-r39-1');
+      const snap = await ctrl.snapshotControls(page.pageId, 'sess-r39-1');
+      const buyRef = snap.controls.find((c) => c.selector.includes('#buy'))!.ref;
+      let errMsg = '';
+      try {
+        await ctrl.actRef(page.pageId, { ref: buyRef, action: 'click', confirmed: true });
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : String(err);
+      }
+      expect(errMsg).toMatch(/order placement/i);
+      expect(errMsg).toContain('payments.verifyCheckout');
+      expect(errMsg).toContain('payments.windows.open');
+      expect(errMsg).toContain('payments.checkout.fillCard');
+      expect(errMsg).toContain('payments.checkout.submit');
+      expect(errMsg).not.toContain('payments.checkout.begin');
+    } finally {
+      await ctrl.clear();
       server.stop(true);
     }
   });

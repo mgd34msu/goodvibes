@@ -161,16 +161,31 @@ export function withLockedSqliteCopy<T>(
   const dir = mkdtempSync(join(tmpdir(), 'gv-browser-db-'));
   const target = join(dir, 'copy.sqlite');
   try {
-    const dbBytes = copyBoundedFile(dbPath, target, maxBytes);
-    let remaining = Math.max(0, maxBytes - dbBytes);
-    for (const suffix of ['-wal', '-shm']) {
-      if (remaining > 0 && existsSync(`${dbPath}${suffix}`)) {
+    let remaining = Math.max(0, maxBytes);
+    // Copy `-wal` and `-shm` as a coupled pair BEFORE the main DB file so a live
+    // checkpoint cannot leave `-wal` reset ahead of the copied main DB; abort `-shm`
+    // whenever `-wal` is missing or fails to copy.
+    const walSrc = `${dbPath}-wal`;
+    const shmSrc = `${dbPath}-shm`;
+    if (remaining > 0 && existsSync(walSrc)) {
+      let walCopied = false;
+      try {
+        const walBytes = copyBoundedFile(walSrc, `${target}-wal`, remaining);
+        remaining = Math.max(0, remaining - walBytes);
+        walCopied = true;
+      } catch {
+        try { rmSync(`${target}-wal`, { force: true }); } catch { /* ignore */ }
+      }
+      if (walCopied && remaining > 0 && existsSync(shmSrc)) {
         try {
-          const copied = copyBoundedFile(`${dbPath}${suffix}`, `${target}${suffix}`, remaining);
-          remaining = Math.max(0, remaining - copied);
-        } catch { /* ignore oversized or missing sidecar */ }
+          const shmBytes = copyBoundedFile(shmSrc, `${target}-shm`, remaining);
+          remaining = Math.max(0, remaining - shmBytes);
+        } catch {
+          try { rmSync(`${target}-shm`, { force: true }); } catch { /* ignore */ }
+        }
       }
     }
+    copyBoundedFile(dbPath, target, remaining);
     const db = new Database(target, { readonly: true });
     try {
       return reader(db);

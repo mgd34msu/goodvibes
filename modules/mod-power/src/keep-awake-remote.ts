@@ -22,6 +22,9 @@ export const MIN_LEASE_TTL_MS = 1_000;
 /** Default keep-awake lease TTL when caller omits `ttlMs`: 1 hour. */
 export const DEFAULT_LEASE_TTL_MS = 60 * 60 * 1000;
 
+/** Default maximum concurrent keep-awake leases tracked by one store. */
+export const MAX_KEEP_AWAKE_LEASES = 64;
+
 /** Default work-inhibitor hard cap in minutes. */
 export const DEFAULT_WORK_INHIBIT_MAX_MINUTES = 180;
 
@@ -87,6 +90,7 @@ export interface KeepAwakeLeaseStoreOptions {
   readonly timers?: PowerTimerApi | undefined;
   readonly defaultTtlMs?: number | undefined;
   readonly maxTtlMs?: number | undefined;
+  readonly maxLeases?: number | undefined;
   readonly onExpired?: ((expiredIds: readonly string[]) => void) | undefined;
 }
 
@@ -99,6 +103,7 @@ export class KeepAwakeLeaseStore {
   private readonly now: () => number;
   private readonly setTimer: typeof setTimeout;
   private readonly clearTimer: typeof clearTimeout;
+  private readonly maxLeases: number;
   private defaultTtlMs: number;
   private maxTtlMs: number;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -108,6 +113,10 @@ export class KeepAwakeLeaseStore {
     this.now = options.now ?? Date.now;
     this.setTimer = options.timers?.setTimeout ?? setTimeout;
     this.clearTimer = options.timers?.clearTimeout ?? clearTimeout;
+    this.maxLeases =
+      options.maxLeases !== undefined && Number.isFinite(options.maxLeases) && options.maxLeases >= 1
+        ? Math.floor(options.maxLeases)
+        : MAX_KEEP_AWAKE_LEASES;
     this.maxTtlMs = clampTtlBounds(options.maxTtlMs ?? MAX_LEASE_TTL_MS, MIN_LEASE_TTL_MS, MAX_LEASE_TTL_MS);
     this.defaultTtlMs = clampTtlBounds(options.defaultTtlMs ?? DEFAULT_LEASE_TTL_MS, MIN_LEASE_TTL_MS, this.maxTtlMs);
   }
@@ -148,6 +157,17 @@ export class KeepAwakeLeaseStore {
       }
     }
     const existing = this.leases.get(id);
+    if (!existing && this.leases.size >= this.maxLeases) {
+      this.rearmExpiryTimer();
+      if (expiredOther.length > 0 && !this.disposed) {
+        try {
+          this.options.onExpired?.(expiredOther);
+        } catch {
+          // Isolate callback errors
+        }
+      }
+      throw new Error(`Keep-awake lease limit (${this.maxLeases}) reached`);
+    }
 
     const lease: KeepAwakeLease = {
       id,
@@ -172,15 +192,31 @@ export class KeepAwakeLeaseStore {
 
   /** Release one lease by id, or all leases if `leaseId` is omitted. Returns count removed. */
   release(leaseId?: string): number {
-    if (leaseId !== undefined) {
-      const removed = this.leases.delete(leaseId.trim()) ? 1 : 0;
-      this.rearmExpiryTimer();
-      return removed;
+    const nowMs = this.now();
+    const expired: string[] = [];
+    for (const [existingId, existingLease] of this.leases.entries()) {
+      if (existingLease.expiresAt <= nowMs) {
+        this.leases.delete(existingId);
+        expired.push(existingId);
+      }
     }
-    const count = this.leases.size;
-    this.leases.clear();
-    this.clearExpiryTimer();
-    return count;
+    let removed: number;
+    if (leaseId !== undefined) {
+      removed = this.leases.delete(leaseId.trim()) ? 1 : 0;
+      this.rearmExpiryTimer();
+    } else {
+      removed = this.leases.size;
+      this.leases.clear();
+      this.clearExpiryTimer();
+    }
+    if (expired.length > 0 && !this.disposed) {
+      try {
+        this.options.onExpired?.(expired);
+      } catch {
+        // Isolate callback errors
+      }
+    }
+    return removed;
   }
 
   /** Prune expired leases now and notify `onExpired` if any expired. */

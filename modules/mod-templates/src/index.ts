@@ -241,42 +241,17 @@ export class TemplateStore {
   }
 
   private ensureSchema(): void {
-    const tableInfo = this.db.query<{ name: string }, []>('PRAGMA table_info(mod_templates)').all();
-    if (tableInfo.length === 0) {
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS mod_templates (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL,
-          scope TEXT NOT NULL DEFAULT 'global',
-          project_id TEXT NOT NULL DEFAULT '',
-          body TEXT NOT NULL,
-          updated_at INTEGER NOT NULL,
-          UNIQUE(scope, project_id, name)
-        );
-      `);
-      return;
-    }
-    const cols = new Set(tableInfo.map((c) => c.name));
-    if (!cols.has('scope') || !cols.has('project_id')) {
-      // Migrate legacy single-scope UNIQUE(name) table to scoped UNIQUE(scope, project_id, name)
-      this.db.transaction(() => {
-        this.db.exec(`
-          CREATE TABLE mod_templates_v2 (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            scope TEXT NOT NULL DEFAULT 'global',
-            project_id TEXT NOT NULL DEFAULT '',
-            body TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            UNIQUE(scope, project_id, name)
-          );
-          INSERT INTO mod_templates_v2 (id, name, scope, project_id, body, updated_at)
-          SELECT id, name, 'global', '', body, updated_at FROM mod_templates;
-          DROP TABLE mod_templates;
-          ALTER TABLE mod_templates_v2 RENAME TO mod_templates;
-        `);
-      })();
-    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mod_templates (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'global',
+        project_id TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(scope, project_id, name)
+      );
+    `);
   }
 
   private rowToRecord(r: RawTemplateRow, globalNames: ReadonlySet<string>): TemplateRecord {

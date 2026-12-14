@@ -715,6 +715,53 @@ export class ScheduleStore {
   }
 
   /**
+   * Reconcile schedules missed prior to the startup lookback window without dispatching:
+   * - Disables expired one-shot (`at`) schedules (`runAt < windowStartMs`).
+   * - Advances overdue interval (`every`) schedules whose latest missed slot is older than
+   *   `windowStartMs` to that latest missed slot (`last_run_at`), preventing stale dispatch on
+   *   subsequent `findDue` ticks while preserving the next future occurrence.
+   */
+  reconcileExpiredMissed(now = new Date(), lookbackMinutes = 60): {
+    readonly disabledAt: readonly string[];
+    readonly advancedEvery: readonly string[];
+  } {
+    const nowMs = now.getTime();
+    if (Number.isNaN(nowMs)) {
+      throw new Error('Invalid date provided to schedules.reconcileExpiredMissed');
+    }
+    const clampedLookback = Math.max(1, Math.min(24 * 60, lookbackMinutes));
+    const windowStartMs = nowMs - clampedLookback * 60_000;
+    return this.db.transaction(() => {
+      const disabledAt: string[] = [];
+      const advancedEvery: string[] = [];
+      for (const s of this.list()) {
+        if (!s.enabled) continue;
+        if (s.kind === 'at') {
+          if (s.runAt !== undefined && s.lastRunAt === undefined && s.runAt < windowStartMs) {
+            this.db.query('UPDATE mod_schedules SET enabled = 0 WHERE id = ? AND last_run_at IS NULL').run(s.id);
+            disabledAt.push(s.id);
+          }
+          continue;
+        }
+        if (s.kind === 'every') {
+          if (s.intervalMs === undefined) continue;
+          const anchor = s.anchorAt ?? s.createdAt;
+          const afterMs = s.lastRunAt !== undefined ? s.lastRunAt : s.createdAt;
+          const nextDueMs = computeNextEveryRun(anchor, s.intervalMs, afterMs);
+          if (nextDueMs < windowStartMs) {
+            const latestBeforeNow = anchor + Math.floor((nowMs - 1 - anchor) / s.intervalMs) * s.intervalMs;
+            if (latestBeforeNow >= nextDueMs && latestBeforeNow < windowStartMs) {
+              this.db.query('UPDATE mod_schedules SET last_run_at = ? WHERE id = ?').run(latestBeforeNow, s.id);
+              advancedEvery.push(s.id);
+            }
+          }
+        }
+      }
+      return { disabledAt, advancedEvery };
+    })();
+  }
+
+  /**
    * Atomically record a schedule dispatch in a single transaction, auto-disabling one-shot (`at`) schedules,
    * and return the persisted run record (or `null` if the schedule does not exist).
    */
@@ -939,6 +986,7 @@ export function createSchedulesModule(
         for (const missed of activeStore.findMissed(startupNow, 60, startupTz)) {
           dispatchScheduled(missed, startupNow.getTime(), 'missed_catchup', 'Caught up after daemon restart');
         }
+        activeStore.reconcileExpiredMissed(startupNow, 60);
         const intervalMs = Math.max(10_000, options.tickIntervalMs ?? 30_000);
         ticker = setInterval(() => {
           if (disposed || gen !== setupGeneration) return;

@@ -21,7 +21,6 @@ import {
   generateSymmetricGroupKey,
   isReplicableConfigSecretKey,
   issueAuthorityEntry,
-  keyCommitment,
   MAX_ENVELOPE_BYTES,
   MemoryClusterMesh,
   mergeConfigReplica,

@@ -146,8 +146,12 @@ async function listDarwinProcesses(
 export async function reapOrphanedDarwinSleepWatchers(
   deps: OrphanReaperDeps = {},
   runCommand: PowerCommandRunner = defaultPowerCommandRunner,
+  options?: {
+    readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+    readonly cwd?: string | undefined;
+  },
 ): Promise<number> {
-  const listProcesses = deps.listProcesses ?? (() => listDarwinProcesses(runCommand));
+  const listProcesses = deps.listProcesses ?? (() => listDarwinProcesses(runCommand, options?.env, options?.cwd));
   const isAlive = deps.isAlive ?? pidIsAlive;
   const kill = deps.kill ?? ((pid: number) => { process.kill(pid, 'SIGTERM'); });
   const selfPid = deps.selfPid ?? process.pid;
@@ -177,11 +181,16 @@ export async function reapOrphanedDarwinSleepWatchers(
   return reaped;
 }
 
+interface ProbedCaffeinateChild {
+  readonly child: PowerChildHandle;
+  readonly untrack: () => void;
+}
+
 function probeCaffeinateStart(
   spawnFn: () => PowerChildHandle,
   probeMs: number,
   timers?: PowerTimerApi,
-): Promise<PowerChildHandle | null> {
+): Promise<ProbedCaffeinateChild | null> {
   return new Promise((resolve) => {
     let child: PowerChildHandle;
     try {
@@ -190,11 +199,12 @@ function probeCaffeinateStart(
       resolve(null);
       return;
     }
+    const untrack = trackInhibitorChild(child);
     let settled = false;
     let exitedEarly = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const settle = (value: PowerChildHandle | null): void => {
+    const settle = (value: ProbedCaffeinateChild | null): void => {
       if (settled) return;
       settled = true;
       if (timer !== null) {
@@ -217,14 +227,14 @@ function probeCaffeinateStart(
 
     if (probeMs <= 0) {
       queueMicrotask(() => {
-        settle(exitedEarly ? null : child);
+        settle(exitedEarly ? null : { child, untrack });
       });
       return;
     }
 
     timer = (timers?.setTimeout ?? setTimeout)(() => {
       timer = null;
-      settle(exitedEarly ? null : child);
+      settle(exitedEarly ? null : { child, untrack });
     }, probeMs);
     (timer as unknown as { unref?: () => void }).unref?.();
   });
@@ -293,7 +303,10 @@ export function createDarwinCaffeinateSeam(
     },
 
     async reapOrphans(): Promise<number> {
-      return reapOrphanedDarwinSleepWatchers(options.reaper, runCommand);
+      return reapOrphanedDarwinSleepWatchers(options.reaper, runCommand, {
+        env: options.env,
+        cwd: options.cwd,
+      });
     },
 
     async readPowerSource(): Promise<PowerSourceKind> {
@@ -314,7 +327,8 @@ export function createDarwinCaffeinateSeam(
         return cachedSource;
       };
 
-      for (const cls of input.classes) {
+      const uniqueClasses = [...new Set(input.classes)];
+      for (const cls of uniqueClasses) {
         if (!CAFFEINATE_FLAG[cls]) {
           denied.push(cls);
           continue;
@@ -333,7 +347,7 @@ export function createDarwinCaffeinateSeam(
         preventDisplaySleep: input.preventDisplaySleep,
       });
 
-      const child = await probeCaffeinateStart(
+      const probed = await probeCaffeinateStart(
         () => spawnInhibitor(resolvedCaffeinate, args, {
           env: options.env,
           cwd: options.cwd,
@@ -343,9 +357,9 @@ export function createDarwinCaffeinateSeam(
         probeMs,
         options.timers,
       );
-      if (!child) return null;
+      if (!probed) return null;
 
-      const untrack = trackInhibitorChild(child);
+      const { child, untrack } = probed;
       let released = false;
       let releasePromise: Promise<void> | null = null;
       let lost = false;
@@ -378,6 +392,7 @@ export function createDarwinCaffeinateSeam(
           if (releasePromise) return releasePromise;
           if (released) return Promise.resolve();
           released = true;
+          lostCallbacks.length = 0;
           untrack();
           releasePromise = stopPowerChildGracefully(child).catch(() => undefined);
           return releasePromise;
@@ -385,11 +400,20 @@ export function createDarwinCaffeinateSeam(
         releaseNow: () => {
           if (released) return;
           released = true;
+          lostCallbacks.length = 0;
           untrack();
         },
         onLost: (callback) => {
-          if (lost) callback();
-          else lostCallbacks.push(callback);
+          if (released) return;
+          if (lost) {
+            try {
+              callback();
+            } catch {
+              // isolate
+            }
+            return;
+          }
+          lostCallbacks.push(callback);
         },
       };
     },

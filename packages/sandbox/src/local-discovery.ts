@@ -62,9 +62,6 @@ export const DEFAULT_LOCAL_OPENAI_RUNTIMES: readonly LocalRuntimeDescriptor[] = 
   },
 ]);
 
-/** Backwards-compatible alias for the default local runtime descriptors. */
-export const LOCAL_OPENAI_RUNTIMES = DEFAULT_LOCAL_OPENAI_RUNTIMES;
-
 export interface CustomLocalEndpointInput {
   readonly id?: string | undefined;
   readonly displayName?: string | undefined;

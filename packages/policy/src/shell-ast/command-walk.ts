@@ -11,7 +11,6 @@ import {
 import {
   findArithmeticParenClose,
   isEnvAssignmentToken,
-  tokenizeShell,
   type ShellWord,
 } from './tokenizer.ts';
 

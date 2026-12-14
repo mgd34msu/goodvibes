@@ -283,8 +283,8 @@ export class WorkflowEngine {
 
   private loadFromDb(): void {
     if (this.disposed || !this.db) return;
-    const rows = this.db.query<{ id: string; name: string; description: string; max_concurrency: number | null; steps_json: string }, []>(
-      'SELECT id, name, description, max_concurrency, steps_json FROM mod_workflows ORDER BY updated_at DESC, rowid DESC',
+    const rows = this.db.query<{ id: string; name: string; max_concurrency: number | null; steps_json: string }, []>(
+      'SELECT id, name, max_concurrency, steps_json FROM mod_workflows ORDER BY updated_at DESC, rowid DESC',
     ).all();
     for (const r of rows) {
       if (this.defs.has(r.id)) continue;
@@ -292,8 +292,7 @@ export class WorkflowEngine {
         const steps = JSON.parse(r.steps_json) as WorkflowStepDef[];
         if (Array.isArray(steps) && steps.length > 0) {
           sortWorkflowSteps(steps);
-          const legacyConcurrency = Number(r.description);
-          const mc = r.max_concurrency ?? (Number.isInteger(legacyConcurrency) && legacyConcurrency > 0 ? legacyConcurrency : undefined);
+          const mc = r.max_concurrency ?? undefined;
           this.defs.set(r.id, {
             id: r.id,
             name: r.name,
@@ -302,7 +301,7 @@ export class WorkflowEngine {
           });
         }
       } catch {
-        // Ignore malformed legacy row
+        // Ignore malformed row
       }
     }
   }
@@ -835,6 +834,8 @@ export function createWorkflowsModule(
 ): GoodVibesModule {
   let engine: WorkflowEngine | undefined = engineOrDb instanceof WorkflowEngine ? engineOrDb : undefined;
   const db = engineOrDb && !(engineOrDb instanceof WorkflowEngine) ? engineOrDb : undefined;
+  let disposed = false;
+  let generation = 0;
   const getEngine = (): WorkflowEngine => {
     engine ??= new WorkflowEngine(db);
     return engine;
@@ -849,7 +850,16 @@ export function createWorkflowsModule(
       capabilities: ['workflows.define', 'workflows.list', 'workflows.run', 'workflows.runs', 'workflows.runDetail', 'workflows.cancel'],
     },
     setup(ctx) {
+      disposed = false;
+      generation += 1;
+      const gen = generation;
       const eng = getEngine();
+      const assertActive = (): WorkflowEngine => {
+        if (disposed || gen !== generation || !engine) {
+          throw new Error('Workflows module disposed');
+        }
+        return eng;
+      };
       ctx.registerRpc({
         method: 'workflows.define',
         riskClass: 'write',
@@ -878,14 +888,14 @@ export function createWorkflowsModule(
             files: z.array(z.string().min(1)).optional(),
           })).min(1),
         }),
-        handler: async (p) => eng.define(p),
+        handler: async (p) => assertActive().define(p),
       });
       ctx.registerRpc({
         method: 'workflows.list',
         riskClass: 'read',
         description: 'List defined workflows',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ workflows: eng.list() }),
+        handler: async () => ({ workflows: assertActive().list() }),
       });
       ctx.registerRpc({
         method: 'workflows.run',
@@ -896,14 +906,19 @@ export function createWorkflowsModule(
           inputs: z.record(z.string()).optional(),
           maxConcurrency: z.number().int().min(1).max(16).optional(),
         }),
-        handler: async (p) => eng.run(p.workflowId, defaultRunner, { inputs: p.inputs, maxConcurrency: p.maxConcurrency }),
+        handler: async (p) => {
+          const active = assertActive();
+          const record = await active.run(p.workflowId, defaultRunner, { inputs: p.inputs, maxConcurrency: p.maxConcurrency });
+          assertActive();
+          return record;
+        },
       });
       ctx.registerRpc({
         method: 'workflows.runs',
         riskClass: 'read',
         description: 'List persisted workflow run records',
         inputSchema: z.object({ workflowId: z.string().optional(), limit: z.number().int().min(1).max(500).optional() }).optional(),
-        handler: async (p) => ({ runs: eng.listRuns(p?.workflowId, p?.limit ?? 50) }),
+        handler: async (p) => ({ runs: assertActive().listRuns(p?.workflowId, p?.limit ?? 50) }),
       });
       ctx.registerRpc({
         method: 'workflows.runDetail',
@@ -911,7 +926,7 @@ export function createWorkflowsModule(
         description: 'Inspect per-step attempts, timings, and outputs for a persisted workflow run',
         inputSchema: z.object({ runId: z.string().min(1) }),
         handler: async (p) => {
-          const detail = eng.getRunDetail(p.runId);
+          const detail = assertActive().getRunDetail(p.runId);
           if (!detail) throw new Error(`Workflow run not found: ${p.runId}`);
           return detail;
         },
@@ -921,7 +936,7 @@ export function createWorkflowsModule(
         riskClass: 'write',
         description: 'Cancel an in-flight workflow run',
         inputSchema: z.object({ runId: z.string().min(1) }),
-        handler: async (p) => ({ cancelled: eng.cancelRun(p.runId) }),
+        handler: async (p) => ({ cancelled: assertActive().cancelRun(p.runId) }),
       });
       ctx.registerTool?.({
         name: 'workflows_run',
@@ -930,6 +945,7 @@ export function createWorkflowsModule(
         inputSchema: z.object({ workflowId: z.string().min(1), inputs: z.record(z.string()).optional() }),
         activityLabel: (i) => `Running workflow ${(i as { workflowId?: string }).workflowId ?? ''}`,
         execute: async (i, toolCtx) => {
+          const active = assertActive();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
             return {
               output: 'Non-owner session cannot run owner workflows.',
@@ -937,12 +953,15 @@ export function createWorkflowsModule(
             };
           }
           const parsed = i as { workflowId: string; inputs?: Record<string, string> };
-          const run = await eng.run(parsed.workflowId, defaultRunner, { inputs: parsed.inputs });
+          const run = await active.run(parsed.workflowId, defaultRunner, { inputs: parsed.inputs });
+          assertActive();
           return { output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)`, detail: run.runId, isError: run.status === 'failed' };
         },
       });
     },
     dispose() {
+      disposed = true;
+      generation += 1;
       engine?.dispose();
       if (!(engineOrDb instanceof WorkflowEngine)) {
         engine = undefined;

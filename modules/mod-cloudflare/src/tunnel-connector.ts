@@ -600,7 +600,23 @@ export class CloudflareTunnelConnector {
     }
 
     this.running = { tunnelId, token };
-    await this.launch(binary, startGen);
+    try {
+      await this.launch(binary, startGen);
+    } catch (err) {
+      const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), [token]);
+      if (this.lifecycleGen === startGen) {
+        this.running = null;
+        this.removeTokenFile();
+        this.removeEphemeralWorkDir();
+        this.setStatus({
+          state: 'failed',
+          tunnelId,
+          detail: `cloudflared failed to start: ${safeMsg}`,
+          next: ['Check cloudflared binary, working directory permissions, and tunnel token validity.'],
+        });
+      }
+      throw new Error(safeMsg);
+    }
     return this.current;
   }
 

@@ -1095,11 +1095,25 @@ export class SessionEngine {
     let effectiveDecisionId = decision.decisionId;
     if (input.autonomous || useAutonomousHigh) {
       const profile = input.autonomous ? 'unattended-strict' : 'autonomous';
+      let judgmentPort: AutonomyResolutionOptions['port'];
+      let driftTightened = false;
+      if (profile === 'autonomous') {
+        try {
+          judgmentPort = this.judgmentPortProvider?.();
+        } catch {
+          judgmentPort = undefined;
+        }
+        try {
+          driftTightened = this.driftTightenedProvider?.() ?? false;
+        } catch {
+          driftTightened = true;
+        }
+      }
       const resolved = await resolveAutonomousAction(policyReq, decision, {
         profile,
-        port: this.judgmentPortProvider?.(),
+        port: judgmentPort,
         secretValuesProvider: this.secretValuesProvider,
-        driftTightened: this.driftTightenedProvider?.() ?? false,
+        driftTightened,
         ...(input.signal ? { signal: input.signal } : {}),
       });
       if (this.disposed || this.sink.isClosed()) {
@@ -1275,8 +1289,8 @@ export class SessionEngine {
       if (requiresPathPrefix && !pending.pathPrefix) {
         effectiveScope = 'once';
       }
-      // Network tools (fetch, email_send, etc.) must not be remembered unconstrained across arbitrary hosts/recipients.
-      if (pendingRiskLabel === 'network') {
+      // Network and admin tools must not be remembered unconstrained across arbitrary hosts/recipients/privileged actions.
+      if (pendingRiskLabel === 'network' || pendingRiskLabel === 'admin') {
         effectiveScope = 'once';
       }
     }

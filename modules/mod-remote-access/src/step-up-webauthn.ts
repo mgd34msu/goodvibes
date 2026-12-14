@@ -468,7 +468,7 @@ export function verifyWebAuthnRegistration(params: {
   readonly requireUserVerification?: boolean | undefined;
 }): WebAuthnRegistrationResult {
   let clientDataBytes: Uint8Array;
-  let clientData: { type?: unknown; challenge?: unknown; origin?: unknown };
+  let clientData: { type?: unknown; challenge?: unknown; origin?: unknown; crossOrigin?: unknown };
   try {
     clientDataBytes = base64UrlDecode(params.registration.clientDataJSONBase64Url);
     const parsed: unknown = JSON.parse(new TextDecoder().decode(clientDataBytes));
@@ -490,6 +490,9 @@ export function verifyWebAuthnRegistration(params: {
   }
   if (typeof clientData.origin !== 'string' || !originAllowed(clientData.origin, params.expectedOrigin)) {
     return { ok: false, refusalCode: 'origin-mismatch', reason: `Origin "${String(clientData.origin)}" is not allowed` };
+  }
+  if (clientData.crossOrigin === true || (clientData.crossOrigin !== undefined && clientData.crossOrigin !== false)) {
+    return { ok: false, refusalCode: 'origin-mismatch', reason: 'Cross-origin WebAuthn registration is not allowed' };
   }
 
   let authData: Uint8Array;
@@ -604,7 +607,7 @@ export async function verifyWebAuthnAssertion(params: {
 
   // 2. Decode and verify clientDataJSON
   let clientDataBytes: Uint8Array;
-  let clientData: { type?: unknown; challenge?: unknown; origin?: unknown };
+  let clientData: { type?: unknown; challenge?: unknown; origin?: unknown; crossOrigin?: unknown };
   try {
     clientDataBytes = base64UrlDecode(params.assertion.clientDataJSONBase64Url);
     const parsed: unknown = JSON.parse(new TextDecoder().decode(clientDataBytes));
@@ -628,6 +631,9 @@ export async function verifyWebAuthnAssertion(params: {
   }
   if (typeof clientData.origin !== 'string' || !originAllowed(clientData.origin, params.expectedOrigin)) {
     return { ok: false, refusalCode: 'origin-mismatch', reason: `Origin "${String(clientData.origin)}" is not allowed` };
+  }
+  if (clientData.crossOrigin === true || (clientData.crossOrigin !== undefined && clientData.crossOrigin !== false)) {
+    return { ok: false, refusalCode: 'origin-mismatch', reason: 'Cross-origin WebAuthn assertion is not allowed' };
   }
 
   // 3. Decode and verify authenticatorData (>= 37 bytes: 32B rpIdHash | 1B flags | 4B BE signCount)

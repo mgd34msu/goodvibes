@@ -695,8 +695,8 @@ export class RelayIdentityStore {
         let parsed: SerializedRelayIdentity;
         try {
           parsed = JSON.parse(raw) as SerializedRelayIdentity;
-        } catch (err) {
-          throw new Error(`Corrupt persisted relay identity in secret store: ${err instanceof Error ? err.message : String(err)}`);
+        } catch {
+          throw new Error('Corrupt persisted relay identity in secret store (invalid JSON)');
         }
         if (parsed?.version !== 1 || !parsed.jwk) {
           throw new Error('Invalid persisted relay identity schema in secret store');

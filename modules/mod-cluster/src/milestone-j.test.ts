@@ -30,7 +30,6 @@ import {
   FakeClusterClock,
   filterConfigForReplication,
   generateGroupId,
-  generateJoinKey,
   generateNodeKeyBundle,
   generateSymmetricGroupKey,
   happensBefore,

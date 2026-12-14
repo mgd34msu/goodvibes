@@ -2150,4 +2150,266 @@ describe('Milestone H: mod-contracts amendments, acceptance policies, evidence p
       db.close();
     }
   });
+
+  test('Area 5 R19-5 regression: judgeBestOfN with autoPick: false re-verifies chosen attempt verificationStatus === passed and escalates if stale', async () => {
+    const db = new Database(':memory:');
+    try {
+      const recordedActions: string[] = [];
+      let inFlightMutation: (() => void) | null = null;
+      let chosenLabelToReturn = 'a1';
+      const stubPort: JudgmentPort = {
+        model: 'stub-r19-5',
+        recorder: {
+          recordReadings: () => {},
+          recordAction: (_id, action) => { recordedActions.push(action); },
+          recordTruth: () => {},
+        },
+        ask: async <const Q extends Questions>(req: {
+          readonly state: unknown;
+          readonly questions: Q;
+        }): Promise<JudgmentResult<Q>> => {
+          if (inFlightMutation) {
+            const fn = inFlightMutation;
+            inFlightMutation = null;
+            fn();
+          }
+          const answers: Record<string, unknown> = {};
+          for (const [key, q] of Object.entries(req.questions)) {
+            if (q.type === 'choice') {
+              const labels = Object.keys(q.criteria);
+              const pick = labels.includes(chosenLabelToReturn) ? chosenLabelToReturn : labels[0]!;
+              const probs: Record<string, number> = {};
+              for (const l of labels) probs[l] = l === pick ? 0.98 : 0.02 / Math.max(1, labels.length - 1);
+              answers[key] = { type: 'choice', choice: pick, confidence: 0.98, probabilities: probs };
+            } else if (q.type === 'noul') {
+              answers[key] = { type: 'noul', noul: 0.96 };
+            }
+          }
+          return {
+            requestedModel: 'stub-r19-5',
+            model: 'stub-r19-5',
+            answers: answers as JudgmentResult<Q>['answers'],
+            usage: { inputTokens: 10, outputTokens: 2 },
+            latencyMs: 1,
+            requestId: 'req_r19_5',
+            decisionId: 'dec_r19_5',
+          };
+        },
+      };
+
+      const eng = new ContractEngine(db);
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, { judgmentPort: () => stubPort });
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: () => {},
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const c = eng.createContract({
+        projectId: 'p-r19-5',
+        title: 'Best-of-N stale verification',
+        goal: 'Ensure stale chosen attempt escalates when autoPick is false',
+        criteria: ['Verification passes'],
+      });
+      const a1 = eng.addAttempt({
+        contractId: c.id,
+        label: 'Attempt 1',
+        driverId: 'native',
+        summary: 'Candidate 1',
+        verificationStatus: 'passed',
+      });
+      const a2 = eng.addAttempt({
+        contractId: c.id,
+        label: 'Attempt 2',
+        driverId: 'native',
+        summary: 'Candidate 2',
+        verificationStatus: 'passed',
+      });
+
+      // 1. Mid-flight transition of chosen attempt from 'passed' -> 'failed' with autoPick: false MUST escalate
+      chosenLabelToReturn = a1.id;
+      inFlightMutation = () => {
+        db.query("UPDATE mod_contract_attempts SET verification_status = 'failed' WHERE id = ?").run(a1.id);
+      };
+      const staleFailed = (await rpcs.get('contracts.attempts.judgeBestOfN')!({
+        contractId: c.id,
+        autoPick: false,
+      })) as { outcome: string; chosenAttemptId?: string; autoPicked: boolean; checkId: string };
+      expect(staleFailed.outcome).toBe('escalate');
+      expect(staleFailed.chosenAttemptId).toBeUndefined();
+      expect(staleFailed.autoPicked).toBe(false);
+      expect(recordedActions[recordedActions.length - 1]).toBe('best-of-n:stale-attempt');
+      const check1 = eng.listChecks(c.id).find((ck) => ck.id === staleFailed.checkId)!;
+      expect(check1.result).toBe('escalate');
+      expect(check1.receipt.chosen).toBeNull();
+      expect(check1.receipt.staleChosenAttemptId).toBe(a1.id);
+
+      // 2. Mid-flight transition of chosen attempt from 'passed' -> 'pending' with autoPick: false MUST also escalate
+      db.query("UPDATE mod_contract_attempts SET verification_status = 'passed' WHERE id = ?").run(a1.id);
+      chosenLabelToReturn = a1.id;
+      inFlightMutation = () => {
+        db.query("UPDATE mod_contract_attempts SET verification_status = 'pending' WHERE id = ?").run(a1.id);
+      };
+      const stalePending = (await rpcs.get('contracts.attempts.judgeBestOfN')!({
+        contractId: c.id,
+        autoPick: false,
+      })) as { outcome: string; chosenAttemptId?: string; autoPicked: boolean; checkId: string };
+      expect(stalePending.outcome).toBe('escalate');
+      expect(stalePending.chosenAttemptId).toBeUndefined();
+      expect(eng.listChecks(c.id).find((ck) => ck.id === stalePending.checkId)!.result).toBe('escalate');
+
+      // 3. Positive control: chosen attempt remains 'passed' with autoPick: false -> passes without auto-picking
+      chosenLabelToReturn = a2.id;
+      const freshPass = (await rpcs.get('contracts.attempts.judgeBestOfN')!({
+        contractId: c.id,
+        autoPick: false,
+      })) as { outcome: string; chosenAttemptId?: string; autoPicked: boolean; checkId: string };
+      expect(freshPass.outcome).toBe('act');
+      expect(freshPass.chosenAttemptId).toBe(a2.id);
+      expect(freshPass.autoPicked).toBe(false);
+      expect(eng.listChecks(c.id).find((ck) => ck.id === freshPass.checkId)!.result).toBe('pass');
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Milestone K K2 regression: judgeBestOfN mid-flight invalidation under selection.outcome === confirm escalates and clears chosenAttemptId', async () => {
+    const db = new Database(':memory:');
+    try {
+      const recordedActions: string[] = [];
+      let inFlightMutation: (() => void) | null = null;
+      let chosenLabelToReturn = 'a1';
+      const confirmPort: JudgmentPort = {
+        model: 'stub-k2-confirm',
+        recorder: {
+          recordReadings: () => {},
+          recordAction: (_id, action) => { recordedActions.push(action); },
+          recordTruth: () => {},
+        },
+        ask: async <const Q extends Questions>(req: {
+          readonly state: unknown;
+          readonly questions: Q;
+        }): Promise<JudgmentResult<Q>> => {
+          if (inFlightMutation) {
+            const fn = inFlightMutation;
+            inFlightMutation = null;
+            fn();
+          }
+          const answers: Record<string, unknown> = {};
+          for (const [key, q] of Object.entries(req.questions)) {
+            if (q.type === 'choice') {
+              const labels = Object.keys(q.criteria);
+              const pick = labels.includes(chosenLabelToReturn) ? chosenLabelToReturn : labels[0]!;
+              // STAKES_BANDS.high.confidence: confirmAt = 0.70, actAt = 0.85 -> 0.78 yields outcome === 'confirm'
+              const probs: Record<string, number> = {};
+              for (const l of labels) probs[l] = l === pick ? 0.78 : 0.22 / Math.max(1, labels.length - 1);
+              answers[key] = { type: 'choice', choice: pick, confidence: 0.78, probabilities: probs };
+            } else if (q.type === 'noul') {
+              answers[key] = { type: 'noul', noul: 0.95 };
+            }
+          }
+          return {
+            requestedModel: 'stub-k2-confirm',
+            model: 'stub-k2-confirm',
+            answers: answers as JudgmentResult<Q>['answers'],
+            usage: { inputTokens: 10, outputTokens: 2 },
+            latencyMs: 1,
+            requestId: 'req_k2_confirm',
+            decisionId: 'dec_k2_confirm',
+          };
+        },
+      };
+
+      const eng = new ContractEngine(db);
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, { judgmentPort: () => confirmPort });
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: () => {},
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const c = eng.createContract({
+        projectId: 'p-k2-confirm',
+        title: 'Best-of-N confirm stale check',
+        goal: 'Ensure stale chosen attempt under confirm escalates and clears chosenAttemptId',
+        criteria: ['Verification passes'],
+      });
+      const a1 = eng.addAttempt({
+        contractId: c.id,
+        label: 'Attempt 1',
+        driverId: 'native',
+        summary: 'Candidate 1',
+        verificationStatus: 'passed',
+      });
+      eng.addAttempt({
+        contractId: c.id,
+        label: 'Attempt 2',
+        driverId: 'native',
+        summary: 'Candidate 2',
+        verificationStatus: 'passed',
+      });
+
+      // 1. Positive control: no mid-flight invalidation -> genuinely produces outcome === 'confirm' with chosenAttemptId === a1.id
+      chosenLabelToReturn = a1.id;
+      const freshConfirm = (await rpcs.get('contracts.attempts.judgeBestOfN')!({
+        contractId: c.id,
+      })) as { outcome: string; chosenAttemptId?: string; autoPicked: boolean; checkId: string };
+      expect(freshConfirm.outcome).toBe('confirm');
+      expect(freshConfirm.chosenAttemptId).toBe(a1.id);
+      expect(freshConfirm.autoPicked).toBe(false);
+      expect(recordedActions[recordedActions.length - 1]).toBe('best-of-n:attempts-undecided');
+      const freshCheck = eng.listChecks(c.id).find((ck) => ck.id === freshConfirm.checkId)!;
+      expect(freshCheck.targetId).toBe(a1.id);
+      expect(freshCheck.receipt.chosen).toBe(a1.id);
+      expect(freshCheck.receipt.outcome).toBe('confirm');
+      expect(freshCheck.receipt.staleChosenAttemptId).toBeUndefined();
+
+      // 2. Mid-flight invalidation ('passed' -> 'failed') under selection.outcome === 'confirm' MUST escalate and clear chosenAttemptId
+      chosenLabelToReturn = a1.id;
+      inFlightMutation = () => {
+        db.query("UPDATE mod_contract_attempts SET verification_status = 'failed' WHERE id = ?").run(a1.id);
+      };
+      const staleConfirmFailed = (await rpcs.get('contracts.attempts.judgeBestOfN')!({
+        contractId: c.id,
+      })) as { outcome: string; chosenAttemptId?: string; autoPicked: boolean; checkId: string };
+      expect(staleConfirmFailed.outcome).toBe('escalate');
+      expect(staleConfirmFailed.chosenAttemptId).toBeUndefined();
+      expect(staleConfirmFailed.autoPicked).toBe(false);
+      expect(recordedActions[recordedActions.length - 1]).toBe('best-of-n:stale-attempt');
+      const staleCheck1 = eng.listChecks(c.id).find((ck) => ck.id === staleConfirmFailed.checkId)!;
+      expect(staleCheck1.result).toBe('escalate');
+      expect(staleCheck1.targetId).toBe(c.id);
+      expect(staleCheck1.receipt.chosen).toBeNull();
+      expect(staleCheck1.receipt.outcome).toBe('escalate');
+      expect(staleCheck1.receipt.staleChosenAttemptId).toBe(a1.id);
+
+      // 3. Mid-flight invalidation ('passed' -> 'pending') under selection.outcome === 'confirm' with autoPick: false MUST also escalate and clear chosenAttemptId
+      db.query("UPDATE mod_contract_attempts SET verification_status = 'passed' WHERE id = ?").run(a1.id);
+      chosenLabelToReturn = a1.id;
+      inFlightMutation = () => {
+        db.query("UPDATE mod_contract_attempts SET verification_status = 'pending' WHERE id = ?").run(a1.id);
+      };
+      const staleConfirmPending = (await rpcs.get('contracts.attempts.judgeBestOfN')!({
+        contractId: c.id,
+        autoPick: false,
+      })) as { outcome: string; chosenAttemptId?: string; autoPicked: boolean; checkId: string };
+      expect(staleConfirmPending.outcome).toBe('escalate');
+      expect(staleConfirmPending.chosenAttemptId).toBeUndefined();
+      expect(staleConfirmPending.autoPicked).toBe(false);
+      expect(recordedActions[recordedActions.length - 1]).toBe('best-of-n:stale-attempt');
+      const staleCheck2 = eng.listChecks(c.id).find((ck) => ck.id === staleConfirmPending.checkId)!;
+      expect(staleCheck2.result).toBe('escalate');
+      expect(staleCheck2.targetId).toBe(c.id);
+      expect(staleCheck2.receipt.chosen).toBeNull();
+      expect(staleCheck2.receipt.staleChosenAttemptId).toBe(a1.id);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
 });

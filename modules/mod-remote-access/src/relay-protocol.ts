@@ -203,8 +203,12 @@ export function decodeDaemonPipeFrame(frame: Uint8Array): { readonly pipeId: str
   };
 }
 
-export function parseRelayControlFrame(raw: string): RelayControlFrame | null {
-  if (Buffer.byteLength(raw, 'utf8') > MAX_RELAY_CONTROL_FRAME_BYTES) return null;
+export function parseRelayControlFrame(
+  raw: string,
+  maxBytes: number = MAX_RELAY_CONTROL_FRAME_BYTES,
+): RelayControlFrame | null {
+  const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : MAX_RELAY_CONTROL_FRAME_BYTES;
+  if (Buffer.byteLength(raw, 'utf8') > limit) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;

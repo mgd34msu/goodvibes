@@ -426,12 +426,12 @@ describe('mod-email Milestone I parity', () => {
           credentials: { refreshToken: 'r', clientId: 'c', expiresAt: 0 },
         }),
       ).toThrow(/HTTPS is required/i);
-      // Even if a legacy DB row contains a plaintext http:// tokenEndpoint, resolveFreshAccessToken still rejects it!
+      // Even if a persisted DB row contains a plaintext http:// tokenEndpoint, resolveFreshAccessToken still rejects it!
       db.query(
         'INSERT INTO mod_email_accounts (id, label, provider, email_address, token_endpoint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      ).run('legacy-http-oauth', 'Legacy', 'gmail-oauth', 'legacy@example.test', 'http://oauth.example.com/token', Date.now(), Date.now());
-      secrets.set('email.account.legacy-http-oauth', JSON.stringify({ refreshToken: 'r', clientId: 'c', expiresAt: 0 }));
-      await expect(svc.accounts.resolveFreshAccessToken('legacy-http-oauth')).rejects.toThrow(/HTTPS is required/i);
+      ).run('persisted-http-oauth', 'Persisted', 'gmail-oauth', 'persisted@example.test', 'http://oauth.example.com/token', Date.now(), Date.now());
+      secrets.set('email.account.persisted-http-oauth', JSON.stringify({ refreshToken: 'r', clientId: 'c', expiresAt: 0 }));
+      await expect(svc.accounts.resolveFreshAccessToken('persisted-http-oauth')).rejects.toThrow(/HTTPS is required/i);
 
       // IMAP sync via registered account: decodes RFC2047 + QP, preserves `)` and `* 99 FETCH` in literal body, saves UID cursor!
       svc.accounts.registerAccount({
@@ -567,7 +567,7 @@ describe('mod-email Milestone I parity', () => {
     expect(mA.threadId).not.toBe(mB.threadId);
     threadSvc.dispose();
 
-    // 3. MS Graph send serializes attachments and internetMessageHeaders; legacy syncInbound extracts nested Gmail parts
+    // 3. MS Graph send serializes attachments and internetMessageHeaders; default syncInbound extracts nested Gmail parts
     let graphSentPayload: Record<string, unknown> | undefined;
     const nestedPlainB64 = Buffer.from('Deeply nested Gmail plain body', 'utf8').toString('base64url');
     const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -651,7 +651,7 @@ describe('mod-email Milestone I parity', () => {
       const svc = new EmailService(db, undefined, undefined, {
         secretStore: secrets,
         fetchImpl: fakeFetch,
-        secretResolver: (k) => (k === 'GMAIL_ACCESS_TOKEN' ? 'legacy-gm-tok' : undefined),
+        secretResolver: (k) => (k === 'GMAIL_ACCESS_TOKEN' ? 'default-gm-tok' : undefined),
         imapSocketFactory: async () => new Promise<net.Socket>((resolve, reject) => {
           const s = net.connect({ host: '127.0.0.1', port: imapPort });
           s.once('connect', () => resolve(s));
@@ -692,7 +692,7 @@ describe('mod-email Milestone I parity', () => {
         contentBytes: Buffer.from('hello spec', 'utf8').toString('base64'),
       }]);
 
-      // Legacy syncInbound recursively extracts deeply nested multipart/alternative text/plain
+      // Default syncInbound recursively extracts deeply nested multipart/alternative text/plain
       const leg = await svc.syncInbound(5);
       expect(leg.provider).toBe('gmail');
       expect(leg.synced).toBe(1);
@@ -731,7 +731,7 @@ describe('mod-email Milestone I parity', () => {
     }
   });
 
-  test('Round-3 P2-4 & P3-4: IMAP continuation-line UID/FLAGS/BODYSTRUCTURE parsing, RFC 3501 sinceUid filter, and legacy email.sync IMAP cursor/header parity', async () => {
+  test('Round-3 P2-4 & P3-4: IMAP continuation-line UID/FLAGS/BODYSTRUCTURE parsing, RFC 3501 sinceUid filter, and default email.sync IMAP cursor/header parity', async () => {
     const db = new Database(':memory:');
     let uidValidityNow = 7701;
     let serveNewUid = false;
@@ -842,23 +842,23 @@ describe('mod-email Milestone I parity', () => {
       });
       expect(emptyDelta).toEqual([]);
 
-      // 2. P3-4: Legacy syncInbound (`email.sync`) uses imapSocketFactory, saves UIDVALIDITY/lastUid cursor,
+      // 2. P3-4: Default syncInbound (`email.sync`) uses imapSocketFactory, saves UIDVALIDITY/lastUid cursor,
       //    forwards messageId/inReplyTo/references/uid/flags, and handles UIDVALIDITY reset!
       serveNewUid = true;
-      const legacySecrets: Record<string, string> = {
+      const defaultSecrets: Record<string, string> = {
         IMAP_HOST: 'imap.example.test',
         IMAP_PORT: String(imapPort),
         IMAP_USER: 'me@example.test',
         IMAP_PASSWORD: 'pw',
       };
       const svc = new EmailService(db, undefined, undefined, {
-        secretResolver: (k) => legacySecrets[k],
+        secretResolver: (k) => defaultSecrets[k],
         imapSocketFactory: sockFactory,
       });
       const r1 = await svc.syncInbound(10);
       expect(r1.provider).toBe('imap');
       expect(r1.synced).toBe(2);
-      const cursorKey = 'legacy-imap:imap.example.test:me@example.test';
+      const cursorKey = 'default-imap:imap.example.test:me@example.test';
       expect(svc.supervisor.getCursor(cursorKey)?.uidValidity).toBe(7701);
       expect(svc.supervisor.getCursor(cursorKey)?.lastUid).toBe(105);
 
@@ -875,7 +875,7 @@ describe('mod-email Milestone I parity', () => {
       expect(r2.synced).toBe(0);
       expect(seenImapCmds.some((c) => c.includes('UID FETCH 106:*'))).toBe(true);
 
-      // UIDVALIDITY rotates to 7702 -> legacy sync resets cursor lastUid from 105 to 3 and ingests new message
+      // UIDVALIDITY rotates to 7702 -> default sync resets cursor lastUid from 105 to 3 and ingests new message
       uidValidityNow = 7702;
       const r3 = await svc.syncInbound(10);
       expect(r3.synced).toBe(1);

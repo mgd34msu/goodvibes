@@ -137,6 +137,16 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => void {
       return;
     }
 
+    if (stopped) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // already exited
+      }
+      void stopPowerChildGracefully(child).catch(() => undefined);
+      return;
+    }
+
     activeChild = child;
     untrackChild = trackSleepWatcher(child);
 
@@ -191,13 +201,23 @@ export function watchSleepEdge(input: WatchSleepEdgeInput): () => void {
         const delayMs = baseBackoffMs === 0 ? 0 : Math.min(30_000, baseBackoffMs * (2 ** (restarts - 1)));
         clearRestartTimer();
         let restartTimerFired = false;
-        const nextRestartTimer = setTimer(() => {
-          restartTimerFired = true;
-          if (restartTimer === nextRestartTimer) {
-            restartTimer = null;
+        let nextRestartTimer: ReturnType<typeof setTimeout>;
+        try {
+          nextRestartTimer = setTimer(() => {
+            restartTimerFired = true;
+            if (restartTimer === nextRestartTimer) {
+              restartTimer = null;
+            }
+            start();
+          }, delayMs);
+        } catch {
+          if (!stopped) {
+            notifyOff(
+              `GoodVibes could not schedule a restart for ${input.label}; falling back to clock-jump wake detection.`,
+            );
           }
-          start();
-        }, delayMs);
+          return;
+        }
         if (!restartTimerFired && !stopped) {
           restartTimer = nextRestartTimer;
           (nextRestartTimer as unknown as { unref?: () => void }).unref?.();
@@ -299,6 +319,7 @@ export function createClockJumpSleepDetector(
   };
 
   const checkNow = (): PowerSleepEdgeEvent | null => {
+    if (!running) return null;
     const { wallMs, detectedJumpMs } = measureJump();
     if (detectedJumpMs >= jumpThresholdMs) {
       const event: PowerSleepEdgeEvent = {
@@ -391,10 +412,12 @@ export class SleepEdgeCoordinator {
   private clockDetector: ClockJumpSleepDetector | null = null;
   private osWatcherOffNote: string | null = null;
   private lastSleepAt: number | null = null;
+  private pendingSleepAt: number | null = null;
   private lastWakeAt: number | null = null;
   private lastBeforeSleepEmitAt: number | null = null;
   private lastWakeEmitAt: number | null = null;
   private started = false;
+  private startGen = 0;
   private dispatchChain: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: SleepEdgeCoordinatorOptions = {}) {
@@ -413,62 +436,117 @@ export class SleepEdgeCoordinator {
     this.now = options.now ?? Date.now;
   }
 
+  private emitStatusChange(): void {
+    try {
+      this.options.onStatusChange?.();
+    } catch {
+      // Isolate status observer failures
+    }
+  }
+
   /** Start OS watcher (if supported) and monotonic clock-jump fallback. Idempotent. */
   start(): void {
     if (this.started) return;
+    const gen = ++this.startGen;
     this.started = true;
     this.osWatcherOffNote = null;
 
-    if (this.options.seam?.onPrepareForSleep) {
-      let off = false;
-      const unsub = this.options.seam.onPrepareForSleep(
-        (sleeping, source) => {
-          const ts = this.now();
-          let jumpMs: number | undefined;
-          if (!sleeping) {
-            const elapsedSinceSleep = this.lastSleepAt !== null ? Math.max(0, ts - this.lastSleepAt) : 0;
-            const observedClockJump = this.clockDetector?.sampleJumpMs() ?? 0;
-            jumpMs = Math.max(elapsedSinceSleep, observedClockJump);
+    let localUnsubOs: (() => void) | null = null;
+    try {
+      if (this.options.seam?.onPrepareForSleep) {
+        let off = false;
+        const unsub = this.options.seam.onPrepareForSleep(
+          (sleeping, source) => {
+            if (!this.started || this.startGen !== gen) return;
+            const ts = this.now();
+            let jumpMs: number | undefined;
+            if (!sleeping) {
+              const elapsedSinceSleep = this.pendingSleepAt !== null ? Math.max(0, ts - this.pendingSleepAt) : 0;
+              const observedClockJump = this.clockDetector?.sampleJumpMs() ?? 0;
+              jumpMs = Math.max(elapsedSinceSleep, observedClockJump);
+            }
+            const event: PowerSleepEdgeEvent = {
+              kind: sleeping ? 'before-sleep' : 'wake',
+              timestamp: ts,
+              source: source ?? 'dbus',
+              ...(jumpMs !== undefined ? { jumpMs } : {}),
+            };
+            void this.recordAndDispatch(event);
+          },
+          (reason) => {
+            if (!this.started || this.startGen !== gen) return;
+            off = true;
+            this.osWatcherOffNote = reason;
+            this.unsubscribeOs = null;
+            this.emitStatusChange();
+          },
+        );
+        if (!this.started || this.startGen !== gen) {
+          try {
+            unsub();
+          } catch {
+            // Isolate cleanup of superseded OS watcher
           }
-          const event: PowerSleepEdgeEvent = {
-            kind: sleeping ? 'before-sleep' : 'wake',
-            timestamp: ts,
-            source: source ?? 'dbus',
-            ...(jumpMs !== undefined ? { jumpMs } : {}),
-          };
-          void this.recordAndDispatch(event);
-        },
-        (reason) => {
-          off = true;
-          this.osWatcherOffNote = reason;
-          this.unsubscribeOs = null;
-          this.options.onStatusChange?.();
-        },
-      );
-      if (!off) {
-        this.unsubscribeOs = unsub;
+          return;
+        }
+        if (!off) {
+          localUnsubOs = unsub;
+          this.unsubscribeOs = unsub;
+        }
       }
+
+      if (!this.started || this.startGen !== gen) return;
+
+      if (this.options.enableClockJump !== false) {
+        const detector = createClockJumpSleepDetector({
+          onWake: (event) => {
+            if (!this.started || this.startGen !== gen) return;
+            void this.recordAndDispatch(event);
+          },
+          intervalMs: this.options.clockJumpIntervalMs,
+          jumpThresholdMs: this.options.clockJumpThresholdMs,
+          now: this.now,
+          hrtimeNs: this.options.hrtimeNs,
+          timers: this.options.timers,
+        });
+        if (!this.started || this.startGen !== gen) {
+          try {
+            detector.stop();
+          } catch {
+            // Isolate cleanup of superseded clock-jump detector
+          }
+          return;
+        }
+        this.clockDetector = detector;
+      }
+    } catch (err) {
+      if (this.startGen === gen) {
+        this.started = false;
+        this.startGen += 1;
+        const unsubToClean = this.unsubscribeOs ?? localUnsubOs;
+        this.unsubscribeOs = null;
+        const detectorToClean = this.clockDetector;
+        this.clockDetector = null;
+        if (unsubToClean) {
+          try { unsubToClean(); } catch { /* isolate */ }
+        }
+        if (detectorToClean) {
+          try { detectorToClean.stop(); } catch { /* isolate */ }
+        }
+      }
+      throw err;
     }
 
-    if (this.options.enableClockJump !== false) {
-      this.clockDetector = createClockJumpSleepDetector({
-        onWake: (event) => {
-          void this.recordAndDispatch(event);
-        },
-        intervalMs: this.options.clockJumpIntervalMs,
-        jumpThresholdMs: this.options.clockJumpThresholdMs,
-        now: this.now,
-        hrtimeNs: this.options.hrtimeNs,
-        timers: this.options.timers,
-      });
+    if (this.started && this.startGen === gen) {
+      this.emitStatusChange();
     }
-    this.options.onStatusChange?.();
   }
 
   /** Stop OS watcher and clock-jump detector cleanly. Idempotent. */
   stop(): void {
     if (!this.started) return;
     this.started = false;
+    this.startGen += 1;
     const unsubOs = this.unsubscribeOs;
     this.unsubscribeOs = null;
     const detector = this.clockDetector;
@@ -488,11 +566,7 @@ export class SleepEdgeCoordinator {
         // Isolate clock-jump detector stop failures
       }
     }
-    try {
-      this.options.onStatusChange?.();
-    } catch {
-      // Isolate status observer failures
-    }
+    this.emitStatusChange();
   }
 
   /** Subscribe bounded sleep/wake lifecycle hooks. Throws if max listener cap exceeded. */
@@ -528,9 +602,11 @@ export class SleepEdgeCoordinator {
     if (event.kind === 'before-sleep') {
       this.lastBeforeSleepEmitAt = event.timestamp;
       this.lastSleepAt = event.timestamp;
+      this.pendingSleepAt = event.timestamp;
     } else {
       this.lastWakeEmitAt = event.timestamp;
       this.lastWakeAt = event.timestamp;
+      this.pendingSleepAt = null;
     }
 
     this.history.push(event);
@@ -540,6 +616,7 @@ export class SleepEdgeCoordinator {
 
     const run = async (): Promise<void> => {
       for (const hook of [...this.listeners]) {
+        if (!this.listeners.has(hook)) continue;
         try {
           if (event.kind === 'before-sleep') {
             await hook.onBeforeSleep?.(event);
@@ -550,7 +627,7 @@ export class SleepEdgeCoordinator {
           // Isolate individual listener failures so remaining subsystems still reconnect
         }
       }
-      this.options.onStatusChange?.();
+      this.emitStatusChange();
     };
 
     const next = this.dispatchChain.then(run, run);

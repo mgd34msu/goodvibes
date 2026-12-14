@@ -61,7 +61,7 @@ export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 
 /**
  * Unified 6-step Autonomy Slider (`off` -> `low` -> `medium` -> `high` -> `max` -> `yolo`),
- * mirroring reasoning effort UX while staying backwards-compatible with `PermissionMode`.
+ * mirroring reasoning effort UX mapped cleanly onto `PermissionMode`.
  */
 export const AUTONOMY_LEVELS = ['off', 'low', 'medium', 'high', 'max', 'yolo'] as const;
 export const AutonomyLevelSchema = z.enum(AUTONOMY_LEVELS);

@@ -676,6 +676,7 @@ describe('Milestone J R8 Burn-Down Regressions (mod-remote-access)', () => {
       remoteAddress: clientPairA.left.remoteAddress,
       sendText: (d) => clientPairA.left.sendText(d),
       sendBinary: (b) => {
+        clientPairA.left.sendBinary(b);
         if (handshakeDone) {
           postHandshakeSends += 1;
           if (postHandshakeSends === 1) {
@@ -683,7 +684,6 @@ describe('Milestone J R8 Burn-Down Regressions (mod-remote-access)', () => {
             clientA.close('mid-fragment-teardown');
           }
         }
-        clientPairA.left.sendBinary(b);
       },
       close: (c, r) => clientPairA.left.close(c, r),
       onText: (cb) => clientPairA.left.onText(cb),

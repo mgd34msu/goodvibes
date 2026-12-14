@@ -90,6 +90,7 @@ export function createPowerModule(
   let unsubSleepEdge: (() => void) | null = null;
   let pendingDispose: Promise<void> | null = null;
   let lifecycleGen = 0;
+  let managerReadyNotified = false;
 
   const requireManager = (): PowerManager => {
     if (!activeManager) {
@@ -146,10 +147,13 @@ export function createPowerModule(
         }
       }
       if (prevManager && prevManager !== providedManager) {
-        try {
-          onManagerReady?.(null);
-        } catch {
-          // Best-effort cleanup notification for superseded manager
+        if (onManagerReady && managerReadyNotified) {
+          managerReadyNotified = false;
+          try {
+            onManagerReady(null);
+          } catch {
+            // Best-effort cleanup notification for superseded manager
+          }
         }
         await trackTeardown(prevManager);
         if (lifecycleGen !== setupGen) {
@@ -177,8 +181,34 @@ export function createPowerModule(
           unsubSleepEdge = localUnsubSleepEdge;
         }
         if (onManagerReady) {
-          onManagerReady(mgr);
-          notifiedReady = true;
+          managerReadyNotified = true;
+          try {
+            onManagerReady(mgr);
+          } catch (err) {
+            if (activeManager === mgr && lifecycleGen === setupGen) {
+              managerReadyNotified = false;
+            }
+            throw err;
+          }
+          if (activeManager === mgr && lifecycleGen === setupGen) {
+            notifiedReady = true;
+          }
+        }
+        if (activeManager !== mgr || lifecycleGen !== setupGen) {
+          if (localUnsubSleepEdge) {
+            if (unsubSleepEdge === localUnsubSleepEdge) {
+              unsubSleepEdge = null;
+            }
+            try {
+              localUnsubSleepEdge();
+            } catch {
+              // Best-effort cleanup of superseded sleep-edge subscription
+            }
+          }
+          if (!providedManager) {
+            await trackTeardown(mgr);
+          }
+          return;
         }
 
         ctx.registerRpc({
@@ -285,6 +315,7 @@ export function createPowerModule(
           }
         }
         if (notifiedReady && activeManager === mgr && lifecycleGen === setupGen) {
+          managerReadyNotified = false;
           try {
             onManagerReady?.(null);
           } catch {
@@ -325,7 +356,8 @@ export function createPowerModule(
         }
       }
 
-      if (onManagerReady) {
+      if (onManagerReady && managerReadyNotified) {
+        managerReadyNotified = false;
         try {
           onManagerReady(null);
         } catch (err) {

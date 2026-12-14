@@ -433,6 +433,7 @@ export class OtlpExporter {
       while (this.queue.length > 0 && !ctrl.signal.aborted && !this.disposed) {
         const item = this.queue.shift()!;
         const res = await this.postItem(item, ctrl.signal);
+        if (this.disposed || ctrl.signal.aborted) break;
         if (res.ok) {
           exported += 1;
           this.exportedTotal += 1;

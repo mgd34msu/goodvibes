@@ -478,6 +478,8 @@ export class CloudflareAccessJwtVerifier {
   private readonly timeoutMs: number;
   private readonly nowFn: () => number;
   private readonly jwksCache = new Map<string, CachedJwksEntry>();
+  private readonly inFlightJwks = new Map<string, Promise<CachedJwksEntry>>();
+  private cacheGen = 0;
 
   constructor(options?: CloudflareAccessJwtVerifierOptions) {
     this.fetchImpl = options?.fetchImpl ?? fetch;
@@ -500,11 +502,27 @@ export class CloudflareAccessJwtVerifier {
   }
 
   clearCache(): void {
+    this.cacheGen += 1;
     this.jwksCache.clear();
+    this.inFlightJwks.clear();
   }
 
   private async fetchJwks(teamDomain: string): Promise<CachedJwksEntry> {
     const normalizedDomain = assertValidAccessTeamDomain(teamDomain);
+    const existing = this.inFlightJwks.get(normalizedDomain);
+    if (existing) return existing;
+
+    const gen = this.cacheGen;
+    const promise = this.fetchJwksUncoalesced(normalizedDomain, gen).finally(() => {
+      if (this.inFlightJwks.get(normalizedDomain) === promise) {
+        this.inFlightJwks.delete(normalizedDomain);
+      }
+    });
+    this.inFlightJwks.set(normalizedDomain, promise);
+    return promise;
+  }
+
+  private async fetchJwksUncoalesced(normalizedDomain: string, gen: number): Promise<CachedJwksEntry> {
     const certsUrl = `https://${normalizedDomain}/cdn-cgi/access/certs`;
     const verifiedUrl = assertSafePublicHttpsUrl(certsUrl);
     if (normalizeHostname(verifiedUrl.hostname) !== normalizedDomain) {
@@ -594,16 +612,18 @@ export class CloudflareAccessJwtVerifier {
         fetchedAt: now,
         expiresAt: now + this.jwksTtlMs,
       };
-      if (this.jwksCache.has(normalizedDomain)) {
-        this.jwksCache.delete(normalizedDomain);
-      } else {
-        while (this.jwksCache.size >= MAX_JWKS_CACHE_ENTRIES) {
-          const oldestKey = this.jwksCache.keys().next().value;
-          if (oldestKey === undefined) break;
-          this.jwksCache.delete(oldestKey);
+      if (gen === this.cacheGen) {
+        if (this.jwksCache.has(normalizedDomain)) {
+          this.jwksCache.delete(normalizedDomain);
+        } else {
+          while (this.jwksCache.size >= MAX_JWKS_CACHE_ENTRIES) {
+            const oldestKey = this.jwksCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            this.jwksCache.delete(oldestKey);
+          }
         }
+        this.jwksCache.set(normalizedDomain, entry);
       }
-      this.jwksCache.set(normalizedDomain, entry);
       return entry;
     } catch (err) {
       if (resp) {

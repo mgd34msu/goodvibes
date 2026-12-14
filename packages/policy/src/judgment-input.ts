@@ -38,8 +38,15 @@ export function judgmentInputProblem(
         if (Object.getPrototypeOf(v) !== Array.prototype) {
           return 'Judgment input arrays must be plain Arrays';
         }
-        const descriptors = Object.getOwnPropertyDescriptors(v);
-        for (const key of Reflect.ownKeys(descriptors)) {
+        const remaining = MAX_JUDGMENT_INPUT_KEYS - totalKeys;
+        if (v.length > remaining) {
+          return `Judgment input exceeds ${MAX_JUDGMENT_INPUT_KEYS} elements`;
+        }
+        const ownKeys = Reflect.ownKeys(v);
+        if (ownKeys.length > remaining + 1) {
+          return `Judgment input exceeds ${MAX_JUDGMENT_INPUT_KEYS} elements`;
+        }
+        for (const key of ownKeys) {
           if (typeof key !== 'string') {
             return 'Judgment input arrays cannot contain symbol keys';
           }
@@ -48,17 +55,20 @@ export function judgmentInputProblem(
           if (!Number.isInteger(idx) || idx < 0 || idx >= v.length || String(idx) !== key) {
             return `Judgment input array contains non-index property "${key}"`;
           }
-          const desc = descriptors[key]!;
-          if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) {
+          const desc = Object.getOwnPropertyDescriptor(v, key);
+          if (!desc || !('value' in desc) || desc.get !== undefined || desc.set !== undefined) {
             return `Judgment input array index "${key}" must be a data property (no getters)`;
           }
         }
         totalKeys += v.length;
         if (totalKeys > MAX_JUDGMENT_INPUT_KEYS) return `Judgment input exceeds ${MAX_JUDGMENT_INPUT_KEYS} elements`;
         for (let i = 0; i < v.length; i += 1) {
-          const desc = descriptors[String(i)];
+          const desc = Object.getOwnPropertyDescriptor(v, i);
           if (!desc) {
             return 'Judgment input arrays cannot contain sparse holes';
+          }
+          if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) {
+            return `Judgment input array index "${i}" must be a data property (no getters)`;
           }
           const err = inspect(desc.value, depth + 1);
           if (err) return err;
@@ -70,11 +80,15 @@ export function judgmentInputProblem(
       if (proto !== Object.prototype && proto !== null) {
         return 'Judgment input objects must be plain objects';
       }
-      const descriptors = Object.getOwnPropertyDescriptors(v);
-      for (const key of Reflect.ownKeys(descriptors)) {
+      const remaining = MAX_JUDGMENT_INPUT_KEYS - totalKeys;
+      const ownKeys = Reflect.ownKeys(v);
+      if (ownKeys.length > remaining) {
+        return `Judgment input exceeds ${MAX_JUDGMENT_INPUT_KEYS} keys`;
+      }
+      for (const key of ownKeys) {
         if (typeof key !== 'string') return 'Judgment input objects cannot contain symbol keys';
-        const desc = descriptors[key]!;
-        if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) {
+        const desc = Object.getOwnPropertyDescriptor(v, key);
+        if (!desc || !('value' in desc) || desc.get !== undefined || desc.set !== undefined) {
           return `Judgment input property "${key}" must be a data property (no getters)`;
         }
         totalKeys += 1;

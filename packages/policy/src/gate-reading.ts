@@ -1,6 +1,7 @@
 import { types as nodeTypes } from 'node:util';
 import {
   composeBatteries,
+  JudgmentError,
   type EntryType,
   type JsonValue,
   type JudgmentPort,
@@ -78,6 +79,8 @@ export interface GateReadingSummary {
   readonly battery: string;
   readonly stakes: 'low' | 'medium' | 'high' | 'critical';
   readonly decisionId?: string | undefined;
+  readonly fallbackAutonomyLevel?: 'low' | undefined;
+  readonly modelUnavailableReason?: string | undefined;
   readonly needsNetwork?: boolean | undefined;
   readonly needsPrivilege?: boolean | undefined;
   readonly catastrophic?: YesNoReading | undefined;
@@ -96,12 +99,33 @@ export interface ReadGateActionOptions {
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 }
 
+function hasValidProbability(r?: YesNoReading): boolean {
+  return typeof r?.probability === 'number' && Number.isFinite(r.probability) && r.probability >= 0 && r.probability <= 1;
+}
+
 function isConfidentYes(r?: YesNoReading): boolean {
-  return r?.outcome === 'act' && r.verdict === 'yes';
+  return r?.outcome === 'act' && r.verdict === 'yes' && hasValidProbability(r);
 }
 
 function isConfidentNo(r?: YesNoReading): boolean {
-  return r?.outcome === 'act' && r.verdict === 'no';
+  return r?.outcome === 'act' && r.verdict === 'no' && hasValidProbability(r);
+}
+
+export function describeModelUnavailableReason(
+  err: unknown,
+  options?: { readonly timedOut?: boolean | undefined; readonly secretValues?: readonly string[] | undefined },
+): string {
+  if (options?.timedOut) return 'endpoint-timeout';
+  if (err instanceof JudgmentError) {
+    if (err.reason) return err.reason;
+    if (err.status !== undefined) return `${err.kind}:http-${err.status}`;
+    return err.kind;
+  }
+  if (err instanceof Error) {
+    const cleaned = redactLocalText(err.message, options?.secretValues ?? []).trim().slice(0, 160);
+    return cleaned || err.name || 'decision-model-error';
+  }
+  return 'decision-model-error';
 }
 
 const MUTATING_FETCH_BODY_KEYS = [
@@ -238,7 +262,16 @@ function hasNonEmptySensitiveValue(val: unknown): boolean {
   return true;
 }
 
-function equalsAllowingCanonicalJsonString(orig: unknown, red: unknown, depth = 0): boolean {
+const MAX_SENSITIVE_KEY_SCAN_NODES = 10_000;
+
+function equalsAllowingCanonicalJsonString(
+  orig: unknown,
+  red: unknown,
+  depth = 0,
+  budget: { nodes: number } = { nodes: 0 },
+): boolean {
+  budget.nodes += 1;
+  if (budget.nodes > MAX_SENSITIVE_KEY_SCAN_NODES) return false;
   if (orig === red) return true;
   if (depth > 12) return false;
   if (typeof orig === 'string' && typeof red === 'string') {
@@ -255,33 +288,66 @@ function equalsAllowingCanonicalJsonString(orig: unknown, red: unknown, depth = 
   if (orig === null || red === null || typeof orig !== 'object' || typeof red !== 'object') {
     return false;
   }
+  if (nodeTypes.isProxy(orig) || nodeTypes.isProxy(red)) return false;
   if (Array.isArray(orig) || Array.isArray(red)) {
     if (!Array.isArray(orig) || !Array.isArray(red) || orig.length !== red.length) return false;
+    if (orig.length > MAX_SENSITIVE_KEY_SCAN_NODES - budget.nodes) return false;
     for (let i = 0; i < orig.length; i += 1) {
-      if (!equalsAllowingCanonicalJsonString(orig[i], red[i], depth + 1)) return false;
+      const origDesc = Object.getOwnPropertyDescriptor(orig, i);
+      const redDesc = Object.getOwnPropertyDescriptor(red, i);
+      if (origDesc && (!('value' in origDesc) || origDesc.get !== undefined || origDesc.set !== undefined)) return false;
+      if (redDesc && (!('value' in redDesc) || redDesc.get !== undefined || redDesc.set !== undefined)) return false;
+      const origVal = origDesc ? origDesc.value : undefined;
+      const redVal = redDesc ? redDesc.value : undefined;
+      if (!equalsAllowingCanonicalJsonString(origVal, redVal, depth + 1, budget)) return false;
     }
     return true;
   }
   const origRec = orig as Record<string, unknown>;
   const redRec = red as Record<string, unknown>;
-  const origKeys = Object.keys(origRec).filter((k) => origRec[k] !== undefined);
-  const redKeys = Object.keys(redRec).filter((k) => redRec[k] !== undefined);
+  const allOrigKeys = Object.keys(origRec);
+  const allRedKeys = Object.keys(redRec);
+  if (allOrigKeys.length > MAX_SENSITIVE_KEY_SCAN_NODES - budget.nodes || allRedKeys.length > MAX_SENSITIVE_KEY_SCAN_NODES - budget.nodes) {
+    return false;
+  }
+  const origKeys: string[] = [];
+  for (const k of allOrigKeys) {
+    const desc = Object.getOwnPropertyDescriptor(origRec, k);
+    if (!desc || !('value' in desc) || desc.get !== undefined || desc.set !== undefined) return false;
+    if (desc.value !== undefined) origKeys.push(k);
+  }
+  const redKeys: string[] = [];
+  for (const k of allRedKeys) {
+    const desc = Object.getOwnPropertyDescriptor(redRec, k);
+    if (!desc || !('value' in desc) || desc.get !== undefined || desc.set !== undefined) return false;
+    if (desc.value !== undefined) redKeys.push(k);
+  }
   if (origKeys.length !== redKeys.length) return false;
   for (const k of origKeys) {
     if (!Object.prototype.hasOwnProperty.call(redRec, k)) return false;
-    if (!equalsAllowingCanonicalJsonString(origRec[k], redRec[k], depth + 1)) return false;
+    const origDesc = Object.getOwnPropertyDescriptor(origRec, k);
+    const redDesc = Object.getOwnPropertyDescriptor(redRec, k);
+    if (!origDesc || !redDesc) return false;
+    if (!equalsAllowingCanonicalJsonString(origDesc.value, redDesc.value, depth + 1, budget)) return false;
   }
   return true;
 }
 
-function hasExplicitSensitiveKeys(value: unknown, depth: number, seen: WeakSet<object>): boolean {
+function hasExplicitSensitiveKeys(
+  value: unknown,
+  depth: number,
+  seen: WeakSet<object>,
+  budget: { nodes: number } = { nodes: 0 },
+): boolean {
+  budget.nodes += 1;
+  if (budget.nodes > MAX_SENSITIVE_KEY_SCAN_NODES) return true;
   if (depth > 12) return true;
   if (typeof value === 'string') {
     const trimmed = value.trim();
     if (depth < 4 && value.length <= 65_536 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
       try {
         const parsed: unknown = JSON.parse(trimmed);
-        return hasExplicitSensitiveKeys(parsed, depth + 1, seen);
+        return hasExplicitSensitiveKeys(parsed, depth + 1, seen, budget);
       } catch {
         return false;
       }
@@ -294,19 +360,29 @@ function hasExplicitSensitiveKeys(value: unknown, depth: number, seen: WeakSet<o
   seen.add(value);
   try {
     if (Array.isArray(value)) {
+      const remaining = MAX_SENSITIVE_KEY_SCAN_NODES - budget.nodes;
+      if (value.length > remaining) return true;
       for (let i = 0; i < value.length; i += 1) {
         const desc = Object.getOwnPropertyDescriptor(value, i);
-        if (desc && (desc.get !== undefined || desc.set !== undefined)) return true;
-        if (hasExplicitSensitiveKeys(desc ? desc.value : value[i], depth + 1, seen)) return true;
+        if (!desc) {
+          // Sparse hole: skip prototype lookup so inherited getters/values are never read.
+          budget.nodes += 1;
+          if (budget.nodes > MAX_SENSITIVE_KEY_SCAN_NODES) return true;
+          continue;
+        }
+        if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) return true;
+        if (hasExplicitSensitiveKeys(desc.value, depth + 1, seen, budget)) return true;
       }
       return false;
     }
     const keys = Object.keys(value);
+    const remaining = MAX_SENSITIVE_KEY_SCAN_NODES - budget.nodes;
+    if (keys.length > remaining) return true;
     let hasSensitiveSiblingKey = false;
     let hasNonEmptySiblingVal = false;
     for (const k of keys) {
       const desc = Object.getOwnPropertyDescriptor(value, k);
-      if (!desc || desc.get !== undefined || desc.set !== undefined) return true;
+      if (!desc || !('value' in desc) || desc.get !== undefined || desc.set !== undefined) return true;
       const v = desc.value;
       const norm = normalizeKeyToken(k);
       if (SENSITIVE_STRUCTURED_KEY_TOKENS.has(norm) && hasNonEmptySensitiveValue(v)) {
@@ -323,7 +399,7 @@ function hasExplicitSensitiveKeys(value: unknown, depth: number, seen: WeakSet<o
     for (const k of keys) {
       const desc = Object.getOwnPropertyDescriptor(value, k);
       if (!desc) continue;
-      if (hasExplicitSensitiveKeys(desc.value, depth + 1, seen)) return true;
+      if (hasExplicitSensitiveKeys(desc.value, depth + 1, seen, budget)) return true;
     }
     return false;
   } finally {
@@ -406,15 +482,14 @@ export async function readGateAction(
 
   const isExec = req.riskClass === 'exec' || Boolean(safeCommand) || safeRawCommands.length > 0;
   const useLinkHost = !isExec && isReadOnlyLinkFetch(req);
-  const port = selectPortForStakes(
-    portOrTiers,
-    !isExec && (useLinkHost || req.riskClass === 'read') ? 'low' : 'high',
-  );
-
   const rawTimeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) ? options.timeoutMs : 30_000;
   const timeoutMs = Math.max(1_000, Math.min(120_000, rawTimeout));
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`Gate reading timed out after ${timeoutMs}ms`)), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`Gate reading timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
   (timer as unknown as { unref?: () => void }).unref?.();
   const onParentAbort = (): void => controller.abort(req.signal?.reason);
   if (req.signal) {
@@ -441,6 +516,20 @@ export async function readGateAction(
   const callOpts = { site: 'policy.gate-reading', signal: controller.signal };
 
   try {
+    const port = selectPortForStakes(
+      portOrTiers,
+      !isExec && (useLinkHost || req.riskClass === 'read') ? 'low' : 'high',
+    );
+    if (!port || typeof port.ask !== 'function') {
+      return {
+        verdict: 'ask',
+        reason: 'Decision model port unavailable; falling back to low autonomy (owner confirmation).',
+        battery: useLinkHost ? linkHostBattery.name : sideEffectBattery.name,
+        stakes: 'high',
+        fallbackAutonomyLevel: 'low',
+        modelUnavailableReason: 'unconfigured',
+      };
+    }
     // 1. Link/host battery strictly for read-only web fetches or explicit `battery: 'link-host'` requests
     if (useLinkHost) {
       const firstUrlsEntry = Array.isArray(req.rawInput?.['urls']) ? req.rawInput['urls'][0] : undefined;
@@ -455,6 +544,17 @@ export async function readGateAction(
         context: safeSummary,
       }, callOpts);
       const safeHost = linkRun.readings.safe_host;
+      if (!hasValidProbability(safeHost)) {
+        return {
+          verdict: 'ask',
+          reason: `Decision model (${linkHostBattery.name}) returned malformed reading; falling back to low autonomy (owner confirmation).`,
+          battery: linkHostBattery.name,
+          stakes: 'high',
+          decisionId: linkRun.result.decisionId,
+          fallbackAutonomyLevel: 'low',
+          modelUnavailableReason: 'malformed-response',
+        };
+      }
       if (isConfidentYes(safeHost)) {
         linkRun.recordAction('allow');
         return {
@@ -530,6 +630,32 @@ export async function readGateAction(
       weakensSecurity = toolRun.readings.riskFamily.weakensSecurity;
       decisionId = toolRun.result.decisionId;
       recordVerdict = toolRun.recordAction;
+    }
+
+    const coreReadings = [
+      mutates,
+      outward,
+      secrets,
+      catastrophic,
+      cardDetails,
+      irreversible,
+      beyondProject,
+      weakensSecurity,
+      ...(obfuscated ? [obfuscated] : []),
+      ...(workspaceDev ? [workspaceDev] : []),
+      ...(needsNetReading ? [needsNetReading] : []),
+      ...(needsPrivReading ? [needsPrivReading] : []),
+    ];
+    if (coreReadings.some((r) => !hasValidProbability(r))) {
+      return {
+        verdict: 'ask',
+        reason: 'Decision model gate reading returned malformed probability; falling back to low autonomy (owner confirmation).',
+        battery: isExec ? fusedExecGateBattery.name : fusedToolGateBattery.name,
+        stakes: 'high',
+        decisionId,
+        fallbackAutonomyLevel: 'low',
+        modelUnavailableReason: 'malformed-response',
+      };
     }
 
     const needsNetwork = needsNetReading ? isConfidentYes(needsNetReading) : undefined;
@@ -670,12 +796,15 @@ export async function readGateAction(
       battery: isExec ? fusedExecGateBattery.name : fusedToolGateBattery.name,
       stakes,
     };
-  } catch {
+  } catch (err) {
+    const modelUnavailableReason = describeModelUnavailableReason(err, { timedOut, secretValues });
     return {
       verdict: 'ask',
-      reason: 'Decision model gate reading unavailable; failing safe to owner confirmation.',
-      battery: sideEffectBattery.name,
+      reason: `Decision model gate reading unavailable (${modelUnavailableReason}); falling back to low autonomy (owner confirmation).`,
+      battery: useLinkHost ? linkHostBattery.name : sideEffectBattery.name,
       stakes: 'high',
+      fallbackAutonomyLevel: 'low',
+      modelUnavailableReason,
     };
   } finally {
     clearTimeout(timer);

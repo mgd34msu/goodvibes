@@ -598,8 +598,10 @@ export class CompanionTokenManager {
   }
 
   mint(input: { readonly surface: string; readonly peerId?: string | undefined }): { readonly record: CompanionTokenRecord; readonly token: string } {
-    const surface = redactLocalText(input.surface.trim(), this.getExtraSecrets?.()) || 'companion';
-    const peerId = input.peerId?.trim() || randomBytes(12).toString('hex');
+    const extraSecrets = this.getExtraSecrets?.();
+    const surface = redactLocalText(input.surface.trim(), extraSecrets) || 'companion';
+    const rawPeerId = input.peerId?.trim();
+    const peerId = (rawPeerId ? redactLocalText(rawPeerId, extraSecrets) : '') || randomBytes(12).toString('hex');
     const id = `cmp_${randomUUID().slice(0, 10)}`;
     const token = `gv_${randomBytes(24).toString('base64url')}`;
     const now = this.nowFn();
@@ -633,14 +635,19 @@ export class CompanionTokenManager {
   }
 
   rotate(id: string): { readonly record: CompanionTokenRecord; readonly token: string } {
-    const existing = this.db.query<{ peer_id: string; surface: string; revoked_at: number | null }, [string]>(
-      'SELECT peer_id, surface, revoked_at FROM mod_companion_tokens WHERE id = ?',
-    ).get(id);
-    if (!existing || existing.revoked_at !== null) {
-      throw new Error(`Active companion token not found: ${id}`);
-    }
     return this.db.transaction(() => {
-      this.db.query('UPDATE mod_companion_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(this.nowFn(), id);
+      const existing = this.db.query<{ peer_id: string; surface: string; revoked_at: number | null }, [string]>(
+        'SELECT peer_id, surface, revoked_at FROM mod_companion_tokens WHERE id = ?',
+      ).get(id);
+      if (!existing || existing.revoked_at !== null) {
+        throw new Error(`Active companion token not found: ${id}`);
+      }
+      const updated = this.db.query(
+        'UPDATE mod_companion_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
+      ).run(this.nowFn(), id);
+      if (updated.changes !== 1) {
+        throw new Error(`Active companion token not found: ${id}`);
+      }
       return this.mint({ surface: existing.surface, peerId: existing.peer_id });
     })();
   }

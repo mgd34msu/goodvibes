@@ -175,6 +175,74 @@ if (refused > 0) {
 // Per-file isolated worker pool with temp HOME + network-block preload
 const preloadPath = resolve('scripts/test-network-guard.ts');
 const workers = Math.max(1, Math.min(files.length, Math.max(1, availableParallelism() - 1)));
+const DEFAULT_FILE_TIMEOUT_MS = 90_000;
+const parsedTimeoutEnv = process.env['GOODVIBES_TEST_FILE_TIMEOUT_MS']
+  ? Number.parseInt(process.env['GOODVIBES_TEST_FILE_TIMEOUT_MS'], 10)
+  : Number.NaN;
+const fileTimeoutMs = Number.isFinite(parsedTimeoutEnv) && parsedTimeoutEnv > 0
+  ? parsedTimeoutEnv
+  : DEFAULT_FILE_TIMEOUT_MS;
+
+const POST_EXIT_STREAM_IDLE_MS = 1_000;
+const POST_EXIT_STREAM_MAX_MS = 5_000;
+
+const drainStreamBounded = async (
+  stream: ReadableStream<Uint8Array> | null,
+  exitedPromise: Promise<number>,
+  onTimeoutRegister: (cancelFn: () => void) => void,
+): Promise<string> => {
+  if (!stream) return '';
+  const reader = stream.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let output = '';
+  let finished = false;
+  let processExited = false;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let maxTimer: ReturnType<typeof setTimeout> | null = null;
+  const cancelReader = (): void => {
+    if (finished) return;
+    void reader.cancel().catch(() => {});
+  };
+  const armPostExitIdleTimer = (): void => {
+    if (finished || !processExited) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(cancelReader, POST_EXIT_STREAM_IDLE_MS);
+    (idleTimer as unknown as { unref?: () => void }).unref?.();
+  };
+  onTimeoutRegister(cancelReader);
+  void exitedPromise.then(() => {
+    if (finished) return;
+    processExited = true;
+    armPostExitIdleTimer();
+    maxTimer = setTimeout(cancelReader, POST_EXIT_STREAM_MAX_MS);
+    (maxTimer as unknown as { unref?: () => void }).unref?.();
+  }, () => {});
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        output += decoder.decode(value, { stream: true });
+        if (processExited) armPostExitIdleTimer();
+      }
+    }
+  } catch {
+    // Stream aborted or cancelled after exit/timeout; return partial output collected so far.
+  } finally {
+    finished = true;
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    if (maxTimer) {
+      clearTimeout(maxTimer);
+      maxTimer = null;
+    }
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  output += decoder.decode();
+  return output;
+};
 
 interface FileResult {
   readonly file: string;
@@ -183,6 +251,7 @@ interface FileResult {
   readonly output: string;
   readonly ranCount: number;
   readonly skipCount: number;
+  readonly timedOut: boolean;
 }
 
 const results: FileResult[] = [];
@@ -210,24 +279,60 @@ const runWorker = async (): Promise<void> => {
           },
         },
       );
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ]);
-      const combined = `${stdout}${stderr}`;
-      const ranMatch = /Ran (\d+) tests? across/.exec(combined);
-      const skipMatch = /\b(\d+)\s+skip\b/.exec(combined);
-      const ranCount = ranMatch ? Number.parseInt(ranMatch[1]!, 10) : 0;
-      const skipCount = skipMatch ? Number.parseInt(skipMatch[1]!, 10) : 0;
-      results.push({
-        file: relative(process.cwd(), file),
-        exitCode,
-        durationMs: Date.now() - t0,
-        output: combined,
-        ranCount,
-        skipCount,
-      });
+      let timedOut = false;
+      let exited = false;
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      const streamCancels: Array<() => void> = [];
+      const registerStreamCancel = (cancelFn: () => void): void => {
+        streamCancels.push(cancelFn);
+        if (timedOut) cancelFn();
+      };
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        if (!exited) {
+          try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+          killTimer = setTimeout(() => {
+            if (exited) return;
+            try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+          }, 3_000);
+          (killTimer as unknown as { unref?: () => void }).unref?.();
+        } else {
+          for (const cancelFn of streamCancels) cancelFn();
+        }
+      }, fileTimeoutMs);
+      (timeoutTimer as unknown as { unref?: () => void }).unref?.();
+      const markExited = (): void => {
+        exited = true;
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+      };
+      void proc.exited.then(markExited, markExited);
+      try {
+        const [stdout, stderr, exitCode] = await Promise.all([
+          drainStreamBounded(proc.stdout, proc.exited, registerStreamCancel),
+          drainStreamBounded(proc.stderr, proc.exited, registerStreamCancel),
+          proc.exited,
+        ]);
+        const combined = `${stdout}${stderr}`;
+        const ranMatch = /Ran (\d+) tests? across/.exec(combined);
+        const skipMatch = /\b(\d+)\s+skip\b/.exec(combined);
+        const ranCount = ranMatch ? Number.parseInt(ranMatch[1]!, 10) : 0;
+        const skipCount = skipMatch ? Number.parseInt(skipMatch[1]!, 10) : 0;
+        results.push({
+          file: relative(process.cwd(), file),
+          exitCode: timedOut ? 124 : exitCode,
+          durationMs: Date.now() - t0,
+          output: combined,
+          ranCount,
+          skipCount,
+          timedOut,
+        });
+      } finally {
+        clearTimeout(timeoutTimer);
+        if (killTimer) clearTimeout(killTimer);
+      }
     } finally {
       rmSync(sandboxHome, { recursive: true, force: true });
     }
@@ -243,16 +348,20 @@ for (const r of results) {
   totalRan += r.ranCount;
   const zeroTestsViolation = !hasNameFilter && r.ranCount === 0;
   const skipViolation = r.skipCount > 0;
-  if (r.exitCode === 0 && !zeroTestsViolation && !skipViolation) {
+  if (!r.timedOut && r.exitCode === 0 && !zeroTestsViolation && !skipViolation) {
     passed += 1;
   } else {
     failed += 1;
-    const reason = zeroTestsViolation
-      ? 'ran 0 tests'
-      : skipViolation
-        ? `skipped ${r.skipCount} test(s)`
-        : `exit ${r.exitCode}`;
-    console.error(`\n--- FAIL ${r.file} (${reason}, ${r.durationMs}ms) ---\n${r.output}`);
+    if (r.timedOut) {
+      console.error(`\n--- TIMEOUT ${r.file} (>${fileTimeoutMs}ms) ---\n${r.output}`);
+    } else {
+      const reason = zeroTestsViolation
+        ? 'ran 0 tests'
+        : skipViolation
+          ? `skipped ${r.skipCount} test(s)`
+          : `exit ${r.exitCode}`;
+      console.error(`\n--- FAIL ${r.file} (${reason}, ${r.durationMs}ms) ---\n${r.output}`);
+    }
   }
 }
 

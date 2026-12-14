@@ -171,8 +171,9 @@ describe('mod-power R11 [P1-1] mid-start() throw rollback & setup() dispose', ()
     await expect(mod.setup(fakeCtx)).rejects.toThrow('bus failed');
 
     // Non-vacuous proof that resources were actually acquired before the throw:
+    // (subscribeConfig runs synchronously BEFORE OS inhibition per MJ-PW-1, so inhibitCalls is 0)
     expect(subscribedKeys).toEqual(['power.keepAwake']);
-    expect(inhibitCalls).toBe(1);
+    expect(inhibitCalls).toBe(0);
     expect(watcherSpawned).toBe(1);
     expect(timerHarness.getSetCount()).toBeGreaterThanOrEqual(1);
     expect(listenersDuringStart).not.toBeNull();
@@ -187,14 +188,14 @@ describe('mod-power R11 [P1-1] mid-start() throw rollback & setup() dispose', ()
     expect(watcherHarness.getKillSignals().length).toBeGreaterThanOrEqual(1);
     expect(timerHarness.getClearCount()).toBeGreaterThanOrEqual(1);
     expect(timerHarness.activeIds.size).toBe(0);
-    expect(releaseCalls).toBe(1);
+    expect(releaseCalls).toBe(0);
     expect(snapshotProcessExitCounts()).toEqual(baselineListeners);
     expect(readyCalls).toEqual([]);
     expect(registeredMethods).toEqual([]);
 
     // Subsequent mod.dispose() succeeds cleanly without error or double-release:
     await expect(Promise.resolve(mod.dispose?.())).resolves.toBeUndefined();
-    expect(releaseCalls).toBe(1);
+    expect(releaseCalls).toBe(0);
   });
 
   test('PowerManager.start() rolls back work + keepAwake handles, work-cap timer, and started flag on throw and supports clean retry', async () => {
@@ -253,13 +254,14 @@ describe('mod-power R11 [P1-1] mid-start() throw rollback & setup() dispose', ()
       },
     });
 
-    // Seed an active work hold prior to start() so BOTH workHandle (+ workCapTimer) and keepAwakeHandle are acquired
+    // Seed an active work hold prior to start() so workHandle (+ workCapTimer) is acquired
+    // before subscribeConfig throws (keepAwake inhibition is deferred until after subscribeConfig per MJ-PW-1)
     mgr.holdWork('turn-1', 'active agent turn');
 
     await expect(mgr.start()).rejects.toThrow('bus failed');
 
-    expect(inhibitCalls).toBe(2);
-    expect(releaseCalls).toBe(2);
+    expect(inhibitCalls).toBe(1);
+    expect(releaseCalls).toBe(1);
     expect(watcherStarts).toBe(1);
     expect(watcherStops).toBe(1);
     expect(exitHookInstalls).toBe(1);
@@ -288,7 +290,7 @@ describe('mod-power R11 [P1-1] mid-start() throw rollback & setup() dispose', ()
     expect(statusAfterRetry.sleepEdge.watching).toBe(true);
 
     await mgr.dispose();
-    expect(releaseCalls).toBe(4);
+    expect(releaseCalls).toBe(3);
     expect(watcherStops).toBe(2);
     expect(exitHookUninstalls).toBe(2);
     expect(timerHarness.activeIds.size).toBe(0);

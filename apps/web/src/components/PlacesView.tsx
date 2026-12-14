@@ -10,6 +10,30 @@ import { PhoneNodeView } from './PhoneNodeView.tsx';
 
 export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
 
+interface PowerStatusView {
+  readonly active: boolean;
+  readonly backend: string;
+  readonly reason?: string | undefined;
+  readonly powerSource?: 'ac' | 'battery' | 'ups' | 'unknown' | undefined;
+  readonly blockedByBattery?: boolean | undefined;
+  readonly leases?: ReadonlyArray<{
+    readonly id: string;
+    readonly reason: string;
+    readonly source: string;
+    readonly expiresAt: number;
+  }> | undefined;
+  readonly work?: {
+    readonly held: boolean;
+    readonly reasons?: readonly string[] | undefined;
+  } | undefined;
+  readonly keepAwake?: {
+    readonly enabled: boolean;
+    readonly held: boolean;
+    readonly state: 'off' | 'held' | 'held-partial' | 'paused' | 'refused';
+    readonly note: string | null;
+  } | undefined;
+}
+
 export function PlacesView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
@@ -49,7 +73,8 @@ export function PlacesView(props: {
   const [pairedDevices, setPairedDevices] = useState<Array<{ id: string; name: string; principalId: string; scopes: readonly string[]; revokedAt?: number }>>([]);
   const [pushDeviceId, setPushDeviceId] = useState('');
   const [pushEndpoint, setPushEndpoint] = useState('');
-  const [powerStatus, setPowerStatus] = useState<{ active: boolean; backend: string; reason?: string } | null>(null);
+  const [powerStatus, setPowerStatus] = useState<PowerStatusView | null>(null);
+  const [powerBusy, setPowerBusy] = useState(false);
   const loadGenRef = useRef(0);
 
   const pairingAssessment = useMemo(() => assessPairingOrigin(pairingBaseOrigin), [pairingBaseOrigin]);
@@ -77,9 +102,16 @@ export function PlacesView(props: {
         if (reqGen !== loadGenRef.current) return;
         setChannels(res.profiles ?? []);
       } else if (targetTab === 'power') {
-        const res = await client.call<{ active: boolean; backend: string; reason?: string }>('power.status', {});
-        if (reqGen !== loadGenRef.current) return;
-        setPowerStatus(res);
+        setPowerBusy(true);
+        try {
+          const res = await client.call<PowerStatusView>('power.status', {});
+          if (reqGen !== loadGenRef.current) return;
+          setPowerStatus(res);
+        } finally {
+          if (reqGen === loadGenRef.current) {
+            setPowerBusy(false);
+          }
+        }
       } else if (targetTab === 'remote' || targetTab === 'phone') {
         setRemoteReady(false);
         const res = await client.call<{ devices: typeof pairedDevices }>('remote.listDevices', {});
@@ -109,6 +141,7 @@ export function PlacesView(props: {
     if (state.connection === 'connected') void loadTab();
     return () => {
       loadGenRef.current += 1;
+      setPowerBusy(false);
     };
   }, [tab, state.connection, client]);
 
@@ -394,7 +427,7 @@ export function PlacesView(props: {
             </div>
           )}
 
-          {tab === 'remote' && (
+          {tab === 'remote' && remoteReady && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Remote Device Pairing</strong>
@@ -574,31 +607,66 @@ export function PlacesView(props: {
             <InfraView client={client} state={state} onNotify={onNotify} />
           )}
 
-          {tab === 'power' && (
-            <div className="gv-card" style={{ maxWidth: 520 }}>
-              <strong>OS Keep-Awake Sleep Inhibitor</strong>
-              <div className="gv-row-between">
-                <span>Status: <strong>{powerStatus?.active ? 'Awake Lock Active' : 'Inactive'}</strong> ({powerStatus?.backend ?? 'none'})</span>
-                <button
-                  type="button"
-                  className={`gv-btn ${powerStatus?.active ? 'gv-btn-danger' : 'gv-btn-accent'}`}
-                  onClick={async () => {
-                    if (!client) return;
-                    try {
-                      const res = powerStatus?.active
-                        ? await client.call<{ released: number; status: { active: boolean; backend: string; reason?: string } }>('power.keepAwake.release', { all: true })
-                        : await client.call<{ status: { active: boolean; backend: string; reason?: string } }>('power.keepAwake.acquire', { reason: 'GoodVibes WebUI keep-awake', source: 'webui' });
-                      setPowerStatus(res.status);
-                    } catch (err) {
-                      onNotify(errMsg(err), 'error');
-                    }
-                  }}
-                >
-                  {powerStatus?.active ? 'Release Lock' : 'Keep Machine Awake'}
-                </button>
+          {tab === 'power' && (() => {
+            const activeLeases = powerStatus?.leases ?? [];
+            const hasActiveLeases = activeLeases.length > 0;
+            const keepAwakeState = powerStatus?.keepAwake?.state ?? (powerStatus?.active ? 'held' : 'off');
+            const keepAwakeNote = powerStatus?.keepAwake?.note ?? null;
+            const workHeld = powerStatus?.work?.held === true;
+            const powerSource = powerStatus?.powerSource ?? 'unknown';
+            const disconnected = !client || state.connection !== 'connected';
+            return (
+              <div className="gv-card" style={{ maxWidth: 560 }}>
+                <strong>OS Keep-Awake Sleep Inhibitor</strong>
+                <div className="gv-row-between">
+                  <span>
+                    Status: <strong>{powerStatus?.active ? 'Awake Lock Active' : 'Inactive'}</strong> ({powerStatus?.backend ?? 'none'})
+                  </span>
+                  <button
+                    type="button"
+                    className={`gv-btn ${hasActiveLeases ? 'gv-btn-danger' : 'gv-btn-accent'}`}
+                    disabled={powerBusy || disconnected}
+                    onClick={async () => {
+                      if (!client || powerBusy || state.connection !== 'connected') return;
+                      const opGen = ++loadGenRef.current;
+                      setPowerBusy(true);
+                      try {
+                        const res = hasActiveLeases
+                          ? await client.call<{ released: number; status: PowerStatusView }>('power.keepAwake.release', { all: true })
+                          : await client.call<{ status: PowerStatusView }>('power.keepAwake.acquire', { reason: 'GoodVibes WebUI keep-awake', source: 'webui' });
+                        if (opGen !== loadGenRef.current) return;
+                        setPowerStatus(res.status);
+                      } catch (err) {
+                        if (opGen !== loadGenRef.current) return;
+                        onNotify(errMsg(err), 'error');
+                      } finally {
+                        if (opGen === loadGenRef.current) {
+                          setPowerBusy(false);
+                        }
+                      }
+                    }}
+                  >
+                    {hasActiveLeases ? `Release Lease (${activeLeases.length})` : 'Keep Machine Awake'}
+                  </button>
+                </div>
+                <div className="gv-row-wrap" style={{ fontSize: 12, gap: 8 }}>
+                  <span className="gv-pill">keep-awake: {keepAwakeState}</span>
+                  <span className="gv-pill">leases: {activeLeases.length}</span>
+                  <span className="gv-pill">work lock: {workHeld ? 'held' : 'idle'}</span>
+                  <span className="gv-pill">power: {powerSource}</span>
+                  {powerStatus?.blockedByBattery && (
+                    <span className="gv-pill">paused on battery</span>
+                  )}
+                </div>
+                {keepAwakeNote && (
+                  <div className="gv-banner-warn" style={{ fontSize: 12 }}>
+                    <ShieldAlert size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                    {keepAwakeNote}
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
         </>
       )}
     </div>

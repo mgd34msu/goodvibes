@@ -43,7 +43,7 @@ import {
   type ScreenFrame,
   type TerminalEvent,
 } from './compositor.ts';
-import { sanitizeImageAlt, type InlineImagePayload } from './inline-images.ts';
+import { sanitizeImageAlt } from './inline-images.ts';
 import { KeybindingsManager } from './keybindings.ts';
 import {
   buildBookmarksModal,
@@ -205,7 +205,7 @@ export interface FullScreenTuiDeps {
       readonly exitTui: () => void;
     },
   ) => Promise<void>;
-  readonly onInitialPrompt?: (() => Promise<void>) | undefined;
+  readonly initialPrompt?: string | undefined;
   readonly onSessionChanged?: ((id: string) => void) | undefined;
   readonly onModeOverrideChanged?: ((mode: PermissionMode | undefined) => void) | undefined;
   readonly onAutonomyLevelChanged?: ((level: AutonomyLevel | undefined) => void) | undefined;
@@ -410,6 +410,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const transcriptLines: string[] = [];
   let thinkingPartialLine = '';
   let turnHadAnyStreamedDelta = false;
+  let turnActive = false;
+  let pendingTurnUsage: { readonly inputTokens: number; readonly outputTokens: number; readonly costUsd?: number | undefined } | null = null;
   let activeStreamSegmentId: number | null = null;
   let streamSegmentSeq = 0;
   let streamedRawMarkdown = '';
@@ -2146,6 +2148,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       kbSelCursor = null;
       thinkingPartialLine = '';
       turnHadAnyStreamedDelta = false;
+      turnActive = false;
+      pendingTurnUsage = null;
       activeStreamSegmentId = null;
       streamedRawMarkdown = '';
       activeTools.clear();
@@ -2199,6 +2203,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       workTreeEvents.length = 0;
       thinkingPartialLine = '';
       turnHadAnyStreamedDelta = false;
+      turnActive = false;
+      pendingTurnUsage = null;
       activeStreamSegmentId = null;
       streamedRawMarkdown = '';
       mdStream.reset();
@@ -2512,10 +2518,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderNow();
   };
 
-  const submitComposer = (): void => {
-    const expanded = composer.getExpandedText();
-    const trimmed = expanded.trim();
-    composer.clear();
+  const submitPromptText = (rawText: string): void => {
+    const trimmed = rawText.trim();
     if (!trimmed) {
       renderNow();
       return;
@@ -2538,7 +2542,18 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       pushWorkTreeEvent({ kind: 'turn', id: `turn:${++workTreeEventSeq}`, label: stripAllAnsi(trimmed).slice(0, 80) });
     }
     renderNow();
-    lineChain = lineChain.then(() => deps.executeLine(trimmed, ioHooks));
+    lineChain = lineChain
+      .then(() => deps.executeLine(trimmed, ioHooks))
+      .catch((err) => {
+        appendTextToTranscript(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
+        renderNow();
+      });
+  };
+
+  const submitComposer = (): void => {
+    const expanded = composer.getExpandedText();
+    composer.clear();
+    submitPromptText(expanded);
   };
 
   const resolvingApprovalIds = new Set<string>();
@@ -3162,14 +3177,27 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       appendStyledLines(thinkingPartialLine, (line) => ansiWrap(theme.muted, line));
       thinkingPartialLine = '';
     };
+    const formatTurnUsageLine = (u: { readonly inputTokens: number; readonly outputTokens: number; readonly costUsd?: number | undefined }): string =>
+      ansiWrap(theme.muted, `[usage: ${u.inputTokens} in / ${u.outputTokens} out${u.costUsd !== undefined ? ` · $${u.costUsd.toFixed(4)}` : ''}]`);
+    const flushPendingTurnUsage = (): void => {
+      if (!pendingTurnUsage) return;
+      const u = pendingTurnUsage;
+      pendingTurnUsage = null;
+      if (!deps.quiet) {
+        appendTextToTranscript(formatTurnUsageLine(u));
+      }
+    };
     if (env.event.type === 'turn.started') {
       clearLaneTools('spine');
       turnHadAnyStreamedDelta = false;
+      turnActive = true;
+      pendingTurnUsage = null;
       activeStreamSegmentId = null;
       streamedRawMarkdown = '';
       thinkingPartialLine = '';
       mdStream.reset();
     } else if (env.event.type === 'turn.thinking_delta') {
+      turnActive = true;
       if (deps.verbose) {
         thinkingPartialLine += env.event.delta.replace(/\r\n?/g, '\n');
         const nl = thinkingPartialLine.lastIndexOf('\n');
@@ -3179,6 +3207,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
       }
     } else if (env.event.type === 'turn.delta') {
+      turnActive = true;
       flushThinkingLine();
       turnHadAnyStreamedDelta = true;
       if (activeStreamSegmentId === null) {
@@ -3196,6 +3225,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         appendTextToTranscript(rendered, false, activeStreamSegmentId);
       }
     } else if (env.event.type === 'turn.tool_call') {
+      turnActive = true;
       flushThinkingLine();
       const flushed = mdStream.flush();
       if (flushed) appendTextToTranscript(flushed, false, activeStreamSegmentId ?? undefined);
@@ -3274,9 +3304,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     } else if (env.event.type === 'turn.usage') {
       if (!deps.quiet) {
         const u = env.event.usage;
-        appendTextToTranscript(
-          ansiWrap(theme.muted, `[usage: ${u.inputTokens} in / ${u.outputTokens} out${u.costUsd !== undefined ? ` · $${u.costUsd.toFixed(4)}` : ''}]`),
-        );
+        if (turnActive) {
+          pendingTurnUsage = u;
+        } else {
+          appendTextToTranscript(formatTurnUsageLine(u));
+        }
       }
     } else if (env.event.type === 'turn.completed') {
       flushThinkingLine();
@@ -3296,11 +3328,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           label: env.event.content.replace(/\s+/g, ' ').slice(0, 72),
         });
       }
-      appendTextToTranscript('');
+      turnActive = false;
       turnHadAnyStreamedDelta = false;
       activeStreamSegmentId = null;
       streamedRawMarkdown = '';
       mdStream.reset();
+      flushPendingTurnUsage();
+      appendTextToTranscript('');
     } else if (env.event.type === 'turn.cancelled') {
       flushThinkingLine();
       clearLaneTools('spine');
@@ -3308,10 +3342,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         mdStream.flush();
         commitStreamedSegment(activeStreamSegmentId, streamedRawMarkdown);
       }
+      turnActive = false;
       turnHadAnyStreamedDelta = false;
       activeStreamSegmentId = null;
       streamedRawMarkdown = '';
       mdStream.reset();
+      flushPendingTurnUsage();
       appendTextToTranscript(ansiWrap(theme.warning, '[Turn cancelled]'));
     } else if (env.event.type === 'turn.failed') {
       flushThinkingLine();
@@ -3320,10 +3356,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         mdStream.flush();
         commitStreamedSegment(activeStreamSegmentId, streamedRawMarkdown);
       }
+      turnActive = false;
       turnHadAnyStreamedDelta = false;
       activeStreamSegmentId = null;
       streamedRawMarkdown = '';
       mdStream.reset();
+      flushPendingTurnUsage();
       appendTextToTranscript(`Error: ${stripAllAnsi(env.event.error)}`, true);
     }
     syncSpinner();
@@ -3475,11 +3513,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       exit: () => finishLoop?.(),
     });
 
-    if (deps.onInitialPrompt) {
-      void deps.onInitialPrompt().catch((err) => {
-        appendTextToTranscript(`Error: ${err instanceof Error ? err.message : String(err)}`, true);
-        renderNow();
-      });
+    if (deps.initialPrompt?.trim()) {
+      submitPromptText(deps.initialPrompt);
     }
   }).finally(async () => {
     closed = true;

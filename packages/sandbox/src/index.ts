@@ -35,7 +35,6 @@ export {
   DEFAULT_LOCAL_OPENAI_RUNTIMES,
   discoverLocalOpenAiRuntimes,
   discoverOpenAiModels,
-  LOCAL_OPENAI_RUNTIMES,
   type CustomLocalEndpointInput,
   type DiscoveredLocalRuntime,
   type DiscoverOpenAiModelsOptions,
@@ -323,25 +322,42 @@ export function listV4GoodVibesWorktreeRoots(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const home = homeDir ?? env['HOME'] ?? homedir();
-  const v3Homes = new Set<string>();
-  if (home) {
-    const v3 = resolve(join(home, '.goodvibes'));
-    v3Homes.add(v3);
-    try { v3Homes.add(resolveRealOrParent(v3)); } catch { /* ignore */ }
-  }
+  const normalizeDir = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, '') : p);
+  const isEqualOrInside = (candidate: string, ancestor: string): boolean => {
+    const rel = relative(normalizeDir(ancestor), normalizeDir(candidate));
+    return rel === '' || !escapesRelative(rel);
+  };
+  const v3Bases = new Set<string>();
+  const v4Bases = new Set<string>();
   const roots = new Set<string>();
   if (home) {
+    const v3 = resolve(join(home, '.goodvibes'));
     const v4 = resolve(join(home, '.goodvibes', 'next'));
+    for (const variant of macPathVariants(v3)) v3Bases.add(variant);
+    try {
+      for (const variant of macPathVariants(resolveRealOrParent(v3))) v3Bases.add(variant);
+    } catch { /* ignore */ }
+    for (const variant of macPathVariants(v4)) v4Bases.add(variant);
+    try {
+      for (const variant of macPathVariants(resolveRealOrParent(v4))) v4Bases.add(variant);
+    } catch { /* ignore */ }
     roots.add(join(v4, 'worktrees'));
     try { roots.add(join(resolveRealOrParent(v4), 'worktrees')); } catch { /* ignore */ }
   }
+  const isDisallowedV3Location = (candidate: string): boolean => {
+    const variants = macPathVariants(candidate);
+    const insideV3 = variants.some((c) => [...v3Bases].some((v3b) => isEqualOrInside(c, v3b)));
+    if (!insideV3) return false;
+    const insideV4 = variants.some((c) => [...v4Bases].some((v4b) => isEqualOrInside(c, v4b)));
+    return !insideV4;
+  };
   for (const envKey of ['GOODVIBES_HOME', 'GOODVIBES_DAEMON_HOME'] as const) {
     const raw = env[envKey]?.trim();
     if (!raw) continue;
     const abs = resolve(raw);
     let real = abs;
     try { real = resolveRealOrParent(abs); } catch { /* ignore */ }
-    if (v3Homes.has(abs) || v3Homes.has(real)) continue;
+    if (isDisallowedV3Location(abs) || isDisallowedV3Location(real)) continue;
     roots.add(join(abs, 'worktrees'));
     roots.add(join(real, 'worktrees'));
   }

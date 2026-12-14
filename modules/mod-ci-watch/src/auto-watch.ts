@@ -19,6 +19,20 @@ export interface ResolvedGitPushTarget {
 
 const PUSH_FLAG_NO_BRANCH = new Set(['--delete', '-d', '--tags', '--dry-run', '-n']);
 const PUSH_FLAG_WITH_VALUE = new Set(['-o', '--push-option', '--receive-pack', '--repo', '--exec']);
+const GH_PR_CREATE_FLAG_WITH_VALUE = new Set([
+  '--title', '-t',
+  '--body', '-b',
+  '--base', '-B',
+  '--repo', '-R',
+  '--body-file', '-F',
+  '--assignee', '-a',
+  '--label', '-l',
+  '--milestone', '-m',
+  '--project', '-p',
+  '--reviewer', '-r',
+  '--template', '-T',
+  '--recover',
+]);
 const GIT_GLOBAL_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix']);
 const GIT_GLOBAL_ELSEWHERE = /^--(?:git-dir|work-tree)(?:=|$)/;
 const SAFE_REMOTE_NAME = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
@@ -30,8 +44,7 @@ function isSafeRemoteName(value: string): boolean {
 
 function literalDirectory(word: string | undefined): string | null {
   if (!word) return null;
-  const unquoted = /^'[^']*'$|^"[^"$`\\]*"$/.test(word) ? word.slice(1, -1) : word;
-  return unquoted && !unquoted.startsWith('-') && /^[A-Za-z0-9._/+@:,=-]+$/.test(unquoted) ? unquoted : null;
+  return !word.startsWith('-') && /^[A-Za-z0-9._/+@:,=-]+$/.test(word) ? word : null;
 }
 
 function enterDirectory(dir: string | undefined, next: string): string {
@@ -139,12 +152,73 @@ function splitShellSegments(command: string): string[] {
   return segments;
 }
 
+export function tokenizeShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < segment.length) {
+        const next = segment[i + 1]!;
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          current += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      current += segment[i + 1]!;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (quote !== null) return [];
+  if (hasToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
 export function detectCiPushInCommand(command: string): DetectedCiPush | null {
   let dir: string | undefined;
   let dirUnknown = false;
 
   for (const segment of splitShellSegments(command)) {
-    const tokens = segment.trim().split(/\s+/).filter(Boolean);
+    const tokens = tokenizeShellSegment(segment);
     if (tokens.length === 0) continue;
 
     if (tokens[0] === 'cd' || tokens[0] === 'pushd') {
@@ -165,8 +239,17 @@ export function detectCiPushInCommand(command: string): DetectedCiPush | null {
       let invalidHead = false;
       for (let i = 3; i < tokens.length; i++) {
         const tok = tokens[i]!;
-        if ((tok === '--head' || tok === '-H') && tokens[i + 1]) {
-          const rawHead = tokens[i + 1]!;
+        if (tok === '--') break;
+        if (GH_PR_CREATE_FLAG_WITH_VALUE.has(tok)) {
+          i += 1;
+          continue;
+        }
+        if (tok === '--head' || tok === '-H') {
+          const rawHead = tokens[i + 1];
+          if (!rawHead) {
+            invalidHead = true;
+            break;
+          }
           const normalized = normalizeBranchRef(rawHead);
           if (normalized === null && !isHeadRefspec(rawHead)) {
             invalidHead = true;

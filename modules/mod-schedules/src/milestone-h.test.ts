@@ -652,4 +652,113 @@ describe('Milestone H: mod-schedules POSIX cron parser, timezones, redaction, ru
       db.close();
     }
   });
+
+  test('Area 5 R19-1 regression: reconcileExpiredMissed disables expired at schedules and advances overdue every schedules without dispatching', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new ScheduleStore(db);
+      const baseMs = Date.UTC(2026, 6, 1, 12, 0, 0); // 12:00 UTC
+
+      // 1. Expired 'at' schedule (3 hours before startup -> outside 60m lookback)
+      const expiredAt = store.create({
+        name: 'expired-at',
+        kind: 'at',
+        runAt: baseMs - 3 * 60 * 60_000, // 09:00 UTC
+        prompt: 'Should be disabled without dispatching',
+      });
+      // 2. Recent missed 'at' schedule (20m before startup -> inside 60m lookback)
+      const recentAt = store.create({
+        name: 'recent-at',
+        kind: 'at',
+        runAt: baseMs - 20 * 60_000, // 11:40 UTC
+        prompt: 'Should be caught up',
+      });
+      // 3. Overdue 'every' schedule (2h interval, anchored at 08:30 -> missed 10:30, which is 90m ago -> outside 60m lookback!)
+      const overdueEvery = store.create({
+        name: 'overdue-every',
+        kind: 'every',
+        intervalMs: 2 * 60 * 60_000,
+        anchorAt: baseMs - 3.5 * 60 * 60_000, // 08:30 UTC
+        prompt: 'Should advance to 10:30 without dispatching',
+      });
+      // Ensure created_at is <= anchor so computeNextEveryRun uses the 10:30 slot
+      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(baseMs - 4 * 60 * 60_000, overdueEvery.id);
+
+      // 4. Overdue 'every' schedule whose latest missed slot is inside 60m lookback (30m interval, anchored at 10:15 -> 11:45 is 15m ago)
+      const recentEvery = store.create({
+        name: 'recent-every',
+        kind: 'every',
+        intervalMs: 30 * 60_000,
+        anchorAt: baseMs - 105 * 60_000, // 10:15 UTC
+        prompt: 'Should be caught up',
+      });
+      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(baseMs - 4 * 60 * 60_000, recentEvery.id);
+
+      // 5. Boundary 'every' schedule: anchor=08:00, interval=2h, now=12:00 (exact slot boundary!).
+      //    Missed slot 10:00 is outside 60m lookback -> advances last_run_at to 10:00, leaving 12:00 due on next tick!
+      const boundaryEvery = store.create({
+        name: 'boundary-every',
+        kind: 'every',
+        intervalMs: 2 * 60 * 60_000,
+        anchorAt: baseMs - 4 * 60 * 60_000, // 08:00 UTC
+        prompt: 'Boundary slot at 12:00 stays due',
+      });
+      db.query('UPDATE mod_schedules SET created_at = ? WHERE id = ?').run(baseMs - 5 * 60 * 60_000, boundaryEvery.id);
+
+      const dispatchedIds: string[] = [];
+      const mod = createSchedulesModule(db, {
+        now: () => new Date(baseMs),
+        onDue: async (sched) => {
+          dispatchedIds.push(sched.id);
+        },
+      });
+      try {
+        mod.setup({
+          registerRpc: () => {},
+          registerTool: () => {},
+          publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: baseMs, event }),
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Only the two schedules within the 60m lookback window were dispatched
+        expect(dispatchedIds.sort()).toEqual([recentAt.id, recentEvery.id].sort());
+
+        // Expired 'at' schedule is disabled with zero runs and never appears in findDue
+        const reloadedExpiredAt = store.get(expiredAt.id)!;
+        expect(reloadedExpiredAt.enabled).toBe(false);
+        expect(reloadedExpiredAt.lastRunAt).toBeUndefined();
+        expect(store.listRuns(expiredAt.id)).toHaveLength(0);
+
+        // Overdue 'every' schedule advanced to latest missed slot (10:30 UTC) with zero runs
+        const reloadedOverdueEvery = store.get(overdueEvery.id)!;
+        expect(reloadedOverdueEvery.enabled).toBe(true);
+        expect(reloadedOverdueEvery.lastRunAt).toBe(baseMs - 90 * 60_000); // 10:30 UTC
+        expect(store.listRuns(overdueEvery.id)).toHaveLength(0);
+
+        // Boundary 'every' schedule advanced to 10:00 UTC -> 12:00 UTC is due right now!
+        const reloadedBoundaryEvery = store.get(boundaryEvery.id)!;
+        expect(reloadedBoundaryEvery.lastRunAt).toBe(baseMs - 2 * 60 * 60_000); // 10:00 UTC
+        expect(store.listRuns(boundaryEvery.id)).toHaveLength(0);
+
+        // Subsequent findDue at startupNow (12:00 UTC) must NOT fire expiredAt or overdueEvery,
+        // and MUST include boundaryEvery (due at exact 12:00 UTC slot).
+        const dueAtStartup = store.findDue(new Date(baseMs)).map((s) => s.id);
+        expect(dueAtStartup).not.toContain(expiredAt.id);
+        expect(dueAtStartup).not.toContain(overdueEvery.id);
+        expect(dueAtStartup).toContain(boundaryEvery.id);
+
+        // At 12:30 UTC (next slot for overdueEvery), overdueEvery fires cleanly on schedule!
+        const dueAtNextSlot = store.findDue(new Date(baseMs + 30 * 60_000)).map((s) => s.id);
+        expect(dueAtNextSlot).toContain(overdueEvery.id);
+
+        // Invalid date throws cleanly
+        expect(() => store.reconcileExpiredMissed(new Date('not-a-date'))).toThrow(/Invalid date/i);
+      } finally {
+        mod.dispose?.();
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -3504,6 +3504,9 @@ export class NativeAgentDriver implements AgentDriver {
         if (errorBreaker.consecutiveErrors >= CONSECUTIVE_ERROR_BREAK) {
           throw new Error(`${CIRCUIT_BREAKER_TRIPPED}: consecutive provider error limit (${errorBreaker.consecutiveErrors}) reached`);
         }
+        if (signal.aborted) {
+          return { content: '', cancelled: true };
+        }
         turnInFlight = true;
         const localAbort = new AbortController();
         currentAbort = localAbort;

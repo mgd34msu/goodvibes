@@ -2,7 +2,6 @@ import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import {
   authorityDigest,
-  authorityEntryKey,
   buildSignedAuthorityDelta,
   classifyConfigPath,
   CLUSTER_GROUP_MATERIAL_SECRET_KEY,

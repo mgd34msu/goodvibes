@@ -118,13 +118,19 @@ function validateTunnelHeaders(raw: unknown): Record<string, string> {
     throw new Error('Malformed relay tunnel message: headers must be a plain object');
   }
   const out: Record<string, string> = {};
+  const seenLower = new Set<string>();
   for (const key of Object.keys(raw)) {
-    if (DISALLOWED_HEADER_KEYS.has(key) || DISALLOWED_HEADER_KEYS.has(key.toLowerCase())) {
+    const lower = key.toLowerCase();
+    if (DISALLOWED_HEADER_KEYS.has(key) || DISALLOWED_HEADER_KEYS.has(lower)) {
       throw new Error('Malformed relay tunnel message: disallowed header key');
     }
     if (!HTTP_HEADER_NAME_RE.test(key)) {
       throw new Error('Malformed relay tunnel message: invalid header key');
     }
+    if (seenLower.has(lower)) {
+      throw new Error('Malformed relay tunnel message: duplicate case-insensitive header key');
+    }
+    seenLower.add(lower);
     const val = (raw as Record<string, unknown>)[key];
     if (typeof val !== 'string') {
       throw new Error('Malformed relay tunnel message: header values must be strings');
@@ -522,10 +528,7 @@ export class RelayTunnelClient {
       try {
         this.socket.sendText(JSON.stringify(frame));
       } catch (err) {
-        this.clearHandshakeTimer();
-        this.connectResolve = undefined;
-        this.connectReject = undefined;
-        reject(err instanceof Error ? err : new Error(String(err)));
+        this.failAndClose(err instanceof Error ? err : new Error(String(err)), 1011, 'connect-send-failed');
       }
     });
     this.connectPromise = p;
@@ -610,7 +613,9 @@ export class RelayTunnelClient {
     const pending = this.pendingRequests.get(id);
     if (pending) {
       this.pendingRequests.delete(id);
-      pending.reject(new Error(`Tunnel request "${id}" cancelled`));
+      const reason = `Tunnel request "${id}" cancelled`;
+      try { pending.stream?.onClose?.(reason); } catch { /* observer error */ }
+      pending.reject(new Error(reason));
     }
   }
 
@@ -799,7 +804,9 @@ export class RelayTunnelClient {
         chunk = base64UrlDecode(inner.chunkBase64);
       } catch {
         this.pendingRequests.delete(inner.id);
-        pending.reject(new Error('Malformed base64url stream chunk in tunnel frame'));
+        const reason = 'Malformed base64url stream chunk in tunnel frame';
+        try { pending.stream?.onClose?.(reason); } catch { /* observer error */ }
+        pending.reject(new Error(reason));
         return;
       }
       if (pending.stream?.onData) {
@@ -861,10 +868,13 @@ export class RelayTunnelClient {
     this.connectResolve = undefined;
     this.connectReject = undefined;
     rej?.(err);
-    for (const req of this.pendingRequests.values()) {
+    const pendingList = [...this.pendingRequests.values()];
+    this.pendingRequests.clear();
+    const closeReason = err.message || 'tunnel-closed';
+    for (const req of pendingList) {
+      try { req.stream?.onClose?.(closeReason); } catch { /* observer error */ }
       req.reject(err);
     }
-    this.pendingRequests.clear();
     const pendingPongs = [...this.pongWaiters.values()];
     this.pongWaiters.clear();
     for (const list of pendingPongs) {

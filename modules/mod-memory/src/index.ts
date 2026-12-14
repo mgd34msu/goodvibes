@@ -196,6 +196,22 @@ function rowToMemoryRecord(r: RawMemoryRow): MemoryRecord {
   };
 }
 
+function normalizeVisibleSessionId(value: string | null | undefined): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function isVisibleToSession(
+  record: { readonly scope: string; readonly scopeId?: string | undefined },
+  visibleSessionId: string | null | undefined,
+): boolean {
+  if (visibleSessionId === undefined) return true;
+  if (record.scope !== 'session') return true;
+  return visibleSessionId !== null && record.scopeId === visibleSessionId;
+}
+
 export class MemoryStore {
   private readonly backend: VectorBackend;
   private vec0Available = false;
@@ -410,7 +426,8 @@ export class MemoryStore {
   }): MemoryRecord {
     const id = input.id?.trim() || `mem_${randomUUID().slice(0, 10)}`;
     const scope = input.scope ?? 'global';
-    const safeScopeId = input.scopeId !== undefined ? redactLocalText(input.scopeId.trim()) : undefined;
+    const trimmedScopeId = input.scopeId?.trim();
+    const safeScopeId = trimmedScopeId ? (redactLocalText(trimmedScopeId) || undefined) : undefined;
     const safeTitle = redactLocalText(input.title.trim());
     const safeContent = redactLocalText(input.content.trim());
     if (!safeTitle || !safeContent) {
@@ -560,15 +577,22 @@ export class MemoryStore {
   search(
     query: string,
     limit = 20,
-    filters?: { readonly scope?: 'global' | 'project' | 'session' | undefined; readonly scopeId?: string | undefined },
+    filters?: {
+      readonly scope?: 'global' | 'project' | 'session' | undefined;
+      readonly scopeId?: string | undefined;
+      readonly visibleSessionId?: string | null | undefined;
+    },
   ): MemoryRecord[] {
+    const visibleSessionId = normalizeVisibleSessionId(filters?.visibleSessionId);
+    const restrictSessionVisibility = visibleSessionId === undefined ? 0 : 1;
+    const allowedSessionId = visibleSessionId ?? null;
     const terms = query.trim().split(/\s+/).filter(Boolean);
     if (terms.length > 0) {
       const ftsExpr = terms.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' OR ');
       try {
         const rows = this.db.query<
           RawMemoryRow,
-          [string, string | null, string | null, string | null, string | null, number]
+          [string, string | null, string | null, string | null, string | null, number, string | null, string | null, number]
         >(`
           SELECT m.*
           FROM mod_memories_fts f
@@ -576,18 +600,50 @@ export class MemoryStore {
           WHERE mod_memories_fts MATCH ?
             AND (? IS NULL OR m.scope = ?)
             AND (? IS NULL OR m.scope_id = ?)
+            AND (? = 0 OR m.scope != 'session' OR (? IS NOT NULL AND m.scope_id = ?))
           ORDER BY bm25(mod_memories_fts), m.updated_at DESC, m.rowid DESC
           LIMIT ?
-        `).all(ftsExpr, filters?.scope ?? null, filters?.scope ?? null, filters?.scopeId ?? null, filters?.scopeId ?? null, limit);
+        `).all(
+          ftsExpr,
+          filters?.scope ?? null,
+          filters?.scope ?? null,
+          filters?.scopeId ?? null,
+          filters?.scopeId ?? null,
+          restrictSessionVisibility,
+          allowedSessionId,
+          allowedSessionId,
+          limit,
+        );
         if (rows.length > 0) {
-          return rows.map(rowToMemoryRecord);
+          return rows.map(rowToMemoryRecord).filter((item) => isVisibleToSession(item, visibleSessionId));
         }
       } catch {
         // Fall back to substring scan on malformed FTS syntax
       }
     }
     const lowerTerms = terms.map((t) => t.toLowerCase());
-    const all = this.list(filters?.scope, filters?.scopeId, 1000);
+    const fallbackRows = this.db.query<
+      RawMemoryRow,
+      [string | null, string | null, string | null, string | null, number, string | null, string | null, number]
+    >(`
+      SELECT *
+      FROM mod_memories
+      WHERE (? IS NULL OR scope = ?)
+        AND (? IS NULL OR scope_id = ?)
+        AND (? = 0 OR scope != 'session' OR (? IS NOT NULL AND scope_id = ?))
+      ORDER BY updated_at DESC, rowid DESC
+      LIMIT ?
+    `).all(
+      filters?.scope ?? null,
+      filters?.scope ?? null,
+      filters?.scopeId ?? null,
+      filters?.scopeId ?? null,
+      restrictSessionVisibility,
+      allowedSessionId,
+      allowedSessionId,
+      1000,
+    );
+    const all = fallbackRows.map(rowToMemoryRecord).filter((item) => isVisibleToSession(item, visibleSessionId));
     if (lowerTerms.length === 0) return all.slice(0, limit);
     return all
       .map((item) => {
@@ -607,6 +663,7 @@ export class MemoryStore {
       readonly limit?: number | undefined;
       readonly scope?: 'global' | 'project' | 'session' | undefined;
       readonly scopeId?: string | undefined;
+      readonly visibleSessionId?: string | null | undefined;
       readonly mode?: 'hybrid' | 'lexical' | 'semantic' | undefined;
       readonly includeExpired?: boolean | undefined;
       readonly now?: number | undefined;
@@ -619,6 +676,9 @@ export class MemoryStore {
     const mode = opts?.mode ?? 'hybrid';
     const now = opts?.now ?? Date.now();
     const trimmed = query.trim();
+    const visibleSessionId = normalizeVisibleSessionId(opts?.visibleSessionId);
+    const restrictSessionVisibility = visibleSessionId === undefined ? 0 : 1;
+    const allowedSessionId = visibleSessionId ?? null;
 
     if (trimmed.length > 0 && mode !== 'lexical') {
       try {
@@ -630,7 +690,11 @@ export class MemoryStore {
     }
 
     const lexicalRecords = mode !== 'semantic'
-      ? this.search(trimmed, limit * 2, { scope: opts?.scope, scopeId: opts?.scopeId })
+      ? this.search(trimmed, limit * 2, {
+          scope: opts?.scope,
+          scopeId: opts?.scopeId,
+          visibleSessionId,
+        })
       : [];
     const lexicalRank = new Map<string, number>();
     lexicalRecords.forEach((rec, idx) => {
@@ -656,7 +720,7 @@ export class MemoryStore {
           const spaceId = querySpaceId;
           const qNormalized = normalizeVector(qVec, CODE_VECTOR_DIMS);
           let vec0Queried = false;
-          if (this.vec0Available && !opts?.scope && !opts?.scopeId) {
+          if (this.vec0Available && opts?.scope === undefined && opts?.scopeId === undefined && visibleSessionId === undefined) {
             try {
               const qBlob = encodeEmbeddingBlob(qNormalized, CODE_VECTOR_DIMS);
               const knn = this.db.query<{ record_id: string; distance: number }, [Uint8Array, number]>(
@@ -674,7 +738,7 @@ export class MemoryStore {
           if (!vec0Queried) {
             const vecRows = this.db.query<
               { record_id: string; embedding: Uint8Array; scope: string; scope_id: string | null },
-              [string, string | null, string | null, string | null, string | null]
+              [string, string | null, string | null, string | null, string | null, number, string | null, string | null]
             >(`
               SELECT v.record_id, v.embedding, m.scope, m.scope_id
               FROM mod_memory_vectors v
@@ -682,7 +746,17 @@ export class MemoryStore {
               WHERE v.space_id = ?
                 AND (? IS NULL OR m.scope = ?)
                 AND (? IS NULL OR m.scope_id = ?)
-            `).all(spaceId, opts?.scope ?? null, opts?.scope ?? null, opts?.scopeId ?? null, opts?.scopeId ?? null);
+                AND (? = 0 OR m.scope != 'session' OR (? IS NOT NULL AND m.scope_id = ?))
+            `).all(
+              spaceId,
+              opts?.scope ?? null,
+              opts?.scope ?? null,
+              opts?.scopeId ?? null,
+              opts?.scopeId ?? null,
+              restrictSessionVisibility,
+              allowedSessionId,
+              allowedSessionId,
+            );
             if (vecRows.length > 0) {
               const entries = vecRows.map((r, idx) => ({ rowid: idx, embedding: r.embedding }));
               for (const hit of topKCosineSearch(qNormalized, entries, limit * 2)) {
@@ -702,6 +776,9 @@ export class MemoryStore {
     for (const id of candidateIds) {
       const rec = this.get(id);
       if (!rec) continue;
+      if (opts?.scope !== undefined && rec.scope !== opts.scope) continue;
+      if (opts?.scopeId !== undefined && rec.scopeId !== opts.scopeId) continue;
+      if (!isVisibleToSession(rec, visibleSessionId)) continue;
       const temporalStatus = getTemporalStatus(rec, now);
       if (!opts?.includeExpired && temporalStatus !== 'active') continue;
       const lex = lexicalRank.get(id) ?? 0;
@@ -1863,9 +1940,10 @@ export function createMemoryModule(
             }
             scopeFilter = { scope: 'project', scopeId: projectId };
           }
+          const trimmedSessionId = sessionId.trim();
           const rawHits = await activeStore.hybridSearch(parsed.query, {
             limit: parsed.limit ?? 10,
-            ...(scopeFilter ?? {}),
+            ...(scopeFilter ?? { visibleSessionId: trimmedSessionId || null }),
             judgmentPort: options?.judgmentPort?.(),
             signal: activeDisposeController.signal,
           });
@@ -1874,7 +1952,9 @@ export function createMemoryModule(
           }
           const hits = scopeFilter
             ? rawHits.filter((h) => h.record.scope === scopeFilter.scope && h.record.scopeId === scopeFilter.scopeId)
-            : rawHits;
+            : rawHits.filter(
+                (h) => h.record.scope !== 'session' || (Boolean(trimmedSessionId) && h.record.scopeId === trimmedSessionId),
+              );
           const summary = hits
             .map((h) => {
               const nonOwnerWriter = h.record.writtenBy && h.record.writtenBy !== 'owner' ? h.record.writtenBy : undefined;

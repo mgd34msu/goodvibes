@@ -307,7 +307,7 @@ export class RelayServer {
         this.evictSocket(socket, 1009, 'control-frame-too-large');
         return;
       }
-      const frame = parseRelayControlFrame(raw);
+      const frame = parseRelayControlFrame(raw, this.maxControlFrameBytes);
       if (!frame) {
         this.sendError(socket, 'bad-frame', 'Malformed control frame');
         return;
@@ -670,7 +670,8 @@ interface DaemonPipeRuntime {
 export class RelayDaemonRegistration {
   private state: RelayRegistrationState = 'idle';
   private socket: RelaySocket | null = null;
-  private challengeAnswered = false;
+  private challengeReceived = false;
+  private proveSent = false;
   private readonly pipes = new Map<string, DaemonPipeRuntime>();
   private readonly stateWaiters: Array<(s: RelayRegistrationState) => void> = [];
   private readonly pongWaiters = new Map<number, Array<{ readonly resolve: () => void; readonly reject: (err: Error) => void }>>();
@@ -781,7 +782,8 @@ export class RelayDaemonRegistration {
   connectSocket(socket: RelaySocket): void {
     this.cleanupInternal();
     this.socket = socket;
-    this.challengeAnswered = false;
+    this.challengeReceived = false;
+    this.proveSent = false;
     this.lastError = undefined;
     this.setState('connecting');
 
@@ -822,7 +824,8 @@ export class RelayDaemonRegistration {
     socket.onClose((_code, reason) => {
       if (this.socket !== socket) return;
       this.socket = null;
-      this.challengeAnswered = false;
+      this.challengeReceived = false;
+      this.proveSent = false;
       const activePipes = [...this.pipes.values()];
       this.pipes.clear();
       for (const p of activePipes) {
@@ -876,11 +879,11 @@ export class RelayDaemonRegistration {
       return;
     }
     if (frame.type === 'challenge') {
-      if (this.state !== 'connecting' || this.challengeAnswered) {
+      if (this.state !== 'connecting' || this.challengeReceived) {
         this.dropConnection('unexpected-challenge', 1002, 'Unexpected relay challenge frame');
         return;
       }
-      this.challengeAnswered = true;
+      this.challengeReceived = true;
       const sig = await signRelayRegisterProof(this.options.identity, frame.nonce);
       if (this.socket !== activeSocket || this.state !== 'connecting') return;
       const prove: RelayControlFrame = {
@@ -889,13 +892,19 @@ export class RelayDaemonRegistration {
         nonce: frame.nonce,
         sig,
       };
-      activeSocket.sendText(JSON.stringify(prove));
+      this.proveSent = true;
+      try {
+        activeSocket.sendText(JSON.stringify(prove));
+      } catch (err) {
+        if (this.socket === activeSocket) this.proveSent = false;
+        throw err;
+      }
       return;
     }
     if (frame.type === 'registered') {
       if (
         this.state !== 'connecting'
-        || !this.challengeAnswered
+        || !this.proveSent
         || frame.rid !== this.options.identity.rendezvousId
       ) {
         this.dropConnection('unexpected-registered', 1002, 'Unexpected relay registered frame');
@@ -966,7 +975,8 @@ export class RelayDaemonRegistration {
         || frame.code === 'replaced'
       ) {
         this.socket = null;
-        this.challengeAnswered = false;
+        this.challengeReceived = false;
+        this.proveSent = false;
         const activePipes = [...this.pipes.values()];
         this.pipes.clear();
         for (const p of activePipes) {
@@ -1306,7 +1316,8 @@ export class RelayDaemonRegistration {
   }
 
   private cleanupInternal(): void {
-    this.challengeAnswered = false;
+    this.challengeReceived = false;
+    this.proveSent = false;
     const sock = this.socket;
     this.socket = null;
     const activePipes = [...this.pipes.values()];
@@ -1329,7 +1340,8 @@ export class RelayDaemonRegistration {
       ? redactLocalText(lastErrorOverride, this.options.getExtraSecrets?.())
       : safeReason;
     this.lastError = safeError;
-    this.challengeAnswered = false;
+    this.challengeReceived = false;
+    this.proveSent = false;
     const sock = this.socket;
     this.socket = null;
     const activePipes = [...this.pipes.values()];
@@ -1488,12 +1500,13 @@ export function createBunRelayServer(options?: RelayServerOptions & {
   (pruneTimer as unknown as { unref?: () => void }).unref?.();
 
   const boundPort = server.port ?? port;
+  const formattedHost = hostname.includes(':') && !hostname.startsWith('[') ? `[${hostname}]` : hostname;
   return {
     server,
     relayServer,
     port: boundPort,
-    url: `ws://${hostname}:${boundPort}/ws`,
-    healthUrl: `http://${hostname}:${boundPort}/health`,
+    url: `ws://${formattedHost}:${boundPort}/ws`,
+    healthUrl: `http://${formattedHost}:${boundPort}/health`,
     stop() {
       clearInterval(pruneTimer);
       server.stop(true);
@@ -1696,32 +1709,66 @@ export function createMemoryRelaySocketPair(remoteAddress = '127.0.0.1'): { read
   const rightText: Array<(s: string) => void> = [];
   const rightBin: Array<(b: Uint8Array) => void> = [];
   const rightClose: Array<(c?: number, r?: string) => void> = [];
-  let closed = false;
+  let closedInfo: { readonly code?: number | undefined; readonly reason?: string | undefined } | null = null;
 
   const fireClose = (code?: number, reason?: string): void => {
-    if (closed) return;
-    closed = true;
-    for (const cb of leftClose) cb(code, reason);
-    for (const cb of rightClose) cb(code, reason);
+    if (closedInfo !== null) return;
+    closedInfo = { code, reason };
+    const leftHandlers = leftClose.splice(0, leftClose.length);
+    const rightHandlers = rightClose.splice(0, rightClose.length);
+    for (const cb of leftHandlers) {
+      try { cb(code, reason); } catch { /* isolate handler errors */ }
+    }
+    for (const cb of rightHandlers) {
+      try { cb(code, reason); } catch { /* isolate handler errors */ }
+    }
+  };
+
+  const deliverText = (handlers: Array<(s: string) => void>, data: string): void => {
+    if (closedInfo !== null) {
+      throw new Error('Relay WebSocket is not open');
+    }
+    for (const cb of [...handlers]) {
+      if (closedInfo !== null) break;
+      try { cb(data); } catch { /* isolate handler errors */ }
+    }
+  };
+
+  const deliverBinary = (handlers: Array<(b: Uint8Array) => void>, data: Uint8Array): void => {
+    if (closedInfo !== null) {
+      throw new Error('Relay WebSocket is not open');
+    }
+    for (const cb of [...handlers]) {
+      if (closedInfo !== null) break;
+      try { cb(new Uint8Array(data)); } catch { /* isolate handler errors */ }
+    }
+  };
+
+  const attachClose = (handlers: Array<(c?: number, r?: string) => void>, cb: (c?: number, r?: string) => void): void => {
+    if (closedInfo !== null) {
+      try { cb(closedInfo.code, closedInfo.reason); } catch { /* isolate handler errors */ }
+      return;
+    }
+    handlers.push(cb);
   };
 
   const left: RelaySocket = {
     remoteAddress,
-    sendText: (d) => { if (!closed) for (const cb of rightText) cb(d); },
-    sendBinary: (d) => { if (!closed) for (const cb of rightBin) cb(new Uint8Array(d)); },
+    sendText: (d) => deliverText(rightText, d),
+    sendBinary: (d) => deliverBinary(rightBin, d),
     close: (c, r) => fireClose(c, r),
     onText: (cb) => { leftText.push(cb); },
     onBinary: (cb) => { leftBin.push(cb); },
-    onClose: (cb) => { leftClose.push(cb); },
+    onClose: (cb) => attachClose(leftClose, cb),
   };
   const right: RelaySocket = {
     remoteAddress,
-    sendText: (d) => { if (!closed) for (const cb of leftText) cb(d); },
-    sendBinary: (d) => { if (!closed) for (const cb of leftBin) cb(new Uint8Array(d)); },
+    sendText: (d) => deliverText(leftText, d),
+    sendBinary: (d) => deliverBinary(leftBin, d),
     close: (c, r) => fireClose(c, r),
     onText: (cb) => { rightText.push(cb); },
     onBinary: (cb) => { rightBin.push(cb); },
-    onClose: (cb) => { rightClose.push(cb); },
+    onClose: (cb) => attachClose(rightClose, cb),
   };
   return { left, right };
 }

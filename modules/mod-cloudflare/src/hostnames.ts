@@ -374,7 +374,7 @@ export function normalizeProvisionHostnames(input: {
     }
   }
 
-  if (!zoneName && input.needsDaemonHostname && (isPlaceholderHostname(daemonHostname) || isLocalHostname(daemonHostname))) {
+  if (!zoneName && input.needsDaemonHostname && daemonHostname && (isPlaceholderHostname(daemonHostname) || isLocalHostname(daemonHostname))) {
     input.steps.push({
       name: 'daemon-hostname',
       status: 'warning',
@@ -382,7 +382,7 @@ export function normalizeProvisionHostnames(input: {
     });
     daemonHostname = '';
   }
-  if (!zoneName && input.needsWorkerHostname && isPlaceholderHostname(workerHostname)) {
+  if (!zoneName && input.needsWorkerHostname && workerHostname && isPlaceholderHostname(workerHostname)) {
     input.steps.push({
       name: 'worker-hostname',
       status: 'warning',

@@ -92,9 +92,9 @@ const SQL = {
   insert: `INSERT INTO ${TABLE} (${INSERT_COLUMNS.join(', ')}) VALUES (${INSERT_COLUMNS.map(param).join(', ')})`,
   /** A question set is written once; every later decision asking it names it by its key. */
   insertQuestions: `INSERT OR IGNORE INTO ${QUESTIONS_TABLE} (hash, questions) VALUES ($hash, $questions)`,
-  /** Rows written before version 6, a batch at a time (found through the questions-key index). */
-  legacyRows: `SELECT id, entry FROM ${TABLE} WHERE questions_hash IS NULL LIMIT $limit`,
-  legacyCount: `SELECT count(*) AS n FROM ${TABLE} WHERE questions_hash IS NULL`,
+  /** Rows whose questions have not yet been deduplicated into the questions table. */
+  rowsToCarry: `SELECT id, entry FROM ${TABLE} WHERE questions_hash IS NULL LIMIT $limit`,
+  rowsToCarryCount: `SELECT count(*) AS n FROM ${TABLE} WHERE questions_hash IS NULL`,
   carryRow: `UPDATE ${TABLE} SET entry = $entry, questions_hash = $hash WHERE id = $id AND questions_hash IS NULL`,
   /** The question sets a batch of entries names, read before the entries go. */
   batchQuestionKeys: `SELECT DISTINCT questions_hash AS hash FROM ${TABLE} WHERE questions_hash IS NOT NULL AND id IN (SELECT value FROM json_each($ids))`,
@@ -347,7 +347,7 @@ export class SqliteDecisionLog implements DecisionLog, Disposable {
     if (!Number.isSafeInteger(batch) || batch < 1) throw new RangeError('Carrying the decision log forward needs a positive batch.');
     this.flushNotes();
     return this.#db.transaction(() => {
-      const rows = rowsOf<{ readonly id: string; readonly entry: string }>(this.#db, SQL.legacyRows, { limit: batch });
+      const rows = rowsOf<{ readonly id: string; readonly entry: string }>(this.#db, SQL.rowsToCarry, { limit: batch });
       const questions = this.#db.query(SQL.insertQuestions), carry = this.#db.query(SQL.carryRow);
       for (const row of rows) {
         const stored = splitQuestions(JSON.parse(row.entry) as Readonly<Record<string, unknown>>);
@@ -367,7 +367,7 @@ export class SqliteDecisionLog implements DecisionLog, Disposable {
       pageCount: number('PRAGMA page_count'),
       freePages: number('PRAGMA freelist_count'),
       vacuum: mode === 2 ? 'incremental' : mode === 1 ? 'full' : 'none',
-      rowsToCarry: number(SQL.legacyCount),
+      rowsToCarry: number(SQL.rowsToCarryCount),
     };
   }
 

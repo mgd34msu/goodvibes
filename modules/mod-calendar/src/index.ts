@@ -1164,6 +1164,7 @@ export class CalendarStore {
     readonly password: string;
     readonly fetchImpl: typeof fetch | undefined;
     readonly dnsLookupFn: DnsLookupFn | undefined;
+    readonly extraSecrets: readonly string[] | undefined;
   } {
     if (!acc.caldavUrl?.trim()) {
       throw new Error(
@@ -1179,6 +1180,7 @@ export class CalendarStore {
       password: creds?.password ?? pinnedGlobal?.password ?? '',
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
+      extraSecrets: this.extraSecrets(),
     };
   }
 
@@ -1405,7 +1407,14 @@ export class CalendarStore {
     }
 
     const resources = await reportCaldavEvents(
-      { baseUrl: safeUrl, username: user, password: pass, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn },
+      {
+        baseUrl: safeUrl,
+        username: user,
+        password: pass,
+        fetchImpl,
+        dnsLookupFn: this.options?.dnsLookupFn,
+        extraSecrets: this.extraSecrets(),
+      },
       { ...(input.fromIso ? { fromIso: input.fromIso } : {}), ...(input.toIso ? { toIso: input.toIso } : {}) },
     );
     const baseOrigin = new URL(safeUrl).origin;
@@ -1741,6 +1750,7 @@ export function createCalendarModule(
             password: p.password,
             fetchImpl: options?.fetchImpl,
             dnsLookupFn: options?.dnsLookupFn,
+            extraSecrets: options?.getExtraSecrets?.(),
           }),
         }),
       });

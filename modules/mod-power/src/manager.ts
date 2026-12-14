@@ -133,21 +133,25 @@ export function createHostPowerSeam(platform: NodeJS.Platform = osPlatform()): P
   return createUnavailablePowerSeam(`no power seam for ${platform}`);
 }
 
+function clampConfiguredDefaultTtl(value: number): number {
+  return Math.max(MIN_LEASE_TTL_MS, Math.min(MAX_LEASE_TTL_MS, Math.floor(value)));
+}
+
 function mergePolicy(
   base: PowerPolicyConfig,
   patch?: PowerPolicyPatch,
+  unclampedDefaultLeaseTtlMs?: number,
 ): PowerPolicyConfig {
-  if (!patch) return base;
-  const maxLeaseTtlMs = patch.maxLeaseTtlMs !== undefined
+  const maxLeaseTtlMs = patch?.maxLeaseTtlMs !== undefined
     && Number.isFinite(patch.maxLeaseTtlMs)
     ? Math.max(MIN_LEASE_TTL_MS, Math.min(MAX_LEASE_TTL_MS, Math.floor(patch.maxLeaseTtlMs)))
     : base.maxLeaseTtlMs;
-  const rawDefaultTtl = patch.defaultLeaseTtlMs !== undefined
+  const rawDefaultTtl = patch?.defaultLeaseTtlMs !== undefined
     && Number.isFinite(patch.defaultLeaseTtlMs)
     ? patch.defaultLeaseTtlMs
-    : base.defaultLeaseTtlMs;
+    : (unclampedDefaultLeaseTtlMs ?? base.defaultLeaseTtlMs);
   const defaultLeaseTtlMs = Math.max(MIN_LEASE_TTL_MS, Math.min(maxLeaseTtlMs, Math.floor(rawDefaultTtl)));
-  const workInhibitMaxMinutes = patch.workInhibitMaxMinutes !== undefined
+  const workInhibitMaxMinutes = patch?.workInhibitMaxMinutes !== undefined
     && Number.isFinite(patch.workInhibitMaxMinutes)
     ? Math.max(
         MIN_WORK_INHIBIT_MINUTES,
@@ -156,14 +160,14 @@ function mergePolicy(
     : base.workInhibitMaxMinutes;
 
   return {
-    mode: isKeepAwakePolicyMode(patch.mode) ? patch.mode : base.mode,
-    allowOnBattery: typeof patch.allowOnBattery === 'boolean' ? patch.allowOnBattery : base.allowOnBattery,
-    inhibitWhileWorking: typeof patch.inhibitWhileWorking === 'boolean' ? patch.inhibitWhileWorking : base.inhibitWhileWorking,
+    mode: isKeepAwakePolicyMode(patch?.mode) ? patch.mode : base.mode,
+    allowOnBattery: typeof patch?.allowOnBattery === 'boolean' ? patch.allowOnBattery : base.allowOnBattery,
+    inhibitWhileWorking: typeof patch?.inhibitWhileWorking === 'boolean' ? patch.inhibitWhileWorking : base.inhibitWhileWorking,
     workInhibitMaxMinutes,
     defaultLeaseTtlMs,
     maxLeaseTtlMs,
-    inhibitMode: isPowerInhibitMode(patch.inhibitMode) ? patch.inhibitMode : base.inhibitMode,
-    remoteEnabled: typeof patch.remoteEnabled === 'boolean' ? patch.remoteEnabled : base.remoteEnabled,
+    inhibitMode: isPowerInhibitMode(patch?.inhibitMode) ? patch.inhibitMode : base.inhibitMode,
+    remoteEnabled: typeof patch?.remoteEnabled === 'boolean' ? patch.remoteEnabled : base.remoteEnabled,
   };
 }
 
@@ -178,6 +182,9 @@ export class PowerManager {
   private readonly leaseStore: KeepAwakeLeaseStore;
   private readonly sleepEdge: SleepEdgeCoordinator;
 
+  private readonly basePolicy: PowerPolicyConfig;
+  private readonly baseConfiguredDefaultLeaseTtlMs: number;
+  private configuredDefaultLeaseTtlMs: number;
   private policy: PowerPolicyConfig;
   private powerSource: PowerSourceKind = 'unknown';
   private blockedByBattery = false;
@@ -185,6 +192,7 @@ export class PowerManager {
 
   private workHandle: PowerInhibitHandle | null = null;
   private workHandleMode: 'block' | 'delay' | null = null;
+  private workHandleOnAc: boolean | null = null;
   private workHeldSince: number | null = null;
   private workCapTimer: ReturnType<typeof setTimeout> | null = null;
   private workCapDeadlineMs: number | null = null;
@@ -194,6 +202,7 @@ export class PowerManager {
 
   private keepAwakeHandle: PowerInhibitHandle | null = null;
   private keepAwakeHandleMode: 'block' | 'delay' | null = null;
+  private keepAwakeHandleOnAc: boolean | null = null;
   private keepAwakeHeldSince: number | null = null;
   private keepAwakeLossCount = 0;
   private keepAwakeLastLossAt = 0;
@@ -202,6 +211,7 @@ export class PowerManager {
   private seamAvailable: boolean | null = null;
 
   private started = false;
+  private startPromise: Promise<void> | null = null;
   private stopped = false;
   private stopPromise: Promise<void> | null = null;
   private readonly configUnsubscribes: Array<() => void> = [];
@@ -215,7 +225,14 @@ export class PowerManager {
     this.now = this.options.now ?? Date.now;
     this.setTimer = this.options.timers?.setTimeout ?? setTimeout;
     this.clearTimer = this.options.timers?.clearTimeout ?? clearTimeout;
-    this.policy = mergePolicy(DEFAULT_POWER_POLICY, this.options.policy);
+    this.baseConfiguredDefaultLeaseTtlMs =
+      this.options.policy?.defaultLeaseTtlMs !== undefined
+      && Number.isFinite(this.options.policy.defaultLeaseTtlMs)
+        ? clampConfiguredDefaultTtl(this.options.policy.defaultLeaseTtlMs)
+        : DEFAULT_POWER_POLICY.defaultLeaseTtlMs;
+    this.configuredDefaultLeaseTtlMs = this.baseConfiguredDefaultLeaseTtlMs;
+    this.basePolicy = mergePolicy(DEFAULT_POWER_POLICY, this.options.policy, this.baseConfiguredDefaultLeaseTtlMs);
+    this.policy = this.basePolicy;
 
     this.workSignals = new WorkSignalTracker(this.now);
     this.leaseStore = new KeepAwakeLeaseStore({
@@ -258,10 +275,22 @@ export class PowerManager {
    * power source, install process-death cleanup hooks, start sleep-edge
    * monitoring, and apply any persisted keep-awake toggle. Strictly lazy until called.
    */
-  async start(): Promise<void> {
-    if (this.stopped || this.started) return;
+  start(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (this.startPromise) return this.startPromise;
+    if (this.started) return Promise.resolve();
     this.started = true;
 
+    const p = this.startInternal().finally(() => {
+      if (this.startPromise === p) {
+        this.startPromise = null;
+      }
+    });
+    this.startPromise = p;
+    return p;
+  }
+
+  private async startInternal(): Promise<void> {
     try {
       await this.seam.reapOrphans?.();
     } catch {
@@ -289,7 +318,7 @@ export class PowerManager {
       this.hydratePolicyFromConfig(false);
 
       if (this.readBoolConfig('power.keepAwake', false) && this.holdsKeepAwakeHere()) {
-        await this.setKeepAwake(true, { persist: false });
+        this.ownerKeepAwakeEnabled = true;
       }
       if (this.stopped) return;
 
@@ -298,6 +327,12 @@ export class PowerManager {
           const unsub = this.options.subscribeConfig(key, (newValue) => {
             void this.applyConfigChange(key, newValue).catch(() => undefined);
           });
+          if (this.stopped) {
+            if (typeof unsub === 'function') {
+              try { unsub(); } catch { /* ignore */ }
+            }
+            return;
+          }
           if (typeof unsub === 'function') {
             this.configUnsubscribes.push(unsub);
           }
@@ -316,26 +351,31 @@ export class PowerManager {
       try { this.clearWorkCapTimer(); } catch { /* ignore */ }
       this.ownerKeepAwakeEnabled = false;
       this.keepAwakePersistFailed = false;
+      this.blockedByBattery = false;
+      this.batteryNote = null;
       await this.enqueue(async () => {
         try { this.clearWorkCapTimer(); } catch { /* ignore */ }
         const w = this.workHandle;
         const k = this.keepAwakeHandle;
         this.workHandle = null;
         this.workHandleMode = null;
+        this.workHandleOnAc = null;
         this.workHeldSince = null;
         this.workLossCount = 0;
         this.workLastLossAt = 0;
         this.keepAwakeHandle = null;
         this.keepAwakeHandleMode = null;
+        this.keepAwakeHandleOnAc = null;
         this.keepAwakeHeldSince = null;
         this.keepAwakeLossCount = 0;
         this.keepAwakeLastLossAt = 0;
         await Promise.all([
-          Promise.resolve().then(() => w?.release()).catch(() => undefined),
-          Promise.resolve().then(() => k?.release()).catch(() => undefined),
+          this.safeReleaseHandle(w),
+          this.safeReleaseHandle(k),
         ]);
       });
       this.started = false;
+      this.startPromise = null;
       throw err;
     }
   }
@@ -346,6 +386,10 @@ export class PowerManager {
     if (this.stopped) return Promise.resolve();
     this.stopped = true;
     this.started = false;
+    this.ownerKeepAwakeEnabled = false;
+    this.keepAwakePersistFailed = false;
+    this.blockedByBattery = false;
+    this.batteryNote = null;
 
     const configUnsubs = this.configUnsubscribes.splice(0);
     const unregisterExit = this.unregisterExitHooks;
@@ -402,17 +446,19 @@ export class PowerManager {
         const k = this.keepAwakeHandle;
         this.workHandle = null;
         this.workHandleMode = null;
+        this.workHandleOnAc = null;
         this.workHeldSince = null;
         this.workLossCount = 0;
         this.workLastLossAt = 0;
         this.keepAwakeHandle = null;
         this.keepAwakeHandleMode = null;
+        this.keepAwakeHandleOnAc = null;
         this.keepAwakeHeldSince = null;
         this.keepAwakeLossCount = 0;
         this.keepAwakeLastLossAt = 0;
         await Promise.all([
-          Promise.resolve().then(() => w?.release()).catch(() => undefined),
-          Promise.resolve().then(() => k?.release()).catch(() => undefined),
+          this.safeReleaseHandle(w),
+          this.safeReleaseHandle(k),
         ]);
       });
     })();
@@ -427,19 +473,34 @@ export class PowerManager {
 
   /** Synchronous emergency hold release for process `'exit'` handlers. */
   releaseAllHoldsNow(): void {
-    this.clearWorkCapTimer();
     const w = this.workHandle;
     const k = this.keepAwakeHandle;
     this.workHandle = null;
     this.workHandleMode = null;
+    this.workHandleOnAc = null;
     this.workHeldSince = null;
     this.keepAwakeHandle = null;
     this.keepAwakeHandleMode = null;
+    this.keepAwakeHandleOnAc = null;
     this.keepAwakeHeldSince = null;
-    if (w?.releaseNow) w.releaseNow();
-    else void w?.release().catch(() => undefined);
-    if (k?.releaseNow) k.releaseNow();
-    else void k?.release().catch(() => undefined);
+
+    try {
+      this.clearWorkCapTimer();
+    } catch {
+      // Isolate timer clear failures so handles still release
+    }
+    try {
+      if (w?.releaseNow) w.releaseNow();
+      else void this.safeReleaseHandle(w);
+    } catch {
+      // Isolate work handle release failures so keep-awake handle still releases
+    }
+    try {
+      if (k?.releaseNow) k.releaseNow();
+      else void this.safeReleaseHandle(k);
+    } catch {
+      // Isolate keep-awake handle release failures
+    }
   }
 
   /** Register sleep-edge lifecycle hooks (`onBeforeSleep` / `onWake`). */
@@ -471,7 +532,10 @@ export class PowerManager {
   /** Update power policy configuration, persist all modified keys, and immediately reconcile OS inhibitors. */
   async setPolicy(patch: PowerPolicyPatch): Promise<PowerInhibitStatus> {
     if (this.stopped) return this.status();
-    this.policy = mergePolicy(this.policy, patch);
+    if (patch.defaultLeaseTtlMs !== undefined && Number.isFinite(patch.defaultLeaseTtlMs)) {
+      this.configuredDefaultLeaseTtlMs = clampConfiguredDefaultTtl(patch.defaultLeaseTtlMs);
+    }
+    this.policy = mergePolicy(this.policy, patch, this.configuredDefaultLeaseTtlMs);
     this.leaseStore.setBounds(this.policy.defaultLeaseTtlMs, this.policy.maxLeaseTtlMs);
     const persistEntries: Array<readonly [string, unknown]> = [];
     if (patch.mode !== undefined) persistEntries.push(['power.mode', this.policy.mode]);
@@ -508,37 +572,43 @@ export class PowerManager {
     }
 
     let patch: PowerPolicyPatch | null = null;
+    let nextConfiguredDefault: number | undefined;
     switch (key) {
       case 'power.mode':
-        if (value === undefined) patch = { mode: DEFAULT_POWER_POLICY.mode };
+        if (value === undefined) patch = { mode: this.basePolicy.mode };
         else if (isKeepAwakePolicyMode(value)) patch = { mode: value };
         break;
       case 'power.allowOnBattery':
-        if (value === undefined) patch = { allowOnBattery: DEFAULT_POWER_POLICY.allowOnBattery };
+        if (value === undefined) patch = { allowOnBattery: this.basePolicy.allowOnBattery };
         else if (typeof value === 'boolean') patch = { allowOnBattery: value };
         break;
       case 'power.inhibitWhileWorking':
-        if (value === undefined) patch = { inhibitWhileWorking: DEFAULT_POWER_POLICY.inhibitWhileWorking };
+        if (value === undefined) patch = { inhibitWhileWorking: this.basePolicy.inhibitWhileWorking };
         else if (typeof value === 'boolean') patch = { inhibitWhileWorking: value };
         break;
       case 'power.workInhibitMaxMinutes':
-        if (value === undefined) patch = { workInhibitMaxMinutes: DEFAULT_POWER_POLICY.workInhibitMaxMinutes };
+        if (value === undefined) patch = { workInhibitMaxMinutes: this.basePolicy.workInhibitMaxMinutes };
         else if (typeof value === 'number' && Number.isFinite(value) && value > 0) patch = { workInhibitMaxMinutes: value };
         break;
       case 'power.defaultLeaseTtlMs':
-        if (value === undefined) patch = { defaultLeaseTtlMs: DEFAULT_POWER_POLICY.defaultLeaseTtlMs };
-        else if (typeof value === 'number' && Number.isFinite(value) && value > 0) patch = { defaultLeaseTtlMs: value };
+        if (value === undefined) {
+          nextConfiguredDefault = this.baseConfiguredDefaultLeaseTtlMs;
+          patch = { defaultLeaseTtlMs: nextConfiguredDefault };
+        } else if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+          nextConfiguredDefault = clampConfiguredDefaultTtl(value);
+          patch = { defaultLeaseTtlMs: value };
+        }
         break;
       case 'power.maxLeaseTtlMs':
-        if (value === undefined) patch = { maxLeaseTtlMs: DEFAULT_POWER_POLICY.maxLeaseTtlMs };
+        if (value === undefined) patch = { maxLeaseTtlMs: this.basePolicy.maxLeaseTtlMs };
         else if (typeof value === 'number' && Number.isFinite(value) && value > 0) patch = { maxLeaseTtlMs: value };
         break;
       case 'power.inhibitMode':
-        if (value === undefined) patch = { inhibitMode: DEFAULT_POWER_POLICY.inhibitMode };
+        if (value === undefined) patch = { inhibitMode: this.basePolicy.inhibitMode };
         else if (isPowerInhibitMode(value)) patch = { inhibitMode: value };
         break;
       case 'power.remoteEnabled':
-        if (value === undefined) patch = { remoteEnabled: DEFAULT_POWER_POLICY.remoteEnabled };
+        if (value === undefined) patch = { remoteEnabled: this.basePolicy.remoteEnabled };
         else if (typeof value === 'boolean') patch = { remoteEnabled: value };
         break;
       default:
@@ -546,7 +616,10 @@ export class PowerManager {
     }
 
     if (!patch) return this.status();
-    const merged = mergePolicy(this.policy, patch);
+    if (nextConfiguredDefault !== undefined) {
+      this.configuredDefaultLeaseTtlMs = nextConfiguredDefault;
+    }
+    const merged = mergePolicy(this.policy, patch, this.configuredDefaultLeaseTtlMs);
     if (policiesEqual(merged, this.policy)) return this.status();
     this.policy = merged;
     this.leaseStore.setBounds(this.policy.defaultLeaseTtlMs, this.policy.maxLeaseTtlMs);
@@ -557,10 +630,13 @@ export class PowerManager {
   /** Re-read all `power.*` keys from `readConfig` (resetting cleared keys to defaults) and reconcile live OS inhibitors. */
   async reloadConfig(): Promise<PowerInhibitStatus> {
     if (this.stopped) return this.status();
-    this.hydratePolicyFromConfig(true);
     if (this.options.readConfig) {
-      const rawKeepAwake = this.options.readConfig('power.keepAwake');
-      this.ownerKeepAwakeEnabled = rawKeepAwake === true && this.holdsKeepAwakeHere();
+      const read = this.options.readConfig;
+      const patch = this.readPolicyPatchFromConfig(read);
+      const rawKeepAwake = read('power.keepAwake');
+      const nextKeepAwake = rawKeepAwake === true && this.holdsKeepAwakeHere();
+      this.applyHydratedPolicy(patch, true);
+      this.ownerKeepAwakeEnabled = nextKeepAwake;
       this.keepAwakePersistFailed = false;
     }
     await this.enqueue(() => this.reconcileAll());
@@ -585,7 +661,6 @@ export class PowerManager {
   /** Hold a named work inhibitor (idempotent per id). */
   holdWork(id: string, reason: string): void {
     if (this.stopped) return;
-    if (!this.policy.inhibitWhileWorking) return;
     const key = id.trim();
     if (!key) return;
     if (this.workSignals.holdNamed(key, reason)) {
@@ -672,13 +747,26 @@ export class PowerManager {
     const capMinutes = this.effectiveCapMinutes();
     const sleepEdgeStatus = this.sleepEdge.getStatus();
 
-    const keepAwakeActiveDemand =
-      this.policy.mode !== 'off'
-      && (
-        this.ownerKeepAwakeEnabled
-        || leases.length > 0
-        || (this.policy.mode === 'always-while-remote-enabled' && this.policy.remoteEnabled)
-      );
+    const demand = this.stopped
+      ? {
+          shouldHoldWork: false,
+          shouldHoldKeepAwake: false,
+          shouldHoldAny: false,
+          blockedByBattery: false,
+          batteryNote: null,
+          keepAwakeReasons: [] as readonly string[],
+          workReasons: [] as readonly string[],
+        }
+      : evaluateKeepAwakeDemand({
+          policy: this.policy,
+          powerSource: this.powerSource,
+          hasActiveWork: this.workSignals.hasActiveWork(this.cappedWork),
+          workReasons: allWorkReasons,
+          leases,
+          ownerKeepAwakeEnabled: this.ownerKeepAwakeEnabled,
+        });
+
+    const keepAwakeActiveDemand = !this.stopped && demand.keepAwakeReasons.length > 0;
 
     const workHeld = this.workHandle !== null;
     const keepAwakeHeld = this.keepAwakeHandle !== null;
@@ -689,11 +777,13 @@ export class PowerManager {
 
     const acquiredAt = this.keepAwakeHeldSince ?? this.workHeldSince ?? undefined;
 
-    const reason = this.blockedByBattery && this.batteryNote
-      ? this.batteryNote
-      : leases[leases.length - 1]?.reason
-        ?? allWorkReasons[0]
-        ?? (this.ownerKeepAwakeEnabled ? 'owner keep-awake toggle' : undefined);
+    const reason = this.stopped
+      ? undefined
+      : this.blockedByBattery && this.batteryNote
+        ? this.batteryNote
+        : (keepAwakeActiveDemand && leases.length > 0 ? leases[leases.length - 1]?.reason : undefined)
+          ?? demand.workReasons[0]
+          ?? (keepAwakeActiveDemand ? demand.keepAwakeReasons[demand.keepAwakeReasons.length - 1] : undefined);
 
     const keepAwakeGranted: readonly PowerInhibitClass[] = this.keepAwakeHandle?.grantedClasses ?? [];
     const keepAwakeDenied: readonly PowerInhibitClass[] = this.keepAwakeHandle?.deniedClasses ?? [];
@@ -763,9 +853,7 @@ export class PowerManager {
     return typeof val === 'boolean' ? val : fallback;
   }
 
-  private hydratePolicyFromConfig(resetClearedToDefault = false): void {
-    if (!this.options.readConfig) return;
-    const read = this.options.readConfig;
+  private readPolicyPatchFromConfig(read: (key: string) => unknown): PowerPolicyPatch {
     const patch: {
       mode?: KeepAwakePolicyMode;
       allowOnBattery?: boolean;
@@ -809,10 +897,43 @@ export class PowerManager {
     if (typeof rawRemoteEnabled === 'boolean') {
       patch.remoteEnabled = rawRemoteEnabled;
     }
+    return patch;
+  }
 
-    const base = resetClearedToDefault ? DEFAULT_POWER_POLICY : this.policy;
-    this.policy = mergePolicy(base, patch);
+  private applyHydratedPolicy(patch: PowerPolicyPatch, resetClearedToDefault: boolean): void {
+    if (patch.defaultLeaseTtlMs !== undefined && Number.isFinite(patch.defaultLeaseTtlMs)) {
+      this.configuredDefaultLeaseTtlMs = clampConfiguredDefaultTtl(patch.defaultLeaseTtlMs);
+    } else if (resetClearedToDefault) {
+      this.configuredDefaultLeaseTtlMs = this.baseConfiguredDefaultLeaseTtlMs;
+    }
+    const base = resetClearedToDefault ? this.basePolicy : this.policy;
+    this.policy = mergePolicy(base, patch, this.configuredDefaultLeaseTtlMs);
     this.leaseStore.setBounds(this.policy.defaultLeaseTtlMs, this.policy.maxLeaseTtlMs);
+  }
+
+  private hydratePolicyFromConfig(resetClearedToDefault = false): void {
+    if (!this.options.readConfig) return;
+    const patch = this.readPolicyPatchFromConfig(this.options.readConfig);
+    this.applyHydratedPolicy(patch, resetClearedToDefault);
+  }
+
+  private safeReleaseHandle(handle: PowerInhibitHandle | null | undefined): Promise<void> {
+    return Promise.resolve()
+      .then(() => handle?.release())
+      .catch(() => undefined);
+  }
+
+  private capExpiredWorkSignals(nowMs = this.now()): number {
+    const effectiveCapMs = this.effectiveCapMinutes() * 60_000;
+    let newlyCapped = 0;
+    for (const [id, entry] of this.workSignals.namedEntries()) {
+      if (!this.cappedWork.has(id) && nowMs - entry.startedAt >= effectiveCapMs) {
+        this.cappedWork.add(id);
+        newlyCapped += 1;
+      }
+    }
+    newlyCapped += this.workSignals.capExpiredCategories(nowMs, effectiveCapMs);
+    return newlyCapped;
   }
 
   private effectiveCapMinutes(): number {
@@ -862,6 +983,9 @@ export class PowerManager {
 
     const leases = this.leaseStore.list();
     const effectivePolicy: PowerPolicyConfig = this.policy;
+    const onAc = this.powerSource === 'ac';
+
+    this.capExpiredWorkSignals();
 
     const liveWorkReasons = this.workSignals.activeReasons(this.cappedWork);
     const hasLiveWork = this.workSignals.hasActiveWork(this.cappedWork);
@@ -879,13 +1003,24 @@ export class PowerManager {
     this.batteryNote = demand.batteryNote;
 
     // 1. Reconcile automatic work inhibitor
-    if (this.workHandle && demand.shouldHoldWork && this.workHandleMode !== effectivePolicy.inhibitMode) {
+    const workNeedsRefresh =
+      this.workHandle !== null
+      && demand.shouldHoldWork
+      && (
+        this.workHandleMode !== effectivePolicy.inhibitMode
+        || (
+          (this.seam.platform === 'darwin-caffeinate' || this.workHandle.backend === 'caffeinate')
+          && this.workHandleOnAc !== onAc
+        )
+      );
+    if (workNeedsRefresh && this.workHandle) {
       const prev = this.workHandle;
       this.workHandle = null;
       this.workHandleMode = null;
+      this.workHandleOnAc = null;
       this.workHeldSince = null;
       this.clearWorkCapTimer();
-      await prev.release().catch(() => undefined);
+      await this.safeReleaseHandle(prev);
       if (this.stopped) return;
     }
 
@@ -902,12 +1037,13 @@ export class PowerManager {
         handle = null;
       }
       if (handle && this.stopped) {
-        await handle.release().catch(() => undefined);
+        await this.safeReleaseHandle(handle);
         return;
       }
       this.workHandle = handle;
       if (handle) {
         this.workHandleMode = effectivePolicy.inhibitMode;
+        this.workHandleOnAc = onAc;
         this.workHeldSince = this.now();
         this.armWorkCap();
         this.watchHandleLoss(handle, 'work');
@@ -924,21 +1060,33 @@ export class PowerManager {
         const prev = this.workHandle;
         this.workHandle = null;
         this.workHandleMode = null;
+        this.workHandleOnAc = null;
         this.workHeldSince = null;
         this.clearWorkCapTimer();
-        await prev.release().catch(() => undefined);
+        await this.safeReleaseHandle(prev);
       }
     }
 
     if (this.stopped) return;
 
     // 2. Reconcile keep-awake / remote / lease inhibitor
-    if (this.keepAwakeHandle && demand.shouldHoldKeepAwake && this.keepAwakeHandleMode !== effectivePolicy.inhibitMode) {
+    const keepAwakeNeedsRefresh =
+      this.keepAwakeHandle !== null
+      && demand.shouldHoldKeepAwake
+      && (
+        this.keepAwakeHandleMode !== effectivePolicy.inhibitMode
+        || (
+          (this.seam.platform === 'darwin-caffeinate' || this.keepAwakeHandle.backend === 'caffeinate')
+          && this.keepAwakeHandleOnAc !== onAc
+        )
+      );
+    if (keepAwakeNeedsRefresh && this.keepAwakeHandle) {
       const prev = this.keepAwakeHandle;
       this.keepAwakeHandle = null;
       this.keepAwakeHandleMode = null;
+      this.keepAwakeHandleOnAc = null;
       this.keepAwakeHeldSince = null;
-      await prev.release().catch(() => undefined);
+      await this.safeReleaseHandle(prev);
       if (this.stopped) return;
     }
 
@@ -955,12 +1103,13 @@ export class PowerManager {
         handle = null;
       }
       if (handle && this.stopped) {
-        await handle.release().catch(() => undefined);
+        await this.safeReleaseHandle(handle);
         return;
       }
       this.keepAwakeHandle = handle;
       if (handle) {
         this.keepAwakeHandleMode = effectivePolicy.inhibitMode;
+        this.keepAwakeHandleOnAc = onAc;
         this.keepAwakeHeldSince = this.now();
         this.watchHandleLoss(handle, 'keep-awake');
       }
@@ -971,8 +1120,9 @@ export class PowerManager {
         const prev = this.keepAwakeHandle;
         this.keepAwakeHandle = null;
         this.keepAwakeHandleMode = null;
+        this.keepAwakeHandleOnAc = null;
         this.keepAwakeHeldSince = null;
-        await prev.release().catch(() => undefined);
+        await this.safeReleaseHandle(prev);
       }
     }
 
@@ -988,6 +1138,7 @@ export class PowerManager {
           const heldDurationMs = this.workHeldSince !== null ? nowMs - this.workHeldSince : 0;
           this.workHandle = null;
           this.workHandleMode = null;
+          this.workHandleOnAc = null;
           this.workHeldSince = null;
           this.clearWorkCapTimer();
           if (
@@ -1009,6 +1160,7 @@ export class PowerManager {
           const heldDurationMs = this.keepAwakeHeldSince !== null ? nowMs - this.keepAwakeHeldSince : 0;
           this.keepAwakeHandle = null;
           this.keepAwakeHandleMode = null;
+          this.keepAwakeHandleOnAc = null;
           this.keepAwakeHeldSince = null;
           if (
             this.keepAwakeLastLossAt === 0
@@ -1046,15 +1198,7 @@ export class PowerManager {
       void this.enqueue(async () => {
         if (this.workHandle !== cappedHandle || this.stopped) return;
         const firedAt = this.now();
-        const activeCapMs = this.effectiveCapMinutes() * 60_000;
-        let newlyCapped = 0;
-        for (const [id, entry] of this.workSignals.namedEntries()) {
-          if (!this.cappedWork.has(id) && firedAt - entry.startedAt >= activeCapMs) {
-            this.cappedWork.add(id);
-            newlyCapped += 1;
-          }
-        }
-        newlyCapped += this.workSignals.capExpiredCategories(firedAt, activeCapMs);
+        const newlyCapped = this.capExpiredWorkSignals(firedAt);
 
         if (newlyCapped === 0) {
           this.armWorkCap();
@@ -1070,8 +1214,9 @@ export class PowerManager {
         const prev = this.workHandle;
         this.workHandle = null;
         this.workHandleMode = null;
+        this.workHandleOnAc = null;
         this.workHeldSince = null;
-        await prev?.release().catch(() => undefined);
+        await this.safeReleaseHandle(prev);
         await this.reconcileAll();
       });
     }, delayMs);

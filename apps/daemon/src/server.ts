@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir, networkInterfaces, userInfo } from 'node:os';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -19,7 +19,6 @@ import {
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
-  RENDER_GRADE_SESSION_DOMAINS,
   type AutonomyLevel,
   type DriverId,
   type EventDomain,
@@ -209,6 +208,7 @@ function validateWorkspacePath(rawPath: string): string {
 const SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES: ReadonlySet<string> = new Set([
   'amazonaws.com',
   'railway.app',
+  'ts.net',
   'ngrok.io',
   'ngrok-free.app',
   'ngrok.app',
@@ -235,8 +235,8 @@ export function isValidWildcardOriginPattern(entry: string): boolean {
       : '';
   if (!suffix || suffix.includes('*') || suffix.includes(':') || suffix.includes('/')) return false;
   if (isPublicSuffix(suffix) || SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES.has(suffix)) return false;
-  const labels = suffix.split('.').filter(Boolean);
-  // Require at least 2 domain labels after `*.` (e.g. `*.example.com`, `*.tailnet.ts.net`), blocking `*.com` & public suffixes
+  const labels = suffix.split('.');
+  // Require at least 2 non-empty domain labels after `*.` (e.g. `*.example.com`, `*.tailnet.ts.net`), blocking `*.com`, trailing/double dots, & public suffixes
   return labels.length >= 2 && labels.every((l) => /^[a-z0-9-]+$/.test(l));
 }
 
@@ -368,8 +368,9 @@ function securityHeaders(): Record<string, string> {
     'x-content-type-options': 'nosniff',
     'x-frame-options': 'SAMEORIGIN',
     'referrer-policy': 'no-referrer',
+    // W3C CSP3 host-source grammar forbids IPv6 bracket literals (`[::1]`); `'self'` already covers same-origin HTTP/WS on IPv6 loopback.
     'content-security-policy':
-      "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:* http://[::1]:*; media-src 'self' data: blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* ws://[::1]:* http://127.0.0.1:* http://localhost:* http://[::1]:*; frame-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*;",
+      "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; frame-src 'self' http://127.0.0.1:* http://localhost:*;",
   };
 }
 
@@ -497,11 +498,20 @@ function isRelayedHttpRequest(headers: Headers, transport: RequestTransportKind)
     || transport === 'remote-unpaired';
 }
 
+type DeviceAuthKind = 'device' | 'peer';
+
+function deviceAuthKindFromToken(rawToken: string): DeviceAuthKind | undefined {
+  if (rawToken.startsWith('gvdev_')) return 'device';
+  if (rawToken.startsWith('gvpeer_')) return 'peer';
+  return undefined;
+}
+
 interface WsData {
   principal?: AuthPrincipal | undefined;
   rawToken?: string | undefined;
   cookieId?: string | undefined;
   cookieCloser?: (() => void) | undefined;
+  deviceWsEntry?: { readonly deviceId: string; readonly authKind: DeviceAuthKind; readonly close: () => void } | undefined;
   presentedRelayCode?: string | undefined;
   relayCodeEntry?: { readonly relayCode: string; readonly close: () => void } | undefined;
   transport?: RequestTransportKind | undefined;
@@ -1011,8 +1021,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   };
   const activeSseClients = new Set<{
     readonly deviceId?: string | undefined;
+    readonly authKind?: DeviceAuthKind | undefined;
     readonly cookieId?: string | undefined;
     readonly relayCode?: string | undefined;
+    readonly close: () => void;
+  }>();
+  const activeDeviceWsEntries = new Set<{
+    readonly deviceId: string;
+    readonly authKind: DeviceAuthKind;
     readonly close: () => void;
   }>();
   const activeRelayCodeWsEntries = new Set<{ readonly relayCode: string; readonly close: () => void }>();
@@ -1804,12 +1820,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
   const github = new GitHubForgeService({ secretResolver: (k) => secrets.resolveRef(k) });
 
-  // Track active driver sessions (including exposure/cwd/reasoning/permissionMode/isNonOwner/mcpGeneration snapshot so changes refresh or evict cleanly), delegation depth, and child sessions
+  // Track active driver sessions (including exposure/cwd/reasoning/systemPrompt/permissionMode/isNonOwner/mcpGeneration snapshot so changes refresh or evict cleanly), delegation depth, and child sessions
   const activeDriverSessions = new Map<string, {
     session: DriverSession;
     model?: string | undefined;
     cwd: string;
     reasoningEffort?: ReasoningEffort | undefined;
+    systemPrompt?: string | undefined;
     exposed: boolean;
     permissionMode: PermissionMode;
     isNonOwner: boolean;
@@ -2422,7 +2439,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const exposed = exposure.isExposed(ctx.session.id) || nonOwner;
         const reasoning = (ov?.reasoningEffort as ReasoningEffort | undefined)
           ?? sink.getSetting<ReasoningEffort | undefined>('model.reasoningEffort', undefined);
-        return { ov, effPermMode, nonOwner, exposed, reasoning };
+        const baseSystemPrompt = buildSystemPromptForSession(cwd, ctx.session.id);
+        const systemPrompt = [baseSystemPrompt, ov?.systemPrompt]
+          .filter((s): s is string => Boolean(s && s.trim()))
+          .join('\n\n') || undefined;
+        return { ov, effPermMode, nonOwner, exposed, reasoning, systemPrompt };
       };
       let liveSec = readLiveSessionSecurity();
       let cached = activeDriverSessions.get(ctx.session.id);
@@ -2440,6 +2461,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           && !(!entry.exposed && sec.exposed)
           && entry.permissionMode === sec.effPermMode
           && !(!entry.isNonOwner && sec.nonOwner)
+          && entry.systemPrompt === sec.systemPrompt
           && !needsReasoningRecreate
           && !needsModelRecreate
         );
@@ -2542,11 +2564,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             nonOwner: attemptNonOwner,
             exposed: attemptExposed,
             reasoning: attemptReasoning,
+            systemPrompt: attemptSystemPrompt,
           } = liveSec;
-          const baseSystemPrompt = buildSystemPromptForSession(cwd, ctx.session.id);
-          const systemPrompt = [baseSystemPrompt, attemptOv?.systemPrompt]
-            .filter((s): s is string => Boolean(s && s.trim()))
-            .join('\n\n') || undefined;
           const started = await driver.startSession({
             sessionId: ctx.session.id,
             cwd,
@@ -2554,7 +2573,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             permissionMode: attemptPermMode,
             ...(attemptOv?.turnInputParty ? { turnInputParty: attemptOv.turnInputParty } : {}),
             ...(attemptReasoning ? { reasoningEffort: attemptReasoning } : {}),
-            ...(systemPrompt ? { systemPrompt } : {}),
+            ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
             ...(mcpServers.length > 0 ? { mcpServers } : {}),
             ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
           });
@@ -2571,6 +2590,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               latest.effPermMode !== attemptPermMode
               || (!attemptNonOwner && latest.nonOwner)
               || (!attemptExposed && latest.exposed)
+              || latest.systemPrompt !== attemptSystemPrompt
+              || latest.reasoning !== attemptReasoning
               || (driver.id !== 'native' && mcpConfigGeneration !== attemptMcpGen);
             if (boundaryChanged) {
               if (attempt >= MAX_STARTUP_SECURITY_RETRIES) {
@@ -2588,6 +2609,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               nonOwner: attemptNonOwner,
               exposed: attemptExposed,
               reasoning: attemptReasoning,
+              systemPrompt: attemptSystemPrompt,
             };
           } catch (err) {
             if (!keepStarted) {
@@ -2605,6 +2627,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           model: ctx.session.model,
           cwd,
           reasoningEffort: liveSec.reasoning,
+          systemPrompt: liveSec.systemPrompt,
           exposed: liveSec.exposed,
           permissionMode: liveSec.effPermMode,
           isNonOwner: liveSec.nonOwner,
@@ -2821,6 +2844,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       triggerOriginSessions.delete(ev.sessionId);
       delegationDepth.delete(ev.sessionId);
       turnInjectionHistory.deleteSession(ev.sessionId);
+      nativeDriver?.compactionSnapshots.deleteSession(ev.sessionId);
       activePaymentsHandle?.windows.cancelSessionWindows(ev.sessionId);
       activePaymentsHandle?.cardStore.clearSessionSecurityCodes(ev.sessionId);
       activePaymentsHandle?.redactor.disarmSession(ev.sessionId);
@@ -3053,13 +3077,26 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const WS_TICKET_TTL_MS = 15_000;
   const activeWsOutboxes = new Set<WebSocketOutbox>();
   let wsEventsDropped = 0;
-  const disconnectSseDevice = (deviceId?: string): void => {
+  const disconnectSseDevice = (deviceId?: string, authKind?: DeviceAuthKind): void => {
     for (const client of [...activeSseClients]) {
       if (!client.deviceId) continue;
+      if (authKind !== undefined && client.authKind !== authKind) continue;
       if (deviceId === undefined || client.deviceId === deviceId) {
         activeSseClients.delete(client);
         try { client.close(); } catch { /* already closed */ }
       }
+    }
+  };
+  const disconnectWsDevice = (deviceId?: string, authKind?: DeviceAuthKind): void => {
+    for (const entry of [...activeDeviceWsEntries]) {
+      if (authKind !== undefined && entry.authKind !== authKind) continue;
+      if (deviceId === undefined || entry.deviceId === deviceId) {
+        activeDeviceWsEntries.delete(entry);
+        try { entry.close(); } catch { /* already closed */ }
+      }
+    }
+    if (authKind === undefined) {
+      hubRef?.disconnectDevice(deviceId);
     }
   };
   const revokeCookieConnections = (cookieId: string): void => {
@@ -3098,9 +3135,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
     return true;
   };
-  const revokeBrowserSessions = (deviceId?: string): void => {
+  const revokeBrowserSessions = (deviceId?: string, authKind?: DeviceAuthKind): void => {
     for (const [cookieId, entry] of [...browserSessions.entries()]) {
       if (!entry.deviceId) continue;
+      if (authKind !== undefined && deviceAuthKindFromToken(entry.rawToken) !== authKind) continue;
       if (deviceId === undefined || entry.deviceId === deviceId) {
         browserSessions.delete(cookieId);
         revokeCookieConnections(cookieId);
@@ -3109,6 +3147,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const targetKey = deviceId === undefined ? undefined : `device:${deviceId}`;
     for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
       if (ticketVal.principalKey === 'owner') continue;
+      if (authKind !== undefined && deviceAuthKindFromToken(ticketVal.rawToken) !== authKind) continue;
       if (targetKey === undefined || ticketVal.principalKey === targetKey) {
         wsTickets.delete(ticketKey);
       }
@@ -3127,8 +3166,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     ...(defaultUpdaterBinaryPath ? { binaryPath: defaultUpdaterBinaryPath } : {}),
     ...(options.autoUpdate ?? {}),
     releasesUrlNow: options.autoUpdate?.releasesUrlNow ?? (() => {
-      const saved = sink.getSetting<unknown>('update.releasesUrl', null);
-      return typeof saved === 'string' && saved.trim() ? saved.trim() : options.autoUpdate?.releasesLatestUrl;
+      if (sink.hasSetting('update.releasesUrl')) {
+        const saved = sink.getSetting<unknown>('update.releasesUrl', null);
+        return typeof saved === 'string' && saved.trim() ? saved.trim() : undefined;
+      }
+      return options.autoUpdate?.releasesLatestUrl;
     }),
     isIdle: options.autoUpdate?.isIdle ?? isDaemonIdle,
     describeActiveWork: options.autoUpdate?.describeActiveWork ?? (() => {
@@ -3242,9 +3284,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         setRelayReachabilityController(null);
       }
       if (!svc) {
-        revokeBrowserSessions();
-        hubRef?.disconnectDevice();
-        disconnectSseDevice();
+        revokeBrowserSessions(undefined, 'device');
+        disconnectWsDevice(undefined, 'device');
+        disconnectSseDevice(undefined, 'device');
         severRevokedRelayPipes('module-disabled');
       } else {
         setRelayReachabilityController(createRelayReachabilityForService(svc));
@@ -3281,16 +3323,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     onPeerLinksReady: (st) => {
       peerLinksStore = st;
       if (!st) {
-        revokeBrowserSessions();
-        hubRef?.disconnectDevice();
-        disconnectSseDevice();
+        revokeBrowserSessions(undefined, 'peer');
+        disconnectWsDevice(undefined, 'peer');
+        disconnectSseDevice(undefined, 'peer');
       }
     },
-    onDeviceRevoked: (deviceId) => {
-      revokeBrowserSessions(deviceId);
-      hubRef?.disconnectDevice(deviceId);
-      disconnectSseDevice(deviceId);
-      severRevokedRelayPipes('device-revoked');
+    onDeviceRevoked: (deviceId, authKind) => {
+      revokeBrowserSessions(deviceId, authKind);
+      disconnectWsDevice(deviceId, authKind);
+      disconnectSseDevice(deviceId, authKind);
+      if (authKind !== 'peer') {
+        severRevokedRelayPipes('device-revoked');
+      }
     },
     getCallerPrincipal: () => {
       const p = requestPrincipalStorage.getStore();
@@ -4877,6 +4921,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           };
         },
       });
+      const buildAutonomyFallbackMeta = (configuredLevel: AutonomyLevel) => {
+        const decisionModelAvailable = Boolean(currentJudgmentPort);
+        const requiresDecisionModel = configuredLevel === 'medium' || configuredLevel === 'high';
+        const fallbackActive = requiresDecisionModel && !decisionModelAvailable;
+        const effectiveLevel: AutonomyLevel = fallbackActive ? 'low' : configuredLevel;
+        return {
+          configuredLevel,
+          effectiveLevel,
+          decisionModelAvailable,
+          fallbackActive,
+          ...(fallbackActive
+            ? {
+                fallbackReason:
+                  'No decision model configured; running at highest model-free autonomy (low / HITL)',
+              }
+            : {}),
+        };
+      };
       ctx.registerRpc({
         method: 'autonomy.get',
         riskClass: 'read',
@@ -4889,9 +4951,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             typeof saved === 'string' && AutonomyLevelSchema.safeParse(saved).success
               ? (saved as AutonomyLevel)
               : permissionModeToAutonomyLevel(mode);
+          const fallbackMeta = buildAutonomyFallbackMeta(level);
           return {
             level,
+            ...fallbackMeta,
             spec: getAutonomyLevelSpec(level),
+            effectiveSpec: getAutonomyLevelSpec(fallbackMeta.effectiveLevel),
             levels: AUTONOMY_LEVEL_SPECS,
             permissionMode: mode,
           };
@@ -4913,7 +4978,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               await active.session.stop().catch(() => {});
             }
           }
-          return { ok: true, level: parsed, spec, permissionMode: spec.permissionMode };
+          const fallbackMeta = buildAutonomyFallbackMeta(parsed);
+          return {
+            ok: true,
+            level: parsed,
+            ...fallbackMeta,
+            spec,
+            effectiveSpec: getAutonomyLevelSpec(fallbackMeta.effectiveLevel),
+            permissionMode: spec.permissionMode,
+          };
         },
       });
       ctx.registerRpc({
@@ -5049,8 +5122,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               }
             }
           }
-          if (p.key === 'update.releasesUrl' && !autoUpdater.isEnabled()) {
-            autoUpdater.pause();
+          if (p.key === 'update.releasesUrl') {
+            if (autoUpdater.isEnabled()) {
+              autoUpdater.start();
+            } else {
+              autoUpdater.pause();
+            }
           }
           if (p.key.startsWith('decision.')) {
             policy.setJevEvaluator(buildJevEvaluator());
@@ -6235,7 +6312,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       readonly upgradeWs?: ((r: Request, opts: { readonly headers?: Record<string, string> | undefined; readonly data: WsData }) => boolean) | undefined;
     },
   ): Response | Promise<Response> | undefined => {
-      if (daemonStopped) {
+      if (daemonStopped || sink.isClosed()) {
         return new Response('Service Unavailable', { status: 503 });
       }
       const url = new URL(req.url);
@@ -6354,7 +6431,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         readonly nextAction?: string | undefined;
         readonly next?: readonly string[] | undefined;
       } | null> => {
-        if (sink.getSetting<boolean>('remote.requireStepUpForMutations', false) !== true) {
+        if (daemonStopped || sink.isClosed()) {
+          return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+        }
+        let stepUpRequired = false;
+        try {
+          stepUpRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+        } catch {
+          if (daemonStopped || sink.isClosed()) {
+            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+          }
+          stepUpRequired = true;
+        }
+        if (!stepUpRequired) {
           return null;
         }
         if (!isMutatingMethod(input.bindingMethod)) {
@@ -6375,21 +6464,37 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const { expectedOrigins, expectedRpId } = resolveStepUpWebAuthnExpectations(input.boundPort, input.validatedOrigin);
         const principalId = input.principal.kind === 'owner' ? 'owner' : input.principal.deviceId;
         const activeRid = relayReachabilityController?.rendezvousId ?? undefined;
-        const decision = await remoteAccessService.stepUp.evaluateStepUp({
-          viaRelay: true,
-          mutating: true,
-          requireStepUp: true,
-          binding: {
-            method: input.bindingMethod,
-            path: input.bindingPath,
-            principalId,
-            ...(activeRid ? { rendezvousId: activeRid } : {}),
-          },
-          expectedOrigin: expectedOrigins,
-          expectedRpId,
-          assertionHeader: input.assertionHeader,
-          requireUserVerification: true,
-        });
+        let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
+        try {
+          decision = await remoteAccessService.stepUp.evaluateStepUp({
+            viaRelay: true,
+            mutating: true,
+            requireStepUp: true,
+            binding: {
+              method: input.bindingMethod,
+              path: input.bindingPath,
+              principalId,
+              ...(activeRid ? { rendezvousId: activeRid } : {}),
+            },
+            expectedOrigin: expectedOrigins,
+            expectedRpId,
+            assertionHeader: input.assertionHeader,
+            requireUserVerification: true,
+          });
+        } catch {
+          if (daemonStopped || sink.isClosed()) {
+            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+          }
+          return {
+            ok: false,
+            code: 'STEP_UP_REQUIRED',
+            message: 'Step-up verification failed.',
+            status: 428,
+          };
+        }
+        if (daemonStopped || sink.isClosed()) {
+          return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+        }
         if (!decision.allowed) {
           return {
             ok: false,
@@ -6401,7 +6506,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             ...(decision.next ? { next: decision.next } : {}),
           };
         }
-        if (!remoteAccessService && sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true) {
+        let stillRequired = false;
+        try {
+          if (daemonStopped || sink.isClosed()) {
+            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+          }
+          stillRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+        } catch {
+          if (daemonStopped || sink.isClosed()) {
+            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+          }
+          stillRequired = true;
+        }
+        if (!remoteAccessService && stillRequired) {
           return {
             ok: false,
             code: 'STEP_UP_REQUIRED',
@@ -6442,7 +6559,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         readonly nextAction?: string | undefined;
         readonly next?: readonly string[] | undefined;
       } | null> => {
-        if (sink.getSetting<boolean>('remote.requireStepUpForMutations', false) !== true) {
+        if (daemonStopped || sink.isClosed()) {
+          return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+        }
+        let stepUpRequired = false;
+        try {
+          stepUpRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+        } catch {
+          if (daemonStopped || sink.isClosed()) {
+            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+          }
+          stepUpRequired = true;
+        }
+        if (!stepUpRequired) {
           return null;
         }
         // Bootstrap exemption: allow relayed callers to mint a step-up challenge without deadlock
@@ -6481,22 +6610,38 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           : undefined;
         const principalId = input.principal.kind === 'owner' ? 'owner' : input.principal.deviceId;
         const activeRid = relayReachabilityController?.rendezvousId ?? undefined;
-        const decision = await remoteAccessService.stepUp.evaluateStepUp({
-          viaRelay: true,
-          methodFacts: { riskClass },
-          requireStepUp: true,
-          binding: {
-            method: input.bindingMethod,
-            path: input.bindingPath,
-            principalId,
-            ...(paramSessionId ? { sessionId: paramSessionId } : {}),
-            ...(activeRid ? { rendezvousId: activeRid } : {}),
-          },
-          expectedOrigin: expectedOrigins,
-          expectedRpId,
-          assertionHeader: input.assertionHeader,
-          requireUserVerification: true,
-        });
+        let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
+        try {
+          decision = await remoteAccessService.stepUp.evaluateStepUp({
+            viaRelay: true,
+            methodFacts: { riskClass },
+            requireStepUp: true,
+            binding: {
+              method: input.bindingMethod,
+              path: input.bindingPath,
+              principalId,
+              ...(paramSessionId ? { sessionId: paramSessionId } : {}),
+              ...(activeRid ? { rendezvousId: activeRid } : {}),
+            },
+            expectedOrigin: expectedOrigins,
+            expectedRpId,
+            assertionHeader: input.assertionHeader,
+            requireUserVerification: true,
+          });
+        } catch {
+          if (daemonStopped || sink.isClosed()) {
+            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+          }
+          return {
+            ok: false,
+            code: 'STEP_UP_REQUIRED',
+            message: 'Step-up verification failed.',
+            status: 428,
+          };
+        }
+        if (daemonStopped || sink.isClosed()) {
+          return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+        }
         if (!decision.allowed) {
           return {
             ok: false,
@@ -6508,7 +6653,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             ...(decision.next ? { next: decision.next } : {}),
           };
         }
-        if (!remoteAccessService && sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true) {
+        let stillRequired = false;
+        try {
+          if (daemonStopped || sink.isClosed()) {
+            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+          }
+          stillRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+        } catch {
+          if (daemonStopped || sink.isClosed()) {
+            return { ok: false, code: 'SERVICE_UNAVAILABLE', message: 'Service Unavailable', status: 503 };
+          }
+          stillRequired = true;
+        }
+        if (!remoteAccessService && stillRequired) {
           return {
             ok: false,
             code: 'STEP_UP_REQUIRED',
@@ -6561,11 +6718,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             if (req.signal.aborted) {
               return withCors(new Response('Client Closed Request', { status: 499 }));
             }
+            if (daemonStopped || sink.isClosed()) {
+              return withCors(new Response('Service Unavailable', { status: 503 }));
+            }
             if (stepUpBlock) {
               return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
-            }
-            if (daemonStopped) {
-              return withCors(new Response('Service Unavailable', { status: 503 }));
             }
             const postStepUpAuth = resolveRequestAuth(req);
             if (!isSameAuthContinuity(authRes, postStepUpAuth)) {
@@ -6662,11 +6819,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             if (req.signal.aborted) {
               return withCors(new Response('Client Closed Request', { status: 499 }));
             }
+            if (daemonStopped || sink.isClosed()) {
+              return withCors(new Response('Service Unavailable', { status: 503 }));
+            }
             if (stepUpBlock) {
               return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
-            }
-            if (daemonStopped) {
-              return withCors(new Response('Service Unavailable', { status: 503 }));
             }
             const postStepUpAuth = resolveRequestAuth(req);
             if (!isSameAuthContinuity(authRes, postStepUpAuth)) {
@@ -6951,7 +7108,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             };
 
             const clientHandle = {
-              ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
+              ...(principal.kind === 'device'
+                ? { deviceId: principal.deviceId, authKind: (isPeerSse ? 'peer' : 'device') as DeviceAuthKind }
+                : {}),
               ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
               ...(ssePresentedRelayCode ? { relayCode: ssePresentedRelayCode } : {}),
               close: () => {
@@ -7109,11 +7268,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             if (req.signal.aborted) {
               return withCors(new Response('Client Closed Request', { status: 499 }));
             }
+            if (daemonStopped || sink.isClosed()) {
+              return withCors(new Response('Service Unavailable', { status: 503 }));
+            }
             if (stepUpBlock) {
               return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
-            }
-            if (daemonStopped) {
-              return withCors(new Response('Service Unavailable', { status: 503 }));
             }
             const postStepUpAuth = resolveRequestAuth(req);
             if (!isSameAuthContinuity(authRes, postStepUpAuth) || postStepUpAuth.principal.kind !== 'owner') {
@@ -7259,11 +7418,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               if (req.signal.aborted) {
                 return withCors(new Response('Client Closed Request', { status: 499 }));
               }
+              if (daemonStopped || sink.isClosed()) {
+                return withCors(new Response('Service Unavailable', { status: 503 }));
+              }
               if (stepUpBlock) {
                 return withCors(Response.json(stepUpBlock, { status: stepUpBlock.status }));
-              }
-              if (daemonStopped) {
-                return withCors(new Response('Service Unavailable', { status: 503 }));
               }
               const postStepUpAuth = resolveRequestAuth(req);
               if (!isSameAuthContinuity(authRes, postStepUpAuth)) {
@@ -7307,27 +7466,96 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
       // Serve built WebUI static assets if configured (strict realpath containment)
       if (options.webDistDir && existsSync(options.webDistDir)) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          return new Response('Method Not Allowed', {
+            status: 405,
+            headers: {
+              allow: 'GET, HEAD',
+              ...securityHeaders(),
+            },
+          });
+        }
+        const rawPathMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]+([^?#]*)/.exec(req.url);
+        const rawPathname = rawPathMatch ? rawPathMatch[1]! : url.pathname;
+        let decodedRawPath: string;
         let decodedPath: string;
         try {
+          decodedRawPath = decodeURIComponent(rawPathname);
           decodedPath = decodeURIComponent(url.pathname);
         } catch {
           return new Response('Bad Request', { status: 400 });
         }
-        const distRoot = realpathSync(resolve(options.webDistDir));
+        if (
+          decodedRawPath.includes('\0')
+          || decodedPath.includes('\0')
+          || rawPathname.includes('\0')
+          || url.pathname.includes('\0')
+        ) {
+          return new Response('Bad Request', { status: 400 });
+        }
+        const classifyStaticPathError = (err: unknown): 400 | 403 | 'enoent' | null => {
+          const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+          const msg = err instanceof Error ? err.message : String(err);
+          if (code === 'ENAMETOOLONG') return 400;
+          if (code === 'ELOOP' || code === 'EACCES' || code === 'EPERM' || msg.includes('Too many symlink hops')) {
+            return 403;
+          }
+          if (code === 'ENOENT' || code === 'ENOTDIR') return 'enoent';
+          return null;
+        };
+        let distRoot: string;
+        try {
+          distRoot = realpathSync(resolve(options.webDistDir));
+        } catch (err) {
+          const classified = classifyStaticPathError(err);
+          if (classified === 400) return new Response('Bad Request', { status: 400 });
+          if (classified === 403) return new Response('Forbidden', { status: 403 });
+          return new Response('Not Found', { status: 404 });
+        }
+        const rawRel = decodedRawPath === '/' || decodedRawPath === '' ? 'index.html' : decodedRawPath.replace(/^\/+/, '');
+        const rawCandidate = resolve(distRoot, rawRel);
+        if (rawCandidate !== distRoot && !rawCandidate.startsWith(`${distRoot}${sep}`)) {
+          return new Response('Forbidden', { status: 403 });
+        }
         const rel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
         const candidate = resolve(distRoot, rel);
-        if (
-          (candidate === distRoot || candidate.startsWith(`${distRoot}${sep}`))
-          && existsSync(candidate)
-        ) {
-          const realCandidate = realpathSync(candidate);
-          if (
-            realCandidate.startsWith(`${distRoot}${sep}`)
-            && statSync(realCandidate).isFile()
-          ) {
+        if (candidate !== distRoot && !candidate.startsWith(`${distRoot}${sep}`)) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        let resolvedCandidate: string | null = null;
+        try {
+          resolvedCandidate = resolvePathThroughSymlinks(candidate);
+        } catch (err) {
+          const classified = classifyStaticPathError(err);
+          if (classified === 400) return new Response('Bad Request', { status: 400 });
+          if (classified === 403) return new Response('Forbidden', { status: 403 });
+          if (classified !== 'enoent') return new Response('Bad Request', { status: 400 });
+        }
+        if (resolvedCandidate !== null && resolvedCandidate !== distRoot && !resolvedCandidate.startsWith(`${distRoot}${sep}`)) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        if (existsSync(candidate)) {
+          let realCandidate: string | null = null;
+          let isCandidateFile = false;
+          try {
+            realCandidate = realpathSync(candidate);
+            if (realCandidate !== distRoot && !realCandidate.startsWith(`${distRoot}${sep}`)) {
+              return new Response('Forbidden', { status: 403 });
+            }
+            isCandidateFile = realCandidate.startsWith(`${distRoot}${sep}`) && statSync(realCandidate).isFile();
+          } catch (err) {
+            const classified = classifyStaticPathError(err);
+            if (classified === 400) return new Response('Bad Request', { status: 400 });
+            if (classified === 403) return new Response('Forbidden', { status: 403 });
+            if (classified !== 'enoent') return new Response('Bad Request', { status: 400 });
+          }
+          if (realCandidate && isCandidateFile) {
             const noCacheShell = rel === 'sw.js' || rel === 'index.html';
-            return new Response(Bun.file(realCandidate), {
+            const file = Bun.file(realCandidate);
+            return new Response(req.method === 'HEAD' ? null : file, {
               headers: {
+                ...(file.type ? { 'content-type': file.type } : {}),
+                'content-length': String(file.size),
                 ...securityHeaders(),
                 ...(noCacheShell ? { 'cache-control': 'no-cache' } : {}),
               },
@@ -7336,12 +7564,31 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
         const fallback = join(distRoot, 'index.html');
         if (existsSync(fallback)) {
-          return new Response(Bun.file(fallback), {
-            headers: {
-              ...securityHeaders(),
-              'cache-control': 'no-cache',
-            },
-          });
+          let realFallback: string | null = null;
+          let isFallbackFile = false;
+          try {
+            realFallback = realpathSync(fallback);
+            if (!realFallback.startsWith(`${distRoot}${sep}`) || !statSync(realFallback).isFile()) {
+              return new Response('Forbidden', { status: 403 });
+            }
+            isFallbackFile = true;
+          } catch (err) {
+            const classified = classifyStaticPathError(err);
+            if (classified === 400) return new Response('Bad Request', { status: 400 });
+            if (classified === 403) return new Response('Forbidden', { status: 403 });
+            if (classified !== 'enoent') return new Response('Not Found', { status: 404 });
+          }
+          if (realFallback && isFallbackFile) {
+            const fallbackFile = Bun.file(realFallback);
+            return new Response(req.method === 'HEAD' ? null : fallbackFile, {
+              headers: {
+                ...(fallbackFile.type ? { 'content-type': fallbackFile.type } : {}),
+                'content-length': String(fallbackFile.size),
+                ...securityHeaders(),
+                'cache-control': 'no-cache',
+              },
+            });
+          }
         }
       }
       return new Response('Not Found', { status: 404 });
@@ -7387,6 +7634,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           const handlers = ws.data.handlers;
           ws.data.handlers = undefined;
           handlers?.onClose();
+          if (ws.data.deviceWsEntry) {
+            activeDeviceWsEntries.delete(ws.data.deviceWsEntry);
+            ws.data.deviceWsEntry = undefined;
+          }
           if (ws.data.relayCodeEntry) {
             activeRelayCodeWsEntries.delete(ws.data.relayCodeEntry);
             ws.data.relayCodeEntry = undefined;
@@ -7457,8 +7708,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           set.add(cookieCloser);
         }
         const peerWs = isPeerPrincipal(principal);
+        if (principal.kind === 'device') {
+          const deviceWsEntry = {
+            deviceId: principal.deviceId,
+            authKind: (peerWs ? 'peer' : 'device') as DeviceAuthKind,
+            close: () => detachAndClose(4003, 'Device revoked'),
+          };
+          ws.data.deviceWsEntry = deviceWsEntry;
+          activeDeviceWsEntries.add(deviceWsEntry);
+        }
         const checkWsSessionAndRelayAlive = (): { readonly code: string; readonly message: string; readonly status: number } | null => {
-          if (daemonStopped) {
+          if (daemonStopped || sink.isClosed()) {
             detachAndClose(1001, 'Daemon shutting down');
             return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
           }
@@ -7546,7 +7806,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             if (preCheckFailure) {
               return preCheckFailure;
             }
-            if (ws.data.isRelayed !== true || sink.getSetting<boolean>('remote.requireStepUpForMutations', false) !== true) {
+            if (ws.data.isRelayed !== true) {
+              return null;
+            }
+            let stepUpRequired = false;
+            try {
+              if (daemonStopped || sink.isClosed()) {
+                detachAndClose(1001, 'Daemon shutting down');
+                return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+              }
+              stepUpRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+            } catch {
+              if (daemonStopped || sink.isClosed()) {
+                detachAndClose(1001, 'Daemon shutting down');
+                return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+              }
+              stepUpRequired = true;
+            }
+            if (!stepUpRequired) {
               return null;
             }
             const live = ws.data.principal;
@@ -7591,22 +7868,31 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               : undefined;
             const principalId = live.kind === 'owner' ? 'owner' : live.deviceId;
             const activeRid = relayReachabilityController?.rendezvousId ?? undefined;
-            const decision = await remoteAccessService.stepUp.evaluateStepUp({
-              viaRelay: true,
-              methodFacts: { riskClass },
-              requireStepUp: true,
-              binding: {
-                method: 'WS',
-                path: methodName,
-                principalId,
-                ...(paramSessionId ? { sessionId: paramSessionId } : {}),
-                ...(activeRid ? { rendezvousId: activeRid } : {}),
-              },
-              expectedOrigin: [...expectedOrigins],
-              expectedRpId,
-              assertionHeader,
-              requireUserVerification: true,
-            });
+            let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
+            try {
+              decision = await remoteAccessService.stepUp.evaluateStepUp({
+                viaRelay: true,
+                methodFacts: { riskClass },
+                requireStepUp: true,
+                binding: {
+                  method: 'WS',
+                  path: methodName,
+                  principalId,
+                  ...(paramSessionId ? { sessionId: paramSessionId } : {}),
+                  ...(activeRid ? { rendezvousId: activeRid } : {}),
+                },
+                expectedOrigin: [...expectedOrigins],
+                expectedRpId,
+                assertionHeader,
+                requireUserVerification: true,
+              });
+            } catch {
+              if (daemonStopped || sink.isClosed()) {
+                detachAndClose(1001, 'Daemon shutting down');
+                return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+              }
+              return { code: 'STEP_UP_REQUIRED', message: 'Step-up verification failed.', status: 428 };
+            }
             const postCheckFailure = checkWsSessionAndRelayAlive();
             if (postCheckFailure) {
               return postCheckFailure;
@@ -7621,7 +7907,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
                 ...(decision.next ? { next: decision.next } : {}),
               };
             }
-            if (!remoteAccessService && sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true) {
+            let stillRequired = false;
+            try {
+              if (daemonStopped || sink.isClosed()) {
+                detachAndClose(1001, 'Daemon shutting down');
+                return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+              }
+              stillRequired = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
+            } catch {
+              if (daemonStopped || sink.isClosed()) {
+                detachAndClose(1001, 'Daemon shutting down');
+                return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
+              }
+              stillRequired = true;
+            }
+            if (!remoteAccessService && stillRequired) {
               return {
                 code: 'STEP_UP_REQUIRED',
                 refusalCode: 'no-credentials-registered',
@@ -7719,6 +8019,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       close(ws) {
         ws.data.handlers?.onClose();
         ws.data.handlers = undefined;
+        if (ws.data.deviceWsEntry) {
+          activeDeviceWsEntries.delete(ws.data.deviceWsEntry);
+          ws.data.deviceWsEntry = undefined;
+        }
         if (ws.data.relayCodeEntry) {
           activeRelayCodeWsEntries.delete(ws.data.relayCodeEntry);
           ws.data.relayCodeEntry = undefined;
@@ -7790,6 +8094,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       try { browserSessions.clear(); } catch { /* ignore */ }
       try { wsTickets.clear(); } catch { /* ignore */ }
       try { activeCookieWsClosers.clear(); } catch { /* ignore */ }
+      try { activeDeviceWsEntries.clear(); } catch { /* ignore */ }
       try { activeRelayCodeWsEntries.clear(); } catch { /* ignore */ }
       try { autoUpdater.stop(); } catch { /* ignore */ }
       try { unsubRuntimeEvents(); } catch { /* ignore */ }

@@ -3627,12 +3627,18 @@ describe('mod-remote-access Milestone J parity', () => {
       const p2 = createMemoryRelaySocketPair();
       const close2: Array<{ readonly code?: number | undefined; readonly reason?: string | undefined }> = [];
       p2.right.onClose((code, reason) => { close2.push({ code, reason }); });
+      const p2Prove = new Promise<void>((resolve) => {
+        p2.right.onText((t) => {
+          if (JSON.parse(t).type === 'prove') resolve();
+        });
+      });
       const reg2 = new RelayDaemonRegistration({
         identity: daemonId,
         dispatchLocalRequest: async () => ({ status: 200, headers: {}, body: new Uint8Array(0) }),
       });
       reg2.connectSocket(p2.left);
       p2.right.sendText(JSON.stringify({ type: 'challenge', nonce: 'nonce-p2' }));
+      await p2Prove;
       p2.right.sendText(JSON.stringify({ type: 'registered', rid: daemonId.rendezvousId, replaced: false }));
       expect(reg2.getStatus().state).toBe('registered');
       p2.right.sendText(JSON.stringify({ type: 'pipe-open', pipeId: 'not-valid-32-hex!' }));
@@ -3642,6 +3648,11 @@ describe('mod-remote-access Milestone J parity', () => {
 
       // 1d. Duplicate pipe-open cleanly closes prior pipe (aborts in-flight AbortSignal, closes channel, no leak!)
       const p3 = createMemoryRelaySocketPair();
+      const p3Prove = new Promise<void>((resolve) => {
+        p3.right.onText((t) => {
+          if (JSON.parse(t).type === 'prove') resolve();
+        });
+      });
       let inFlightAborted = false;
       let resolveReqStarted!: () => void;
       const reqStarted = new Promise<void>((r) => { resolveReqStarted = r; });
@@ -3659,6 +3670,7 @@ describe('mod-remote-access Milestone J parity', () => {
       });
       reg3.connectSocket(p3.left);
       p3.right.sendText(JSON.stringify({ type: 'challenge', nonce: 'nonce-p3' }));
+      await p3Prove;
       p3.right.sendText(JSON.stringify({ type: 'registered', rid: daemonId.rendezvousId, replaced: false }));
       const dupPipeId = '0123456789abcdef0123456789abcdef';
       p3.right.sendText(JSON.stringify({ type: 'pipe-open', pipeId: dupPipeId }));

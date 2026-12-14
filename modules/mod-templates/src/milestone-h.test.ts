@@ -42,27 +42,12 @@ describe('Milestone H: mod-templates scopes, shadowing, YAML frontmatter, recurs
     expect(fallback).toBe('Hi {{toString}} {{1}} anon fallback ');
   });
 
-  test('supports project vs global scopes with shadowing, recursive {{template:name}} bounded to depth 3, legacy migration, redaction, conflict errors, and RPCs', async () => {
+  test('supports project vs global scopes with shadowing, recursive {{template:name}} bounded to depth 3, redaction, conflict errors, and RPCs', async () => {
     const db = new Database(':memory:');
     try {
-      // Simulate legacy single-scope table before TemplateStore construction -> must migrate cleanly
-      db.exec(`
-        CREATE TABLE mod_templates (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL UNIQUE,
-          body TEXT NOT NULL,
-          updated_at INTEGER NOT NULL
-        );
-      `);
-      db.query('INSERT INTO mod_templates (id, name, body, updated_at) VALUES (?, ?, ?, ?)').run(
-        'tpl_legacy',
-        'legacy-greet',
-        'Hello {{who}}',
-        1000,
-      );
-
       const store = new TemplateStore(db);
-      expect(store.render('legacy-greet', { who: 'world' })).toBe('Hello world');
+      store.save({ id: 'tpl_greet', name: 'greet', scope: 'global', body: 'Hello {{who}}' });
+      expect(store.render('greet', { who: 'world' })).toBe('Hello world');
 
       // 1. Project scope shadows global scope with shadowsGlobal metadata
       store.save({ name: 'header', scope: 'global', body: '[GLOBAL HEADER]' });

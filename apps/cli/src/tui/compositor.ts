@@ -30,7 +30,7 @@ import {
   type TerminalLifecycleController,
 } from './selection-clipboard.ts';
 import { renderSplashAnsi, type SplashOptions } from './splash.ts';
-import { ansiBold, ansiWrap, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
+import { ansiBold, ansiWrap, type TuiThemePalette } from './themes.ts';
 import { fitDisplayWidth, getDisplayWidth, stripAnsi, truncateDisplay, wrapAnsiLineDetailed } from './width.ts';
 
 export const SYNC_OUTPUT_START = '\x1b[?2026h';
@@ -468,13 +468,19 @@ export class TerminalInputDecoder {
           this.pending = data;
           break;
         }
-        // SS3 sequences (\x1bO<ch>: application-mode arrows, F1-F4, Home, End, or split \x1bO)
+        // SS3 sequences (\x1bO<ch>: application-mode arrows, F1-F4, Home, End, Keypad Enter, or split \x1bO)
         if (data.startsWith('\x1bO')) {
           if (data.length < 3) {
             this.pending = data;
             break;
           }
           const ch = data[2]!;
+          const code = ch.charCodeAt(0);
+          if (code < 0x40 || code > 0x7e) {
+            events.push(decodeAltPrefixKey('O'));
+            data = data.slice(2);
+            continue;
+          }
           if (ch === 'A') events.push({ kind: 'key', name: 'up' });
           else if (ch === 'B') events.push({ kind: 'key', name: 'down' });
           else if (ch === 'C') events.push({ kind: 'key', name: 'right' });
@@ -485,6 +491,7 @@ export class TerminalInputDecoder {
           else if (ch === 'S') events.push({ kind: 'key', name: 'f4' });
           else if (ch === 'H') events.push({ kind: 'key', name: 'home' });
           else if (ch === 'F') events.push({ kind: 'key', name: 'end' });
+          else if (ch === 'M') events.push({ kind: 'key', name: 'return' });
           data = data.slice(3);
           continue;
         }

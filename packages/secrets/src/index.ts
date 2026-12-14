@@ -227,7 +227,6 @@ export class EncryptedSecretsStore {
   private readonly keyPath: string;
   private readonly lockPath: string;
   private masterKey: Buffer | null = null;
-  private lastKeyIdentity: string | null = null;
   private lastStoreIdentity: string | null = null;
   private entries: Record<string, StoredSecretEntry> = Object.create(null) as Record<string, StoredSecretEntry>;
 
@@ -241,9 +240,8 @@ export class EncryptedSecretsStore {
     this.load();
   }
 
-  private readKeyBytesFromDisk(): { readonly key: Buffer; readonly keyId: string } {
-    const keyId = statIdentity(this.keyPath);
-    if (keyId === null) {
+  private readKeyBytesFromDisk(): Buffer {
+    if (statIdentity(this.keyPath) === null) {
       throw new SecretStoreUnreadableError('Missing secrets.key master keyfile for existing secrets.enc');
     }
     const hex = readFileSync(this.keyPath, 'utf8').trim();
@@ -254,13 +252,12 @@ export class EncryptedSecretsStore {
     if (buf.length !== 32) {
       throw new SecretStoreUnreadableError('Corrupt secrets.key master keyfile (expected 32 bytes)');
     }
-    return { key: buf, keyId };
+    return buf;
   }
 
   private readMasterKeyFromDisk(): Buffer {
-    const { key, keyId } = this.readKeyBytesFromDisk();
+    const key = this.readKeyBytesFromDisk();
     this.masterKey = key;
-    this.lastKeyIdentity = keyId;
     return key;
   }
 
@@ -317,30 +314,27 @@ export class EncryptedSecretsStore {
     const currentKeyId = statIdentity(this.keyPath);
     if (this.masterKey !== null) {
       if (currentKeyId !== null) {
-        const { key: onDisk, keyId } = this.readKeyBytesFromDisk();
+        const onDisk = this.readKeyBytesFromDisk();
         if (!onDisk.equals(this.masterKey)) {
           throw new SecretStoreUnreadableError(
             `Refusing to write a secrets store: this process's cached encryption key no longer matches the keyfile at ${this.keyPath}. `
             + 'The keyfile changed after this process started; restart the process to pick up the current key.',
           );
         }
-        this.lastKeyIdentity = keyId;
         return this.masterKey;
       }
       // Keyfile was removed while this process holds the cached master key: restore atomically with O_EXCL.
       if (this.writeKeyfileExclusive(this.masterKey)) {
-        this.lastKeyIdentity = statIdentity(this.keyPath);
         return this.masterKey;
       }
       // Lost restore race: verify the winner wrote the identical key, else refuse write.
-      const { key: onDisk, keyId } = this.readKeyBytesFromDisk();
+      const onDisk = this.readKeyBytesFromDisk();
       if (!onDisk.equals(this.masterKey)) {
         throw new SecretStoreUnreadableError(
           `Refusing to write a secrets store: the keyfile at ${this.keyPath} was replaced by another process `
           + 'and no longer matches this process\'s cached key. Restart the process to pick up the current key.',
         );
       }
-      this.lastKeyIdentity = keyId;
       return this.masterKey;
     }
     if (currentKeyId !== null) {
@@ -348,7 +342,6 @@ export class EncryptedSecretsStore {
     }
     if (existsSync(this.storePath)) {
       this.masterKey = null;
-      this.lastKeyIdentity = null;
       throw new SecretStoreUnreadableError('Refusing to mint a new secrets.key while secrets.enc already exists');
     }
     const fresh = randomBytes(32);
@@ -356,7 +349,6 @@ export class EncryptedSecretsStore {
       return this.readMasterKeyFromDisk();
     }
     this.masterKey = fresh;
-    this.lastKeyIdentity = statIdentity(this.keyPath);
     return fresh;
   }
 
@@ -367,7 +359,7 @@ export class EncryptedSecretsStore {
       this.lastStoreIdentity = null;
       return;
     }
-    const { key, keyId } = this.readKeyBytesFromDisk();
+    const key = this.readKeyBytesFromDisk();
     let raw: EncryptedEnvelope;
     try {
       raw = JSON.parse(readFileSync(this.storePath, 'utf8')) as EncryptedEnvelope;
@@ -407,7 +399,6 @@ export class EncryptedSecretsStore {
       }
     }
     this.masterKey = key;
-    this.lastKeyIdentity = keyId;
     this.entries = freshEntries;
     this.lastStoreIdentity = id;
   }

@@ -285,7 +285,6 @@ describe('mod-channels Milestone I parity', () => {
     await mgr.startSlackSocketMode(s1.id, 'sess-s1');
     await mgr.startSlackSocketMode(s2.id, 'sess-s2');
     const wsS1 = createdSockets[0]!;
-    const wsS2 = createdSockets[1]!;
     expect(wsS1.closed).toBe(false); // Second profile did NOT kill first!
 
     // Wrong Slack channel & bot_message are ignored; matching target channel is accepted

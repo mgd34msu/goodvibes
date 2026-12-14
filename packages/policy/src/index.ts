@@ -5,6 +5,7 @@ import type { ApprovalScope, PermissionMode, RiskClass } from '@goodvibes/contra
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { assertWithinWorkspace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { ExposureTracker } from './exposure.ts';
+import { describeModelUnavailableReason } from './gate-reading.ts';
 import {
   extractCommandCandidatesFromRawInput,
   extractRawInputPaths,
@@ -16,7 +17,6 @@ import {
 } from './product-reach.ts';
 import {
   parseSearchPath,
-  pathRunsByItself,
   writesRunByItself,
 } from './run-by-itself.ts';
 import { inspectShellSendRecipients, walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
@@ -43,6 +43,7 @@ export {
   type JudgmentPolicyEvaluatorOptions,
 } from './evaluator.ts';
 export {
+  describeModelUnavailableReason,
   fusedExecGateBattery,
   fusedToolGateBattery,
   readGateAction,
@@ -216,6 +217,8 @@ export type PolicyDecision =
       readonly hardBoundary?: boolean | undefined;
       readonly decisionId?: string | undefined;
       readonly taintFindings?: readonly TaintFinding[] | undefined;
+      readonly fallbackAutonomyLevel?: 'low' | undefined;
+      readonly modelUnavailableReason?: string | undefined;
     };
 
 /** Pluggable semantic Jev decision model port (used only when mode === 'jev-decides'). */
@@ -225,6 +228,8 @@ export interface JevEvaluator {
     readonly reason: string;
     readonly decisionId?: string | undefined;
     readonly hardBoundary?: boolean | undefined;
+    readonly fallbackAutonomyLevel?: 'low' | undefined;
+    readonly modelUnavailableReason?: string | undefined;
   }>;
 }
 
@@ -2580,7 +2585,6 @@ export class PolicyGate {
       readonly candidateCwds?: readonly string[] | undefined;
     },
   ): RememberedRule | undefined {
-    const cmdTrimmed = req.command?.trim() ?? '';
     const homeDir = process.env['HOME']?.trim() || homedir();
     let denyTargetPaths: readonly string[] | undefined;
     let denyCmdCandidates: readonly string[] | undefined;
@@ -2640,6 +2644,9 @@ export class PolicyGate {
           continue;
         }
         const riskLabel: string = req.riskClass;
+        if (riskLabel === 'admin') {
+          continue;
+        }
         if ((riskLabel === 'write' || riskLabel === 'delete') && !rule.pathPrefix) {
           continue;
         }
@@ -3291,6 +3298,21 @@ export class PolicyGate {
           riskClass: effectiveRiskClass,
           ...(normalizedCommand !== undefined ? { command: normalizedCommand } : {}),
         });
+        if (
+          !res
+          || typeof res !== 'object'
+          || (res.verdict !== 'allow' && res.verdict !== 'deny' && res.verdict !== 'ask')
+          || typeof res.reason !== 'string'
+        ) {
+          return {
+            action: 'ask',
+            reason: 'Decision model evaluator returned a malformed verdict; falling back to low autonomy (owner confirmation).',
+            decidedBy: 'jev',
+            hardBoundary: true,
+            fallbackAutonomyLevel: 'low',
+            modelUnavailableReason: 'malformed-response',
+          };
+        }
         const decision: PolicyDecision = res.verdict === 'ask'
           ? {
               action: 'ask',
@@ -3298,6 +3320,8 @@ export class PolicyGate {
               decidedBy: 'jev',
               ...(res.decisionId !== undefined ? { decisionId: res.decisionId } : {}),
               ...(res.hardBoundary ? { hardBoundary: true } : {}),
+              ...(res.fallbackAutonomyLevel !== undefined ? { fallbackAutonomyLevel: res.fallbackAutonomyLevel } : {}),
+              ...(res.modelUnavailableReason !== undefined ? { modelUnavailableReason: res.modelUnavailableReason } : {}),
             }
           : {
               action: res.verdict,
@@ -3316,16 +3340,26 @@ export class PolicyGate {
           });
         }
         return decision;
-      } catch {
-        return { action: 'ask', reason: 'Decision model evaluator unavailable; asking owner.', decidedBy: 'jev', hardBoundary: true };
+      } catch (err) {
+        const modelUnavailableReason = describeModelUnavailableReason(err);
+        return {
+          action: 'ask',
+          reason: `Decision model evaluator unavailable (${modelUnavailableReason}); falling back to low autonomy (owner confirmation).`,
+          decidedBy: 'jev',
+          hardBoundary: true,
+          fallbackAutonomyLevel: 'low',
+          modelUnavailableReason,
+        };
       }
     }
 
-    // Fail-safe when no System One model is configured: ask owner for writes, exec, network, and admin.
+    // Fail-safe when no System One model is configured: fall back cleanly to low autonomy (owner confirmation).
     return {
       action: 'ask',
-      reason: `No decision model is configured; confirm ${req.toolName} (${effectiveRiskClass}).`,
+      reason: `No decision model is configured; falling back to low autonomy — confirm ${req.toolName} (${effectiveRiskClass}).`,
       decidedBy: 'jev',
+      fallbackAutonomyLevel: 'low',
+      modelUnavailableReason: 'unconfigured',
     };
   }
 }

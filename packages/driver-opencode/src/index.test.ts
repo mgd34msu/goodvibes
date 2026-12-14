@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { OpenCodeAgentDriver, updateOpenCodePartTextState, type OpenCodeFetchLike } from './index.ts';
+import { encodeOpenCodeDirectoryHeader, OpenCodeAgentDriver, updateOpenCodePartTextState, type OpenCodeFetchLike } from './index.ts';
 
 describe('driver-opencode', () => {
   test('communicates over loopback HTTP with Basic auth header', async () => {
@@ -860,6 +860,39 @@ describe('driver-opencode', () => {
     expect(deltas).toEqual([frame80k, tail15k]);
     expect(deltas.join('')).toBe(frame95k);
     expect(res.content).toBe(frame95k);
+    await session.stop();
+  });
+
+  test('Milestone K A4-R18-2: encodeOpenCodeDirectoryHeader percent-encodes non-ASCII and control bytes on x-opencode-directory', async () => {
+    expect(encodeOpenCodeDirectoryHeader('/tmp/ascii-workspace')).toBe('/tmp/ascii-workspace');
+    expect(encodeOpenCodeDirectoryHeader('/tmp/プロジェクト/café')).toBe(encodeURIComponent('/tmp/プロジェクト/café'));
+    expect(encodeOpenCodeDirectoryHeader('/tmp/evil\r\nX-Injected: 1')).toBe(encodeURIComponent('/tmp/evil\r\nX-Injected: 1'));
+
+    const unicodeCwd = '/tmp/プロジェクト/café';
+    const expectedHeader = encodeURIComponent(unicodeCwd);
+    const seenDirectoryHeaders: string[] = [];
+    const driver = new OpenCodeAgentDriver({
+      baseUrl: 'http://127.0.0.1:41234',
+      password: 'opencode-test-password-16',
+      fetchImpl: async (input, init) => {
+        const hdrs = new Headers(init?.headers);
+        const dirVal = hdrs.get('x-opencode-directory');
+        if (dirVal !== null) seenDirectoryHeaders.push(dirVal);
+        const url = String(input);
+        if (url.endsWith('/session')) return Response.json({ id: 'oc-unicode' });
+        if (url.endsWith('/event')) return new Response('', { status: 404 });
+        return Response.json({ parts: [{ type: 'text', text: 'unicode-ok' }] });
+      },
+    });
+    const session = await driver.startSession({ sessionId: 's-unicode', cwd: unicodeCwd });
+    const res = await session.sendTurn(
+      'hello',
+      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+      new AbortController().signal,
+    );
+    expect(res.content).toBe('unicode-ok');
+    expect(seenDirectoryHeaders.length).toBeGreaterThanOrEqual(2);
+    expect(seenDirectoryHeaders.every((v) => v === expectedHeader)).toBe(true);
     await session.stop();
   });
 });

@@ -25,7 +25,7 @@ import {
   type ResolvedDestination,
   type SafeRegex,
 } from '@goodvibes/sandbox';
-import { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
+import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence } from './edit-match.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';

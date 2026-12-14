@@ -9,6 +9,7 @@ import {
   computeJudgmentDrift,
   createObserveModule,
   evaluateVolumeBreaches,
+  extractLoggedReadings,
   JudgmentVolumeMonitor,
   ObserveService,
   OtlpExporter,
@@ -983,7 +984,7 @@ describe('Milestone H: mod-observe live OTLP exporter, spans, and judgment accur
     let intervalsCreatedAfterDispose = 0;
     let disposedFlag = false;
     try {
-      globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
+      globalThis.setInterval = ((..._args: Parameters<typeof setInterval>) => {
         if (disposedFlag) intervalsCreatedAfterDispose += 1;
         return { unref: () => {} } as unknown as ReturnType<typeof setInterval>;
       }) as typeof setInterval;
@@ -1109,5 +1110,78 @@ describe('Milestone H: mod-observe live OTLP exporter, spans, and judgment accur
       globalThis.clearInterval = origClearInterval;
       db.close();
     }
+  });
+
+  test('Area 5 R19-8 regression: OtlpExporter.flush() stopped/disposed mid-flight does not pollute failedTotal or lastError, and extractLoggedReadings requires canonical readings', async () => {
+    let enteredFetch!: () => void;
+    const fetchStarted = new Promise<void>((r) => { enteredFetch = r; });
+
+    const abortAwareFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      enteredFetch();
+      return await new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(new Error('Aborted'));
+          return;
+        }
+        sig?.addEventListener('abort', () => reject(new Error('OTLP fetch aborted')), { once: true });
+      });
+    }) as unknown as typeof fetch;
+
+    // 1. Mid-flight dispose() exits cleanly without incrementing failedTotal or setting lastError
+    const exp1 = new OtlpExporter({
+      config: { enabled: true, endpoint: 'http://127.0.0.1:4318', maxRetries: 0, exportIntervalMs: 60_000 },
+      fetchImpl: abortAwareFetch,
+    });
+    exp1.enqueue('traces', { resourceSpans: [] });
+    exp1.enqueue('traces', { resourceSpans: [] });
+    const flush1 = exp1.flush();
+    await fetchStarted;
+    exp1.dispose();
+    const res1 = await flush1;
+    expect(res1).toEqual({ exported: 0, failed: 0 });
+    expect(exp1.status().failedTotal).toBe(0);
+    expect(exp1.status().lastError).toBeUndefined();
+
+    // 2. Mid-flight stop() (abort without dispose) also does not pollute failedTotal or lastError
+    let enteredFetch2!: () => void;
+    const fetchStarted2 = new Promise<void>((r) => { enteredFetch2 = r; });
+    const abortAwareFetch2 = (async (_input: string | URL | Request, init?: RequestInit) => {
+      enteredFetch2();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('Stopped during flush')), { once: true });
+      });
+    }) as unknown as typeof fetch;
+    const exp2 = new OtlpExporter({
+      config: { enabled: true, endpoint: 'http://127.0.0.1:4318', maxRetries: 0, exportIntervalMs: 60_000 },
+      fetchImpl: abortAwareFetch2,
+    });
+    exp2.enqueue('metrics', { resourceMetrics: [] });
+    const flush2 = exp2.flush();
+    await fetchStarted2;
+    exp2.stop();
+    const res2 = await flush2;
+    expect(res2).toEqual({ exported: 0, failed: 0 });
+    expect(exp2.status().failedTotal).toBe(0);
+    expect(exp2.status().lastError).toBeUndefined();
+    exp2.dispose();
+
+    // 3. extractLoggedReadings ignores entries without canonical leaf readings (no flat fallback)
+    const canonicalEntry = makeAnsweredEntry({
+      id: 'dec_canon_1',
+      battery: 'canon-bat',
+      model: 'm1',
+      at: '2026-07-01T00:00:00.000Z',
+      outcome: 'act',
+      probability: 0.9,
+      action: 'yes',
+    });
+    const malformedFlatEntry: AnsweredEntry = {
+      ...canonicalEntry,
+      id: 'dec_flat_1' as DecisionId,
+      notes: [{ kind: 'readings', readings: { outcome: 'act', signal: 0.99 } }],
+    };
+    const extracted = extractLoggedReadings([canonicalEntry, malformedFlatEntry]);
+    expect(extracted.map((r) => r.id)).toEqual(['dec_canon_1']);
   });
 });

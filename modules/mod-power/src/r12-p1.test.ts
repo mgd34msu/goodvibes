@@ -557,9 +557,8 @@ describe('mod-power R12 P1 regressions', () => {
     expect(activeInhibitors).toBe(1);
     expect(activeWatchers).toBe(1);
     expect(activeExitHooks).toBe(1);
-    expect(readyCalls.length).toBe(2);
-    expect(readyCalls[0]).toBeNull();
-    expect(readyCalls[1]).toBeInstanceOf(PowerManager);
+    expect(readyCalls.length).toBe(1);
+    expect(readyCalls[0]).toBeInstanceOf(PowerManager);
 
     // Final dispose tears down mgr2 completely to zero active resources:
     await mod.dispose!();

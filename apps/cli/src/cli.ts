@@ -3181,12 +3181,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           }
         },
         ...(parsed.prompt?.trim()
-          ? {
-              onInitialPrompt: async () => {
-                const expanded = expandAtFileMentions(parsed.prompt!.trim(), cwd);
-                await activeClient.call('turn.send', { sessionId: activeSessionId, content: expanded.expanded });
-              },
-            }
+          ? { initialPrompt: parsed.prompt.trim() }
           : {}),
         onSessionChanged: (id) => {
           activeSessionId = id;

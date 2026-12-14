@@ -1,7 +1,9 @@
 /**
- * Order placement through the ordinary browser tools (parity with `main:platform/security/order-submission.ts`).
+ * Order placement through the ordinary browser tools.
  *
- * A purchase is budgeted only when it runs as `payments.checkout.begin`: that
+ * A purchase is budgeted only when it runs through the checkout flow
+ * (`payments.verifyCheckout` -> `payments.windows.open` ->
+ * `payments.checkout.fillCard` -> `payments.checkout.submit`): that
  * is where the owner's limits, the notice and the purchase record live. A
  * merchant's saved payment method lets a page take an order with one click,
  * so a control whose own label says it places an order is refused to every
@@ -51,4 +53,5 @@ export function placesOrder(element: { readonly name: string; readonly role?: st
   return true;
 }
 
-export const ORDER_SUBMIT_REFUSAL_FIX = 'Read the checkout and start the purchase with payments.checkout.begin (merchant, item, lines, delivery options and the place-order ref); the daemon applies your spending limits, tells you, and clicks it once.';
+export const ORDER_SUBMIT_REFUSAL_FIX =
+  'Read the checkout and run the governed payment flow (payments.verifyCheckout -> payments.windows.open -> payments.checkout.fillCard -> payments.checkout.submit); the daemon applies your spending limits, notifies you, and submits the order once.';

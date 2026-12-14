@@ -19,6 +19,7 @@ import {
   isCloudMetadataHost,
   isRestrictedHost,
   listGoodVibesProductHomes,
+  listV4GoodVibesWorktreeRoots,
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
   readBoundedBytesStrict,
@@ -1352,6 +1353,46 @@ describe('@goodvibes/sandbox', () => {
       if (savedHome === undefined) delete process.env['HOME'];
       else process.env['HOME'] = savedHome;
       rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('Milestone K A7-R17-2: listV4GoodVibesWorktreeRoots rejects v3 ~/.goodvibes and nested v3 paths (lexical & realpath) while allowing v4 ~/.goodvibes/next and external homes', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-k-a7-v3home-'));
+    try {
+      const fakeHome = join(root, 'home');
+      const v3Dir = join(fakeHome, '.goodvibes');
+      const v3Sub = join(v3Dir, 'legacy-profile');
+      const v3NextEvil = join(v3Dir, 'next-evil');
+      const v4Dir = join(v3Dir, 'next');
+      const v4Sub = join(v4Dir, 'profile-2');
+      const siblingCustom = join(fakeHome, '.goodvibes-custom');
+      const externalHome = join(root, 'external-gv');
+      mkdirSync(v3Sub, { recursive: true });
+      mkdirSync(v3NextEvil, { recursive: true });
+      mkdirSync(v4Sub, { recursive: true });
+      mkdirSync(siblingCustom, { recursive: true });
+      mkdirSync(externalHome, { recursive: true });
+
+      // Symlink lexically inside v4 pointing into v3 (must be rejected via realpath)
+      const v4ToV3Link = join(v4Dir, 'link-into-v3');
+      symlinkSync(v3Sub, v4ToV3Link);
+      // Symlink lexically inside v3 pointing outside (must be rejected via lexical check)
+      const v3ToExtLink = join(v3Dir, 'link-to-ext');
+      symlinkSync(externalHome, v3ToExtLink);
+
+      for (const badHome of [v3Dir, v3Sub, v3NextEvil, v4ToV3Link, v3ToExtLink]) {
+        const rootsGv = listV4GoodVibesWorktreeRoots(fakeHome, { HOME: fakeHome, GOODVIBES_HOME: badHome });
+        expect(rootsGv).not.toContain(join(badHome, 'worktrees'));
+        const rootsDaemon = listV4GoodVibesWorktreeRoots(fakeHome, { HOME: fakeHome, GOODVIBES_DAEMON_HOME: badHome });
+        expect(rootsDaemon).not.toContain(join(badHome, 'worktrees'));
+      }
+
+      for (const goodHome of [v4Dir, v4Sub, siblingCustom, externalHome]) {
+        const roots = listV4GoodVibesWorktreeRoots(fakeHome, { HOME: fakeHome, GOODVIBES_HOME: goodHome });
+        expect(roots).toContain(join(goodHome, 'worktrees'));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

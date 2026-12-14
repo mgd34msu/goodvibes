@@ -172,7 +172,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly isStepUpRequired?: (() => boolean) | undefined;
   readonly onClusterReady?: ((svc: ClusterService | null) => void) | undefined;
   readonly onPeerLinksReady?: ((store: PeerLinkStore | null) => void) | undefined;
-  readonly onDeviceRevoked?: ((deviceId: string) => void) | undefined;
+  readonly onDeviceRevoked?: ((deviceId: string, authKind?: 'device' | 'peer') => void) | undefined;
   readonly getCallerPrincipal?: (() => import('@goodvibes/mod-remote-access').RemoteAccessCallerPrincipal | undefined) | undefined;
   readonly onTriggersReady?: ((engine: TriggerEngine | null) => void) | undefined;
   readonly onCiWatchReady?: ((svc: CiWatchService | null) => void) | undefined;
@@ -416,7 +416,12 @@ export function createDefaultOptInCatalog(deps: {
       },
     }),
     () => createSshModule(deps.db),
-    () => createPeerLinksModule(deps.db, deps.getHostCeiling, deps.onPeerLinksReady, deps.onDeviceRevoked),
+    () => createPeerLinksModule(
+      deps.db,
+      deps.getHostCeiling,
+      deps.onPeerLinksReady,
+      deps.onDeviceRevoked ? (linkId) => deps.onDeviceRevoked!(linkId, 'peer') : undefined,
+    ),
     () => createClusterModule(deps.db, {
       secretStore: deps.secretPort
         ? {
@@ -432,7 +437,7 @@ export function createDefaultOptInCatalog(deps: {
       deps.db,
       undefined,
       deps.onRemoteAccessReady,
-      deps.onDeviceRevoked,
+      deps.onDeviceRevoked ? (deviceId) => deps.onDeviceRevoked!(deviceId, 'device') : undefined,
       deps.getCallerPrincipal,
       {
         secretStore: deps.secretPort,

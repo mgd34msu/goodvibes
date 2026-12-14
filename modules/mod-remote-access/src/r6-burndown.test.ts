@@ -618,6 +618,11 @@ describe('mod-remote-access Milestone J R6 Burn-Down (all 19 findings)', () => {
       onClose: (cb: (code?: number, reason?: string) => void) => { staleCloseCbs.push(cb); },
     };
     const pNew = createMemoryRelaySocketPair();
+    const pNewProve = new Promise<void>((resolve) => {
+      pNew.right.onText((t) => {
+        if (JSON.parse(t).type === 'prove') resolve();
+      });
+    });
     const reg3 = new RelayDaemonRegistration({
       identity: daemonId,
       dispatchLocalRequest: async () => ({ status: 200, headers: {}, body: new Uint8Array(0) }),
@@ -625,6 +630,7 @@ describe('mod-remote-access Milestone J R6 Burn-Down (all 19 findings)', () => {
     reg3.connectSocket(staleSocket);
     reg3.connectSocket(pNew.left);
     pNew.right.sendText(JSON.stringify({ type: 'challenge', nonce: 'n-live' }));
+    await pNewProve;
     pNew.right.sendText(JSON.stringify({ type: 'registered', rid: daemonId.rendezvousId, replaced: false }));
     expect(reg3.getStatus().state).toBe('registered');
 

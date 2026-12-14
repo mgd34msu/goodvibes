@@ -311,11 +311,16 @@ export async function reapOrphanedLinuxPowerChildren(
   return reaped;
 }
 
+interface ProbedInhibitorChild {
+  readonly child: PowerChildHandle;
+  readonly untrack: () => void;
+}
+
 function probeSpawnedInhibitor(
   spawnFn: () => PowerChildHandle,
   probeMs: number,
   timers?: PowerTimerApi,
-): Promise<PowerChildHandle | null> {
+): Promise<ProbedInhibitorChild | null> {
   return new Promise((resolve) => {
     let child: PowerChildHandle;
     try {
@@ -324,11 +329,12 @@ function probeSpawnedInhibitor(
       resolve(null);
       return;
     }
+    const untrack = trackInhibitorChild(child);
     let settled = false;
     let exitedEarly = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const settle = (value: PowerChildHandle | null): void => {
+    const settle = (value: ProbedInhibitorChild | null): void => {
       if (settled) return;
       settled = true;
       if (timer !== null) {
@@ -351,14 +357,14 @@ function probeSpawnedInhibitor(
 
     if (probeMs <= 0) {
       queueMicrotask(() => {
-        settle(exitedEarly ? null : child);
+        settle(exitedEarly ? null : { child, untrack });
       });
       return;
     }
 
     timer = (timers?.setTimeout ?? setTimeout)(() => {
       timer = null;
-      settle(exitedEarly ? null : child);
+      settle(exitedEarly ? null : { child, untrack });
     }, probeMs);
     (timer as unknown as { unref?: () => void }).unref?.();
   });
@@ -428,12 +434,16 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
       const denied: PowerInhibitClass[] = [];
 
       const rawLabel = sanitizeInhibitText(input.who, whoPrefix, 48);
-      const effectiveLabel = rawLabel.startsWith(whoPrefix) ? rawLabel : whoPrefix;
+      const effectiveLabel =
+        rawLabel === whoPrefix || rawLabel.startsWith(`${whoPrefix} `)
+          ? rawLabel
+          : whoPrefix;
       const stampedWho = stampLinuxWho(effectiveLabel, process.pid);
+      const uniqueClasses = [...new Set(input.classes)];
 
-      for (const cls of input.classes) {
+      for (const cls of uniqueClasses) {
         const args = linuxInhibitChildArgs(cls, stampedWho, input.why, mode);
-        const child = await probeSpawnedInhibitor(
+        const probed = await probeSpawnedInhibitor(
           () => spawnInhibitor(binPath, args, {
             env: options.env,
             cwd: options.cwd,
@@ -443,9 +453,8 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
           probeMs,
           options.timers,
         );
-        if (child) {
-          const untrack = trackInhibitorChild(child);
-          children.push({ cls, child, untrack });
+        if (probed) {
+          children.push({ cls, child: probed.child, untrack: probed.untrack });
           granted.push(cls);
         } else {
           denied.push(cls);
@@ -477,7 +486,7 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
       const markLost = (): void => {
         if (released || lost) return;
         lost = true;
-        killAllSync();
+        void stopAllGracefully().catch(() => undefined);
         for (const cb of lostCallbacks.splice(0)) {
           try { cb(); } catch { /* isolate */ }
         }
@@ -495,17 +504,27 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
           if (releasePromise) return releasePromise;
           if (released) return Promise.resolve();
           released = true;
+          lostCallbacks.length = 0;
           releasePromise = stopAllGracefully();
           return releasePromise;
         },
         releaseNow: () => {
           if (released) return;
           released = true;
+          lostCallbacks.length = 0;
           killAllSync();
         },
         onLost: (callback) => {
-          if (lost) callback();
-          else lostCallbacks.push(callback);
+          if (released) return;
+          if (lost) {
+            try {
+              callback();
+            } catch {
+              // isolate
+            }
+            return;
+          }
+          lostCallbacks.push(callback);
         },
       };
     },

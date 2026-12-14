@@ -160,6 +160,11 @@ export async function allocateLoopbackPort(): Promise<number> {
  * - Bounded JSON reads, SSE oversized-frame recovery + up to 3 reconnects, permission dedup & `'once'|'always'|'reject'`
  * - Live model discovery (`GET /config/providers` / `/provider`) & automatic fallback to `opencode acp`.
  */
+/** Encode `x-opencode-directory` safely for Fetch ByteString headers (ASCII stays verbatim; non-ASCII/control bytes percent-encode). */
+export function encodeOpenCodeDirectoryHeader(cwd: string): string {
+  return /[^\x20-\x7E]/.test(cwd) ? encodeURIComponent(cwd) : cwd;
+}
+
 export class OpenCodeAgentDriver implements AgentDriver {
   readonly id = 'opencode' as const;
   readonly displayName = 'OpenCode';
@@ -335,10 +340,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const stderrRing = createStderrRingBuffer();
     let baseUrl = this.options.baseUrl ? assertLoopbackBaseUrl(this.options.baseUrl) : undefined;
     let baseClean = '';
+    const encodedDirectoryHeader = encodeOpenCodeDirectoryHeader(sessionOpts.cwd);
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       authorization: authHeader,
-      'x-opencode-directory': sessionOpts.cwd,
+      'x-opencode-directory': encodedDirectoryHeader,
       'user-agent': 'GoodVibes/4.0.0',
       'x-goodvibes-client': 'goodvibes',
     };
@@ -387,7 +393,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             const hResp = await fetchImpl(`${baseClean}/global/health`, {
               method: 'GET',
               redirect: 'error',
-              headers: { authorization: authHeader, 'x-opencode-directory': sessionOpts.cwd, 'user-agent': 'GoodVibes/4.0.0' },
+              headers: { authorization: authHeader, 'x-opencode-directory': encodedDirectoryHeader, 'user-agent': 'GoodVibes/4.0.0' },
               signal: AbortSignal.timeout(1_500),
             });
             await hResp.body?.cancel().catch(() => {});
@@ -879,7 +885,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                   headers: {
                     authorization: authHeader,
                     accept: 'text/event-stream',
-                    'x-opencode-directory': sessionOpts.cwd,
+                    'x-opencode-directory': encodedDirectoryHeader,
                     'user-agent': 'GoodVibes/4.0.0',
                     'x-goodvibes-client': 'goodvibes',
                   },

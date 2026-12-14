@@ -6,7 +6,6 @@ import {
   AUTHORITY_KEY_EPOCH_CONTEXT,
   AUTHORITY_SEAL_CONTEXT,
   authorityEntryKey,
-  buildSignedAuthorityDelta,
   canonicalJson,
   classifyConfigPath,
   CLUSTER_GROUP_MATERIAL_SECRET_KEY,

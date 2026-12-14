@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgment';
@@ -3047,6 +3047,79 @@ describe('Milestone H: mod-knowledge hybrid search, aliases, work-plan, browser 
       expect(empty.edges).toHaveLength(0);
     } finally {
       db.close();
+    }
+  });
+
+  test('Area 5 R19-4 regression: withLockedSqliteCopy copies -wal/-shm as a coupled pair before main DB and aborts -shm when -wal fails or is absent', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-r19-4-wal-'));
+    try {
+      // 1. Live WAL DB with uncheckpointed row residing in -wal: copied cleanly as a coupled pair
+      const walDbPath = join(dir, 'live.sqlite');
+      const liveDb = new Database(walDbPath);
+      try {
+        liveDb.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+        liveDb.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
+        liveDb.query('INSERT INTO items VALUES (?, ?)').run(1, 'from-wal-frame');
+        expect(existsSync(`${walDbPath}-wal`)).toBe(true);
+
+        const snap = withLockedSqliteCopy(walDbPath, (copy) => {
+          const rows = copy.query<{ id: number; label: string }, []>('SELECT id, label FROM items').all();
+          return {
+            rows,
+            hasWalCopy: existsSync(`${copy.filename}-wal`),
+            hasShmCopy: existsSync(`${copy.filename}-shm`),
+          };
+        });
+        expect(snap.rows).toEqual([{ id: 1, label: 'from-wal-frame' }]);
+        expect(snap.hasWalCopy).toBe(true);
+      } finally {
+        liveDb.close();
+      }
+
+      // 2. When -wal copy fails (symlink refused by O_NOFOLLOW) while -shm is a regular file,
+      //    -shm MUST be aborted so no orphaned -shm is copied alongside the main DB.
+      const brokenWalDbPath = join(dir, 'broken-wal.sqlite');
+      const seeded = new Database(brokenWalDbPath);
+      try {
+        seeded.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
+        seeded.query('INSERT INTO items VALUES (?, ?)').run(2, 'main-only-row');
+      } finally {
+        seeded.close();
+      }
+      const decoyTarget = join(dir, 'decoy.bin');
+      writeFileSync(decoyTarget, 'decoy-wal-bytes');
+      symlinkSync(decoyTarget, `${brokenWalDbPath}-wal`);
+      writeFileSync(`${brokenWalDbPath}-shm`, Buffer.alloc(32, 0x41));
+
+      const abortedShmSnap = withLockedSqliteCopy(brokenWalDbPath, (copy) => ({
+        rows: copy.query<{ id: number; label: string }, []>('SELECT id, label FROM items').all(),
+        hasWalCopy: existsSync(`${copy.filename}-wal`),
+        hasShmCopy: existsSync(`${copy.filename}-shm`),
+      }));
+      expect(abortedShmSnap.rows).toEqual([{ id: 2, label: 'main-only-row' }]);
+      expect(abortedShmSnap.hasWalCopy).toBe(false);
+      expect(abortedShmSnap.hasShmCopy).toBe(false);
+
+      // 3. When -wal is absent but a stale -shm exists, -shm is NOT copied either
+      const shmOnlyDbPath = join(dir, 'shm-only.sqlite');
+      const seeded2 = new Database(shmOnlyDbPath);
+      try {
+        seeded2.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
+        seeded2.query('INSERT INTO items VALUES (?, ?)').run(3, 'no-wal-row');
+      } finally {
+        seeded2.close();
+      }
+      writeFileSync(`${shmOnlyDbPath}-shm`, Buffer.alloc(32, 0x42));
+      const noWalSnap = withLockedSqliteCopy(shmOnlyDbPath, (copy) => ({
+        rows: copy.query<{ id: number; label: string }, []>('SELECT id, label FROM items').all(),
+        hasWalCopy: existsSync(`${copy.filename}-wal`),
+        hasShmCopy: existsSync(`${copy.filename}-shm`),
+      }));
+      expect(noWalSnap.rows).toEqual([{ id: 3, label: 'no-wal-row' }]);
+      expect(noWalSnap.hasWalCopy).toBe(false);
+      expect(noWalSnap.hasShmCopy).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

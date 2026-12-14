@@ -7,7 +7,6 @@ import {
   CONFIDENCE_BIN_FLOORS,
   confidenceBins,
   DEFAULT_SWEEP,
-  likelierSide,
   readingSignal,
   readingsOf,
   sweep,
@@ -184,46 +183,26 @@ const OUTCOME_SEVERITY: Readonly<Record<Outcome, number>> = {
 function summarizeEntryReadings(
   raw: unknown,
   fallbackAction: string | undefined,
-): { readonly signal: number; readonly outcome: Outcome; readonly got: string } {
+): { readonly signal: number; readonly outcome: Outcome; readonly got: string } | null {
   const leaves: AnyReading[] = [];
   collectLeafReadings(raw, leaves);
-  if (leaves.length > 0) {
-    // Use canonical `@goodvibes/judgment` `readingSignal` (never inverts `'no'` probability!)
-    // and worst-case `outcome` across constituent readings.
-    let signalSum = 0;
-    let worstOutcome: Outcome = 'act';
-    for (const leaf of leaves) {
-      signalSum += readingSignal(leaf);
-      if (OUTCOME_SEVERITY[leaf.outcome] > OUTCOME_SEVERITY[worstOutcome]) {
-        worstOutcome = leaf.outcome;
-      }
-    }
-    const got = fallbackAction ?? (leaves.length === 1 ? concludedAnswer(leaves[0]!) : worstOutcome);
-    return {
-      signal: Math.max(0, Math.min(1, signalSum / leaves.length)),
-      outcome: worstOutcome,
-      got,
-    };
-  }
-
-  // Fallback for legacy/flat reading shapes
-  let signal = 0.5;
-  let outcome: Outcome = 'confirm';
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    const rec = raw as Record<string, unknown>;
-    if (isOutcome(rec.outcome)) outcome = rec.outcome;
-    if (typeof rec.signal === 'number' && Number.isFinite(rec.signal)) {
-      signal = Math.max(0, Math.min(1, rec.signal));
-    } else if (typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)) {
-      signal = Math.max(0, Math.min(1, rec.confidence));
-    } else if (typeof rec.probability === 'number' && Number.isFinite(rec.probability)) {
-      signal = likelierSide(rec.probability);
+  if (leaves.length === 0) return null;
+  // Use canonical `@goodvibes/judgment` `readingSignal` (never inverts `'no'` probability!)
+  // and worst-case `outcome` across constituent readings.
+  let signalSum = 0;
+  let worstOutcome: Outcome = 'act';
+  for (const leaf of leaves) {
+    signalSum += readingSignal(leaf);
+    if (OUTCOME_SEVERITY[leaf.outcome] > OUTCOME_SEVERITY[worstOutcome]) {
+      worstOutcome = leaf.outcome;
     }
   }
-  if (fallbackAction === 'act' || fallbackAction === 'confirm' || fallbackAction === 'escalate') {
-    outcome = fallbackAction;
-  }
-  return { signal, outcome, got: fallbackAction ?? outcome };
+  const got = fallbackAction ?? (leaves.length === 1 ? concludedAnswer(leaves[0]!) : worstOutcome);
+  return {
+    signal: Math.max(0, Math.min(1, signalSum / leaves.length)),
+    outcome: worstOutcome,
+    got,
+  };
 }
 
 export function extractLoggedReadings(entries: readonly DecisionEntry[]): LoggedReading[] {
@@ -236,6 +215,7 @@ export function extractLoggedReadings(entries: readonly DecisionEntry[]): Logged
     const model = entry.model ?? entry.requestedModel ?? 'unknown';
     const rawReadings = readingsOf(entry);
     const summarized = summarizeEntryReadings(rawReadings, actionOf(entry));
+    if (!summarized) continue;
     const truth = truthOf(entry);
     out.push({
       id: entry.id,

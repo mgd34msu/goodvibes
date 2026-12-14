@@ -1314,4 +1314,56 @@ describe('Milestone H: mod-watchers native fs.watch, glob/directory watching, ow
       db.close();
     }
   });
+
+  test('Area 5 R19-6 regression: createWatchersModule guards all 6 RPCs with disposed + generation assertActive()', async () => {
+    const db = new Database(':memory:');
+    const rootTmp = mkdtempSync(join(tmpdir(), 'gv-watcher-r19-6-'));
+    try {
+      writeFileSync(join(rootTmp, 'file.txt'), 'v1\n');
+      const mod = createWatchersModule(db, { enableLiveWatch: false });
+      const mount = () => {
+        const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+        mod.setup({
+          registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+          publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+        });
+        return rpcs;
+      };
+
+      const gen1 = mount();
+      expect(gen1.size).toBe(6);
+      const created = (await gen1.get('watchers.register')!({
+        workspaceRoot: rootTmp,
+        path: 'file.txt',
+        kind: 'file',
+      })) as { id: string };
+
+      mod.dispose?.();
+
+      const rpcCalls: Array<[string, unknown]> = [
+        ['watchers.register', { workspaceRoot: rootTmp, path: 'file.txt', kind: 'file' }],
+        ['watchers.list', {}],
+        ['watchers.poll', {}],
+        ['watchers.pause', { id: created.id }],
+        ['watchers.resume', { id: created.id }],
+        ['watchers.remove', { id: created.id }],
+      ];
+      for (const [method, input] of rpcCalls) {
+        await expect(gen1.get(method)!(input)).rejects.toThrow(/disposed/i);
+      }
+
+      // Re-setup creates gen-2: gen-2 works, stale gen-1 RPCs STILL reject with /disposed/i!
+      const gen2 = mount();
+      const listed = (await gen2.get('watchers.list')!({})) as { watchers: Array<{ id: string }> };
+      expect(listed.watchers.some((w) => w.id === created.id)).toBe(true);
+      for (const [method, input] of rpcCalls) {
+        await expect(gen1.get(method)!(input)).rejects.toThrow(/disposed/i);
+      }
+
+      mod.dispose?.();
+    } finally {
+      rmSync(rootTmp, { recursive: true, force: true });
+      db.close();
+    }
+  });
 });

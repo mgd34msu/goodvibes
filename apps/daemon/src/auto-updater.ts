@@ -171,6 +171,7 @@ export class DaemonAutoUpdater {
   private lastError?: string | undefined;
   private lastReceipt?: BootReceipt | undefined;
   private paused = false;
+  private scheduleSuspended = false;
   private checkingPromise: Promise<UpdateCheckOutcome> | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
@@ -209,7 +210,7 @@ export class DaemonAutoUpdater {
   }
 
   private resolveFeedUrl(): string | undefined {
-    return this.releasesUrlNow?.() ?? this.releasesLatestUrl;
+    return this.releasesUrlNow ? this.releasesUrlNow() : this.releasesLatestUrl;
   }
 
   isEnabled(): boolean {
@@ -243,12 +244,14 @@ export class DaemonAutoUpdater {
   }
 
   start(): void {
-    if (!this.isEnabled() || this.stopped || this.timer) return;
+    this.scheduleSuspended = false;
+    if (!this.isEnabled() || this.stopped || this.paused || this.timer) return;
     this.scheduleNext(this.firstCheckDelayMs);
   }
 
-  /** Suspend scheduled checks (e.g. when `update.releasesUrl` is cleared at runtime) without permanently disabling `start()`. */
+  /** Suspend scheduled checks (e.g. when `update.releasesUrl` is cleared at runtime) without permanently disabling `start()` or altering post-swap `paused`. */
   pause(): void {
+    this.scheduleSuspended = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -268,21 +271,22 @@ export class DaemonAutoUpdater {
   }
 
   private scheduleNext(delayMs: number): void {
-    if (this.stopped || this.paused || !this.isEnabled()) return;
+    if (this.stopped || this.paused || this.scheduleSuspended || !this.isEnabled()) return;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
     this.timer = setTimeout(() => {
       this.timer = null;
+      if (this.stopped || this.paused || this.scheduleSuspended || !this.isEnabled()) return;
       void this.checkNow()
         .then((outcome) => {
-          if (this.stopped || this.paused) return;
+          if (this.stopped || this.paused || this.scheduleSuspended || !this.isEnabled()) return;
           const nextDelay = outcome.status === 'deferred-busy' ? this.busyRetryMs : this.checkIntervalMs;
           this.scheduleNext(nextDelay);
         })
         .catch(() => {
-          if (!this.stopped && !this.paused) {
+          if (!this.stopped && !this.paused && !this.scheduleSuspended && this.isEnabled()) {
             this.scheduleNext(this.checkIntervalMs);
           }
         });
@@ -290,7 +294,7 @@ export class DaemonAutoUpdater {
     (this.timer as unknown as { unref?: () => void }).unref?.();
   }
 
-  private async resolvePublicHttpsUrl(url: string, label: string): Promise<{ readonly url: URL; readonly addresses: readonly string[] }> {
+  private async resolvePublicHttpsUrl(url: string): Promise<{ readonly url: URL; readonly addresses: readonly string[] }> {
     const usePinnedRealSocket = this.fetchImpl === fetch;
     if (this.dnsLookupFn) {
       return resolveSafePublicDestination(url, this.dnsLookupFn, { requireHttps: true });
@@ -303,7 +307,7 @@ export class DaemonAutoUpdater {
 
   private async fetchSafe(url: string, label: string, headers: Record<string, string>, timeoutMs = 30_000): Promise<Response> {
     const usePinnedRealSocket = this.fetchImpl === fetch;
-    let current = await this.resolvePublicHttpsUrl(url, label);
+    let current = await this.resolvePublicHttpsUrl(url);
     const initialOrigin = current.url.origin;
     const visited = new Set<string>([current.url.toString()]);
     let activeHeaders = { ...headers };
@@ -335,7 +339,7 @@ export class DaemonAutoUpdater {
         throw new Error(`${label} exceeded maximum redirect hops (${MAX_REDIRECT_HOPS})`);
       }
       const nextRaw = new URL(location, current.url).toString();
-      const validatedNext = await this.resolvePublicHttpsUrl(nextRaw, `${label} redirect`);
+      const validatedNext = await this.resolvePublicHttpsUrl(nextRaw);
       const nextStr = validatedNext.url.toString();
       if (visited.has(nextStr)) {
         throw new Error(`${label} redirect loop detected`);
@@ -394,7 +398,7 @@ export class DaemonAutoUpdater {
 
     // Direct manifest format: { version, assetUrl, sha256 }
     if (typeof data['assetUrl'] === 'string' && typeof data['sha256'] === 'string') {
-      const safeAssetUrl = (await this.resolvePublicHttpsUrl(data['assetUrl'], 'update.assetUrl')).url.toString();
+      const safeAssetUrl = (await this.resolvePublicHttpsUrl(data['assetUrl'])).url.toString();
       return {
         version,
         assetUrl: safeAssetUrl,
@@ -408,7 +412,7 @@ export class DaemonAutoUpdater {
     if (!target || typeof target['browser_download_url'] !== 'string') {
       throw new Error(`Release ${version} missing asset "${this.assetName}"`);
     }
-    const safeAssetUrl = (await this.resolvePublicHttpsUrl(target['browser_download_url'], 'update.assetUrl')).url.toString();
+    const safeAssetUrl = (await this.resolvePublicHttpsUrl(target['browser_download_url'])).url.toString();
     let sha256 = typeof target['sha256'] === 'string' ? target['sha256'].trim().toLowerCase() : '';
     if (!sha256 && typeof target['digest'] === 'string' && target['digest'].startsWith('sha256:')) {
       sha256 = target['digest'].slice('sha256:'.length).trim().toLowerCase();

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { JudgmentError, mapLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { askEach } from '../batteries/ask-each.ts';
 import {
@@ -71,6 +72,7 @@ function normalizeAddress(value: string): string {
 const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 const ADDRESS_HINT_RE = /@|<[^<>]+>/;
 const BARE_ADDRESS_TOKEN_RE = /^(?:<[^<>\s@]+@[^<>\s@]+>|[^<>\s@]+@[^<>\s@]+)$/;
+const CLEARED_SOURCE_MEMO_MAX_PER_SOURCE = 256;
 const clearedSourceMemo = new WeakMap<JudgmentPort, WeakMap<TaintSource, Set<string>>>();
 
 /**
@@ -354,15 +356,19 @@ export async function findContentTaint(
           const pieces = derivationPieces(src.text);
           for (let pieceIdx = 0; pieceIdx < pieces.length; pieceIdx += 1) {
             const piece = pieces[pieceIdx]!;
-            const memoKey = JSON.stringify([
-              portRevision,
-              contentDerivationBattery.name,
-              contentDerivationBattery.version,
-              itemKey,
-              task.field,
-              task.value,
-              pieceIdx,
-            ]);
+            const memoKey = createHash('sha256')
+              .update(
+                JSON.stringify([
+                  portRevision,
+                  contentDerivationBattery.name,
+                  contentDerivationBattery.version,
+                  itemKey,
+                  task.field,
+                  task.value,
+                  pieceIdx,
+                ]),
+              )
+              .digest('hex');
             if (cleared?.has(memoKey)) continue;
             sourcePieces.push({
               src,
@@ -418,7 +424,13 @@ export async function findContentTaint(
               memo = new Set();
               perPort.set(sp.src, memo);
             }
-            memo.add(sp.memoKey);
+            if (!memo.has(sp.memoKey)) {
+              if (memo.size >= CLEARED_SOURCE_MEMO_MAX_PER_SOURCE) {
+                const oldest = memo.values().next().value;
+                if (oldest !== undefined) memo.delete(oldest);
+              }
+              memo.add(sp.memoKey);
+            }
           }
           for (const id of res.decisionIds) {
             if (id !== undefined) {

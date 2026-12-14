@@ -26,6 +26,8 @@ export function createJudgmentPolicyEvaluator(
       readonly reason: string;
       readonly decisionId?: string | undefined;
       readonly hardBoundary?: boolean | undefined;
+      readonly fallbackAutonomyLevel?: 'low' | undefined;
+      readonly modelUnavailableReason?: string | undefined;
     }> {
       const summary = await readGateAction(portOrTiers, req, {
         timeoutMs,
@@ -36,6 +38,8 @@ export function createJudgmentPolicyEvaluator(
         reason: summary.reason,
         ...(summary.decisionId !== undefined ? { decisionId: summary.decisionId } : {}),
         ...(summary.verdict === 'ask' && (summary.stakes === 'critical' || summary.stakes === 'high') ? { hardBoundary: true } : {}),
+        ...(summary.fallbackAutonomyLevel !== undefined ? { fallbackAutonomyLevel: summary.fallbackAutonomyLevel } : {}),
+        ...(summary.modelUnavailableReason !== undefined ? { modelUnavailableReason: summary.modelUnavailableReason } : {}),
       };
     },
   };

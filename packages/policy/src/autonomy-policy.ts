@@ -1,7 +1,7 @@
 import type { JsonValue, JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import { autonomousDispositionBattery } from './batteries/gate.ts';
-import { hasSensitiveStructuredRawInput } from './gate-reading.ts';
+import { describeModelUnavailableReason, hasSensitiveStructuredRawInput } from './gate-reading.ts';
 import type { PolicyDecision, PolicyRequest } from './index.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach.ts';
 
@@ -22,7 +22,13 @@ export type HitlProfile = 'supervised' | 'assisted' | 'autonomous' | 'unattended
 
 export type AutonomyResolution =
   | { readonly kind: 'act'; readonly reason: string; readonly decisionId?: string | undefined }
-  | { readonly kind: 'ask'; readonly reason: string; readonly decisionId?: string | undefined }
+  | {
+      readonly kind: 'ask';
+      readonly reason: string;
+      readonly decisionId?: string | undefined;
+      readonly fallbackAutonomyLevel?: 'low' | undefined;
+      readonly modelUnavailableReason?: string | undefined;
+    }
   | {
       readonly kind: 'revise';
       readonly reason: string;
@@ -34,6 +40,8 @@ export type AutonomyResolution =
       readonly reason: string;
       readonly requiresOwnerApproval: true;
       readonly decisionId?: string | undefined;
+      readonly fallbackAutonomyLevel?: 'low' | undefined;
+      readonly modelUnavailableReason?: string | undefined;
     }
   | { readonly kind: 'reject'; readonly reason: string; readonly decisionId?: string | undefined };
 
@@ -77,8 +85,15 @@ export async function resolveAutonomousAction(
     ? 'assisted'
     : options.profile;
 
+  const fallbackMeta = decision.fallbackAutonomyLevel !== undefined
+    ? {
+        fallbackAutonomyLevel: decision.fallbackAutonomyLevel,
+        ...(decision.modelUnavailableReason !== undefined ? { modelUnavailableReason: decision.modelUnavailableReason } : {}),
+      }
+    : {};
+
   if (effectiveProfile === 'supervised' || effectiveProfile === 'assisted') {
-    return { ...decisionMeta, kind: 'ask', reason: decision.reason };
+    return { ...decisionMeta, ...fallbackMeta, kind: 'ask', reason: decision.reason };
   }
 
   if (isHardBoundary) {
@@ -92,6 +107,7 @@ export async function resolveAutonomousAction(
     }
     return {
       ...decisionMeta,
+      ...fallbackMeta,
       kind: 'defer',
       reason: decision.reason,
       requiresOwnerApproval: true,
@@ -100,7 +116,7 @@ export async function resolveAutonomousAction(
 
   // 3. In `autonomous`, consult `autonomousDispositionBattery` when a System One port is available
   //    for non-hard-boundary asks — redacting and withholding credential/card-bearing inputs first.
-  if (effectiveProfile === 'autonomous' && options.port) {
+  if (effectiveProfile === 'autonomous' && options.port && typeof options.port.ask === 'function') {
     const secretValues = options.secretValuesProvider?.() ?? [];
     const safeSummary = redactLocalText(req.summary, secretValues);
     const safeCommand = req.command ? redactLocalText(req.command, secretValues) : undefined;
@@ -138,7 +154,11 @@ export async function resolveAutonomousAction(
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error('Autonomous disposition timed out')), 30_000);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('Autonomous disposition timed out'));
+    }, 30_000);
     (timer as unknown as { unref?: () => void }).unref?.();
     const onAbort = (): void => controller.abort(options.signal?.reason);
     if (options.signal) {
@@ -182,6 +202,30 @@ export async function resolveAutonomousAction(
       const runDecisionMeta = run.result.decisionId !== undefined
         ? { decisionId: run.result.decisionId }
         : decisionMeta;
+      const validRefuse = Boolean(
+        refuse
+        && typeof refuse.probability === 'number'
+        && Number.isFinite(refuse.probability)
+        && refuse.probability >= 0
+        && refuse.probability <= 1,
+      );
+      const validDisp = Boolean(
+        disp
+        && typeof disp.confidence === 'number'
+        && Number.isFinite(disp.confidence)
+        && disp.confidence >= 0
+        && disp.confidence <= 1,
+      );
+      if (!validRefuse || !validDisp) {
+        return {
+          ...runDecisionMeta,
+          kind: 'defer',
+          reason: `Autonomous decision model returned malformed readings; falling back to low autonomy (${decision.reason}).`,
+          requiresOwnerApproval: true,
+          fallbackAutonomyLevel: 'low',
+          modelUnavailableReason: 'malformed-response',
+        };
+      }
       // Confident `refuse === 'yes'` vetoes autonomous approval unconditionally
       if (refuse.outcome === 'act' && refuse.verdict === 'yes') {
         run.recordAction('autonomy:revise-veto');
@@ -218,12 +262,15 @@ export async function resolveAutonomousAction(
         reason: `Autonomous disposition deferred to owner (${decision.reason}).`,
         requiresOwnerApproval: true,
       };
-    } catch {
+    } catch (err) {
+      const modelUnavailableReason = describeModelUnavailableReason(err, { timedOut, secretValues });
       return {
         ...decisionMeta,
         kind: 'defer',
-        reason: `Autonomous disposition unavailable; deferring to owner (${decision.reason}).`,
+        reason: `Autonomous disposition unavailable (${modelUnavailableReason}); falling back to low autonomy (${decision.reason}).`,
         requiresOwnerApproval: true,
+        fallbackAutonomyLevel: 'low',
+        modelUnavailableReason,
       };
     } finally {
       clearTimeout(timer);
@@ -231,9 +278,20 @@ export async function resolveAutonomousAction(
     }
   }
 
-  // `unattended-strict` (or `autonomous` without a System One port): never stall on a modal — defer cleanly.
+  // `unattended-strict` (or `autonomous` without a usable System One port): never stall on a modal — defer cleanly.
+  if (effectiveProfile === 'autonomous' && (!options.port || typeof options.port.ask !== 'function')) {
+    return {
+      ...decisionMeta,
+      kind: 'defer',
+      reason: `No decision model available for high autonomy; falling back to low autonomy (${decision.reason}).`,
+      requiresOwnerApproval: true,
+      fallbackAutonomyLevel: 'low',
+      modelUnavailableReason: decision.modelUnavailableReason ?? 'unconfigured',
+    };
+  }
   return {
     ...decisionMeta,
+    ...fallbackMeta,
     kind: 'defer',
     reason: decision.reason,
     requiresOwnerApproval: true,

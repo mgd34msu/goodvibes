@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { createCipheriv, createECDH, createHash, createHmac, createPublicKey, createSign, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createECDH, createHash, createHmac, createPrivateKey, createPublicKey, createSign, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
@@ -334,9 +334,9 @@ export class RemoteAccessService {
         let parsed: unknown;
         try {
           parsed = JSON.parse(raw);
-        } catch (err) {
+        } catch {
           throw new VapidKeypairUnreadableError(
-            `Corrupt persisted VAPID keypair in secret store: ${err instanceof Error ? err.message : String(err)}`,
+            'Corrupt persisted VAPID keypair in secret store (invalid JSON)',
           );
         }
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -353,6 +353,43 @@ export class RemoteAccessService {
             && obj.publicKeyPem.length > 0
             && obj.privateKeyPem.length > 0
           ) {
+            let derivedPublicKeyBase64Url: string;
+            let derivedPublicKeyPem: string;
+            let derivedSpkiDer: Buffer;
+            let storedSpkiDer: Buffer;
+            try {
+              const privKey = createPrivateKey(obj.privateKeyPem);
+              if (privKey.asymmetricKeyType !== 'ec' || privKey.asymmetricKeyDetails?.namedCurve !== 'prime256v1') {
+                throw new Error('VAPID private key must be EC prime256v1');
+              }
+              const derivedPub = createPublicKey(privKey);
+              derivedSpkiDer = derivedPub.export({ type: 'spki', format: 'der' }) as Buffer;
+              if (derivedSpkiDer.length < 65) {
+                throw new Error('Invalid derived VAPID SPKI DER');
+              }
+              const rawPub = derivedSpkiDer.subarray(derivedSpkiDer.length - 65);
+              if (rawPub[0] !== 0x04) {
+                throw new Error('Derived VAPID public key is not uncompressed');
+              }
+              derivedPublicKeyBase64Url = rawPub.toString('base64url');
+              derivedPublicKeyPem = String(derivedPub.export({ type: 'spki', format: 'pem' }));
+              const storedPub = createPublicKey(obj.publicKeyPem);
+              if (storedPub.asymmetricKeyType !== 'ec' || storedPub.asymmetricKeyDetails?.namedCurve !== 'prime256v1') {
+                throw new Error('VAPID public key must be EC prime256v1');
+              }
+              storedSpkiDer = storedPub.export({ type: 'spki', format: 'der' }) as Buffer;
+            } catch {
+              throw new VapidKeypairUnreadableError('Corrupt persisted VAPID keypair in secret store (invalid P-256 key material)');
+            }
+            const normalizedStoredPem = obj.publicKeyPem.replace(/\r\n/g, '\n').trim();
+            const normalizedDerivedPem = derivedPublicKeyPem.replace(/\r\n/g, '\n').trim();
+            if (
+              !derivedSpkiDer.equals(storedSpkiDer)
+              || derivedPublicKeyBase64Url !== obj.publicKeyBase64Url
+              || normalizedStoredPem !== normalizedDerivedPem
+            ) {
+              throw new VapidKeypairUnreadableError('Corrupt persisted VAPID keypair in secret store (public/private key mismatch)');
+            }
             this.cachedVapidKeys = {
               publicKeyBase64Url: obj.publicKeyBase64Url,
               publicKeyPem: obj.publicKeyPem,
@@ -1090,6 +1127,8 @@ export class RemoteAccessService {
       ).get(subId, input.deviceId);
       return row !== null && row !== undefined;
     };
+    const hasEncryptedSub = !this.pushDispatcher && subs.some((sub) => Boolean(sub.p256dh && sub.auth));
+    const vapidKeys = hasEncryptedSub ? this.getOrCreateVapidKeys() : undefined;
     for (const sub of subs) {
       if (!this.isDeviceActive(input.deviceId)) break;
       if (!isSubActive(sub.id)) continue;
@@ -1116,7 +1155,7 @@ export class RemoteAccessService {
           });
           let resp: Response;
           if (sub.p256dh && sub.auth) {
-            const vapid = this.getOrCreateVapidKeys();
+            const vapid = vapidKeys ?? this.getOrCreateVapidKeys();
             const enc = encryptWebPushPayload({
               plaintext: payloadJson,
               clientPublicKeyBase64Url: sub.p256dh,
@@ -1167,6 +1206,7 @@ export class RemoteAccessService {
           }
         }
       } catch (err) {
+        if (err instanceof VapidKeypairUnreadableError) throw err;
         errors.push(redactLocalText(err instanceof Error ? err.message : String(err), secretValues));
       }
     }
@@ -1592,10 +1632,13 @@ export function createRemoteAccessModule(
     }
     return service;
   };
-  const assertDeviceAccess = (targetDeviceId: string): RemoteAccessCallerPrincipal | undefined => {
+  const assertDeviceAccess = (
+    targetDeviceId: string,
+    resourceLabel = 'push subscriptions',
+  ): RemoteAccessCallerPrincipal | undefined => {
     const caller = getCallerPrincipal?.();
     if (caller && caller.kind !== 'owner' && caller.deviceId !== targetDeviceId) {
-      throw new Error('Forbidden: paired devices may only manage push subscriptions for their own deviceId');
+      throw new Error(`Forbidden: paired devices may only manage ${resourceLabel} for their own deviceId`);
     }
     return caller;
   };
@@ -1758,7 +1801,7 @@ export function createRemoteAccessModule(
           auth: z.string().min(8).optional(),
         }),
         handler: async (p) => {
-          const caller = assertDeviceAccess(p.deviceId);
+          const caller = assertDeviceAccess(p.deviceId, 'push subscriptions');
           if (caller && caller.kind !== 'owner' && (!p.p256dh?.trim() || !p.auth?.trim())) {
             throw new Error('Paired devices must supply RFC 8291 p256dh and auth encryption keys when registering push subscriptions');
           }
@@ -1774,7 +1817,7 @@ export function createRemoteAccessModule(
           endpoint: z.string().min(1).max(MAX_PUSH_ENDPOINT_LENGTH).optional(),
         }),
         handler: async (p) => {
-          assertDeviceAccess(p.deviceId);
+          assertDeviceAccess(p.deviceId, 'push subscriptions');
           return getService().unregisterPushSubscription(p);
         },
       });
@@ -1789,7 +1832,7 @@ export function createRemoteAccessModule(
           data: z.record(z.string(), z.unknown()).optional(),
         }),
         handler: async (p) => {
-          assertDeviceAccess(p.deviceId);
+          assertDeviceAccess(p.deviceId, 'push notifications');
           return getService().dispatchPush(p);
         },
       });
@@ -1842,9 +1885,11 @@ export function createRemoteAccessModule(
             callerDeviceId = cleanCaller;
           }
           const relayUrl = (p.relayUrl ?? options?.defaultRelayUrl?.() ?? 'wss://relay.goodvibes.dev/ws').trim();
-          // Validate relayUrl BEFORE resolving identity or starting DB transaction!
+          // Validate relayUrl and target device/caller BEFORE resolving identity or starting DB transaction!
           validateRelayUrl(relayUrl);
           const svc = getService();
+          svc.revokeExpiredPairingRelayCodes();
+          svc.assertRelayCodeTargetValid(p.deviceId, callerDeviceId);
           const identity = await svc.relayIdentity.getOrCreate();
           return db.transaction(() => {
             svc.revokeExpiredPairingRelayCodes();
@@ -2129,9 +2174,20 @@ export function createRemoteAccessModule(
           includeQr: z.boolean().optional(),
         }),
         handler: async (p) => {
+          const caller = getCallerPrincipal?.();
           const mintedBy = resolvePairingMintedBy(p.mintedBy);
+          let effectiveOffers = p.offers;
+          if (caller && caller.kind !== 'owner') {
+            if (p.offers?.includes('passkey')) {
+              throw new Error('Forbidden: paired devices cannot mint passkey pairing handoff offers');
+            }
+            if (!p.offers || p.offers.length === 0) {
+              effectiveOffers = ['notifications'];
+            }
+          }
           return getService().createPairingHandoff({
             ...p,
+            ...(effectiveOffers !== undefined ? { offers: effectiveOffers } : {}),
             mintedBy,
           });
         },
@@ -2150,10 +2206,16 @@ export function createRemoteAccessModule(
             label: z.string().optional(),
           }).optional(),
         }),
-        handler: async (p) => getService().completePairingHandoff({
-          ...p,
-          viaRelay: options?.isRelayedCaller?.() ?? false,
-        }),
+        handler: async (p) => {
+          const caller = getCallerPrincipal?.();
+          if (p.passkey !== undefined && caller && caller.kind !== 'owner') {
+            throw new Error('Forbidden: paired devices must complete the WebAuthn registration ceremony (stepup.registration.begin / stepup.registration.complete)');
+          }
+          return getService().completePairingHandoff({
+            ...p,
+            viaRelay: options?.isRelayedCaller?.() ?? false,
+          });
+        },
       });
       ctx.registerRpc({
         method: 'pairing.posture.get',
@@ -2284,7 +2346,7 @@ export function createRemoteAccessModule(
           ttlMs: z.number().int().positive().optional(),
         }),
         handler: async (p) => {
-          assertDeviceAccess(p.deviceId);
+          assertDeviceAccess(p.deviceId, 'continuation tokens');
           return getService().continuations.mint(p);
         },
       });

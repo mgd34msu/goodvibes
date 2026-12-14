@@ -115,6 +115,11 @@ async function deriveSessionKeys(params: {
       ...(keepRaw ? { clientToDaemonRawKey, daemonToClientRawKey, confirmRawKey } : {}),
       transcriptHash,
     };
+  } catch (err) {
+    clientToDaemonRawKey?.fill(0);
+    daemonToClientRawKey?.fill(0);
+    confirmRawKey?.fill(0);
+    throw err;
   } finally {
     params.dhEe.fill(0);
     params.dhSe.fill(0);
@@ -176,6 +181,11 @@ export async function respondRelayHandshake(
     confirmCiphertext = cipherSuite === 'chacha20-poly1305'
       ? chacha20Poly1305Encrypt(keys.confirmRawKey!, CONFIRM_NONCE, CONFIRM_PLAINTEXT, keys.transcriptHash)
       : await aesGcmEncrypt(keys.confirmKey, CONFIRM_NONCE, CONFIRM_PLAINTEXT, keys.transcriptHash);
+  } catch (err) {
+    keys.clientToDaemonRawKey?.fill(0);
+    keys.daemonToClientRawKey?.fill(0);
+    keys.confirmRawKey?.fill(0);
+    throw err;
   } finally {
     keys.confirmRawKey?.fill(0);
   }
@@ -305,6 +315,11 @@ export async function respondX25519RelayHandshake(
     confirmCiphertext = cipherSuite === 'chacha20-poly1305'
       ? chacha20Poly1305Encrypt(keys.confirmRawKey!, CONFIRM_NONCE, CONFIRM_PLAINTEXT, keys.transcriptHash)
       : await aesGcmEncrypt(keys.confirmKey, CONFIRM_NONCE, CONFIRM_PLAINTEXT, keys.transcriptHash);
+  } catch (err) {
+    keys.clientToDaemonRawKey?.fill(0);
+    keys.daemonToClientRawKey?.fill(0);
+    keys.confirmRawKey?.fill(0);
+    throw err;
   } finally {
     keys.confirmRawKey?.fill(0);
   }
@@ -466,6 +481,9 @@ export class RelaySecureChannel {
     const ct = this.cipherSuite === 'chacha20-poly1305'
       ? chacha20Poly1305Encrypt(this.requireRawKey(this.sendRawKey, 'send'), nonce, plaintext, aad)
       : await aesGcmEncrypt(this.sendKey, nonce, plaintext, aad);
+    if (this.isClosed) {
+      throw new Error('RelaySecureChannel is closed');
+    }
     this.sendCounter += 1n;
     return concatBytes(header, ct);
   }
@@ -496,6 +514,9 @@ export class RelaySecureChannel {
     const pt = this.cipherSuite === 'chacha20-poly1305'
       ? chacha20Poly1305Decrypt(this.requireRawKey(this.recvRawKey, 'recv'), nonce, record.subarray(8), aad)
       : await aesGcmDecrypt(this.recvKey, nonce, record.subarray(8), aad);
+    if (this.isClosed) {
+      throw new Error('RelaySecureChannel is closed');
+    }
     this.expectedRecvCounter += 1n;
     return pt;
   }

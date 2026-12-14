@@ -91,7 +91,7 @@ describe('mod-power R10 burn-down regressions', () => {
     await Promise.all([setupPromise, disposePromise]);
 
     expect(registeredMethods).toEqual([]);
-    expect(readyCalls).toEqual([null]);
+    expect(readyCalls).toEqual([]);
     expect(emitPrepareForSleep).toBeNull();
     expect(sleepEvents).toEqual([]);
   });
@@ -153,7 +153,7 @@ describe('mod-power R10 burn-down regressions', () => {
 
     expect(ctx1Methods).toEqual([]);
     expect(ctx2Methods.length).toBeGreaterThan(0);
-    expect(readyNotifications).toEqual([null, provided]);
+    expect(readyNotifications).toEqual([provided]);
     await abaMod.dispose!();
 
     // (B) Overlapping dispose() chains with in-flight pendingDispose without overwriting it

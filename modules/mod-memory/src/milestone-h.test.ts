@@ -300,7 +300,7 @@ describe('Milestone H: mod-memory deep vectors, usage tracking, and scheduled co
         validUntil,
         writtenBy: 'external:ops-bot',
       });
-      const p2 = store.save({
+      store.save({
         scope: 'global',
         title: 'Release Freeze Window',
         content: 'Freeze deploys on Fridays.',
@@ -464,7 +464,7 @@ describe('Milestone H: mod-memory deep vectors, usage tracking, and scheduled co
 
       // Pair proposal with deleted secondary fails merge instead of silently succeeding
       const d1 = store.save({ scope: 'global', title: 'Dup Merge Pair', content: 'Same content body here.' });
-      const d2 = store.save({ scope: 'global', title: 'Dup Merge Pair', content: 'Same content body here.' });
+      store.save({ scope: 'global', title: 'Dup Merge Pair', content: 'Same content body here.' });
       const pairRun = store.consolidate();
       const pairProp = pairRun.proposals.find((p) => p.secondaryId !== undefined && (p.primaryId === d1.id || p.secondaryId === d1.id));
       expect(pairProp).toBeDefined();
@@ -2589,6 +2589,311 @@ describe('Milestone H: mod-memory deep vectors, usage tracking, and scheduled co
       void releaseAsk;
     } finally {
       dbDisp.close();
+    }
+  });
+
+  test('Area 5 R19-3 & R19-7 regressions: memory_search isolates session-scoped rows and save() normalizes whitespace-only scopeId to NULL', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new MemoryStore(db);
+
+      // R19-7: whitespace-only or empty scopeId normalizes to undefined / SQLite NULL
+      const wsGlobal = store.save({
+        title: 'Whitespace scopeId check',
+        content: 'Shared sentinelalpha fact',
+        scope: 'global',
+        scopeId: '   \t  ',
+      });
+      const emptyGlobal = store.save({
+        title: 'Empty scopeId check',
+        content: 'Shared sentinelalpha note',
+        scope: 'global',
+        scopeId: '',
+      });
+      expect(wsGlobal.scopeId).toBeUndefined();
+      expect(emptyGlobal.scopeId).toBeUndefined();
+      const wsRaw = db.query<{ scope_id: string | null }, [string]>('SELECT scope_id FROM mod_memories WHERE id = ?').get(wsGlobal.id)!;
+      const emptyRaw = db.query<{ scope_id: string | null }, [string]>('SELECT scope_id FROM mod_memories WHERE id = ?').get(emptyGlobal.id)!;
+      expect(wsRaw.scope_id).toBeNull();
+      expect(emptyRaw.scope_id).toBeNull();
+
+      // Seed session-A, session-B, session-null, and project-scoped rows sharing query term "sentinelalpha"
+      store.save({ title: 'Session A private', content: 'sentinelalpha secret for session A', scope: 'session', scopeId: 'sess-a' });
+      store.save({ title: 'Session B private', content: 'sentinelalpha secret for session B', scope: 'session', scopeId: 'sess-b' });
+      store.save({ title: 'Session orphan null', content: 'sentinelalpha orphan session note', scope: 'session', scopeId: '   ' });
+      store.save({ title: 'Project shared', content: 'sentinelalpha project architecture', scope: 'project', scopeId: 'proj-1' });
+
+      const tools = new Map<string, (input: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; detail?: string; isError?: boolean }>>();
+      const mod = createMemoryModule(db);
+      mod.setup({
+        registerRpc: () => {},
+        registerTool: (t) => {
+          tools.set(t.name, (input, ctx) => t.execute(input, { cwd: '.', workspaceRoot: '.', sessionId: ctx?.sessionId ?? '' }));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const searchTool = tools.get('memory_search')!;
+
+      // Owner in sess-a sees global + project + sess-a ONLY (never sess-b or null-scopeId session row)
+      const resA = await searchTool({ query: 'sentinelalpha', limit: 20 }, { sessionId: '  sess-a  ' });
+      expect(resA.output).toContain('Session A private');
+      expect(resA.output).toContain('Whitespace scopeId check');
+      expect(resA.output).toContain('Project shared');
+      expect(resA.output).not.toContain('Session B private');
+      expect(resA.output).not.toContain('Session orphan null');
+
+      // Owner in sess-b sees global + project + sess-b ONLY (never sess-a or null-scopeId session row)
+      const resB = await searchTool({ query: 'sentinelalpha', limit: 20 }, { sessionId: 'sess-b' });
+      expect(resB.output).toContain('Session B private');
+      expect(resB.output).not.toContain('Session A private');
+      expect(resB.output).not.toContain('Session orphan null');
+
+      // Sessionless / whitespace-only sessionId sees global + project ONLY (never ANY session-scoped row)
+      const resNoSess = await searchTool({ query: 'sentinelalpha', limit: 20 }, { sessionId: '   ' });
+      expect(resNoSess.output).toContain('Whitespace scopeId check');
+      expect(resNoSess.output).toContain('Project shared');
+      expect(resNoSess.output).not.toContain('Session A private');
+      expect(resNoSess.output).not.toContain('Session B private');
+      expect(resNoSess.output).not.toContain('Session orphan null');
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Milestone K K2 regression: session-visibility pushdown prevents top-K starvation, never passes foreign-session rows to judgmentPort, and preserves admin RPC + scopeFilter semantics', async () => {
+    const db = new Database(':memory:');
+    try {
+      const store = new MemoryStore(db);
+
+      // Seed visible rows (lower confidence, single keyword mention, older timestamps)
+      const globalRec = store.save({
+        title: 'Global runbook',
+        content: 'Baseline zirconbeacon checklist item',
+        scope: 'global',
+        confidence: 60,
+      });
+      const sessARec = store.save({
+        title: 'Session A note',
+        content: 'Personal zirconbeacon reminder for sess-a',
+        scope: 'session',
+        scopeId: 'sess-a',
+        confidence: 60,
+      });
+
+      // Backdate visible rows so foreign-session rows outrank them on recency, confidence, BM25, and cosine similarity
+      const olderTs = Date.now() - 60 * 86_400_000;
+      db.query('UPDATE mod_memories SET updated_at = ? WHERE id IN (?, ?)').run(
+        olderTs,
+        globalRec.id,
+        sessARec.id,
+      );
+
+      // Seed 3 higher-scoring foreign-session rows + 1 orphan session row (NULL scope_id)
+      const foreign1 = store.save({
+        title: 'Foreign zirconbeacon zirconbeacon secret one',
+        content: 'zirconbeacon zirconbeacon zirconbeacon confidential foreign-token-1',
+        scope: 'session',
+        scopeId: 'sess-b',
+        tags: ['zirconbeacon'],
+        confidence: 100,
+      });
+      const foreign2 = store.save({
+        title: 'Foreign zirconbeacon zirconbeacon secret two',
+        content: 'zirconbeacon zirconbeacon zirconbeacon confidential foreign-token-2',
+        scope: 'session',
+        scopeId: 'sess-b',
+        tags: ['zirconbeacon'],
+        confidence: 100,
+      });
+      const foreign3 = store.save({
+        title: 'Foreign zirconbeacon zirconbeacon secret three',
+        content: 'zirconbeacon zirconbeacon zirconbeacon confidential foreign-token-3',
+        scope: 'session',
+        scopeId: 'sess-b',
+        tags: ['zirconbeacon'],
+        confidence: 100,
+      });
+      const orphanSess = store.save({
+        title: 'Orphan zirconbeacon zirconbeacon session',
+        content: 'zirconbeacon zirconbeacon orphan-secret-token',
+        scope: 'session',
+        scopeId: '   ',
+        tags: ['zirconbeacon'],
+        confidence: 100,
+      });
+
+      await store.reindexStale();
+
+      const observedJudgmentPayloads: string[] = [];
+      const spyPort: JudgmentPort = {
+        model: 'stub-k2-rerank',
+        recorder: {
+          recordReadings: () => {},
+          recordAction: () => {},
+          recordTruth: () => {},
+        },
+        ask: async <const Q extends Questions>(req: {
+          readonly state: unknown;
+          readonly questions: Q;
+        }): Promise<JudgmentResult<Q>> => {
+          observedJudgmentPayloads.push(JSON.stringify(req.state));
+          const answers: Record<string, unknown> = {};
+          for (const [key, q] of Object.entries(req.questions)) {
+            if (q.type === 'noul') {
+              answers[key] = { type: 'noul', noul: 0.9 };
+            }
+          }
+          return {
+            requestedModel: 'stub-k2-rerank',
+            model: 'stub-k2-rerank',
+            answers: answers as JudgmentResult<Q>['answers'],
+            usage: { inputTokens: 12, outputTokens: 2 },
+            latencyMs: 1,
+            requestId: 'req_k2_rerank',
+            decisionId: 'dec_k2_rerank',
+          };
+        },
+      };
+
+      const tools = new Map<string, (input: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; detail?: string; isError?: boolean }>>();
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createMemoryModule(db, { judgmentPort: () => spyPort });
+      mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
+        },
+        registerTool: (t) => {
+          tools.set(t.name, (input, ctx) => t.execute(input, { cwd: '.', workspaceRoot: '.', sessionId: ctx?.sessionId ?? '' }));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const searchTool = tools.get('memory_search')!;
+
+      // 1. memory_search with limit: 2 in sess-a returns BOTH global and sess-a despite 3+ higher-scoring foreign rows,
+      //    AND NEVER passes foreign-session or orphan-session rows to judgmentPort
+      observedJudgmentPayloads.length = 0;
+      const resA = await searchTool({ query: 'zirconbeacon', limit: 2 }, { sessionId: 'sess-a' });
+      expect(resA.detail).toBe('2 results');
+      expect(resA.output).toContain('Global runbook');
+      expect(resA.output).toContain('Session A note');
+      expect(resA.output).not.toContain('foreign-token-');
+      expect(resA.output).not.toContain('orphan-secret-token');
+      expect(observedJudgmentPayloads.length).toBeGreaterThan(0);
+      for (const payload of observedJudgmentPayloads) {
+        expect(payload).not.toContain(foreign1.id);
+        expect(payload).not.toContain(foreign2.id);
+        expect(payload).not.toContain(foreign3.id);
+        expect(payload).not.toContain(orphanSess.id);
+        expect(payload).not.toContain('foreign-token-');
+        expect(payload).not.toContain('orphan-secret-token');
+      }
+
+      // 2. Sessionless memory_search (visibleSessionId: null) with limit: 2 returns global + project,
+      //    NEVER leaks ANY session row (including sess-a or sess-b) into results or judgmentPort
+      const projRec = store.save({
+        title: 'Project K2 note',
+        content: 'Shared zirconbeacon project doc',
+        scope: 'project',
+        scopeId: 'proj-k2',
+        confidence: 58,
+      });
+      db.query('UPDATE mod_memories SET updated_at = ? WHERE id = ?').run(olderTs, projRec.id);
+      await store.reindexStale();
+
+      observedJudgmentPayloads.length = 0;
+      const resNullSess = await searchTool({ query: 'zirconbeacon', limit: 2 }, { sessionId: '   ' });
+      expect(resNullSess.detail).toBe('2 results');
+      expect(resNullSess.output).toContain('Global runbook');
+      expect(resNullSess.output).toContain('Project K2 note');
+      expect(resNullSess.output).not.toContain('Session A note');
+      expect(resNullSess.output).not.toContain('foreign-token-');
+      expect(resNullSess.output).not.toContain('orphan-secret-token');
+      expect(observedJudgmentPayloads.length).toBeGreaterThan(0);
+      for (const payload of observedJudgmentPayloads) {
+        expect(payload).not.toContain(sessARec.id);
+        expect(payload).not.toContain(foreign1.id);
+        expect(payload).not.toContain(foreign2.id);
+        expect(payload).not.toContain(foreign3.id);
+        expect(payload).not.toContain(orphanSess.id);
+      }
+
+      // 3. Admin RPC memory.search (visibleSessionId: undefined) remains unrestricted and supports scope: 'session'
+      const adminTop2 = (await rpcs.get('memory.search')!({
+        query: 'zirconbeacon',
+        limit: 2,
+      })) as { memories: Array<{ id: string; scope: string; scopeId?: string }> };
+      expect(adminTop2.memories).toHaveLength(2);
+      expect(adminTop2.memories.some((m) => m.scope === 'session' && m.scopeId === 'sess-b')).toBe(true);
+
+      const adminSessions = (await rpcs.get('memory.search')!({
+        query: 'zirconbeacon',
+        scope: 'session',
+        limit: 10,
+      })) as { memories: Array<{ id: string; scope: string; scopeId?: string }> };
+      const adminSessionIds = new Set(adminSessions.memories.map((m) => m.id));
+      expect(adminSessionIds.has(sessARec.id)).toBe(true);
+      expect(adminSessionIds.has(foreign1.id)).toBe(true);
+      expect(adminSessionIds.has(foreign2.id)).toBe(true);
+      expect(adminSessionIds.has(foreign3.id)).toBe(true);
+      expect(adminSessionIds.has(orphanSess.id)).toBe(true);
+      expect(adminSessionIds.has(globalRec.id)).toBe(false);
+      expect(adminSessionIds.has(projRec.id)).toBe(false);
+
+      // 4. Direct MemoryStore adversarial matrix: semantic mode, scope: 'session' combinations, substring fallback, empty query
+      const semanticA = await store.hybridSearch('zirconbeacon', {
+        limit: 2,
+        mode: 'semantic',
+        visibleSessionId: 'sess-a',
+      });
+      expect(semanticA).toHaveLength(2);
+      expect(semanticA.every((h) => h.record.scope !== 'session' || h.record.scopeId === 'sess-a')).toBe(true);
+
+      const scopedSessionA = await store.hybridSearch('zirconbeacon', {
+        limit: 10,
+        scope: 'session',
+        visibleSessionId: 'sess-a',
+      });
+      expect(scopedSessionA.map((h) => h.record.id)).toEqual([sessARec.id]);
+
+      const scopedSessionNull = await store.hybridSearch('zirconbeacon', {
+        limit: 10,
+        scope: 'session',
+        visibleSessionId: null,
+      });
+      expect(scopedSessionNull).toHaveLength(0);
+
+      const scopedSessionCross = await store.hybridSearch('zirconbeacon', {
+        limit: 10,
+        scope: 'session',
+        scopeId: 'sess-b',
+        visibleSessionId: 'sess-a',
+      });
+      expect(scopedSessionCross).toHaveLength(0);
+
+      const scopedSessionAdmin = await store.hybridSearch('zirconbeacon', {
+        limit: 10,
+        scope: 'session',
+        visibleSessionId: undefined,
+      });
+      expect(scopedSessionAdmin).toHaveLength(5);
+
+      // Substring fallback path (middle of token misses FTS5 prefix match) respects visibleSessionId before LIMIT
+      const fallbackSubstr = store.search('conbeac', 2, { visibleSessionId: 'sess-a' });
+      expect(fallbackSubstr).toHaveLength(2);
+      expect(fallbackSubstr.every((r) => r.scope !== 'session' || r.scopeId === 'sess-a')).toBe(true);
+
+      // Empty query fallback path with visibleSessionId: null excludes all session rows before LIMIT
+      const fallbackEmpty = store.search('', 2, { visibleSessionId: null });
+      expect(fallbackEmpty).toHaveLength(2);
+      expect(fallbackEmpty.every((r) => r.scope !== 'session')).toBe(true);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
     }
   });
 });

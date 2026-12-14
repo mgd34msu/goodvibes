@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { DEFAULT_FALLBACK_CONTEXT_WINDOW } from './catalog.ts';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1688,5 +1689,53 @@ describe('driver-native', () => {
     ).rejects.toThrow();
     await privateGheSess.stop();
     privateGheDriver.dispose();
+  });
+
+  test('Milestone K A4-R18-1: pre-aborted sendTurn short-circuits cleanly without DNS/fetch I/O or history mutation, and exports DEFAULT_FALLBACK_CONTEXT_WINDOW', async () => {
+    expect(DEFAULT_FALLBACK_CONTEXT_WINDOW).toBe(8_192);
+    const emptyTools = new ToolRegistry();
+    let dnsCalls = 0;
+    let fetchCalls = 0;
+    const driver = new NativeAgentDriver({
+      tools: emptyTools,
+      dnsLookupFn: async () => {
+        dnsCalls += 1;
+        return [{ address: '93.184.216.34' }];
+      },
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"live-ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        );
+      },
+      env: { OPENAI_API_KEY: ['sk', 'test', 'preabort1234567890'].join('-') },
+      maxRetries: 0,
+    });
+    const sess = await driver.startSession({
+      sessionId: 'k-preabort',
+      cwd: '/tmp',
+      model: 'openai/gpt-5',
+    });
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already cancelled'));
+    const res = await sess.sendTurn(
+      'should not hit network',
+      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+      preAborted.signal,
+    );
+    expect(res).toEqual({ content: '', cancelled: true });
+    expect(dnsCalls).toBe(0);
+    expect(fetchCalls).toBe(0);
+    // Subsequent non-aborted turn still works (turnInFlight was not stuck, history was not polluted)
+    const followUp = await sess.sendTurn(
+      'hello',
+      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+      new AbortController().signal,
+    );
+    expect(followUp.content).toBe('live-ok');
+    expect(fetchCalls).toBe(1);
+    await sess.stop();
+    driver.dispose();
   });
 });

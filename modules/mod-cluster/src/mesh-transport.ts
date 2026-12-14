@@ -41,7 +41,6 @@ import {
   sealReplicatedSecretForMembers,
   type ConfigReplicaEntry,
   type ConfigReplicaState,
-  type ConfigSnapshotChunk,
   type HeldConfigEdit,
   type SealedConfigSecretBundle,
 } from './config-replication.ts';
@@ -1171,6 +1170,30 @@ function buildRecipientAgreementKeyDigests(
   return digests;
 }
 
+const ALLOWED_PERSISTED_GROUP_MATERIAL_KEYS: ReadonlySet<string> = new Set([
+  'groupId',
+  'groupName',
+  'joinKeyFingerprint',
+  'joinVerifier',
+  'nodeKeys',
+  'keyEpochs',
+]);
+
+const ALLOWED_NODE_KEY_BUNDLE_KEYS: ReadonlySet<string> = new Set([
+  'identityPublicPem',
+  'identityPrivatePem',
+  'agreementPublicPem',
+  'agreementPrivatePem',
+]);
+
+const ALLOWED_KEY_EPOCH_ENTRY_KEYS: ReadonlySet<string> = new Set([
+  'gen',
+  'keyBase64Url',
+  'createdAt',
+  'rotatedOutAt',
+  'revoked',
+]);
+
 function parsePersistedGroupMaterial(raw: string): PersistedGroupMaterial | null {
   let parsed: unknown;
   try {
@@ -1182,14 +1205,20 @@ function parsePersistedGroupMaterial(raw: string): PersistedGroupMaterial | null
     return null;
   }
   const obj = parsed as Record<string, unknown>;
+  if (findUnexpectedOwnProperty(obj, ALLOWED_PERSISTED_GROUP_MATERIAL_KEYS) !== null) {
+    return null;
+  }
   if (
     !isValidGroupId(obj.groupId) ||
     typeof obj.groupName !== 'string' ||
     obj.groupName.trim().length === 0 ||
+    obj.groupName !== obj.groupName.trim() ||
     typeof obj.joinKeyFingerprint !== 'string' ||
     obj.joinKeyFingerprint.trim().length === 0 ||
+    obj.joinKeyFingerprint !== obj.joinKeyFingerprint.trim() ||
     typeof obj.joinVerifier !== 'string' ||
-    obj.joinVerifier.trim().length === 0
+    obj.joinVerifier.trim().length === 0 ||
+    obj.joinVerifier !== obj.joinVerifier.trim()
   ) {
     return null;
   }
@@ -1197,6 +1226,9 @@ function parsePersistedGroupMaterial(raw: string): PersistedGroupMaterial | null
     return null;
   }
   const nk = obj.nodeKeys as Record<string, unknown>;
+  if (findUnexpectedOwnProperty(nk, ALLOWED_NODE_KEY_BUNDLE_KEYS) !== null) {
+    return null;
+  }
   if (
     typeof nk.identityPublicPem !== 'string' ||
     typeof nk.identityPrivatePem !== 'string' ||
@@ -1216,6 +1248,9 @@ function parsePersistedGroupMaterial(raw: string): PersistedGroupMaterial | null
       return null;
     }
     const e = item as Record<string, unknown>;
+    if (findUnexpectedOwnProperty(e, ALLOWED_KEY_EPOCH_ENTRY_KEYS) !== null) {
+      return null;
+    }
     if (
       typeof e.gen !== 'number' ||
       !Number.isSafeInteger(e.gen) ||
@@ -1399,7 +1434,11 @@ export class ClusterGroupRuntime {
       this.restorePersistedState();
       if (opts.transport) this.attachTransport(opts.transport);
       if (this.material && this.synced && !this.isMemberRevoked(this.nodeId) && this.heldEdits.size > 0) {
-        this.flushHeldEdits();
+        try {
+          this.flushHeldEdits();
+        } catch {
+          // Isolate non-fatal held-edit flush errors during startup restore.
+        }
       }
     } catch (err) {
       void this.dispose().catch(() => {});
@@ -3009,7 +3048,11 @@ export class ClusterGroupRuntime {
     this.transport?.send('*', JSON.stringify({ kind: 'mesh.hello' }));
     this.transport?.rechallengeUnauthenticatedPeers?.();
     this.initElection();
-    this.flushHeldEdits();
+    try {
+      this.flushHeldEdits();
+    } catch {
+      // Isolate non-fatal held-edit flush errors after group join commit.
+    }
 
     return { ok: true, keyGeneration: epoch.gen };
   }
@@ -4375,18 +4418,29 @@ export class ClusterGroupRuntime {
   }
 
   private flushHeldEdits(): void {
-    if (this.heldEdits.size === 0 || this.disposed || this.isMemberRevoked(this.nodeId)) return;
+    if (this.heldEdits.size === 0 || this.disposed || !this.synced || this.isMemberRevoked(this.nodeId)) return;
+    const initialEpoch = this.groupSessionEpoch;
     const pending = [...this.heldEdits.entries()];
+    const stagedHeld = new Map(this.heldEdits);
     let dirty = false;
     try {
       for (const [path, edit] of pending) {
         if (
+          this.disposed ||
+          !this.synced ||
+          this.groupSessionEpoch !== initialEpoch ||
+          this.isMemberRevoked(this.nodeId)
+        ) {
+          break;
+        }
+        if (
           !edit ||
           typeof edit.path !== 'string' ||
+          edit.path !== path ||
           !classifyConfigPath(edit.path).replicate ||
           (edit.deleted && edit.value !== undefined)
         ) {
-          this.heldEdits.delete(path);
+          stagedHeld.delete(path);
           dirty = true;
           continue;
         }
@@ -4395,15 +4449,31 @@ export class ClusterGroupRuntime {
             assertNoRawSecretInReplica(edit.path, edit.value);
           }
         } catch {
-          this.heldEdits.delete(path);
+          stagedHeld.delete(path);
           dirty = true;
           continue;
         }
         try {
           this.setReplicatedConfig(edit.path, edit.value, edit.deleted);
-          this.heldEdits.delete(path);
+          if (
+            this.disposed ||
+            !this.synced ||
+            this.groupSessionEpoch !== initialEpoch ||
+            this.isMemberRevoked(this.nodeId)
+          ) {
+            break;
+          }
+          stagedHeld.delete(path);
           dirty = true;
         } catch {
+          if (
+            this.disposed ||
+            !this.synced ||
+            this.groupSessionEpoch !== initialEpoch ||
+            this.isMemberRevoked(this.nodeId)
+          ) {
+            break;
+          }
           const isDisallowed =
             !classifyConfigPath(edit.path).replicate ||
             (edit.deleted && edit.value !== undefined) ||
@@ -4417,14 +4487,21 @@ export class ClusterGroupRuntime {
               }
             })();
           if (isDisallowed) {
-            this.heldEdits.delete(path);
+            stagedHeld.delete(path);
             dirty = true;
           }
         }
       }
     } finally {
-      if (dirty) {
-        this.persistHeldEdits();
+      if (
+        dirty &&
+        !this.disposed &&
+        this.synced &&
+        this.groupSessionEpoch === initialEpoch &&
+        !this.isMemberRevoked(this.nodeId)
+      ) {
+        this.persistStagedState({ heldEdits: stagedHeld });
+        this.heldEdits = stagedHeld;
       }
     }
   }
@@ -4519,7 +4596,10 @@ export class ClusterGroupRuntime {
         return;
       }
       try {
-        this.applySignedAuthorityDelta(frame.delta as SignedAuthorityDelta);
+        const res = this.applySignedAuthorityDelta(frame.delta as SignedAuthorityDelta);
+        if (res.ok) {
+          this.acceptedFrames += 1;
+        }
       } catch (err) {
         this.rejectedFrames += 1;
         this.lastRejectionReason =
@@ -4574,8 +4654,155 @@ export class ClusterGroupRuntime {
       return;
     }
 
-    this.acceptedFrames += 1;
     const entryEpoch = this.groupSessionEpoch;
+    let validatedSnapshotResult:
+      | { readonly status: 'pending'; readonly received: number; readonly total: number }
+      | { readonly status: 'complete'; readonly snapshot: ConfigReplicaState; readonly epoch: number }
+      | undefined;
+    let validatedSecret:
+      | { readonly secretKey: string; readonly value: string; readonly revision: number; readonly origin: string }
+      | null
+      | undefined;
+
+    switch (env.kind) {
+      case 'election': {
+        if (!isValidElectionMessage(env.payload)) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = 'Rejected malformed election payload';
+          return;
+        }
+        if (env.payload.nodeId !== env.senderId) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = `Rejected election frame with spoofed nodeId "${env.payload.nodeId}" (expected "${env.senderId}")`;
+          return;
+        }
+        break;
+      }
+      case 'config.delta': {
+        try {
+          mergeConfigReplica(this.configState, env.payload as ConfigReplicaState);
+        } catch (err) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = err instanceof Error ? err.message : String(err);
+          return;
+        }
+        break;
+      }
+      case 'config.snapshot.chunk': {
+        if (!isValidConfigSnapshotChunk(env.payload)) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = 'Rejected malformed config.snapshot.chunk payload';
+          return;
+        }
+        if (env.payload.senderId !== env.senderId) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = `Rejected config.snapshot.chunk with spoofed senderId "${env.payload.senderId}" (expected "${env.senderId}")`;
+          return;
+        }
+        const currentGen = this.keyring.getCurrentGeneration();
+        if (env.payload.epoch > currentGen) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = `Rejected config.snapshot.chunk with future epoch ${env.payload.epoch} > current generation ${currentGen}`;
+          return;
+        }
+        let result;
+        try {
+          result = this.snapshotTransfers.receiveChunk(env.payload);
+        } catch (err) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = err instanceof Error ? err.message : 'Snapshot chunk processing failed';
+          return;
+        }
+        if (result.status === 'rejected') {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = result.reason;
+          return;
+        }
+        if (result.status === 'complete') {
+          try {
+            mergeConfigReplica(this.configState, result.snapshot);
+          } catch (err) {
+            this.rejectedFrames += 1;
+            this.lastRejectionReason = err instanceof Error ? err.message : String(err);
+            return;
+          }
+        }
+        validatedSnapshotResult = result;
+        break;
+      }
+      case 'config.secret': {
+        const bundle = env.payload as Partial<SealedConfigSecretBundle> | null | undefined;
+        if (
+          !bundle ||
+          typeof bundle !== 'object' ||
+          Array.isArray(bundle) ||
+          typeof bundle.secretKey !== 'string' ||
+          typeof bundle.origin !== 'string' ||
+          typeof bundle.revision !== 'number' ||
+          !Number.isSafeInteger(bundle.revision) ||
+          bundle.revision < 0 ||
+          !bundle.sealedByMember ||
+          typeof bundle.sealedByMember !== 'object' ||
+          Array.isArray(bundle.sealedByMember)
+        ) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = 'Malformed config.secret bundle';
+          return;
+        }
+        let unexpectedBundleKey: string | null = null;
+        for (const key of Object.getOwnPropertyNames(bundle)) {
+          if (!ALLOWED_CONFIG_SECRET_BUNDLE_KEYS.has(key)) {
+            unexpectedBundleKey = key;
+            break;
+          }
+        }
+        if (unexpectedBundleKey !== null) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = `Unexpected property "${unexpectedBundleKey}" on config.secret bundle`;
+          return;
+        }
+        if (bundle.origin !== env.senderId) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = `Rejected config.secret with spoofed origin "${bundle.origin}" (expected "${env.senderId}")`;
+          return;
+        }
+        try {
+          const opened = openReplicatedSecretForMember({
+            bundle: bundle as SealedConfigSecretBundle,
+            localNodeId: this.nodeId,
+            localAgreementPrivatePem: this.material.nodeKeys.agreementPrivatePem,
+          });
+          if (opened !== null) {
+            if (!isReplicableConfigSecretKey(opened.secretKey)) {
+              this.rejectedFrames += 1;
+              this.lastRejectionReason = `Disallowed config.secret key "${opened.secretKey}" rejected`;
+              return;
+            }
+            if (opened.secretKey !== bundle.secretKey || opened.origin !== env.senderId || opened.revision !== bundle.revision) {
+              this.rejectedFrames += 1;
+              this.lastRejectionReason = 'Sealed config.secret metadata mismatch with envelope sender or bundle';
+              return;
+            }
+            const lastRevision = this.secretRevisions.get(opened.secretKey);
+            if (lastRevision !== undefined && opened.revision <= lastRevision) {
+              this.rejectedFrames += 1;
+              this.lastRejectionReason = `Config secret revision downgrade rejected for "${opened.secretKey}" (${opened.revision} <= ${lastRevision})`;
+              return;
+            }
+          }
+          validatedSecret = opened;
+        } catch (err) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = err instanceof Error ? err.message : 'Tampered or unaddressed sealed config secret';
+          return;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+
+    this.acceptedFrames += 1;
     for (const listener of [...this.envelopeListeners]) {
       if (this.disposed || this.groupSessionEpoch !== entryEpoch) break;
       try {
@@ -4599,18 +4826,8 @@ export class ClusterGroupRuntime {
 
     switch (env.kind) {
       case 'election': {
-        if (!isValidElectionMessage(env.payload)) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = 'Rejected malformed election payload';
-          break;
-        }
-        if (env.payload.nodeId !== env.senderId) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = `Rejected election frame with spoofed nodeId "${env.payload.nodeId}" (expected "${env.senderId}")`;
-          break;
-        }
         try {
-          this.election?.handleMessage(env.payload);
+          this.election?.handleMessage(env.payload as ElectionMessage);
         } catch (err) {
           this.rejectedFrames += 1;
           this.lastRejectionReason = err instanceof Error ? err.message : 'Election message dispatch failed';
@@ -4631,125 +4848,57 @@ export class ClusterGroupRuntime {
         break;
       }
       case 'config.snapshot.chunk': {
-        if (!isValidConfigSnapshotChunk(env.payload)) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = 'Rejected malformed config.snapshot.chunk payload';
-          break;
-        }
-        if (env.payload.senderId !== env.senderId) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = `Rejected config.snapshot.chunk with spoofed senderId "${env.payload.senderId}" (expected "${env.senderId}")`;
-          break;
-        }
-        const currentGen = this.keyring.getCurrentGeneration();
-        if (env.payload.epoch > currentGen) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = `Rejected config.snapshot.chunk with future epoch ${env.payload.epoch} > current generation ${currentGen}`;
-          break;
-        }
-        let result;
-        try {
-          result = this.snapshotTransfers.receiveChunk(env.payload);
-        } catch (err) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = err instanceof Error ? err.message : 'Snapshot chunk processing failed';
-          break;
-        }
-        if (result.status === 'rejected') {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = result.reason;
-        } else if (result.status === 'complete') {
+        if (validatedSnapshotResult?.status === 'complete') {
+          let snapshotApplied = false;
           try {
-            const res = mergeConfigReplica(this.configState, result.snapshot);
+            const res = mergeConfigReplica(this.configState, validatedSnapshotResult.snapshot);
             this.persistStagedState({ configState: res.state, synced: true });
             this.configState = res.state;
             this.synced = true;
-            this.flushHeldEdits();
+            snapshotApplied = true;
           } catch (err) {
             this.rejectedFrames += 1;
             this.lastRejectionReason = err instanceof Error ? err.message : String(err);
+          }
+          if (snapshotApplied) {
+            try {
+              this.flushHeldEdits();
+            } catch {
+              // Isolate non-fatal held-edit flush errors after snapshot commit.
+            }
           }
         }
         break;
       }
       case 'config.secret': {
-        const bundle = env.payload as Partial<SealedConfigSecretBundle> | null | undefined;
-        if (
-          !bundle ||
-          typeof bundle !== 'object' ||
-          Array.isArray(bundle) ||
-          typeof bundle.secretKey !== 'string' ||
-          typeof bundle.origin !== 'string' ||
-          typeof bundle.revision !== 'number' ||
-          !Number.isSafeInteger(bundle.revision) ||
-          bundle.revision < 0 ||
-          !bundle.sealedByMember ||
-          typeof bundle.sealedByMember !== 'object' ||
-          Array.isArray(bundle.sealedByMember)
-        ) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = 'Malformed config.secret bundle';
-          break;
-        }
-        let unexpectedBundleKey: string | null = null;
-        for (const key of Object.getOwnPropertyNames(bundle)) {
-          if (!ALLOWED_CONFIG_SECRET_BUNDLE_KEYS.has(key)) {
-            unexpectedBundleKey = key;
-            break;
-          }
-        }
-        if (unexpectedBundleKey !== null) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = `Unexpected property "${unexpectedBundleKey}" on config.secret bundle`;
-          break;
-        }
-        if (bundle.origin !== env.senderId) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = `Rejected config.secret with spoofed origin "${bundle.origin}" (expected "${env.senderId}")`;
-          break;
-        }
-        try {
-          const opened = openReplicatedSecretForMember({
-            bundle: bundle as SealedConfigSecretBundle,
-            localNodeId: this.nodeId,
-            localAgreementPrivatePem: this.material.nodeKeys.agreementPrivatePem,
-          });
-          if (!opened) break;
-          if (!isReplicableConfigSecretKey(opened.secretKey)) {
-            this.rejectedFrames += 1;
-            this.lastRejectionReason = `Disallowed config.secret key "${opened.secretKey}" rejected`;
-            break;
-          }
-          if (opened.secretKey !== bundle.secretKey || opened.origin !== env.senderId || opened.revision !== bundle.revision) {
-            this.rejectedFrames += 1;
-            this.lastRejectionReason = 'Sealed config.secret metadata mismatch with envelope sender or bundle';
-            break;
-          }
-          const lastRevision = this.secretRevisions.get(opened.secretKey);
-          if (lastRevision !== undefined && opened.revision <= lastRevision) {
-            this.rejectedFrames += 1;
-            this.lastRejectionReason = `Config secret revision downgrade rejected for "${opened.secretKey}" (${opened.revision} <= ${lastRevision})`;
-            break;
-          }
-          const previousSecret = this.secretStore.get(opened.secretKey);
-          this.secretStore.set(opened.secretKey, opened.value, 'daemon-needed');
+        if (validatedSecret) {
           try {
-            this.persistSecretRevision(opened.secretKey, opened.revision);
-          } catch (err) {
-            try {
-              if (previousSecret !== null) {
-                this.secretStore.set(opened.secretKey, previousSecret, 'daemon-needed');
-              } else {
-                this.secretStore.delete(opened.secretKey);
-              }
-            } catch {
-              // Best-effort rollback of vault secret if SQLite revision persistence fails.
+            const lastRevision = this.secretRevisions.get(validatedSecret.secretKey);
+            if (lastRevision !== undefined && validatedSecret.revision <= lastRevision) {
+              this.rejectedFrames += 1;
+              this.lastRejectionReason = `Config secret revision downgrade rejected for "${validatedSecret.secretKey}" (${validatedSecret.revision} <= ${lastRevision})`;
+              break;
             }
-            throw err;
+            const previousSecret = this.secretStore.get(validatedSecret.secretKey);
+            this.secretStore.set(validatedSecret.secretKey, validatedSecret.value, 'daemon-needed');
+            try {
+              this.persistSecretRevision(validatedSecret.secretKey, validatedSecret.revision);
+            } catch (err) {
+              try {
+                if (previousSecret !== null) {
+                  this.secretStore.set(validatedSecret.secretKey, previousSecret, 'daemon-needed');
+                } else {
+                  this.secretStore.delete(validatedSecret.secretKey);
+                }
+              } catch {
+                // Best-effort rollback of vault secret if SQLite revision persistence fails.
+              }
+              throw err;
+            }
+          } catch (err) {
+            this.rejectedFrames += 1;
+            this.lastRejectionReason = err instanceof Error ? err.message : 'Tampered or unaddressed sealed config secret';
           }
-        } catch (err) {
-          this.rejectedFrames += 1;
-          this.lastRejectionReason = err instanceof Error ? err.message : 'Tampered or unaddressed sealed config secret';
         }
         break;
       }

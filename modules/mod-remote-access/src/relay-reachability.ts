@@ -17,8 +17,9 @@ import {
   type RelayRegistrationState,
   type RelaySocket,
 } from './relay-server.ts';
-import { isRelayTunneledRequest, RELAY_CODE_HEADER } from './relay-tunnel.ts';
+import { isRelayTunneledRequest, RELAY_CODE_HEADER, RELAY_VIA_HEADER } from './relay-tunnel.ts';
 import {
+  callNeedsStepUp,
   describeStepUpRefusal,
   STEP_UP_ASSERTION_HEADER,
   type StepUpMethodFacts,
@@ -98,7 +99,14 @@ export async function probeRelayReachability(
 ): Promise<RelayProbeResult> {
   const now = options?.nowFn ?? (() => Date.now());
   const start = now();
-  const parsed = validateRelayUrl(rawRelayUrl, { allowLoopback: false });
+  const extraSecrets = options?.getExtraSecrets?.();
+  const redact = (value: string): string => redactLocalText(value, extraSecrets);
+  let parsed: URL;
+  try {
+    parsed = validateRelayUrl(rawRelayUrl, { allowLoopback: false });
+  } catch (err) {
+    throw new Error(redact(err instanceof Error ? err.message : String(err)));
+  }
   // Convert wss://.../ws -> https://.../health
   const probeTarget = new URL(parsed.toString());
   probeTarget.protocol = 'https:';
@@ -106,10 +114,16 @@ export async function probeRelayReachability(
   probeTarget.search = '';
   probeTarget.hash = '';
 
-  const dest = await resolveSafePublicDestination(probeTarget.toString(), options?.dnsLookupFn, {
-    requireHttps: true,
-  });
+  let dest: Awaited<ReturnType<typeof resolveSafePublicDestination>>;
+  try {
+    dest = await resolveSafePublicDestination(probeTarget.toString(), options?.dnsLookupFn, {
+      requireHttps: true,
+    });
+  } catch (err) {
+    throw new Error(redact(err instanceof Error ? err.message : String(err)));
+  }
 
+  const safeProbeUrl = redact(dest.url.toString());
   const timeoutMs = Math.max(500, Math.min(options?.timeoutMs ?? 8_000, 30_000));
   const requester = options?.requestFn ?? pinnedHttpRequestAnyAddress;
   try {
@@ -123,7 +137,7 @@ export async function probeRelayReachability(
       await resp.body?.cancel().catch(() => {});
       return {
         reachable: false,
-        probeUrl: dest.url.toString(),
+        probeUrl: safeProbeUrl,
         status: resp.status,
         latencyMs,
         error: `Refused HTTP ${resp.status} redirect during relay reachability probe`,
@@ -132,7 +146,7 @@ export async function probeRelayReachability(
     await resp.body?.cancel().catch(() => {});
     return {
       reachable: resp.ok,
-      probeUrl: dest.url.toString(),
+      probeUrl: safeProbeUrl,
       status: resp.status,
       latencyMs,
       ...(resp.ok ? {} : { error: `Relay health probe returned HTTP ${resp.status}` }),
@@ -140,9 +154,9 @@ export async function probeRelayReachability(
   } catch (err) {
     return {
       reachable: false,
-      probeUrl: dest.url.toString(),
+      probeUrl: safeProbeUrl,
       latencyMs: Math.max(0, now() - start),
-      error: redactLocalText(err instanceof Error ? err.message : String(err), options?.getExtraSecrets?.()),
+      error: redact(err instanceof Error ? err.message : String(err)),
     };
   }
 }
@@ -772,15 +786,48 @@ export interface RelayRequestFactsProvider {
 
 export const STEP_UP_CHALLENGE_MINT_PATH = '/api/stepup/challenge';
 
-function getHeaderCaseInsensitive(
+const SECURITY_HEADER_NAMES: readonly string[] = [
+  RELAY_VIA_HEADER,
+  RELAY_CODE_HEADER,
+  STEP_UP_ASSERTION_HEADER,
+  'x-goodvibes-step-up-assertion',
+  'authorization',
+  'cookie',
+  'origin',
+  'host',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-goodvibes-device-token',
+];
+
+function lookupHeaderCaseInsensitive(
   headers: Readonly<Record<string, string | undefined>>,
   name: string,
-): string | undefined {
+): { readonly value: string | undefined; readonly duplicate: boolean } {
   const target = name.toLowerCase();
+  let found = false;
+  let value: string | undefined;
   for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === target) return v;
+    if (k.toLowerCase() === target) {
+      if (found) {
+        return { value: undefined, duplicate: true };
+      }
+      found = true;
+      value = v;
+    }
   }
-  return undefined;
+  return { value, duplicate: false };
+}
+
+function findDuplicateSecurityHeader(
+  headers: Readonly<Record<string, string | undefined>>,
+): string | null {
+  for (const name of SECURITY_HEADER_NAMES) {
+    if (lookupHeaderCaseInsensitive(headers, name).duplicate) {
+      return name;
+    }
+  }
+  return null;
 }
 
 const TUNNEL_PATH_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -893,7 +940,20 @@ export function wrapDispatchWithStepUp(
       };
     }
 
-    const code = getHeaderCaseInsensitive(req.headers, RELAY_CODE_HEADER) ?? null;
+    const duplicateSecHeader = findDuplicateSecurityHeader(req.headers);
+    if (duplicateSecHeader !== null) {
+      return {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({
+          code: 'DUPLICATE_SECURITY_HEADER',
+          error: `Duplicate case-variant security header "${duplicateSecHeader}" is not allowed.`,
+        })),
+      };
+    }
+
+    const codeLookup = lookupHeaderCaseInsensitive(req.headers, RELAY_CODE_HEADER);
+    const code = codeLookup.value ?? null;
     if (!gate.relayCodeAdmits(code)) {
       return {
         status: 401,
@@ -1005,9 +1065,10 @@ export function wrapDispatchWithStepUp(
     }
     const effectiveSessionId = sessionId ?? rpcSessionId;
     const rid = gate.rendezvousId() ?? undefined;
-    const assertionHeader = getHeaderCaseInsensitive(req.headers, STEP_UP_ASSERTION_HEADER)
-      ?? getHeaderCaseInsensitive(req.headers, 'x-goodvibes-step-up-assertion')
-      ?? rpcBodyStepUpAssertion;
+    const primaryAssertion = lookupHeaderCaseInsensitive(req.headers, STEP_UP_ASSERTION_HEADER).value?.trim() || undefined;
+    const aliasAssertion = lookupHeaderCaseInsensitive(req.headers, 'x-goodvibes-step-up-assertion').value?.trim() || undefined;
+    const bodyAssertion = rpcBodyStepUpAssertion?.trim() || undefined;
+    const assertionHeader = primaryAssertion ?? aliasAssertion ?? bodyAssertion;
 
     const decision = await stepUp.evaluateStepUp({
       viaRelay: true,
@@ -1085,6 +1146,20 @@ export function wrapDispatchWithStepUp(
             refusalCode: 'binding-mismatch',
             ...describeStepUpRefusal('binding-mismatch'),
             error: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+          })),
+        };
+      }
+    } else {
+      const postMethodFacts = facts?.methodFacts({ method: normalizedMethod, path: bindingPath }) ?? methodFacts;
+      if (gate.requireStepUp() && callNeedsStepUp(postMethodFacts, normalizedMethod)) {
+        return {
+          status: 428,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({
+            code: 'STEP_UP_REQUIRED',
+            refusalCode: 'missing-assertion',
+            ...describeStepUpRefusal('missing-assertion'),
+            error: 'Step-up authentication was enabled before dispatch; mint a step-up challenge and retry.',
           })),
         };
       }

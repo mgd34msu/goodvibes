@@ -21,6 +21,7 @@ export type OriginPostureKind =
   | 'cloudflare'
   | 'relay'
   | 'public-https'
+  | 'public-http'
   | 'invalid';
 
 export type BrowserGatedCapability = 'service-worker' | 'push' | 'microphone' | 'passkey';
@@ -48,6 +49,9 @@ export const TAILNET_PLAIN_HTTP_NOTICE =
 
 export const LAN_HTTPS_NOTICE =
   'This https address uses a local certificate: install and trust it once on each phone before using browser-gated features.';
+
+export const PUBLIC_PLAIN_HTTP_NOTICE =
+  'Connection is unencrypted over plain HTTP on a public address. Switch to HTTPS (or E2EE Relay / Tailscale Serve) to protect traffic and unlock browser-gated features.';
 
 export const PLAIN_HTTP_FALLBACK_NOTE =
   'Plain HTTP fallback keeps working on your LAN for chat, sessions, tasks, and approvals, while HTTPS unlocks PWA install, Web Push, WebAuthn passkeys, camera, and microphone.';
@@ -193,12 +197,69 @@ function hasSubdomainSuffix(host: string, suffix: string): boolean {
   return host.length > suffix.length && !host.startsWith('.') && !host.includes('..') && host.endsWith(suffix);
 }
 
-export function isBindAllHostname(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  return BIND_ALL_HOSTS.has(host);
+function isIpv4MappedPrefix(prefix: string): boolean {
+  if (!prefix.endsWith(':')) return false;
+  const body = prefix.slice(0, -1);
+  if (body === ':') return true;
+  if (body.includes('::')) {
+    if (body.endsWith(':')) return false;
+    if (body.startsWith(':') && !body.startsWith('::')) return false;
+    if (body.indexOf('::') !== body.lastIndexOf('::')) return false;
+    const [left = '', right = ''] = body.split('::');
+    const leftGroups = left.length > 0 ? left.split(':') : [];
+    const rightGroups = right.length > 0 ? right.split(':') : [];
+    const groups = [...leftGroups, ...rightGroups];
+    return groups.length >= 1 && groups.length <= 4 && groups.every((g) => /^0{1,4}$/.test(g));
+  }
+  if (body.startsWith(':')) return false;
+  if (body.endsWith(':')) {
+    const rest = body.slice(0, -1);
+    const groups = rest.split(':');
+    return groups.length >= 1 && groups.length <= 4 && groups.every((g) => /^0{1,4}$/.test(g));
+  }
+  const groups = body.split(':');
+  return groups.length === 5 && groups.every((g) => /^0{1,4}$/.test(g));
 }
 
-/** True only for browser-trustworthy loopback hostnames (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`). Never matches `0.0.0.0` or `::`. */
+function extractIpv4MappedIpv6(rawHost: string): string | null {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const clean = host.split('%')[0] ?? host;
+  const ffffIdx = clean.lastIndexOf('ffff:');
+  if (ffffIdx < 2) return null;
+  const prefix = clean.slice(0, ffffIdx);
+  if (!isIpv4MappedPrefix(prefix)) return null;
+  const tail = clean.slice(ffffIdx + 5);
+  const v4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(tail);
+  if (v4Match) {
+    const octets = v4Match.slice(1).map((s) => Number.parseInt(s, 10));
+    if (octets.every((n) => n >= 0 && n <= 255)) {
+      return octets.join('.');
+    }
+    return null;
+  }
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (hexMatch) {
+    const hi = Number.parseInt(hexMatch[1]!, 16);
+    const lo = Number.parseInt(hexMatch[2]!, 16);
+    return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return null;
+}
+
+export function isBindAllHostname(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (BIND_ALL_HOSTS.has(host)) return true;
+  const mappedV4 = extractIpv4MappedIpv6(host);
+  return mappedV4 === '0.0.0.0';
+}
+
+/** True for IPv4-mapped IPv6 loopback addresses (`::ffff:127.x.x.x` / `::ffff:7fxx:xxxx`). */
+export function isIpv4MappedLoopbackHostname(rawHost: string): boolean {
+  const mappedV4 = extractIpv4MappedIpv6(rawHost);
+  return mappedV4 !== null && IPV4_LOOPBACK_RE.test(mappedV4);
+}
+
+/** True only for browser-trustworthy loopback hostnames (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`). Never matches `0.0.0.0`, `::`, or IPv4-mapped IPv6. */
 export function isLoopbackHostname(rawHost: string): boolean {
   const host = stripTrailingDot(rawHost.trim().toLowerCase().replace(/^\[|\]$/g, ''));
   return TRUSTWORTHY_LOOPBACK_HOSTS.has(host) || hasSubdomainSuffix(host, '.localhost') || IPV4_LOOPBACK_RE.test(host);
@@ -248,7 +309,11 @@ export function evaluatePairingReach(
       fix: 'Set a valid http(s):// reachable base URL or enable E2EE Relay.',
     };
   }
-  if (isLoopbackHostname(parsed.hostname) || isBindAllHostname(parsed.hostname)) {
+  if (
+    isLoopbackHostname(parsed.hostname)
+    || isIpv4MappedLoopbackHostname(parsed.hostname)
+    || isBindAllHostname(parsed.hostname)
+  ) {
     return {
       otherDevices: false,
       reason: `${parsed.origin} is this machine's loopback or unspecified bind address, which another device cannot open directly.`,
@@ -338,13 +403,14 @@ export function evaluateOriginPosture(
 
   const isHttps = scheme === 'https' || scheme === 'wss';
   const isTrustworthyLoopback = isLoopbackHostname(host);
+  const isMappedLoopback = isIpv4MappedLoopbackHostname(host);
   const isBindAll = isBindAllHostname(host);
-  const isLoopbackOnly = isTrustworthyLoopback || isBindAll;
+  const isLoopbackOnly = isTrustworthyLoopback || isMappedLoopback || isBindAll;
   const isTailnet = isTailnetHostname(host);
   const isCloudflare = isCloudflareTunnelHostname(host);
   const isRelay = options?.viaRelay === true || ((scheme === 'wss' || scheme === 'ws') && !isLoopbackOnly);
   const privateNetwork = isLoopbackOnly || isTailnet || isRestrictedHost(host);
-  // Browsers only treat HTTPS or true loopback (localhost / 127.0.0.0/8 / ::1) as a Secure Context — never 0.0.0.0 or ::
+  // Browsers only treat HTTPS or true loopback (localhost / 127.0.0.0/8 / ::1) as a Secure Context — never 0.0.0.0, ::, or IPv4-mapped IPv6
   const secureContext = isHttps || (scheme === 'http' && isTrustworthyLoopback);
 
   let posture: OriginPostureKind;
@@ -361,7 +427,7 @@ export function evaluateOriginPosture(
   } else if (isHttps) {
     posture = 'public-https';
   } else {
-    posture = 'lan-http';
+    posture = 'public-http';
   }
 
   const warnings: string[] = [];
@@ -369,12 +435,20 @@ export function evaluateOriginPosture(
     warnings.push('PAIRING_CODE_UNREACHABLE: loopback-only origin cannot be opened directly from a phone; bind a LAN/Tailscale host or use E2EE Relay.');
   }
   if (!isHttps && !isLoopbackOnly) {
-    warnings.push('Plain HTTP over LAN disables Service Workers, Web Push notifications, and WebAuthn passkeys on mobile browsers. Configure HTTPS (Tailscale Serve / mkcert / Cloudflare Tunnel).');
+    warnings.push(
+      privateNetwork
+        ? 'Plain HTTP over LAN disables Service Workers, Web Push notifications, and WebAuthn passkeys on mobile browsers. Configure HTTPS (Tailscale Serve / mkcert / Cloudflare Tunnel).'
+        : 'Plain HTTP over a public network is unencrypted and disables Service Workers, Web Push notifications, and WebAuthn passkeys on mobile browsers. Configure HTTPS or use E2EE Relay.',
+    );
   }
 
   let notice: string | undefined;
-  if (!isHttps && privateNetwork && !isLoopbackOnly) {
-    notice = isTailnet ? TAILNET_PLAIN_HTTP_NOTICE : LAN_PLAIN_HTTP_NOTICE;
+  if (!isHttps && !isLoopbackOnly && !isRelay) {
+    notice = isTailnet
+      ? TAILNET_PLAIN_HTTP_NOTICE
+      : privateNetwork
+        ? LAN_PLAIN_HTTP_NOTICE
+        : PUBLIC_PLAIN_HTTP_NOTICE;
   } else if (posture === 'lan-https') {
     notice = LAN_HTTPS_NOTICE;
   }
@@ -679,7 +753,7 @@ function defaultFileExists(p: string): boolean {
   }
 }
 
-export const GUIDED_HTTPS_HOST_RE = /^[A-Za-z0-9._:-]{1,253}$/;
+export const GUIDED_HTTPS_HOST_RE = /^(?!-)[A-Za-z0-9._:-]{1,253}$/;
 
 /**
  * Full v3-parity Guided HTTPS inspector (`inspectGuidedHttps`) with Tailscale MagicDNS detection,
@@ -733,7 +807,9 @@ export async function inspectGuidedHttps(input: {
   const safeCertFile = certFile ? redact(certFile) : undefined;
   const safeKeyFile = keyFile ? redact(keyFile) : undefined;
   const safeMkcertBin = mkcertBin ? redact(mkcertBin) : undefined;
-  const hostArgs = isLoopbackHostname(host) || isBindAllHostname(host) ? 'localhost 127.0.0.1' : `${safeHost} localhost 127.0.0.1`;
+  const hostArgs = isLoopbackHostname(host) || isIpv4MappedLoopbackHostname(host) || isBindAllHostname(host)
+    ? 'localhost 127.0.0.1'
+    : `${shellSingleQuote(safeHost)} localhost 127.0.0.1`;
   const mkcertGenerateCommand = redact(
     `mkdir -p ${shellSingleQuote(safeCertDir)} && mkcert -cert-file ${shellSingleQuote(safeMkcertCertFile)} -key-file ${shellSingleQuote(safeMkcertKeyFile)} ${hostArgs}`,
   );

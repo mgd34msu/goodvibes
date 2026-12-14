@@ -1,3 +1,4 @@
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { centerDisplay, getDisplayWidth, truncateDisplay } from './width.ts';
 
 /**
@@ -73,11 +74,12 @@ function collapseHome(dir: string, env: Readonly<Record<string, string | undefin
 }
 
 function versionLine(version: string): string {
-  return `　✦　v${version}　█　terminal AI assistant　█　自動ｺｰﾄﾞ 　✦`;
+  return `　✦　v${sanitizeDisplayText(version)}　█　terminal AI assistant　█　自動ｺｰﾄﾞ 　✦`;
 }
 
 function metaLine(text: string, columns: number): string {
-  return centerDisplay(truncateDisplay(text, Math.max(0, columns)), columns);
+  const safe = stripAllAnsi(text).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ').trim();
+  return centerDisplay(truncateDisplay(safe, Math.max(0, columns)), columns);
 }
 
 export interface SplashLineSpec {
@@ -113,10 +115,12 @@ export function buildSplashLines(
       ];
 
   const contextBits: string[] = [];
-  if (opts.model) {
-    contextBits.push(opts.provider ? `${opts.model} (${opts.provider})` : opts.model);
-  } else if (opts.provider) {
-    contextBits.push(opts.provider);
+  const safeModel = opts.model ? sanitizeDisplayText(opts.model) : '';
+  const safeProvider = opts.provider ? sanitizeDisplayText(opts.provider) : '';
+  if (safeModel) {
+    contextBits.push(safeProvider ? `${safeModel} (${safeProvider})` : safeModel);
+  } else if (safeProvider) {
+    contextBits.push(safeProvider);
   }
   if (typeof opts.toolCount === 'number') {
     contextBits.push(`${opts.toolCount} tool${opts.toolCount === 1 ? '' : 's'}`);
@@ -125,15 +129,17 @@ export function buildSplashLines(
     rows.push({ text: metaLine(contextBits.join('  ·  '), columns), style: 'meta' });
   }
   if (opts.workingDir) {
-    rows.push({ text: metaLine(collapseHome(opts.workingDir, env), columns), style: 'meta' });
+    rows.push({ text: metaLine(sanitizeDisplayText(collapseHome(opts.workingDir, env)), columns), style: 'meta' });
   }
   if (opts.lastSessionId) {
-    rows.push({ text: metaLine(`↩ resume last session: /resume ${opts.lastSessionId}`, columns), style: 'meta' });
+    rows.push({ text: metaLine(`↩ resume last session: /resume ${sanitizeDisplayText(opts.lastSessionId)}`, columns), style: 'meta' });
   }
   if (contextBits.length > 0 || opts.workingDir || opts.lastSessionId) {
     rows.push({ text: '', style: 'blank' });
   }
-  const hintText = opts.hint ?? 'Ctrl+K commands · Ctrl+R history · Ctrl+F search · Shift+Tab mode · F2 fleet';
+  const hintText = opts.hint !== undefined
+    ? sanitizeDisplayText(opts.hint)
+    : 'Ctrl+K commands · Ctrl+R history · Ctrl+F search · Shift+Tab mode · F2 fleet';
   rows.push({ text: metaLine(hintText, columns), style: 'hint' });
   return rows;
 }

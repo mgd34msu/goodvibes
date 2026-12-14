@@ -783,4 +783,78 @@ describe('Milestone H: mod-workflows SQLite persistence, parallel DAG, file seri
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  test('Area 5 R19-6 regression: createWorkflowsModule guards all 6 RPCs and workflows_run tool with disposed + generation assertActive()', async () => {
+    const db = new Database(':memory:');
+    try {
+      let runnerGate: Promise<string> | null = null;
+      let releaseRunner: ((v: string) => void) | null = null;
+      let runnerEntered: (() => void) | null = null;
+
+      const mod = createWorkflowsModule(db, async (step) => {
+        if (runnerGate) {
+          runnerEntered?.();
+          return runnerGate;
+        }
+        return `ok:${step.id}`;
+      });
+
+      const mount = () => {
+        const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+        const tools = new Map<string, (p: unknown, ctx?: { cwd: string; workspaceRoot: string; sessionId: string }) => Promise<unknown>>();
+        mod.setup({
+          registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+          registerTool: (t) => { tools.set(t.name, (p, ctx) => t.execute(p, ctx ?? { cwd: '.', workspaceRoot: '.', sessionId: 'owner' })); },
+          publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+        });
+        return { rpcs, tools };
+      };
+
+      const gen1 = mount();
+      await gen1.rpcs.get('workflows.define')!({
+        id: 'wf_r19_6',
+        name: 'R19-6 Flow',
+        steps: [{ id: 's1', name: 'Step 1', prompt: 'run step 1' }],
+      });
+      const initialRun = (await gen1.rpcs.get('workflows.run')!({ workflowId: 'wf_r19_6' })) as { runId: string };
+
+      // 1. Dispose during in-flight workflows.run rejects post-await assertActive()
+      const entered = new Promise<void>((r) => { runnerEntered = r; });
+      runnerGate = new Promise<string>((r) => { releaseRunner = r; });
+      const inFlight = gen1.rpcs.get('workflows.run')!({ workflowId: 'wf_r19_6' });
+      await entered;
+      mod.dispose?.();
+      releaseRunner!('late');
+      runnerGate = null;
+      await expect(inFlight).rejects.toThrow(/disposed/i);
+
+      // 2. Post-dispose: all 6 RPCs + workflows_run tool reject with /disposed/i
+      expect(gen1.rpcs.size).toBe(6);
+      const rpcCalls: Array<[string, unknown]> = [
+        ['workflows.define', { id: 'wf_post', name: 'Post', steps: [{ id: 's1', name: 'S', prompt: 'p' }] }],
+        ['workflows.list', {}],
+        ['workflows.run', { workflowId: 'wf_r19_6' }],
+        ['workflows.runs', {}],
+        ['workflows.runDetail', { runId: initialRun.runId }],
+        ['workflows.cancel', { runId: initialRun.runId }],
+      ];
+      for (const [method, input] of rpcCalls) {
+        await expect(gen1.rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
+      }
+      await expect(gen1.tools.get('workflows_run')!({ workflowId: 'wf_r19_6' })).rejects.toThrow(/disposed/i);
+
+      // 3. Re-setup creates gen-2: gen-2 works, stale gen-1 handlers STILL reject with /disposed/i!
+      const gen2 = mount();
+      const listed = (await gen2.rpcs.get('workflows.list')!({})) as { workflows: Array<{ id: string }> };
+      expect(listed.workflows.some((w) => w.id === 'wf_r19_6')).toBe(true);
+      for (const [method, input] of rpcCalls) {
+        await expect(gen1.rpcs.get(method)!(input)).rejects.toThrow(/disposed/i);
+      }
+      await expect(gen1.tools.get('workflows_run')!({ workflowId: 'wf_r19_6' })).rejects.toThrow(/disposed/i);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -1371,37 +1371,52 @@ export function createContractsModule(
               throw new Error(`Contract "${p.contractId}" was amended while judgment was in flight; re-run judgment against current criteria`);
             }
             const autoPickRequested = p.autoPick !== false;
+            const chosenStillPassed = Boolean(
+              selection.chosen
+              && freshDetail.attempts.find((a) => a.id === selection.chosen && a.verificationStatus === 'passed'),
+            );
             const autoPicked = Boolean(
               selection.outcome === 'act'
               && selection.chosen
+              && chosenStillPassed
               && autoPickRequested
               && eng.pickWinner(p.contractId, selection.chosen, selection.decisionId),
             );
+            const staleChoice = Boolean(selection.chosen && !chosenStillPassed);
+            const effectiveOutcome = staleChoice ? 'escalate' : selection.outcome;
+            const effectiveChosen = staleChoice ? undefined : selection.chosen;
             const checkResult: 'pass' | 'escalate' =
-              selection.outcome === 'act' && selection.chosen && (!autoPickRequested || autoPicked)
+              effectiveOutcome === 'act' && effectiveChosen && (!autoPickRequested || autoPicked)
                 ? 'pass'
                 : 'escalate';
-            selection.recordAction(autoPicked ? `best-of-n:picked:${selection.chosen}` : 'best-of-n:attempts-undecided');
+            selection.recordAction(
+              autoPicked
+                ? `best-of-n:picked:${selection.chosen}`
+                : staleChoice
+                  ? 'best-of-n:stale-attempt'
+                  : 'best-of-n:attempts-undecided',
+            );
             const decisionIds = selection.decisionId ? [selection.decisionId] : [];
             const check = eng.recordCheck({
               contractId: p.contractId,
               scope: 'best-of-n',
-              targetId: selection.chosen ?? p.contractId,
+              targetId: effectiveChosen ?? p.contractId,
               result: checkResult,
               policy,
               decisionIds,
               receipt: {
                 evaluatedBy: 'system-one',
-                chosen: selection.chosen ?? null,
-                outcome: selection.outcome,
+                chosen: effectiveChosen ?? null,
+                outcome: effectiveOutcome,
                 autoPicked,
+                ...(staleChoice ? { staleChosenAttemptId: selection.chosen } : {}),
                 omittedByAttempt,
               },
             });
             return {
               evaluatedBy: 'system-one',
-              outcome: selection.outcome,
-              chosenAttemptId: selection.chosen,
+              outcome: effectiveOutcome,
+              chosenAttemptId: effectiveChosen,
               autoPicked,
               decisionId: selection.decisionId,
               omittedByAttempt,

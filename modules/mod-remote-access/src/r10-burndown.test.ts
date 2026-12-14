@@ -70,6 +70,7 @@ function captureRejection(p: Promise<unknown>): Promise<Error> {
 
 function createSilentCloseSocket(options?: {
   readonly throwOnSendText?: (raw: string) => Error | null;
+  readonly onSentText?: (raw: string) => void;
 }): {
   readonly socket: RelaySocket;
   readonly sentText: string[];
@@ -91,6 +92,7 @@ function createSilentCloseSocket(options?: {
       const err = options?.throwOnSendText?.(raw);
       if (err) throw err;
       sentText.push(raw);
+      options?.onSentText?.(raw);
     },
     sendBinary: (bytes) => {
       sentBinary.push(new Uint8Array(bytes));
@@ -462,7 +464,12 @@ describe('Milestone J R10 Burn-Down — mod-remote-access', () => {
 
     // Helper to bring a registration to 'registered' with 1 active pipe (with in-flight request) + 1 pending pong waiter
     async function makeRegisteredWithPipeAndPong() {
-      const mock = createSilentCloseSocket();
+      const proveSent = createDeferred<void>();
+      const mock = createSilentCloseSocket({
+        onSentText: (raw) => {
+          if (raw.includes('"type":"prove"')) proveSent.resolve();
+        },
+      });
       const reqStarted = createDeferred<void>();
       let reqAborted = false;
       const states: string[] = [];
@@ -483,9 +490,7 @@ describe('Milestone J R10 Burn-Down — mod-remote-access', () => {
       });
       reg.connectSocket(mock.socket);
       mock.deliverText(JSON.stringify({ type: 'challenge', nonce: 'n-1234567890' } satisfies RelayControlFrame));
-      // Wait for async signRelayRegisterProof to send 'prove'
-      await Promise.resolve();
-      await Promise.resolve();
+      await proveSent.promise;
       mock.deliverText(JSON.stringify({ type: 'registered', rid: identity.rendezvousId, replaced: false } satisfies RelayControlFrame));
       expect(reg.getStatus().state).toBe('registered');
 

@@ -632,4 +632,129 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(redactLocalText(`using ${key15} ok`)).toBe(`using ${key15} ok`);
     expect(redactExportText(`using ${key16}`, { homeDirectory: '/home/alice', userName: 'alice' })).not.toContain(key16);
   });
+
+  test('Milestone K A7-R17-1: rejects oversized sparse arrays/objects before iteration, skips prototype lookups on holes, and fails closed on array index getters', () => {
+    // 1. Huge sparse array rejected O(1) without allocating/iterating 10M slots
+    const hugeSparse = new Array<unknown>(10_000_000);
+    expect(redactValue(hugeSparse, 'local')).toBe('[REDACTED_TRUNCATED]');
+
+    // 2. Huge object with > 10,000 keys rejected O(1) before scanning
+    const hugeObj: Record<string, number> = {};
+    for (let i = 0; i < 10_050; i += 1) hugeObj[`k${i}`] = i;
+    expect(redactValue(hugeObj, 'local')).toBe('[REDACTED_TRUNCATED]');
+
+    // 3. Own getter on array index fails closed to [REDACTED] without invoking getter
+    let getterCalled = 0;
+    const withGetter: unknown[] = ['ok'];
+    Object.defineProperty(withGetter, 1, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        getterCalled += 1;
+        return 'secret-from-getter';
+      },
+    });
+    const redactedGetterArr = redactValue(withGetter, 'local') as unknown[];
+    expect(getterCalled).toBe(0);
+    expect(redactedGetterArr).toEqual(['ok', '[REDACTED]']);
+
+    // 4. Sparse hole does NOT trigger prototype getter lookup
+    let protoGetterCalled = 0;
+    Object.defineProperty(Array.prototype, 0, {
+      configurable: true,
+      get() {
+        protoGetterCalled += 1;
+        return 'proto-secret';
+      },
+    });
+    try {
+      const sparse: unknown[] = [];
+      sparse[1] = 'present';
+      const redactedSparse = redactValue(sparse, 'local') as unknown[];
+      expect(protoGetterCalled).toBe(0);
+      expect(redactedSparse).toEqual([undefined, 'present']);
+    } finally {
+      delete (Array.prototype as unknown as Record<number, unknown>)[0];
+    }
+  });
+
+  test('Milestone K K1-P2: repeated references to fast-path objects and mid-loop truncation stay strictly bounded by MAX_STRUCTURED_REDACTION_NODES', () => {
+    const countTotalKeys = (val: unknown): number => {
+      if (Array.isArray(val)) {
+        let sum = 0;
+        for (const item of val) sum += countTotalKeys(item);
+        return sum;
+      }
+      if (val && typeof val === 'object') {
+        const rec = val as Record<string, unknown>;
+        const ks = Object.keys(rec);
+        let sum = ks.length;
+        for (const k of ks) sum += countTotalKeys(rec[k]);
+        return sum;
+      }
+      return 0;
+    };
+
+    // 1. 50 references to a 4,000-getter-key object (non-recursive !prop.ok fast path)
+    let getterInvocations = 0;
+    const getterObj: Record<string, unknown> = {};
+    for (let i = 0; i < 4_000; i += 1) {
+      Object.defineProperty(getterObj, `g${i}`, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          getterInvocations += 1;
+          return 'secret-getter-value';
+        },
+      });
+    }
+    const repeatedGetters = Array.from({ length: 50 }, () => getterObj);
+    const redactedGetters = redactValue(repeatedGetters, 'local') as unknown[];
+    expect(getterInvocations).toBe(0);
+    expect(countTotalKeys(redactedGetters)).toBeLessThanOrEqual(10_000);
+    expect(redactedGetters.includes('[REDACTED_TRUNCATED]')).toBe(true);
+
+    // 2. 50 references to a 4,000-secret-key object (non-recursive secret fast path)
+    const secretObj: Record<string, string> = {};
+    for (let i = 0; i < 4_000; i += 1) secretObj[`api_token_${i}`] = `val-${i}`;
+    const repeatedSecrets = Array.from({ length: 50 }, () => secretObj);
+    const redactedSecrets = redactValue(repeatedSecrets, 'local') as unknown[];
+    expect(countTotalKeys(redactedSecrets)).toBeLessThanOrEqual(10_000);
+    expect(redactedSecrets.includes('[REDACTED_TRUNCATED]')).toBe(true);
+
+    // 3. 50 references to a 4,000-profile-key object in export tier (non-recursive profile fast path)
+    const profileObj: Record<string, string> = {};
+    for (let i = 0; i < 4_000; i += 1) profileObj[`email_${i}`] = `user${i}@example.com`;
+    const repeatedProfiles = Array.from({ length: 50 }, () => profileObj);
+    const redactedProfiles = redactValue(repeatedProfiles, 'export') as unknown[];
+    expect(countTotalKeys(redactedProfiles)).toBeLessThanOrEqual(10_000);
+    expect(redactedProfiles.includes('[REDACTED_TRUNCATED]')).toBe(true);
+
+    // 4. 50 references to a 4,000-unallowlisted-key object in telemetry tier (non-recursive telemetry fast path)
+    const telemetryObj: Record<string, string> = {};
+    for (let i = 0; i < 4_000; i += 1) telemetryObj[`custom_field_${i}`] = 'user text';
+    const repeatedTelemetry = Array.from({ length: 50 }, () => telemetryObj);
+    const redactedTelemetry = redactValue(repeatedTelemetry, 'telemetry') as unknown[];
+    expect(countTotalKeys(redactedTelemetry)).toBeLessThanOrEqual(10_000);
+    expect(redactedTelemetry.includes('[REDACTED_TRUNCATED]')).toBe(true);
+
+    // 5. Mid-loop budget exhaustion inside an object stops iterating remaining fast-path keys
+    const midLoopObj: Record<string, unknown> = {
+      big: Array.from({ length: 9_995 }, (_, idx) => idx),
+    };
+    for (let i = 0; i < 50; i += 1) {
+      Object.defineProperty(midLoopObj, `after_${i}`, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          getterInvocations += 1;
+          return 'never';
+        },
+      });
+    }
+    const redactedMidLoop = redactValue(midLoopObj, 'local') as Record<string, unknown>;
+    expect(getterInvocations).toBe(0);
+    expect(Object.keys(redactedMidLoop).length).toBeLessThan(10);
+    expect(redactedMidLoop['[REDACTED_TRUNCATED]']).toBe('[REDACTED_TRUNCATED]');
+  });
 });

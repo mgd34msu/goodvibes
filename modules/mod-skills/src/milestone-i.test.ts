@@ -146,26 +146,16 @@ describe('mod-skills Milestone I parity', () => {
       writeFileSync(skillFile, fakePem);
       expect(() => restarted.read('live-skill')).toThrow(/secret literals/i);
 
-      // P1-8 #4: Legacy DB with `name TEXT NOT NULL UNIQUE` migrates cleanly and two distinct IDs with same name do not crash
-      const legacyDb = new Database(':memory:');
-      legacyDb.exec(`
-        CREATE TABLE mod_skills (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL UNIQUE,
-          description TEXT NOT NULL,
-          body TEXT NOT NULL,
-          source_path TEXT,
-          updated_at INTEGER NOT NULL
-        );
-      `);
-      const migratedReg = new SkillRegistry(legacyDb);
-      migratedReg.upsertSkill({ name: 'Same Name', body: 'Body A' });
+      // P1-8 #4: Greenfield v4 DB allows two distinct skill IDs with the same display name (no UNIQUE(name) constraint)
+      const freshDb = new Database(':memory:');
+      const freshReg = new SkillRegistry(freshDb);
+      freshReg.upsertSkill({ name: 'Same Name', body: 'Body A' });
       // Insert another skill directly with a different ID but identical display name -> must NOT throw SQLITE_CONSTRAINT_UNIQUE
-      legacyDb.query('INSERT INTO mod_skills (id, name, description, body, updated_at) VALUES (?, ?, ?, ?, ?)').run(
+      freshDb.query('INSERT INTO mod_skills (id, name, description, body, updated_at) VALUES (?, ?, ?, ?, ?)').run(
         'other-id', 'Same Name', 'Desc B', 'Body B', Date.now(),
       );
-      expect(migratedReg.list().length).toBeGreaterThanOrEqual(1);
-      legacyDb.close();
+      expect(freshReg.list().length).toBeGreaterThanOrEqual(1);
+      freshDb.close();
 
       // P1-9 #6 & P2-3: RPCs `skills.upsert` forces draft, `skills.discoverRoots` and `skills.bundles.record` are wired
       const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();

@@ -1320,6 +1320,12 @@ export function createWatchersModule(
       const gen = generation;
       if (poller) { clearInterval(poller); poller = null; }
       const reg = getRegistry();
+      const assertActive = (): WatcherRegistry => {
+        if (disposed || gen !== generation || !registry) {
+          throw new Error('Watchers module disposed');
+        }
+        return reg;
+      };
       options?.onReady?.(reg);
       // Fallback reconciliation poll for degraded watchers / platforms where fs.watch misses events
       if (options?.onChanges && options.pollIntervalMs && options.pollIntervalMs >= 1_000) {
@@ -1346,21 +1352,24 @@ export function createWatchersModule(
           recursive: z.boolean().optional(),
           debounceMs: z.number().int().min(0).max(MAX_DEBOUNCE_MS).optional(),
         }),
-        handler: async (p) => reg.register(p),
+        handler: async (p) => assertActive().register(p),
       });
       ctx.registerRpc({
         method: 'watchers.list',
         riskClass: 'read',
         description: 'List active workspace watchers',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ watchers: reg.list(), activeHandles: reg.activeHandleCount() }),
+        handler: async () => {
+          const active = assertActive();
+          return { watchers: active.list(), activeHandles: active.activeHandleCount() };
+        },
       });
       ctx.registerRpc({
         method: 'watchers.poll',
         riskClass: 'write',
         description: 'Reconcile watchers and report any changed files',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ changes: reg.poll() }),
+        handler: async () => ({ changes: assertActive().poll() }),
       });
       ctx.registerRpc({
         method: 'watchers.pause',
@@ -1368,7 +1377,7 @@ export function createWatchersModule(
         description: 'Pause a workspace watcher and release its OS handles',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          const watcher = reg.pause(p.id);
+          const watcher = assertActive().pause(p.id);
           if (!watcher) throw new Error(`Watcher not found: ${p.id}`);
           return watcher;
         },
@@ -1379,7 +1388,7 @@ export function createWatchersModule(
         description: 'Resume a paused workspace watcher',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          const watcher = reg.resume(p.id);
+          const watcher = assertActive().resume(p.id);
           if (!watcher) throw new Error(`Watcher not found: ${p.id}`);
           return watcher;
         },
@@ -1389,7 +1398,7 @@ export function createWatchersModule(
         riskClass: 'admin',
         description: 'Remove a watcher and close its OS handles',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ removed: reg.remove(p.id) }),
+        handler: async (p) => ({ removed: assertActive().remove(p.id) }),
       });
     },
     dispose() {

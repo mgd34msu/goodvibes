@@ -9,9 +9,14 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
+  CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
   CLOUDFLARE_API_BASE_URL,
+  CLOUDFLARE_API_TOKEN_KEY,
   CLOUDFLARE_OPERATIONAL_TOKEN_KEY,
+  CLOUDFLARE_TUNNEL_TOKEN_KEY,
   CLOUDFLARE_VAULT_SECRET_KEYS,
+  CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY,
+  CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY,
   DEFAULT_CLOUDFLARE_CONFIG,
   WORKER_OPERATOR_TOKEN_SECRET,
 } from './constants.ts';
@@ -54,7 +59,6 @@ import {
 import { CloudflareTunnelConnector, type CloudflareTunnelConnectorOptions } from './tunnel-connector.ts';
 import {
   CloudflareControlPlaneError,
-  type CloudflareAccessJwtVerifyOptions,
   type CloudflareAccessJwtVerifyResult,
   type CloudflareControlPlaneConfig,
   type CloudflareControlPlaneStatus,
@@ -117,6 +121,7 @@ export class CloudflareControlPlaneManager {
   readonly jwtVerifier: CloudflareAccessJwtVerifier;
   readonly connector: CloudflareTunnelConnector;
 
+  private readonly hasDb: boolean;
   private readonly secretStore: CloudflareSecretStorePort | undefined;
   private readonly fetchImpl: CloudflareFetchLike;
   private readonly dnsLookupFn: DnsLookupFn | undefined;
@@ -129,6 +134,7 @@ export class CloudflareControlPlaneManager {
   private disposed = false;
 
   constructor(options: CloudflareManagerOptions = {}) {
+    this.hasDb = options.db !== undefined;
     this.state = new CloudflareStateStore(options.db);
     this.secretStore = options.secretStore;
     this.operationalTokens = new OperationalTokenStore(options.db, options.secretStore);
@@ -522,27 +528,41 @@ export class CloudflareControlPlaneManager {
         }
       }
 
-      if (storedInVault && apiTokenRef) {
-        this.operationalTokens.writeRecord({
-          version: 1,
-          accountId,
-          tokenId: created.id,
-          tokenName: created.name,
-          apiTokenRef,
-          ...(zoneId ? { zoneId } : {}),
-          signature,
-          createdAt: this.nowFn(),
-          ...(input.expiresOn ? { expiresOn: input.expiresOn } : {}),
-        });
-      }
+      const prevOpRecord = this.operationalTokens.readRecord();
+      try {
+        this.state.runInTransaction(() => {
+          if (storedInVault && apiTokenRef) {
+            this.operationalTokens.writeRecord({
+              version: 1,
+              accountId,
+              tokenId: created.id,
+              tokenName: created.name,
+              apiTokenRef,
+              ...(zoneId ? { zoneId } : {}),
+              signature,
+              createdAt: this.nowFn(),
+              ...(input.expiresOn ? { expiresOn: input.expiresOn } : {}),
+            });
+          }
 
-      if (input.persistConfig !== false) {
-        this.persistOperationalTokenConfig(config, {
-          accountId,
-          zoneId,
-          zoneName: zone?.name,
-          apiTokenRef: storedInVault && apiTokenRef ? apiTokenRef : undefined,
+          if (input.persistConfig !== false) {
+            this.persistOperationalTokenConfig(config, {
+              accountId,
+              zoneId,
+              zoneName: zone?.name,
+              apiTokenRef: storedInVault && apiTokenRef ? apiTokenRef : undefined,
+            });
+          }
         });
+      } catch (err) {
+        if (!this.hasDb) {
+          if (prevOpRecord) {
+            this.operationalTokens.writeRecord({ ...prevOpRecord });
+          } else {
+            this.operationalTokens.clearRecord();
+          }
+        }
+        throw err;
       }
 
       return {
@@ -1516,29 +1536,48 @@ export class CloudflareControlPlaneManager {
         }
       }
 
+      const clearedVaultKeys = new Set<string>();
       if (input.clearVaultSecrets) {
-        const failedKeys: string[] = [];
-        if (this.secretStore?.delete) {
+        if (!this.secretStore?.delete) {
+          steps.push({
+            name: 'clear-vault-secrets',
+            status: 'warning',
+            message: 'Secret vault does not support deletion; Cloudflare secrets were not cleared.',
+          });
+        } else {
+          const failedKeys: string[] = [];
           for (const key of CLOUDFLARE_VAULT_SECRET_KEYS) {
             try {
               await this.secretStore.delete(key);
+              clearedVaultKeys.add(key);
             } catch {
               failedKeys.push(key);
             }
           }
+          if (clearedVaultKeys.has(CLOUDFLARE_OPERATIONAL_TOKEN_KEY)) {
+            this.operationalTokens.clearRecord();
+          }
+          steps.push({
+            name: 'clear-vault-secrets',
+            status: failedKeys.length === 0 ? 'ok' : 'warning',
+            message:
+              failedKeys.length === 0
+                ? 'Cleared Cloudflare secrets from vault.'
+                : `Cleared Cloudflare secrets from vault except: ${failedKeys.join(', ')}.`,
+          });
         }
-        this.operationalTokens.clearRecord();
-        steps.push({
-          name: 'clear-vault-secrets',
-          status: failedKeys.length === 0 ? 'ok' : 'warning',
-          message:
-            failedKeys.length === 0
-              ? 'Cleared Cloudflare secrets from vault.'
-              : `Cleared Cloudflare secrets from vault except: ${failedKeys.join(', ')}.`,
-        });
       }
 
       if (input.persistConfig !== false) {
+        const apiTokenVaultKey = extractVaultSecretKey(config.apiTokenRef);
+        const shouldClearApiTokenRef =
+          apiTokenVaultKey === CLOUDFLARE_OPERATIONAL_TOKEN_KEY
+            ? clearedVaultKeys.has(CLOUDFLARE_OPERATIONAL_TOKEN_KEY)
+            : apiTokenVaultKey === CLOUDFLARE_API_TOKEN_KEY
+              ? clearedVaultKeys.has(CLOUDFLARE_API_TOKEN_KEY)
+              : clearedVaultKeys.has(CLOUDFLARE_OPERATIONAL_TOKEN_KEY)
+                && clearedVaultKeys.has(CLOUDFLARE_API_TOKEN_KEY);
+
         this.state.runInTransaction(() => {
           if (tunnelDeleted && deletedTunnelId) {
             this.state.deleteTunnel(deletedTunnelId, accountId || undefined);
@@ -1553,16 +1592,16 @@ export class CloudflareControlPlaneManager {
             ...(sameAccountConfig
             && input.revokeOperationalToken
             && opTokenRevoked
-            && extractVaultSecretKey(config.apiTokenRef) === CLOUDFLARE_OPERATIONAL_TOKEN_KEY
+            && apiTokenVaultKey === CLOUDFLARE_OPERATIONAL_TOKEN_KEY
               ? { apiTokenRef: '' }
               : {}),
             ...(input.clearVaultSecrets
               ? {
-                  apiTokenRef: '',
-                  tunnelTokenRef: '',
-                  accessServiceTokenRef: '',
-                  workerTokenRef: '',
-                  workerClientTokenRef: '',
+                  ...(shouldClearApiTokenRef ? { apiTokenRef: '' } : {}),
+                  ...(clearedVaultKeys.has(CLOUDFLARE_TUNNEL_TOKEN_KEY) ? { tunnelTokenRef: '' } : {}),
+                  ...(clearedVaultKeys.has(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY) ? { accessServiceTokenRef: '' } : {}),
+                  ...(clearedVaultKeys.has(CLOUDFLARE_WORKER_OPERATOR_TOKEN_KEY) ? { workerTokenRef: '' } : {}),
+                  ...(clearedVaultKeys.has(CLOUDFLARE_WORKER_CLIENT_TOKEN_KEY) ? { workerClientTokenRef: '' } : {}),
                 }
               : {}),
           });

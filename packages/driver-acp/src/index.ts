@@ -7,7 +7,6 @@ import {
   drainStream,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
-  isAntigravityBinaryPath,
   isPausedAntigravityCommand,
   NdjsonLineBuffer,
   redactLocalText,

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
-import { resolveGitPushTarget } from './auto-watch.ts';
+import { resolveGitPushTarget, tokenizeShellSegment } from './auto-watch.ts';
 import {
   buildCiRepairPrompt,
   CiWatchService,
@@ -1048,5 +1048,61 @@ describe('Milestone H: mod-ci-watch auto-mint, hardened repair prompt, and conti
       remote: 'upstream',
       branch: 'feat/r18',
     });
+  });
+
+  test('Area 5 R19-2 regression: quote-aware tokenizeShellSegment and gh pr create option value skipping', () => {
+    expect(tokenizeShellSegment('gh pr create --title "Fix --head evil" --body \'\' --head "feat/ok"')).toEqual([
+      'gh', 'pr', 'create', '--title', 'Fix --head evil', '--body', '', '--head', 'feat/ok',
+    ]);
+    expect(tokenizeShellSegment('git push -o "ci.skip --delete" origin "feat/quoted"')).toEqual([
+      'git', 'push', '-o', 'ci.skip --delete', 'origin', 'feat/quoted',
+    ]);
+    expect(tokenizeShellSegment('git push --title "unclosed')).toEqual([]);
+
+    // Quoted --head / -H inside --title / --body MUST NOT spoof or invalidate branch
+    expect(
+      detectCiPushInCommand('gh pr create --title "Fix --head evil" --body "see -H bogus" --base main --repo acme/app --head feat/clean'),
+    ).toEqual({
+      kind: 'pr',
+      branch: 'feat/clean',
+    });
+
+    // Bare option values that look like --head / -H after -t/-b/-B/-R are skipped as flag values
+    expect(detectCiPushInCommand('gh pr create -t --head')).toEqual({ kind: 'pr' });
+    expect(detectCiPushInCommand('gh pr create -b -H -B --head -R --head=bad --head "feat/quoted"')).toEqual({
+      kind: 'pr',
+      branch: 'feat/quoted',
+    });
+
+    // Empty quoted title preserves token boundary so --title "" does not consume --head
+    expect(detectCiPushInCommand('gh pr create --title "" --head feat/after-empty')).toEqual({
+      kind: 'pr',
+      branch: 'feat/after-empty',
+    });
+
+    // Quoted git push option values containing --delete or spaces do not trigger skipPush or break subcommand parsing
+    expect(detectCiPushInCommand('git push -o "ci.skip --delete" origin "feat/quoted-branch"')).toEqual({
+      kind: 'push',
+      remote: 'origin',
+      branch: 'feat/quoted-branch',
+    });
+    expect(detectCiPushInCommand('git -c "user.name=Alice Smith" push origin main')).toEqual({
+      kind: 'push',
+      remote: 'origin',
+      branch: 'main',
+    });
+    expect(detectCiPushInCommand('git push --receive-pack="git-receive-pack --arg" origin main')).toEqual({
+      kind: 'push',
+      remote: 'origin',
+      branch: 'main',
+    });
+    expect(detectCiPushInCommand('cd "sub/repo" && git push origin main')).toEqual({
+      kind: 'push',
+      remote: 'origin',
+      branch: 'main',
+      dir: 'sub/repo',
+    });
+    // Variable expansion in quoted cd still fails closed
+    expect(detectCiPushInCommand('cd "$HOME/repo" && git push origin main')).toBeNull();
   });
 });

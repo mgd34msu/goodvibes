@@ -1,7 +1,15 @@
 import { Component, Suspense, lazy, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { Camera, Keyboard, Play, Search, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { discoverLocalDaemon, isTauriDesktop, parseSafeDaemonUrl, startLocalDaemon, validateDaemonWsUrl } from '../lib/desktop-bridge.ts';
+import {
+  bootstrapLocalLoopbackSession,
+  discoverLocalDaemon,
+  isLoopbackBrowserOrigin,
+  isTauriDesktop,
+  parseSafeDaemonUrl,
+  startLocalDaemon,
+  validateDaemonWsUrl,
+} from '../lib/desktop-bridge.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
 
 const PairingQrScanner = lazy(() =>
@@ -387,6 +395,7 @@ export function ConnectionGate(props: {
   };
 
   const isAuthError = /\b401\b|unauthorized|authentication failed/i.test(props.lastError ?? '');
+  const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
 
   return (
     <div className="gv-conn-banner">
@@ -411,23 +420,43 @@ export function ConnectionGate(props: {
           )}
         </div>
       )}
-      <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+      <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
         <span>
-          <strong>{isAuthError ? 'Sign in required' : `Daemon: ${props.connection}`}</strong>
+          <strong>{isAuthError ? 'Disconnected from local daemon' : `Daemon: ${props.connection}`}</strong>
           {isAuthError
-            ? <> — run <code>goodvibes web --open</code> or paste the bearer token from <code>~/.goodvibes/v4/daemon.json</code></>
+            ? <> — reconnect locally or sign in with a pairing code</>
             : props.lastError
               ? ` — ${props.lastError}`
               : ''}
           {bootStatus ? ` · ${bootStatus}` : ''}
         </span>
         <div className="gv-row-wrap">
-          <button type="button" className={`gv-btn ${mode === 'direct' ? 'gv-btn-accent' : ''}`} onClick={() => setMode('direct')}>
-            Direct
-          </button>
-          <button type="button" className={`gv-btn ${mode === 'pair' ? 'gv-btn-accent' : ''}`} onClick={() => setMode('pair')}>
-            Pair Code
-          </button>
+          {canLocalBootstrap && (
+            <button
+              type="button"
+              className="gv-btn gv-btn-accent"
+              onClick={async () => {
+                setBootStatus('Connecting...');
+                const ok = await bootstrapLocalLoopbackSession();
+                if (ok) {
+                  setBootStatus('');
+                  props.onReconnect(defaultBrowserWsUrl(), '');
+                } else {
+                  setBootStatus('Could not reach local daemon — make sure goodvibes daemon is running');
+                }
+              }}
+            >
+              Connect Locally
+            </button>
+          )}
+          <div className="gv-segmented" role="group" aria-label="Connection mode">
+            <button type="button" className={`gv-segmented-btn ${mode === 'direct' ? 'active' : ''}`} onClick={() => setMode('direct')}>
+              Direct
+            </button>
+            <button type="button" className={`gv-segmented-btn ${mode === 'pair' ? 'active' : ''}`} onClick={() => setMode('pair')}>
+              Pair Code
+            </button>
+          </div>
           {isTauriDesktop() && (
             <button
               type="button"

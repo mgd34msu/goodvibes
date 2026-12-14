@@ -178,4 +178,29 @@ test.describe('WebUI smoke, navigation, autonomy slider, and responsive layout',
       await daemon.stop();
     }
   });
+
+  test('connects automatically on bare local loopback URL without ?token= query parameter', async ({ page }) => {
+    const networkGuard = await installLoopbackOnlyNetworkGuard(page.context(), 'owner');
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const daemon = await startLiveDaemon();
+    try {
+      // Open bare http://127.0.0.1:<port>/ with NO ?token= — must auto-connect cleanly!
+      await page.goto(`${daemon.url}/`);
+      await waitForConnected(page);
+      await ensureSidebarVisible(page);
+      await expect(page.locator('aside.gv-sidebar .gv-pill-ok')).toHaveText('connected');
+
+      networkGuard.assertNoBlockedRequests();
+      expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join('\n')}`).toEqual([]);
+      expect(pageErrors, `Unexpected uncaught page errors: ${pageErrors.join('\n')}`).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

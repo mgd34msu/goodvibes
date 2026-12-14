@@ -7305,6 +7305,80 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           ),
         );
       }
+      if (url.pathname === '/api/local-session' && req.method === 'POST') {
+        const rawAddr = httpCtx.remoteAddress;
+        const hasForwardingHeader = FORWARDING_HEADERS.some((h) => req.headers.has(h));
+        const isRelayed = requestRelayedStorage.getStore() === true || hasRelayedHeader(req.headers);
+        const hostHeader = req.headers.get('host');
+        const reqOrigin = req.headers.get('origin');
+        const secFetchSite = req.headers.get('sec-fetch-site');
+        const ct = (req.headers.get('content-type') ?? '').toLowerCase();
+        let originMatchesSelfLoopback = false;
+        if (reqOrigin && hostHeader) {
+          try {
+            const parsedOrigin = new URL(reqOrigin);
+            const originPort = parsedOrigin.port || (parsedOrigin.protocol === 'https:' ? '443' : '80');
+            originMatchesSelfLoopback =
+              (parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:')
+              && isLoopbackHostName(parsedOrigin.hostname)
+              && originPort === String(httpCtx.boundPort)
+              && isLoopbackHostName(parseHostHeaderHostname(hostHeader));
+          } catch {
+            originMatchesSelfLoopback = false;
+          }
+        }
+        if (
+          !isLoopbackHostName(host)
+          || !isLoopbackAddress(rawAddr)
+          || hasForwardingHeader
+          || isRelayed
+          || !originMatchesSelfLoopback
+          || secFetchSite !== 'same-origin'
+          || !ct.startsWith('application/json')
+        ) {
+          return withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Local loopback same-origin session bootstrap refused' }, { status: 403 }));
+        }
+        const nowMs = clockNow();
+        const principal: AuthPrincipal = { kind: 'owner' };
+        const principalKey = toPrincipalKey(principal);
+        if (
+          !makeRoomForSessionEntry(
+            browserSessions,
+            principalKey,
+            MAX_BROWSER_SESSIONS,
+            MAX_BROWSER_SESSIONS_PER_DEVICE,
+            nowMs,
+            revokeCookieConnections,
+          )
+        ) {
+          return withCors(
+            Response.json(
+              { ok: false, error: 'Too many active sessions', message: 'Too many active sessions', code: 'RATE_LIMITED' },
+              { status: 429, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+            ),
+          );
+        }
+        const sessionCookie = randomBytes(24).toString('base64url');
+        browserSessions.set(sessionCookie, {
+          rawToken: token,
+          principalKey,
+          expiresAt: nowMs + BROWSER_SESSION_TTL_MS,
+        });
+        const secureAttr = isHttpsRequest ? '; Secure' : '';
+        return withCors(
+          Response.json(
+            { ok: true, principalKind: 'owner', expiresAt: nowMs + BROWSER_SESSION_TTL_MS },
+            {
+              status: 200,
+              headers: {
+                'cache-control': 'no-store',
+                'set-cookie': `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(BROWSER_SESSION_TTL_MS / 1000)}${secureAttr}`,
+                ...securityHeaders(),
+              },
+            },
+          ),
+        );
+      }
       if (url.pathname === '/api/browser-session' && req.method === 'POST') {
         const authRes = resolveRequestAuth(req);
         if (!authRes) return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));

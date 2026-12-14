@@ -478,6 +478,50 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       });
       const conflictBody = await conflictRes.json() as { ok: boolean; error?: string | { message?: string }; message?: string };
       expect(conflictBody.ok).toBe(false);
+
+      // 6. Local loopback same-origin browser bootstrap mints HttpOnly owner cookie & rejects cross-site/proxied callers
+      const localOk = await fetch(`${daemon.url}/api/local-session`, {
+        method: 'POST',
+        headers: {
+          Origin: daemon.url,
+          'Sec-Fetch-Site': 'same-origin',
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      });
+      expect(localOk.status).toBe(200);
+      const localCookie = (localOk.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+      expect(localCookie).toContain('gv_session=');
+      const localTicket = await fetch(`${daemon.url}/api/ws-ticket`, {
+        method: 'POST',
+        headers: { Cookie: localCookie, Origin: daemon.url },
+      });
+      expect(localTicket.status).toBe(200);
+
+      // Cross-site Origin, missing Sec-Fetch-Site, or forwarded proxy header MUST fail closed with 403
+      const badOriginLocal = await fetch(`${daemon.url}/api/local-session`, {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(badOriginLocal.status).toBe(403);
+      const badFetchSite = await fetch(`${daemon.url}/api/local-session`, {
+        method: 'POST',
+        headers: { Origin: daemon.url, 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(badFetchSite.status).toBe(403);
+      const proxiedLocal = await fetch(`${daemon.url}/api/local-session`, {
+        method: 'POST',
+        headers: {
+          Origin: daemon.url,
+          'Sec-Fetch-Site': 'same-origin',
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.42',
+        },
+        body: '{}',
+      });
+      expect(proxiedLocal.status).toBe(403);
     } finally {
       await daemon.stop();
       rmSync(dataDir, { recursive: true, force: true });

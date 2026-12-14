@@ -232,6 +232,34 @@ export async function resolveDaemonConnection(): Promise<ResolvedDaemonConnectio
   };
 }
 
+export function isLoopbackBrowserOrigin(): boolean {
+  if (typeof window === 'undefined' || isTauriDesktop()) return false;
+  const loc = window.location;
+  if (!loc || typeof loc.protocol !== 'string' || typeof loc.hostname !== 'string') return false;
+  if (loc.protocol !== 'http:' && loc.protocol !== 'https:') return false;
+  return isLoopbackHostName(loc.hostname);
+}
+
+/**
+ * Establish a same-origin HttpOnly owner session cookie when opened directly on the
+ * local loopback daemon (e.g. `http://127.0.0.1:4878`), so local browsers connect
+ * immediately with zero manual token copying.
+ */
+export async function bootstrapLocalLoopbackSession(): Promise<boolean> {
+  if (!isLoopbackBrowserOrigin()) return false;
+  try {
+    const resp = await fetch('/api/local-session', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function discoverLocalDaemon(): Promise<DaemonDiscoveryInfo | null> {
   if (!isTauriDesktop()) return null;
   try {

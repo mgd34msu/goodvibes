@@ -543,8 +543,7 @@ describe('Milestone G component parity & defect regression proofs', () => {
         onReconnect={noop}
       />,
     );
-    expect(authGateHtml).toContain('Sign in required');
-    expect(authGateHtml).toContain('goodvibes web --open');
+    expect(authGateHtml).toContain('Disconnected from local daemon');
     expect(authGateHtml).not.toContain('SSE connection failed (401)');
   });
 });

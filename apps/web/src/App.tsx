@@ -75,8 +75,10 @@ const WorkView = lazy(() =>
   import('./components/WorkView.tsx').then((m) => ({ default: m.WorkView })),
 );
 import {
+  bootstrapLocalLoopbackSession,
   consumePairingFragment,
   discoverLocalDaemon,
+  isLoopbackBrowserOrigin,
   isTauriDesktop,
   openNewDesktopWindow,
   resolveDaemonConnection,
@@ -324,6 +326,8 @@ export function App() {
   const manualRemoteOverrideRef = useRef<boolean>(false);
   const reconciledPushRef = useRef<boolean>(false);
   const deepLinkSeqRef = useRef<number>(1);
+  const initialPairPendingRef = useRef<boolean>(false);
+  const lastLocalReauthAttemptRef = useRef<number>(0);
 
   const [state, setState] = useState<ClientRuntimeState>(createInitialClientState);
   const [destination, setDestination] = useState<Destination>(readHashDestination);
@@ -351,7 +355,11 @@ export function App() {
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [pendingPair, setPendingPair] = useState<{ readonly code: string; readonly daemonUrl?: string; readonly crossOriginWarning?: boolean } | null>(() => consumePairingFragment());
+  const [pendingPair, setPendingPair] = useState<{ readonly code: string; readonly daemonUrl?: string; readonly crossOriginWarning?: boolean } | null>(() => {
+    const parsed = consumePairingFragment();
+    initialPairPendingRef.current = Boolean(parsed);
+    return parsed;
+  });
   const [blockedExternalNotice, setBlockedExternalNotice] = useState<ResolvedDaemonConnection['blockedExternalWs']>(undefined);
   const [discoveryPending, setDiscoveryPending] = useState(false);
   const [signedOut, setSignedOut] = useState(false);
@@ -690,12 +698,19 @@ export function App() {
 
   useEffect(() => {
     let active = true;
-    void resolveDaemonConnection().then((cfg) => {
+    void resolveDaemonConnection().then(async (cfg) => {
       if (!active) return;
       if (cfg.blockedExternalWs) {
         setBlockedExternalNotice(cfg.blockedExternalWs);
       }
       setDiscoveryPending(Boolean(cfg.discoveryPending));
+      if (!isTauriDesktop() && !cfg.token && !cfg.blockedExternalWs && !initialPairPendingRef.current && isLoopbackBrowserOrigin()) {
+        const validated = validateDaemonWsUrl(cfg.wsUrl);
+        if (validated.ok && validated.isLoopback) {
+          await bootstrapLocalLoopbackSession();
+          if (!active) return;
+        }
+      }
       connectClient(cfg.wsUrl, cfg.token);
     });
     return () => {
@@ -706,6 +721,37 @@ export function App() {
       clientRef.current = null;
     };
   }, [connectClient]);
+
+  // If the local daemon restarts while a loopback browser tab is open, its in-memory session
+  // cookie expires with 401; transparently re-establish a local same-origin session and reconnect.
+  useEffect(() => {
+    if (
+      isTauriDesktop()
+      || !isLoopbackBrowserOrigin()
+      || signedOut
+      || pendingPair !== null
+      || manualRemoteOverrideRef.current
+      || state.connection !== 'disconnected'
+    ) {
+      return undefined;
+    }
+    if (!/\b401\b|unauthorized|authentication failed/i.test(state.lastError ?? '')) {
+      return undefined;
+    }
+    const now = Date.now();
+    if (now - lastLocalReauthAttemptRef.current < 5_000) return undefined;
+    lastLocalReauthAttemptRef.current = now;
+    let cancelled = false;
+    void bootstrapLocalLoopbackSession().then((ok) => {
+      if (!cancelled && ok) {
+        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        connectClient(`${wsProto}//${window.location.host}/ws`, undefined);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [connectClient, pendingPair, signedOut, state.connection, state.lastError]);
 
   // Cold-boot / reconnect desktop daemon re-discovery: if local daemon boots slowly (>4s)
   // or rotates token on restart, keep polling discover_daemon until connected.

@@ -242,15 +242,11 @@ pub fn is_daemon_pid_alive(pid: u32) -> bool {
         }
         let cmdline = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
         let is_self_in_test = cfg!(test) && pid == std::process::id();
-        if !is_self_in_test
-            && !cmdline.is_empty()
-            && !cmdline.contains("goodvibes")
-            && !cmdline.contains("bun")
-            && !cmdline.contains("node")
-        {
-            return false;
-        }
-        true
+        is_self_in_test
+            || cmdline.is_empty()
+            || cmdline.contains("goodvibes")
+            || cmdline.contains("bun")
+            || cmdline.contains("node")
     }
     #[cfg(windows)]
     {

@@ -225,18 +225,29 @@ export function loadCustomProviders(customProvidersPath: string | undefined): Bu
           ? (parsed as { providers: unknown[] }).providers
           : []);
       const out: BuiltinProviderSpec[] = [];
+      const seenIds = new Set<string>();
       for (const item of list) {
         if (!item || typeof item !== 'object') continue;
         const r = item as Record<string, unknown>;
         const id = typeof r['id'] === 'string' ? r['id'].trim().toLowerCase() : '';
         const baseUrl = typeof r['defaultBaseUrl'] === 'string' ? r['defaultBaseUrl'].trim() : typeof r['baseUrl'] === 'string' ? r['baseUrl'].trim() : '';
         if (!id || !baseUrl) continue;
+        // Reject custom IDs that collide with built-in providers, reserved `multi`, duplicates, or contain `/` or whitespace.
+        if (
+          id === 'multi'
+          || BUILTIN_PROVIDER_MAP.has(id)
+          || seenIds.has(id)
+          || /[\\/\s]/.test(id)
+        ) {
+          continue;
+        }
         let safeBase: string;
         try {
           safeBase = assertSafeServiceBaseUrl(baseUrl, `Custom provider "${id}" baseUrl`);
         } catch {
           continue;
         }
+        seenIds.add(id);
         out.push({
           id,
           displayName: typeof r['displayName'] === 'string' ? r['displayName'] : id,
@@ -269,12 +280,9 @@ export async function discoverProviderModelsLive(
     const fetchImpl = ctx.fetchImpl ?? fetch;
     try {
       // Amazon Bedrock control-plane model & inference-profile discovery (SigV4 or Bearer)
-      if (spec.id === 'amazon-bedrock' || spec.id === 'amazon-bedrock-mantle') {
+      if (spec.id === 'amazon-bedrock') {
         const region = env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim() || 'us-east-1';
-        const bearerToken = spec.id === 'amazon-bedrock-mantle'
-          ? ((await lookupCredentialAsync('BEDROCK_MANTLE_API_KEY', env, ctx.secretResolverAsync, ctx.secretResolver))
-            ?? (await lookupCredentialAsync('AWS_BEARER_TOKEN_BEDROCK', env, ctx.secretResolverAsync, ctx.secretResolver)))
-          : (await lookupCredentialAsync('AWS_BEARER_TOKEN_BEDROCK', env, ctx.secretResolverAsync, ctx.secretResolver));
+        const bearerToken = await lookupCredentialAsync('AWS_BEARER_TOKEN_BEDROCK', env, ctx.secretResolverAsync, ctx.secretResolver);
         const accessKeyId = await lookupCredentialAsync('AWS_ACCESS_KEY_ID', env, ctx.secretResolverAsync, ctx.secretResolver);
         const secretAccessKey = await lookupCredentialAsync('AWS_SECRET_ACCESS_KEY', env, ctx.secretResolverAsync, ctx.secretResolver);
         const sessionToken = await lookupCredentialAsync('AWS_SESSION_TOKEN', env, ctx.secretResolverAsync, ctx.secretResolver);
@@ -290,6 +298,56 @@ export async function discoverProviderModelsLive(
           if (listed.length > 0) return listed.map((m) => m.id);
         }
         return [...spec.defaultModels];
+      }
+      // Amazon Bedrock Mantle uses its own OpenAI-compatible runtime/gateway base URL
+      // (`BEDROCK_MANTLE_BASE_URL` / `AWS_BEDROCK_MANTLE_BASE_URL` or regional Mantle URL) and MUST NOT
+      // send `BEDROCK_MANTLE_API_KEY` to the public AWS Bedrock control plane.
+      if (spec.id === 'amazon-bedrock-mantle') {
+        const region = assertValidCloudRegion(
+          env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim() || 'us-east-1',
+          'AWS region',
+        );
+        const override = env['BEDROCK_MANTLE_BASE_URL']?.trim() || env['AWS_BEDROCK_MANTLE_BASE_URL']?.trim();
+        const mantleUrl = resolveBedrockRuntimeBaseUrl(region, true, override);
+        const bearerToken =
+          (await lookupCredentialAsync('BEDROCK_MANTLE_API_KEY', env, ctx.secretResolverAsync, ctx.secretResolver))
+          ?? (await lookupCredentialAsync('AWS_BEARER_TOKEN_BEDROCK', env, ctx.secretResolverAsync, ctx.secretResolver));
+        if (!bearerToken && !override) {
+          return [...spec.defaultModels];
+        }
+        const mantleDest = await resolveSafeServiceDestination(mantleUrl, 'Provider "amazon-bedrock-mantle" baseUrl', {
+          ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
+        });
+        const mantleBase = `${mantleDest.url.origin}${mantleDest.url.pathname.replace(/\/$/, '')}`;
+        const resp = await fetchPinnedDiscovery(
+          mantleDest,
+          fetchImpl,
+          {
+            method: 'GET',
+            headers: {
+              accept: 'application/json',
+              ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
+            },
+            signal: AbortSignal.timeout(8_000),
+          },
+          new URL(`${mantleBase}/models`),
+        );
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          return [...spec.defaultModels];
+        }
+        const rawData = await readBoundedJsonStrict(resp, 512 * 1024, 'Bedrock Mantle models');
+        const dataRec = asRecord(rawData);
+        const entries = Array.isArray(dataRec?.['data']) ? dataRec['data'] : [];
+        const ids: string[] = [];
+        for (const item of entries) {
+          const m = asRecord(item);
+          const rawId = typeof m?.['id'] === 'string' ? m['id'].trim() : '';
+          if (!rawId) continue;
+          ids.push(qualifyDiscoveredModelId(spec.id, rawId));
+          if (ids.length >= 100) break;
+        }
+        return ids.length > 0 ? ids : [...spec.defaultModels];
       }
       // Anthropic on Google Vertex live publisher model discovery via ADC/OAuth
       if (spec.id === 'anthropic-vertex') {
@@ -483,45 +541,15 @@ export async function resolveLiveProviderEndpoint(
     ]);
     const parsed = parseProviderModel(model, customProviderIds);
     const provider = parsed.provider;
-    const customResolved = ctx.resolveEndpoint?.(model);
-    const fromCustomResolver = customResolved !== undefined;
-    let ep: NativeProviderEndpoint | undefined = customResolved;
-    if (ep) {
-      let resolvedApiKey = ep.apiKey;
-      if (resolvedApiKey && isUnresolvedSecretRef(resolvedApiKey)) {
-        resolvedApiKey = await lookupCredentialAsync(resolvedApiKey, env, ctx.secretResolverAsync, ctx.secretResolver);
-      }
-      let resolvedHeaders = ep.headers;
-      if (resolvedHeaders) {
-        let changed = false;
-        const nextHeaders: Record<string, string> = {};
-        for (const [hk, hv] of Object.entries(resolvedHeaders)) {
-          if (isUnresolvedSecretRef(hv)) {
-            const deref = await lookupCredentialAsync(hv, env, ctx.secretResolverAsync, ctx.secretResolver);
-            changed = true;
-            if (deref !== undefined) {
-              nextHeaders[hk] = deref;
-            }
-          } else {
-            nextHeaders[hk] = hv;
-          }
-        }
-        if (changed) {
-          resolvedHeaders = nextHeaders;
-        }
-      }
-      if (resolvedApiKey !== ep.apiKey || resolvedHeaders !== ep.headers) {
-        ep = {
-          ...ep,
-          apiKey: resolvedApiKey,
-          ...(resolvedHeaders !== undefined ? { headers: resolvedHeaders } : {}),
-        };
-      }
-    }
     const custom = provider && !BUILTIN_PROVIDER_MAP.has(provider)
       ? customProviders.find((p) => p.id.toLowerCase() === provider)
       : undefined;
-    if (!ep && custom) {
+    let ep: NativeProviderEndpoint | undefined;
+    let fromCustomResolver = false;
+    let customResolved: NativeProviderEndpoint | undefined;
+    if (custom) {
+      // Operator-configured custom providers (`providers.json`) ALWAYS take precedence
+      // over third-party plugin providers (`ctx.resolveEndpoint`).
       const apiKey =
         (await lookupCredentialAsync(custom.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
         ?? (custom.localOnly ? 'local' : undefined);
@@ -530,6 +558,42 @@ export async function resolveLiveProviderEndpoint(
         baseUrl: custom.defaultBaseUrl,
         apiKey,
       };
+    } else {
+      customResolved = ctx.resolveEndpoint?.(model);
+      fromCustomResolver = customResolved !== undefined;
+      ep = customResolved;
+      if (ep) {
+        let resolvedApiKey = ep.apiKey;
+        if (resolvedApiKey && isUnresolvedSecretRef(resolvedApiKey)) {
+          resolvedApiKey = await lookupCredentialAsync(resolvedApiKey, env, ctx.secretResolverAsync, ctx.secretResolver);
+        }
+        let resolvedHeaders = ep.headers;
+        if (resolvedHeaders) {
+          let changed = false;
+          const nextHeaders: Record<string, string> = {};
+          for (const [hk, hv] of Object.entries(resolvedHeaders)) {
+            if (isUnresolvedSecretRef(hv)) {
+              const deref = await lookupCredentialAsync(hv, env, ctx.secretResolverAsync, ctx.secretResolver);
+              changed = true;
+              if (deref !== undefined) {
+                nextHeaders[hk] = deref;
+              }
+            } else {
+              nextHeaders[hk] = hv;
+            }
+          }
+          if (changed) {
+            resolvedHeaders = nextHeaders;
+          }
+        }
+        if (resolvedApiKey !== ep.apiKey || resolvedHeaders !== ep.headers) {
+          ep = {
+            ...ep,
+            apiKey: resolvedApiKey,
+            ...(resolvedHeaders !== undefined ? { headers: resolvedHeaders } : {}),
+          };
+        }
+      }
     }
     if (!ep) {
       ep = await defaultResolveEndpointAsync(model, env, ctx.secretResolverAsync, ctx.secretResolver);
@@ -547,6 +611,9 @@ export async function resolveLiveProviderEndpoint(
     }
     const providerSpec = provider ? (BUILTIN_PROVIDER_MAP.get(provider) ?? custom) : undefined;
     const isSpecLocal = Boolean(providerSpec?.localOnly) || Boolean(provider && localEnvEndpoints.some((e) => e.id === provider));
+    if (ep && isSpecLocal && !ep.localOnly) {
+      ep = { ...ep, localOnly: true };
+    }
     const bedrockAccessKeyId = !customResolved && isBedrock
       ? await lookupCredentialAsync('AWS_ACCESS_KEY_ID', env, ctx.secretResolverAsync, ctx.secretResolver)
       : undefined;

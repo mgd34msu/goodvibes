@@ -31,6 +31,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
+import { hasOpenModal } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeCopyText, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import {
@@ -476,8 +477,9 @@ export function ChatView(props: {
         e.preventDefault();
         setSearchOpen(true);
       } else if (e.key === 'Escape' && searchOpen) {
+        if (e.defaultPrevented || hasOpenModal()) return;
         e.preventDefault();
-        e.stopPropagation();
+        e.stopImmediatePropagation();
         setSearchOpen(false);
         setSearchQuery('');
       }
@@ -704,6 +706,7 @@ export function ChatView(props: {
     if (typeof window !== 'undefined') {
       window.addEventListener('focus', onWindowFocus);
       window.addEventListener('blur', onWindowBlur);
+      window.addEventListener('resize', onVisibilityChange);
     }
 
     let intersectionObs: IntersectionObserver | null = null;
@@ -730,7 +733,7 @@ export function ChatView(props: {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['role', 'aria-modal', 'class'],
+        attributeFilter: ['role', 'aria-modal', 'class', 'style', 'hidden', 'inert'],
       });
     }
 
@@ -743,6 +746,7 @@ export function ChatView(props: {
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', onWindowFocus);
         window.removeEventListener('blur', onWindowBlur);
+        window.removeEventListener('resize', onVisibilityChange);
       }
       hotkeyCardObservedVisibleRef.current = false;
       hotkeyApprovalShownAtRef.current = 0;
@@ -902,21 +906,26 @@ export function ChatView(props: {
 
   const handleSend = async (steer = false): Promise<void> => {
     const raw = composer.trim();
-    if (!client) return;
+    if (!client || sending || sendInFlightRef.current) return;
     if (!steer && raw.startsWith('/')) {
       if (raw === '/model') {
         setComposer('');
         setModelPickerOpen(true);
         return;
       }
-      if (raw === '/export' || raw.startsWith('/export ')) {
-        const fmt = raw.includes('json') ? 'json' : 'markdown';
-        setComposer('');
-        await handleExportSession(fmt);
-        return;
-      }
+      const reqClient = client;
+      const reqHostGen = hostGenRef.current;
+      sendInFlightRef.current = true;
+      setSending(true);
       try {
+        if (raw === '/export' || raw.startsWith('/export ')) {
+          const fmt = raw.includes('json') ? 'json' : 'markdown';
+          setComposer('');
+          await handleExportSession(fmt);
+          return;
+        }
         const handled = await onSlashCommand(raw);
+        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
         if (handled) {
           setComposer('');
           return;
@@ -924,12 +933,21 @@ export function ChatView(props: {
         onNotify(`Unknown command "${raw.split(/\s+/)[0]}". Press Ctrl+K for the Command Palette.`, 'info');
         return;
       } catch (err) {
-        notifyRpcErr(err);
+        if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+          notifyRpcErr(err);
+        }
         return;
+      } finally {
+        if (activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+          sendInFlightRef.current = false;
+        }
+        if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+          setSending(false);
+        }
       }
     }
     const { prompt, wireAttachments } = buildOutboundPayload();
-    if (!prompt || sending || sendInFlightRef.current) return;
+    if (!prompt) return;
     const reqClient = client;
     const reqHostGen = hostGenRef.current;
     const reqSessionId = activeSessionId;

@@ -14,7 +14,7 @@ import {
   collectEndpointSecrets,
   deduplicateToolCallIds,
   fetchProviderOnce,
-  finiteNumber,
+  nonNegativeFiniteNumber,
   hasHeaderCaseInsensitive,
   MAX_ACCUMULATED_RESPONSE_CHARS,
   MAX_NON_SSE_RESPONSE_BYTES,
@@ -321,12 +321,14 @@ export async function callOpenAiCompatible(
           });
         }
         const usageRec = asRecord(json.usage);
-        const promptTokens = finiteNumber(usageRec?.['prompt_tokens']) ?? 0;
-        const outputTokens = finiteNumber(usageRec?.['completion_tokens']) ?? 0;
+        const promptTokens = nonNegativeFiniteNumber(usageRec?.['prompt_tokens']) ?? 0;
+        const outputTokens = nonNegativeFiniteNumber(usageRec?.['completion_tokens']) ?? 0;
         const promptDetailsRec = asRecord(usageRec?.['prompt_tokens_details']);
-        const cacheReadTokens = finiteNumber(promptDetailsRec?.['cached_tokens']) ?? 0;
+        const cacheReadTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cached_tokens']) ?? 0;
         const freshInput = Math.max(0, promptTokens - cacheReadTokens);
-        const costUsd = usageRec ? providerCostOrFallback(model, { inputTokens: freshInput, outputTokens, cacheReadTokens }) : undefined;
+        const costUsd = usageRec && !endpoint.localOnly
+          ? providerCostOrFallback(model, { inputTokens: freshInput, outputTokens, cacheReadTokens })
+          : undefined;
         return {
           text,
           toolCalls: deduplicateToolCallIds(toolCalls),
@@ -395,19 +397,21 @@ export async function callOpenAiCompatible(
         }
         const chunkUsageRec = asRecord(chunk.usage);
         if (chunkUsageRec) {
-          const promptTokens = finiteNumber(chunkUsageRec['prompt_tokens']);
-          const outputTokens = finiteNumber(chunkUsageRec['completion_tokens']);
+          const promptTokens = nonNegativeFiniteNumber(chunkUsageRec['prompt_tokens']);
+          const outputTokens = nonNegativeFiniteNumber(chunkUsageRec['completion_tokens']);
           const promptDetailsRec = asRecord(chunkUsageRec['prompt_tokens_details']);
-          const cacheReadTokens = finiteNumber(promptDetailsRec?.['cached_tokens']);
+          const cacheReadTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cached_tokens']);
           if (promptTokens !== undefined) lastPromptTokens = promptTokens;
           if (outputTokens !== undefined) lastOutputTokens = outputTokens;
           if (cacheReadTokens !== undefined) lastCacheReadTokens = cacheReadTokens;
           const freshInput = Math.max(0, lastPromptTokens - lastCacheReadTokens);
-          const costUsd = providerCostOrFallback(model, {
-            inputTokens: freshInput,
-            outputTokens: lastOutputTokens,
-            cacheReadTokens: lastCacheReadTokens,
-          });
+          const costUsd = endpoint.localOnly
+            ? undefined
+            : providerCostOrFallback(model, {
+                inputTokens: freshInput,
+                outputTokens: lastOutputTokens,
+                cacheReadTokens: lastCacheReadTokens,
+              });
           usage = {
             inputTokens: lastPromptTokens,
             outputTokens: lastOutputTokens,
@@ -535,15 +539,23 @@ function isDistinctNewToolCallOnEntry(
   if (tc.id && entry.id && tc.id !== entry.id) return true;
   if (!tc.function?.name || !entry.name) return false;
   if (entry.malformedArgs) return true;
-  // Trailing metadata-only repeat of the same id+name with empty arguments is not a new tool call.
+  // Trailing metadata-only repeat of the same name (with matching or omitted id) and empty arguments
+  // is NOT a new tool call.
   if (
-    tc.id
-    && entry.id
-    && tc.id === entry.id
+    (!tc.id || !entry.id || tc.id === entry.id)
     && tc.function.name === entry.name
     && !tc.function.arguments
   ) {
     return false;
+  }
+  // A different `function.name` carrying a complete JSON arguments payload (e.g. parallel zero-arg
+  // tool calls sharing `index` and `id` on local runtimes) starts a distinct slot rather than concatenating names.
+  if (
+    tc.function.name !== entry.name
+    && typeof tc.function.arguments === 'string'
+    && isCompleteJsonObject(tc.function.arguments)
+  ) {
+    return true;
   }
   // Only split on a repeated/new `function.name` when the existing slot already holds a complete
   // JSON arguments object. When `entry.args` is empty or an incomplete JSON prefix, gateways that

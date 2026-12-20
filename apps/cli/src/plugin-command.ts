@@ -741,7 +741,7 @@ export async function handlePluginSubcommand(input: {
         return emitError('Usage: goodvibes plugin bundles uninstall <id>', 2, 'usage_error');
       }
       try {
-        const removed = uninstallBundle(ecosystemDir, id);
+        const removed = uninstallBundle(ecosystemDir, id, { trustStore });
         if (!removed) {
           return emitError(`Bundle "${sanitizeDisplayText(id)}" is not installed.`, 1, 'not_found');
         }
@@ -1389,6 +1389,8 @@ export async function handlePluginSubcommand(input: {
     let grantedBy: 'operator' | 'signed-manifest' = 'operator';
     let signatureFingerprint: string | undefined;
     let codeVerified: boolean | undefined;
+    let verifiedSnapshot: ReturnType<typeof validatePluginSignature>['snapshot'];
+    let verifiedAggregateDigest: string | undefined;
 
     if (tier === 'trusted') {
       let signatureVerified = false;
@@ -1406,7 +1408,7 @@ export async function handlePluginSubcommand(input: {
         try {
           const pubPem = readRegularFileBounded(resolve(cwd, pubKeyFlag), MAX_KEY_FILE_BYTES);
           const sigRes = validatePluginSignature(pluginDir, pubPem, { requireCodeDigests: true });
-          if (!sigRes.valid) {
+          if (!sigRes.valid || !sigRes.aggregateDigest) {
             return emitError(
               `Refused granting "trusted" to "${id}": signature check failed (${sigRes.reason ?? 'invalid signature'}).`,
               1,
@@ -1417,6 +1419,8 @@ export async function handlePluginSubcommand(input: {
           grantedBy = 'signed-manifest';
           signatureFingerprint = sigRes.signatureFingerprint;
           codeVerified = sigRes.codeVerified;
+          verifiedSnapshot = sigRes.snapshot;
+          verifiedAggregateDigest = sigRes.aggregateDigest;
         } catch (err) {
           return emitError(
             `Refused granting "trusted" to "${id}": ${err instanceof Error ? err.message : String(err)}`,
@@ -1438,6 +1442,8 @@ export async function handlePluginSubcommand(input: {
       const record = trustStore.setTrust(id, tier as PluginTrustTier, {
         pluginDir,
         ...(mainFile ? { mainFile } : {}),
+        ...(verifiedSnapshot ? { snapshot: verifiedSnapshot } : {}),
+        ...(verifiedAggregateDigest ? { expectedAggregateDigest: verifiedAggregateDigest } : {}),
         grantedBy,
         ...(signatureFingerprint ? { signatureFingerprint } : {}),
         ...(codeVerified !== undefined ? { codeVerified } : {}),

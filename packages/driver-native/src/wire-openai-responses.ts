@@ -12,6 +12,7 @@ import {
   deduplicateToolCallIds,
   fetchProviderOnce,
   finiteNumber,
+  nonNegativeFiniteNumber,
   MAX_ACCUMULATED_RESPONSE_CHARS,
   MAX_NON_SSE_RESPONSE_BYTES,
   MAX_STREAM_TOOL_CALLS,
@@ -193,14 +194,16 @@ export async function callOpenAiResponses(
         };
         if (itemId) {
           addMatch(itemId);
-          // Only adopt an earlier id-less entry sharing `callId`; NEVER collapse a distinct explicit `itemId`
-          if (callId && matchedKeys.length === 0) {
+          // Always adopt an earlier id-less entry sharing `callId` even if `itemId` already exists
+          // (e.g. `function_call_arguments.delta` arrived with `item_id` after id-less `output_item.added`),
+          // while NEVER collapsing a distinct explicit `itemId` (`!v.hasExplicitItemId`).
+          if (callId) {
             const directByCall = fnAccum.get(callId);
             if (directByCall && !directByCall.hasExplicitItemId && !excludeKeys?.has(callId)) {
               addMatch(callId);
             }
             for (const [k, v] of fnAccum.entries()) {
-              if (!v.hasExplicitItemId && v.id === callId) {
+              if (!v.hasExplicitItemId && v.id === callId && !excludeKeys?.has(k)) {
                 addMatch(k);
                 break;
               }
@@ -269,6 +272,7 @@ export async function callOpenAiResponses(
       const deltaSeenTextParts = new Set<string>();
       const doneSeenTextParts = new Set<string>();
       let sawUnkeyedTextDelta = false;
+      let sawUnkeyedTextDone = false;
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheReadTokens = 0;
@@ -336,14 +340,12 @@ export async function callOpenAiResponses(
           const rawEvRec = rawEv as Record<string, unknown>;
           const rawContentIdx = finiteNumber(rawEvRec['content_index']);
           const rawOutputIdx = finiteNumber(rawEvRec['output_index']);
-          const textPartKey = itemIdStr
-            ? `item:${itemIdStr}:${rawContentIdx ?? 0}`
-            : rawOutputIdx !== undefined
-              ? `out:${rawOutputIdx}:${rawContentIdx ?? 0}`
-              : undefined;
+          const textPartKeys: string[] = [];
+          if (itemIdStr) textPartKeys.push(`item:${itemIdStr}:${rawContentIdx ?? 0}`);
+          if (rawOutputIdx !== undefined) textPartKeys.push(`out:${rawOutputIdx}:${rawContentIdx ?? 0}`);
           if (ev.type === 'response.output_text.delta' && deltaStr) {
-            if (textPartKey !== undefined) {
-              deltaSeenTextParts.add(textPartKey);
+            if (textPartKeys.length > 0) {
+              for (const k of textPartKeys) deltaSeenTextParts.add(k);
             } else {
               sawUnkeyedTextDelta = true;
             }
@@ -351,11 +353,15 @@ export async function callOpenAiResponses(
             text += deltaStr;
             emitDelta(deltaStr);
           } else if (ev.type === 'response.output_text.done' && typeof ev.text === 'string' && ev.text) {
-            const alreadyStreamed = textPartKey !== undefined
-              ? sawUnkeyedTextDelta || deltaSeenTextParts.has(textPartKey) || doneSeenTextParts.has(textPartKey)
-              : sawUnkeyedTextDelta || deltaSeenTextParts.size > 0;
+            const alreadyStreamed = textPartKeys.length > 0
+              ? sawUnkeyedTextDelta || textPartKeys.some((k) => deltaSeenTextParts.has(k) || doneSeenTextParts.has(k))
+              : sawUnkeyedTextDelta || sawUnkeyedTextDone || deltaSeenTextParts.size > 0 || doneSeenTextParts.size > 0;
             if (!alreadyStreamed) {
-              if (textPartKey !== undefined) doneSeenTextParts.add(textPartKey);
+              if (textPartKeys.length > 0) {
+                for (const k of textPartKeys) doneSeenTextParts.add(k);
+              } else {
+                sawUnkeyedTextDone = true;
+              }
               chargeAccumulatedChars(ev.text.length);
               text += ev.text;
               emitDelta(ev.text);
@@ -417,6 +423,9 @@ export async function callOpenAiResponses(
           } else if (ev.type === 'response.completed' || ev.type === 'response.done' || ev.type === 'response.incomplete') {
             sawTerminalResponse = true;
             const respRec = asRecord(ev.response);
+            if (ev.type === 'response.incomplete' && !respRec) {
+              finishReason = 'length';
+            }
             if (respRec) {
               if (respRec['status'] === 'failed' || respRec['error']) {
                 const rawErr = respRec['error'] ?? ev.error;
@@ -491,10 +500,10 @@ export async function callOpenAiResponses(
               }
               const usageRec = asRecord(respRec['usage']);
               if (usageRec) {
-                const inTok = finiteNumber(usageRec['input_tokens']);
-                const outTok = finiteNumber(usageRec['output_tokens']);
+                const inTok = nonNegativeFiniteNumber(usageRec['input_tokens']);
+                const outTok = nonNegativeFiniteNumber(usageRec['output_tokens']);
                 const inDetailsRec = asRecord(usageRec['input_tokens_details']);
-                const cachedTok = finiteNumber(inDetailsRec?.['cached_tokens']);
+                const cachedTok = nonNegativeFiniteNumber(inDetailsRec?.['cached_tokens']);
                 if (inTok !== undefined) inputTokens = inTok;
                 if (outTok !== undefined) outputTokens = outTok;
                 if (cachedTok !== undefined) cacheReadTokens = cachedTok;
@@ -625,13 +634,15 @@ export async function callOpenAiResponses(
         }
         const usageRec = asRecord(json.usage);
         const inDetailsRec = asRecord(usageRec?.['input_tokens_details']);
-        inputTokens = finiteNumber(usageRec?.['input_tokens']) ?? 0;
-        outputTokens = finiteNumber(usageRec?.['output_tokens']) ?? 0;
-        cacheReadTokens = finiteNumber(inDetailsRec?.['cached_tokens']) ?? 0;
+        inputTokens = nonNegativeFiniteNumber(usageRec?.['input_tokens']) ?? 0;
+        outputTokens = nonNegativeFiniteNumber(usageRec?.['output_tokens']) ?? 0;
+        cacheReadTokens = nonNegativeFiniteNumber(inDetailsRec?.['cached_tokens']) ?? 0;
       }
 
       const freshInput = Math.max(0, inputTokens - cacheReadTokens);
-      const costUsd = providerCostOrFallback(model, { inputTokens: freshInput, outputTokens, cacheReadTokens });
+      const costUsd = endpoint.localOnly
+        ? undefined
+        : providerCostOrFallback(model, { inputTokens: freshInput, outputTokens, cacheReadTokens });
       return {
         text,
         toolCalls: deduplicateToolCallIds(toolCalls),

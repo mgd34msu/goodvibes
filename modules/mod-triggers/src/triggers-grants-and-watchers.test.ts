@@ -1614,15 +1614,22 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(beforeStatuses.every((r) => r.status === 'pending')).toBe(true);
 
       engine.dispose();
+      // dispose() immediately finalizes pending firings to 'grant_failed' so they never orphan
+      const disposedStatuses = db1.query<{ grant_id: string; status: string; detail: string | null }, []>(
+        'SELECT grant_id, status, detail FROM mod_trigger_firings ORDER BY rowid ASC',
+      ).all();
+      expect(disposedStatuses.every((r) => r.status === 'grant_failed')).toBe(true);
+      expect(disposedStatuses.every((r) => r.detail === 'TriggerEngine disposed while action grant was pending')).toBe(true);
+
       releaseGrant1();
       const outcomes = await evalPromise;
       expect(calls).toEqual(['g_r15_2']);
       expect(outcomes).toEqual([]);
-      // Open DB must NOT have been updated post-dispose (firing stays 'pending')
-      const afterStatuses = db1.query<{ grant_id: string; status: string }, []>(
-        'SELECT grant_id, status FROM mod_trigger_firings ORDER BY rowid ASC',
+      // Post-dispose grant completion MUST NOT overwrite 'grant_failed' with 'grant_executed'
+      const afterStatuses = db1.query<{ grant_id: string; status: string; detail: string | null }, []>(
+        'SELECT grant_id, status, detail FROM mod_trigger_firings ORDER BY rowid ASC',
       ).all();
-      expect(afterStatuses).toEqual(beforeStatuses);
+      expect(afterStatuses).toEqual(disposedStatuses);
 
       // Post-dispose evaluateAndExecute returns [] without running grants
       expect(await engine.evaluateAndExecute('r15.ev', 'boom')).toEqual([]);
@@ -1875,6 +1882,8 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     const dbOrphan = new Database(':memory:');
     try {
       const e1 = new TriggerEngine(dbOrphan);
+      e1.dispose();
+      // Insert simulated crash-orphaned 'pending' rows AFTER e1.dispose() (as on an ungraceful process crash)
       dbOrphan.query(`
         INSERT INTO mod_trigger_firings
         (id, trigger_id, event_type, observation_hash, observation_sample, grant_id, status, detail, fired_at)
@@ -1883,7 +1892,6 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
           ('fire_orphan_detail', 'trig_1', 'ev', 'h2', 'sample', 'g1', 'pending', 'existing detail', 1001),
           ('fire_done', 'trig_1', 'ev', 'h3', 'sample', 'g1', 'grant_executed', 'exit=0', 1002)
       `).run();
-      e1.dispose();
 
       const e2 = new TriggerEngine(dbOrphan);
       const firings = e2.listFirings('trig_1', 10);

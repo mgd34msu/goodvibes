@@ -48,6 +48,7 @@ export interface InboundMailSupervisorOptions {
 const MAX_EMAIL_EXPECTATIONS = 1_000;
 const MAX_EXPECTATION_TEXT_CHARS = 256;
 const UNRESOLVED_SUPERVISOR_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const DISALLOWED_SUPERVISOR_INTERNAL_REF_RE = /(?:^|[\s=,;:'"])(?:(?:secret|goodvibes):\/\/|(?:env|file):)/i;
 const CANONICAL_ADDR_SPEC_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\=?]+\.[^\s@<>(),;:"\\=?]+$/;
 
 /**
@@ -387,9 +388,10 @@ export class InboundMailSupervisor {
     return notice;
   }
 
-  /** Resolve a secret asynchronously (refreshing external `op://` / `secret://` refs across TTLs). */
+  /** Resolve a secret asynchronously (refreshing external `op://` refs across TTLs; rejects internal vault URIs). */
   async getSecret(key: string): Promise<string | undefined> {
     if (!this.options?.secretResolverAsync) return undefined;
+    if (DISALLOWED_SUPERVISOR_INTERNAL_REF_RE.test(key.trim())) return undefined;
     const resolved = await this.options.secretResolverAsync(key);
     const trimmed = resolved?.trim();
     if (!trimmed || /[\r\n\0]/.test(trimmed) || UNRESOLVED_SUPERVISOR_SECRET_REF_RE.test(trimmed)) return undefined;

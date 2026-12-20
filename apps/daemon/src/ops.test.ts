@@ -131,7 +131,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
             host: '127.0.0.1',
             port: 0,
             dataDir: bootDir,
-            token: 't',
+            token: 'ops-rollback-test-token',
             writeDiscoveryFile: false,
             rollbackTargets: [{ label: 'goodvibes-daemon', path: daemonBin }],
           });

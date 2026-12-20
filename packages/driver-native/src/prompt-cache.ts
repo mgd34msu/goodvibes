@@ -676,6 +676,7 @@ export class GeminiExplicitCacheManager {
   private readonly seenOnce = new Set<string>();
   private readonly entries = new Map<string, GeminiCacheEntry>();
   private readonly inflight = new Map<string, Promise<string | undefined>>();
+  private readonly claimedForDeletion = new WeakSet<GeminiCacheEntry>();
   private uncacheableKey?: string | undefined;
   private generation = 0;
   private readonly defaultDnsLookupFn?: DnsLookupFn | undefined;
@@ -869,7 +870,7 @@ export class GeminiExplicitCacheManager {
         // Synchronously collect and remove LRU victims + insert the new entry in one atomic turn
         // so concurrent resolveOrCreate() calls can never exceed GEMINI_CACHED_CONTENT_LIMIT.
         const evictedVictims = this.collectEvictionVictims();
-        this.entries.set(key, {
+        const entry: GeminiCacheEntry = {
           resourceName: json.name,
           scopeHash,
           baseUrl: safeBase,
@@ -878,7 +879,8 @@ export class GeminiExplicitCacheManager {
           ...(effectiveDnsLookupFn ? { dnsLookupFn: effectiveDnsLookupFn } : {}),
           expiresAt,
           lastUsedAt: now,
-        });
+        };
+        this.entries.set(key, entry);
         if (evictedVictims.length > 0) {
           await Promise.all(
             evictedVictims.map((v) =>
@@ -887,6 +889,12 @@ export class GeminiExplicitCacheManager {
           );
         }
         if (this.generation !== startGen) {
+          // If clear() (not dispose()/eviction) invalidated this generation while eviction DELETEs
+          // were in flight, delete the newly created server resource so it never leaks as an orphan.
+          if (!this.claimedForDeletion.has(entry)) {
+            this.claimedForDeletion.add(entry);
+            await this.deleteRemoteResource(safeBase, input.apiKey, json.name, input.fetchImpl, effectiveDnsLookupFn);
+          }
           return undefined;
         }
         return json.name;
@@ -954,6 +962,7 @@ export class GeminiExplicitCacheManager {
       if (!oldestKey) break;
       const victim = this.entries.get(oldestKey)!;
       this.entries.delete(oldestKey);
+      this.claimedForDeletion.add(victim);
       victims.push(victim);
     }
     return victims;
@@ -962,6 +971,9 @@ export class GeminiExplicitCacheManager {
   async dispose(_baseUrl?: string, _apiKey?: string, _fetchImpl?: CacheFetchLike): Promise<void> {
     this.generation += 1;
     const victims = [...this.entries.values()];
+    for (const v of victims) {
+      this.claimedForDeletion.add(v);
+    }
     this.entries.clear();
     this.seenOnce.clear();
     this.inflight.clear();

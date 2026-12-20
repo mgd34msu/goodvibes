@@ -216,6 +216,8 @@ export class OccasionStore {
       readonly exposure?: ExposureTracker | undefined;
       readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
       readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+      readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+      readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
       readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     },
@@ -292,21 +294,68 @@ export class OccasionStore {
     }
   }
 
+  hasSessionsTable(): boolean {
+    try {
+      const row = this.db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
+      ).get();
+      return row !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  hasSessionVerifier(): boolean {
+    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
+  }
+
+  isVerifiedSession(sessionId: string): boolean {
+    if (this.options?.isKnownSession) {
+      return Boolean(this.options.isKnownSession(sessionId));
+    }
+    if (this.hasSessionsTable()) {
+      try {
+        const row = this.db.query<{ status: string }, [string]>(
+          'SELECT status FROM sessions WHERE id = ?',
+        ).get(sessionId);
+        return row !== null && row.status !== 'closed';
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   private assertNotExposed(sessionId?: string): void {
     const normalized = normalizeSessionId(sessionId);
-    if (normalized && this.isExposedSession(normalized)) {
-      throw new Error(`Refused occasion write from externally exposed session "${normalized}" (prompt-injection protection).`);
+    if (sessionId !== undefined && normalized === undefined) {
+      throw new Error('sessionId cannot be empty or whitespace-only.');
     }
-    if (!normalized) {
-      if (this.options?.isNonOwnerSession?.('')) {
-        throw new Error('Refused occasion write without sessionId: non-owner / fail-closed session policy active.');
+    const callerSessionId = normalizeSessionId(this.options?.resolveCallerSessionId?.());
+    if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
+      throw new Error(`Refused occasion write: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
+    }
+    const effectiveSessionId = normalized ?? callerSessionId;
+    if (effectiveSessionId) {
+      if (this.isExposedSession(effectiveSessionId)) {
+        throw new Error(`Refused occasion write from externally exposed session "${effectiveSessionId}" (prompt-injection protection).`);
       }
-      if (this.options?.isSessionExposed?.('')) {
-        throw new Error('Refused occasion write without sessionId: exposed session policy active.');
+      if (this.options?.exposure?.hasAnyExposed() && !this.isVerifiedSession(effectiveSessionId)) {
+        throw new Error(`Refused occasion write: unverified sessionId "${effectiveSessionId}" cannot bypass active untrusted exposure.`);
       }
-      if (this.options?.exposure?.hasAnyExposed()) {
-        throw new Error('Refused occasion write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
+      if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
+        throw new Error(`Refused occasion write: unknown or closed sessionId "${effectiveSessionId}".`);
       }
+      return;
+    }
+    if (this.options?.isNonOwnerSession?.('')) {
+      throw new Error('Refused occasion write without sessionId: non-owner / fail-closed session policy active.');
+    }
+    if (this.options?.isSessionExposed?.('')) {
+      throw new Error('Refused occasion write without sessionId: exposed session policy active.');
+    }
+    if (this.options?.exposure?.hasAnyExposed()) {
+      throw new Error('Refused occasion write without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
     }
   }
 
@@ -888,6 +937,8 @@ export function createOccasionsModule(
     readonly exposure?: ExposureTracker | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+    readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+    readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly tickerIntervalMs?: number | undefined;
@@ -934,12 +985,26 @@ export function createOccasionsModule(
       }
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
         const normalized = normalizeSessionId(sessionId);
-        if (options?.isNonOwnerSession?.(normalized ?? '')) {
+        if (sessionId !== undefined && normalized === undefined) {
+          throw new Error('sessionId cannot be empty or whitespace-only.');
+        }
+        const callerSessionId = normalizeSessionId(options?.resolveCallerSessionId?.());
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${normalized ?? '(unattributed)'}" cannot access private owner occasions.`,
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
           );
         }
-        return normalized;
+        const effectiveSessionId = normalized ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId ?? '(unattributed)'}" cannot access private owner occasions.`,
+          );
+        }
+        const active = assertActive();
+        if (effectiveSessionId && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
       ctx.registerRpc({
         method: 'occasions.save',

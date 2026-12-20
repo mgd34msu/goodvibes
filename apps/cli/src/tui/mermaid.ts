@@ -317,6 +317,22 @@ function renderFlowchart(
 
   const rows: MermaidRenderedRow[] = [];
   const renderedEdges = new Set<FlowchartEdge>();
+  const outgoingByFrom = new Map<string, FlowchartEdge[]>();
+  const incomingByTo = new Map<string, FlowchartEdge[]>();
+  for (const e of edges) {
+    let outList = outgoingByFrom.get(e.from);
+    if (!outList) {
+      outList = [];
+      outgoingByFrom.set(e.from, outList);
+    }
+    outList.push(e);
+    let inList = incomingByTo.get(e.to);
+    if (!inList) {
+      inList = [];
+      incomingByTo.set(e.to, inList);
+    }
+    inList.push(e);
+  }
   const pushEdgeRow = (e: FlowchartEdge): void => {
     const fromNode = nodes.get(e.from);
     const toNode = nodes.get(e.to);
@@ -339,9 +355,9 @@ function renderFlowchart(
       spans.push({ text: formatNodeInline(node), ...(node.link ? { linkUrl: node.link } : {}) });
       if (i + 1 < seq.length) {
         const nextId = seq[i + 1]!;
-        const forwardEdge = edges.find((e) => !renderedEdges.has(e) && e.from === id && e.to === nextId);
+        const forwardEdge = (outgoingByFrom.get(id) ?? []).find((e) => !renderedEdges.has(e) && e.to === nextId);
         const reverseEdge = !forwardEdge
-          ? edges.find((e) => !renderedEdges.has(e) && e.from === nextId && e.to === id)
+          ? (outgoingByFrom.get(nextId) ?? []).find((e) => !renderedEdges.has(e) && e.to === id)
           : undefined;
         const edge = forwardEdge ?? reverseEdge;
         if (edge) {
@@ -375,7 +391,7 @@ function renderFlowchart(
       }
       if (dir === 'BT') {
         const nextId = seq[i + 1];
-        const incoming = edges.filter((e) => e.to === id && !renderedEdges.has(e));
+        const incoming = (incomingByTo.get(id) ?? []).filter((e) => !renderedEdges.has(e));
         if (incoming.length > 0 && nextId !== undefined) {
           const directIdx = incoming.findIndex((e) => e.from === nextId);
           const primary = directIdx >= 0 ? incoming[directIdx]! : incoming[0]!;
@@ -395,7 +411,7 @@ function renderFlowchart(
           }
         }
       } else {
-        const outgoing = edges.filter((e) => e.from === id && !renderedEdges.has(e));
+        const outgoing = (outgoingByFrom.get(id) ?? []).filter((e) => !renderedEdges.has(e));
         if (outgoing.length > 0 && i + 1 < seq.length) {
           const nextId = seq[i + 1]!;
           const directIdx = outgoing.findIndex((e) => e.to === nextId);
@@ -433,6 +449,9 @@ export function placeDisplayText(base: string[], startCol: number, text: string)
   for (const cluster of segmentGraphemes(text)) {
     const w = graphemeDisplayWidth(cluster);
     if (w === 0) {
+      if (/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(cluster)) {
+        continue;
+      }
       // Attach combining mark / VS16 / ZWJ to preceding placed glyph (bounded length & O(1))
       const attachCol = col - 1;
       if (attachCol >= 0 && attachCol < base.length) {
@@ -478,11 +497,15 @@ export function placeDisplayText(base: string[], startCol: number, text: string)
 
 function renderSequenceDiagram(rawLines: readonly string[], width: number): MermaidRenderedRow[] | null {
   const participants: string[] = [];
+  const participantIndex = new Map<string, number>();
   const labels = new Map<string, string>();
   const messages: Array<{ readonly from: string; readonly to: string; readonly text: string; readonly dashed: boolean }> = [];
 
   const ensureP = (id: string, display?: string): void => {
-    if (!participants.includes(id)) participants.push(id);
+    if (!participantIndex.has(id)) {
+      participantIndex.set(id, participants.length);
+      participants.push(id);
+    }
     if (display) labels.set(id, display);
     else if (!labels.has(id)) labels.set(id, id);
   };
@@ -536,8 +559,8 @@ function renderSequenceDiagram(rawLines: readonly string[], width: number): Merm
   rows.push({ text: makeLifeline().join('').trimEnd() });
 
   for (const m of messages) {
-    const fi = participants.indexOf(m.from);
-    const ti = participants.indexOf(m.to);
+    const fi = participantIndex.get(m.from) ?? 0;
+    const ti = participantIndex.get(m.to) ?? 0;
     const leftIdx = Math.min(fi, ti);
     const rightIdx = Math.max(fi, ti);
     const lx = colCenter(leftIdx);
@@ -569,18 +592,12 @@ function renderSequenceDiagram(rawLines: readonly string[], width: number): Merm
 }
 
 function renderStateDiagram(rawLines: readonly string[], width: number): MermaidRenderedRow[] | null {
-  const states: string[] = [];
   const transitions: Array<{ readonly from: string; readonly to: string; readonly label?: string | undefined }> = [];
-  const ensureS = (s: string): void => {
-    if (!states.includes(s)) states.push(s);
-  };
   for (const raw of rawLines.slice(1)) {
     const line = stripAnsi(raw).trim();
     if (!line || line.startsWith('%%') || line.startsWith('note ')) continue;
     const m = /^(\[\*\]|[A-Za-z0-9_-]+)\s*-->\s*(\[\*\]|[A-Za-z0-9_-]+)(?:\s*:\s*(.+))?$/.exec(line);
     if (m) {
-      ensureS(m[1]!);
-      ensureS(m[2]!);
       transitions.push({ from: m[1]!, to: m[2]!, label: m[3]?.trim() });
     }
   }

@@ -7,14 +7,17 @@ import {
   autonomyLevelToPermissionMode,
   AutonomyLevelSchema,
   getAutonomyLevelSpec,
+  getEventDomain,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
   type AutonomyLevel,
   type EventDomain,
+  type EventEnvelope,
   type GoodVibesModule,
   type PermissionMode,
   type RiskClass,
   type RpcMethodRegistration,
+  type SessionEvent,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import {
@@ -461,7 +464,8 @@ export const PEER_ALLOWED_WRITE_METHODS = new Set([
   'session.receiveHandoff',
 ]);
 
-export const PEER_DENIED_EVENT_DOMAINS = new Set<EventDomain>(['pty', 'preview', 'settings']);
+export const PEER_DENIED_EVENT_DOMAINS = new Set<EventDomain>(['pty', 'preview', 'settings', 'approval']);
+export const RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS = new Set<EventDomain>(['pty', 'preview', 'settings', 'approval']);
 
 export function isPeerPrincipal(principal: AuthPrincipal | undefined): boolean {
   return principal?.kind === 'device' && principal.peerCeiling !== undefined;
@@ -898,10 +902,14 @@ export function sanitizeSnapshotForPrincipal(
     };
   } else if (isRestricted) {
     // Non-admin paired devices lack `admin` scope required for `approval.resolve`
-    // and must not receive pending owner approval commands/details.
+    // and must not receive pending owner approval commands/details, host previews, or observed OS/service nodes.
     out = {
       ...out,
+      previews: [],
       approvals: [],
+      fleet: out.fleet.filter(
+        (f) => !f.isBackgroundService && !f.id.startsWith('obs_') && !f.id.startsWith('svc_'),
+      ),
     };
   }
 
@@ -928,6 +936,125 @@ export function sanitizeSnapshotForPrincipal(
     return redactValue(out, 'export', effectiveCtx) as ReturnType<EventSink['getShellSnapshot']>;
   }
   return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as ReturnType<EventSink['getShellSnapshot']>;
+}
+
+function stripOptionalRecordKeys<T extends object>(value: T, keys: readonly string[]): T {
+  const rec = value as Record<string, unknown>;
+  let found = false;
+  for (const key of keys) {
+    if (key in rec) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) return value;
+  const clone: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (!keys.includes(k)) {
+      clone[k] = v;
+    }
+  }
+  return clone as T;
+}
+
+/**
+ * Filter and sanitize a single `EventEnvelope` for live/replayed delivery over `/ws` or `/api/events`.
+ * Returns `null` when the event must be dropped for `principal`.
+ */
+export function sanitizeEventEnvelopeForPrincipal(
+  envelope: EventEnvelope,
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): EventEnvelope | null {
+  const domain = getEventDomain(envelope.event);
+  const isPeer = isPeerPrincipal(principal);
+  const isRestricted = isRestrictedDevicePrincipal(principal);
+
+  if (isPeer && PEER_DENIED_EVENT_DOMAINS.has(domain)) {
+    return null;
+  }
+  if (isRestricted && RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(domain)) {
+    return null;
+  }
+  if (principal?.sessionId && envelope.sessionId !== principal.sessionId) {
+    return null;
+  }
+
+  if (!isPeer && !isRestricted) {
+    return envelope;
+  }
+
+  let sanitizedEvent: SessionEvent = envelope.event;
+  switch (sanitizedEvent.type) {
+    case 'approval.requested':
+    case 'approval.resolved':
+    case 'pty.output':
+    case 'pty.exited':
+    case 'preview.updated':
+    case 'settings.updated':
+      return null;
+    case 'fleet.upserted': {
+      const node = sanitizedEvent.node;
+      if (
+        node.isBackgroundService
+        || node.id.startsWith('obs_')
+        || node.id.startsWith('svc_')
+        || (isPeer && !node.sessionId)
+      ) {
+        return null;
+      }
+      const cleanedNode = stripOptionalRecordKeys(node, ['needsAttention', 'observedPid', 'binaryPath', 'worktreePath']);
+      if (cleanedNode !== node) {
+        sanitizedEvent = { ...sanitizedEvent, node: cleanedNode };
+      }
+      break;
+    }
+    case 'fleet.removed': {
+      if (sanitizedEvent.nodeId.startsWith('obs_') || sanitizedEvent.nodeId.startsWith('svc_')) {
+        return null;
+      }
+      break;
+    }
+    case 'project.upserted': {
+      if (isPeer) {
+        sanitizedEvent = {
+          ...sanitizedEvent,
+          project: {
+            ...sanitizedEvent.project,
+            path: `[workspace]/${basename(sanitizedEvent.project.path) || sanitizedEvent.project.name}`,
+          },
+        };
+      }
+      break;
+    }
+    case 'session.created':
+    case 'session.updated': {
+      if (isPeer) {
+        const { worktreePath: _wt, ...rest } = sanitizedEvent.session;
+        sanitizedEvent = {
+          ...sanitizedEvent,
+          session: stripOptionalRecordKeys(rest, ['binaryPath']),
+        };
+      } else {
+        const cleanedSession = stripOptionalRecordKeys(sanitizedEvent.session, ['binaryPath']);
+        if (cleanedSession !== sanitizedEvent.session) {
+          sanitizedEvent = { ...sanitizedEvent, session: cleanedSession };
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  const sanitizedEnvelope: EventEnvelope = sanitizedEvent === envelope.event
+    ? envelope
+    : { ...envelope, event: sanitizedEvent };
+  const effectiveCtx =
+    redactionContext
+    ?? (principal ? principalRedactionProviders.get(principal)?.() : undefined)
+    ?? buildDefaultExportRedactionContext();
+  return redactValue(sanitizedEnvelope, 'export', effectiveCtx) as EventEnvelope;
 }
 
 /**
@@ -1534,6 +1661,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       closed += relayReachabilityController.closeConnectionsPresenting(
         (presentedCode) => !presentedCode || !svc || !svc.relayCodes.isCodeActive(presentedCode),
         reason,
+        { includeUnpresented: !svc },
       );
     }
     for (const entry of [...activeRelayCodeWsEntries]) {
@@ -2248,6 +2376,32 @@ const WORKSPACE_ROOT_PARAM_KEYS = ['cwd', 'workspaceRoot', 'repoRoot', 'worktree
 const SUBPATH_STRING_PARAM_KEYS = ['filePath', 'targetPath', 'outputPath', 'sourcePath', 'inputPath'] as const;
 const SUBPATH_ARRAY_PARAM_KEYS = ['paths', 'touchedPaths'] as const;
 
+/**
+ * RPC parameters whose names overlap with filesystem containment keys (`projectPath`, `path`)
+ * but represent non-filesystem values (remote GitLab namespace slugs, HTTP/RPC paths, or replicated config keys).
+ */
+const NON_FILESYSTEM_PARAM_EXCLUSIONS: ReadonlyArray<{
+  readonly match: (method: string) => boolean;
+  readonly keys: ReadonlySet<string>;
+}> = [
+  {
+    match: (method) => method.startsWith('gitlab.'),
+    keys: new Set(['projectPath']),
+  },
+  {
+    match: (method) =>
+      method === 'tailscale.serveEnable'
+      || method === 'stepup.challenge.mint'
+      || method === 'cluster.config.set'
+      || method === 'cluster.config.get',
+    keys: new Set(['path']),
+  },
+];
+
+function isNonFilesystemParam(method: string, key: string): boolean {
+  return NON_FILESYSTEM_PARAM_EXCLUSIONS.some((rule) => rule.keys.has(key) && rule.match(method));
+}
+
 export interface WorkspaceContainmentTools {
   assertContainedInRegisteredProject(rawPath: string, label?: string): string;
   assertNonAdminSubpathContained(
@@ -2350,6 +2504,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                 let changed = false;
                 let baseWorkspaceRoot: string | undefined;
                 for (const key of WORKSPACE_ROOT_PARAM_KEYS) {
+                  if (isNonFilesystemParam(reg.method, key)) continue;
                   const val = rec[key];
                   if (typeof val === 'string') {
                     const contained = assertContainedInRegisteredProject(val, `${reg.method} ${key}`);
@@ -2400,7 +2555,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                   }
                   if (
                     typeof rec['path'] === 'string'
-                    && (baseWorkspaceRoot !== undefined || (reg.method !== 'tailscale.serveEnable' && reg.method !== 'stepup.challenge.mint'))
+                    && (baseWorkspaceRoot !== undefined || !isNonFilesystemParam(reg.method, 'path'))
                   ) {
                     const canonicalPath = assertNonAdminSubpathContained(reg.method, 'path', rec['path'], baseWorkspaceRoot);
                     if (canonicalPath !== rec['path']) {

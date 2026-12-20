@@ -1,4 +1,11 @@
-import { redactLocalText, scanAnsiEscapeAt, stripAnsiSequences, stripAnsiWithMap } from './index.ts';
+import {
+  isPayloadBearingAnsiIntroducer,
+  redactLocalText,
+  redactPayloadBearingAnsiEscapes,
+  scanAnsiEscapeAt,
+  stripAnsiSequences,
+  stripAnsiWithMap,
+} from './index.ts';
 
 const DEFAULT_MAX_HOLDBACK_CHARS = 4096;
 const LOOKBEHIND_CHARS = 256;
@@ -150,25 +157,19 @@ class ExactSecretAutomaton {
       const node = this.nodes[v]!;
       if (node.maxDescendantLen > 0) {
         const prefixStart = text.length - node.depth;
-        // Check whether any complete match already covers `prefixStart`
-        let coveredByLongerOrEqual = false;
+        // Always hold back when a strict prefix of a registered secret is active at the tail,
+        // even if a complete match of equal or greater length covers `prefixStart`: a complete
+        // match ending at `<= text.length` never covers the unreceived suffix of the overlapping secret.
         let earliestCoveringStart = prefixStart;
         for (let i = matches.length - 1; i >= 0; i -= 1) {
           const m = matches[i]!;
           if (m.end <= prefixStart) break;
           if (m.start <= prefixStart && prefixStart < m.end) {
-            const matchLen = m.end - m.start;
-            if (node.maxDescendantLen > matchLen) {
-              if (m.start < earliestCoveringStart) earliestCoveringStart = m.start;
-            } else {
-              coveredByLongerOrEqual = true;
-            }
+            if (m.start < earliestCoveringStart) earliestCoveringStart = m.start;
           }
         }
-        if (!coveredByLongerOrEqual) {
-          if (earliestCoveringStart < holdStart) {
-            holdStart = earliestCoveringStart;
-          }
+        if (earliestCoveringStart < holdStart) {
+          holdStart = earliestCoveringStart;
         }
       }
       v = node.fail;
@@ -231,8 +232,6 @@ const ACTIVE_TELEGRAM_TOKEN_RE = /(?<![A-Za-z0-9])\d{8,10}(:(?:A(?:A[A-Za-z0-9_-
 const LOOKBEHIND_TELEGRAM_ID_RE = /(?:^|[^A-Za-z0-9])\d{8,10}$/;
 const LEADING_TELEGRAM_SECRET_RE = /^:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])/;
 
-const ACTIVE_CARD_TAIL_RE = /(?<!\d)\d(?:[\s-]{0,3}\d){0,18}[\s-]{0,3}$/;
-
 const ACTIVE_URL_PASSWORD_RE =
   /\b(?:https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|postgres|postgresql|mysql|redis|rediss|mongodb(?:\+srv)?|amqps?|socks5h?|ldaps?|ssh|nats):\/\/[^:@/\s]{0,128}:([^@/\s]+)$/i;
 
@@ -255,39 +254,140 @@ const ACTIVE_BASIC_SPACE_TAIL_RE = /\bBasic(\s+)$/i;
 const ACTIVE_AUTH_COOKIE_LINE_RE =
   /\b((?:(?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:[ \t]*)([^\r\n \t][^\r\n]*)$/i;
 const ACTIVE_AUTH_COOKIE_SPACE_TAIL_RE =
-  /\b((?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:([ \t]+)$/i;
+  /\b((?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:([ \t]*)$/i;
 
 const ASSIGN_KEY_SRC =
-  '(?:["\'])?(?:[A-Za-z0-9_-]{0,48}[_-])?(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\\b(?:["\'])?';
+  '(?:\\\\?["\'])?(?:[A-Za-z0-9_-]{0,48}[_-])?(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\\b(?:\\\\?["\'])?';
 const ASSIGN_PREFIX_DELIM_SRC = `${ASSIGN_KEY_SRC}\\s*[:=]`;
 const ASSIGN_PREFIX_SRC = `${ASSIGN_PREFIX_DELIM_SRC}\\s*`;
 
 const ACTIVE_ASSIGN_DQUOTE_RE = new RegExp(`${ASSIGN_PREFIX_SRC}("(?:\\\\[\\s\\S]|[^"\\\\])*\\\\?)$`, 'i');
 const ACTIVE_ASSIGN_SQUOTE_RE = new RegExp(`${ASSIGN_PREFIX_SRC}('(?:\\\\[\\s\\S]|[^'\\\\])*\\\\?)$`, 'i');
 const ACTIVE_ASSIGN_UNQUOTED_RE = new RegExp(`${ASSIGN_PREFIX_SRC}([^\\s,;}\\]"']+)$`, 'i');
-const ACTIVE_ASSIGN_SPACE_TAIL_RE = new RegExp(`${ASSIGN_PREFIX_DELIM_SRC}(\\s+)$`, 'i');
+const ACTIVE_ASSIGN_SPACE_TAIL_RE = new RegExp(`${ASSIGN_PREFIX_DELIM_SRC}(\\s*)$`, 'i');
 const ACTIVE_ASSIGN_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`(${ASSIGN_KEY_SRC})(\\s{64,})$`, 'i');
 const QUOTED_ASSIGN_OPEN_RE = new RegExp(`${ASSIGN_PREFIX_SRC}(["'])`, 'gi');
+const ESCAPED_QUOTED_ASSIGN_OPEN_RE = new RegExp(`${ASSIGN_PREFIX_SRC}(\\\\["'])`, 'gi');
 
 const CVV_DELIM_KEY_SRC =
-  '(?:["\'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\\s_-]?code|card[\\s_-]?code)\\b(?:["\'])?';
+  '(?:\\\\?["\'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\\s_-]?code|card[\\s_-]?code)\\b(?:\\\\?["\'])?';
 const CVV_CAMEL_KEY_SRC =
-  '(?:["\'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\\b(?:["\'])?';
+  '(?:\\\\?["\'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\\b(?:\\\\?["\'])?';
 const CVV_DELIM_PREFIX_DELIM_SRC = `${CVV_DELIM_KEY_SRC}\\s*[:=]`;
 const CVV_CAMEL_PREFIX_DELIM_SRC = `${CVV_CAMEL_KEY_SRC}\\s*[:=]`;
 
-const ACTIVE_CVV_DELIM_RE = new RegExp(`${CVV_DELIM_PREFIX_DELIM_SRC}\\s*("\\d{0,4}|'\\d{0,4}|\\d{1,4})$`, 'i');
-const ACTIVE_CVV_CAMEL_RE = new RegExp(`${CVV_CAMEL_PREFIX_DELIM_SRC}\\s*("\\d{0,4}|'\\d{0,4}|\\d{1,4})$`);
-const ACTIVE_CVV_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_DELIM_PREFIX_DELIM_SRC}(\\s+)$`, 'i');
-const ACTIVE_CVV_CAMEL_SPACE_TAIL_RE = new RegExp(`${CVV_CAMEL_PREFIX_DELIM_SRC}(\\s+)$`);
+const ACTIVE_CVV_DELIM_RE = new RegExp(`${CVV_DELIM_PREFIX_DELIM_SRC}\\s*(\\\\"\\d{0,4}\\\\?|\\\\'\\d{0,4}\\\\?|\\\\|"\\d{0,4}|'\\d{0,4}|\\d{1,4})$`, 'i');
+const ACTIVE_CVV_CAMEL_RE = new RegExp(`${CVV_CAMEL_PREFIX_DELIM_SRC}\\s*(\\\\"\\d{0,4}\\\\?|\\\\'\\d{0,4}\\\\?|\\\\|"\\d{0,4}|'\\d{0,4}|\\d{1,4})$`);
+const ACTIVE_CVV_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_DELIM_PREFIX_DELIM_SRC}(\\s*)$`, 'i');
+const ACTIVE_CVV_CAMEL_SPACE_TAIL_RE = new RegExp(`${CVV_CAMEL_PREFIX_DELIM_SRC}(\\s*)$`);
 const ACTIVE_CVV_DELIM_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_DELIM_KEY_SRC}(\\s{64,})$`, 'i');
 const ACTIVE_CVV_CAMEL_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_CAMEL_KEY_SRC}(\\s{64,})$`);
 
+function isAsciiDigitCode(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isCardSeparatorChar(ch: string): boolean {
+  return ch === '-' || /\s/.test(ch);
+}
+
+/**
+ * Scan backwards from the end of `context` across any trailing digit-and-separator run
+ * (`[\s-]{1,3}` between digit segments, matching `PAYMENT_CARD_RUN_RE`), and return the
+ * earliest segment start index whose suffix has 1..19 digits satisfying `couldBePaymentCardPrefix`.
+ */
+function findPaymentCardTailHoldStart(context: string): number | null {
+  let pos = context.length;
+  let trailingSeps = 0;
+  while (pos > 0 && isCardSeparatorChar(context[pos - 1]!)) {
+    trailingSeps += 1;
+    if (trailingSeps > 3) return null;
+    pos -= 1;
+  }
+  if (pos === 0 || !isAsciiDigitCode(context.charCodeAt(pos - 1))) return null;
+
+  let suffixDigits = '';
+  let earliestStart: number | null = null;
+  while (pos > 0) {
+    const segEnd = pos;
+    while (pos > 0 && isAsciiDigitCode(context.charCodeAt(pos - 1))) {
+      pos -= 1;
+    }
+    const segLen = segEnd - pos;
+    if (segLen === 0) break;
+    if (suffixDigits.length + segLen > 19) break;
+    suffixDigits = context.slice(pos, segEnd) + suffixDigits;
+    if (couldBePaymentCardPrefix(suffixDigits)) {
+      earliestStart = pos;
+    }
+    const sepEnd = pos;
+    let sepCount = 0;
+    while (pos > 0 && isCardSeparatorChar(context[pos - 1]!)) {
+      sepCount += 1;
+      pos -= 1;
+      if (sepCount > 3) break;
+    }
+    if (sepCount === 0 || sepCount > 3 || pos === 0 || pos >= sepEnd || !isAsciiDigitCode(context.charCodeAt(pos - 1))) {
+      break;
+    }
+  }
+  return earliestStart;
+}
+
+/**
+ * Linear O(N) detector for an unclosed backslash-escaped quoted credential assignment
+ * (`\"password\":\"...` or `\'password\':\'...`) extending to the end of `context`.
+ */
+function findActiveEscapedQuotedAssign(
+  context: string,
+): {
+  readonly matchStart: number;
+  readonly valStart: number;
+  readonly quote: '"' | "'";
+  readonly trailingBackslashes: number;
+} | null {
+  ESCAPED_QUOTED_ASSIGN_OPEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ESCAPED_QUOTED_ASSIGN_OPEN_RE.exec(context)) !== null) {
+    const matchStart = match.index;
+    const valStart = matchStart + match[0].length - 2;
+    const escQuote = match[1]![1] as '"' | "'";
+    let i = valStart + 2;
+    let backslashes = 0;
+    let closed = false;
+    while (i < context.length) {
+      const ch = context[i]!;
+      if (ch === '\\') {
+        backslashes += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === escQuote) {
+        const k = backslashes;
+        backslashes = 0;
+        if ((k & 1) === 0 || (k & 3) === 1) {
+          closed = true;
+          ESCAPED_QUOTED_ASSIGN_OPEN_RE.lastIndex = i + 1;
+          break;
+        }
+        i += 1;
+        continue;
+      }
+      backslashes = 0;
+      i += 1;
+    }
+    if (!closed) {
+      return { matchStart, valStart, quote: escQuote, trailingBackslashes: backslashes };
+    }
+  }
+  return null;
+}
+
 /**
  * Returns true iff `targetIdxInCtx` lies strictly inside a (closed or unclosed)
- * quoted credential assignment in `context`, so embedded `Cookie:`/`Authorization:`
- * lines or PEM headers inside a multiline quoted secret do not prematurely terminate
- * or fragment the surrounding quoted credential redaction.
+ * quoted or backslash-escaped quoted credential assignment in `context`, so embedded
+ * `Cookie:`/`Authorization:` lines or PEM headers inside a multiline quoted secret
+ * do not prematurely terminate or fragment the surrounding quoted credential redaction.
  */
 function isInsideQuotedCredentialAssignment(context: string, targetIdxInCtx: number): boolean {
   if (targetIdxInCtx <= 0) return false;
@@ -311,6 +411,38 @@ function isInsideQuotedCredentialAssignment(context: string, targetIdxInCtx: num
         QUOTED_ASSIGN_OPEN_RE.lastIndex = i + 1;
         break;
       }
+      i += 1;
+    }
+    if (!closed) return true;
+  }
+  ESCAPED_QUOTED_ASSIGN_OPEN_RE.lastIndex = 0;
+  while ((match = ESCAPED_QUOTED_ASSIGN_OPEN_RE.exec(context)) !== null) {
+    const openQuoteIdx = match.index + match[0].length - 2;
+    if (openQuoteIdx >= targetIdxInCtx) break;
+    const escQuote = match[1]![1] as '"' | "'";
+    let i = openQuoteIdx + 2;
+    let backslashes = 0;
+    let closed = false;
+    while (i < context.length) {
+      const ch = context[i]!;
+      if (ch === '\\') {
+        backslashes += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === escQuote) {
+        const k = backslashes;
+        backslashes = 0;
+        if ((k & 1) === 0 || (k & 3) === 1) {
+          closed = true;
+          if (i >= targetIdxInCtx) return true;
+          ESCAPED_QUOTED_ASSIGN_OPEN_RE.lastIndex = i + 1;
+          break;
+        }
+        i += 1;
+        continue;
+      }
+      backslashes = 0;
       i += 1;
     }
     if (!closed) return true;
@@ -421,6 +553,7 @@ type SwallowMode =
   | { readonly kind: 'line' }
   | { readonly kind: 'char_class'; readonly test: (ch: string) => boolean }
   | { readonly kind: 'quoted'; readonly quote: '"' | "'"; escaped: boolean }
+  | { readonly kind: 'escaped_quoted'; readonly quote: '"' | "'"; backslashes: number }
   | { readonly kind: 'unquoted_assign' }
   | { readonly kind: 'await_ws_value'; readonly syntheticPrefix: string; readonly horizontalOnly: boolean };
 
@@ -499,7 +632,7 @@ export class StreamingSecretScrubber {
         continue;
       }
       if (this.swallowMode !== null) {
-        const res = this.consumeSwallowChunk(remaining);
+        const res = this.consumeSwallowChunk(remaining, secrets);
         out += res.emitted;
         remaining = res.after;
       }
@@ -761,14 +894,22 @@ export class StreamingSecretScrubber {
     return { after: '' };
   }
 
-  private consumeSwallowChunk(chunk: string): { readonly emitted: string; readonly after: string } {
+  private consumeSwallowChunk(
+    chunk: string,
+    secrets: readonly string[],
+  ): { readonly emitted: string; readonly after: string } {
     const mode = this.swallowMode;
     if (!mode || chunk.length === 0) return { emitted: '', after: chunk };
 
     if (mode.kind === 'line') {
       for (let i = 0; i < chunk.length; i += 1) {
         const ch = chunk[i]!;
-        if (ch === '\r' || ch === '\n') {
+        if (
+          ch === '\r'
+          || ch === '\n'
+          || ch === '\x07'
+          || (ch === '\x1b' && i + 1 < chunk.length && chunk.charCodeAt(i + 1) === 0x5c)
+        ) {
           this.swallowMode = null;
           this.swallowAnsiCarry = '';
           return { emitted: '', after: chunk.slice(i) };
@@ -784,6 +925,11 @@ export class StreamingSecretScrubber {
       let i = 0;
       while (i < input.length) {
         if (input.charCodeAt(i) === 0x1b) {
+          if (i + 1 < input.length && input.charCodeAt(i + 1) === 0x5c) {
+            // ST (`ESC \`) terminates a payload-bearing escape sequence; never swallow past it.
+            this.swallowMode = null;
+            return { emitted: '', after: input.slice(i) };
+          }
           const scan = scanAnsiEscapeAt(input, i);
           if (scan.kind === 'complete') {
             i = scan.end;
@@ -807,6 +953,10 @@ export class StreamingSecretScrubber {
       let i = 0;
       while (i < input.length) {
         if (input.charCodeAt(i) === 0x1b) {
+          if (i + 1 < input.length && input.charCodeAt(i + 1) === 0x5c) {
+            this.swallowMode = null;
+            return { emitted: '', after: input.slice(i) };
+          }
           const scan = scanAnsiEscapeAt(input, i);
           if (scan.kind === 'complete') {
             i = scan.end;
@@ -818,7 +968,7 @@ export class StreamingSecretScrubber {
           }
         }
         const ch = input[i]!;
-        if (/\s/.test(ch) || ch === ',' || ch === ';' || ch === '}' || ch === ']') {
+        if (/\s/.test(ch) || ch === ',' || ch === ';' || ch === '}' || ch === ']' || ch === '\x07') {
           this.swallowMode = null;
           return { emitted: '', after: input.slice(i) };
         }
@@ -828,6 +978,12 @@ export class StreamingSecretScrubber {
     }
 
     if (mode.kind === 'await_ws_value') {
+      const scrubEmittedWs = (rawWs: string): string => {
+        if (!rawWs.includes('\x1b')) return rawWs;
+        const scrubbed = redactPayloadBearingAnsiEscapes(rawWs, (payload) => redactLocalText(payload, secrets));
+        if (scrubbed !== rawWs) this.redactedAny = true;
+        return scrubbed;
+      };
       let i = 0;
       while (i < input.length) {
         if (input.charCodeAt(i) === 0x1b) {
@@ -837,7 +993,7 @@ export class StreamingSecretScrubber {
             continue;
           }
           if (scan.kind === 'incomplete') {
-            const emittedWs = input.slice(0, i);
+            const emittedWs = scrubEmittedWs(input.slice(0, i));
             this.swallowAnsiCarry = input.slice(i);
             return { emitted: emittedWs, after: '' };
           }
@@ -845,7 +1001,7 @@ export class StreamingSecretScrubber {
         const ch = input[i]!;
         const isWs = mode.horizontalOnly ? (ch === ' ' || ch === '\t') : /\s/.test(ch);
         if (!isWs) {
-          const emittedWs = input.slice(0, i);
+          const emittedWs = scrubEmittedWs(input.slice(0, i));
           this.swallowMode = null;
           if (mode.horizontalOnly && (ch === '\r' || ch === '\n')) {
             this.appendLookbehind(emittedWs);
@@ -857,13 +1013,63 @@ export class StreamingSecretScrubber {
         }
         i += 1;
       }
-      return { emitted: input, after: '' };
+      return { emitted: scrubEmittedWs(input), after: '' };
+    }
+
+    if (mode.kind === 'escaped_quoted') {
+      let i = 0;
+      while (i < input.length) {
+        if (mode.backslashes === 0 && input.charCodeAt(i) === 0x1b) {
+          if (i + 1 < input.length && input.charCodeAt(i + 1) === 0x5c) {
+            this.swallowMode = null;
+            return { emitted: '', after: input.slice(i) };
+          }
+          const scan = scanAnsiEscapeAt(input, i);
+          if (scan.kind === 'complete') {
+            i = scan.end;
+            continue;
+          }
+          if (scan.kind === 'incomplete') {
+            this.swallowAnsiCarry = input.slice(i);
+            return { emitted: '', after: '' };
+          }
+        }
+        const ch = input[i]!;
+        if (ch === '\\') {
+          mode.backslashes += 1;
+          i += 1;
+          continue;
+        }
+        if (ch === mode.quote) {
+          const k = mode.backslashes;
+          mode.backslashes = 0;
+          if ((k & 1) === 0) {
+            this.swallowMode = null;
+            return { emitted: '', after: input.slice(i) };
+          }
+          if ((k & 3) === 1) {
+            this.swallowMode = null;
+            const closing = `\\${mode.quote}`;
+            this.appendLookbehind(closing);
+            return { emitted: closing, after: input.slice(i + 1) };
+          }
+          i += 1;
+          continue;
+        }
+        mode.backslashes = 0;
+        i += 1;
+      }
+      return { emitted: '', after: '' };
     }
 
     // Quoted assignment value: swallow across newlines until matching unescaped closing quote
     let i = 0;
     while (i < input.length) {
       if (!mode.escaped && input.charCodeAt(i) === 0x1b) {
+        if (i + 1 < input.length && input.charCodeAt(i + 1) === 0x5c) {
+          this.swallowMode = null;
+          return { emitted: '', after: input.slice(i) };
+        }
         const scan = scanAnsiEscapeAt(input, i);
         if (scan.kind === 'complete') {
           i = scan.end;
@@ -1009,105 +1215,108 @@ export class StreamingSecretScrubber {
       holdFromContext(context.length - tgTok[1].length);
     }
 
-    // 6. Payment card candidate (Luhn + IIN prefix)
-    const cardMatch = ACTIVE_CARD_TAIL_RE.exec(context);
-    if (cardMatch) {
-      const digits = cardMatch[0].replace(/[\s-]/g, '');
-      if (couldBePaymentCardPrefix(digits)) {
-        holdFromContext(cardMatch.index);
-      }
+    // 6. Payment card candidate (Luhn + IIN prefix across every trailing digit-segment suffix)
+    const cardHoldStart = findPaymentCardTailHoldStart(context);
+    if (cardHoldStart !== null) {
+      holdFromContext(cardHoldStart);
     }
 
     // Hold from value start when keyword + gap fit safely inside LOOKBEHIND_CHARS;
     // otherwise hold from keyword start so a >240-char whitespace gap cannot flush and evict the keyword.
-    const holdValueOrKeyword = (match: RegExpExecArray, value: string): void => {
-      const valStart = context.length - value.length;
-      if (valStart - match.index > LOOKBEHIND_CHARS - 16) {
-        holdFromContext(match.index);
+    const holdValueOrKeyword = (matchStart: number, valStart: number): void => {
+      if (valStart - matchStart > LOOKBEHIND_CHARS - 16) {
+        holdFromContext(matchStart);
       } else {
         holdFromContext(valStart);
       }
+    };
+    const holdMatchValueOrKeyword = (match: RegExpExecArray, value: string): void => {
+      holdValueOrKeyword(match.index, context.length - value.length);
     };
 
     // 7. URL credentials password candidate (ONLY password after `:`) & single-token URL userinfo candidate
     const urlPwMatch = ACTIVE_URL_PASSWORD_RE.exec(context);
     if (urlPwMatch && urlPwMatch[1]) {
-      holdValueOrKeyword(urlPwMatch, urlPwMatch[1]);
+      holdMatchValueOrKeyword(urlPwMatch, urlPwMatch[1]);
     }
     const urlSingleMatch = ACTIVE_URL_SINGLE_USERINFO_RE.exec(context);
     if (urlSingleMatch && urlSingleMatch[1]) {
-      holdValueOrKeyword(urlSingleMatch, urlSingleMatch[1]);
+      holdMatchValueOrKeyword(urlSingleMatch, urlSingleMatch[1]);
     }
 
     // 8. Bearer / Basic auth scheme token & whitespace-tail candidates
-    const { line: lastLine } = sliceLastLine(context);
+    const { line: lastLine, offset: lastLineOffset } = sliceLastLine(context);
     const authSpaceTail = ACTIVE_AUTH_COOKIE_SPACE_TAIL_RE.exec(lastLine);
-    if (authSpaceTail && authSpaceTail[2]) {
-      holdFromContext(context.length - authSpaceTail[2].length);
+    if (authSpaceTail && authSpaceTail[2] !== undefined) {
+      holdValueOrKeyword(lastLineOffset + authSpaceTail.index, context.length - authSpaceTail[2].length);
     }
     const bearerSpaceTail = ACTIVE_BEARER_SPACE_TAIL_RE.exec(context);
     if (bearerSpaceTail && bearerSpaceTail[1]) {
-      holdValueOrKeyword(bearerSpaceTail, bearerSpaceTail[1]);
+      holdMatchValueOrKeyword(bearerSpaceTail, bearerSpaceTail[1]);
     }
     const basicSpaceTail = ACTIVE_BASIC_SPACE_TAIL_RE.exec(context);
     if (basicSpaceTail && basicSpaceTail[1]) {
-      holdValueOrKeyword(basicSpaceTail, basicSpaceTail[1]);
+      holdMatchValueOrKeyword(basicSpaceTail, basicSpaceTail[1]);
     }
     const bearerMatch = ACTIVE_BEARER_VALUE_RE.exec(context);
     if (bearerMatch && bearerMatch[1]) {
-      holdValueOrKeyword(bearerMatch, bearerMatch[1]);
+      holdMatchValueOrKeyword(bearerMatch, bearerMatch[1]);
     }
     const basicMatch = ACTIVE_BASIC_VALUE_RE.exec(context);
     if (basicMatch && basicMatch[1]) {
-      holdValueOrKeyword(basicMatch, basicMatch[1]);
+      holdMatchValueOrKeyword(basicMatch, basicMatch[1]);
     }
 
     // 9. Inline credential assignment value & whitespace-tail candidates
     const assignSpaceTail = ACTIVE_ASSIGN_SPACE_TAIL_RE.exec(context);
-    if (assignSpaceTail && assignSpaceTail[1]) {
-      holdValueOrKeyword(assignSpaceTail, assignSpaceTail[1]);
+    if (assignSpaceTail && assignSpaceTail[1] !== undefined) {
+      holdMatchValueOrKeyword(assignSpaceTail, assignSpaceTail[1]);
     }
     const assignPreDelimSpaceTail = ACTIVE_ASSIGN_PRE_DELIM_SPACE_TAIL_RE.exec(context);
     if (assignPreDelimSpaceTail && assignPreDelimSpaceTail[2]) {
-      holdValueOrKeyword(assignPreDelimSpaceTail, assignPreDelimSpaceTail[2]);
+      holdMatchValueOrKeyword(assignPreDelimSpaceTail, assignPreDelimSpaceTail[2]);
+    }
+    const escQuotedMatch = findActiveEscapedQuotedAssign(context);
+    if (escQuotedMatch) {
+      holdValueOrKeyword(escQuotedMatch.matchStart, escQuotedMatch.valStart);
     }
     const dqMatch = ACTIVE_ASSIGN_DQUOTE_RE.exec(context);
     if (dqMatch && dqMatch[1]) {
-      holdValueOrKeyword(dqMatch, dqMatch[1]);
+      holdMatchValueOrKeyword(dqMatch, dqMatch[1]);
     }
     const sqMatch = ACTIVE_ASSIGN_SQUOTE_RE.exec(context);
     if (sqMatch && sqMatch[1]) {
-      holdValueOrKeyword(sqMatch, sqMatch[1]);
+      holdMatchValueOrKeyword(sqMatch, sqMatch[1]);
     }
     const uqMatch = ACTIVE_ASSIGN_UNQUOTED_RE.exec(context);
     if (uqMatch && uqMatch[1]) {
-      holdValueOrKeyword(uqMatch, uqMatch[1]);
+      holdMatchValueOrKeyword(uqMatch, uqMatch[1]);
     }
 
     // 10. Inline CVV / CVC / CSC value & whitespace-tail candidates
     const cvvDelimPreDelimSpaceTail = ACTIVE_CVV_DELIM_PRE_DELIM_SPACE_TAIL_RE.exec(context);
     if (cvvDelimPreDelimSpaceTail && cvvDelimPreDelimSpaceTail[1]) {
-      holdValueOrKeyword(cvvDelimPreDelimSpaceTail, cvvDelimPreDelimSpaceTail[1]);
+      holdMatchValueOrKeyword(cvvDelimPreDelimSpaceTail, cvvDelimPreDelimSpaceTail[1]);
     }
     const cvvCamelPreDelimSpaceTail = ACTIVE_CVV_CAMEL_PRE_DELIM_SPACE_TAIL_RE.exec(context);
     if (cvvCamelPreDelimSpaceTail && cvvCamelPreDelimSpaceTail[1]) {
-      holdValueOrKeyword(cvvCamelPreDelimSpaceTail, cvvCamelPreDelimSpaceTail[1]);
+      holdMatchValueOrKeyword(cvvCamelPreDelimSpaceTail, cvvCamelPreDelimSpaceTail[1]);
     }
     const cvvDelimSpaceTail = ACTIVE_CVV_DELIM_SPACE_TAIL_RE.exec(context);
-    if (cvvDelimSpaceTail && cvvDelimSpaceTail[1]) {
-      holdValueOrKeyword(cvvDelimSpaceTail, cvvDelimSpaceTail[1]);
+    if (cvvDelimSpaceTail && cvvDelimSpaceTail[1] !== undefined) {
+      holdMatchValueOrKeyword(cvvDelimSpaceTail, cvvDelimSpaceTail[1]);
     }
     const cvvCamelSpaceTail = ACTIVE_CVV_CAMEL_SPACE_TAIL_RE.exec(context);
-    if (cvvCamelSpaceTail && cvvCamelSpaceTail[1]) {
-      holdValueOrKeyword(cvvCamelSpaceTail, cvvCamelSpaceTail[1]);
+    if (cvvCamelSpaceTail && cvvCamelSpaceTail[1] !== undefined) {
+      holdMatchValueOrKeyword(cvvCamelSpaceTail, cvvCamelSpaceTail[1]);
     }
     const cvvDelimMatch = ACTIVE_CVV_DELIM_RE.exec(context);
     if (cvvDelimMatch && cvvDelimMatch[1]) {
-      holdValueOrKeyword(cvvDelimMatch, cvvDelimMatch[1]);
+      holdMatchValueOrKeyword(cvvDelimMatch, cvvDelimMatch[1]);
     }
     const cvvCamelMatch = ACTIVE_CVV_CAMEL_RE.exec(context);
     if (cvvCamelMatch && cvvCamelMatch[1]) {
-      holdValueOrKeyword(cvvCamelMatch, cvvCamelMatch[1]);
+      holdMatchValueOrKeyword(cvvCamelMatch, cvvCamelMatch[1]);
     }
 
     return holdStart;
@@ -1152,7 +1361,7 @@ export class StreamingSecretScrubber {
     // 0. Oversized whitespace gap after Auth/Cookie header, Bearer/Basic, inline assignment, or CVV
     const { line: overflowLastLine } = sliceLastLine(context);
     const authWs = ACTIVE_AUTH_COOKIE_SPACE_TAIL_RE.exec(overflowLastLine);
-    if (authWs && authWs[1] && authWs[2]) {
+    if (authWs && authWs[1] && authWs[2] !== undefined) {
       const syntheticPrefix = /cookie/i.test(authWs[1]) ? 'Cookie: ' : 'Authorization: ';
       return enterWhitespaceWait(context.length - authWs[2].length, syntheticPrefix, true);
     }
@@ -1165,7 +1374,7 @@ export class StreamingSecretScrubber {
       return enterWhitespaceWait(context.length - basicWs[1].length, 'Basic ', false);
     }
     const assignWs = ACTIVE_ASSIGN_SPACE_TAIL_RE.exec(context);
-    if (assignWs && assignWs[1]) {
+    if (assignWs && assignWs[1] !== undefined) {
       return enterWhitespaceWait(context.length - assignWs[1].length, 'secret=', false);
     }
     const assignPreDelimWs = ACTIVE_ASSIGN_PRE_DELIM_SPACE_TAIL_RE.exec(context);
@@ -1187,15 +1396,26 @@ export class StreamingSecretScrubber {
       return enterWhitespaceWait(context.length - cvvCamelPreDelimWs[1].length, 'cvv ', false);
     }
     const cvvDelimWs = ACTIVE_CVV_DELIM_SPACE_TAIL_RE.exec(context);
-    if (cvvDelimWs && cvvDelimWs[1]) {
+    if (cvvDelimWs && cvvDelimWs[1] !== undefined) {
       return enterWhitespaceWait(context.length - cvvDelimWs[1].length, 'cvv=', false);
     }
     const cvvCamelWs = ACTIVE_CVV_CAMEL_SPACE_TAIL_RE.exec(context);
-    if (cvvCamelWs && cvvCamelWs[1]) {
+    if (cvvCamelWs && cvvCamelWs[1] !== undefined) {
       return enterWhitespaceWait(context.length - cvvCamelWs[1].length, 'cvv=', false);
     }
 
-    // 1. Oversized inline quoted/unquoted credential assignment
+    // 1. Oversized inline quoted/escaped-quoted/unquoted credential assignment
+    const escQ = findActiveEscapedQuotedAssign(context);
+    if (escQ) {
+      const pre = flushPrefixBefore(escQ.valStart);
+      const quotePrefix = escQ.quote === '"' ? '\\"' : "\\'";
+      const replacement = `${quotePrefix}[REDACTED]`;
+      this.redactedAny = true;
+      this.appendLookbehind(replacement);
+      this.pending = '';
+      this.swallowMode = { kind: 'escaped_quoted', quote: escQ.quote, backslashes: escQ.trailingBackslashes };
+      return pre + replacement;
+    }
     const dq = ACTIVE_ASSIGN_DQUOTE_RE.exec(context);
     if (dq && dq[1]) {
       const pre = flushPrefixBefore(context.length - dq[1].length);
@@ -1257,7 +1477,7 @@ export class StreamingSecretScrubber {
       this.redactedAny = true;
       this.appendLookbehind(replacement);
       this.pending = '';
-      this.swallowMode = { kind: 'char_class', test: (ch) => !/[@/\s]/.test(ch) };
+      this.swallowMode = { kind: 'char_class', test: (ch) => !/[@/\s\x07\x1b]/.test(ch) };
       return pre + replacement;
     }
     const urlSingle = ACTIVE_URL_SINGLE_USERINFO_RE.exec(context);
@@ -1269,7 +1489,7 @@ export class StreamingSecretScrubber {
       this.appendLookbehind(replacement);
       this.pending = '';
       if (!hasTrailingAt) {
-        this.swallowMode = { kind: 'char_class', test: (ch) => !/[:@/\s?#\\]/.test(ch) };
+        this.swallowMode = { kind: 'char_class', test: (ch) => !/[:@/\s?#\\\x07\x1b]/.test(ch) };
       }
       return pre + replacement;
     }
@@ -1325,6 +1545,19 @@ export class StreamingSecretScrubber {
       if (compacted.length <= effectiveLimit) {
         this.pending = compacted;
         return '';
+      }
+    }
+
+    // 3c. If holdback overflowed on an incomplete payload-bearing escape sequence (OSC/DCS/SOS/PM/APC),
+    // flush ONLY up through its 2-byte introducer (`ESC ]`, `ESC P`, etc.) so the payload body is
+    // scanned by subsequent iterations instead of blindly slicing raw secret bytes across the overflow cut.
+    if (pendingAnsi && pendingAnsi.trailingIncompleteAnsiStart < this.pending.length) {
+      const escStart = pendingAnsi.trailingIncompleteAnsiStart;
+      if (escStart + 1 < this.pending.length && isPayloadBearingAnsiIntroducer(this.pending.charCodeAt(escStart + 1))) {
+        const introEnd = escStart + 2;
+        const head = this.pending.slice(0, introEnd);
+        this.pending = this.pending.slice(introEnd);
+        return this.redactAndAdvanceLookbehind(head, secrets);
       }
     }
 

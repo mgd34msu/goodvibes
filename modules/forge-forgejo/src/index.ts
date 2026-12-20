@@ -103,6 +103,7 @@ function validateForgejoBaseUrl(raw: string): string {
 
 export interface ForgejoServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
 }
 
 export class ForgejoService {
@@ -123,9 +124,32 @@ export class ForgejoService {
   }
 
   private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
-    const rawBase = this.env['FORGEJO_API_BASE']?.trim();
-    if (!rawBase) throw new Error('FORGEJO_API_BASE is not configured');
-    const token = assertResolvedToken(this.env['FORGEJO_TOKEN'], 'FORGEJO_TOKEN');
+    const rawVaultBase = this.options?.vaultSecretResolver?.('FORGEJO_API_BASE');
+    const rawEnvBase = this.env['FORGEJO_API_BASE'];
+    const rawVaultToken = this.options?.vaultSecretResolver?.('FORGEJO_TOKEN');
+    const rawEnvToken = this.env['FORGEJO_TOKEN'];
+    if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
+      throw new Error('FORGEJO_API_BASE contains invalid control characters');
+    }
+    if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
+      throw new Error('FORGEJO_TOKEN contains invalid control characters');
+    }
+    const vaultBase = rawVaultBase?.trim();
+    const envBase = rawEnvBase?.trim();
+    const vaultToken = rawVaultToken?.trim();
+    const tokenFromVault = Boolean(vaultToken);
+    if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
+      throw new Error('FORGEJO_API_BASE contains invalid control characters');
+    }
+    if (!vaultBase && !envBase) throw new Error('FORGEJO_API_BASE is not configured');
+    if (tokenFromVault && !vaultBase && envBase) {
+      throw new Error(
+        'Refusing to send vault-stored FORGEJO_TOKEN to ambient process.env FORGEJO_API_BASE; store FORGEJO_API_BASE in the encrypted vault.',
+      );
+    }
+    const rawBase = tokenFromVault ? rawVaultBase : (vaultBase ? rawVaultBase : rawEnvBase);
+    if (!rawBase?.trim()) throw new Error('FORGEJO_API_BASE is not configured');
+    const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'FORGEJO_TOKEN');
     try {
       const dest = await this.resolveDestination(rawBase);
       if (dest.url.protocol === 'http:') {
@@ -263,6 +287,8 @@ export interface ForgejoModuleOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly hasAnyExposedSession?: (() => boolean) | undefined;
+  readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+  readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
 }
 
 export function createForgejoModule(
@@ -279,16 +305,32 @@ export function createForgejoModule(
       capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
     },
     setup(ctx) {
-      const assertOwnerSession = (method: string, sessionId?: string): void => {
-        const normalized = sessionId?.trim() ?? '';
-        if (options?.isNonOwnerSession?.(normalized)) {
+      const isVerifiedSession = (sid: string): boolean =>
+        Boolean(options?.isKnownSession?.(sid));
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
+        if (sessionId !== undefined && !normalized) {
+          throw new Error('sessionId cannot be empty or whitespace-only.');
+        }
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access owner Forgejo credentials.`,
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
           );
         }
+        const effectiveSessionId = normalized ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner Forgejo credentials.`,
+          );
+        }
+        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
-      const assertNotExposed = (method: string, sessionId?: string): void => {
-        const normalized = sessionId?.trim() ?? '';
+      const assertNotExposed = (method: string, effectiveSessionId?: string): void => {
+        const normalized = effectiveSessionId?.trim() ?? '';
         const checkSessionExposed =
           options?.isSessionExposed
           ?? (options?.exposure?.isExposed ? (sid: string) => options.exposure!.isExposed!(sid) : undefined);
@@ -301,7 +343,15 @@ export function createForgejoModule(
               `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing external Forgejo mutation.`,
             );
           }
-        } else if (checkAnyExposed?.()) {
+          if (checkAnyExposed?.() && !isVerifiedSession(normalized)) {
+            throw new Error(
+              `Refused ${method}: unverified sessionId "${normalized}" cannot bypass active untrusted exposure.`,
+            );
+          }
+          if (options?.isKnownSession && !isVerifiedSession(normalized)) {
+            throw new Error(`Refused ${method}: unknown or closed sessionId "${normalized}".`);
+          }
+        } else if (checkSessionExposed?.('') || checkAnyExposed?.()) {
           throw new Error(
             `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
           );
@@ -310,6 +360,7 @@ export function createForgejoModule(
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
+        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
         options?.exposure?.record(sid, 'forgejo', origin);
         options?.taintLedger?.recordRead(sid, 'forgejo', origin, text);
       };
@@ -324,13 +375,13 @@ export function createForgejoModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('forgejo.prs.list', p.sessionId);
+          const sid = assertOwnerSession('forgejo.prs.list', p.sessionId);
           const pullRequests = await service.listPullRequests(p.owner, p.repo, p.state ?? 'open');
           if (pullRequests.length > 0) {
             const summary = pullRequests
               .map((pr) => `#${pr.number} [${pr.state}] ${pr.title} (${pr.headRef}->${pr.baseRef}) ${pr.url}`)
               .join('\n');
-            recordRead(p.sessionId, `forgejo:${p.owner.trim()}/${p.repo.trim()}`, summary);
+            recordRead(sid, `forgejo:${p.owner.trim()}/${p.repo.trim()}`, summary);
           }
           return { pullRequests };
         },
@@ -349,8 +400,8 @@ export function createForgejoModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('forgejo.prs.create', p.sessionId);
-          assertNotExposed('forgejo.prs.create', p.sessionId);
+          const sid = assertOwnerSession('forgejo.prs.create', p.sessionId);
+          assertNotExposed('forgejo.prs.create', sid);
           return service.createPullRequest(p);
         },
       });
@@ -365,13 +416,13 @@ export function createForgejoModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('forgejo.checks.get', p.sessionId);
+          const sid = assertOwnerSession('forgejo.checks.get', p.sessionId);
           const checks = await service.getCommitChecks(p.owner, p.repo, p.ref);
           if (checks.length > 0) {
             const summary = checks
               .map((c) => `${c.context} [${c.status}] ${c.description}${c.targetUrl ? ` ${c.targetUrl}` : ''}`)
               .join('\n');
-            recordRead(p.sessionId, `forgejo:checks:${p.owner.trim()}/${p.repo.trim()}`, summary);
+            recordRead(sid, `forgejo:checks:${p.owner.trim()}/${p.repo.trim()}`, summary);
           }
           return { checks };
         },
@@ -387,13 +438,13 @@ export function createForgejoModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('forgejo.issues.list', p.sessionId);
+          const sid = assertOwnerSession('forgejo.issues.list', p.sessionId);
           const issues = await service.listIssues(p.owner, p.repo, p.state ?? 'open');
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `#${iss.number} [${iss.state}] ${iss.title} ${iss.url}`)
               .join('\n');
-            recordRead(p.sessionId, `forgejo:issues:${p.owner.trim()}/${p.repo.trim()}`, summary);
+            recordRead(sid, `forgejo:issues:${p.owner.trim()}/${p.repo.trim()}`, summary);
           }
           return { issues };
         },

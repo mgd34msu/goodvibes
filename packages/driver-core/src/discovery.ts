@@ -219,7 +219,8 @@ export function isPausedAntigravityArgv(
   cwd?: string,
   depth = 0,
 ): boolean {
-  if (!ANTIGRAVITY_HARNESS_PAUSED || argv.length === 0 || depth > 8) return false;
+  if (!ANTIGRAVITY_HARNESS_PAUSED || argv.length === 0) return false;
+  if (depth > 8) return true;
   let idx = 0;
   while (idx < argv.length && ENV_ASSIGNMENT_RE.test(argv[idx]!.trim())) {
     idx += 1;
@@ -368,7 +369,7 @@ export function isPausedAntigravityArgv(
     return false;
   }
 
-  if (base === 'nohup' || base === 'command' || base === 'time' || base === 'exec') {
+  if (base === 'nohup' || base === 'command' || base === 'time' || base === 'exec' || base === 'setsid') {
     let i = idx + 1;
     while (i < argv.length) {
       const tok = argv[i]!.trim();
@@ -376,7 +377,7 @@ export function isPausedAntigravityArgv(
         i += 1;
         break;
       }
-      if (base === 'exec' && tok === '-a') {
+      if (base === 'exec' && /^-[a-zA-Z]*a$/.test(tok)) {
         i += 2;
         continue;
       }
@@ -389,7 +390,15 @@ export function isPausedAntigravityArgv(
     return i < argv.length ? isPausedAntigravityArgv(argv.slice(i), env, cwd, depth + 1) : false;
   }
 
-  if (base === 'nice' || base === 'stdbuf' || base === 'timeout') {
+  if (
+    base === 'nice'
+    || base === 'stdbuf'
+    || base === 'timeout'
+    || base === 'ionice'
+    || base === 'chrt'
+    || base === 'taskset'
+    || base === 'flock'
+  ) {
     let i = idx + 1;
     while (i < argv.length) {
       const tok = argv[i]!.trim();
@@ -397,10 +406,34 @@ export function isPausedAntigravityArgv(
         i += 1;
         break;
       }
+      if (base === 'flock' && (tok === '-c' || tok === '--command')) {
+        const script = argv[i + 1] ?? '';
+        for (const segment of script.split(/(?:\$\(|[;&|\n(){}`])+/)) {
+          const words = splitSimpleShellWords(segment.trim());
+          if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (base === 'flock' && tok.startsWith('--command=')) {
+        const script = tok.slice('--command='.length);
+        for (const segment of script.split(/(?:\$\(|[;&|\n(){}`])+/)) {
+          const words = splitSimpleShellWords(segment.trim());
+          if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+            return true;
+          }
+        }
+        return false;
+      }
       if (
         (base === 'nice' && (tok === '-n' || tok === '--adjustment'))
-        || (base === 'stdbuf' && (tok === '-i' || tok === '-o' || tok === '-e'))
+        || (base === 'stdbuf' && (tok === '-i' || tok === '-o' || tok === '-e' || tok === '--input' || tok === '--output' || tok === '--error'))
         || (base === 'timeout' && (tok === '-k' || tok === '-s' || tok === '--kill-after' || tok === '--signal'))
+        || (base === 'ionice' && (tok === '-c' || tok === '--class' || tok === '-n' || tok === '--classdata' || tok === '-p' || tok === '--pid' || tok === '-P' || tok === '--pgid' || tok === '-u' || tok === '--uid'))
+        || (base === 'chrt' && (tok === '-p' || tok === '--pid'))
+        || (base === 'taskset' && (tok === '-p' || tok === '--pid'))
+        || (base === 'flock' && (tok === '-w' || tok === '--timeout' || tok === '--wait' || tok === '-E' || tok === '--conflict-exit-code'))
       ) {
         i += 2;
         continue;
@@ -411,9 +444,39 @@ export function isPausedAntigravityArgv(
       }
       break;
     }
-    // `timeout` takes a positional duration argument before the wrapped command
-    if (base === 'timeout' && i < argv.length) {
+    // `timeout` takes a positional duration argument; `taskset` takes a positional CPU mask/list;
+    // `chrt` takes a numeric priority; `flock` takes a positional lock file/fd (unless `-c` handled above)
+    if (
+      (base === 'timeout' || base === 'taskset' || base === 'flock')
+      && i < argv.length
+    ) {
       i += 1;
+    } else if (base === 'chrt' && i < argv.length && /^\d+$/.test(argv[i]!.trim())) {
+      i += 1;
+    }
+    // `flock <lockfile> -c <script>` may place `-c` after the lockfile
+    if (base === 'flock' && i < argv.length) {
+      const maybeFlag = argv[i]!.trim();
+      if (maybeFlag === '-c' || maybeFlag === '--command') {
+        const script = argv[i + 1] ?? '';
+        for (const segment of script.split(/(?:\$\(|[;&|\n(){}`])+/)) {
+          const words = splitSimpleShellWords(segment.trim());
+          if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (maybeFlag.startsWith('--command=')) {
+        const script = maybeFlag.slice('--command='.length);
+        for (const segment of script.split(/(?:\$\(|[;&|\n(){}`])+/)) {
+          const words = splitSimpleShellWords(segment.trim());
+          if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+            return true;
+          }
+        }
+        return false;
+      }
     }
     return i < argv.length ? isPausedAntigravityArgv(argv.slice(i), env, cwd, depth + 1) : false;
   }
@@ -424,7 +487,7 @@ export function isPausedAntigravityArgv(
     while (i < argv.length) {
       const tok = argv[i]!.trim();
       if (tok === '--' || tok === '-') break;
-      if (tok === '-o' || tok === '+o') {
+      if (tok === '-o' || tok === '+o' || tok === '--rcfile' || tok === '--init-file') {
         i += 2;
         continue;
       }
@@ -436,11 +499,11 @@ export function isPausedAntigravityArgv(
             j += 1;
             break;
           }
-          if (t2 === '-o' || t2 === '+o') {
+          if (t2 === '-o' || t2 === '+o' || t2 === '--rcfile' || t2 === '--init-file') {
             j += 2;
             continue;
           }
-          if (/^[-+][a-zA-Z]+$/.test(t2)) {
+          if (/^[-+][a-zA-Z]+$/.test(t2) || t2.startsWith('--')) {
             j += 1;
             continue;
           }
@@ -457,7 +520,7 @@ export function isPausedAntigravityArgv(
     }
     if (scriptIdx !== -1 && scriptIdx < argv.length) {
       const script = argv[scriptIdx] ?? '';
-      for (const segment of script.split(/[;&|\n]+/)) {
+      for (const segment of script.split(/(?:\$\(|[;&|\n(){}`])+/)) {
         const words = splitSimpleShellWords(segment.trim());
         if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
           return true;

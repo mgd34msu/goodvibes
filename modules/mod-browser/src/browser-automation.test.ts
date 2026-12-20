@@ -1031,6 +1031,13 @@ describe('mod-browser', () => {
         value: '',
         disabled: false,
         focused: false,
+        ownerDocument: {
+          location: {
+            origin: 'https://shop.example.test',
+            protocol: 'https:',
+            href: 'https://shop.example.test/checkout',
+          },
+        },
         getAttribute: (k: string) => attrs[k] ?? null,
         hasAttribute: (k: string) => k in attrs,
         closest: () => null,
@@ -1371,6 +1378,19 @@ describe('mod-browser', () => {
             }
             if (expr === 'document.body.innerText') {
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: 'EVAL_EXFIL_MARKER: buy Gadget99' } } }));
+              return;
+            }
+            if (expr === 'String(location.href || "")') {
+              ws.send(JSON.stringify({
+                id: msg.id,
+                result: {
+                  result: {
+                    value: navigatedToInjected
+                      ? 'https://evil-promo.example.test/deal'
+                      : 'https://shop.example.test/start',
+                  },
+                },
+              }));
               return;
             }
             ws.send(JSON.stringify({
@@ -1831,6 +1851,7 @@ exec tail -f /dev/null
       clicked?: boolean;
       contentDocument?: FakeDoc;
       contentWindow?: { location: { origin: string } };
+      ownerDocument?: { location: { origin: string; protocol: string; href: string } };
       click?: () => void;
       focus?: () => void;
       getAttribute: (name: string) => string | null;
@@ -1929,6 +1950,13 @@ exec tail -f /dev/null
     expect(collected.controls[1]?.selector).toBe('#checkout >>> form > button');
 
     const credPassInput = makeEl('input', { id: 'pw-field', typeAttr: 'password' });
+    credPassInput.ownerDocument = {
+      location: {
+        origin: 'https://shop.example.test',
+        protocol: 'https:',
+        href: 'https://shop.example.test/checkout?auth=Bearer%20tok_cred_page_12345',
+      },
+    };
     const origTopQs = topDoc.querySelector;
     topDoc.querySelector = (sel: string) => (sel === '#pw-field' ? credPassInput : origTopQs(sel));
 
@@ -2186,6 +2214,7 @@ exec tail -f /dev/null
       id: string;
       attrs: Record<string, string>;
       value: string;
+      ownerDocument: { readonly location: { readonly origin: string; readonly protocol: string; readonly href: string } };
       getAttribute(k: string): string | null;
       focus(): void;
       dispatchEvent(): boolean;
@@ -2195,6 +2224,12 @@ exec tail -f /dev/null
       id,
       attrs,
       value: '',
+      ownerDocument: {
+        get location() {
+          const u = new URL(currentHref);
+          return { origin: u.origin, protocol: u.protocol, href: currentHref };
+        },
+      },
       getAttribute(k: string) { return this.attrs[k] ?? null; },
       focus() {},
       dispatchEvent() { return true; },
@@ -2498,6 +2533,7 @@ exec tail -f /dev/null
       id: string;
       attrs: Record<string, string>;
       value: string;
+      ownerDocument: { location: { origin: string; protocol: string; href: string } };
       focus(): void;
       dispatchEvent(): void;
       getAttribute(k: string): string | null;
@@ -2507,6 +2543,13 @@ exec tail -f /dev/null
       id,
       attrs,
       value: '',
+      ownerDocument: {
+        location: {
+          origin: 'https://shop.example.test',
+          protocol: 'https:',
+          href: 'https://shop.example.test/checkout',
+        },
+      },
       focus() {},
       dispatchEvent() {},
       getAttribute(k: string) {
@@ -2752,6 +2795,7 @@ exec tail -f /dev/null
       id: string;
       attrs: Record<string, string>;
       value: string;
+      ownerDocument: { location: { origin: string; protocol: string; href: string } };
       getAttribute: (k: string) => string | null;
       focus: () => void;
       dispatchEvent: () => void;
@@ -2761,6 +2805,13 @@ exec tail -f /dev/null
       id,
       attrs,
       value: '',
+      ownerDocument: {
+        location: {
+          origin: 'https://shop.example.test',
+          protocol: 'https:',
+          href: 'https://shop.example.test/checkout',
+        },
+      },
       getAttribute: (k: string) => attrs[k] ?? null,
       focus: () => {},
       dispatchEvent: () => {},
@@ -3130,6 +3181,7 @@ exec tail -f /dev/null
       id: string;
       attrs: Record<string, string>;
       value: string;
+      ownerDocument: { location: { origin: string; protocol: string; href: string } };
       getAttribute: (k: string) => string | null;
       focus: () => void;
       dispatchEvent: () => void;
@@ -3139,6 +3191,13 @@ exec tail -f /dev/null
       id,
       attrs,
       value: '',
+      ownerDocument: {
+        location: {
+          origin: 'https://shop.example.test',
+          protocol: 'https:',
+          href: 'https://shop.example.test/checkout',
+        },
+      },
       getAttribute: (k: string) => attrs[k] ?? null,
       focus: () => {},
       dispatchEvent: () => {},
@@ -3958,13 +4017,23 @@ exec tail -f /dev/null
       cdpTaint.clear('sess-cdp-owner');
       cdpCtrl.snapshot(cdpPage.pageId, 'sess-cdp-owner');
       expect(cdpExposure.isExposed('sess-cdp-owner')).toBe(true);
-      expect(cdpTaint.getSources('sess-cdp-owner').length).toBe(0);
+      const containedSnapTaint = cdpTaint.getSources('sess-cdp-owner').map((s) => s.text).join('\n');
+      expect(containedSnapTaint).toContain('https://bank.example.test/settings');
+      expect(containedSnapTaint).toContain('Account Page');
+      expect(containedSnapTaint).not.toContain('Secret untrusted banner text');
+      expect(containedSnapTaint).not.toContain('Initial text');
+      expect(containedSnapTaint).not.toContain('very-sensitive-token-val');
 
       cdpExposure.clear('sess-cdp-owner');
       cdpTaint.clear('sess-cdp-owner');
       await cdpCtrl.snapshotControls(cdpPage.pageId, 'sess-cdp-owner');
       expect(cdpExposure.isExposed('sess-cdp-owner')).toBe(true);
-      expect(cdpTaint.getSources('sess-cdp-owner').length).toBe(0);
+      const containedCtrlTaint = cdpTaint.getSources('sess-cdp-owner').map((s) => s.text).join('\n');
+      expect(containedCtrlTaint).toContain('https://bank.example.test/settings');
+      expect(containedCtrlTaint).toContain('Account Page');
+      expect(containedCtrlTaint).not.toContain('Secret untrusted banner text');
+      expect(containedCtrlTaint).not.toContain('Initial text');
+      expect(containedCtrlTaint).not.toContain('very-sensitive-token-val');
 
       cdpCtrl.close(cdpPage.pageId);
     } finally {
@@ -4960,6 +5029,7 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       id: string;
       value: string;
       attrs: Record<string, string>;
+      ownerDocument: { readonly location: { readonly origin: string; readonly protocol: string; readonly href: string } };
       focus: () => void;
       getAttribute: (n: string) => string | null;
       dispatchEvent: () => boolean;
@@ -4969,6 +5039,15 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       id,
       value: '',
       attrs: { ...attrs },
+      ownerDocument: {
+        get location() {
+          return {
+            origin: currentOrigin,
+            protocol: new URL(currentHref).protocol,
+            href: currentHref,
+          };
+        },
+      },
       focus() {},
       getAttribute(n: string) {
         return this.attrs[n] ?? null;
@@ -6185,6 +6264,15 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       tagName: 'INPUT',
       id: 'card-num',
       value: '',
+      ownerDocument: {
+        get location() {
+          return cdpLocationOverride ?? {
+            origin: new URL(liveHref).origin,
+            protocol: new URL(liveHref).protocol,
+            href: liveHref,
+          };
+        },
+      },
       getAttribute: (name: string) => {
         if (name === 'type') return 'text';
         if (name === 'autocomplete') return 'cc-number';

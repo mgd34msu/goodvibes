@@ -941,4 +941,104 @@ describe('mod-homeassistant', () => {
     ).resolves.toBeDefined();
     expect(fetchCalls).toBe(5);
   });
+
+  test('ha.configure refuses secret reference URIs and blocks forged/mismatched sessionIds without phantom ledger pollution', async () => {
+    const db = new Database(':memory:');
+    const secrets = new Map<string, string>();
+    const secretStore = {
+      get: (k: string) => secrets.get(k),
+      set: (k: string, v: string) => { secrets.set(k, v); },
+      delete: (k: string) => secrets.delete(k),
+    };
+    const exposed = new Set<string>(['sess-exposed']);
+    const recordedTaint: Array<{ sessionId: string; origin: string }> = [];
+    let callerSid: string | undefined;
+    let resolverCalled = false;
+    let fetchCalls = 0;
+
+    try {
+      const mod = createHomeAssistantModule(
+        () => new HomeAssistantClient(
+          async () => {
+            fetchCalls += 1;
+            return Response.json([{ entity_id: 'sensor.temp', state: '21' }]);
+          },
+          {},
+          undefined,
+          {
+            db,
+            secretStore,
+            secretResolverAsync: async () => {
+              resolverCalled = true;
+              return 'SENSITIVE_VAULT_SECRET';
+            },
+            exposure: {
+              record: (sid) => { exposed.add(sid); },
+            },
+            taintLedger: {
+              recordRead: (sessionId, _source, origin) => { recordedTaint.push({ sessionId, origin }); },
+            },
+            isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
+          },
+        ),
+        {
+          exposure: {
+            isExposed: (sid) => exposed.has(sid),
+            hasAnyExposed: () => exposed.size > 0,
+          },
+          isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
+          resolveCallerSessionId: () => callerSid,
+        },
+      );
+
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      await mod.setup({
+        registerRpc: (def) => {
+          rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+        },
+        registerTool: () => {},
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+
+      // F-1: ha.configure refuses secret://, goodvibes://, op://, env:, file: even with secretStore configured
+      for (const badToken of [
+        'secret://payments.card.pay_1',
+        'Bearer secret://payments.card.pay_1',
+        'goodvibes://secrets/OPENAI_API_KEY',
+        'op://Personal/HA/token',
+        'env:HOME_ASSISTANT_TOKEN',
+      ]) {
+        await expect(
+          rpcs.get('ha.configure')!({ baseUrl: 'https://ha.example.test', token: badToken, sessionId: 'sess-clean' }),
+        ).rejects.toThrow(/secret reference URIs are not permitted/i);
+      }
+
+      // F-2: fabricated/unknown sessionId cannot bypass active exposure on ha.configure or pollute exposure/taint on ha.states
+      await expect(
+        rpcs.get('ha.configure')!({ baseUrl: 'https://ha.example.test', token: 'literal-ha-tok', sessionId: 'sess-forged-clean' }),
+      ).rejects.toThrow(/unknown or closed sessionId/i);
+      await expect(
+        rpcs.get('ha.states')!({ sessionId: 'sess-forged-clean' }),
+      ).rejects.toThrow(/unknown or closed sessionId/i);
+      expect(exposed.has('sess-forged-clean')).toBe(false);
+      expect(recordedTaint).toEqual([]);
+      expect(fetchCalls).toBe(0);
+
+      // Verified clean session can configure with a literal token and read states
+      await rpcs.get('ha.configure')!({ baseUrl: 'https://ha.example.test', token: 'literal-ha-tok', sessionId: 'sess-clean' });
+      const res = (await rpcs.get('ha.states')!({ sessionId: 'sess-clean' })) as { states: Array<{ entity_id: string }> };
+      expect(res.states[0]?.entity_id).toBe('sensor.temp');
+      expect(resolverCalled).toBe(false);
+
+      // Caller-bound sessionId mismatch is refused
+      callerSid = 'sess-exposed';
+      await expect(
+        rpcs.get('ha.configure')!({ baseUrl: 'https://ha.example.test', token: 'literal-ha-tok-2', sessionId: 'sess-clean' }),
+      ).rejects.toThrow(/does not match caller session/i);
+
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
 });

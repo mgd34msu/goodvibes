@@ -31,6 +31,7 @@ export interface StepUpChallengeData {
 }
 
 export interface StepUpChallengePrompt {
+  readonly promptId?: string | undefined;
   readonly code?: string | undefined;
   readonly method: string;
   readonly path: string;
@@ -40,6 +41,14 @@ export interface StepUpChallengePrompt {
   readonly nextAction?: string | undefined;
   readonly next?: readonly string[] | undefined;
   readonly stepUpChallenge?: StepUpChallengeData | undefined;
+}
+
+let stepUpPromptSeq = 0;
+
+/** Generate a monotonic prompt identity so queued or concurrent step-up prompts never collide. */
+export function nextStepUpPromptId(): string {
+  stepUpPromptSeq += 1;
+  return `stepup_${stepUpPromptSeq}`;
 }
 
 export interface StepUpRequestBinding {
@@ -312,6 +321,7 @@ export function extractStepUpPrompt(
   const sessionId = readStringField(nested, rec, 'sessionId') ?? fallback?.sessionId;
 
   return {
+    promptId: nextStepUpPromptId(),
     code: 'STEP_UP_REQUIRED',
     method,
     path,
@@ -513,7 +523,7 @@ export async function submitConnectionStepUpAssertion(
       const expiresAt = typeof rawExpires === 'number' || typeof rawExpires === 'string'
         ? rawExpires
         : undefined;
-      cacheStepUpMintedWsTicket(rawClient, parsed['ticket'].trim(), expiresAt);
+      cacheStepUpMintedWsTicket(rawClient, parsed['ticket'].trim(), expiresAt, token);
     }
     return parsed ?? { ok: true };
   }
@@ -534,6 +544,7 @@ export async function submitConnectionStepUpAssertion(
 interface CachedStepUpWsTicket {
   readonly ticket: string;
   readonly expiresAtMs: number;
+  readonly expectedBearerToken?: string | undefined;
 }
 
 const DEFAULT_WS_TICKET_TTL_MS = 60_000;
@@ -541,6 +552,28 @@ const cachedStepUpWsTickets = new Map<string, CachedStepUpWsTicket>();
 
 function normalizeWsTicketEndpointKey(rawUrl: string): string {
   return rawUrl.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function readBearerTokenFromHeaders(headers: HeadersInit | undefined): string | undefined {
+  if (!headers) return undefined;
+  let authHeader: string | null = null;
+  if (headers instanceof Headers) {
+    authHeader = headers.get('authorization');
+  } else if (Array.isArray(headers)) {
+    const found = headers.find(([k]) => k.toLowerCase() === 'authorization');
+    authHeader = found?.[1] ?? null;
+  } else {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === 'authorization') {
+        authHeader = v;
+        break;
+      }
+    }
+  }
+  if (!authHeader) return undefined;
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  const token = match?.[1]?.trim();
+  return token ? token : undefined;
 }
 
 /**
@@ -552,12 +585,16 @@ export function cacheStepUpMintedWsTicket(
   clientOrHttpBaseUrl: StepUpRpcClient | string,
   ticket: string,
   expiresAt?: number | string | undefined,
+  explicitToken?: string | undefined,
 ): void {
   const cleanTicket = ticket.trim();
   if (!cleanTicket) return;
+  const rawClient = typeof clientOrHttpBaseUrl === 'string'
+    ? null
+    : unwrapStepUpRawClient(clientOrHttpBaseUrl);
   const base = typeof clientOrHttpBaseUrl === 'string'
     ? clientOrHttpBaseUrl.trim().replace(/\/+$/, '')
-    : resolveHttpBaseUrl(unwrapStepUpRawClient(clientOrHttpBaseUrl));
+    : resolveHttpBaseUrl(rawClient!);
   if (!base) return;
   let expiresAtMs = Date.now() + DEFAULT_WS_TICKET_TTL_MS;
   if (typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt > Date.now()) {
@@ -568,11 +605,16 @@ export function cacheStepUpMintedWsTicket(
       expiresAtMs = Math.min(parsedTs, Date.now() + 5 * 60_000);
     }
   }
+  const boundToken = explicitToken?.trim() || (rawClient ? resolveClientAuthToken(rawClient) : undefined);
   const key = normalizeWsTicketEndpointKey(`${base}/api/ws-ticket`);
-  cachedStepUpWsTickets.set(key, { ticket: cleanTicket, expiresAtMs });
+  cachedStepUpWsTickets.set(key, {
+    ticket: cleanTicket,
+    expiresAtMs,
+    ...(boundToken ? { expectedBearerToken: boundToken } : {}),
+  });
 }
 
-/** Clear all cached single-use step-up WS tickets (e.g. on sign-out or pool disposal). */
+/** Clear all cached single-use step-up WS tickets (e.g. on sign-out, reconnect, or pool disposal). */
 export function clearCachedStepUpWsTickets(): void {
   cachedStepUpWsTickets.clear();
 }
@@ -594,12 +636,21 @@ export function createStepUpAwareFetch(baseFetch: typeof fetch = globalThis.fetc
       const key = normalizeWsTicketEndpointKey(urlStr);
       const cached = cachedStepUpWsTickets.get(key);
       if (cached) {
-        cachedStepUpWsTickets.delete(key);
-        if (cached.expiresAtMs > Date.now()) {
-          return new Response(
-            JSON.stringify({ ok: true, ticket: cached.ticket, expiresAt: cached.expiresAtMs }),
-            { status: 200, headers: { 'content-type': 'application/json' } },
-          );
+        if (cached.expiresAtMs <= Date.now()) {
+          cachedStepUpWsTickets.delete(key);
+        } else {
+          const reqToken = readBearerTokenFromHeaders(init?.headers)
+            ?? (input instanceof Request ? readBearerTokenFromHeaders(input.headers) : undefined);
+          const tokenMatches = cached.expectedBearerToken
+            ? reqToken === cached.expectedBearerToken
+            : reqToken === undefined;
+          if (tokenMatches) {
+            cachedStepUpWsTickets.delete(key);
+            return new Response(
+              JSON.stringify({ ok: true, ticket: cached.ticket, expiresAt: cached.expiresAtMs }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
         }
       }
     }

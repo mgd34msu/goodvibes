@@ -15,6 +15,7 @@ import {
 } from './relay-protocol.ts';
 import {
   RelayDaemonRegistration,
+  type ClosePipesPresentingOptions,
   type DaemonLocalResponse,
   type RelayRegistrationState,
   type RelaySocket,
@@ -784,8 +785,12 @@ export class RelayReachabilityController {
     };
   }
 
-  closeConnectionsPresenting(predicate: (code: string | undefined) => boolean, reason = 'revoked'): number {
-    return this.registration ? this.registration.closePipesPresenting(predicate, reason) : 0;
+  closeConnectionsPresenting(
+    predicate: (code: string | undefined) => boolean,
+    reason = 'revoked',
+    options?: ClosePipesPresentingOptions | undefined,
+  ): number {
+    return this.registration ? this.registration.closePipesPresenting(predicate, reason, options) : 0;
   }
 
   dispose(): void {

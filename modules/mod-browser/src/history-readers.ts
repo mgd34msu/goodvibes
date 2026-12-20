@@ -50,6 +50,8 @@ const BARE_RELATIVE_WITH_SLASH_RE = /^[a-zA-Z0-9._~:@!$'()*+,;% -]+\/[a-zA-Z0-9.
 const ANY_SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 const ENCODED_HASH_RE = /%(?:25)*23/i;
 const ENCODED_QUERY_RE = /%(?:25)*3f/i;
+const ENCODED_SEMICOLON_RE = /%(?:25)*3b/gi;
+const HAS_ENCODED_SEMICOLON_RE = /%(?:25)*3b/i;
 const XML_ENTITIES: Readonly<Record<string, string>> = {
   amp: '&',
   lt: '<',
@@ -284,12 +286,14 @@ function scrubSemicolonParts(
   extraSecrets?: readonly string[],
   options?: { readonly isPathSegment?: boolean | undefined },
 ): string {
-  const normalized = options?.isPathSegment && /%3b/i.test(rawSegment)
-    ? rawSegment.replace(/%3b/gi, ';')
+  const normalized = options?.isPathSegment && HAS_ENCODED_SEMICOLON_RE.test(rawSegment)
+    ? rawSegment.replace(ENCODED_SEMICOLON_RE, ';')
     : rawSegment;
   if (!normalized.includes(';')) return rawSegment;
   const parts = normalized.split(';');
-  const hasKvParam = parts.slice(1).some((p) => p.includes('=') || isSensitiveParamKey(p, extraSecrets));
+  const hasKvParam = parts.slice(1).some(
+    (p) => p.includes('=') || decodePercentIteratively(p).includes('=') || isSensitiveParamKey(p, extraSecrets),
+  );
   if (!hasKvParam) return rawSegment;
   const kept: string[] = [];
   const head = parts[0] ?? '';
@@ -310,10 +314,21 @@ function scrubSemicolonParts(
   for (let i = 1; i < parts.length; i += 1) {
     const part = parts[i] ?? '';
     if (!part) continue;
-    const eqIdx = part.indexOf('=');
-    if (eqIdx > 0) {
-      const k = part.slice(0, eqIdx);
-      const v = part.slice(eqIdx + 1);
+    const rawEqIdx = part.indexOf('=');
+    let k: string | null = null;
+    let v: string | null = null;
+    if (rawEqIdx > 0) {
+      k = part.slice(0, rawEqIdx);
+      v = part.slice(rawEqIdx + 1);
+    } else if (rawEqIdx === -1) {
+      const decodedPart = decodePercentIteratively(part);
+      const decodedEqIdx = decodedPart.indexOf('=');
+      if (decodedEqIdx > 0) {
+        k = decodedPart.slice(0, decodedEqIdx);
+        v = decodedPart.slice(decodedEqIdx + 1);
+      }
+    }
+    if (k !== null && v !== null) {
       if (isSensitiveParamKey(k, extraSecrets)) continue;
       if (options?.isPathSegment && depth >= MAX_NESTED_URL_DEPTH) {
         kept.push(`${k}=[REDACTED_NESTED_URL]`);
@@ -347,7 +362,21 @@ function scrubEncodedQueryInSegment(rawSegment: string, depth: number, extraSecr
 }
 
 function scrubUrlPath(rawPathname: string, depth: number, extraSecrets?: readonly string[]): string {
-  const segments = rawPathname.split('/');
+  let workingPathname = rawPathname;
+  if (workingPathname.includes('://')) {
+    workingPathname = replaceEmbeddedSchemeUrls(workingPathname, (match) => {
+      if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
+      const clean = sanitizeAnySchemeUrlInternal(match, depth + 1, extraSecrets)
+        ?? (() => {
+          const decodedMatch = decodePercentIteratively(match);
+          return decodedMatch !== match
+            ? sanitizeAnySchemeUrlInternal(decodedMatch, depth + 1, extraSecrets)
+            : null;
+        })();
+      return clean ?? '[REDACTED_NESTED_URL]';
+    });
+  }
+  const segments = workingPathname.split('/');
   const scrubbedSegments: string[] = [];
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i] ?? '';
@@ -370,19 +399,37 @@ function scrubUrlPath(rawPathname: string, depth: number, extraSecrets?: readonl
     }
 
     const hasMatrixBeforeQuery = (() => {
-      const norm = /%3b/i.test(seg) ? seg.replace(/%3b/gi, ';') : seg;
-      const qIdx = norm.indexOf('?');
-      const semiIdx = norm.indexOf(';');
+      const qIdx = decodedRaw.indexOf('?');
+      const semiIdx = decodedRaw.indexOf(';');
       return semiIdx >= 0 && (qIdx === -1 || semiIdx < qIdx);
     })();
     if (!hasMatrixBeforeQuery) {
       if (decodedTrimmed.includes('#')) {
         const hashMatch = ENCODED_HASH_RE.exec(seg);
-        const beforeHash = hashMatch && hashMatch.index !== undefined ? seg.slice(0, hashMatch.index) : seg;
+        const literalHashIdx = seg.indexOf('#');
+        const cutIdx = hashMatch && hashMatch.index !== undefined
+          ? (literalHashIdx >= 0 ? Math.min(hashMatch.index, literalHashIdx) : hashMatch.index)
+          : literalHashIdx;
+        const beforeHash = cutIdx >= 0 ? seg.slice(0, cutIdx) : seg;
         const beforeDecoded = decodePercentIteratively(beforeHash);
-        const cleanedBefore = beforeDecoded.includes('?') && beforeDecoded.includes('=')
-          ? (depth >= MAX_NESTED_URL_DEPTH ? '[REDACTED_NESTED_URL]' : encodeURIComponent(sanitizeQueryParamValue(beforeHash, depth + 1, extraSecrets)))
-          : redactLocalText(beforeHash, extraSecrets);
+        let cleanedBefore: string;
+        if (beforeDecoded.includes('?') && beforeDecoded.includes('=')) {
+          cleanedBefore = depth >= MAX_NESTED_URL_DEPTH
+            ? '[REDACTED_NESTED_URL]'
+            : encodeURIComponent(sanitizeQueryParamValue(beforeHash, depth + 1, extraSecrets));
+        } else {
+          const scrubbedAuth = beforeDecoded.includes('@')
+            ? tryScrubSingleUrlToken(beforeDecoded.trim(), depth + 1, extraSecrets)
+            : null;
+          if (scrubbedAuth !== null) {
+            cleanedBefore = scrubbedAuth;
+          } else {
+            const redactedBefore = redactLocalText(beforeDecoded, extraSecrets);
+            cleanedBefore = redactedBefore !== beforeDecoded
+              ? redactedBefore
+              : redactLocalText(beforeHash, extraSecrets);
+          }
+        }
         scrubbedSegments.push(cleanedBefore);
         break;
       }
@@ -408,14 +455,28 @@ function scrubUrlPath(rawPathname: string, depth: number, extraSecrets?: readonl
       const beforeHash = cutIdx >= 0 ? matrixScrubbed.slice(0, cutIdx) : matrixScrubbed;
       const queryScrubbed = scrubEncodedQueryInSegment(beforeHash, depth, extraSecrets);
       const decodedBefore = decodePercentIteratively(queryScrubbed);
-      const redactedBefore = redactLocalText(decodedBefore, extraSecrets);
-      scrubbedSegments.push(redactedBefore !== decodedBefore ? redactedBefore : redactLocalText(queryScrubbed, extraSecrets));
+      const scrubbedAuth = decodedBefore.includes('@')
+        ? tryScrubSingleUrlToken(decodedBefore.trim(), depth + 1, extraSecrets)
+        : null;
+      if (scrubbedAuth !== null) {
+        scrubbedSegments.push(scrubbedAuth);
+      } else {
+        const redactedBefore = redactLocalText(decodedBefore, extraSecrets);
+        scrubbedSegments.push(redactedBefore !== decodedBefore ? redactedBefore : redactLocalText(queryScrubbed, extraSecrets));
+      }
       break;
     }
     const finalSeg = decodedAfterMatrix.includes('?') && decodedAfterMatrix.includes('=')
       ? scrubEncodedQueryInSegment(matrixScrubbed, depth, extraSecrets)
       : matrixScrubbed;
     const decoded = decodePercentIteratively(finalSeg);
+    if (decoded.includes('@')) {
+      const scrubbedAuth = tryScrubSingleUrlToken(decoded.trim(), depth + 1, extraSecrets);
+      if (scrubbedAuth !== null) {
+        scrubbedSegments.push(scrubbedAuth);
+        continue;
+      }
+    }
     const redacted = redactLocalText(decoded, extraSecrets);
     scrubbedSegments.push(redacted !== decoded ? redacted : redactLocalText(finalSeg, extraSecrets));
   }
@@ -457,7 +518,7 @@ function scrubUrlQueryString(rawSearch: string, depth: number, extraSecrets?: re
       kept.append(key, sanitizeQueryParamValue(val, depth, extraSecrets));
     }
   }
-  const out = kept.toString();
+  const out = kept.toString().replace(/%5[Bb](REDACTED(?:_[A-Z0-9]+)*)%5[Dd]/g, '[$1]');
   return out ? `?${out}` : '';
 }
 
@@ -511,7 +572,9 @@ function trySanitizeNestedQueryPairs(
   const pairs = parseTolerantQuerySegments(fullTrimmed);
   if (!pairs) return null;
   if (depth >= MAX_NESTED_URL_DEPTH) {
-    return pairs.some((p) => isSensitiveParamKey(p.key, extraSecrets)) ? '[REDACTED_NESTED_URL]' : null;
+    return pairs.some((p) => p.value !== undefined || isSensitiveParamKey(p.key, extraSecrets))
+      ? '[REDACTED_NESTED_URL]'
+      : null;
   }
   const rebuilt: string[] = [];
   let changed = false;
@@ -530,6 +593,123 @@ function trySanitizeNestedQueryPairs(
   }
   if (!changed) return null;
   return redactLocalText(rebuilt.join('&'), extraSecrets);
+}
+
+function scrubInlineQueryParts(
+  rawQuery: string,
+  depth: number,
+  extraSecrets?: readonly string[],
+): { readonly changed: boolean; readonly cleaned: string } {
+  const kept: string[] = [];
+  let changed = false;
+  const ampParts = rawQuery.split('&');
+  for (const ampPart of ampParts) {
+    if (!ampPart) continue;
+    const semiCandidates = ampPart.includes(';') ? ampPart.split(';') : null;
+    const semiParts = semiCandidates && semiCandidates.slice(1).some((p) => p.includes('=') || isSensitiveParamKey(p, extraSecrets))
+      ? semiCandidates
+      : [ampPart];
+    for (const piece of semiParts) {
+      if (!piece) continue;
+      const eqIdx = piece.indexOf('=');
+      if (eqIdx === -1) {
+        if (isSensitiveParamKey(piece, extraSecrets)) {
+          changed = true;
+          continue;
+        }
+        kept.push(piece);
+        continue;
+      }
+      const rawKey = piece.slice(0, eqIdx);
+      const rawVal = piece.slice(eqIdx + 1);
+      let key: string;
+      let val: string;
+      try {
+        key = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+      } catch {
+        key = rawKey;
+      }
+      try {
+        val = decodeURIComponent(rawVal.replace(/\+/g, ' '));
+      } catch {
+        val = rawVal;
+      }
+      if (isSensitiveParamKey(rawKey, extraSecrets) || isSensitiveParamKey(key, extraSecrets)) {
+        changed = true;
+        continue;
+      }
+      if (depth >= MAX_NESTED_URL_DEPTH) {
+        changed = true;
+        kept.push(`${key}=[REDACTED_NESTED_URL]`);
+        continue;
+      }
+      const cleanVal = sanitizeQueryParamValue(val, depth + 1, extraSecrets);
+      if (cleanVal !== val) {
+        changed = true;
+        kept.push(`${key}=${cleanVal}`);
+      } else {
+        kept.push(piece);
+      }
+    }
+  }
+  return { changed, cleaned: kept.join('&') };
+}
+
+function scrubSpacePrefixedQueryOrHash(
+  text: string,
+  depth: number,
+  extraSecrets?: readonly string[],
+): string {
+  let current = text;
+  const qIdx = current.indexOf('?');
+  if (qIdx > 0) {
+    const prefix = current.slice(0, qIdx);
+    const rest = current.slice(qIdx + 1);
+    const hashIdx = rest.indexOf('#');
+    const queryPart = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+    const hadHash = hashIdx >= 0;
+    if (queryPart.includes('=')) {
+      if (depth >= MAX_NESTED_URL_DEPTH) {
+        const inlineCheck = scrubInlineQueryParts(queryPart, depth, extraSecrets);
+        if (hadHash || inlineCheck.changed) {
+          return '[REDACTED_NESTED_URL]';
+        }
+      } else {
+        const { changed, cleaned } = scrubInlineQueryParts(queryPart, depth, extraSecrets);
+        if (hadHash || changed) {
+          current = cleaned ? `${prefix}?${cleaned}` : prefix;
+        }
+      }
+    }
+  }
+  const sepMatch = /([&;])([a-zA-Z0-9_.%-]{1,128})=/.exec(current);
+  if (sepMatch && sepMatch.index !== undefined && sepMatch.index > 0) {
+    const prefix = current.slice(0, sepMatch.index);
+    const firstSep = sepMatch[1] ?? '&';
+    const rest = current.slice(sepMatch.index + 1);
+    const hashIdx = rest.indexOf('#');
+    const queryPart = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+    const hadHash = hashIdx >= 0;
+    if (depth >= MAX_NESTED_URL_DEPTH) {
+      const inlineCheck = scrubInlineQueryParts(queryPart, depth, extraSecrets);
+      if (hadHash || inlineCheck.changed) {
+        return '[REDACTED_NESTED_URL]';
+      }
+    } else {
+      const { changed, cleaned } = scrubInlineQueryParts(queryPart, depth, extraSecrets);
+      if (hadHash || changed) {
+        current = cleaned ? `${prefix}${firstSep}${cleaned}` : prefix;
+      }
+    }
+  }
+  const hashIdx = current.indexOf('#');
+  if (hashIdx > 0) {
+    const frag = current.slice(hashIdx + 1);
+    if (/[=?]/.test(frag) || SENSITIVE_QUERY_KEYS.test(frag) || redactLocalText(frag, extraSecrets) !== frag) {
+      current = current.slice(0, hashIdx);
+    }
+  }
+  return current;
 }
 
 function sanitizeQueryParamValue(rawValue: string, depth: number, extraSecrets?: readonly string[]): string {
@@ -580,6 +760,9 @@ function sanitizeQueryParamValue(rawValue: string, depth: number, extraSecrets?:
       custom.username = '';
       custom.password = '';
       custom.hash = '';
+      if (!scrubCustomSchemeHost(custom, depth, extraSecrets)) {
+        return '[REDACTED_NESTED_URL]';
+      }
       custom.pathname = scrubUrlPath(custom.pathname, depth + 1, extraSecrets);
       const scrubbedSearch = scrubUrlQueryString(custom.search, depth + 1, extraSecrets);
       custom.search = scrubbedSearch;
@@ -610,12 +793,21 @@ function sanitizeQueryParamValue(rawValue: string, depth: number, extraSecrets?:
       return '[REDACTED_NESTED_URL]';
     }
     sanitized = replaceEmbeddedSchemeUrls(sanitized, (match) => {
-      const nested = sanitizeAnySchemeUrlInternal(match, depth + 1, extraSecrets);
+      const nested = sanitizeAnySchemeUrlInternal(match, depth + 1, extraSecrets)
+        ?? (() => {
+          const decodedMatch = decodePercentIteratively(match);
+          return decodedMatch !== match
+            ? sanitizeAnySchemeUrlInternal(decodedMatch, depth + 1, extraSecrets)
+            : null;
+        })();
       return nested ?? '[REDACTED_NESTED_URL]';
     });
   }
   if (/[@?#;/]/.test(sanitized)) {
     sanitized = scrubEmbeddedUrlTokens(sanitized, depth + 1, extraSecrets);
+  }
+  if (/[?&;#]/.test(sanitized)) {
+    sanitized = scrubSpacePrefixedQueryOrHash(sanitized, depth, extraSecrets);
   }
   const redacted = redactLocalText(sanitized, extraSecrets);
   if (sanitized !== fullyDecoded || redacted !== sanitized) {
@@ -624,11 +816,41 @@ function sanitizeQueryParamValue(rawValue: string, depth: number, extraSecrets?:
   return redactLocalText(rawValue, extraSecrets);
 }
 
+function scrubCustomSchemeHost(
+  custom: URL,
+  depth: number,
+  extraSecrets?: readonly string[],
+): boolean {
+  if (!custom.host || !/%(?:25)*40/i.test(custom.host)) return true;
+  if (depth >= MAX_NESTED_URL_DEPTH) return false;
+  const decodedHost = decodePercentIteratively(custom.host);
+  const scrubbedAuth = tryScrubSingleUrlToken(decodedHost, depth + 1, extraSecrets);
+  if (
+    scrubbedAuth === null
+    || scrubbedAuth === '[REDACTED_NESTED_URL]'
+    || scrubbedAuth === '[REDACTED_URL]'
+  ) {
+    return false;
+  }
+  const prevHost = custom.host;
+  custom.host = scrubbedAuth;
+  if (
+    custom.host === prevHost
+    || custom.host.toLowerCase() !== scrubbedAuth.toLowerCase()
+    || /%(?:25)*40/i.test(custom.host)
+    || custom.host.includes('@')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function sanitizeAnySchemeUrlInternal(
   rawUrl: string,
   depth: number,
   extraSecrets?: readonly string[],
 ): string | null {
+  if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
   const trimmed = rawUrl.trim();
   if (/^https?:\/\//i.test(trimmed)) {
     const clean = sanitizeBrowserHistoryUrlInternal(trimmed, depth, extraSecrets);
@@ -640,6 +862,9 @@ function sanitizeAnySchemeUrlInternal(
     custom.username = '';
     custom.password = '';
     custom.hash = '';
+    if (!scrubCustomSchemeHost(custom, depth, extraSecrets)) {
+      return '[REDACTED_NESTED_URL]';
+    }
     custom.pathname = scrubUrlPath(custom.pathname, depth, extraSecrets);
     const scrubbedSearch = scrubUrlQueryString(custom.search, depth, extraSecrets);
     custom.search = scrubbedSearch;
@@ -674,6 +899,18 @@ function tryScrubSingleUrlToken(
     }
     return null;
   }
+  if (token.startsWith('?') && token.includes('=')) {
+    const hashIdx = token.indexOf('#');
+    const queryOnly = hashIdx >= 0 ? token.slice(0, hashIdx) : token;
+    const { changed, cleaned } = scrubInlineQueryParts(queryOnly.slice(1), depth, extraSecrets);
+    if (changed || hashIdx >= 0) {
+      return cleaned ? `?${cleaned}` : '';
+    }
+    return null;
+  }
+  if (token.startsWith('#') && (/[=?]/.test(token.slice(1)) || SENSITIVE_QUERY_KEYS.test(token.slice(1)))) {
+    return '';
+  }
   if (!token.includes('@') && !token.includes('?') && !token.includes('#') && !token.includes(';')) {
     return null;
   }
@@ -694,16 +931,35 @@ function tryScrubSingleUrlToken(
   const userinfo = atIdx > 0 ? authority.slice(0, atIdx) : '';
   const hasBasicAuthPassword = atIdx > 0 && userinfo.indexOf(':') > 0;
   const hostPort = atIdx > 0 ? authority.slice(atIdx + 1) : authority;
-  const colonIdx = hostPort.indexOf(':');
   let host = hostPort;
   let hasPort = false;
-  if (colonIdx >= 0) {
-    const portStr = hostPort.slice(colonIdx + 1);
-    if (!/^\d{1,5}$/.test(portStr)) return null;
-    const portNum = Number(portStr);
-    if (portNum < 1 || portNum > 65535) return null;
-    host = hostPort.slice(0, colonIdx);
-    hasPort = true;
+  let isBracketedIpv6 = false;
+  if (hostPort.startsWith('[')) {
+    const closeBracket = hostPort.indexOf(']');
+    if (closeBracket <= 1) return null;
+    const ipv6Body = hostPort.slice(1, closeBracket);
+    if (!ipv6Body.includes(':') || !/^[0-9a-fA-F:.]+$/.test(ipv6Body)) return null;
+    const afterBracket = hostPort.slice(closeBracket + 1);
+    if (afterBracket.length > 0) {
+      if (!afterBracket.startsWith(':')) return null;
+      const portStr = afterBracket.slice(1);
+      if (!/^\d{1,5}$/.test(portStr)) return null;
+      const portNum = Number(portStr);
+      if (portNum < 1 || portNum > 65535) return null;
+      hasPort = true;
+    }
+    host = hostPort.slice(0, closeBracket + 1);
+    isBracketedIpv6 = true;
+  } else {
+    const colonIdx = hostPort.indexOf(':');
+    if (colonIdx >= 0) {
+      const portStr = hostPort.slice(colonIdx + 1);
+      if (!/^\d{1,5}$/.test(portStr)) return null;
+      const portNum = Number(portStr);
+      if (portNum < 1 || portNum > 65535) return null;
+      host = hostPort.slice(0, colonIdx);
+      hasPort = true;
+    }
   }
   const hasPath = rest.startsWith('/');
   const hasNonEmptyQuery = /\?[^?\s]/.test(rest);
@@ -713,7 +969,7 @@ function tryScrubSingleUrlToken(
   if (!hasBasicAuthPassword && !hasQueryOrHashOrMatrix) return null;
   const isLocalhost = host.toLowerCase() === 'localhost';
   const allowSingleLabel = isLocalhost || hasBasicAuthPassword || ((hasPort || hasPath) && hasQueryOrHashOrMatrix);
-  if (!isValidHostname(host, allowSingleLabel)) return null;
+  if (!isBracketedIpv6 && !isValidHostname(host, allowSingleLabel)) return null;
   if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
   const clean = sanitizeBrowserHistoryUrlInternal(`https://${token}`, depth, extraSecrets);
   if (!clean) return null;
@@ -805,12 +1061,21 @@ export function sanitizeBrowserHistoryTitle(
   }
   if (out.includes('://')) {
     out = replaceEmbeddedSchemeUrls(out, (match) => {
-      const nested = sanitizeAnySchemeUrlInternal(match, 0, extraSecrets);
+      const nested = sanitizeAnySchemeUrlInternal(match, 0, extraSecrets)
+        ?? (() => {
+          const decodedMatch = decodePercentIteratively(match);
+          return decodedMatch !== match
+            ? sanitizeAnySchemeUrlInternal(decodedMatch, 0, extraSecrets)
+            : null;
+        })();
       return nested ?? '[REDACTED_URL]';
     });
   }
   if (/[@?#;/]/.test(out)) {
     out = scrubEmbeddedUrlTokens(out, 0, extraSecrets);
+  }
+  if (/[?&;#]/.test(out)) {
+    out = scrubSpacePrefixedQueryOrHash(out, 0, extraSecrets);
   }
   const redacted = redactLocalText(out, extraSecrets).trim();
   return (redacted || redactLocalText(fallbackDomain, extraSecrets)).slice(0, 200);
@@ -1181,6 +1446,15 @@ export function readLocalBrowserHistory(
   const domainFilter = options?.domain?.trim().toLowerCase();
   const extraSecrets = options?.extraSecrets;
   const domainLikePattern = domainFilter ? `%${escapeSqlLikePattern(domainFilter)}%` : undefined;
+  const maxScanRows = Math.max(limit * 20, 5_000);
+  const batchSize = Math.max(limit * 2, 100);
+  const sqlAuthorityLikeClause = (columnExpr: string): string => {
+    const lowered = `TRIM(LOWER(${columnExpr}))`;
+    const afterScheme = `SUBSTR(${lowered}, INSTR(${lowered}, '://') + 3)`;
+    const slashIdx = `INSTR(${afterScheme}, '/')`;
+    const authority = `CASE WHEN ${slashIdx} > 0 THEN SUBSTR(${afterScheme}, 1, ${slashIdx} - 1) ELSE ${afterScheme} END`;
+    return `(INSTR(${lowered}, '://') > 0 AND ${authority} LIKE ? ESCAPE '\\')`;
+  };
   const out: BrowserHistoryItem[] = [];
 
   if (profile.historyDbPath && existsSync(profile.historyDbPath)) {
@@ -1191,75 +1465,91 @@ export function readLocalBrowserHistory(
             db.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type='table' AND name='visits'`).get(),
           );
           const whereClauses: string[] = [];
-          const queryParams: Array<string | number> = [];
+          const baseParams: Array<string | number> = [];
           if (domainLikePattern) {
-            whereClauses.push("LOWER(u.url) LIKE ? ESCAPE '\\'");
-            queryParams.push(domainLikePattern);
+            whereClauses.push(sqlAuthorityLikeClause('u.url'));
+            baseParams.push(domainLikePattern);
           }
           if (sinceMs > 0) {
             whereClauses.push('u.last_visit_time >= ?');
-            queryParams.push(Math.max(0, (Math.floor(sinceMs) + CHROME_EPOCH_OFFSET_MS) * 1000 - 1000));
+            baseParams.push(Math.max(0, (Math.floor(sinceMs) + CHROME_EPOCH_OFFSET_MS) * 1000 - 1000));
           }
           const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-          queryParams.push(limit * 2);
-          const rows = hasVisits
-            ? db.query<{ url: string; title: string | null; visit_count: number; last_visit_time: number; transition: number | null }, Array<string | number>>(
-                `SELECT u.url, u.title, u.visit_count, u.last_visit_time,
-                        (SELECT v.transition FROM visits v WHERE v.url = u.id ORDER BY v.visit_time DESC LIMIT 1) AS transition
-                 FROM urls u ${whereSql} ORDER BY u.last_visit_time DESC LIMIT ?`,
-              ).all(...queryParams)
-            : db.query<{ url: string; title: string | null; visit_count: number; last_visit_time: number }, Array<string | number>>(
-                `SELECT u.url, u.title, u.visit_count, u.last_visit_time FROM urls u ${whereSql} ORDER BY u.last_visit_time DESC LIMIT ?`,
-              ).all(...queryParams).map((r) => ({ ...r, transition: null as number | null }));
-          for (const r of rows) {
-            const safe = sanitizeBrowserHistoryUrl(r.url, extraSecrets);
-            if (!safe) continue;
-            if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
-            const lastVisitAt = Math.max(0, Math.floor(r.last_visit_time / 1000) - CHROME_EPOCH_OFFSET_MS);
-            if (sinceMs > 0 && lastVisitAt < sinceMs) continue;
-            out.push({
-              url: safe.url,
-              domain: safe.domain,
-              title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
-              visitCount: Math.max(1, r.visit_count),
-              lastVisitAt,
-              ...(r.transition !== null ? { transition: decodeChromiumTransition(r.transition) } : {}),
-              source: 'history',
-              browser: profile.browser,
-            });
-            if (out.length >= limit) break;
+          let offset = 0;
+          let scanned = 0;
+          while (out.length < limit && scanned < maxScanRows) {
+            const batchLimit = Math.min(batchSize, maxScanRows - scanned);
+            const rows = hasVisits
+              ? db.query<{ url: string; title: string | null; visit_count: number; last_visit_time: number; transition: number | null }, Array<string | number>>(
+                  `SELECT u.url, u.title, u.visit_count, u.last_visit_time,
+                          (SELECT v.transition FROM visits v WHERE v.url = u.id ORDER BY v.visit_time DESC LIMIT 1) AS transition
+                   FROM urls u ${whereSql} ORDER BY u.last_visit_time DESC, u.rowid DESC LIMIT ? OFFSET ?`,
+                ).all(...baseParams, batchLimit, offset)
+              : db.query<{ url: string; title: string | null; visit_count: number; last_visit_time: number }, Array<string | number>>(
+                  `SELECT u.url, u.title, u.visit_count, u.last_visit_time FROM urls u ${whereSql} ORDER BY u.last_visit_time DESC, u.rowid DESC LIMIT ? OFFSET ?`,
+                ).all(...baseParams, batchLimit, offset).map((r) => ({ ...r, transition: null as number | null }));
+            if (rows.length === 0) break;
+            scanned += rows.length;
+            offset += rows.length;
+            for (const r of rows) {
+              const safe = sanitizeBrowserHistoryUrl(r.url, extraSecrets);
+              if (!safe) continue;
+              if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
+              const lastVisitAt = Math.max(0, Math.floor(r.last_visit_time / 1000) - CHROME_EPOCH_OFFSET_MS);
+              if (sinceMs > 0 && lastVisitAt < sinceMs) continue;
+              out.push({
+                url: safe.url,
+                domain: safe.domain,
+                title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
+                visitCount: Math.max(1, r.visit_count),
+                lastVisitAt,
+                ...(r.transition !== null ? { transition: decodeChromiumTransition(r.transition) } : {}),
+                source: 'history',
+                browser: profile.browser,
+              });
+              if (out.length >= limit) break;
+            }
+            if (rows.length < batchLimit) break;
           }
         } else if (profile.family === 'firefox') {
           const placesWhere: string[] = ['last_visit_date IS NOT NULL'];
-          const placesParams: Array<string | number> = [];
+          const placesBaseParams: Array<string | number> = [];
           if (domainLikePattern) {
-            placesWhere.push("LOWER(url) LIKE ? ESCAPE '\\'");
-            placesParams.push(domainLikePattern);
+            placesWhere.push(sqlAuthorityLikeClause('url'));
+            placesBaseParams.push(domainLikePattern);
           }
           if (sinceMs > 0) {
             placesWhere.push('last_visit_date >= ?');
-            placesParams.push(Math.floor(sinceMs) * 1000);
+            placesBaseParams.push(Math.floor(sinceMs) * 1000);
           }
-          placesParams.push(limit * 2);
-          const rows = db.query<{ url: string; title: string | null; visit_count: number; last_visit_date: number | null }, Array<string | number>>(
-            `SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE ${placesWhere.join(' AND ')} ORDER BY last_visit_date DESC LIMIT ?`,
-          ).all(...placesParams);
-          for (const r of rows) {
-            const safe = sanitizeBrowserHistoryUrl(r.url, extraSecrets);
-            if (!safe) continue;
-            if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
-            const lastVisitAt = Math.max(0, Math.floor((r.last_visit_date ?? 0) / 1000));
-            if (sinceMs > 0 && lastVisitAt < sinceMs) continue;
-            out.push({
-              url: safe.url,
-              domain: safe.domain,
-              title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
-              visitCount: Math.max(1, r.visit_count),
-              lastVisitAt,
-              source: 'history',
-              browser: profile.browser,
-            });
-            if (out.length >= limit) break;
+          let offset = 0;
+          let scanned = 0;
+          while (out.length < limit && scanned < maxScanRows) {
+            const batchLimit = Math.min(batchSize, maxScanRows - scanned);
+            const rows = db.query<{ url: string; title: string | null; visit_count: number; last_visit_date: number | null }, Array<string | number>>(
+              `SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE ${placesWhere.join(' AND ')} ORDER BY last_visit_date DESC, rowid DESC LIMIT ? OFFSET ?`,
+            ).all(...placesBaseParams, batchLimit, offset);
+            if (rows.length === 0) break;
+            scanned += rows.length;
+            offset += rows.length;
+            for (const r of rows) {
+              const safe = sanitizeBrowserHistoryUrl(r.url, extraSecrets);
+              if (!safe) continue;
+              if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
+              const lastVisitAt = Math.max(0, Math.floor((r.last_visit_date ?? 0) / 1000));
+              if (sinceMs > 0 && lastVisitAt < sinceMs) continue;
+              out.push({
+                url: safe.url,
+                domain: safe.domain,
+                title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
+                visitCount: Math.max(1, r.visit_count),
+                lastVisitAt,
+                source: 'history',
+                browser: profile.browser,
+              });
+              if (out.length >= limit) break;
+            }
+            if (rows.length < batchLimit) break;
           }
           // Also read Firefox bookmarks from moz_bookmarks if present
           if ((options?.includeBookmarks ?? true) && out.length < limit) {
@@ -1268,78 +1558,94 @@ export function readLocalBrowserHistory(
             );
             if (hasBookmarks) {
               const bWhere: string[] = ['b.type = 1'];
-              const bParams: Array<string | number> = [];
+              const bBaseParams: Array<string | number> = [];
               if (domainLikePattern) {
-                bWhere.push("LOWER(p.url) LIKE ? ESCAPE '\\'");
-                bParams.push(domainLikePattern);
+                bWhere.push(sqlAuthorityLikeClause('p.url'));
+                bBaseParams.push(domainLikePattern);
               }
               if (sinceMs > 0) {
                 bWhere.push('b.dateAdded >= ?');
-                bParams.push(Math.floor(sinceMs) * 1000);
+                bBaseParams.push(Math.floor(sinceMs) * 1000);
               }
-              bParams.push(limit * 2);
-              const bRows = db.query<{ url: string; title: string | null; dateAdded: number | null }, Array<string | number>>(
-                `SELECT p.url AS url, COALESCE(b.title, p.title) AS title, b.dateAdded AS dateAdded
-                 FROM moz_bookmarks b
-                 JOIN moz_places p ON p.id = b.fk
-                 WHERE ${bWhere.join(' AND ')}
-                 ORDER BY b.dateAdded DESC LIMIT ?`,
-              ).all(...bParams);
-              for (const r of bRows) {
-                const safe = sanitizeBrowserHistoryUrl(r.url, extraSecrets);
-                if (!safe) continue;
-                if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
-                const addedAt = Math.max(0, Math.floor((r.dateAdded ?? 0) / 1000));
-                if (sinceMs > 0 && addedAt < sinceMs) continue;
-                out.push({
-                  url: safe.url,
-                  domain: safe.domain,
-                  title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
-                  visitCount: 1,
-                  lastVisitAt: addedAt,
-                  source: 'bookmark',
-                  browser: profile.browser,
-                });
-                if (out.length >= limit) break;
+              let bOffset = 0;
+              let bScanned = 0;
+              while (out.length < limit && bScanned < maxScanRows) {
+                const batchLimit = Math.min(batchSize, maxScanRows - bScanned);
+                const bRows = db.query<{ url: string; title: string | null; dateAdded: number | null }, Array<string | number>>(
+                  `SELECT p.url AS url, COALESCE(b.title, p.title) AS title, b.dateAdded AS dateAdded
+                   FROM moz_bookmarks b
+                   JOIN moz_places p ON p.id = b.fk
+                   WHERE ${bWhere.join(' AND ')}
+                   ORDER BY b.dateAdded DESC, b.rowid DESC LIMIT ? OFFSET ?`,
+                ).all(...bBaseParams, batchLimit, bOffset);
+                if (bRows.length === 0) break;
+                bScanned += bRows.length;
+                bOffset += bRows.length;
+                for (const r of bRows) {
+                  const safe = sanitizeBrowserHistoryUrl(r.url, extraSecrets);
+                  if (!safe) continue;
+                  if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
+                  const addedAt = Math.max(0, Math.floor((r.dateAdded ?? 0) / 1000));
+                  if (sinceMs > 0 && addedAt < sinceMs) continue;
+                  out.push({
+                    url: safe.url,
+                    domain: safe.domain,
+                    title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
+                    visitCount: 1,
+                    lastVisitAt: addedAt,
+                    source: 'bookmark',
+                    browser: profile.browser,
+                  });
+                  if (out.length >= limit) break;
+                }
+                if (bRows.length < batchLimit) break;
               }
             }
           }
         } else if (profile.family === 'safari') {
           const safariWhere: string[] = [];
-          const safariParams: Array<string | number> = [];
+          const safariBaseParams: Array<string | number> = [];
           if (domainLikePattern) {
-            safariWhere.push("LOWER(hi.url) LIKE ? ESCAPE '\\'");
-            safariParams.push(domainLikePattern);
+            safariWhere.push(sqlAuthorityLikeClause('hi.url'));
+            safariBaseParams.push(domainLikePattern);
           }
           if (sinceMs > 0) {
             safariWhere.push('hv.visit_time >= ?');
-            safariParams.push((sinceMs - SAFARI_EPOCH_OFFSET_MS - 1) / 1000);
+            safariBaseParams.push((sinceMs - SAFARI_EPOCH_OFFSET_MS - 1) / 1000);
           }
           const safariWhereSql = safariWhere.length > 0 ? `WHERE ${safariWhere.join(' AND ')}` : '';
-          safariParams.push(limit * 2);
-          const rows = db.query<{ url: string; title: string | null; visit_count: number; visit_time: number }, Array<string | number>>(
-            `SELECT hi.url AS url, hv.title AS title, hi.visit_count AS visit_count, hv.visit_time AS visit_time
-             FROM history_items hi
-             JOIN history_visits hv ON hv.history_item = hi.id
-             ${safariWhereSql}
-             ORDER BY hv.visit_time DESC LIMIT ?`,
-          ).all(...safariParams);
-          for (const r of rows) {
-            const safe = sanitizeBrowserHistoryUrl(r.url, extraSecrets);
-            if (!safe) continue;
-            if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
-            const lastVisitAt = Math.max(0, Math.floor(r.visit_time * 1000) + SAFARI_EPOCH_OFFSET_MS);
-            if (sinceMs > 0 && lastVisitAt < sinceMs) continue;
-            out.push({
-              url: safe.url,
-              domain: safe.domain,
-              title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
-              visitCount: Math.max(1, r.visit_count),
-              lastVisitAt,
-              source: 'history',
-              browser: profile.browser,
-            });
-            if (out.length >= limit) break;
+          let offset = 0;
+          let scanned = 0;
+          while (out.length < limit && scanned < maxScanRows) {
+            const batchLimit = Math.min(batchSize, maxScanRows - scanned);
+            const rows = db.query<{ url: string; title: string | null; visit_count: number; visit_time: number }, Array<string | number>>(
+              `SELECT hi.url AS url, hv.title AS title, hi.visit_count AS visit_count, hv.visit_time AS visit_time
+               FROM history_items hi
+               JOIN history_visits hv ON hv.history_item = hi.id
+               ${safariWhereSql}
+               ORDER BY hv.visit_time DESC, hv.rowid DESC LIMIT ? OFFSET ?`,
+            ).all(...safariBaseParams, batchLimit, offset);
+            if (rows.length === 0) break;
+            scanned += rows.length;
+            offset += rows.length;
+            for (const r of rows) {
+              const safe = sanitizeBrowserHistoryUrl(r.url, extraSecrets);
+              if (!safe) continue;
+              if (domainFilter && safe.domain !== domainFilter && !safe.domain.endsWith(`.${domainFilter}`)) continue;
+              const lastVisitAt = Math.max(0, Math.floor(r.visit_time * 1000) + SAFARI_EPOCH_OFFSET_MS);
+              if (sinceMs > 0 && lastVisitAt < sinceMs) continue;
+              out.push({
+                url: safe.url,
+                domain: safe.domain,
+                title: sanitizeBrowserHistoryTitle(r.title, safe.domain, extraSecrets),
+                visitCount: Math.max(1, r.visit_count),
+                lastVisitAt,
+                source: 'history',
+                browser: profile.browser,
+              });
+              if (out.length >= limit) break;
+            }
+            if (rows.length < batchLimit) break;
           }
         }
       });

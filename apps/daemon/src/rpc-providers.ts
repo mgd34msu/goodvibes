@@ -1,8 +1,8 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { DriverIdSchema, type ModuleContext } from '@goodvibes/contracts';
+import { DriverIdSchema, type DriverId, type ModuleContext } from '@goodvibes/contracts';
 import { ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
 import {
@@ -45,13 +45,68 @@ import {
   requestRpcTransportStorage,
   validateWorkspacePath,
 } from './auth-principals.ts';
-import type { ActiveSubscriptionFlow, DaemonContext } from './daemon-context.ts';
+import type { ActiveSubscriptionFlow, DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
 import {
   findUntrustedMcpSecretRef,
+  normalizeMcpUrlForComparison,
   resolveMcpRecordSecretRefs,
   runWithMcpServerLock,
   valueContainsMcpSecretRef,
 } from './mcp-manager.ts';
+
+const mcpOAuthFlowMeta = new WeakMap<
+  PendingMcpOAuthFlow,
+  { readonly existedAtStart: boolean; readonly expectedServerUrl: string }
+>();
+
+function readPinStoreServerEntry(
+  filePath: string,
+  serverKey: string,
+): { readonly fileExisted: boolean; readonly entry: unknown } {
+  if (!existsSync(filePath)) return { fileExisted: false, entry: undefined };
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      readonly version?: unknown;
+      readonly servers?: Record<string, unknown>;
+    };
+    const entry =
+      parsed && typeof parsed === 'object' && parsed.servers && Object.prototype.hasOwnProperty.call(parsed.servers, serverKey)
+        ? structuredClone(parsed.servers[serverKey])
+        : undefined;
+    return { fileExisted: true, entry };
+  } catch {
+    return { fileExisted: true, entry: undefined };
+  }
+}
+
+function rollbackPinStoreServerEntry(
+  filePath: string,
+  serverKey: string,
+  prior: { readonly fileExisted: boolean; readonly entry: unknown },
+): void {
+  try {
+    if (!existsSync(filePath)) return;
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      readonly version?: unknown;
+      servers?: Record<string, unknown>;
+    };
+    if (!parsed || typeof parsed !== 'object' || !parsed.servers || typeof parsed.servers !== 'object') return;
+    if (prior.entry === undefined) {
+      delete parsed.servers[serverKey];
+    } else {
+      parsed.servers[serverKey] = prior.entry;
+    }
+    if (!prior.fileExisted && Object.keys(parsed.servers).length === 0) {
+      try { unlinkSync(filePath); } catch { /* ignore */ }
+      return;
+    }
+    const tmpPath = `${filePath}.rb-${randomBytes(6).toString('hex')}`;
+    writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmpPath, filePath);
+  } catch {
+    // Best-effort rollback; preserve original reconnect error
+  }
+}
 
 const MAX_SUBSCRIPTION_FLOWS = 64;
 const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;
@@ -153,6 +208,15 @@ export function registerProviderRpcs(
     },
   });
 
+  const isDriverAllowedByManagedPolicy = (driverId: DriverId): boolean => {
+    try {
+      assertDriverAllowedByManagedPolicy(driverId);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   ctx.registerRpc({
     method: 'drivers.usage',
     riskClass: 'read',
@@ -163,9 +227,12 @@ export function registerProviderRpcs(
       forceRefresh: z.boolean().optional(),
     }).optional(),
     handler: async (p) => {
+      if (p?.driverId) {
+        assertDriverAllowedByManagedPolicy(p.driverId);
+      }
       const targets = p?.driverId
         ? [drivers.get(p.driverId)].filter((d): d is AgentDriver => Boolean(d && !d.e2eTestingPaused))
-        : drivers.list().filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused);
+        : drivers.list().filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused && isDriverAllowedByManagedPolicy(d.id));
       const results = await Promise.all(
         targets.map((d) => harnessProviderService.getUsage(d.id, { profileId: p?.profileId, forceRefresh: p?.forceRefresh })),
       );
@@ -184,6 +251,7 @@ export function registerProviderRpcs(
     }),
     handler: async (p) => {
       if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      assertDriverAllowedByManagedPolicy(p.driverId);
       const models = await harnessProviderService.getModels(p.driverId, {
         profileId: p.profileId,
         forceRefresh: p.forceRefresh,
@@ -202,6 +270,7 @@ export function registerProviderRpcs(
     }),
     handler: async (p) => {
       if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      assertDriverAllowedByManagedPolicy(p.driverId);
       return harnessProviderService.authStatus(p.driverId, p.profileId);
     },
   });
@@ -218,6 +287,7 @@ export function registerProviderRpcs(
     }),
     handler: async (p) => {
       if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      assertDriverAllowedByManagedPolicy(p.driverId);
       return harnessProviderService.startAuthLogin(p.driverId, {
         method: p.method,
         profileId: p.profileId,
@@ -236,6 +306,7 @@ export function registerProviderRpcs(
     }),
     handler: async (p) => {
       if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      assertDriverAllowedByManagedPolicy(p.driverId);
       return { flow: harnessProviderService.getAuthFlow(p.driverId, p.flowId) ?? null };
     },
   });
@@ -252,6 +323,7 @@ export function registerProviderRpcs(
     }),
     handler: async (p) => {
       if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      assertDriverAllowedByManagedPolicy(p.driverId);
       return harnessProviderService.submitAuthCode(p.driverId, p.flowId, p.code, p.profileId);
     },
   });
@@ -266,6 +338,7 @@ export function registerProviderRpcs(
     }),
     handler: async (p) => {
       if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      assertDriverAllowedByManagedPolicy(p.driverId);
       return { cancelled: await harnessProviderService.cancelAuthLogin(p.driverId, p.flowId) };
     },
   });
@@ -280,6 +353,7 @@ export function registerProviderRpcs(
     }),
     handler: async (p) => {
       if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      assertDriverAllowedByManagedPolicy(p.driverId);
       return harnessProviderService.logoutAuth(p.driverId, p.profileId);
     },
   });
@@ -459,6 +533,9 @@ export function registerProviderRpcs(
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
+      for (const [st, flow] of [...pendingMcpOAuthFlows.entries()]) {
+        if (flow.serverId === p.id) pendingMcpOAuthFlows.delete(st);
+      }
       const dbDeleted = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(p.id).changes > 0;
       const headersDeleted = secrets.delete(`mcp.${p.id}.headers`);
       const envDeleted = secrets.delete(`mcp.${p.id}.env`);
@@ -493,6 +570,9 @@ export function registerProviderRpcs(
       reconnect: z.boolean().optional(),
     }),
     handler: async (p) => runWithMcpServerLock(mcpServerLocks, p.id, async () => {
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
       const liveClient = mcpClients.get(p.id);
         const persisted = sink.db.query<{
           id: string;
@@ -503,9 +583,11 @@ export function registerProviderRpcs(
           use_bubblewrap: number;
           boundary: string | null;
           isolate_network: number;
+          expected_digest: string | null;
           explicit_tools_pin: number;
+          updated_at: number;
         }, [string]>(
-          'SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, explicit_tools_pin FROM mcp_servers WHERE id = ?',
+          'SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin, updated_at FROM mcp_servers WHERE id = ?',
         ).get(p.id);
 
         const transport: 'stdio' | 'http' | 'sse' =
@@ -519,15 +601,41 @@ export function registerProviderRpcs(
             ? persisted.boundary
             : undefined;
 
+        const configuredEndpoint =
+          liveClient
+            ? canonicalizeMcpPinEndpoint(liveClient.client.getPinEndpoint())
+            : persisted && (url || (command && command.length > 0))
+              ? resolveMcpPinEndpoint({
+                  transport,
+                  ...(url !== undefined ? { url } : {}),
+                  ...(command !== undefined ? { command } : {}),
+                })
+              : undefined;
+
         let resolvedEndpoint = p.endpoint
           ? canonicalizeMcpPinEndpoint(p.endpoint)
-          : liveClient
-            ? canonicalizeMcpPinEndpoint(liveClient.client.getPinEndpoint())
-            : resolveMcpPinEndpoint({
+          : configuredEndpoint
+            ?? resolveMcpPinEndpoint({
                 transport,
                 ...(url !== undefined ? { url } : {}),
                 ...(command !== undefined ? { command } : {}),
               });
+
+        const canReconnect = Boolean((liveClient || persisted) && (url || (command && command.length > 0)));
+        if (p.reconnect === true && !canReconnect) {
+          throw new Error(`Cannot reconnect MCP server "${p.id}": server is neither connected nor persisted`);
+        }
+        if (
+          p.endpoint !== undefined
+          && p.reconnect !== false
+          && canReconnect
+          && configuredEndpoint !== undefined
+          && resolvedEndpoint !== configuredEndpoint
+        ) {
+          throw new Error(
+            `Refused mcp.repin for "${p.id}": explicit endpoint "${resolvedEndpoint}" does not match configured server endpoint "${configuredEndpoint}" while reconnect is enabled`,
+          );
+        }
 
         const liveHeaders = liveClient?.client.config.headers;
         let liveEnv: Record<string, string> | undefined;
@@ -627,6 +735,15 @@ export function registerProviderRpcs(
           }
         }
 
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+
+        const pinServerKeyStr = `${p.id}::${canonicalizeMcpPinEndpoint(resolvedEndpoint)}`;
+        const priorPinSnapshot = readPinStoreServerEntry(mcpPinStore.filePath, pinServerKeyStr);
+        const priorExpectedDigest = persisted?.expected_digest ?? null;
+        const priorUpdatedAt = persisted?.updated_at ?? Date.now();
+
         const pin = mcpPinStore.repinServerToolSchemas(p.id, resolvedEndpoint, toolsToPin);
         const repinnedDigest = createHash('sha256')
           .update(
@@ -643,10 +760,6 @@ export function registerProviderRpcs(
           sink.db.query('UPDATE mcp_servers SET expected_digest = ?, updated_at = ? WHERE id = ?').run(repinnedDigest, Date.now(), p.id);
         }
 
-        const canReconnect = Boolean((liveClient || persisted) && (url || (command && command.length > 0)));
-        if (p.reconnect === true && !canReconnect) {
-          throw new Error(`Cannot reconnect MCP server "${p.id}": server is neither connected nor persisted`);
-        }
         const nextReconnectCfg = p.reconnect !== false && canReconnect
           ? {
               id: p.id,
@@ -670,8 +783,22 @@ export function registerProviderRpcs(
           : null;
 
         if (nextReconnectCfg) {
-          const reconnected = await daemon.connectAndPersistMcpServer(nextReconnectCfg);
-          return { ok: true, ...pin, reconnected: true, toolNames: reconnected.toolNames };
+          try {
+            const reconnected = await daemon.connectAndPersistMcpServer(nextReconnectCfg);
+            return { ok: true, ...pin, reconnected: true, toolNames: reconnected.toolNames };
+          } catch (reconnectErr) {
+            rollbackPinStoreServerEntry(mcpPinStore.filePath, pin.serverKey, priorPinSnapshot);
+            if (persisted && !sink.isClosed()) {
+              try {
+                sink.db
+                  .query('UPDATE mcp_servers SET expected_digest = ?, updated_at = ? WHERE id = ?')
+                  .run(priorExpectedDigest, priorUpdatedAt, p.id);
+              } catch {
+                // Best-effort rollback
+              }
+            }
+            throw reconnectErr;
+          }
         }
         return { ok: true, ...pin, reconnected: false };
       }),
@@ -691,7 +818,18 @@ export function registerProviderRpcs(
       allowHttp: z.boolean().optional(),
     }),
     handler: async (p) => {
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
       const validatedRedirectUri = validateMcpOAuthRedirectUri(p.redirectUri);
+      const existingLive = mcpClients.get(p.id);
+      const existingPersisted = sink.db
+        .query<{ url: string | null }, [string]>('SELECT url FROM mcp_servers WHERE id = ?')
+        .get(p.id);
+      const existedAtStart = Boolean(existingLive || existingPersisted);
+      const expectedServerUrl = normalizeMcpUrlForComparison(
+        existingLive?.client.config.url ?? existingPersisted?.url ?? p.serverUrl,
+      );
       const fetchOpts = { ...(p.allowHttp ? { allowHttp: true } : {}) };
       const prm = await discoverProtectedResourceMetadata(p.serverUrl, fetchOpts);
       const authServerUrl = prm.authorization_servers[0];
@@ -717,6 +855,9 @@ export function registerProviderRpcs(
           fetchOpts,
         );
       }
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
       const auth = buildMcpOAuthPkceAuthorization({
         asMetadata,
         clientId: registration.clientId,
@@ -735,7 +876,7 @@ export function registerProviderRpcs(
         if (oldest === undefined) break;
         pendingMcpOAuthFlows.delete(oldest);
       }
-      pendingMcpOAuthFlows.set(auth.state, {
+      const flowRecord: PendingMcpOAuthFlow = {
         serverId: p.id,
         serverUrl: prm.resource,
         redirectUri: validatedRedirectUri,
@@ -743,7 +884,9 @@ export function registerProviderRpcs(
         asMetadata,
         registration,
         createdAt: now,
-      });
+      };
+      mcpOAuthFlowMeta.set(flowRecord, { existedAtStart, expectedServerUrl });
+      pendingMcpOAuthFlows.set(auth.state, flowRecord);
       return {
         state: auth.state,
         authorizationUrl: auth.authorizationUrl,
@@ -765,33 +908,73 @@ export function registerProviderRpcs(
       allowHttp: z.boolean().optional(),
     }),
     handler: async (p) => {
-      const pending = pendingMcpOAuthFlows.get(p.state);
-      pendingMcpOAuthFlows.delete(p.state);
-      if (!pending || Date.now() - pending.createdAt > 10 * 60_000) {
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+        throw new Error('Daemon shutting down');
+      }
+      const initialPending = pendingMcpOAuthFlows.get(p.state);
+      if (!initialPending || Date.now() - initialPending.createdAt > 10 * 60_000) {
+        pendingMcpOAuthFlows.delete(p.state);
         throw new Error('Invalid or expired MCP OAuth state');
       }
-      const token = await exchangeMcpOAuthCode(
-        {
-          asMetadata: pending.asMetadata,
-          registration: pending.registration,
-          code: p.code,
-          codeVerifier: pending.codeVerifier,
-          redirectUri: pending.redirectUri,
-          resourceUrl: pending.serverUrl,
-          ...(p.iss !== undefined ? { callbackIss: p.iss } : {}),
-        },
-        { ...(p.allowHttp ? { allowHttp: true } : {}) },
-      );
-      const oauthSuffix = mcpOAuthSecretKey(pending.serverId).slice('GOODVIBES_MCP_OAUTH_'.length);
-      secrets.set(`GOODVIBES_MCP_OAUTH_${oauthSuffix}`, JSON.stringify(token), 'daemon-needed');
-      return {
-        ok: true,
-        serverId: pending.serverId,
-        issuer: token.issuer,
-        resource: token.resource,
-        ...(token.expiresAt !== undefined ? { expiresAt: token.expiresAt } : {}),
-        hasRefreshToken: Boolean(token.refreshToken),
-      };
+      return runWithMcpServerLock(mcpServerLocks, initialPending.serverId, async () => {
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        const pending = pendingMcpOAuthFlows.get(p.state);
+        pendingMcpOAuthFlows.delete(p.state);
+        if (!pending || pending !== initialPending || Date.now() - pending.createdAt > 10 * 60_000) {
+          throw new Error('Invalid or expired MCP OAuth state');
+        }
+        const assertServerStillMatches = (): void => {
+          const liveEntry = mcpClients.get(pending.serverId);
+          const persistedRow = sink.db
+            .query<{ transport: string; url: string | null }, [string]>('SELECT transport, url FROM mcp_servers WHERE id = ?')
+            .get(pending.serverId);
+          const meta = mcpOAuthFlowMeta.get(pending);
+          if (meta?.existedAtStart && !liveEntry && !persistedRow) {
+            throw new Error(`MCP server "${pending.serverId}" was removed before OAuth completed`);
+          }
+          if (liveEntry || persistedRow) {
+            const currentTransport = liveEntry?.client.config.transport ?? persistedRow?.transport;
+            if (currentTransport !== 'http' && currentTransport !== 'sse') {
+              throw new Error(`MCP server "${pending.serverId}" was retargeted to non-HTTP transport before OAuth completed`);
+            }
+            const currentUrl = normalizeMcpUrlForComparison(liveEntry?.client.config.url ?? persistedRow?.url ?? undefined);
+            const expectedUrl = meta?.expectedServerUrl ?? normalizeMcpUrlForComparison(pending.serverUrl);
+            const resourceUrl = normalizeMcpUrlForComparison(pending.serverUrl);
+            if (currentUrl && currentUrl !== expectedUrl && currentUrl !== resourceUrl) {
+              throw new Error(`MCP server "${pending.serverId}" was retargeted before OAuth completed`);
+            }
+          }
+        };
+        assertServerStillMatches();
+        const token = await exchangeMcpOAuthCode(
+          {
+            asMetadata: pending.asMetadata,
+            registration: pending.registration,
+            code: p.code,
+            codeVerifier: pending.codeVerifier,
+            redirectUri: pending.redirectUri,
+            resourceUrl: pending.serverUrl,
+            ...(p.iss !== undefined ? { callbackIss: p.iss } : {}),
+          },
+          { ...(p.allowHttp ? { allowHttp: true } : {}) },
+        );
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        assertServerStillMatches();
+        const oauthSuffix = mcpOAuthSecretKey(pending.serverId).slice('GOODVIBES_MCP_OAUTH_'.length);
+        secrets.set(`GOODVIBES_MCP_OAUTH_${oauthSuffix}`, JSON.stringify(token), 'daemon-needed');
+        return {
+          ok: true,
+          serverId: pending.serverId,
+          issuer: token.issuer,
+          resource: token.resource,
+          ...(token.expiresAt !== undefined ? { expiresAt: token.expiresAt } : {}),
+          hasRefreshToken: Boolean(token.refreshToken),
+        };
+      });
     },
   });
 
@@ -1450,6 +1633,9 @@ export function registerProviderRpcs(
       remote: z.boolean().optional(),
     }),
     handler: async (p) => {
+      if (p.provider === 'claude-code' || p.provider === 'codex') {
+        assertDriverAllowedByManagedPolicy(p.provider);
+      }
       pruneSubscriptionFlows(Date.now(), true);
       const flowId = `sub_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
       const flowEpoch = bumpProviderFlowEpoch(p.provider);
@@ -1545,6 +1731,8 @@ export function registerProviderRpcs(
               secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
               if (bundle.refreshToken) {
                 secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
+              } else {
+                secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
               }
               nativeDriver?.providerHealth.clearProvider('openai-codex');
               rec.status = 'authorized';
@@ -1647,6 +1835,9 @@ export function registerProviderRpcs(
       }
       const harnessStatus = started.status === 'succeeded' ? 'authorized' : started.status === 'failed' ? 'error' : 'pending';
       const harnessTtlMs = 10 * 60 * 1000;
+      const safeStartedError = started.error
+        ? redactLocalText(started.error, daemon.secretValuesProvider())
+        : undefined;
       const harnessRec: ActiveSubscriptionFlow = {
         flowId,
         provider: p.provider,
@@ -1654,7 +1845,7 @@ export function registerProviderRpcs(
         status: harnessStatus,
         ...(harnessStatus !== 'pending' ? { completedAt: Date.now() } : {}),
         authorizationUrl: started.authUrl,
-        message: started.error,
+        message: safeStartedError,
         harnessFlowId: started.flowId,
         expiresAt: Date.now() + harnessTtlMs,
       };
@@ -1669,7 +1860,7 @@ export function registerProviderRpcs(
         kind: 'harness' as const,
         status: harnessStatus,
         authorizationUrl: started.authUrl,
-        message: started.error,
+        message: safeStartedError,
         expiresInSec: 600,
       };
     },
@@ -1718,7 +1909,9 @@ export function registerProviderRpcs(
             } else if (polled.status === 'error') {
               rec.status = 'error';
               rec.completedAt = Date.now();
-              rec.message = polled.error || 'GitHub Copilot sign-in failed.';
+              rec.message = polled.error
+                ? redactLocalText(polled.error, daemon.secretValuesProvider())
+                : 'GitHub Copilot sign-in failed.';
               cleanupSubscriptionFlow(p.flowId);
             }
           }
@@ -1737,7 +1930,9 @@ export function registerProviderRpcs(
           } else if (snap.status === 'failed') {
             rec.status = 'error';
             rec.completedAt = Date.now();
-            rec.message = snap.error ?? 'Sign-in failed.';
+            rec.message = snap.error
+              ? redactLocalText(snap.error, daemon.secretValuesProvider())
+              : 'Sign-in failed.';
             cleanupSubscriptionFlow(p.flowId);
           } else if (snap.status === 'cancelled') {
             rec.status = 'cancelled';
@@ -1807,6 +2002,8 @@ export function registerProviderRpcs(
           secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
           if (bundle.refreshToken) {
             secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
+          } else {
+            secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
           }
           nativeDriver?.providerHealth.clearProvider('openai-codex');
           rec.status = 'authorized';
@@ -1817,6 +2014,7 @@ export function registerProviderRpcs(
           return { status: 'authorized' as const, provider: rec.provider, message: rec.message };
         }
         if (rec.kind === 'harness' && rec.harnessFlowId && (rec.provider === 'claude-code' || rec.provider === 'codex')) {
+          assertDriverAllowedByManagedPolicy(rec.provider);
           const res = await harnessProviderService.submitAuthCode(rec.provider, rec.harnessFlowId, p.codeOrUrl.trim());
           if (!isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
             cleanupSubscriptionFlow(p.flowId);
@@ -1827,7 +2025,9 @@ export function registerProviderRpcs(
             rec.completedAt = Date.now();
             cleanupSubscriptionFlow(p.flowId);
           }
-          rec.message = res.error ?? (rec.status === 'authorized' ? `Signed in to ${rec.provider}.` : undefined);
+          rec.message = res.error
+            ? redactLocalText(res.error, daemon.secretValuesProvider())
+            : (rec.status === 'authorized' ? `Signed in to ${rec.provider}.` : undefined);
           return { status: rec.status, provider: rec.provider, ...(rec.message ? { message: rec.message } : {}) };
         }
         throw new Error(`Flow "${p.flowId}" does not accept manual code completion`);

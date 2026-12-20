@@ -1026,9 +1026,12 @@ describe('+ /fixes', () => {
         expect(
           db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_cluster_config_replica').get()?.c,
         ).toBe(0);
-        expect(
-          db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_cluster_meta').get()?.c,
-        ).toBe(0);
+        const remainingMetaKeys = db
+          .query<{ key: string }, []>('SELECT key FROM mod_cluster_meta ORDER BY key')
+          .all()
+          .map((r) => r.key);
+        // All group-scoped metadata keys are cleared; only the monotonic anti-replay sequence floor persists
+        expect(remainingMetaKeys).toEqual(['envelope_seq_floor']);
       } finally {
         failDelete = false;
         dropTrigger(db, 'fail_create_group');

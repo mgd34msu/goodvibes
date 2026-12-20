@@ -648,6 +648,8 @@ export function roleLinesToCells(roleLines: readonly RoleLine[], isLight = false
  * Synchronous-read / async-WASM-fill syntax highlighter with bounded FIFO cache (200 entries),
  * theme-independent cached `RoleLine[]`, repaint callbacks, and deterministic `settle()`.
  */
+export const MAX_HIGHLIGHT_INPUT_CHARS = 512 * 1024;
+
 export class SyntaxHighlighter {
   private readonly cache = new Map<string, RoleLine[]>();
   private readonly failed = new Set<string>();
@@ -667,6 +669,7 @@ export class SyntaxHighlighter {
   }
 
   highlight(code: string, lang: string, isStreaming = false): RoleLine[] | null {
+    if (code.length > MAX_HIGHLIGHT_INPUT_CHARS) return null;
     const langId = FENCE_TO_LANG_ID[lang.trim().toLowerCase()];
     if (!langId) return null;
     const key = `${langId}:${createHash('sha256').update(code).digest('hex').slice(0, 16)}`;

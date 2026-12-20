@@ -1677,4 +1677,215 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       db.close();
     }
   });
+
+  test('enforces recursion cycle, depth, and parent abort across approveStep, resumeRun, parentRunId, and cross-session resolveParentRunId isolation', async () => {
+    const db = new Database(':memory:');
+    try {
+      const sessionToRun = new Map<string, string>();
+      const eng = new WorkflowEngine(db, {
+        maxRecursionDepth: 3,
+        resolveParentRunId: (sid) => sessionToRun.get(sid),
+      });
+      eng.define({
+        id: 'wf_a',
+        name: 'Workflow A',
+        steps: [{ id: 'a1', name: 'Call B', prompt: 'call b' }],
+      });
+      eng.define({
+        id: 'wf_b',
+        name: 'Workflow B',
+        steps: [
+          { id: 'b_gate', name: 'Pause', kind: 'approval', prompt: 'Approve B' },
+          { id: 'b2', name: 'Call A or C', prompt: 'continue b', dependsOn: ['b_gate'] },
+        ],
+      });
+      eng.define({
+        id: 'wf_c',
+        name: 'Workflow C',
+        steps: [{ id: 'c1', name: 'Call D', prompt: 'call d' }],
+      });
+      eng.define({
+        id: 'wf_d',
+        name: 'Workflow D',
+        steps: [{ id: 'd1', name: 'Leaf D', prompt: 'leaf' }],
+      });
+
+      // 1. wf_a -> wf_b (pauses on approval), then approveStep(runB) attempts to invoke wf_a -> MUST fail cycle check!
+      let runBId = '';
+      const runA = await eng.run('wf_a', async () => {
+        const b = await eng.run('wf_b', async () => 'unused');
+        runBId = b.runId;
+        return `paused:${b.runId}`;
+      });
+      expect(runA.status).toBe('completed');
+      expect(runBId).toBeTruthy();
+
+      // Simulate approving runB out-of-band (no ALS parent frame!) where step b2 invokes wf_a
+      let cycleErr: Error | undefined;
+      const resumedCycle = await eng.approveStep(
+        { runId: runBId, stepId: 'b_gate', decision: 'approve' },
+        async () => {
+          try {
+            await eng.run('wf_a', async () => 'should not run');
+          } catch (e) {
+            cycleErr = e as Error;
+            throw e;
+          }
+          return 'bad';
+        },
+      );
+      expect(resumedCycle.status).toBe('failed');
+      expect(cycleErr?.message).toMatch(/Recursive workflow cycle detected.*wf_a/i);
+
+      // 2. Depth limit enforced persistently via parentRunId / resolveParentRunId across async boundaries (depth max = 3)
+      // Chain: runA (wf_a, depth 1) -> runB (wf_b, depth 2) -> runC (wf_c, depth 3) -> wf_d (depth 4 > 3 -> REJECTED!)
+      const runC = await eng.run(
+        'wf_c',
+        async (_step, _prior, _sig, ctx) => {
+          sessionToRun.set('sess_wf_c_step', ctx!.runId);
+          // Detached invocation simulating SessionEngine.drainOutbox losing ALS: callerSessionId maps to runC!
+          await expect(
+            eng.run('wf_d', async () => 'should not run', { callerSessionId: 'sess_wf_c_step' }),
+          ).rejects.toThrow(/recursion depth limit \(3\) exceeded/i);
+          return 'depth-checked';
+        },
+        { parentRunId: runBId },
+      );
+      expect(runC.status).toBe('completed');
+
+      // 3. Cross-session ALS isolation: unrelated owner session invoked while wf_a is active MUST NOT inherit wf_a's ALS frame
+      // (so calling wf_a from unrelated owner session succeeds instead of false-cycle error!)
+      let unrelatedSucceeded = false;
+      const outerA = await eng.run('wf_a', async () => {
+        // Inside wf_a's ALS frame, simulate SessionEngine.drainOutbox running an unrelated session 'sess_unrelated_owner'
+        // which is NOT in sessionToRun!
+        const unrelatedRun = await eng.run(
+          'wf_a',
+          async () => {
+            unrelatedSucceeded = true;
+            return 'unrelated-ok';
+          },
+          { callerSessionId: 'sess_unrelated_owner' },
+        );
+        expect(unrelatedRun.status).toBe('completed');
+        return 'outer-ok';
+      });
+      expect(outerA.status).toBe('completed');
+      expect(unrelatedSucceeded).toBe(true);
+
+      // 4. Active parent cancellation cascades to child run started via parentRunId without ALS
+      let childEntered!: () => void;
+      const childEnteredP = new Promise<void>((r) => { childEntered = r; });
+      let childSawAbort = false;
+      let parentRunId = '';
+      const parentP = eng.run('wf_a', async (_s, _p, sig, ctx) => {
+        parentRunId = ctx!.runId;
+        await new Promise<void>((resolve) => {
+          sig?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return 'aborted';
+      });
+      // Wait for parent run to register its active controller
+      while (!parentRunId) {
+        await Promise.resolve();
+      }
+      const childP = eng.run(
+        'wf_c',
+        async (_s, _p, sig) => {
+          childEntered();
+          await new Promise<void>((resolve) => {
+            if (sig?.aborted) {
+              childSawAbort = true;
+              resolve();
+              return;
+            }
+            sig?.addEventListener('abort', () => {
+              childSawAbort = true;
+              resolve();
+            }, { once: true });
+          });
+          return 'child-ended';
+        },
+        { parentRunId },
+      );
+      await childEnteredP;
+      expect(eng.cancelRun(parentRunId)).toBe(true);
+      const [parentFinal, childFinal] = await Promise.all([parentP, childP]);
+      expect(parentFinal.status).toBe('cancelled');
+      expect(childFinal.status).toBe('cancelled');
+      expect(childSawAbort).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('threads getExtraSecrets across all persisted/read workflow surfaces and redacts live inputs and outputs between steps', async () => {
+    const db = new Database(':memory:');
+    const opaqueVaultSecret = 'opaque_vault_tok_wf_774411_xyz';
+    const lateAddedSecret = 'late_vault_secret_wf_992288_abc';
+    const extraSecrets = [opaqueVaultSecret];
+    try {
+      const eng = new WorkflowEngine(db, {
+        getExtraSecrets: () => extraSecrets,
+      });
+
+      eng.define({
+        id: 'wf_secret_scrub',
+        name: `Deploy with ${opaqueVaultSecret}`,
+        steps: [
+          { id: 's1', name: 'Step 1', prompt: `Use {{token}} and ${opaqueVaultSecret}` },
+          { id: 's2', name: 'Step 2', prompt: 'Consume step 1 output with {{token}}', dependsOn: ['s1'] },
+        ],
+      });
+
+      // 1. Definition persisted & listed must never contain the opaque vault secret
+      const listedDefs = eng.list();
+      expect(JSON.stringify(listedDefs)).not.toContain(opaqueVaultSecret);
+      const rawDefRow = db.query<{ name: string; steps_json: string }, [string]>(
+        'SELECT name, steps_json FROM mod_workflows WHERE id = ?',
+      ).get('wf_secret_scrub')!;
+      expect(rawDefRow.name).not.toContain(opaqueVaultSecret);
+      expect(rawDefRow.steps_json).not.toContain(opaqueVaultSecret);
+
+      // 2. Live execution must scrub inputs AND step 1 outputs before propagating to step 2 AND before persisting
+      const observedPrompts: string[] = [];
+      const observedPriorOutputs: Array<Record<string, string>> = [];
+      const observedInputs: Array<Record<string, string> | undefined> = [];
+      const run = await eng.run(
+        'wf_secret_scrub',
+        async (step, prior, _sig, ctx) => {
+          observedPrompts.push(step.prompt);
+          observedPriorOutputs.push({ ...prior });
+          observedInputs.push(ctx?.inputs ? { ...ctx.inputs } : undefined);
+          if (step.id === 's1') {
+            return `Step1 produced ${opaqueVaultSecret} and ${lateAddedSecret}`;
+          }
+          return 'Step2 done';
+        },
+        { inputs: { token: opaqueVaultSecret } },
+      );
+
+      expect(run.status).toBe('completed');
+      expect(JSON.stringify(observedPrompts)).not.toContain(opaqueVaultSecret);
+      expect(JSON.stringify(observedPriorOutputs)).not.toContain(opaqueVaultSecret);
+      expect(JSON.stringify(observedInputs)).not.toContain(opaqueVaultSecret);
+      expect(JSON.stringify(run)).not.toContain(opaqueVaultSecret);
+
+      // Raw SQLite tables must not contain opaqueVaultSecret
+      const runRow = db.query<{ results_json: string; context_json: string }, [string]>(
+        'SELECT results_json, context_json FROM mod_workflow_runs WHERE run_id = ?',
+      ).get(run.runId)!;
+      expect(runRow.results_json).not.toContain(opaqueVaultSecret);
+      expect(runRow.context_json).not.toContain(opaqueVaultSecret);
+
+      // 3. Even a secret added to the vault AFTER persistence is scrubbed on read surfaces (listRuns / getRunDetail)
+      extraSecrets.push(lateAddedSecret);
+      const detail = eng.getRunDetail(run.runId);
+      const runs = eng.listRuns('wf_secret_scrub');
+      expect(JSON.stringify(detail)).not.toContain(lateAddedSecret);
+      expect(JSON.stringify(runs)).not.toContain(lateAddedSecret);
+    } finally {
+      db.close();
+    }
+  });
 });

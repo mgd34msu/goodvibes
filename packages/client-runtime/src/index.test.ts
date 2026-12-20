@@ -454,7 +454,7 @@ describe('client-runtime state reducer', () => {
     await expect(sseClient.call('shell.snapshot', {})).rejects.toThrow(/502/);
     sseClient.disconnect();
     releaseSseFetch(new Response('', { status: 200 }));
-    await sseConnectP;
+    await expect(sseConnectP).rejects.toThrow(/SSE connection aborted/);
     expect(sseClient.getState().connection).toBe('disconnected');
     await expect(sseClient.call('shell.snapshot', {})).rejects.toThrow('Client is closed');
 
@@ -1227,8 +1227,9 @@ describe('client-runtime state reducer', () => {
   });
 
   test('SSE 401 failure, auto WS->SSE 503 fallback, and stale WS error listener guard', async () => {
-    // 1. Direct SSE 401 transitions to disconnected, records lastError, and clears sseAbort
+    // 1. Direct SSE 401 transitions to disconnected, records lastError, aborts the failed stream, and clears sseAbort
     let capturedSseSignal: AbortSignal | undefined;
+    let sseAbortEventCount = 0;
     const sse401Client = new GoodVibesClient({
       wsUrl: 'ws://127.0.0.1:4878/ws',
       token: 'bad-tok',
@@ -1236,6 +1237,7 @@ describe('client-runtime state reducer', () => {
       reconnect: false,
       fetchImpl: (async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
         capturedSseSignal = init?.signal ?? undefined;
+        capturedSseSignal?.addEventListener('abort', () => { sseAbortEventCount += 1; });
         return new Response('Unauthorized', { status: 401 });
       }) as typeof fetch,
     });
@@ -1243,9 +1245,11 @@ describe('client-runtime state reducer', () => {
     expect(sse401Client.getState().connection).toBe('disconnected');
     expect(sse401Client.getState().lastError).toBe('SSE connection failed (401)');
     expect(capturedSseSignal).toBeInstanceOf(AbortSignal);
-    // Calling disconnect() after failed connectSse must NOT abort the old controller because sseAbort was cleared
+    // Non-OK SSE response aborts its own AbortController immediately and clears sseAbort
+    expect(capturedSseSignal?.aborted).toBe(true);
+    expect(sseAbortEventCount).toBe(1);
     sse401Client.disconnect();
-    expect(capturedSseSignal?.aborted).toBe(false);
+    expect(sseAbortEventCount).toBe(1);
 
     // 2. Auto WS close -> SSE 503 fallback transitions to disconnected with lastError before rejecting connect()
     type WsListener = (ev: { data?: string }) => void;

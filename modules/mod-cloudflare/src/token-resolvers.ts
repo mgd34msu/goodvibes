@@ -155,7 +155,7 @@ export async function resolveApiToken(
   if (explicitRef) {
     const explicitKey = assertAllowedCloudflareSecretRef(explicitRef, 'apiTokenRef');
     if (explicitKey) {
-      if (explicitKey === CLOUDFLARE_OPERATIONAL_TOKEN_KEY && opExpired) {
+      if (explicitKey === CLOUDFLARE_OPERATIONAL_TOKEN_KEY && !opUsable) {
         return { value: null, tier: 'missing', key: explicitKey };
       }
       const fromRef = await readVaultKey(ctx.secretStore, explicitKey);

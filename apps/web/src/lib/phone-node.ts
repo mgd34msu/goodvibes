@@ -218,6 +218,17 @@ export function savePhoneNodeIdentity(
   );
 }
 
+export function clearDeviceGrants(
+  clientOrScope?: PhoneNodeScopeInput,
+  opts?: { readonly allowLegacyDefault?: boolean | undefined },
+): void {
+  const scope = resolvePhoneNodeHostScope(clientOrScope);
+  safeRemoveLocalStorage(scopedKey(PHONE_NODE_GRANTS_KEY, scope));
+  if (scope && opts?.allowLegacyDefault !== false) {
+    safeRemoveLocalStorage(PHONE_NODE_GRANTS_KEY);
+  }
+}
+
 export function clearPhoneNodeIdentity(
   clientOrScope?: PhoneNodeScopeInput,
   opts?: { readonly allowLegacyDefault?: boolean | undefined },
@@ -225,6 +236,7 @@ export function clearPhoneNodeIdentity(
   const scope = resolvePhoneNodeHostScope(clientOrScope);
   safeRemoveLocalStorage(scopedKey(PHONE_NODE_IDENTITY_KEY, scope));
   safeRemoveLocalStorage(scopedKey(PHONE_NODE_EXECUTED_KEY, scope));
+  safeRemoveLocalStorage(scopedKey(PHONE_NODE_GRANTS_KEY, scope));
   if (scope) {
     // Also clean legacy unscoped key if it belonged to this scope OR had no hostScope
     // (when unbinding the default/legacy identity).
@@ -238,11 +250,13 @@ export function clearPhoneNodeIdentity(
         if (legacyScope === scope || (!legacyScope && opts?.allowLegacyDefault !== false)) {
           safeRemoveLocalStorage(PHONE_NODE_IDENTITY_KEY);
           safeRemoveLocalStorage(PHONE_NODE_EXECUTED_KEY);
+          safeRemoveLocalStorage(PHONE_NODE_GRANTS_KEY);
         }
       } catch {
         if (opts?.allowLegacyDefault !== false) {
           safeRemoveLocalStorage(PHONE_NODE_IDENTITY_KEY);
           safeRemoveLocalStorage(PHONE_NODE_EXECUTED_KEY);
+          safeRemoveLocalStorage(PHONE_NODE_GRANTS_KEY);
         }
       }
     }
@@ -877,6 +891,13 @@ export class PhoneNodeExecutor {
     return this.grants;
   }
 
+  resetGrants(opts?: { readonly allowLegacyDefault?: boolean | undefined }): DeviceGrants {
+    this.grants = { ...DEFAULT_DEVICE_GRANTS };
+    clearDeviceGrants(this.hostScope, opts);
+    this.notifyListeners();
+    return this.grants;
+  }
+
   getActivity(): readonly PhoneNodeActivity[] {
     return [...this.activity];
   }
@@ -951,8 +972,20 @@ export class PhoneNodeExecutor {
   async executeWork(
     item: PhoneNodeWorkItem,
     confirmAsk?: (cap: DeviceCapabilityId) => Promise<boolean>,
-    options?: { readonly forceAsk?: boolean | undefined },
+    options?: {
+      readonly forceAsk?: boolean | undefined;
+      readonly isCancelled?: (() => boolean) | undefined;
+    },
   ): Promise<PhoneNodeWorkOutcome> {
+    if (options?.isCancelled?.()) {
+      return {
+        workId: item.workId,
+        status: 'failed',
+        deduplicated: false,
+        error: 'Device executor detached before execution.',
+      };
+    }
+
     const existing = this.executed.get(item.workId);
     if (existing) {
       // Refresh LRU recency on deduplication hit
@@ -981,12 +1014,29 @@ export class PhoneNodeExecutor {
 
     if (grant === 'ask' || options?.forceAsk === true) {
       const approved = confirmAsk ? await confirmAsk(item.capability) : false;
+      if (options?.isCancelled?.()) {
+        return {
+          workId: item.workId,
+          status: 'failed',
+          deduplicated: false,
+          error: 'Device executor detached before execution.',
+        };
+      }
       if (!approved) {
         const error = `Capability "${item.capability}" requires operator confirmation on this device.`;
         this.recordExecuted(item.workId, { status: 'failed', error });
         this.recordActivity({ at: Date.now(), workId: item.workId, capability: item.capability, ok: false, detail: error });
         return { workId: item.workId, status: 'failed', deduplicated: false, error };
       }
+    }
+
+    if (options?.isCancelled?.()) {
+      return {
+        workId: item.workId,
+        status: 'failed',
+        deduplicated: false,
+        error: 'Device executor detached before execution.',
+      };
     }
 
     try {
@@ -1109,8 +1159,14 @@ export class PhoneNodeExecutor {
             ...(command.params ? { params: command.params } : {}),
           },
           opts?.confirmAsk ? (cap) => opts.confirmAsk!(cap, command) : undefined,
-          opts?.requireConsentOnDispatch ? { forceAsk: true } : undefined,
+          {
+            ...(opts?.requireConsentOnDispatch ? { forceAsk: true } : {}),
+            isCancelled: isDetached,
+          },
         );
+        if (isDetached()) {
+          return false;
+        }
         try {
           opts?.onOutcome?.(outcome, command);
         } catch {

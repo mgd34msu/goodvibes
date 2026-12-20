@@ -502,6 +502,14 @@ describe('Daemon platform wiring, plugin runtime host, webhooks, and authenticat
       expect(pauseRes.ok).toBe(true);
       expect(pauseRes.result?.node?.state).toBe('paused');
 
+      // Queue follow-up work while paused so fleet.resume genuinely drains active work -> state: 'running'
+      const queuedWhilePaused = await callRpc<{ queued: boolean }>(daemon.url, daemon.token, 'turn.send', {
+        sessionId: sess.id,
+        content: 'Continue after pause',
+      });
+      expect(queuedWhilePaused.ok).toBe(true);
+      expect(queuedWhilePaused.result?.queued).toBe(true);
+
       const resumeRes = await callRpc<{ ok: boolean; node?: { state: string } }>(daemon.url, daemon.token, 'fleet.resume', { nodeId: 'sub_control_test' });
       expect(resumeRes.ok).toBe(true);
       expect(resumeRes.result?.node?.state).toBe('running');

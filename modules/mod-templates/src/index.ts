@@ -34,6 +34,9 @@ export interface TemplateStoreOptions {
   readonly exposure?: TemplateExposurePort | undefined;
   readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+  readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+  readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 const MAX_TEMPLATE_INCLUDE_DEPTH = 3;
@@ -291,20 +294,69 @@ export class TemplateStore {
     this.ensureSchema();
   }
 
-  private assertNotExposed(sessionId?: string): void {
-    if (sessionId !== undefined) {
-      const normalized = sessionId.trim();
-      if (!normalized) {
-        throw new Error('sessionId cannot be empty or whitespace-only.');
+  private extraSecrets(): readonly string[] | undefined {
+    return this.options?.getExtraSecrets?.();
+  }
+
+  hasSessionsTable(): boolean {
+    try {
+      const row = this.db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
+      ).get();
+      return row !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  hasSessionVerifier(): boolean {
+    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
+  }
+
+  isVerifiedSession(sessionId: string): boolean {
+    if (this.options?.isKnownSession) {
+      return Boolean(this.options.isKnownSession(sessionId));
+    }
+    if (this.hasSessionsTable()) {
+      try {
+        const row = this.db.query<{ status: string }, [string]>(
+          'SELECT status FROM sessions WHERE id = ?',
+        ).get(sessionId);
+        return row !== null && row.status !== 'closed';
+      } catch {
+        return false;
       }
+    }
+    return false;
+  }
+
+  private assertNotExposed(sessionId?: string): void {
+    const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
+    if (sessionId !== undefined && !normalized) {
+      throw new Error('sessionId cannot be empty or whitespace-only.');
+    }
+    const callerSessionId = this.options?.resolveCallerSessionId?.()?.trim() || undefined;
+    if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
+      throw new Error(`Refused template write: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
+    }
+    const effectiveSessionId = normalized ?? callerSessionId;
+    if (effectiveSessionId) {
       if (
-        this.options?.exposure?.isExposed(normalized)
-        || this.options?.isSessionExposed?.(normalized)
-        || this.options?.isNonOwnerSession?.(normalized)
+        this.options?.exposure?.isExposed(effectiveSessionId)
+        || this.options?.isSessionExposed?.(effectiveSessionId)
+        || this.options?.isNonOwnerSession?.(effectiveSessionId)
       ) {
         throw new Error(
-          `Refused template write from externally exposed or non-owner session "${normalized}" (prompt-injection protection).`,
+          `Refused template write from externally exposed or non-owner session "${effectiveSessionId}" (prompt-injection protection).`,
         );
+      }
+      if (this.options?.exposure?.hasAnyExposed() && !this.isVerifiedSession(effectiveSessionId)) {
+        throw new Error(
+          `Refused template write: unverified sessionId "${effectiveSessionId}" cannot bypass active untrusted exposure.`,
+        );
+      }
+      if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
+        throw new Error(`Refused template write: unknown or closed sessionId "${effectiveSessionId}".`);
       }
       return;
     }
@@ -418,7 +470,8 @@ export class TemplateStore {
     readonly sessionId?: string | undefined;
   }): TemplateRecord {
     this.assertNotExposed(input.sessionId);
-    const name = redactLocalText(input.name.trim());
+    const extra = this.extraSecrets();
+    const name = redactLocalText(input.name.trim(), extra);
     if (!name) throw new Error('Template name cannot be empty');
     if (name.length > MAX_TEMPLATE_NAME_CHARS) {
       throw new Error(`Template name exceeds maximum length (${MAX_TEMPLATE_NAME_CHARS} chars)`);
@@ -426,7 +479,7 @@ export class TemplateStore {
     if (input.body.length > MAX_TEMPLATE_OUTPUT_CHARS) {
       throw new Error(`Template body exceeds maximum size (${MAX_TEMPLATE_OUTPUT_CHARS} chars)`);
     }
-    const safeBody = redactLocalText(input.body);
+    const safeBody = redactLocalText(input.body, extra);
     if (safeBody.length > MAX_TEMPLATE_OUTPUT_CHARS) {
       throw new Error(`Template body exceeds maximum size (${MAX_TEMPLATE_OUTPUT_CHARS} chars)`);
     }
@@ -621,24 +674,27 @@ export function createTemplatesModule(
         return activeStore;
       };
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        if (sessionId !== undefined) {
-          const trimmed = sessionId.trim();
-          if (!trimmed) {
-            throw new Error('sessionId cannot be empty or whitespace-only.');
-          }
-          if (options?.isNonOwnerSession?.(trimmed)) {
-            throw new Error(
-              `Refused ${method}: non-owner / peer-exposed session "${trimmed}" cannot access private owner templates.`,
-            );
-          }
-          return trimmed;
+        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
+        if (sessionId !== undefined && !normalized) {
+          throw new Error('sessionId cannot be empty or whitespace-only.');
         }
-        if (options?.isNonOwnerSession?.('')) {
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "(unattributed)" cannot access private owner templates.`,
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
           );
         }
-        return undefined;
+        const effectiveSessionId = normalized ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId ?? '(unattributed)'}" cannot access private owner templates.`,
+          );
+        }
+        const active = assertActive();
+        if (effectiveSessionId && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
       ctx.registerRpc({
         method: 'templates.save',

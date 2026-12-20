@@ -65,6 +65,7 @@ function validateJiraBaseUrl(raw: string): string {
 
 export interface JiraTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
 }
 
 export class JiraTrackerService {
@@ -85,19 +86,42 @@ export class JiraTrackerService {
   }
 
   private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+    const rawBaseVault = this.options?.vaultSecretResolver?.('JIRA_BASE_URL');
     const rawBaseEnv = this.env['JIRA_BASE_URL'];
-    if (rawBaseEnv !== undefined && /[\r\n\0]/.test(rawBaseEnv)) {
+    const rawTokenVault = this.options?.vaultSecretResolver?.('JIRA_API_TOKEN');
+    const rawTokenEnv = this.env['JIRA_API_TOKEN'];
+    if (rawBaseVault !== undefined && /[\r\n\0]/.test(rawBaseVault)) {
       throw new Error('JIRA_BASE_URL contains invalid control characters');
     }
-    const rawBase = rawBaseEnv?.trim();
-    if (!rawBase) throw new Error('JIRA_BASE_URL is not configured');
-    const token = assertResolvedCredential(this.env['JIRA_API_TOKEN'], 'JIRA_API_TOKEN');
+    if (rawTokenVault !== undefined && /[\r\n\0]/.test(rawTokenVault)) {
+      throw new Error('JIRA_API_TOKEN contains invalid control characters');
+    }
+    const vaultBase = rawBaseVault?.trim();
+    const envBase = rawBaseEnv?.trim();
+    const vaultToken = rawTokenVault?.trim();
+    const tokenFromVault = Boolean(vaultToken);
+    if (!tokenFromVault && !vaultBase && rawBaseEnv !== undefined && /[\r\n\0]/.test(rawBaseEnv)) {
+      throw new Error('JIRA_BASE_URL contains invalid control characters');
+    }
+    if (!vaultBase && !envBase) throw new Error('JIRA_BASE_URL is not configured');
+    if (tokenFromVault && !vaultBase && envBase) {
+      throw new Error(
+        'Refusing to send vault-stored JIRA_API_TOKEN to ambient process.env JIRA_BASE_URL; store JIRA_BASE_URL in the encrypted vault.',
+      );
+    }
+    const rawBase = tokenFromVault ? rawBaseVault : (vaultBase ? rawBaseVault : rawBaseEnv);
+    if (!rawBase?.trim()) throw new Error('JIRA_BASE_URL is not configured');
+    const token = assertResolvedCredential(tokenFromVault ? rawTokenVault : rawTokenEnv, 'JIRA_API_TOKEN');
+    const rawEmailVault = this.options?.vaultSecretResolver?.('JIRA_EMAIL');
     const rawEmailEnv = this.env['JIRA_EMAIL'];
-    if (rawEmailEnv !== undefined && /[\r\n\0]/.test(rawEmailEnv)) {
+    if (rawEmailVault !== undefined && /[\r\n\0]/.test(rawEmailVault)) {
       throw new Error('JIRA_EMAIL contains invalid control characters');
     }
-    const rawEmail = rawEmailEnv?.trim();
-    const email = rawEmail ? assertResolvedCredential(rawEmail, 'JIRA_EMAIL') : undefined;
+    if (!tokenFromVault && !rawEmailVault?.trim() && rawEmailEnv !== undefined && /[\r\n\0]/.test(rawEmailEnv)) {
+      throw new Error('JIRA_EMAIL contains invalid control characters');
+    }
+    const selectedRawEmail = tokenFromVault ? rawEmailVault : (rawEmailVault?.trim() ? rawEmailVault : rawEmailEnv);
+    const email = selectedRawEmail?.trim() ? assertResolvedCredential(selectedRawEmail, 'JIRA_EMAIL') : undefined;
     if (email && email.includes(':')) {
       throw new Error('JIRA_EMAIL must not contain ":" (invalid for HTTP Basic Auth)');
     }
@@ -236,6 +260,8 @@ export interface JiraTrackerModuleOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly hasAnyExposedSession?: (() => boolean) | undefined;
+  readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+  readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
 }
 
 export function createJiraTrackerModule(
@@ -252,16 +278,32 @@ export function createJiraTrackerModule(
       capabilities: ['jira.issues.search', 'jira.issues.create', 'jira.issues.transition'],
     },
     setup(ctx) {
-      const assertOwnerSession = (method: string, sessionId?: string): void => {
-        const normalized = sessionId?.trim() ?? '';
-        if (options?.isNonOwnerSession?.(normalized)) {
+      const isVerifiedSession = (sid: string): boolean =>
+        Boolean(options?.isKnownSession?.(sid));
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
+        if (sessionId !== undefined && !normalized) {
+          throw new Error('sessionId cannot be empty or whitespace-only.');
+        }
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access owner Jira credentials.`,
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
           );
         }
+        const effectiveSessionId = normalized ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner Jira credentials.`,
+          );
+        }
+        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
-      const assertNotExposed = (method: string, sessionId?: string): void => {
-        const normalized = sessionId?.trim() ?? '';
+      const assertNotExposed = (method: string, effectiveSessionId?: string): void => {
+        const normalized = effectiveSessionId?.trim() ?? '';
         const checkSessionExposed =
           options?.isSessionExposed
           ?? (options?.exposure?.isExposed ? (sid: string) => options.exposure!.isExposed!(sid) : undefined);
@@ -274,7 +316,15 @@ export function createJiraTrackerModule(
               `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing external Jira mutation.`,
             );
           }
-        } else if (checkAnyExposed?.()) {
+          if (checkAnyExposed?.() && !isVerifiedSession(normalized)) {
+            throw new Error(
+              `Refused ${method}: unverified sessionId "${normalized}" cannot bypass active untrusted exposure.`,
+            );
+          }
+          if (options?.isKnownSession && !isVerifiedSession(normalized)) {
+            throw new Error(`Refused ${method}: unknown or closed sessionId "${normalized}".`);
+          }
+        } else if (checkSessionExposed?.('') || checkAnyExposed?.()) {
           throw new Error(
             `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
           );
@@ -283,6 +333,7 @@ export function createJiraTrackerModule(
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
+        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
         options?.exposure?.record(sid, 'jira', origin);
         options?.taintLedger?.recordRead(sid, 'jira', origin, text);
       };
@@ -296,13 +347,13 @@ export function createJiraTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('jira.issues.search', p.sessionId);
+          const sid = assertOwnerSession('jira.issues.search', p.sessionId);
           const issues = await service.searchIssues(p);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `${iss.key} [${iss.status}] ${iss.summary}`)
               .join('\n');
-            recordRead(p.sessionId, `jira:${p.jql.trim().slice(0, 80)}`, summary);
+            recordRead(sid, `jira:${p.jql.trim().slice(0, 80)}`, summary);
           }
           return { issues };
         },
@@ -319,8 +370,8 @@ export function createJiraTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('jira.issues.create', p.sessionId);
-          assertNotExposed('jira.issues.create', p.sessionId);
+          const sid = assertOwnerSession('jira.issues.create', p.sessionId);
+          assertNotExposed('jira.issues.create', sid);
           return service.createIssue(p);
         },
       });
@@ -334,8 +385,8 @@ export function createJiraTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('jira.issues.transition', p.sessionId);
-          assertNotExposed('jira.issues.transition', p.sessionId);
+          const sid = assertOwnerSession('jira.issues.transition', p.sessionId);
+          assertNotExposed('jira.issues.transition', sid);
           return service.transitionIssue(p);
         },
       });

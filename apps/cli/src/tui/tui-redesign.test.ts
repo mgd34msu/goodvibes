@@ -531,9 +531,13 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
 
-      // 7. MCP modal `Ctrl+O` imports `.mcp.json` via `mcp.servers.importProjectConfig`
+      // 7. MCP modal `Ctrl+O` requires 2-step confirmation before importing `.mcp.json` via `mcp.servers.importProjectConfig`
       await ctrl!.openWorkspaceModal('mcp');
       await flushMicrotasks();
+      ctrl!.feedInput('\x0f');
+      await flushMicrotasks();
+      expect(calls.some((c) => c.method === 'mcp.servers.importProjectConfig')).toBe(false);
+      expect(gridText(ctrl!)).toContain('Press Ctrl+O again within 5s');
       ctrl!.feedInput('\x0f');
       await flushMicrotasks();
       await flushMicrotasks();

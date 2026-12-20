@@ -706,6 +706,8 @@ describe('driver-muse', () => {
           const stdout = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
           const emit = (o: Record<string, unknown>): void => { ctrl?.enqueue(enc.encode(`${JSON.stringify(o)}\n`)); };
           const closeStdout = (): void => { try { ctrl?.close(); } catch { /* closed */ } };
+          let resolveExited!: (code: number) => void;
+          const exited = new Promise<number>((r) => { resolveExited = r; });
           return {
             stdin: {
               write(data: string | Uint8Array): number {
@@ -729,10 +731,11 @@ describe('driver-muse', () => {
               },
             },
             stdout,
-            exited: Promise.resolve(mode === 'crash' ? 1 : 0),
+            exited,
             kill() {
               killed += 1;
               closeStdout();
+              resolveExited(mode === 'crash' ? 1 : 0);
             },
           };
         },

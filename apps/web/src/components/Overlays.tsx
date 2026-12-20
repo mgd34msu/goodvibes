@@ -1,6 +1,6 @@
-import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
 import { Camera, KeyRound, Keyboard, Play, Radio, Search, ShieldCheck, X } from 'lucide-react';
-import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import {
   parseRelayPairingPayload,
   relayBase64UrlDecode,
@@ -108,6 +108,23 @@ export function CommandPalette(props: {
   const [activeIndex, setActiveIndex] = useState(0);
   const [searchResults, setSearchResults] = useState<Array<{ sessionId: string; title: string; snippet: string }>>([]);
   const portalTarget = useModalPortalTarget();
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap({ open: props.open, backdropRef, dialogRef, portalTarget, layer: 'default' });
+
+  useEffect(() => {
+    if (!props.open) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        props.onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [props.open, props.onClose]);
 
   useEffect(() => {
     if (!props.open) {
@@ -198,8 +215,8 @@ export function CommandPalette(props: {
   };
 
   const modal = (
-    <div className="gv-modal-backdrop" onClick={props.onClose}>
-      <div className="gv-modal gv-palette" role="dialog" aria-modal="true" aria-label="Command Palette" onClick={(e) => e.stopPropagation()}>
+    <div ref={backdropRef} className="gv-modal-backdrop" onClick={props.onClose}>
+      <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-palette" role="dialog" aria-modal="true" aria-label="Command Palette" onClick={(e) => e.stopPropagation()}>
         <div className="gv-palette-input-row">
           <Search size={16} />
           <input
@@ -210,6 +227,7 @@ export function CommandPalette(props: {
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Escape') {
+                if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
                 e.preventDefault();
                 props.onClose();
               } else if (e.key === 'ArrowDown' && totalItems > 0) {
@@ -277,6 +295,24 @@ export function CommandPalette(props: {
 
 export function ShortcutsModal(props: { readonly open: boolean; readonly onClose: () => void }) {
   const portalTarget = useModalPortalTarget();
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap({ open: props.open, backdropRef, dialogRef, portalTarget, layer: 'default' });
+
+  useEffect(() => {
+    if (!props.open) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        props.onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [props.open, props.onClose]);
+
   if (!props.open) return null;
   const rows = [
     ['Ctrl/Cmd + K / P', 'Open Command Palette & Cross-Session Search'],
@@ -293,8 +329,8 @@ export function ShortcutsModal(props: { readonly open: boolean; readonly onClose
     ['?', 'Toggle Keyboard Shortcuts Cheatsheet'],
   ];
   const modal = (
-    <div className="gv-modal-backdrop" onClick={props.onClose}>
-      <div className="gv-modal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts" onClick={(e) => e.stopPropagation()}>
+    <div ref={backdropRef} className="gv-modal-backdrop" onClick={props.onClose}>
+      <div ref={dialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between">
           <h3><Keyboard size={16} /> Keyboard Shortcuts</h3>
           <button type="button" className="gv-icon-btn" onClick={props.onClose}><X size={16} /></button>
@@ -391,17 +427,22 @@ export function StepUpVerificationModal(props: {
   readonly prompt: StepUpChallengePrompt | null;
   readonly client: StepUpRpcClient | null;
   readonly performAssertion?: ((prompt: StepUpChallengePrompt) => Promise<string>) | undefined;
-  readonly onVerified: (assertion: string) => void | Promise<void>;
-  readonly onCancel: () => void;
+  readonly onVerified: (assertion: string, promptId?: string) => void | Promise<void>;
+  readonly onCancel: (promptId?: string) => void;
 }) {
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [overrideChallenge, setOverrideChallenge] = useState<StepUpChallengeData | null | undefined>(undefined);
   const promptGenRef = useRef(0);
   const portalTarget = useModalPortalTarget();
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const isOpen = props.open && props.prompt !== null;
+  useModalFocusTrap({ open: isOpen, backdropRef, dialogRef, portalTarget, layer: 'stepup' });
 
   const promptIdentityKey = props.prompt
     ? [
+        props.prompt.promptId ?? '',
         props.prompt.code ?? '',
         props.prompt.method,
         props.prompt.path,
@@ -418,28 +459,41 @@ export function StepUpVerificationModal(props: {
     setVerifyError(null);
     setVerifying(false);
     setOverrideChallenge(undefined);
-  }, [props.open, promptIdentityKey]);
+  }, [props.open, props.prompt, promptIdentityKey]);
+
+  const handleCancelClick = useCallback((): void => {
+    if (verifying) return;
+    promptGenRef.current += 1;
+    setVerifying(false);
+    setVerifyError(null);
+    setOverrideChallenge(undefined);
+    props.onCancel(props.prompt?.promptId);
+  }, [props.onCancel, props.prompt?.promptId, verifying]);
 
   useEffect(() => {
-    if (!props.open) return;
+    if (!isOpen) return;
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
         e.preventDefault();
-        e.stopPropagation();
-        props.onCancel();
+        e.stopImmediatePropagation();
+        if (!verifying) {
+          handleCancelClick();
+        }
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [props.open, props.onCancel]);
+  }, [isOpen, verifying, handleCancelClick]);
 
-  if (!props.open || !props.prompt) return null;
+  if (!isOpen || !props.prompt) return null;
   const prompt = props.prompt;
   const activeChallenge = overrideChallenge === undefined ? prompt.stepUpChallenge : (overrideChallenge ?? undefined);
 
   const handleVerify = async (): Promise<void> => {
     if (verifying) return;
     const gen = promptGenRef.current;
+    const boundPromptId = prompt.promptId;
     setVerifying(true);
     setVerifyError(null);
     const effectivePrompt: StepUpChallengePrompt =
@@ -453,7 +507,7 @@ export function StepUpVerificationModal(props: {
         : await requestWebAuthnStepUpAssertion({ client: props.client, prompt: effectivePrompt });
       if (promptGenRef.current !== gen) return;
       assertionSubmitted = true;
-      await props.onVerified(assertion);
+      await props.onVerified(assertion, boundPromptId);
     } catch (err) {
       if (promptGenRef.current !== gen) return;
       if (assertionSubmitted) {
@@ -469,8 +523,10 @@ export function StepUpVerificationModal(props: {
   };
 
   const modal = (
-    <div className="gv-modal-backdrop gv-modal-layer-stepup" onClick={props.onCancel}>
+    <div ref={backdropRef} className="gv-modal-backdrop gv-modal-layer-stepup" onClick={handleCancelClick}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="gv-modal"
         role="dialog"
         aria-modal="true"
@@ -480,7 +536,7 @@ export function StepUpVerificationModal(props: {
       >
         <div className="gv-row-between" style={{ marginBottom: 8 }}>
           <strong><ShieldCheck size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />Passkey Step-Up Verification</strong>
-          <button type="button" className="gv-icon-btn" aria-label="Close step-up dialog" onClick={props.onCancel}>
+          <button type="button" className="gv-icon-btn" aria-label="Close step-up dialog" disabled={verifying} onClick={handleCancelClick}>
             <X size={15} />
           </button>
         </div>
@@ -511,12 +567,13 @@ export function StepUpVerificationModal(props: {
           </div>
         )}
         <div className="gv-row" style={{ justifyContent: 'flex-end', gap: 8 }}>
-          <button type="button" className="gv-btn" disabled={verifying} onClick={props.onCancel}>
+          <button type="button" className="gv-btn" disabled={verifying} onClick={handleCancelClick}>
             Cancel
           </button>
           <button
             type="button"
             className="gv-btn gv-btn-accent"
+            data-modal-initial-focus="true"
             disabled={verifying}
             onClick={() => void handleVerify()}
           >
@@ -1154,12 +1211,17 @@ export function ConfirmDialog(props: {
   readonly onCancel: () => void;
 }) {
   const portalTarget = useModalPortalTarget();
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap({ open: props.open, backdropRef, dialogRef, portalTarget, layer: 'confirm' });
+
   useEffect(() => {
     if (!props.open) return;
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
         e.preventDefault();
-        e.stopPropagation();
+        e.stopImmediatePropagation();
         props.onCancel();
       }
     };
@@ -1169,15 +1231,22 @@ export function ConfirmDialog(props: {
 
   if (!props.open) return null;
   const modal = (
-    <div className="gv-modal-backdrop gv-modal-layer-confirm" onClick={props.onCancel}>
-      <div className="gv-modal" role="alertdialog" aria-modal="true" aria-label={props.title} style={{ maxWidth: 420, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+    <div ref={backdropRef} className="gv-modal-backdrop gv-modal-layer-confirm" onClick={props.onCancel}>
+      <div ref={dialogRef} tabIndex={-1} className="gv-modal" role="alertdialog" aria-modal="true" aria-label={props.title} style={{ maxWidth: 420, padding: 18 }} onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between" style={{ marginBottom: 8 }}>
           <strong>{props.title}</strong>
-          <button type="button" className="gv-icon-btn" onClick={props.onCancel}><X size={15} /></button>
+          <button type="button" className="gv-icon-btn" aria-label="Close confirmation dialog" onClick={props.onCancel}><X size={15} /></button>
         </div>
         <p className="gv-muted" style={{ margin: '0 0 16px' }}>{props.message}</p>
         <div className="gv-row" style={{ justifyContent: 'flex-end' }}>
-          <button type="button" className="gv-btn" onClick={props.onCancel}>Cancel</button>
+          <button
+            type="button"
+            className="gv-btn"
+            data-modal-initial-focus={props.danger ? 'true' : undefined}
+            onClick={props.onCancel}
+          >
+            Cancel
+          </button>
           <button
             type="button"
             className={`gv-btn ${props.danger ? 'gv-btn-danger' : 'gv-btn-accent'}`}
@@ -1213,6 +1282,9 @@ export function PluginPromptModal(props: {
   const [selectedChoice, setSelectedChoice] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const portalTarget = useModalPortalTarget();
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap({ open: props.prompt !== null, backdropRef, dialogRef, portalTarget, layer: 'default' });
   const submittingRef = useRef(false);
   const activePromptIdRef = useRef<string | null>(props.prompt?.promptId ?? null);
   const mountedRef = useRef(true);
@@ -1263,8 +1335,9 @@ export function PluginPromptModal(props: {
     const currentPromptId = props.prompt.promptId;
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
         e.preventDefault();
-        e.stopPropagation();
+        e.stopImmediatePropagation();
         void submitForPrompt(currentPromptId, undefined, true);
       }
     };
@@ -1280,8 +1353,10 @@ export function PluginPromptModal(props: {
   };
 
   const modal = (
-    <div className="gv-modal-backdrop" onClick={() => void submit(undefined, true)}>
+    <div ref={backdropRef} className="gv-modal-backdrop" onClick={() => void submit(undefined, true)}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="gv-modal"
         role="dialog"
         aria-modal="true"

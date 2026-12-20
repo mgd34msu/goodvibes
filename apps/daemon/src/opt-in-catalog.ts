@@ -235,34 +235,133 @@ export function createBrowserSecretResolverAsync(
 }
 
 const SECRET_REF_STRING_RE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:op|secret|goodvibes):\/\//i;
+const INTERNAL_VAULT_URI_REF_RE = /^(?:(?:Bearer|Basic|Token)\s+)?(?:secret|goodvibes):\/\//i;
 
 function isSecretRefString(raw: string): boolean {
   return SECRET_REF_STRING_RE.test(raw.trim());
 }
 
-function createSecretBackedEnv(
+function isInternalVaultUriRef(raw: string): boolean {
+  return INTERNAL_VAULT_URI_REF_RE.test(raw.trim());
+}
+
+function extractInternalVaultUriTargetKey(raw: string): string | undefined {
+  const trimmed = raw.trim().replace(/^(?:Bearer|Basic|Token)\s+/i, '').trim();
+  const lower = trimmed.toLowerCase();
+  let key: string | undefined;
+  if (lower.startsWith('goodvibes://secrets/goodvibes/')) {
+    key = trimmed.slice('goodvibes://secrets/goodvibes/'.length).trim();
+  } else if (lower.startsWith('goodvibes://secrets/')) {
+    key = trimmed.slice('goodvibes://secrets/'.length).trim();
+  } else if (lower.startsWith('secret://')) {
+    key = trimmed.slice('secret://'.length).trim();
+  }
+  return key && key.length > 0 ? key : undefined;
+}
+
+function isBlockedInternalVaultIndirection(raw: string): boolean {
+  const targetKey = extractInternalVaultUriTargetKey(raw);
+  if (!targetKey) return false;
+  const lower = targetKey.toLowerCase();
+  if (
+    lower.startsWith('payments.')
+    || lower.startsWith('peer.')
+    || lower.startsWith('peers.')
+    || lower.startsWith('peer_link.')
+    || lower.startsWith('push.')
+    || lower.startsWith('cluster.')
+    || lower.startsWith('remote.relay.')
+    || lower.startsWith('email.account.')
+    || lower.startsWith('calendar.account.')
+    || lower.startsWith('channels.')
+    || lower === 'goodvibes_relay_identity'
+    || lower === 'goodvibes_cluster_group_material'
+    || lower === 'goodvibes_daemon_token'
+    || lower === 'goodvibes_control_token'
+    || lower.startsWith('goodvibes_relay_')
+    || lower.startsWith('goodvibes_cluster_')
+    || lower.startsWith('goodvibes_mcp_oauth_')
+    || lower === 'op_service_account_token'
+    || lower === 'op_connect_token'
+    || lower.startsWith('op_session_')
+  ) {
+    return true;
+  }
+  return (
+    classifyCredentialScope(targetKey)?.scope === 'daemon-needed'
+    || classifyCredentialScope(targetKey.toUpperCase())?.scope === 'daemon-needed'
+    || classifyCredentialScope(lower)?.scope === 'daemon-needed'
+  );
+}
+
+export function createSecretBackedEnv(
   secretResolver?: (key: string) => string | undefined,
+  listVaultKeys?: () => readonly string[],
 ): Readonly<Record<string, string | undefined>> {
+  const resolveProp = (target: Record<string, string | undefined>, prop: string): string | undefined => {
+    if (secretResolver) {
+      try {
+        const fromSecrets = secretResolver(prop);
+        if (fromSecrets !== undefined) {
+          return isSecretRefString(fromSecrets) ? undefined : fromSecrets;
+        }
+      } catch {
+        // Cold/expired external ref threw synchronously; fail closed below if env holds a secret ref
+      }
+    }
+    const rawEnv = Reflect.get(target, prop);
+    if (typeof rawEnv === 'string' && isSecretRefString(rawEnv)) {
+      return undefined;
+    }
+    return typeof rawEnv === 'string' ? rawEnv : undefined;
+  };
+
   return new Proxy<Record<string, string | undefined>>(process.env, {
     get(target, prop) {
       if (typeof prop === 'string') {
-        if (secretResolver) {
-          try {
-            const fromSecrets = secretResolver(prop);
-            if (fromSecrets !== undefined) {
-              return isSecretRefString(fromSecrets) ? undefined : fromSecrets;
-            }
-          } catch {
-            // Cold/expired external ref threw synchronously; fail closed below if env holds a secret ref
-          }
-        }
-        const rawEnv = Reflect.get(target, prop);
-        if (typeof rawEnv === 'string' && isSecretRefString(rawEnv)) {
-          return undefined;
-        }
-        return rawEnv;
+        return resolveProp(target, prop);
       }
       return Reflect.get(target, prop);
+    },
+    has(target, prop) {
+      if (typeof prop === 'string') {
+        return resolveProp(target, prop) !== undefined;
+      }
+      return Reflect.has(target, prop);
+    },
+    ownKeys(target) {
+      const keys = new Set<string | symbol>(Reflect.ownKeys(target));
+      if (listVaultKeys) {
+        try {
+          for (const k of listVaultKeys()) {
+            if (typeof k === 'string' && k.length > 0 && resolveProp(target, k) !== undefined) {
+              keys.add(k);
+            }
+          }
+        } catch {
+          // Best-effort enumeration
+        }
+      }
+      return [...keys];
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      const targetDesc = Reflect.getOwnPropertyDescriptor(target, prop);
+      if (typeof prop === 'string') {
+        const val = resolveProp(target, prop);
+        if (targetDesc) {
+          return {
+            configurable: targetDesc.configurable ?? true,
+            enumerable: targetDesc.enumerable ?? true,
+            writable: true,
+            value: val,
+          };
+        }
+        if (val !== undefined) {
+          return { configurable: true, enumerable: true, writable: false, value: val };
+        }
+        return undefined;
+      }
+      return targetDesc;
     },
   });
 }
@@ -722,6 +821,7 @@ export function createDefaultOptInCatalog(deps: {
     has?(key: string): boolean;
   } | undefined;
   readonly secretsStore?: (OnePasswordSecretRefRegistry & {
+    list?: (() => readonly { readonly key: string }[]) | undefined;
     resolveRef?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => string | undefined) | undefined;
     resolveRefAsync?: ((refOrEnvKey: string, env?: Readonly<Record<string, string | undefined>>) => Promise<string | undefined>) | undefined;
     resolveSecretStringAsync?: ((raw: string) => Promise<string | undefined>) | undefined;
@@ -749,6 +849,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly defaultTriggerCwd?: (() => string | undefined) | string | undefined;
   readonly workflowStepRunner?: WorkflowStepRunner | undefined;
   readonly workflowToolRunner?: WorkflowToolRunner | undefined;
+  readonly resolveWorkflowParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   readonly onWorkflowsReady?: ((engine: WorkflowEngine | null) => void) | undefined;
   readonly autoResumeInterruptedWorkflows?: boolean | undefined;
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
@@ -812,7 +913,13 @@ export function createDefaultOptInCatalog(deps: {
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
 }): OptInModuleEntry[] {
-  const secretEnv = createSecretBackedEnv(deps.secretResolver);
+  const listVaultKeys = (): readonly string[] => {
+    try {
+      return (deps.secretsStore?.list?.() ?? []).map((r) => r.key);
+    } catch {
+      return [];
+    }
+  };
   const warmExternalSecrets = async (): Promise<void> => {
     try {
       await deps.secretsStore?.warmExternalRefsAsync?.(undefined, process.env);
@@ -821,12 +928,16 @@ export function createDefaultOptInCatalog(deps: {
     }
   };
   const resolveSecretAsync = async (key: string): Promise<string | undefined> => {
+    // Defense-in-depth: never allow opt-in modules to dereference arbitrary internal `secret://` / `goodvibes://` URIs.
+    if (isInternalVaultUriRef(key)) return undefined;
     if (deps.secretResolverAsync) return deps.secretResolverAsync(key);
     return deps.secretResolver?.(key);
   };
   // Vault-only resolver: NEVER reads `process.env` (preserving vault-vs-env tier separation),
-  // while dereferencing direct or vault-stored `op://` / `secret://` / `goodvibes://` refs and failing closed (`undefined`) if uncached.
+  // while dereferencing vault-stored `op://` refs and failing closed (`undefined`) on uncached refs
+  // or blocked internal `secret://` / `goodvibes://` URI indirection.
   const resolveVaultOnlyKey = (key: string): string | undefined => {
+    if (isInternalVaultUriRef(key)) return undefined;
     if (isSecretRefString(key)) {
       try {
         const resolved = deps.secretsStore?.resolveRef
@@ -840,6 +951,7 @@ export function createDefaultOptInCatalog(deps: {
     if (!deps.secretPort) return deps.secretResolver?.(key);
     const raw = deps.secretPort.get(key);
     if (raw === undefined) return undefined;
+    if (isBlockedInternalVaultIndirection(raw)) return undefined;
     if (isSecretRefString(raw)) {
       try {
         const resolved = deps.secretsStore?.resolveRef
@@ -853,6 +965,7 @@ export function createDefaultOptInCatalog(deps: {
     return raw;
   };
   const resolveVaultOnlyKeyAsync = async (key: string): Promise<string | undefined> => {
+    if (isInternalVaultUriRef(key)) return undefined;
     if (isSecretRefString(key)) {
       if (deps.secretsStore?.resolveSecretStringAsync) {
         return deps.secretsStore.resolveSecretStringAsync(key);
@@ -865,6 +978,7 @@ export function createDefaultOptInCatalog(deps: {
     if (!deps.secretPort) return resolveSecretAsync(key);
     const raw = deps.secretPort.get(key);
     if (raw === undefined) return undefined;
+    if (isBlockedInternalVaultIndirection(raw)) return undefined;
     if (isSecretRefString(raw)) {
       if (deps.secretsStore?.resolveSecretStringAsync) {
         return deps.secretsStore.resolveSecretStringAsync(raw);
@@ -991,11 +1105,13 @@ export function createDefaultOptInCatalog(deps: {
       onDue: deps.onScheduleDue,
       getTimeZone: deps.getTimeZone,
       isNonOwnerSession: deps.isNonOwnerSession,
+      getExtraSecrets: deps.getExtraSecrets,
     })),
     entry('mod-watchers', () => createWatchersModule(deps.db, {
       onChanges: deps.onWatcherChanges,
       onReady: deps.onWatchersReady,
       pollIntervalMs: 10_000,
+      getExtraSecrets: deps.getExtraSecrets,
     })),
     entry('mod-triggers', () => {
       const resolvedDefaultCwd =
@@ -1003,6 +1119,7 @@ export function createDefaultOptInCatalog(deps: {
         ?? deps.getProjectRoot?.();
       const inner = createTriggersModule(deps.db, deps.onTriggersReady, {
         isNeverRun: deps.isNeverRun,
+        getExtraSecrets: deps.getExtraSecrets,
         ...(resolvedDefaultCwd ? { defaultCwd: resolvedDefaultCwd } : {}),
         ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
       });
@@ -1071,7 +1188,7 @@ export function createDefaultOptInCatalog(deps: {
           return githubForge.getChecks(target.owner, target.repo, target.ref);
         }
         if (target.forge === 'gitlab') {
-          const gitlab = new GitLabForgeService(fetch, secretEnv);
+          const gitlab = new GitLabForgeService(fetch, process.env, { vaultSecretResolver });
           const pipelines = await gitlab.listPipelineChecks(`${target.owner}/${target.repo}`, target.ref);
           return pipelines.map((pl) => {
             const mapped = mapGitLabStatusToCiCheck(pl.status);
@@ -1084,7 +1201,7 @@ export function createDefaultOptInCatalog(deps: {
           });
         }
         if (target.forge === 'forgejo') {
-          const forgejo = new ForgejoService(fetch, secretEnv);
+          const forgejo = new ForgejoService(fetch, process.env, { vaultSecretResolver });
           const checks = await forgejo.getCommitChecks(target.owner, target.repo, target.ref);
           return checks.map((c) => {
             const mapped = mapForgejoStatusToCiCheck(c.status);
@@ -1356,12 +1473,14 @@ export function createDefaultOptInCatalog(deps: {
         },
       };
     }),
-    entry('mod-workflows', () => createWorkflowsModule(deps.db, deps.workflowStepRunner, {
+    entry('mod-workflows', () => wrapModuleWithWarmSecrets(createWorkflowsModule(deps.db, deps.workflowStepRunner, {
       isNonOwnerSession: deps.isNonOwnerSession,
+      getExtraSecrets: deps.getExtraSecrets,
+      resolveParentRunId: deps.resolveWorkflowParentRunId,
       ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
       ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
       autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
-    })),
+    }))),
     entry('mod-browser', () => wrapModuleWithWarmSecrets(createBrowserModule(() => new BrowserController(effectiveExposure, fetch, {
       secretResolver: browserSecretResolver,
       secretResolverAsync: resolveBrowserSecretAsync,
@@ -1425,6 +1544,9 @@ export function createDefaultOptInCatalog(deps: {
       exposure: effectiveExposure,
       isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
       isNonOwnerSession: deps.isNonOwnerSession,
+      isKnownSession: deps.isKnownSession,
+      resolveCallerSessionId: deps.resolveCallerSessionId,
+      getExtraSecrets: deps.getExtraSecrets,
     })),
     entry('mod-hooks', () => wrapModuleWithWarmSecrets(createHooksModule(
       deps.db,
@@ -1493,6 +1615,8 @@ export function createDefaultOptInCatalog(deps: {
       isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
       hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
       isNonOwnerSession: deps.isNonOwnerSession,
+      isKnownSession: deps.isKnownSession,
+      resolveCallerSessionId: deps.resolveCallerSessionId,
       taintLedger: deps.taintLedger,
       judgmentPort: deps.judgmentPort,
       cardSecrets: deps.secretPort,
@@ -1518,6 +1642,8 @@ export function createDefaultOptInCatalog(deps: {
       {
         isNonOwnerSession: deps.isNonOwnerSession,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
         exposure: effectiveExposure,
       },
     ))),
@@ -1525,11 +1651,17 @@ export function createDefaultOptInCatalog(deps: {
       exposure: effectiveExposure,
       isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
       isNonOwnerSession: deps.isNonOwnerSession,
+      isKnownSession: deps.isKnownSession,
+      resolveCallerSessionId: deps.resolveCallerSessionId,
+      getExtraSecrets: deps.getExtraSecrets,
     })),
     entry('mod-checkins', () => createCheckinsModule(deps.db, {
       exposure: effectiveExposure,
       isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
       isNonOwnerSession: deps.isNonOwnerSession,
+      isKnownSession: deps.isKnownSession,
+      resolveCallerSessionId: deps.resolveCallerSessionId,
+      getExtraSecrets: deps.getExtraSecrets,
     })),
     entry('mod-occasions', () => createOccasionsModule(deps.db, {
       getOwnerNames: () => activeOwnerProfile?.ownerNames() ?? [],
@@ -1537,6 +1669,8 @@ export function createDefaultOptInCatalog(deps: {
       exposure: effectiveExposure,
       isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
       isNonOwnerSession: deps.isNonOwnerSession,
+      isKnownSession: deps.isKnownSession,
+      resolveCallerSessionId: deps.resolveCallerSessionId,
       judgmentPort: deps.judgmentPort,
       getExtraSecrets: deps.getExtraSecrets,
       ...(deps.onOccasionDue ? {
@@ -1819,6 +1953,8 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-ssh', () => createSshModule(deps.db, undefined, {
       getExtraSecrets: deps.getExtraSecrets,
       isNonOwnerSession: deps.isNonOwnerSession,
+      isKnownSession: deps.isKnownSession,
+      resolveCallerSessionId: deps.resolveCallerSessionId,
       exposure: effectiveExposure,
       isSessionExposed: (sid: string) => effectiveExposure.isExposed(sid),
       hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
@@ -2119,48 +2255,56 @@ export function createDefaultOptInCatalog(deps: {
       };
     }),
     entry('forge-gitlab', () => wrapModuleWithWarmSecrets(createGitLabForgeModule(
-      new GitLabForgeService(fetch, secretEnv),
+      new GitLabForgeService(fetch, process.env, { vaultSecretResolver }),
       {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
       },
     ))),
     entry('forge-forgejo', () => wrapModuleWithWarmSecrets(createForgejoModule(
-      new ForgejoService(fetch, secretEnv),
+      new ForgejoService(fetch, process.env, { vaultSecretResolver }),
       {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
       },
     ))),
     entry('tracker-linear', () => wrapModuleWithWarmSecrets(createLinearTrackerModule(
-      new LinearTrackerService(fetch, secretEnv),
+      new LinearTrackerService(fetch, process.env, { vaultSecretResolver }),
       {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
       },
     ))),
     entry('tracker-jira', () => wrapModuleWithWarmSecrets(createJiraTrackerModule(
-      new JiraTrackerService(fetch, secretEnv),
+      new JiraTrackerService(fetch, process.env, { vaultSecretResolver }),
       {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
       },
     ))),
     entry('secrets-1password', () => {
       const inner = createOnePasswordModule(
-        new OnePasswordService(undefined, secretEnv),
+        new OnePasswordService(undefined, process.env, { vaultSecretResolver, listVaultKeys }),
         deps.secretsStore ? { secretsStore: deps.secretsStore } : undefined,
       );
       return {
@@ -2187,6 +2331,7 @@ export function createDefaultOptInCatalog(deps: {
         worktreeProvisioner: deps.contractWorktreeProvisioner,
         resolveProjectPath: deps.resolveProjectPath,
         isAdminCaller: deps.isAdminCaller ?? isCurrentPrincipalAdmin,
+        isPeerCaller: () => isPeerPrincipal(requestPrincipalStorage.getStore()),
         allowWorktreeProvisioning: deps.allowWorktreeProvisioning ?? (() => !isPeerPrincipal(requestPrincipalStorage.getStore())),
         judgmentPort: deps.judgmentPort,
         hasDecisionId: deps.hasDecisionId,

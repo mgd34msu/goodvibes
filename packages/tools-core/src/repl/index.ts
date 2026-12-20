@@ -37,6 +37,71 @@ export const REPL_HISTORY_LIMIT = 200;
 export const REPL_HISTORY_PAGE = 20;
 export const MAX_REPL_SESSIONS = 128;
 export const DEFAULT_REPL_TIMEOUT_MS = 120_000;
+export const MAX_REPL_HISTORY_EXPRESSION_CHARS = 4_096;
+export const MAX_REPL_HISTORY_RESULT_CHARS = 8_192;
+export const MAX_REPL_HISTORY_ERROR_CHARS = 4_096;
+
+function truncateHistoryField(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  const omitted = value.length - maxChars;
+  return `${value.slice(0, maxChars)}… [truncated ${omitted} chars]`;
+}
+
+function estimateJsonBytesWithinLimit(value: unknown, limitBytes: number): boolean {
+  let bytes = 0;
+  const seen = new Set<object>();
+  const walk = (node: unknown, depth: number): boolean => {
+    if (bytes > limitBytes || depth > 64) return false;
+    if (node === null || node === undefined) {
+      bytes += 4;
+      return bytes <= limitBytes;
+    }
+    if (typeof node === 'string') {
+      bytes += Buffer.byteLength(node, 'utf8') + 2;
+      return bytes <= limitBytes;
+    }
+    if (typeof node === 'number' || typeof node === 'boolean') {
+      bytes += String(node).length;
+      return bytes <= limitBytes;
+    }
+    if (typeof node === 'bigint') {
+      bytes += node.toString().length;
+      return bytes <= limitBytes;
+    }
+    if (typeof node !== 'object') {
+      return true;
+    }
+    if (seen.has(node)) {
+      return false;
+    }
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) {
+        bytes += 2;
+        if (bytes > limitBytes) return false;
+        for (let i = 0; i < node.length; i += 1) {
+          if (i > 0) bytes += 1;
+          if (!walk(node[i], depth + 1)) return false;
+        }
+        return bytes <= limitBytes;
+      }
+      bytes += 2;
+      if (bytes > limitBytes) return false;
+      let first = true;
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (!first) bytes += 1;
+        first = false;
+        bytes += Buffer.byteLength(k, 'utf8') + 3;
+        if (bytes > limitBytes) return false;
+        if (!walk(v, depth + 1)) return false;
+      }
+      return bytes <= limitBytes;
+    } finally {
+      seen.delete(node);
+    }
+  };
+  return walk(value, 0);
+}
 
 export interface ReplHistoryEntry {
   readonly ts: string;
@@ -55,9 +120,16 @@ export class ReplHistoryStore {
   }
 
   push(sessionId: string, entry: ReplHistoryEntry): void {
+    const boundedEntry: ReplHistoryEntry = {
+      ts: entry.ts,
+      runtime: entry.runtime,
+      expression: truncateHistoryField(entry.expression, MAX_REPL_HISTORY_EXPRESSION_CHARS),
+      ...(entry.result !== undefined ? { result: truncateHistoryField(entry.result, MAX_REPL_HISTORY_RESULT_CHARS) } : {}),
+      ...(entry.error !== undefined ? { error: truncateHistoryField(entry.error, MAX_REPL_HISTORY_ERROR_CHARS) } : {}),
+    };
     const existing = this.bySession.get(sessionId);
     const list = existing ?? [];
-    list.push(entry);
+    list.push(boundedEntry);
     if (list.length > REPL_HISTORY_LIMIT) {
       list.splice(0, list.length - REPL_HISTORY_LIMIT);
     }
@@ -719,12 +791,20 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
     return { ok: false, output: '', error: 'bindings must be a plain JSON object (arrays and null are refused).' };
   }
 
+  // Enforce pre-parse byte cap on expression and bindings across ALL runtimes before AST/SQL/GraphQL parsing or JSON serialization
+  const exprBytes = Buffer.byteLength(req.expression, 'utf8');
+  if (exprBytes > MAX_REPL_SCRIPT_BYTES) {
+    return { ok: false, output: '', error: `REPL ${req.runtime} input exceeds ${MAX_REPL_SCRIPT_BYTES} byte limit.` };
+  }
+  if (!estimateJsonBytesWithinLimit(bindings, MAX_REPL_SCRIPT_BYTES - exprBytes)) {
+    return { ok: false, output: '', error: `REPL ${req.runtime} input exceeds ${MAX_REPL_SCRIPT_BYTES} byte limit.` };
+  }
+
   if (req.runtime === 'graphql') {
     if (req.signal?.aborted) {
       return { ok: false, output: '', error: 'REPL graphql aborted.' };
     }
     const schemaBytes = typeof bindings['schema'] === 'string' ? Buffer.byteLength(bindings['schema'], 'utf8') : 0;
-    const exprBytes = Buffer.byteLength(req.expression, 'utf8');
     if (exprBytes + schemaBytes > MAX_REPL_SCRIPT_BYTES) {
       return { ok: false, output: '', error: `REPL graphql input exceeds ${MAX_REPL_SCRIPT_BYTES} byte limit.` };
     }

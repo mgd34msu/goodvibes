@@ -871,4 +871,106 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(redactLocalText('order 123456789012345678901234 ok')).toBe('order 123456789012345678901234 ok');
     expect(redactLocalText(`${nonLuhnSpaced} 12/28`)).toBe(`${nonLuhnSpaced} 12/28`);
   });
+
+  test('redacts secrets and export owner identity inside OSC, DCS, SOS, PM, and APC escape sequences while preserving terminators and benign hyperlinks', () => {
+    const exactSecret = ['mySuper', 'Secret', '123'].join('');
+    const ghPat = ['ghp_', '1234567890', 'abcdefghijklmnopqrstuvwxyz'].join('');
+    const oscUrl = `\x1b]8;;https://user:${exactSecret}@example.com/repo\x07repo\x1b]8;;\x07`;
+    const oscPat = `\x1b]8;;https://${ghPat}@github.com/a/b\x07link\x1b]8;;\x07`;
+    const oscAuth = `\x1b]0;Authorization: Bearer ${exactSecret}\x07hello`;
+    const oscAssign = `\x1b]0;password=${exactSecret}\x07hello`;
+    const dcsSecret = `\x1bPsecret=${exactSecret}\x1b\\after`;
+    const sosSecret = `\x1bX${ghPat}\x1b\\after`;
+    const pmSecret = `\x1b^Authorization: Bearer ${exactSecret}\x1b\\after`;
+    const apcSecret = `\x1b_cvv=739\x1b\\after`;
+
+    const redOscUrl = redactLocalText(oscUrl, [exactSecret]);
+    expect(redOscUrl).not.toContain(exactSecret);
+    expect(redOscUrl).toContain('\x07repo\x1b]8;;\x07');
+
+    const redOscPat = redactLocalText(oscPat);
+    expect(redOscPat).not.toContain(ghPat);
+    expect(redOscPat).toContain('[REDACTED_GITHUB_TOKEN]');
+    expect(redOscPat).toContain('\x07link\x1b]8;;\x07');
+
+    const redOscAuth = redactLocalText(oscAuth);
+    expect(redOscAuth).not.toContain(exactSecret);
+    expect(redOscAuth).toBe('\x1b]0;Authorization: [REDACTED_AUTH]\x07hello');
+
+    const redOscAssign = redactLocalText(oscAssign);
+    expect(redOscAssign).not.toContain(exactSecret);
+    expect(redOscAssign).toBe('\x1b]0;password=[REDACTED]\x07hello');
+
+    expect(redactLocalText(dcsSecret)).toBe('\x1bPsecret=[REDACTED]\x1b\\after');
+    expect(redactLocalText(sosSecret)).toBe('\x1bX[REDACTED_GITHUB_TOKEN]\x1b\\after');
+    expect(redactLocalText(pmSecret)).toBe('\x1b^Authorization: [REDACTED_AUTH]\x1b\\after');
+    expect(redactLocalText(apcSecret)).toBe('\x1b_cvv=[REDACTED_CVV]\x1b\\after');
+
+    // Benign OSC hyperlink stays completely untouched
+    const benignOsc = '\x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07';
+    expect(redactLocalText(benignOsc)).toBe(benignOsc);
+
+    // Export tier redacts home directory, username, and profile values inside OSC 8 / OSC 0 / OSC 7 sequences
+    const oscFileLink = '\x1b]8;;file:///home/alice/project/src/index.ts\x07src/index.ts\x1b]8;;\x07';
+    const oscTitle = '\x1b]0;alice@host:/home/alice\x07prompt$ ';
+    const oscEmail = '\x1b]8;;mailto:alice@example.test\x07email\x1b]8;;\x07';
+    const expCtx = { homeDirectory: '/home/alice', userName: 'alice', profileValues: ['alice@example.test'] };
+
+    const redOscFile = redactExportText(oscFileLink, expCtx);
+    expect(redOscFile).not.toContain('/home/alice');
+    expect(redOscFile).not.toContain('alice');
+    expect(redOscFile).toContain('\x07src/index.ts\x1b]8;;\x07');
+
+    const redOscTitle = redactExportText(oscTitle, expCtx);
+    expect(redOscTitle).not.toContain('alice');
+    expect(redOscTitle).not.toContain('/home/alice');
+    expect(redOscTitle).toBe('\x1b]0;[REDACTED]@host:/home/[REDACTED]\x07prompt$ ');
+
+    const redOscEmail = redactExportText(oscEmail, expCtx);
+    expect(redOscEmail).not.toContain('alice@example.test');
+    expect(redOscEmail).toContain('[REDACTED_PROFILE]');
+    expect(redactExportText(benignOsc, expCtx)).toBe(benignOsc);
+  });
+
+  test('redacts JSON-escaped and double-encoded inline credentials and CVVs cleanly while keeping outer JSON intact', () => {
+    const pw = ['mySuper', 'Secret', '999'].join('');
+    const apiKey = ['raw', 'key', '123'].join('_');
+    const innerEscaped = JSON.stringify({
+      password: pw,
+      api_key: apiKey,
+      cvv: '739',
+      cardCvv: '4567',
+      note: 'safe',
+    });
+    const doubleEncoded = `Error: ${JSON.stringify({ payload: innerEscaped })}`;
+    const redacted = redactLocalText(doubleEncoded);
+    expect(redacted).not.toContain(pw);
+    expect(redacted).not.toContain(apiKey);
+    expect(redacted).not.toContain('739');
+    expect(redacted).not.toContain('4567');
+    expect(redacted).toContain('safe');
+    // Idempotent re-redaction
+    expect(redactLocalText(redacted)).toBe(redacted);
+
+    // Escaped quote inside double-encoded secret (`\"foo\\\"bar\"`) stays contained without leaking `bar` or breaking outer JSON
+    const innerWithQuote = JSON.stringify({ password: 'foo"bar_leaked', ok: true });
+    const outerWithQuote = JSON.stringify({ payload: innerWithQuote });
+    const redWithQuote = redactLocalText(outerWithQuote);
+    expect(redWithQuote).not.toContain('foo');
+    expect(redWithQuote).not.toContain('bar_leaked');
+    const parsedOuter = JSON.parse(redWithQuote) as { payload: string };
+    expect(JSON.parse(parsedOuter.payload)).toEqual({ password: '[REDACTED]', ok: true });
+
+    // Truncated inner double-encoded string stops before outer closing quote
+    const truncDouble = '{"payload":"{\\"password\\":\\"truncSecret123"}';
+    const redTrunc = redactLocalText(truncDouble);
+    expect(redTrunc).not.toContain('truncSecret123');
+    expect(redTrunc).toBe('{"payload":"{\\"password\\":\\"[REDACTED]"}');
+
+    // Backslash-escaped single-quoted credentials and CVVs
+    const singleEsc = `log: {\\'password\\':\\'${pw}\\', \\'cvv\\':\\'739\\'}`;
+    const redSingle = redactLocalText(singleEsc);
+    expect(redSingle).not.toContain(pw);
+    expect(redSingle).not.toContain('739');
+  });
 });

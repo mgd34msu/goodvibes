@@ -254,17 +254,30 @@ function isTrustedOwnerMemory(rec: Pick<MemoryRecord, 'writtenBy'>): boolean {
   return !rec.writtenBy || rec.writtenBy === 'owner';
 }
 
-function compareConsolidationPriority(a: MemoryRecord, b: MemoryRecord): number {
+function compareConsolidationPriority(
+  a: MemoryRecord,
+  b: MemoryRecord,
+  orderById?: ReadonlyMap<string, number>,
+): number {
   const aTrusted = isTrustedOwnerMemory(a) ? 0 : 1;
   const bTrusted = isTrustedOwnerMemory(b) ? 0 : 1;
   if (aTrusted !== bTrusted) return aTrusted - bTrusted;
-  return b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
+  if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+  if (orderById) {
+    const aOrder = orderById.get(a.id);
+    const bOrder = orderById.get(b.id);
+    if (aOrder !== undefined && bOrder !== undefined && aOrder !== bOrder) {
+      return aOrder - bOrder;
+    }
+  }
+  return a.id.localeCompare(b.id);
 }
 
 function pickConsolidationPrimaryAndSecondary(
   a: MemoryRecord,
   b: MemoryRecord,
   preferredId?: string,
+  orderById?: ReadonlyMap<string, number>,
 ): { readonly primary: MemoryRecord; readonly secondary: MemoryRecord } {
   const aTrusted = isTrustedOwnerMemory(a);
   const bTrusted = isTrustedOwnerMemory(b);
@@ -273,7 +286,7 @@ function pickConsolidationPrimaryAndSecondary(
   if (bTrusted && !aTrusted) return { primary: b, secondary: a };
   if (preferredId === b.id) return { primary: b, secondary: a };
   if (preferredId === a.id) return { primary: a, secondary: b };
-  return compareConsolidationPriority(a, b) <= 0 ? { primary: a, secondary: b } : { primary: b, secondary: a };
+  return compareConsolidationPriority(a, b, orderById) <= 0 ? { primary: a, secondary: b } : { primary: b, secondary: a };
 }
 
 function clampMemoryInt(value: number | undefined, fallback: number, min: number, max: number): number {
@@ -1396,9 +1409,11 @@ export class MemoryStore {
     const staleItems = this.listStaleCandidates(opts?.scope, now, 1000);
     const seenIds = new Set<string>();
     const items: MemoryRecord[] = [];
+    const orderById = new Map<string, number>();
     for (const item of [...recentItems, ...staleItems]) {
       if (seenIds.has(item.id)) continue;
       seenIds.add(item.id);
+      orderById.set(item.id, items.length);
       items.push(item);
     }
     const byTitle = new Map<string, MemoryRecord[]>();
@@ -1414,10 +1429,10 @@ export class MemoryStore {
     const seenPairs = new Set<string>();
     for (const bucket of byTitle.values()) {
       if (bucket.length < 2) continue;
-      const ordered = [...bucket].sort(compareConsolidationPriority);
+      const ordered = [...bucket].sort((a, b) => compareConsolidationPriority(a, b, orderById));
       const [anchor, ...rest] = ordered;
       for (const dup of rest) {
-        const { primary, secondary } = pickConsolidationPrimaryAndSecondary(anchor!, dup);
+        const { primary, secondary } = pickConsolidationPrimaryAndSecondary(anchor!, dup, undefined, orderById);
         const pairKey = [primary.id, secondary.id].sort().join('::');
         seenPairs.add(pairKey);
         const isExact = primary.content.trim().toLowerCase() === secondary.content.trim().toLowerCase();
@@ -1449,10 +1464,10 @@ export class MemoryStore {
     }
     for (const bucket of byContent.values()) {
       if (bucket.length < 2) continue;
-      const ordered = [...bucket].sort(compareConsolidationPriority);
+      const ordered = [...bucket].sort((a, b) => compareConsolidationPriority(a, b, orderById));
       const [anchor, ...rest] = ordered;
       for (const dup of rest) {
-        const { primary, secondary } = pickConsolidationPrimaryAndSecondary(anchor!, dup);
+        const { primary, secondary } = pickConsolidationPrimaryAndSecondary(anchor!, dup, undefined, orderById);
         const pairKey = [primary.id, secondary.id].sort().join('::');
         if (seenPairs.has(pairKey)) continue;
         seenPairs.add(pairKey);
@@ -1551,6 +1566,7 @@ export class MemoryStore {
 
     if (opts?.judgmentPort) {
       const items = this.list(opts.scope, undefined, 200);
+      const asyncOrderById = new Map(items.map((item, idx) => [item.id, idx]));
       try {
         await this.reindexStale(200, opts.signal);
       } catch {
@@ -1665,6 +1681,7 @@ export class MemoryStore {
                   item,
                   other,
                   choice === 'keep_b' ? other.id : item.id,
+                  asyncOrderById,
                 );
                 proposals.push({
                   id: `prop_${randomUUID().slice(0, 10)}`,

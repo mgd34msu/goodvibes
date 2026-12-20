@@ -988,7 +988,19 @@ export function InfraView(props: {
                   <div key={p.pageId} className="gv-card">
                     <div className="gv-row-between">
                       <strong>{p.title}</strong>
-                      <button type="button" className="gv-icon-btn" onClick={() => void runGuardedStepUp('browser.close', { pageId: p.pageId }, () => loadTab())}>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        aria-label={`Close browser page ${p.title || p.pageId}`}
+                        title="Close browser page"
+                        onClick={() => setConfirmAction({
+                          title: 'Close Browser Page?',
+                          message: `Close daemon browser page "${p.title || p.url || p.pageId}"? Unsaved page state will be discarded.`,
+                          confirmLabel: 'Close Page',
+                          danger: true,
+                          run: () => runGuardedStepUp('browser.close', { pageId: p.pageId }, () => loadTab()),
+                        })}
+                      >
                         <Trash2 size={13} />
                       </button>
                     </div>

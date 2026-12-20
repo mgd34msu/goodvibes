@@ -8,6 +8,7 @@ import { formatSemanticDiffChip, type SemanticDiffSummary } from './semantic-dif
 import {
   beginModal,
   clipText,
+  computeModalFrameLayout,
   drawKeycap,
   drawList,
   drawMeter,
@@ -16,11 +17,11 @@ import {
   gradientAt,
   inset,
   insetLines,
-  modalGeometry,
   NARROW_MODAL_BREAKPOINT,
   resolveKitTokens,
   scrollCountText,
   searchRow,
+  wrapLines,
   type InsetLine,
   type KitHint,
   type KitRow,
@@ -53,6 +54,7 @@ export interface SurfaceModalBuildOptions {
   readonly cols: number;
   readonly rows: number;
   readonly bodyLines: readonly string[];
+  readonly scrollOffset?: number | undefined;
   readonly footerHint?: string | undefined;
   readonly isLight?: boolean | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
@@ -139,18 +141,15 @@ function drawAutonomyBar(
   return 1;
 }
 
-/**
- * Construct a dimmed centered `SurfaceLayer` using `surface-kit.ts` (`brand -> brandEnd` gradient
- * `▄` top cap, `backgroundPanel` fill, `✦ Title` + `esc` keycap, keycap footer hints).
- */
-export function buildSurfaceModalLayer(opts: SurfaceModalBuildOptions): SurfaceLayer {
-  const tokens = resolveKitTokens(opts.tokens, opts.isLight);
-  const geom = modalGeometry(opts.cols, opts.rows, { center: true });
-  const padL = Math.min(4, Math.max(1, Math.floor((geom.w - 6) / 2)));
-  const padR = Math.max(padL, geom.w - padL - 1);
-  const wrapWidth = Math.max(1, padR - padL + 1);
+function wrapSurfaceModalBodyLines(
+  bodyLines: readonly string[],
+  cols: number,
+  rows: number,
+): string[] {
+  const layout = computeModalFrameLayout(cols, rows, { center: true });
+  const wrapWidth = Math.max(1, layout.innerWidth);
   const wrappedLines: string[] = [];
-  for (const rawLine of opts.bodyLines) {
+  for (const rawLine of bodyLines) {
     if (rawLine.length === 0) {
       wrappedLines.push('');
       continue;
@@ -170,11 +169,93 @@ export function buildSurfaceModalLayer(opts: SurfaceModalBuildOptions): SurfaceL
       else for (const seg of segs) wrappedLines.push(seg);
     }
   }
+  return wrappedLines;
+}
+
+interface SurfaceModalLayoutResolution {
+  readonly wrappedLines: readonly string[];
+  readonly modalHeight: number;
+  readonly hints: readonly KitHint[];
+  readonly maxRows: number;
+  readonly maxScroll: number;
+}
+
+function resolveSurfaceModalLayout(
+  bodyLines: readonly string[],
+  cols: number,
+  rows: number,
+  footerHint?: string | undefined,
+): SurfaceModalLayoutResolution {
+  const wrappedLines = wrapSurfaceModalBodyLines(bodyLines, cols, rows);
+  const desiredBody = Math.max(6, wrappedLines.length);
+
+  const measureForHints = (hints: readonly KitHint[]): {
+    readonly modalHeight: number;
+    readonly maxRows: number;
+    readonly maxScroll: number;
+  } => {
+    const initialHeight = fitModalHeight(rows, desiredBody);
+    const initialLayout = computeModalFrameLayout(cols, rows, {
+      hints,
+      height: initialHeight,
+      center: true,
+    });
+    const modalHeight = fitModalHeight(rows, desiredBody, Math.max(1, initialLayout.hintRows.length));
+    const layout = computeModalFrameLayout(cols, rows, {
+      hints,
+      height: modalHeight,
+      center: true,
+    });
+    const maxRows = layout.bodyHeight;
+    const maxScroll = maxRows > 0 ? Math.max(0, wrappedLines.length - maxRows) : 0;
+    return { modalHeight, maxRows, maxScroll };
+  };
+
+  if (footerHint !== undefined) {
+    const hints = parseFooterHints(footerHint);
+    const measured = measureForHints(hints);
+    return { wrappedLines, hints, ...measured };
+  }
+
+  const noScrollHints = parseFooterHints('esc close · ⏎ close');
+  const noScrollMeasured = measureForHints(noScrollHints);
+  if (wrappedLines.length <= noScrollMeasured.maxRows) {
+    return { wrappedLines, hints: noScrollHints, ...noScrollMeasured };
+  }
+
+  const scrollHints = parseFooterHints('↑↓ scroll · esc close · ⏎ close');
+  const scrollMeasured = measureForHints(scrollHints);
+  return { wrappedLines, hints: scrollHints, ...scrollMeasured };
+}
+
+/** Measure wrapped body rows and maximum scroll offset for a `buildSurfaceModalLayer` modal. */
+export function measureSurfaceModalScroll(
+  bodyLines: readonly string[],
+  cols: number,
+  rows: number,
+  footerHint?: string | undefined,
+): { readonly totalWrappedRows: number; readonly maxRows: number; readonly maxScroll: number } {
+  const resolved = resolveSurfaceModalLayout(bodyLines, cols, rows, footerHint);
+  return {
+    totalWrappedRows: resolved.wrappedLines.length,
+    maxRows: resolved.maxRows,
+    maxScroll: resolved.maxScroll,
+  };
+}
+
+/**
+ * Construct a dimmed centered `SurfaceLayer` using `surface-kit.ts` (`brand -> brandEnd` gradient
+ * `▄` top cap, `backgroundPanel` fill, `✦ Title` + `esc` keycap, keycap footer hints).
+ */
+export function buildSurfaceModalLayer(opts: SurfaceModalBuildOptions): SurfaceLayer {
+  const tokens = resolveKitTokens(opts.tokens, opts.isLight);
+  const resolved = resolveSurfaceModalLayout(opts.bodyLines, opts.cols, opts.rows, opts.footerHint);
+  const { wrappedLines } = resolved;
   const frame = beginModal(opts.cols, opts.rows, {
     title: opts.title,
     sub: opts.subtitle,
-    hints: parseFooterHints(opts.footerHint),
-    height: fitModalHeight(opts.rows, Math.max(6, wrappedLines.length)),
+    hints: resolved.hints,
+    height: resolved.modalHeight,
     center: true,
     tokens,
     isLight: opts.isLight,
@@ -182,13 +263,20 @@ export function buildSurfaceModalLayer(opts: SurfaceModalBuildOptions): SurfaceL
   const innerW = Math.min(frame.canvas.width - frame.l, frame.r - frame.l + 1);
   const maxRows = Math.min(frame.canvas.height - 1 - frame.top, frame.bottom - frame.top + 1);
   if (innerW > 0 && maxRows > 0 && frame.canvas.width > 0) {
-    let visibleLines: string[];
+    const maxScroll = Math.max(0, wrappedLines.length - maxRows);
+    const clampedOffset = Math.max(0, Math.min(maxScroll, Math.floor(opts.scrollOffset ?? 0)));
+    let visibleLines: readonly string[];
     if (wrappedLines.length > maxRows) {
-      const hiddenCount = wrappedLines.length - (maxRows - 1);
-      visibleLines = [
-        ...wrappedLines.slice(0, maxRows - 1),
-        `… (+${hiddenCount} more ${hiddenCount === 1 ? 'line' : 'lines'} — resize terminal to view full detail)`,
-      ];
+      const remainingBelow = wrappedLines.length - (clampedOffset + maxRows - 1);
+      if (remainingBelow > 1) {
+        visibleLines = [
+          ...wrappedLines.slice(clampedOffset, clampedOffset + maxRows - 1),
+          `… (+${remainingBelow} more ${remainingBelow === 1 ? 'line' : 'lines'} below — ↑↓ scroll)`,
+        ];
+      } else {
+        visibleLines = wrappedLines.slice(clampedOffset, clampedOffset + maxRows);
+      }
+      frame.hintRight = `${clampedOffset + 1}-${Math.min(wrappedLines.length, clampedOffset + maxRows)}/${wrappedLines.length}`;
     } else {
       visibleLines = wrappedLines;
     }
@@ -329,6 +417,12 @@ export function contextInspectorHeaderLines(warnCompact: boolean): number {
   return warnCompact ? 4 : 3;
 }
 
+const CONTEXT_INSPECTOR_HINTS: readonly KitHint[] = [
+  ['↑↓', 'scroll'],
+  ['c', 'compact now'],
+  ['esc', 'close'],
+];
+
 export function computeContextInspectorMaxScrollBack(
   messageCount: number,
   maxBodyRows: number,
@@ -336,6 +430,28 @@ export function computeContextInspectorMaxScrollBack(
 ): number {
   const visibleRows = Math.max(1, maxBodyRows - contextInspectorHeaderLines(warnCompact));
   return Math.max(0, messageCount - visibleRows);
+}
+
+/** Measure exact visible message rows and maximum `scrollBack` for `buildContextInspectorModal`. */
+export function measureContextInspectorScroll(
+  messageCount: number,
+  cols: number,
+  rows: number,
+  warnCompact: boolean,
+): { readonly maxBodyRows: number; readonly maxScrollBack: number } {
+  const headerRowsCount = contextInspectorHeaderLines(warnCompact);
+  const desiredBody = Math.max(7, headerRowsCount + Math.max(1, messageCount));
+  const layout = computeModalFrameLayout(cols, rows, {
+    hints: CONTEXT_INSPECTOR_HINTS,
+    height: fitModalHeight(rows, desiredBody),
+    center: true,
+  });
+  let y = layout.top + 2;
+  if (warnCompact && y <= layout.bottom) y += 1;
+  y += 1;
+  const maxBodyRows = Math.max(1, layout.bottom - y + 1);
+  const maxScrollBack = Math.max(0, messageCount - maxBodyRows);
+  return { maxBodyRows, maxScrollBack };
 }
 
 export function buildContextInspectorModal(input: {
@@ -363,7 +479,7 @@ export function buildContextInspectorModal(input: {
     title: 'Context Inspector',
     sub: `${input.messages.length} messages`,
     cap: warnCompact ? 'warning' : 'brand',
-    hints: [['↑↓', 'scroll'], ['c', 'compact now'], ['esc', 'close']],
+    hints: CONTEXT_INSPECTOR_HINTS,
     height: fitModalHeight(input.rows, desiredBody),
     center: true,
     tokens,
@@ -550,6 +666,95 @@ export function buildSteerMessageFromReviewComments(
   ].join('\n');
 }
 
+const CHANGES_MODAL_HINTS: readonly KitHint[] = [
+  ['tab', 'scope'],
+  ['s', 'stage'],
+  ['r', 'revert'],
+  ['c', 'comment'],
+  ['g', 'commit'],
+  ['m', 'reviewed'],
+  ['←→', 'scroll diff'],
+  ['esc', 'close'],
+];
+
+/** Measure exact maximum `diffScrollOffset` for the focused file in `buildChangesModal`. */
+export function measureChangesDiffMaxScroll(input: {
+  readonly files: readonly ChangedFileEntry[];
+  readonly selectedIndex: number;
+  readonly recentCommits?: readonly string[] | undefined;
+  readonly commentDraft?: string | undefined;
+  readonly commitDraft?: string | undefined;
+  readonly statusNotice?: string | undefined;
+  readonly cols: number;
+  readonly rows: number;
+}): number {
+  const clamped = input.files.length > 0 ? Math.max(0, Math.min(input.files.length - 1, input.selectedIndex)) : 0;
+  const focused = input.files[clamped];
+  const hunks = focused?.hunks;
+  if (!hunks || hunks.length <= 1) return 0;
+
+  const maxFileHunks = input.files.reduce((max, f) => Math.max(max, f.hunks?.length ?? 0), 0);
+  const commitCount = input.recentCommits?.length ?? 0;
+  const desiredBody = Math.max(
+    14,
+    Math.max(input.files.length + 4, maxFileHunks > 0 ? Math.min(26, maxFileHunks + 8) : commitCount + 7) + 2,
+  );
+  const layout = computeModalFrameLayout(input.cols, input.rows, {
+    hints: CHANGES_MODAL_HINTS,
+    height: fitModalHeight(input.rows, desiredBody, 2),
+    center: true,
+  });
+  const bodyTop = layout.top + 2;
+  const draftCount = (input.commentDraft !== undefined ? 1 : 0) + (input.commitDraft !== undefined ? 1 : 0);
+  const draftStartY = draftCount > 0 ? Math.max(layout.top, layout.bottom - draftCount + 1) : layout.bottom + 1;
+  const listBottom = Math.min(layout.bottom, draftCount > 0 ? draftStartY - 1 : layout.bottom);
+  if (bodyTop > listBottom) return Math.max(0, hunks.length - 1);
+
+  const innerW = layout.r - layout.l + 1;
+  const twoCol = input.cols >= NARROW_MODAL_BREAKPOINT && innerW >= 72;
+  let roomLines = 1;
+  let wrapW = Math.max(1, innerW - 4);
+  if (twoCol) {
+    const listW = Math.max(26, Math.floor(innerW * 0.42));
+    const listX1 = layout.l + listW - 1;
+    const insetW = layout.r - (listX1 + 3) + 1;
+    const insetH = Math.max(0, listBottom - bodyTop + 1);
+    const insetRoom = Math.max(0, insetH - 2);
+    const headerLines = 3 + (input.statusNotice ? 2 : 0) + 1; // path, meta, blank, optional notice, scroll-up indicator
+    roomLines = Math.max(1, insetRoom - headerLines);
+    wrapW = Math.max(1, insetW - 4);
+  } else {
+    let curTop = bodyTop;
+    if (input.statusNotice && curTop <= listBottom) curTop += 1;
+    const availH = Math.max(0, listBottom - curTop + 1);
+    if (availH >= 7) {
+      const fileCount = Math.max(1, input.files.length);
+      const listH = Math.max(3, Math.min(Math.max(3, fileCount), Math.floor(availH * 0.4)));
+      const narrowListBottom = Math.min(listBottom, curTop + listH - 1);
+      const diffTop = narrowListBottom + 1;
+      const diffH = listBottom - diffTop + 1;
+      const insetRoom = Math.max(0, diffH - 2);
+      roomLines = Math.max(1, insetRoom - 1); // 1 header line in compact diff pane
+      wrapW = Math.max(1, innerW - 4);
+    } else {
+      return 0;
+    }
+  }
+
+  // Count how many trailing hunks fit inside `roomLines` accounting for wrapping
+  let usedLines = 0;
+  let tailHunks = 0;
+  for (let i = hunks.length - 1; i >= 0; i -= 1) {
+    const clean = stripAllAnsi(hunks[i]!);
+    const lineCount = clean === '' ? 1 : wrapLines(clean, wrapW).length;
+    if (tailHunks > 0 && usedLines + lineCount > roomLines) break;
+    usedLines += lineCount;
+    tailHunks += 1;
+    if (usedLines >= roomLines) break;
+  }
+  return Math.max(0, hunks.length - Math.max(1, tailHunks));
+}
+
 export function buildChangesModal(input: {
   readonly mode?: 'review' | 'workspace' | undefined;
   readonly scope: ChangesViewScope;
@@ -583,7 +788,7 @@ export function buildChangesModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'Changes & Diff Review',
     sub: subLabel,
-    hints: [['tab', 'scope'], ['s', 'stage'], ['r', 'revert'], ['c', 'comment'], ['g', 'commit'], ['m', 'reviewed'], ['←→', 'scroll diff'], ['esc', 'close']],
+    hints: CHANGES_MODAL_HINTS,
     height: fitModalHeight(input.rows, desiredBody, 2),
     center: true,
     tokens,

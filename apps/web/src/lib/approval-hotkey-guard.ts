@@ -43,10 +43,10 @@ export function evaluateApprovalHotkey(input: ApprovalHotkeyGuardInput): Approva
 }
 
 const BLOCKING_CONTAINER_SELECTOR =
-  '.gv-inspector, .gv-account-menu, [role="menu"], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+  '.gv-inspector, .gv-sidebar, .gv-account-menu, .gv-slash-popup, [role="listbox"], [role="menu"], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
 
 const BLOCKING_OVERLAY_SELECTOR =
-  '.gv-modal-backdrop, [role="dialog"], [role="alertdialog"], [role="menu"], [aria-modal="true"]';
+  '.gv-modal-backdrop, .gv-slash-popup, [role="listbox"], [role="dialog"], [role="alertdialog"], [role="menu"], [aria-modal="true"]';
 
 export function isApprovalHotkeyTargetBlocked(el: Element | null | undefined): boolean {
   if (!el) return false;
@@ -61,9 +61,31 @@ export function isApprovalHotkeyTargetBlocked(el: Element | null | undefined): b
   return false;
 }
 
+function isVisibleOverlayElement(el: Element | null | undefined): boolean {
+  if (!el) return false;
+  const htmlEl = el as HTMLElement;
+  if (htmlEl.hidden) return false;
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    try {
+      const style = window.getComputedStyle(htmlEl);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    } catch {
+      // Ignore synthetic DOM computed style errors
+    }
+  }
+  if (typeof htmlEl.getBoundingClientRect === 'function') {
+    const rect = htmlEl.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+  return true;
+}
+
 export function hasBlockingApprovalOverlay(doc: Document | null | undefined): boolean {
   if (!doc || typeof doc.querySelector !== 'function') return false;
-  return Boolean(doc.querySelector(BLOCKING_OVERLAY_SELECTOR));
+  if (doc.querySelector(BLOCKING_OVERLAY_SELECTOR)) return true;
+  const mobileBackdrop = doc.querySelector('.gv-mobile-backdrop');
+  if (mobileBackdrop && isVisibleOverlayElement(mobileBackdrop)) return true;
+  return false;
 }
 
 export interface ApprovalVisibilityInputs {
@@ -137,6 +159,23 @@ export function isApprovalCardVisibleInViewport(
     const trayRect = tray.getBoundingClientRect();
     const trayVisHeight = Math.min(trayRect.bottom, rect.bottom) - Math.max(trayRect.top, rect.top);
     if (trayVisHeight < Math.min(rect.height * 0.5, 32)) return false;
+  }
+
+  // Detect occlusion by fixed sibling layers (e.g. narrow-viewport .gv-sidebar, .gv-inspector,
+  // .gv-mobile-backdrop, or floating popups) via hit-testing the visible center of the card.
+  const ownerDoc = card.ownerDocument;
+  if (ownerDoc && typeof ownerDoc.elementFromPoint === 'function') {
+    const centerX = Math.floor((visibleLeft + visibleRight) / 2);
+    const centerY = Math.floor((visibleTop + visibleBottom) / 2);
+    const hit = ownerDoc.elementFromPoint(centerX, centerY);
+    if (
+      hit
+      && hit !== card
+      && !(typeof card.contains === 'function' && card.contains(hit))
+      && !(typeof hit.contains === 'function' && hit.contains(card))
+    ) {
+      return false;
+    }
   }
   return true;
 }

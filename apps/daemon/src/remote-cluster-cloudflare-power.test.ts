@@ -1501,13 +1501,15 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       );
       expect(devBeginRes.ok).toBe(true);
       expect(devBeginRes.result?.rpId).toBe('localhost');
+      const r3DevCredIdBytes = new TextEncoder().encode('r3-dev-passkey-1');
+      const r3DevCredIdB64 = base64UrlEncode(r3DevCredIdBytes);
       const r3CredLen = new Uint8Array(2);
-      new DataView(r3CredLen.buffer).setUint16(0, r3CredIdBytes.byteLength, false);
+      new DataView(r3CredLen.buffer).setUint16(0, r3DevCredIdBytes.byteLength, false);
       const r3Hdr = new Uint8Array(37);
       r3Hdr.set(sha256Bytes('localhost'), 0);
       r3Hdr[32] = 0x45; // UP | UV | AT
       const r3AttObj = encodeNoneAttestationObject(
-        concatBytes(r3Hdr, new Uint8Array(16), r3CredLen, r3CredIdBytes, cosePubBytes),
+        concatBytes(r3Hdr, new Uint8Array(16), r3CredLen, r3DevCredIdBytes, cosePubBytes),
       );
       const r3ClientData = new TextEncoder().encode(JSON.stringify({
         type: 'webauthn.create',
@@ -1526,7 +1528,7 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         },
       );
       expect(devRegPasskey.ok).toBe(true);
-      expect(devRegPasskey.result?.credentialId).toBe(r3CredIdB64);
+      expect(devRegPasskey.result?.credentialId).toBe(r3DevCredIdB64);
       // Offer is consumed after 1st registration -> 2nd ceremony attempt is refused 403 FORBIDDEN!
       const devRegSecond = await callRpc(
         daemon.url,
@@ -1558,6 +1560,15 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       );
       expect(deniedNoOffer.ok).toBe(false);
       expect(deniedNoOffer.status).toBe(403);
+
+      // Register an owner passkey locally (device-scoped passkeys alone do not satisfy owner lockout guard)
+      const ownerRegPasskey = await callRpc<{ credentialId: string }>(
+        daemon.url,
+        daemon.token,
+        'stepup.credentials.register',
+        { credentialId: r3CredIdB64, publicKeyCoseBase64Url: cosePubB64, label: 'R3 Owner Passkey' },
+      );
+      expect(ownerRegPasskey.ok).toBe(true);
 
       // Enable step-up requirement for relayed mutations
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', {
@@ -2087,8 +2098,14 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(sseText).toContain('event: snapshot');
 
       // Cancel the tunneled SSE stream -> req.signal aborts and cleans up daemon SSE subscriber!
+      const sseErrorPromise = ssePromise.then(
+        () => null,
+        (err: unknown) => err,
+      );
       await tunnelClient.cancelRequest(sseReqId);
-      await expect(ssePromise).rejects.toThrow(/cancelled/i);
+      const sseCancelErr = await sseErrorPromise;
+      expect(sseCancelErr).toBeInstanceOf(Error);
+      expect((sseCancelErr as Error).message).toMatch(/cancelled/i);
       // Confirm tunnel still works cleanly for unary RPC after stream cancel AND verify lastSeenAt is stamped
       const afterCancelRpc = await tunnelClient.request({
         method: 'POST',

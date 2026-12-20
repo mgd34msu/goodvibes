@@ -2,7 +2,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { createEmptyCell, stringToLine, type Cell, type Line } from './cell-grid.ts';
+import {
+  clampTerminalDimension,
+  createEmptyCell,
+  MAX_TERMINAL_DIMENSION,
+  stringToLine,
+  type Cell,
+  type Line,
+} from './cell-grid.ts';
 import { getDisplayWidth, truncateDisplay } from './width.ts';
 
 /**
@@ -392,7 +399,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
   const expandedIds = options.expandedIds ?? new Set<string>();
   const foldedIds = options.foldedIds ?? new Set<string>();
   const glyphs = LANE_GLYPHS[options.glyphMode ?? detectLaneGlyphMode()];
-  const width = Math.max(32, options.width);
+  const width = clampTerminalDimension(options.width, 80, MAX_TERMINAL_DIMENSION, 1);
   const bodyBg = options.isLight ? '#f6f8fa' : '#161b22';
 
   // Filter out child rows belonging to folded turns or folded spawned lanes BEFORE laying out the graph

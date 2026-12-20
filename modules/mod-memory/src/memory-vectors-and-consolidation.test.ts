@@ -843,7 +843,8 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       const mergedA = store.get(primaryOwner.id)!;
       expect(mergedA.writtenBy).toBe('device:dev_phone_1');
 
-      // Case B: primary is non-owner, secondary is 'owner' -> survivor MUST retain primary's non-owner writtenBy
+      // Case B: newer non-owner vs older 'owner' -> owner-priority hardening enforces trusted owner as primaryId,
+      // and merging still preserves untrusted writtenBy taint on the survivor
       const primaryExt = store.save({
         scope: 'project',
         scopeId: 'proj_merge_b',
@@ -863,11 +864,11 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
 
       const consB = store.consolidate({ scope: 'project' });
       const propB = consB.proposals.find(
-        (p) => p.primaryId === primaryExt.id && p.secondaryId === secondaryOwner.id,
+        (p) => p.primaryId === secondaryOwner.id && p.secondaryId === primaryExt.id,
       );
       expect(propB).toBeDefined();
       expect(store.decideProposal(propB!.id, 'merge')).toEqual({ ok: true, status: 'merged' });
-      const mergedB = store.get(primaryExt.id)!;
+      const mergedB = store.get(secondaryOwner.id)!;
       expect(mergedB.writtenBy).toBe('exposed-session:sess_ext_7');
 
       mod.dispose?.();

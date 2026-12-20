@@ -1,7 +1,7 @@
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { completeAtFileCandidates } from '../tui-helpers.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { clampTerminalDimension } from './cell-grid.ts';
+import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
 import {
   buildAutonomyModal,
@@ -416,7 +416,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
   );
   const queued = st.queuedBySession[s.activeSessionId] ?? [];
   const theme = getTuiTheme(s);
-  const { cols } = s.getSize();
+  const cols = clampTerminalDimension(s.getSize().cols, 80, MAX_TERMINAL_DIMENSION, 1);
 
   // Recompute active workspace modal layer dynamically so resize & state mutations stay crisp
   if (s.activeWorkspaceModal) {

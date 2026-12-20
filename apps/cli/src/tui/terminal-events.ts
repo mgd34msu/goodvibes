@@ -29,6 +29,7 @@ import {
   filterModuleModalEntries,
   filterSessionModalEntries,
   filterSettingsEntries,
+  measureSurfaceModalScroll,
   ONBOARDING_TOPICS,
   resolveModelWorkspaceView,
   type ChangesViewScope,
@@ -64,11 +65,13 @@ import type { LaneEvent } from './work-tree.ts';
 
 const APPROVAL_KEY_GRACE_MS = 600;
 const APPROVAL_SCOPE_CONFIRM_MS = 5_000;
+const APPROVAL_SCOPE_CONFIRM_MIN_DELAY_MS = 250;
 
 export function handleTerminalEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   ev: TerminalEvent,
+  opts?: { readonly isBurstBatch?: boolean | undefined },
 ): void {
   if (tui.closed) return;
 
@@ -93,6 +96,14 @@ export function handleTerminalEvent(
         tui.modal = { ...tui.modal, selectedIndex: nextIdx };
         actions.renderNow();
       }
+    } else if (tui.modal.kind === 'surface' && !tui.modal.surfaceLayer) {
+      const { cols, rows } = tui.getSize();
+      const { maxScroll } = measureSurfaceModalScroll(tui.modal.bodyLines ?? [], cols, rows);
+      const nextIdx = up
+        ? Math.max(0, tui.modal.selectedIndex - 3)
+        : Math.min(maxScroll, tui.modal.selectedIndex + 3);
+      tui.modal = { ...tui.modal, selectedIndex: nextIdx };
+      actions.renderNow();
     }
     return;
   }
@@ -401,11 +412,13 @@ export function handleTerminalEvent(
               if (Number.isFinite(idx) && idx >= 0 && idx < ONBOARDING_TOPICS.length) {
                 tui.activeWorkspaceModal.topicIndex = idx;
                 tui.activeWorkspaceModal.selectedIndex = 0;
+                tui.activeWorkspaceModal.pendingYoloConfirm = false;
                 actions.renderNow();
               }
             } else if (hit.id.startsWith('setup-field:')) {
               const idx = Number.parseInt(hit.id.slice('setup-field:'.length), 10);
               if (Number.isFinite(idx) && idx >= 0) {
+                tui.activeWorkspaceModal.pendingYoloConfirm = false;
                 if (tui.activeWorkspaceModal.selectedIndex === idx) {
                   handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
                 } else {
@@ -479,22 +492,27 @@ export function handleTerminalEvent(
           }
           if (key === 'a' || key === 'w') {
             const targetScope: 'session' | 'workspace' = key === 'a' ? 'session' : 'workspace';
+            const now = Date.now();
             const curConfirm = tui.pendingApprovalScopeConfirm;
-            const confirmed =
+            const sameArmed =
               curConfirm !== null
               && curConfirm.approvalId === pendingApproval.id
               && curConfirm.scope === targetScope
-              && Date.now() <= curConfirm.expiresAt;
-            if (!confirmed) {
+              && now <= curConfirm.expiresAt;
+            if (!sameArmed) {
               tui.pendingApprovalScopeConfirm = {
                 approvalId: pendingApproval.id,
                 scope: targetScope,
-                expiresAt: Date.now() + APPROVAL_SCOPE_CONFIRM_MS,
+                armedAt: now,
+                expiresAt: now + APPROVAL_SCOPE_CONFIRM_MS,
               };
               actions.setTransientStatus(
                 `Click "${key}" again within 5s to confirm persistent ${targetScope} approval for "${pendingApproval.toolName}" (Esc/n to cancel)`,
                 APPROVAL_SCOPE_CONFIRM_MS,
               );
+              return;
+            }
+            if (now - curConfirm.armedAt < APPROVAL_SCOPE_CONFIRM_MIN_DELAY_MS) {
               return;
             }
           }
@@ -699,13 +717,13 @@ export function handleTerminalEvent(
       return;
     }
     if (tui.modal.kind === 'surface' && !tui.modal.surfaceLayer) {
-      const totalLines = tui.modal.bodyLines?.length ?? 0;
-      const maxScroll = Math.max(0, totalLines - 1);
+      const { cols, rows } = tui.getSize();
+      const { maxScroll } = measureSurfaceModalScroll(tui.modal.bodyLines ?? [], cols, rows);
       if (nav === 'choose' || ev.char === 'q') {
         actions.closeModal(null);
       } else if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
         const step = ev.name === 'home' ? maxScroll : ev.name === 'pageup' ? 8 : 1;
-        tui.modal = { ...tui.modal, selectedIndex: Math.max(0, tui.modal.selectedIndex - step) };
+        tui.modal = { ...tui.modal, selectedIndex: Math.max(0, Math.min(maxScroll, tui.modal.selectedIndex) - step) };
         actions.renderNow();
       } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
         const step = ev.name === 'end' ? maxScroll : ev.name === 'pagedown' ? 8 : 1;
@@ -1058,10 +1076,17 @@ export function handleTerminalEvent(
     return;
   }
 
-  // Case-sensitive, grace-windowed single-key approval resolution when composer is empty,
-  // no plugin prompt is awaiting input, selection was not just cleared, and the target approval
-  // is genuinely rendered and unobstructed on the active screen frame.
-  // Persistent scopes (`a` = session, `w` = workspace) require explicit 2-step confirmation.
+  // Case-sensitive, grace-windowed, paste-burst-protected single-key approval resolution when
+  // composer is empty, no plugin prompt is awaiting input, selection was not just cleared, and the
+  // target approval is genuinely rendered and unobstructed on the active screen frame.
+  // Persistent scopes (`a` = session, `w` = workspace) require explicit 2-step confirmation with a
+  // minimum arming delay so unbracketed pastes or coalesced chunks can never grant persistent approvals.
+  const nowMs = Date.now();
+  const isBurstBatch = Boolean(opts?.isBurstBatch);
+  const approvalPasteRes = ev.char
+    ? trackPasteFloodGuard(tui.approvalPasteGuard, nowMs)
+    : { dispatch: !tui.approvalPasteGuard.suspended, showHintNow: false };
+  const allowSingleKeyApproval = !isBurstBatch && approvalPasteRes.dispatch;
   const pendingApproval = tui.client.getState().approvals.find(
     (a) => a.sessionId === tui.activeSessionId && !tui.resolvingApprovalIds.has(a.id),
   );
@@ -1072,6 +1097,7 @@ export function handleTerminalEvent(
   const exactChar = ev.char ?? '';
   if (
     approvalVisible
+    && allowSingleKeyApproval
     && tui.pendingPluginPrompts.length === 0
     && !clearedSelectionThisEvent
     && !exitedWorkTreeThisEvent
@@ -1088,9 +1114,10 @@ export function handleTerminalEvent(
     approvalVisible
     && pendingApproval.id === tui.shownApprovalId
     && tui.shownApprovalAt > 0
-    && Date.now() - tui.shownApprovalAt >= APPROVAL_KEY_GRACE_MS;
+    && nowMs - tui.shownApprovalAt >= APPROVAL_KEY_GRACE_MS;
   if (
     approvalReady
+    && allowSingleKeyApproval
     && tui.pendingPluginPrompts.length === 0
     && !clearedSelectionThisEvent
     && !exitedWorkTreeThisEvent
@@ -1103,21 +1130,25 @@ export function handleTerminalEvent(
     if (exactChar === 'a' || exactChar === 'w') {
       const targetScope: 'session' | 'workspace' = exactChar === 'a' ? 'session' : 'workspace';
       const curConfirm = tui.pendingApprovalScopeConfirm;
-      const confirmed =
+      const sameArmed =
         curConfirm !== null
         && curConfirm.approvalId === pendingApproval.id
         && curConfirm.scope === targetScope
-        && Date.now() <= curConfirm.expiresAt;
-      if (!confirmed) {
+        && nowMs <= curConfirm.expiresAt;
+      if (!sameArmed) {
         tui.pendingApprovalScopeConfirm = {
           approvalId: pendingApproval.id,
           scope: targetScope,
-          expiresAt: Date.now() + APPROVAL_SCOPE_CONFIRM_MS,
+          armedAt: nowMs,
+          expiresAt: nowMs + APPROVAL_SCOPE_CONFIRM_MS,
         };
         actions.setTransientStatus(
           `Press "${exactChar}" again within 5s to confirm persistent ${targetScope} approval for "${pendingApproval.toolName}" (Esc/n to cancel)`,
           APPROVAL_SCOPE_CONFIRM_MS,
         );
+        return;
+      }
+      if (nowMs - curConfirm.armedAt < APPROVAL_SCOPE_CONFIRM_MIN_DELAY_MS) {
         return;
       }
     }
@@ -1147,8 +1178,8 @@ export function handleTerminalEvent(
     tui.pendingApprovalScopeConfirm = null;
   }
 
-  // Shortcuts modal on `?` when composer empty
-  if (ev.char === '?' && tui.composer.isEmpty() && !ev.ctrl && !ev.alt) {
+  // Shortcuts modal on `?` when composer empty (skip on unbracketed paste burst)
+  if (ev.char === '?' && !isBurstBatch && tui.composer.isEmpty() && !ev.ctrl && !ev.alt) {
     actions.openShortcutsModal();
     return;
   }
@@ -1436,6 +1467,7 @@ export function handleDaemonEvent(
       if (fallback) {
         actions.setSessionId(fallback.id);
         actions.setTransientStatus('Active session was deleted — switched to another session');
+        actions.resyncActiveSession('Active session was deleted — switched to another session');
       } else {
         hydrateSessionTranscript(tui, tui.activeSessionId);
         actions.setTransientStatus('Active session was deleted');

@@ -226,35 +226,25 @@ function decodeStrictSingleBlockPem(
   expectedFooter: string,
 ): Buffer | null {
   if (typeof pem !== 'string' || pem.length === 0) return null;
-  let body = pem;
-  if (body.endsWith('\r\n')) {
-    body = body.slice(0, -2);
-  } else if (body.endsWith('\n')) {
-    body = body.slice(0, -1);
-  }
-  if (body.length === 0 || body !== body.trim()) return null;
-  const lines = body.split(/\r?\n/);
-  if (lines.length < 3) return null;
-  if (lines[0] !== expectedHeader || lines[lines.length - 1] !== expectedFooter) {
+  if (!pem.endsWith('\n') || pem.includes('\r')) return null;
+  const lines = pem.slice(0, -1).split('\n');
+  if (lines.length !== 3) return null;
+  if (lines[0] !== expectedHeader || lines[2] !== expectedFooter) {
     return null;
   }
-  const base64Lines = lines.slice(1, -1);
-  let b64 = '';
-  for (let i = 0; i < base64Lines.length; i += 1) {
-    const line = base64Lines[i]!;
-    if (!PEM_BASE64_LINE_PATTERN.test(line)) {
-      return null;
-    }
-    if (i < base64Lines.length - 1 && line.includes('=')) {
-      return null;
-    }
-    b64 += line;
-  }
-  if (b64.length === 0 || !CANONICAL_PEM_BASE64_PATTERN.test(b64)) {
+  const b64 = lines[1]!;
+  if (
+    b64.length === 0 ||
+    !PEM_BASE64_LINE_PATTERN.test(b64) ||
+    !CANONICAL_PEM_BASE64_PATTERN.test(b64)
+  ) {
     return null;
   }
   const der = Buffer.from(b64, 'base64');
   if (der.length === 0 || der.toString('base64') !== b64) {
+    return null;
+  }
+  if (pem !== `${expectedHeader}\n${b64}\n${expectedFooter}\n`) {
     return null;
   }
   return der;
@@ -293,53 +283,84 @@ function getX25519ValidationProbePrivateKey(): ReturnType<typeof createPrivateKe
   return cachedX25519ValidationProbeKey;
 }
 
-/** Validate that `pem` is a well-formed single-block SPKI Ed25519 public key PEM (never a private key or wrong curve). */
-export function isValidEd25519PublicPem(pem: string): boolean {
+/** Return the canonical 44-byte SPKI DER for a valid canonical Ed25519 public key PEM, or `null` if invalid. */
+export function ed25519PublicPemToSpkiDer(pem: unknown): Buffer | null {
+  if (typeof pem !== 'string') return null;
   const der = decodeStrictSingleBlockPem(pem, PUBLIC_KEY_PEM_HEADER, PUBLIC_KEY_PEM_FOOTER);
-  if (!der || der.length !== SPKI_CURVE25519_DER_BYTES) return false;
+  if (!der || der.length !== SPKI_CURVE25519_DER_BYTES) return null;
   try {
     const key = createPublicKey({ key: der, format: 'der', type: 'spki' });
     if (key.type !== 'public' || key.asymmetricKeyType !== 'ed25519') {
-      return false;
+      return null;
     }
     const exported = key.export({ type: 'spki', format: 'der' });
-    return exported.length === SPKI_CURVE25519_DER_BYTES && timingSafeEqual(der, exported);
+    return exported.length === SPKI_CURVE25519_DER_BYTES && timingSafeEqual(der, exported)
+      ? exported
+      : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
 /**
- * Validate that `pem` is a well-formed single-block SPKI X25519 public key PEM AND reject RFC 7748
- * all-zero / low-order Curve25519 points so ephemeral-static sealing can never throw or produce an all-zero secret.
+ * Return the canonical 44-byte SPKI DER for a valid canonical non-low-order X25519 public key PEM,
+ * or `null` if invalid or low-order.
  */
-export function isValidX25519PublicPem(pem: string): boolean {
+export function x25519PublicPemToSpkiDer(pem: unknown): Buffer | null {
+  if (typeof pem !== 'string') return null;
   const der = decodeStrictSingleBlockPem(pem, PUBLIC_KEY_PEM_HEADER, PUBLIC_KEY_PEM_FOOTER);
-  if (!der || der.length !== SPKI_CURVE25519_DER_BYTES) return false;
+  if (!der || der.length !== SPKI_CURVE25519_DER_BYTES) return null;
   try {
     const key = createPublicKey({ key: der, format: 'der', type: 'spki' });
     if (key.type !== 'public' || key.asymmetricKeyType !== 'x25519') {
-      return false;
+      return null;
     }
     const exported = key.export({ type: 'spki', format: 'der' });
     if (exported.length !== SPKI_CURVE25519_DER_BYTES || !timingSafeEqual(der, exported)) {
-      return false;
+      return null;
     }
     const raw = Buffer.from(exported.subarray(SPKI_CURVE25519_RAW_OFFSET));
-    if (raw.length !== 32) return false;
+    if (raw.length !== 32) return null;
     raw[31] = (raw[31] ?? 0) & 0x7f;
     if (X25519_LOW_ORDER_POINTS_HEX.has(raw.toString('hex'))) {
-      return false;
+      return null;
     }
     const shared = diffieHellman({
       privateKey: getX25519ValidationProbePrivateKey(),
       publicKey: key,
     });
     assertNonZeroSharedSecret(shared);
-    return shared.length === 32;
+    return shared.length === 32 ? exported : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** Constant-time canonical SPKI DER comparison for two Ed25519 public key PEMs. */
+export function sameEd25519PublicKey(a: unknown, b: unknown): boolean {
+  const derA = ed25519PublicPemToSpkiDer(a);
+  const derB = ed25519PublicPemToSpkiDer(b);
+  return derA !== null && derB !== null && derA.length === derB.length && timingSafeEqual(derA, derB);
+}
+
+/** Constant-time canonical SPKI DER comparison for two non-low-order X25519 public key PEMs. */
+export function sameX25519PublicKey(a: unknown, b: unknown): boolean {
+  const derA = x25519PublicPemToSpkiDer(a);
+  const derB = x25519PublicPemToSpkiDer(b);
+  return derA !== null && derB !== null && derA.length === derB.length && timingSafeEqual(derA, derB);
+}
+
+/** Validate that `pem` is a well-formed canonical single-block SPKI Ed25519 public key PEM (never a private key or wrong curve). */
+export function isValidEd25519PublicPem(pem: string): boolean {
+  return ed25519PublicPemToSpkiDer(pem) !== null;
+}
+
+/**
+ * Validate that `pem` is a well-formed canonical single-block SPKI X25519 public key PEM AND reject RFC 7748
+ * all-zero / low-order Curve25519 points so ephemeral-static sealing can never throw or produce an all-zero secret.
+ */
+export function isValidX25519PublicPem(pem: string): boolean {
+  return x25519PublicPemToSpkiDer(pem) !== null;
 }
 
 /** Validate that `publicPem` and `privatePem` form a matching, well-formed single-block Ed25519 keypair. */

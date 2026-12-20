@@ -361,7 +361,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
     });
     const cdSync = await store.syncCalDav({ accountId: 'cd1' });
     expect(cdSync.synced).toBe(1);
-    const cdEvId = icsEventId('caldav', 'ev-rem');
+    const cdEvId = icsEventId('caldav', 'ev-rem', 'cd1');
     const cdEv = store.get(cdEvId);
     expect(cdEv?.remoteHref).toBe('https://dav.acme.test/cal/ev-rem.ics');
     const rsvpCd = await store.rsvpWithSync(cdEvId, 'me@acme.test', 'ACCEPTED');
@@ -720,7 +720,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       ).rejects.toThrow(/cross-origin/i);
       expect(sentUrls).toEqual([]);
 
-      // syncCalDav MUST reject cross-origin <d:href> and never persist attacker remoteHref!
+      // syncCalDav MUST isolate and skip cross-origin <d:href> without ever persisting attacker remoteHref!
       const store = new CalendarStore(db, { secretStore: secrets, fetchImpl: fakeFetch });
       store.accounts.registerAccount({
         id: 'cd-r3',
@@ -730,8 +730,10 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         caldavUrl: 'https://dav.example.test/cal/',
         credentials: { username: 'me', password: 'secret-caldav-password' },
       });
-      await expect(store.syncCalDav({ accountId: 'cd-r3' })).rejects.toThrow(/cross-origin/i);
+      await expect(store.syncCalDav({ accountId: 'cd-r3' })).resolves.toEqual({ synced: 0 });
       expect(store.get('ics_evil-ev-1')).toBeNull();
+      expect(store.get(icsEventId('caldav', 'evil-ev-1', 'cd-r3'))).toBeNull();
+      expect(store.range('2020-01-01T00:00:00Z', '2030-01-01T00:00:00Z')).toEqual([]);
     } finally {
       db.close();
     }
@@ -1443,12 +1445,25 @@ END:VCALENDAR</c:calendar-data>
     try {
       const secrets = memorySecrets();
       let resolveTokenFetch: ((r: Response) => void) | null = null;
+      let notifyTokenFetchStarted: (() => void) | null = null;
+      const awaitTokenFetchStarted = (): Promise<void> =>
+        new Promise<void>((resolve) => {
+          if (resolveTokenFetch) {
+            resolve();
+          } else {
+            notifyTokenFetchStarted = resolve;
+          }
+        });
       const store = new CalendarStore(db, {
         secretStore: secrets,
         fetchImpl: (async (input: string | URL | Request) => {
           const url = String(input);
           if (url.includes('oauth2.googleapis.com/token')) {
-            return new Promise<Response>((resolve) => { resolveTokenFetch = resolve; });
+            return new Promise<Response>((resolve) => {
+              resolveTokenFetch = resolve;
+              notifyTokenFetchStarted?.();
+              notifyTokenFetchStarted = null;
+            });
           }
           if (url.includes('googleapis.com/calendar/v3/calendars')) {
             return Response.json({
@@ -1531,7 +1546,7 @@ END:VCALENDAR</c:calendar-data>
         credentials: { accessToken: 'old-expired', refreshToken: 'rt-1', clientId: 'cid-1', expiresAt: 1000 },
       });
       const pDelete = store.accounts.resolveFreshAccessToken('g-del-r17', 5000);
-      await Promise.resolve();
+      await awaitTokenFetchStarted();
       expect(resolveTokenFetch).not.toBeNull();
       store.accounts.removeAccount('g-del-r17');
       resolveTokenFetch!(Response.json({ access_token: 'zombie-token', expires_in: 3600 }));
@@ -1548,7 +1563,7 @@ END:VCALENDAR</c:calendar-data>
         credentials: { accessToken: 'old-expired', refreshToken: 'rt-old', clientId: 'cid-1', expiresAt: 1000 },
       });
       const pRotate = store.accounts.resolveFreshAccessToken('g-rot-r17', 5000);
-      await Promise.resolve();
+      await awaitTokenFetchStarted();
       expect(resolveTokenFetch).not.toBeNull();
       store.accounts.registerAccount({
         id: 'g-rot-r17',
@@ -1892,7 +1907,7 @@ END:VCALENDAR</c:calendar-data>
     const sampleReportXml = `<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:response>
-    <d:href>/cal/work/ev-pin.ics</d:href>
+    <d:href>ev-pin.ics</d:href>
     <d:propstat>
       <d:prop>
         <d:getetag>"pin-v1"</d:getetag>

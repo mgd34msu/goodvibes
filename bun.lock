@@ -245,6 +245,7 @@
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
+        "@goodvibes/vcs-git": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -377,6 +378,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/relay-protocol": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -505,6 +507,7 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/relay-protocol": "workspace:*",
       },
     },
     "packages/contracts": {
@@ -641,6 +644,10 @@
         "zod": "^3.24.2",
       },
     },
+    "packages/plugin-sdk": {
+      "name": "@goodvibes/plugin-sdk",
+      "version": "4.0.0-alpha.1",
+    },
     "packages/policy": {
       "name": "@goodvibes/policy",
       "version": "4.0.0-alpha.1",
@@ -672,6 +679,10 @@
     },
     "packages/redaction": {
       "name": "@goodvibes/redaction",
+      "version": "4.0.0-alpha.1",
+    },
+    "packages/relay-protocol": {
+      "name": "@goodvibes/relay-protocol",
       "version": "4.0.0-alpha.1",
     },
     "packages/sandbox": {
@@ -840,6 +851,8 @@
 
     "@goodvibes/mod-workflows": ["@goodvibes/mod-workflows@workspace:modules/mod-workflows"],
 
+    "@goodvibes/plugin-sdk": ["@goodvibes/plugin-sdk@workspace:packages/plugin-sdk"],
+
     "@goodvibes/policy": ["@goodvibes/policy@workspace:packages/policy"],
 
     "@goodvibes/preview": ["@goodvibes/preview@workspace:packages/preview"],
@@ -847,6 +860,8 @@
     "@goodvibes/pty": ["@goodvibes/pty@workspace:packages/pty"],
 
     "@goodvibes/redaction": ["@goodvibes/redaction@workspace:packages/redaction"],
+
+    "@goodvibes/relay-protocol": ["@goodvibes/relay-protocol@workspace:packages/relay-protocol"],
 
     "@goodvibes/sandbox": ["@goodvibes/sandbox@workspace:packages/sandbox"],
 

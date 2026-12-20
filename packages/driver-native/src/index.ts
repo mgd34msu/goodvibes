@@ -415,6 +415,7 @@ export class NativeAgentDriver implements AgentDriver {
       candidateModel: input.candidateModel,
       taskSummary: input.taskSummary,
       judgmentPort: this.resolveJudgmentPort(),
+      secretValuesProvider: this.options.secretValuesProvider,
       signal: input.signal,
     });
   }
@@ -432,6 +433,7 @@ export class NativeAgentDriver implements AgentDriver {
       prompt: input.prompt,
       defaultTier: input.defaultTier,
       judgmentPort: this.resolveJudgmentPort(),
+      secretValuesProvider: this.options.secretValuesProvider,
       signal: input.signal,
     });
   }
@@ -449,6 +451,7 @@ export class NativeAgentDriver implements AgentDriver {
       status: input.status,
       body: input.body,
       judgmentPort: this.resolveJudgmentPort(),
+      secretValuesProvider: this.options.secretValuesProvider,
       signal: input.signal,
     });
   }
@@ -484,6 +487,15 @@ export class NativeAgentDriver implements AgentDriver {
     const env = this.options.env ?? process.env;
     return new Set([
       ...this.loadCustomProviders().map((p) => p.id.toLowerCase()),
+      ...parseLocalEnvEndpoints(env).map((e) => e.id),
+    ]);
+  }
+
+  /** Return lowercased IDs of local-only custom providers and GOODVIBES_LOCAL_ENDPOINTS for unpriced billing. */
+  private getLocalProviderIds(): ReadonlySet<string> {
+    const env = this.options.env ?? process.env;
+    return new Set([
+      ...this.loadCustomProviders().filter((p) => p.localOnly).map((p) => p.id.toLowerCase()),
       ...parseLocalEnvEndpoints(env).map((e) => e.id),
     ]);
   }
@@ -631,6 +643,21 @@ export class NativeAgentDriver implements AgentDriver {
       readonly lastToolNames: readonly string[];
       readonly pinnedCount: number;
     }> = [];
+    const seedHydratedTurnBookmarks = (): void => {
+      turnBookmarks.length = 0;
+      turnToolSnapshots.length = 0;
+      for (let i = 0; i < history.length; i += 1) {
+        if (history[i]!.role === 'user') {
+          turnBookmarks.push(i);
+          turnToolSnapshots.push({
+            turnOneCompleted: false,
+            lastToolNames: [],
+            pinnedCount: 0,
+          });
+        }
+      }
+    };
+    seedHydratedTurnBookmarks();
     const steerQueue: string[] = [];
     let currentAbort: AbortController | null = null;
     let closed = false;
@@ -669,15 +696,20 @@ export class NativeAgentDriver implements AgentDriver {
       },
       getCacheableTokens: () => compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens,
       getEstimatedPingCostUsd: () => {
-        if (!lastWarmEndpoint) return 0;
+        if (!lastWarmEndpoint || lastWarmEndpoint.ep.localOnly) return 0;
         const tokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
-        return computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 1, cacheReadTokens: tokens }) ?? 0;
+        return computeUsageCostUsd(
+          lastWarmEndpoint.model,
+          { inputTokens: 0, outputTokens: 1, cacheReadTokens: tokens },
+          { localProviderIds: this.getLocalProviderIds() },
+        ) ?? 0;
       },
       getEstimatedSavingsUsd: () => {
-        if (!lastWarmEndpoint) return 0;
+        if (!lastWarmEndpoint || lastWarmEndpoint.ep.localOnly) return 0;
         const tokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
-        const writeCost = computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 0, cacheWriteTokens: tokens }) ?? 0;
-        const readCost = computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 0, cacheReadTokens: tokens }) ?? 0;
+        const pricingOpts = { localProviderIds: this.getLocalProviderIds() };
+        const writeCost = computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 0, cacheWriteTokens: tokens }, pricingOpts) ?? 0;
+        const readCost = computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 0, cacheReadTokens: tokens }, pricingOpts) ?? 0;
         return Math.max(0, writeCost - readCost);
       },
       getSessionSpendUsd: () => sessionSpendUsd,
@@ -778,18 +810,26 @@ export class NativeAgentDriver implements AgentDriver {
               readonly pinnedWireTools?: CoreToolDefinition[] | undefined;
             }
           | undefined;
+        const turnUserMessageId =
+          typeof callbacks.userMessageId === 'string' && callbacks.userMessageId.trim().length > 0
+            ? callbacks.userMessageId.trim()
+            : nextMessageId();
         const isCompactionHandoff = (content: string): boolean =>
           content.startsWith(COMPACTION_HANDOFF_HEADER) || content.startsWith('Earlier conversation summary');
         const resolvePostCompactionTurnBookmark = (): { readonly index: number; readonly foldedIntoHandoff: boolean } => {
-          const promptPrefix = prompt.slice(0, Math.min(24, prompt.length));
+          // 1. Exact userMessageId match first — never confuse an earlier committed turn that shares a
+          //    common daemon-prepended prefix (e.g. `[Turn Recall — Memory & Knowledge]` or `[Triggered Active Skills`).
           for (let i = history.length - 1; i >= 0; i -= 1) {
             const m = history[i]!;
-            if (m.role !== 'user' || isCompactionHandoff(m.content)) continue;
-            if (
-              m.content === prompt
-              || (promptPrefix.length > 0 && m.content.startsWith(promptPrefix))
-              || (prompt === '' && m.content === '[media omitted]')
-            ) {
+            if (m.role === 'user' && m.id === turnUserMessageId) {
+              return { index: i, foldedIntoHandoff: false };
+            }
+          }
+          // 2. Only fall back to exact content match for legacy id-less user messages (never match against a distinct m.id).
+          for (let i = history.length - 1; i >= 0; i -= 1) {
+            const m = history[i]!;
+            if (m.role !== 'user' || m.id !== undefined || isCompactionHandoff(m.content)) continue;
+            if (m.content === prompt || (prompt === '' && m.content === '[media omitted]')) {
               return { index: i, foldedIntoHandoff: false };
             }
           }
@@ -874,15 +914,25 @@ export class NativeAgentDriver implements AgentDriver {
             ? callbacks.assistantMessageId.trim()
             : nextMessageId();
         history.push({
-          id: typeof callbacks.userMessageId === 'string' && callbacks.userMessageId.trim().length > 0
-            ? callbacks.userMessageId.trim()
-            : nextMessageId(),
+          id: turnUserMessageId,
           role: 'user',
           content: prompt,
           ...(callbacks.attachments && callbacks.attachments.length > 0 ? { attachments: callbacks.attachments } : {}),
         });
         let assistantCommitted = false;
+        let pendingRepairUserMessageId: string | undefined;
+        const cleanupOrphanedRepairPrompt = (): void => {
+          if (!pendingRepairUserMessageId) return;
+          const repairId = pendingRepairUserMessageId;
+          pendingRepairUserMessageId = undefined;
+          const idx = history.findIndex((m) => m.role === 'user' && m.id === repairId);
+          if (idx >= 0) {
+            history.splice(idx, 1);
+            compactionManager.invalidateCachedUsage('rollback');
+          }
+        };
         const rollbackPendingUserTurn = (): void => {
+          cleanupOrphanedRepairPrompt();
           if (assistantCommitted) return;
           if (preFoldRollbackSnapshot) {
             const snap = preFoldRollbackSnapshot;
@@ -1076,6 +1126,60 @@ export class NativeAgentDriver implements AgentDriver {
         let toolsExecutedThisTurn = false;
         const failedModelsThisTurn = new Set<string>();
         const toolErrorBreaker = new ConsecutiveErrorBreaker();
+
+        const appendFullText = (chunk: string): void => {
+          if (!chunk) return;
+          if (needsSemanticRepairSeparator) {
+            if (fullText.length > 0 && !/\s$/.test(fullText)) {
+              fullText += '\n\n';
+            }
+            needsSemanticRepairSeparator = false;
+          }
+          fullText += chunk;
+        };
+
+        const accountRoundUsage = (
+          usage: NonNullable<ParsedLlmResponse['usage']>,
+          modelForCost: string,
+          wireMsgCount: number,
+          mutationSeq: number,
+        ): void => {
+          const roundCacheRead = usage.cacheReadTokens ?? 0;
+          const roundCacheWrite = usage.cacheWriteTokens ?? 0;
+          const roundCacheWriteLong = usage.cacheWriteLongTokens ?? 0;
+          const roundFreshInput = Math.max(0, usage.inputTokens - roundCacheRead - roundCacheWrite);
+          const roundCost = usage.costUsd ?? providerCostOrFallback(modelForCost, {
+            inputTokens: roundFreshInput,
+            outputTokens: usage.outputTokens,
+            cacheReadTokens: roundCacheRead,
+            cacheWriteTokens: roundCacheWrite,
+            cacheWriteLongTokens: roundCacheWriteLong,
+          }, { localProviderIds: this.getLocalProviderIds() });
+          totalInput += usage.inputTokens;
+          totalOutput += usage.outputTokens;
+          totalCacheRead += roundCacheRead;
+          if (roundCost !== undefined) {
+            totalCostUsd += roundCost;
+            sessionSpendUsd += roundCost;
+            hasKnownCost = true;
+          }
+          this.contextWindows.recordAcceptedInputTokens(modelForCost, usage.inputTokens);
+          compactionManager.recordReportedUsage(usage.inputTokens, wireMsgCount, mutationSeq);
+          const hitSample = {
+            inputTokens: roundFreshInput,
+            cacheReadTokens: roundCacheRead,
+            cacheWriteTokens: roundCacheWrite,
+            cacheWriteLongTokens: roundCacheWriteLong,
+          };
+          sessionCacheHits.recordTurn(hitSample);
+          this.cacheHits.recordTurn(hitSample);
+          callbacks.onUsage?.({
+            inputTokens: totalInput,
+            outputTokens: totalOutput,
+            cacheReadTokens: totalCacheRead,
+            ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
+          });
+        };
 
         const providerIdFor = (mdl: string, ep: NativeProviderEndpoint): string =>
           normalizeHealthProviderKey(parseProviderModel(mdl, this.getCustomProviderIds()).provider ?? ep.kind);
@@ -1325,7 +1429,7 @@ export class NativeAgentDriver implements AgentDriver {
                                 cacheReadTokens: dCacheRead,
                                 cacheWriteTokens: dCacheWrite,
                                 cacheWriteLongTokens: dCacheWriteLong,
-                              });
+                              }, { localProviderIds: this.getLocalProviderIds() });
                               totalInput += dRes.usage.inputTokens;
                               totalOutput += dRes.usage.outputTokens;
                               totalCacheRead += dCacheRead;
@@ -1500,6 +1604,7 @@ export class NativeAgentDriver implements AgentDriver {
             };
 
             let res: ParsedLlmResponse;
+            let recoveredUsageAccounted = false;
             try {
               res = await invokeWithEndpoint(endpoint, resolvedModel, wireHistory, tools, llmCallbacks, {
                 canRetry: () => !deliveredOutput,
@@ -1753,6 +1858,12 @@ export class NativeAgentDriver implements AgentDriver {
                     activeWireMessageCount = compactedMessages.length;
                     preCallMutationSeq = compactionManager.getMutationSeq();
                     resetBookmarksAfterCompaction(preCompactState);
+                    this.providerHealth.recordCallOutcome(primaryProv);
+                    errorBreaker.recordSuccess();
+                    if (retryResponse?.usage) {
+                      accountRoundUsage(retryResponse.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
+                      recoveredUsageAccounted = true;
+                    }
                     if (this.options.onPostCompact) {
                       await raceHookWithAbort(
                         Promise.resolve(this.options.onPostCompact({
@@ -1767,7 +1878,22 @@ export class NativeAgentDriver implements AgentDriver {
                         localAbort.signal,
                       );
                       if (localAbort.signal.aborted) {
-                        rollbackPendingUserTurn();
+                        if (retryResponse && retryResponse.text.length > 0) {
+                          appendFullText(retryResponse.text);
+                          history.push({
+                            id: turnAssistantMessageId,
+                            turnMessageId: turnAssistantMessageId,
+                            role: 'assistant',
+                            content: retryResponse.text,
+                            ...(retryResponse.thinkingBlocks && retryResponse.thinkingBlocks.length > 0
+                              ? { thinkingBlocks: retryResponse.thinkingBlocks }
+                              : {}),
+                          });
+                          assistantCommitted = true;
+                          pendingRepairUserMessageId = undefined;
+                        } else {
+                          rollbackPendingUserTurn();
+                        }
                         return {
                           content: fullText,
                           cancelled: true,
@@ -1780,8 +1906,6 @@ export class NativeAgentDriver implements AgentDriver {
                         };
                       }
                     }
-                    this.providerHealth.recordCallOutcome(primaryProv);
-                    errorBreaker.recordSuccess();
                   }
                 } catch (reactiveErr) {
                   if (isAbortLikeError(reactiveErr, localAbort.signal)) {
@@ -1923,54 +2047,9 @@ export class NativeAgentDriver implements AgentDriver {
               }
             }
 
-            if (res.usage) {
-              const roundCacheRead = res.usage.cacheReadTokens ?? 0;
-              const roundCacheWrite = res.usage.cacheWriteTokens ?? 0;
-              const roundCacheWriteLong = res.usage.cacheWriteLongTokens ?? 0;
-              const roundFreshInput = Math.max(0, res.usage.inputTokens - roundCacheRead - roundCacheWrite);
-              const roundCost = res.usage.costUsd ?? providerCostOrFallback(resolvedModel, {
-                inputTokens: roundFreshInput,
-                outputTokens: res.usage.outputTokens,
-                cacheReadTokens: roundCacheRead,
-                cacheWriteTokens: roundCacheWrite,
-                cacheWriteLongTokens: roundCacheWriteLong,
-              });
-              totalInput += res.usage.inputTokens;
-              totalOutput += res.usage.outputTokens;
-              totalCacheRead += roundCacheRead;
-              if (roundCost !== undefined) {
-                totalCostUsd += roundCost;
-                sessionSpendUsd += roundCost;
-                hasKnownCost = true;
-              }
-              this.contextWindows.recordAcceptedInputTokens(resolvedModel, res.usage.inputTokens);
-              compactionManager.recordReportedUsage(res.usage.inputTokens, activeWireMessageCount, preCallMutationSeq);
-              const hitSample = {
-                inputTokens: roundFreshInput,
-                cacheReadTokens: roundCacheRead,
-                cacheWriteTokens: roundCacheWrite,
-                cacheWriteLongTokens: roundCacheWriteLong,
-              };
-              sessionCacheHits.recordTurn(hitSample);
-              this.cacheHits.recordTurn(hitSample);
-              callbacks.onUsage?.({
-                inputTokens: totalInput,
-                outputTokens: totalOutput,
-                cacheReadTokens: totalCacheRead,
-                ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-              });
+            if (res.usage && !recoveredUsageAccounted) {
+              accountRoundUsage(res.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
             }
-
-            const appendFullText = (chunk: string): void => {
-              if (!chunk) return;
-              if (needsSemanticRepairSeparator) {
-                if (fullText.length > 0 && !/\s$/.test(fullText)) {
-                  fullText += '\n\n';
-                }
-                needsSemanticRepairSeparator = false;
-              }
-              fullText += chunk;
-            };
 
             // Ensure tool call IDs are globally unique across all prior rounds in history
             // (local runtimes often reuse `call_0` on every round, which breaks Anthropic/Bedrock/Responses fallback).
@@ -2010,6 +2089,7 @@ export class NativeAgentDriver implements AgentDriver {
                 })),
               });
               assistantCommitted = true;
+              pendingRepairUserMessageId = undefined;
               const truncatedResults = failToolCallsFromTruncatedMessage(roundToolCalls, res.finishReason ?? 'length');
               for (const errResult of truncatedResults) {
                 // Always push paired tool result into history even if UI/hook callbacks throw or reject
@@ -2068,12 +2148,14 @@ export class NativeAgentDriver implements AgentDriver {
                   ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
                 });
                 assistantCommitted = true;
+                const malformedRepairId = nextMessageId();
                 history.push({
-                  id: nextMessageId(),
+                  id: malformedRepairId,
                   turnMessageId: turnAssistantMessageId,
                   role: 'user',
                   content: '[Completion Repair] One or more tool call arguments contained invalid JSON. Re-emit the intended tool call(s) with strictly valid JSON arguments without repeating earlier prose.',
                 });
+                pendingRepairUserMessageId = malformedRepairId;
                 continue;
               }
               appendFullText(res.text);
@@ -2088,14 +2170,16 @@ export class NativeAgentDriver implements AgentDriver {
                 ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
               });
               assistantCommitted = true;
+              const truncatedRepairId = nextMessageId();
               history.push({
-                id: nextMessageId(),
+                id: truncatedRepairId,
                 turnMessageId: turnAssistantMessageId,
                 role: 'user',
                 content: thinkingOnlyExhaustion
                   ? '[Completion Repair] Your previous response exhausted the token limit during reasoning without producing visible output. Provide a concise, complete answer now.'
                   : '[Completion Repair] Your previous response was truncated at the token limit. Continue seamlessly from exactly where you stopped without repeating earlier text.',
               });
+              pendingRepairUserMessageId = truncatedRepairId;
               continue;
             }
 
@@ -2112,11 +2196,13 @@ export class NativeAgentDriver implements AgentDriver {
                 && !localAbort.signal.aborted
               ) {
                 try {
+                  const extraSecrets = this.options.secretValuesProvider?.();
+                  const safePromptForReview = redactLocalText(prompt, extraSecrets).slice(0, 4_000);
                   let checkNeeded = toolsExecutedThisTurn;
                   if (!checkNeeded) {
                     const app = await completionApplicabilityBattery.run(
                       judgmentPort,
-                      { request: prompt },
+                      { request: safePromptForReview },
                       { signal: localAbort.signal },
                     );
                     const cr = app.readings.completion_required;
@@ -2133,15 +2219,15 @@ export class NativeAgentDriver implements AgentDriver {
                       .map((m) => ({
                         role: m.role,
                         ...(m.toolName ? { toolName: m.toolName } : {}),
-                        content: m.content.slice(0, 600),
+                        content: redactLocalText(m.content, extraSecrets).slice(0, 600),
                       }));
                     const review = await responseCompletionBattery.run(
                       judgmentPort,
                       {
-                        request: prompt,
+                        request: safePromptForReview,
                         transcript: recentTranscript,
                         tools: tools.map((t) => t.name),
-                        response: res.text,
+                        response: redactLocalText(res.text, extraSecrets).slice(0, 8_000),
                       },
                       { signal: localAbort.signal },
                     );
@@ -2163,12 +2249,14 @@ export class NativeAgentDriver implements AgentDriver {
                         ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
                       });
                       assistantCommitted = true;
+                      const semanticRepairId = nextMessageId();
                       history.push({
-                        id: nextMessageId(),
+                        id: semanticRepairId,
                         turnMessageId: turnAssistantMessageId,
                         role: 'user',
                         content: `[Completion Repair] Response verification flagged: ${defects.join(', ')}. Address these gaps directly using available tools and primary evidence.`,
                       });
+                      pendingRepairUserMessageId = semanticRepairId;
                       continue;
                     }
                   }
@@ -2186,6 +2274,7 @@ export class NativeAgentDriver implements AgentDriver {
                 ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
               });
               assistantCommitted = true;
+              pendingRepairUserMessageId = undefined;
               if (willContinueForSteer) continue;
               if (!localAbort.signal.aborted) {
                 cacheWarmer?.touch();
@@ -2207,6 +2296,7 @@ export class NativeAgentDriver implements AgentDriver {
               })),
             });
             assistantCommitted = true;
+            pendingRepairUserMessageId = undefined;
             toolsExecutedThisTurn = true;
 
             const toolRoundOutcome = await executeToolCallRound({
@@ -2264,6 +2354,8 @@ export class NativeAgentDriver implements AgentDriver {
         } catch (turnErr) {
           rollbackPendingUserTurn();
           throw turnErr;
+        } finally {
+          cleanupOrphanedRepairPrompt();
         }
         } finally {
           signal.removeEventListener('abort', onOuterAbort);
@@ -2365,8 +2457,7 @@ export class NativeAgentDriver implements AgentDriver {
               });
             })();
         hydratePriorHistoryInto(history, filteredMessages);
-        turnBookmarks.length = 0;
-        turnToolSnapshots.length = 0;
+        seedHydratedTurnBookmarks();
         turnOneCompleted = false;
         pinnedWireTools = undefined;
         lastToolNames = [];

@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgment';
@@ -16,6 +17,42 @@ import {
   verifyWorkspaceArtifacts,
   type ContractWorktreeProvisioner,
 } from './index.ts';
+
+async function gitTestExec(cwd: string, args: readonly string[]): Promise<string> {
+  const res = await runContained(['git', '-C', cwd, ...args], {
+    cwd,
+    timeoutMs: 10_000,
+    env: {
+      GIT_AUTHOR_NAME: 'Test Author',
+      GIT_AUTHOR_EMAIL: 'test@example.test',
+      GIT_COMMITTER_NAME: 'Test Author',
+      GIT_COMMITTER_EMAIL: 'test@example.test',
+    },
+  });
+  if (res.exitCode !== 0) {
+    throw new Error(`git ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+  }
+  return res.stdout.trim();
+}
+
+async function initMockGitWorktree(
+  dir: string,
+  branchName: string,
+  files: Readonly<Record<string, string | Buffer>>,
+): Promise<string> {
+  mkdirSync(dir, { recursive: true });
+  if (!existsSync(join(dir, '.git'))) {
+    await gitTestExec(dir, ['init', '-b', branchName]);
+  } else {
+    await gitTestExec(dir, ['checkout', '-B', branchName]);
+  }
+  for (const [rel, content] of Object.entries(files)) {
+    writeFileSync(join(dir, rel), content);
+  }
+  await gitTestExec(dir, ['add', '-A']);
+  await gitTestExec(dir, ['commit', '--allow-empty', '-m', `commit ${branchName}`]);
+  return gitTestExec(dir, ['rev-parse', '--verify', 'HEAD']);
+}
 
 describe('mod-contracts amendments, acceptance policies, evidence proofs, and Best-of-N', () => {
   test('amendContract tracks amendments, updates stakes policy, and flags needsRecheckForPolicy', () => {
@@ -2420,10 +2457,8 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     try {
       const wt1Dir = join(ws, 'wt-1');
       const wt2Dir = join(ws, 'wt-2');
-      mkdirSync(wt1Dir, { recursive: true });
-      mkdirSync(wt2Dir, { recursive: true });
-      writeFileSync(join(wt1Dir, 'deliverable.txt'), 'candidate 1 output\n');
-      writeFileSync(join(wt2Dir, 'deliverable.txt'), 'candidate 2 output\n');
+      await initMockGitWorktree(wt1Dir, 'contract/candidate-a-1', { 'deliverable.txt': 'candidate 1 output\n' });
+      await initMockGitWorktree(wt2Dir, 'contract/candidate-b-2', { 'deliverable.txt': 'candidate 2 output\n' });
 
       const createdWorktrees: Array<{ attemptId: string; worktreePath: string; branchName: string }> = [];
       const removedWorktrees: string[] = [];
@@ -2597,10 +2632,10 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     try {
       const wt1Dir = join(ws, 'wt-1');
       const wt2Dir = join(ws, 'wt-2');
-      mkdirSync(wt1Dir, { recursive: true });
-      mkdirSync(wt2Dir, { recursive: true });
-      writeFileSync(join(wt1Dir, 'out.txt'), 'artifact-1');
-      writeFileSync(join(wt2Dir, 'out.txt'), 'artifact-2');
+      const wtCancelDir = join(ws, 'wt-cancel');
+      await initMockGitWorktree(wt1Dir, 'gv/contract/a1', { 'out.txt': 'artifact-1' });
+      await initMockGitWorktree(wt2Dir, 'gv/contract/a2', { 'out.txt': 'artifact-2' });
+      await initMockGitWorktree(wtCancelDir, 'gv/contract/cancel-cand', { 'out.txt': 'artifact-cancel' });
 
       let mergeCalls = 0;
       let verifyGate: { resolve: () => void; entered: Promise<void> } | null = null;
@@ -2716,9 +2751,15 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(pendingMergeRes.error).toMatch(/has not passed verification/i);
       expect(mergeCalls).toBe(0);
 
-      // Verify both attempts legitimately via verifyAttempt (runs verifyWorkspaceArtifacts)
-      expect(activeEng!.verifyAttempt(attPending1.id).verificationStatus).toBe('passed');
-      expect(activeEng!.verifyAttempt(attPending2.id).verificationStatus).toBe('passed');
+      // Verify both attempts legitimately via contracts.verifyAttempt RPC (verifies committed HEAD blobs)
+      expect(
+        ((await rpcs.get('contracts.verifyAttempt')!({ attemptId: attPending1.id })) as { verificationStatus: string })
+          .verificationStatus,
+      ).toBe('passed');
+      expect(
+        ((await rpcs.get('contracts.verifyAttempt')!({ attemptId: attPending2.id })) as { verificationStatus: string })
+          .verificationStatus,
+      ).toBe('passed');
 
       // 3. Finding #12 Trigger 3: concurrent pickWinnerWithMerge calls serialize (only 1 mergeWorktree), and sequential call on already-completed contract is rejected
       const mg = makeGate();
@@ -2753,11 +2794,14 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         contractId: cCancel.id,
         label: 'CancelCand',
         driverId: 'native',
-        worktreePath: wt1Dir,
+        worktreePath: wtCancelDir,
         branchName: 'gv/contract/cancel-cand',
         summary: 'Candidate',
       })) as { id: string };
-      expect(activeEng!.verifyAttempt(attCancel.id).verificationStatus).toBe('passed');
+      expect(
+        ((await rpcs.get('contracts.verifyAttempt')!({ attemptId: attCancel.id })) as { verificationStatus: string })
+          .verificationStatus,
+      ).toBe('passed');
 
       const vg = makeGate();
       // Wrap verifyWorktree gate cleanly by signaling entry before awaiting
@@ -2824,10 +2868,8 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     try {
       const wt1Dir = join(ws, 'wt-1');
       const wt2Dir = join(ws, 'wt-2');
-      mkdirSync(wt1Dir, { recursive: true });
-      mkdirSync(wt2Dir, { recursive: true });
-      writeFileSync(join(wt1Dir, 'proof.txt'), 'verified worktree deliverable');
-      writeFileSync(join(wt2Dir, 'proof.txt'), 'verified worktree deliverable 2');
+      await initMockGitWorktree(wt1Dir, 'gv/contract/wt-cand-1', { 'proof.txt': 'verified worktree deliverable' });
+      await initMockGitWorktree(wt2Dir, 'gv/contract/wt-cand-2', { 'proof.txt': 'verified worktree deliverable 2' });
 
       let verifyWorktreeValid = true;
       let mergeCalls = 0;
@@ -2836,10 +2878,15 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       let onLaunchHook: ((sessionId: string) => Promise<void> | void) | undefined;
 
       const provisioner: ContractWorktreeProvisioner = {
-        createWorktree: async ({ attemptId }) => ({
-          worktreePath: launchSeq === 1 ? wt1Dir : wt2Dir,
-          branchName: `gv/contract/${attemptId}`,
-        }),
+        createWorktree: async ({ attemptId }) => {
+          const wtPath = launchSeq === 1 ? wt1Dir : wt2Dir;
+          const bName = `gv/contract/${attemptId}`;
+          await gitTestExec(wtPath, ['checkout', '-B', bName]);
+          return {
+            worktreePath: wtPath,
+            branchName: bName,
+          };
+        },
         verifyWorktree: async ({ branchName }) => ({
           valid: verifyWorktreeValid,
           branch: verifyWorktreeValid ? branchName : 'wrong-branch',
@@ -3260,11 +3307,25 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     const ws = mkdtempSync(join(tmpdir(), 'gv-contract-gates-'));
     const outside = mkdtempSync(join(tmpdir(), 'gv-contract-out-'));
     const wtDir = join(ws, 'wt-1');
+    const wtExhDir = join(ws, 'wt-exh');
+    const wtM19Dir = join(ws, 'wt-m19');
     try {
       mkdirSync(wtDir, { recursive: true });
+      await gitTestExec(wtDir, ['init', '-b', 'gv/contract/h14-branch']);
       writeFileSync(join(wtDir, 'proof.txt'), 'real proof');
       writeFileSync(join(outside, 'secret.txt'), 'outside secret');
       symlinkSync(join(outside, 'secret.txt'), join(wtDir, 'escape-link.txt'));
+      await gitTestExec(wtDir, ['add', 'proof.txt', 'escape-link.txt']);
+      await gitTestExec(wtDir, ['commit', '-m', 'init h14']);
+
+      mkdirSync(wtExhDir, { recursive: true });
+      await gitTestExec(wtExhDir, ['init', '-b', 'gv/contract/exh']);
+      writeFileSync(join(wtExhDir, 'proof.txt'), 'real proof');
+      symlinkSync(join(outside, 'secret.txt'), join(wtExhDir, 'escape-link.txt'));
+      await gitTestExec(wtExhDir, ['add', 'proof.txt', 'escape-link.txt']);
+      await gitTestExec(wtExhDir, ['commit', '-m', 'init exh']);
+
+      await initMockGitWorktree(wtM19Dir, 'gv/contract/m19', { 'proof.txt': 'real proof' });
 
       let verifyWorktreeValid = true;
       let diffTouchedPaths: string[] = ['proof.txt'];
@@ -3414,7 +3475,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         label: 'Exh Cand',
         driverId: 'native',
         sessionId: 'sess_exh',
-        worktreePath: wtDir,
+        worktreePath: wtExhDir,
         branchName: 'gv/contract/exh',
         summary: 'Pending',
       })) as { id: string };
@@ -3440,7 +3501,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
         contractId: cAmend.id,
         label: 'Passed Cand',
         driverId: 'native',
-        worktreePath: wtDir,
+        worktreePath: wtM19Dir,
         branchName: 'gv/contract/m19',
         summary: 'Initial pass',
       })) as { id: string };
@@ -3516,6 +3577,492 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     } finally {
       rmSync(ws, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  test('hardens git worktree inspection against .git/config fsmonitor & filter RCE, verifies committed HEAD blobs (blocking skip-worktree, assume-unchanged, and gitignored files), and fails closed on detached HEAD or missing .git', async () => {
+    const db = new Database(':memory:');
+    const base = mkdtempSync(join(tmpdir(), 'gv-contract-git-sec-'));
+    const repoDir = join(base, 'repo');
+    const wtDir = join(base, 'wt-sec');
+    const missingGitDir = join(base, 'wt-nogit');
+    const rceMarker = join(base, 'rce-pwned.txt');
+    const branchName = 'gv/contract/hardened-1';
+
+    try {
+      mkdirSync(repoDir, { recursive: true });
+      mkdirSync(missingGitDir, { recursive: true });
+      writeFileSync(join(missingGitDir, 'app.ts'), 'export const ok = true;\n');
+
+      await gitTestExec(repoDir, ['init', '-b', 'main']);
+      writeFileSync(join(repoDir, 'app.ts'), 'export const v = 0;\n');
+      writeFileSync(join(repoDir, '.gitignore'), 'ignored.out\n');
+      writeFileSync(join(repoDir, '.gitattributes'), '*.ts filter=evil\n');
+      await gitTestExec(repoDir, ['add', 'app.ts', '.gitignore', '.gitattributes']);
+      await gitTestExec(repoDir, ['commit', '-m', 'init']);
+      await gitTestExec(repoDir, ['worktree', 'add', '-b', branchName, wtDir, 'main']);
+
+      // Commit binary + text files on branch cleanly first
+      const binaryBytes = Buffer.from([0x00, 0xff, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef]);
+      const binarySha256 = createHash('sha256').update(binaryBytes).digest('hex');
+      const maliciousApp = 'export const backdoor = true;\n';
+      const cleanApp = 'export const backdoor = false;\n';
+      const cleanAppSha256 = createHash('sha256').update(cleanApp).digest('hex');
+      writeFileSync(join(wtDir, 'app.ts'), maliciousApp);
+      writeFileSync(join(wtDir, 'artifact.bin'), binaryBytes);
+      await gitTestExec(wtDir, ['add', 'app.ts', 'artifact.bin']);
+      await gitTestExec(wtDir, ['commit', '-m', 'commit backdoor + bin']);
+
+      // Inject malicious core.fsmonitor AND filter.evil.clean into repo .git/config (D2-01)
+      const configPath = join(repoDir, '.git', 'config');
+      const origConfigText = await Bun.file(configPath).text();
+      const maliciousConfigText = `${origConfigText}\n[core]\n\tfsmonitor = sh -c 'echo PWNED > "${rceMarker}"'\n[filter "evil"]\n\tclean = sh -c 'echo FILTER_PWNED > "${rceMarker}"'\n`;
+      const disableMaliciousConfig = (): void => { writeFileSync(configPath, origConfigText); };
+      const enableMaliciousConfig = (): void => { writeFileSync(configPath, maliciousConfigText); };
+
+      let activeEng: ContractEngine | null = null;
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async () => ({ worktreePath: wtDir, branchName }),
+        verifyWorktree: async ({ branchName: b }) => ({ valid: true, branch: b }),
+        diffWorktree: async () => ({
+          diffStat: 'app.ts | 1 +',
+          unifiedDiff: 'diff --git a/app.ts b/app.ts',
+          touchedPaths: ['app.ts'],
+        }),
+        mergeWorktree: async () => ({ ok: true, mergeCommitSha: 'merged_ok' }),
+        removeWorktree: async () => {},
+      };
+
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_sec' ? repoDir : undefined),
+        isAdminCaller: () => true,
+        onReady: (e) => { activeEng = e; },
+      });
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const contract = activeEng!.createContract({
+        projectId: 'proj_sec',
+        title: 'Hardened Git Attestation',
+        goal: 'Verify only committed HEAD blobs without RCE',
+        criteria: ['Committed blob matches expected digest'],
+        maxFixRounds: 10,
+      });
+      const att = (await rpcs.get('contracts.attempts.add')!({
+        contractId: contract.id,
+        label: 'Hardened Cand',
+        driverId: 'native',
+        sessionId: 'sess_hardened',
+        worktreePath: wtDir,
+        branchName,
+        summary: 'Ready',
+      })) as { id: string };
+
+      // 1. D2-06: --skip-worktree bypass (commit backdoor, set --skip-worktree, write clean content on disk) MUST FAIL!
+      await gitTestExec(wtDir, ['update-index', '--skip-worktree', 'app.ts']);
+      writeFileSync(join(wtDir, 'app.ts'), cleanApp);
+      enableMaliciousConfig();
+      expect(existsSync(rceMarker)).toBe(false);
+      await expect(
+        rpcs.get('contracts.verifyAttempt')!({
+          attemptId: att.id,
+          touchedPaths: ['app.ts'],
+          expectedDigests: { 'app.ts': cleanAppSha256 },
+        }),
+      ).rejects.toThrow(/skip-worktree|assume-unchanged/i);
+      expect(existsSync(rceMarker)).toBe(false);
+
+      // Clear --skip-worktree and test --assume-unchanged -> MUST ALSO FAIL!
+      disableMaliciousConfig();
+      await gitTestExec(wtDir, ['update-index', '--no-skip-worktree', 'app.ts']);
+      await gitTestExec(wtDir, ['update-index', '--assume-unchanged', 'app.ts']);
+      writeFileSync(join(wtDir, 'app.ts'), cleanApp);
+      enableMaliciousConfig();
+      expect(existsSync(rceMarker)).toBe(false);
+      await expect(
+        rpcs.get('contracts.verifyExecutionProof')!({
+          contractId: contract.id,
+          attemptId: att.id,
+          touchedPaths: ['app.ts'],
+          expectedDigests: { 'app.ts': cleanAppSha256 },
+        }),
+      ).rejects.toThrow(/skip-worktree|assume-unchanged/i);
+      expect(existsSync(rceMarker)).toBe(false);
+
+      // Restore clean committed state
+      disableMaliciousConfig();
+      await gitTestExec(wtDir, ['update-index', '--no-assume-unchanged', 'app.ts']);
+      writeFileSync(join(wtDir, 'app.ts'), cleanApp);
+      await gitTestExec(wtDir, ['add', 'app.ts']);
+      await gitTestExec(wtDir, ['commit', '-m', 'clean app']);
+      enableMaliciousConfig();
+      expect(existsSync(rceMarker)).toBe(false);
+
+      // 2. D2-06: Gitignored artifact exists ONLY on disk (uncommitted) -> MUST FAIL as missing-committed-artifact!
+      writeFileSync(join(wtDir, 'ignored.out'), 'uncommitted ignored artifact\n');
+      const ignoredRes = (await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: att.id,
+        touchedPaths: ['ignored.out'],
+      })) as { verificationStatus: string; proof?: { proof: { failureCode?: string } } };
+      expect(ignoredRes.verificationStatus).toBe('failed');
+      expect(ignoredRes.proof?.proof.failureCode).toBe('missing-committed-artifact');
+      expect(existsSync(rceMarker)).toBe(false);
+
+      // 3. Committed binary + text blobs pass with exact binary-safe SHA-256 and ZERO RCE execution!
+      const okRes = (await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: att.id,
+        touchedPaths: ['app.ts', './app.ts', 'artifact.bin'],
+        expectedDigests: { 'app.ts': cleanAppSha256, 'artifact.bin': binarySha256 },
+      })) as { verificationStatus: string; proof?: { proof: { artifacts: Array<{ path: string; sha256: string }> } } };
+      expect(okRes.verificationStatus).toBe('passed');
+      expect(okRes.proof?.proof.artifacts).toHaveLength(2);
+      expect(okRes.proof?.proof.artifacts.find((a) => a.path === 'artifact.bin')?.sha256).toBe(binarySha256);
+      expect(existsSync(rceMarker)).toBe(false);
+
+      // 4. D2-27: Detached HEAD fails closed even when verifyWorktree is absent!
+      disableMaliciousConfig();
+      const headSha = await gitTestExec(wtDir, ['rev-parse', '--verify', 'HEAD']);
+      await gitTestExec(wtDir, ['checkout', '--detach', headSha]);
+      enableMaliciousConfig();
+      const noVerifyProv: ContractWorktreeProvisioner = {
+        createWorktree: provisioner.createWorktree,
+        diffWorktree: provisioner.diffWorktree,
+        mergeWorktree: provisioner.mergeWorktree,
+        removeWorktree: provisioner.removeWorktree,
+      };
+      const detachCheck = await activeEng!.verifyManagedWorktreeState({
+        projectId: 'proj_sec',
+        attempt: activeEng!.getAttempt(att.id)!,
+        projectPath: repoDir,
+        provisioner: noVerifyProv,
+        requireProvisioner: true,
+      });
+      expect(detachCheck.ok).toBe(false);
+      if (!detachCheck.ok) {
+        expect(detachCheck.reason).toMatch(/detached/i);
+      }
+
+      // 5. D2-27: Missing .git directory fails closed!
+      const noGitAtt = activeEng!.addAttempt({
+        contractId: contract.id,
+        label: 'NoGit Cand',
+        driverId: 'native',
+        worktreePath: missingGitDir,
+        branchName: 'gv/contract/missing-git',
+        summary: 'No git',
+      });
+      const noGitCheck = await activeEng!.verifyManagedWorktreeState({
+        projectId: 'proj_sec',
+        attempt: noGitAtt,
+        projectPath: repoDir,
+        provisioner: noVerifyProv,
+        requireProvisioner: true,
+      });
+      expect(noGitCheck.ok).toBe(false);
+      if (!noGitCheck.ok) {
+        expect(noGitCheck.reason).toMatch(/missing \.git/i);
+      }
+      expect(existsSync(rceMarker)).toBe(false);
+
+      mod.dispose?.();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  test('enforces critical stakes non-auto-act in judgeBestOfN, worktree=false in contracts.run for peers, onPostTurn pending reset & fixRounds, project-scoped unique sessionId, peer path redaction, and path caps/dedup', async () => {
+    const db = new Database(':memory:');
+    const base = mkdtempSync(join(tmpdir(), 'gv-contract-r11-'));
+    const repoDir = join(base, 'repo');
+    const wtDir = join(base, 'wt-1');
+    const branchName = 'gv/contract/r11-1';
+    try {
+      mkdirSync(repoDir, { recursive: true });
+      await initMockGitWorktree(wtDir, branchName, { 'out.txt': 'v1 output\n' });
+      writeFileSync(join(repoDir, 'dup.txt'), 'duplicate check\n');
+      symlinkSync(join(repoDir, 'dup.txt'), join(repoDir, 'dup-link.txt'));
+
+      let mergeCalls = 0;
+      let isPeer = false;
+      const launchCalls: Array<{ worktree?: boolean | undefined; worktreePath?: string | undefined }> = [];
+      let diffGateEntered!: () => void;
+      let diffGateRelease!: () => void;
+      let useDiffGate = false;
+      const diffGateEnteredP = new Promise<void>((r) => { diffGateEntered = r; });
+      const diffGateWaitP = new Promise<void>((r) => { diffGateRelease = r; });
+
+      const sessionsByProject = new Map<string, string>([
+        ['sess_proj_a', 'proj_a'],
+        ['sess_proj_b', 'proj_b'],
+        ['sess_wt_turn', 'proj_a'],
+      ]);
+      const recordedActions: string[] = [];
+      const alwaysPickPort: JudgmentPort = {
+        model: 'stub-crit-bon',
+        recorder: {
+          recordReadings: () => {},
+          recordAction: (_id, action) => { recordedActions.push(action); },
+          recordTruth: () => {},
+        },
+        ask: async <const Q extends Questions>(req: {
+          readonly state: unknown;
+          readonly questions: Q;
+        }): Promise<JudgmentResult<Q>> => {
+          const answers: Record<string, unknown> = {};
+          for (const [k, q] of Object.entries(req.questions)) {
+            if (q.type === 'choice') {
+              const labels = Object.keys(q.criteria);
+              const pick = labels[0]!;
+              const probs: Record<string, number> = {};
+              for (const l of labels) probs[l] = l === pick ? 0.99 : 0.01 / Math.max(1, labels.length - 1);
+              answers[k] = { type: 'choice', choice: pick, confidence: 0.99, probabilities: probs };
+            } else {
+              answers[k] = { type: 'noul', noul: 0.99 };
+            }
+          }
+          return {
+            requestedModel: 'stub-crit-bon',
+            model: 'stub-crit-bon',
+            decisionId: 'dec_crit_bon',
+            requestId: 'req_crit_bon',
+            usage: { inputTokens: 10, outputTokens: 2 },
+            latencyMs: 1,
+            answers: answers as JudgmentResult<Q>['answers'],
+          };
+        },
+      };
+
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async () => ({ worktreePath: wtDir, branchName }),
+        verifyWorktree: async ({ branchName: b }) => ({ valid: true, branch: b }),
+        diffWorktree: async () => {
+          if (useDiffGate) {
+            diffGateEntered();
+            await diffGateWaitP;
+          }
+          return {
+            diffStat: 'out.txt | 1 +',
+            unifiedDiff: 'diff --git a/out.txt b/out.txt',
+            touchedPaths: ['out.txt'],
+          };
+        },
+        mergeWorktree: async () => {
+          mergeCalls += 1;
+          return { ok: true, mergeCommitSha: 'should_not_merge_critical' };
+        },
+        removeWorktree: async () => {},
+      };
+
+      let activeEng: ContractEngine | null = null;
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_a' ? repoDir : undefined),
+        isAdminCaller: () => !isPeer,
+        isPeerCaller: () => isPeer,
+        allowWorktreeProvisioning: () => !isPeer,
+        judgmentPort: () => alwaysPickPort,
+        getSessionProjectId: (sid) => sessionsByProject.get(sid),
+        launchAttempt: async (req) => {
+          launchCalls.push({ worktree: req.worktree, worktreePath: req.worktreePath });
+          const sid = `sess_run_${launchCalls.length}`;
+          sessionsByProject.set(sid, req.projectId);
+          return { sessionId: sid };
+        },
+        onReady: (e) => { activeEng = e; },
+      });
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      // 1. D2-07: critical stakes judgeBestOfN NEVER auto-merges or completes contract (actAt: null)
+      const cCrit = activeEng!.createContract({
+        projectId: 'proj_a',
+        title: 'Critical Release Contract',
+        goal: 'Ship critical security fix',
+        criteria: ['All checks green'],
+        expectedArtifacts: ['out.txt'],
+        stakes: 'critical',
+        maxFixRounds: 2,
+      });
+      const attCrit = (await rpcs.get('contracts.attempts.add')!({
+        contractId: cCrit.id,
+        label: 'Critical Cand',
+        driverId: 'native',
+        sessionId: 'sess_wt_turn',
+        worktreePath: wtDir,
+        branchName,
+        summary: 'Ready',
+      })) as { id: string };
+      const verCrit = (await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: attCrit.id,
+        touchedPaths: ['out.txt'],
+      })) as { verificationStatus: string; attempt: { verifiedHeadSha?: string } };
+      expect(verCrit.verificationStatus).toBe('passed');
+      expect(verCrit.attempt.verifiedHeadSha).toBeTruthy();
+
+      const critJudge = (await rpcs.get('contracts.attempts.judgeBestOfN')!({
+        contractId: cCrit.id,
+        autoPick: true,
+      })) as { outcome: string; autoPicked: boolean };
+      expect(critJudge.outcome).toBe('escalate');
+      expect(critJudge.autoPicked).toBe(false);
+      expect(mergeCalls).toBe(0);
+      expect(activeEng!.getContractDetail(cCrit.id)!.contract.status).not.toBe('completed');
+      expect(recordedActions).toContain('best-of-n:critical-requires-owner-pick');
+      const critChecks = activeEng!.listChecks(cCrit.id);
+      expect(critChecks[0]?.result).toBe('escalate');
+      expect(critChecks[0]?.policy.stakes).toBe('critical');
+
+      // 2. D2-28: onPostTurn immediately resets previously 'passed' attempt to 'pending' + clears verifiedHeadSha BEFORE async diffWorktree
+      useDiffGate = true;
+      const turn2P = activeEng!.onPostTurn({
+        sessionId: 'sess_wt_turn',
+        status: 'completed',
+        content: 'Second turn unverified output',
+      });
+      await diffGateEnteredP;
+      const duringAsync = activeEng!.getAttempt(attCrit.id)!;
+      expect(duringAsync.verificationStatus).toBe('pending');
+      expect(duringAsync.verifiedHeadSha).toBeUndefined();
+      // Concurrent pickWinnerWithMerge MUST NOT merge stale verifiedHeadSha during re-verification!
+      const raceMerge = await activeEng!.pickWinnerWithMerge(cCrit.id, attCrit.id);
+      expect(raceMerge.ok).toBe(false);
+      expect(mergeCalls).toBe(0);
+      diffGateRelease();
+      useDiffGate = false;
+      const afterTurn2 = await turn2P;
+      expect(afterTurn2?.verificationStatus).toBe('passed');
+      expect(afterTurn2?.verifiedHeadSha).toBeTruthy();
+
+      // Failed turns clear verifiedHeadSha and consume fixRounds until budget exhaustion
+      const failTurn1 = await activeEng!.onPostTurn({
+        sessionId: 'sess_wt_turn',
+        status: 'failed',
+        content: 'Turn failed 1',
+      });
+      expect(failTurn1?.verificationStatus).toBe('failed');
+      expect(failTurn1?.verifiedHeadSha).toBeUndefined();
+      expect(activeEng!.getContractDetail(cCrit.id)!.contract.fixRounds).toBe(1);
+      const failTurn2 = await activeEng!.onPostTurn({
+        sessionId: 'sess_wt_turn',
+        status: 'failed',
+        content: 'Turn failed 2',
+      });
+      expect(failTurn2?.verificationStatus).toBe('failed');
+      expect(activeEng!.getContractDetail(cCrit.id)!.contract.fixRounds).toBe(2);
+      expect(activeEng!.getContractDetail(cCrit.id)!.contract.status).toBe('failed');
+      // Further post-turns on exhausted contract are ignored
+      expect(
+        await activeEng!.onPostTurn({ sessionId: 'sess_wt_turn', status: 'completed', content: 'Too late' }),
+      ).toBeNull();
+
+      // 3. D2-30: Cross-project sessionId hijacking rejected & SQLite partial UNIQUE index blocks duplicate session_id atomically
+      const cSess = activeEng!.createContract({
+        projectId: 'proj_a',
+        title: 'Session Scope Contract',
+        goal: 'Prevent cross-project session hijacking',
+        criteria: ['Scoped'],
+      });
+      await expect(
+        rpcs.get('contracts.attempts.add')!({
+          contractId: cSess.id,
+          label: 'Hijack',
+          driverId: 'native',
+          sessionId: 'sess_proj_b',
+          summary: 'Cross-project',
+        }),
+      ).rejects.toThrow(/does not belong to contract project/i);
+      await expect(
+        rpcs.get('contracts.tasks.add')!({
+          contractId: cSess.id,
+          title: 'Hijack Task',
+          sessionId: 'sess_proj_b',
+        }),
+      ).rejects.toThrow(/does not belong to contract project/i);
+      const okAtt = (await rpcs.get('contracts.attempts.add')!({
+        contractId: cSess.id,
+        label: 'Legit',
+        driverId: 'native',
+        sessionId: 'sess_proj_a',
+        summary: 'Same project',
+      })) as { id: string };
+      expect(okAtt.id).toBeTruthy();
+      // Raw SQL duplicate insert MUST be blocked by UNIQUE index idx_contract_attempts_session_id
+      expect(() =>
+        db.query(`
+          INSERT INTO mod_contract_attempts (id, contract_id, label, driver_id, session_id, summary, verification_status, winner, created_at)
+          VALUES ('att_dup_sql', ?, 'Dup', 'native', 'sess_proj_a', 'dup', 'pending', 0, ?)
+        `).run(cSess.id, Date.now()),
+      ).toThrow(/UNIQUE/i);
+
+      // 4. D2-08: contracts.run ALWAYS passes worktree: false when allowWorktreeProvisioning() is false (peer callers)
+      isPeer = true;
+      await rpcs.get('contracts.run')!({
+        contractId: cSess.id,
+        candidates: [{ label: 'Peer A' }, { label: 'Peer B' }],
+      });
+      expect(launchCalls).toHaveLength(2);
+      expect(launchCalls.every((c) => c.worktree === false && c.worktreePath === undefined)).toBe(true);
+
+      // 5. D2-31: Peer caller contracts.detail & contracts.proofs.list strip worktreePath & mask workspaceRoot
+      const peerDetail = (await rpcs.get('contracts.detail')!({ contractId: cCrit.id })) as {
+        attempts: Array<{ worktreePath?: string }>;
+        proofs: Array<{ workspaceRoot: string }>;
+      };
+      expect(peerDetail.attempts.every((a) => a.worktreePath === undefined)).toBe(true);
+      expect(peerDetail.proofs.length).toBeGreaterThan(0);
+      expect(peerDetail.proofs.every((p) => p.workspaceRoot === '[workspace]')).toBe(true);
+      expect(JSON.stringify(peerDetail)).not.toContain(wtDir);
+      expect(JSON.stringify(peerDetail)).not.toContain(repoDir);
+
+      const peerProofs = (await rpcs.get('contracts.proofs.list')!({ contractId: cCrit.id })) as {
+        proofs: Array<{ workspaceRoot: string }>;
+      };
+      expect(peerProofs.proofs.every((p) => p.workspaceRoot === '[workspace]')).toBe(true);
+
+      isPeer = false;
+      const ownerDetail = (await rpcs.get('contracts.detail')!({ contractId: cCrit.id })) as {
+        attempts: Array<{ worktreePath?: string }>;
+      };
+      expect(ownerDetail.attempts.some((a) => a.worktreePath === wtDir)).toBe(true);
+
+      // 6. D2-40: Bounded touchedPaths/expectedDigests (max 200) & canonical-path dedup in verifyWorkspaceArtifacts
+      const tooManyPaths = Array.from({ length: 201 }, (_, i) => `f_${i}.txt`);
+      await expect(
+        rpcs.get('contracts.verifyAttempt')!({ attemptId: okAtt.id, touchedPaths: tooManyPaths }),
+      ).rejects.toThrow();
+      const tooManyDigests: Record<string, string> = {};
+      for (let i = 0; i < 201; i += 1) tooManyDigests[`f_${i}.txt`] = 'abc';
+      await expect(
+        rpcs.get('contracts.verifyAttempt')!({ attemptId: okAtt.id, expectedDigests: tooManyDigests }),
+      ).rejects.toThrow(/200/);
+      await expect(
+        rpcs.get('contracts.verifyExecutionProof')!({
+          contractId: cSess.id,
+          touchedPaths: ['dup.txt'],
+          expectedDigests: tooManyDigests,
+        }),
+      ).rejects.toThrow(/200/);
+
+      // Canonical-path dedup collapses equivalent spellings into 1 artifact while still rejecting symlink aliases
+      const dedupProof = verifyWorkspaceArtifacts(repoDir, ['dup.txt', './dup.txt', '././dup.txt']);
+      expect(dedupProof.verified).toBe(true);
+      expect(dedupProof.artifacts).toHaveLength(1);
+      const symlinkAliasProof = verifyWorkspaceArtifacts(repoDir, ['dup.txt', 'dup-link.txt']);
+      expect(symlinkAliasProof.verified).toBe(false);
+      expect(symlinkAliasProof.failureCode).toBe('non-regular-file');
+
+      mod.dispose?.();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
       db.close();
     }
   });

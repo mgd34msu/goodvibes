@@ -828,6 +828,7 @@ describe('mod-power regressions', () => {
     await Promise.resolve();
     fakeTimers.fireAll();
     expect(spawnIdx).toBe(2);
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
     expect(secondChild.kills).toContain('SIGTERM');
     secondChild.exit(0);
 

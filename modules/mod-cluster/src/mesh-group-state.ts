@@ -60,6 +60,8 @@ import {
   isValidSymmetricGroupKey,
   isValidX25519PublicPem,
   keyCommitment,
+  sameEd25519PublicKey,
+  sameX25519PublicKey,
   secretsMatch,
   signWithIdentity,
 } from './group-crypto.ts';
@@ -96,6 +98,7 @@ import {
 } from './mesh-types.ts';
 import {
   buildRecipientAgreementKeyDigests,
+  compareCodeUnits,
   computeActiveAudienceDigest,
   computeRevokedMembersDigest,
   fingerprintJoinKey,
@@ -968,8 +971,8 @@ export abstract class ClusterGroupStateBase {
     const localEntry = this.findActiveMemberEntry(this.nodeId);
     if (!localEntry) return;
     if (
-      localEntry.state.identityPublicPem !== this.material.nodeKeys.identityPublicPem ||
-      localEntry.state.agreementPublicPem !== this.material.nodeKeys.agreementPublicPem
+      !sameEd25519PublicKey(localEntry.state.identityPublicPem, this.material.nodeKeys.identityPublicPem) ||
+      !sameX25519PublicKey(localEntry.state.agreementPublicPem, this.material.nodeKeys.agreementPublicPem)
     ) {
       return;
     }
@@ -1856,7 +1859,7 @@ export abstract class ClusterGroupStateBase {
         ...(entry.revoked?.removedUnder ? { removedUnder: entry.revoked.removedUnder } : {}),
       });
     }
-    return out.sort((a, b) => a.nodeId.localeCompare(b.nodeId));
+    return out.sort((a, b) => compareCodeUnits(a.nodeId, b.nodeId));
   }
 
   listMembers(): ClusterMemberView[] {

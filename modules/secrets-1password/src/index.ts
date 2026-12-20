@@ -35,6 +35,24 @@ const SAFE_VAULT_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$/;
 const UNSAFE_SEG_RE = /[\r\n\0`$;&|<>]/;
 const EPHEMERAL_HMAC_KEY = randomBytes(32);
 
+/**
+ * Well-known `op` CLI environment variables read via direct property access in addition to
+ * `Object.entries(this.env)` so Proxy-backed env objects (e.g. `createSecretBackedEnv`) that
+ * resolve vault keys lazily through `get` traps still forward credentials and config reliably.
+ */
+const WELL_KNOWN_OP_ENV_KEYS: readonly string[] = [
+  'OP_SERVICE_ACCOUNT_TOKEN',
+  'OP_CONNECT_TOKEN',
+  'OP_ACCOUNT',
+  'OP_VAULT',
+  'OP_CONFIG_DIR',
+  'OP_BIOMETRIC_UNLOCK_ENABLED',
+  'OP_DEVICE',
+  'OP_CACHE',
+  'OP_FORMAT',
+  'OP_ISO_TIMESTAMPS',
+];
+
 export function validateOpSecretRef(raw: string): string {
   const ref = raw.trim();
   if (!ref.startsWith('op://')) {
@@ -62,12 +80,18 @@ function validateVaultName(raw: string): string {
   return vault;
 }
 
+export interface OnePasswordServiceOptions {
+  readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
+  readonly listVaultKeys?: (() => readonly string[]) | undefined;
+}
+
 export class OnePasswordService {
   private readonly runner: OpCliRunner;
 
   constructor(
     runner?: OpCliRunner,
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
+    private readonly options?: OnePasswordServiceOptions,
   ) {
     this.runner = runner ?? (async (args) => {
       const safeConnectHost = this.validateConnectHost();
@@ -76,7 +100,7 @@ export class OnePasswordService {
       }
       // Clear ALL ambient `process.env` OP_* credentials and config overrides (`OP_SESSION_*`,
       // `OP_ACCOUNT`, `OP_VAULT`, `OP_CONFIG_DIR`, etc.) before re-applying explicit `this.env`
-      // values so ambient `process.env` state NEVER leaks into `op` when `this.env` omits them.
+      // and vault-tier values so ambient `process.env` state NEVER leaks into `op`.
       const opEnv: Record<string, string | undefined> = {
         OP_SERVICE_ACCOUNT_TOKEN: undefined,
         OP_CONNECT_TOKEN: undefined,
@@ -91,6 +115,27 @@ export class OnePasswordService {
         if (!/^OP_/i.test(key) || key.toUpperCase() === 'OP_CONNECT_HOST') continue;
         if (val !== undefined && val.trim().length > 0) {
           opEnv[key] = val;
+        }
+      }
+      for (const key of WELL_KNOWN_OP_ENV_KEYS) {
+        const val = this.env[key];
+        if (typeof val === 'string' && val.trim().length > 0) {
+          opEnv[key] = val;
+        }
+      }
+      if (this.options?.vaultSecretResolver) {
+        for (const key of WELL_KNOWN_OP_ENV_KEYS) {
+          const val = this.options.vaultSecretResolver(key);
+          if (typeof val === 'string' && val.trim().length > 0) {
+            opEnv[key] = val;
+          }
+        }
+        for (const key of this.options.listVaultKeys?.() ?? []) {
+          if (!/^OP_SESSION_/i.test(key)) continue;
+          const val = this.options.vaultSecretResolver(key);
+          if (typeof val === 'string' && val.trim().length > 0) {
+            opEnv[key] = val;
+          }
         }
       }
       if (safeConnectHost !== undefined) {
@@ -113,8 +158,26 @@ export class OnePasswordService {
   }
 
   private validateConnectHost(): string | undefined {
-    const rawHost = this.env['OP_CONNECT_HOST'];
-    if (rawHost === undefined || rawHost.trim().length === 0) {
+    const vaultConnectHost = this.options?.vaultSecretResolver?.('OP_CONNECT_HOST')?.trim();
+    const envConnectHost = this.env['OP_CONNECT_HOST']?.trim();
+    const vaultConnectToken = this.options?.vaultSecretResolver?.('OP_CONNECT_TOKEN')?.trim();
+    const vaultServiceAccountToken = this.options?.vaultSecretResolver?.('OP_SERVICE_ACCOUNT_TOKEN')?.trim();
+    const hasVaultSession = Boolean(
+      this.options?.vaultSecretResolver
+      && (this.options.listVaultKeys?.() ?? []).some(
+        (k) => /^OP_SESSION_/i.test(k) && Boolean(this.options?.vaultSecretResolver?.(k)?.trim()),
+      ),
+    );
+    const hasVaultAuth = Boolean(vaultConnectToken || vaultServiceAccountToken || hasVaultSession);
+    if (hasVaultAuth && !vaultConnectHost && envConnectHost) {
+      throw new Error(
+        'Refusing to pair vault-stored 1Password credentials with ambient process.env OP_CONNECT_HOST; store OP_CONNECT_HOST in the encrypted vault or unset ambient OP_CONNECT_HOST.',
+      );
+    }
+    const rawHost = hasVaultAuth
+      ? vaultConnectHost
+      : (vaultConnectHost || envConnectHost);
+    if (rawHost === undefined || rawHost.length === 0) {
       return undefined;
     }
     return assertSafeServiceBaseUrl(rawHost, '1Password Connect host');
@@ -124,10 +187,19 @@ export class OnePasswordService {
     const secrets: Array<string | undefined> = [
       this.env['OP_SERVICE_ACCOUNT_TOKEN'],
       this.env['OP_CONNECT_TOKEN'],
+      this.options?.vaultSecretResolver?.('OP_SERVICE_ACCOUNT_TOKEN'),
+      this.options?.vaultSecretResolver?.('OP_CONNECT_TOKEN'),
     ];
     for (const [key, val] of Object.entries(this.env)) {
       if (/^OP_SESSION_/i.test(key)) {
         secrets.push(val);
+      }
+    }
+    if (this.options?.vaultSecretResolver) {
+      for (const key of this.options.listVaultKeys?.() ?? []) {
+        if (/^OP_SESSION_/i.test(key)) {
+          secrets.push(this.options.vaultSecretResolver(key));
+        }
       }
     }
     return secrets

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
-import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
@@ -79,8 +79,18 @@ export function LibraryView(props: {
     readonly run: () => Promise<void>;
   } | null>(null);
   const portalTarget = useModalPortalTarget();
+  const renderModalBackdropRef = useRef<HTMLDivElement | null>(null);
+  const renderModalDialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap({
+    open: renderModalTpl !== null,
+    backdropRef: renderModalBackdropRef,
+    dialogRef: renderModalDialogRef,
+    portalTarget,
+    layer: 'default',
+  });
   const loadGenRef = useRef(0);
   const skillReadGenRef = useRef(0);
+  const renderModalGenRef = useRef(0);
   const renderingTplRef = useRef(false);
   const mountedRef = useRef(true);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -102,6 +112,7 @@ export function LibraryView(props: {
       hostGenRef.current += 1;
       loadGenRef.current += 1;
       skillReadGenRef.current += 1;
+      renderModalGenRef.current += 1;
       renderingTplRef.current = false;
     };
   }, []);
@@ -128,6 +139,7 @@ export function LibraryView(props: {
       hostGenRef.current += 1;
       loadGenRef.current += 1;
       skillReadGenRef.current += 1;
+      renderModalGenRef.current += 1;
       renderingTplRef.current = false;
       setRenderingTpl(false);
       setConfirmAction(null);
@@ -205,13 +217,21 @@ export function LibraryView(props: {
     };
   }, [tab, state.connection, activeCwd, client]);
 
+  const closeRenderModal = (): void => {
+    renderModalGenRef.current += 1;
+    renderingTplRef.current = false;
+    setRenderingTpl(false);
+    setRenderModalTpl(null);
+  };
+
   useEffect(() => {
     if (!renderModalTpl) return;
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || !isTopmostModal(renderModalDialogRef.current)) return;
         e.preventDefault();
-        e.stopPropagation();
-        setRenderModalTpl(null);
+        e.stopImmediatePropagation();
+        closeRenderModal();
       }
     };
     window.addEventListener('keydown', onKey, true);
@@ -546,6 +566,9 @@ export function LibraryView(props: {
                             if (t.variables && t.variables.length > 0) {
                               const init: Record<string, string> = {};
                               for (const v of t.variables) init[v] = '';
+                              renderModalGenRef.current += 1;
+                              renderingTplRef.current = false;
+                              setRenderingTpl(false);
                               setRenderVars(init);
                               setRenderModalTpl(t);
                             } else {
@@ -641,20 +664,22 @@ export function LibraryView(props: {
 
       {renderModalTpl && renderInModalPortal(
         <div
+          ref={renderModalBackdropRef}
           className="gv-modal-backdrop"
-          onClick={() => setRenderModalTpl(null)}
+          onClick={closeRenderModal}
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
+              if (e.defaultPrevented || !isTopmostModal(renderModalDialogRef.current)) return;
               e.preventDefault();
               e.stopPropagation();
-              setRenderModalTpl(null);
+              closeRenderModal();
             }
           }}
         >
-          <div className="gv-modal" role="dialog" aria-modal="true" aria-label={`Render Template: ${renderModalTpl.name}`} style={{ maxWidth: 480, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+          <div ref={renderModalDialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label={`Render Template: ${renderModalTpl.name}`} style={{ maxWidth: 480, padding: 18 }} onClick={(e) => e.stopPropagation()}>
             <div className="gv-row-between" style={{ marginBottom: 10 }}>
               <strong>Render Template: {renderModalTpl.name}</strong>
-              <button type="button" className="gv-icon-btn" onClick={() => setRenderModalTpl(null)}><X size={15} /></button>
+              <button type="button" className="gv-icon-btn" aria-label="Close render template dialog" onClick={closeRenderModal}><X size={15} /></button>
             </div>
             <div className="gv-dest-stack">
               {renderModalTpl.variables.map((v) => (
@@ -668,7 +693,7 @@ export function LibraryView(props: {
                 </label>
               ))}
               <div className="gv-row" style={{ justifyContent: 'flex-end' }}>
-                <button type="button" className="gv-btn" onClick={() => setRenderModalTpl(null)}>Cancel</button>
+                <button type="button" className="gv-btn" onClick={closeRenderModal}>Cancel</button>
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -677,6 +702,7 @@ export function LibraryView(props: {
                     const reqClient = client;
                     if (!reqClient || renderingTplRef.current) return;
                     const reqHostGen = hostGenRef.current;
+                    const reqRenderGen = ++renderModalGenRef.current;
                     const tplId = renderModalTpl.id;
                     const tplProjectId = renderModalTpl.projectId?.trim() || undefined;
                     renderingTplRef.current = true;
@@ -687,13 +713,13 @@ export function LibraryView(props: {
                         values: renderVars,
                         ...(tplProjectId ? { projectId: tplProjectId } : {}),
                       });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setRenderModalTpl(null);
+                      if (!isCurrentHost(reqClient, reqHostGen) || renderModalGenRef.current !== reqRenderGen) return;
+                      closeRenderModal();
                       onInsertPrompt(res.rendered);
                     } catch (err) {
-                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      if (isCurrentHost(reqClient, reqHostGen) && renderModalGenRef.current === reqRenderGen) notifyRpcErr(err);
                     } finally {
-                      if (isCurrentHost(reqClient, reqHostGen)) {
+                      if (isCurrentHost(reqClient, reqHostGen) && renderModalGenRef.current === reqRenderGen) {
                         renderingTplRef.current = false;
                         setRenderingTpl(false);
                       }

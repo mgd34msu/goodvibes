@@ -1235,10 +1235,29 @@ export class BundleActivationLoader {
         : receipt.kind === 'hook-pack'
           ? 'hooks.json'
           : 'policy.json';
+      const shouldCaptureControlFile = (relPosix: string, size: number): boolean => {
+        if (relPosix === 'goodvibes-bundle.json') {
+          return size <= MAX_MANIFEST_BYTES;
+        }
+        if (size > MAX_BUNDLE_DOC_BYTES) return false;
+        if (receipt.kind === 'skill') {
+          return (
+            relPosix === 'SKILL.md'
+            || relPosix === 'skills.json'
+            || relPosix === 'skill.json'
+            || (relPosix.startsWith('skills/') && extname(relPosix).toLowerCase() === '.md')
+          );
+        }
+        if (receipt.kind === 'hook-pack') {
+          return relPosix === 'hooks.json';
+        }
+        return relPosix === 'policy.json' || relPosix === 'rules.json';
+      };
       let snapshot: CapturedPluginDirectorySnapshot;
       try {
         snapshot = capturePluginDirectorySnapshot(installDir, snapshotMain, {
-          maxFileBytes: MAX_BUNDLE_DOC_BYTES,
+          maxFileBytes: MAX_MANIFEST_BYTES,
+          shouldCapture: shouldCaptureControlFile,
         });
       } catch (err) {
         await this.deactivateKeyIfActive(key);

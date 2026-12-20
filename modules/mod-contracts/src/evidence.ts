@@ -177,7 +177,8 @@ export interface WorkspaceArtifactProof {
   readonly reason?: string | undefined;
 }
 
-const MAX_PROOF_FILE_BYTES = 10 * 1024 * 1024;
+export const MAX_PROOF_FILE_BYTES = 10 * 1024 * 1024;
+export const MAX_PROOF_PATHS = 200;
 const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 const O_NONBLOCK_FLAG = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
 
@@ -205,6 +206,22 @@ export function verifyWorkspaceArtifacts(
       artifacts: [],
       failureCode: 'empty-touched-paths',
       reason: 'At least one touched artifact path is required for execution proof',
+    };
+  }
+  if (relPaths.length > MAX_PROOF_PATHS) {
+    return {
+      verified: false,
+      artifacts: [],
+      failureCode: 'too-many-paths',
+      reason: `Touched artifact paths exceed maximum allowed count (${MAX_PROOF_PATHS})`,
+    };
+  }
+  if (expectedDigests !== undefined && Object.keys(expectedDigests).length > MAX_PROOF_PATHS) {
+    return {
+      verified: false,
+      artifacts: [],
+      failureCode: 'too-many-paths',
+      reason: `expectedDigests exceeds maximum allowed count (${MAX_PROOF_PATHS})`,
     };
   }
   const lexicalWsRoot = resolve(workspaceRoot);
@@ -326,6 +343,10 @@ export function verifyWorkspaceArtifacts(
         failureCode: 'non-regular-file',
         reason: `Artifact must be a regular non-symlink file: ${rawPath}`,
       };
+    }
+    const preCanonicalRelPath = toCanonicalWorkspaceRelPath(root, absPath);
+    if (verifiedCanonicalPaths.has(preCanonicalRelPath)) {
+      continue;
     }
     if (preStat.size > maxProofBytesBigInt) {
       return {

@@ -375,4 +375,171 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
     setWakeSettingsInStorage(true, 'yo vibes');
     expect(dispatched).toEqual([{ type: 'gv-wake-settings-changed', detail: { enabled: true, phrase: 'yo vibes' } }]);
   });
+
+  test('quiet-room no-speech cycles do not exhaust maxConsecutiveRestarts and transient errors are not double-counted', async () => {
+    FakeSpeechRecognition.instances = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const scheduled: Array<() => void> = [];
+    (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void) => {
+      scheduled.push(fn);
+      return scheduled.length as unknown as ReturnType<typeof setTimeout>;
+    }) as unknown as typeof setTimeout;
+    (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = (() => {}) as typeof clearTimeout;
+
+    try {
+      const states: Array<{ readonly state: WakeRuntimeState; readonly detail?: string | undefined }> = [];
+      const ctrl = new WakeWordController({
+        phrases: DEFAULT_WAKE_PHRASES,
+        isSecureContext: true,
+        locks: null,
+        speechRecognitionCtor: FakeSpeechRecognition,
+        maxConsecutiveRestarts: 2,
+        onStateChange: (state, detail) => states.push({ state, detail }),
+        onTranscript: () => {},
+      });
+
+      await ctrl.start();
+      expect(states.map((s) => s.state)).toEqual(['armed']);
+
+      // Simulate 5 quiet-room no-speech + onend cycles (> maxConsecutiveRestarts of 2)
+      for (let i = 0; i < 5; i += 1) {
+        const current = FakeSpeechRecognition.instances[FakeSpeechRecognition.instances.length - 1]!;
+        current.onerror?.({ error: 'no-speech' });
+        current.onend?.();
+        const nextCb = scheduled.shift();
+        expect(nextCb).toBeDefined();
+        nextCb?.();
+      }
+      expect(states.some((s) => s.state === 'error')).toBe(false);
+
+      // Now simulate transient 'network' error + onend twice (should NOT double-count to 4 and fail early)
+      for (let i = 0; i < 2; i += 1) {
+        const current = FakeSpeechRecognition.instances[FakeSpeechRecognition.instances.length - 1]!;
+        current.onerror?.({ error: 'network' });
+        current.onend?.();
+        expect(states.some((s) => s.state === 'error')).toBe(false);
+        scheduled.shift()?.();
+      }
+
+      // Third consecutive transient failure exceeds maxConsecutiveRestarts (2) -> fatal error
+      const third = FakeSpeechRecognition.instances[FakeSpeechRecognition.instances.length - 1]!;
+      third.onerror?.({ error: 'network' });
+      third.onend?.();
+      expect(states[states.length - 1]?.state).toBe('error');
+
+      ctrl.stop();
+    } finally {
+      (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout;
+      (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = origClearTimeout;
+    }
+  });
+
+  test('captureVoiceCommand calls AudioContext.resume() and does not cut off at 1.35s while AudioContext is suspended', async () => {
+    FakeSpeechRecognition.instances = [];
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const origAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext;
+    const origMediaRecorder = (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+
+    const vadHolder: { cb: (() => void) | null } = { cb: null };
+    let resumeCalls = 0;
+    let recorderStopped = false;
+    let fakeCtxState: AudioContextState = 'suspended';
+
+    (globalThis as unknown as { setInterval: typeof setInterval }).setInterval = ((fn: () => void) => {
+      vadHolder.cb = fn;
+      return 1 as unknown as ReturnType<typeof setInterval>;
+    }) as unknown as typeof setInterval;
+    (globalThis as unknown as { clearInterval: typeof clearInterval }).clearInterval = (() => {
+      vadHolder.cb = null;
+    }) as typeof clearInterval;
+
+    (globalThis as { AudioContext?: unknown }).AudioContext = class SuspendedAudioContext {
+      get state(): AudioContextState {
+        return fakeCtxState;
+      }
+      resume(): Promise<void> {
+        resumeCalls += 1;
+        return Promise.resolve();
+      }
+      createMediaStreamSource() {
+        return { connect: () => {} };
+      }
+      createAnalyser() {
+        return {
+          fftSize: 512,
+          getByteTimeDomainData(buf: Uint8Array) {
+            // Flatline 128 samples (rms = 0) while suspended
+            buf.fill(128);
+          },
+        };
+      }
+      close(): Promise<void> {
+        return Promise.resolve();
+      }
+    };
+
+    (globalThis as { MediaRecorder?: unknown }).MediaRecorder = class FakeMediaRecorder {
+      public state: RecordingState = 'inactive';
+      public mimeType = 'audio/webm';
+      public ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      public onerror: (() => void) | null = null;
+      public onstop: (() => void) | null = null;
+      start(): void {
+        this.state = 'recording';
+      }
+      stop(): void {
+        this.state = 'inactive';
+        recorderStopped = true;
+      }
+    };
+
+    try {
+      const ctrl = new WakeWordController({
+        phrases: DEFAULT_WAKE_PHRASES,
+        isSecureContext: true,
+        locks: null,
+        speechRecognitionCtor: FakeSpeechRecognition,
+        transcribeAudio: async () => 'hello',
+        getUserMedia: async () => ({ getTracks: () => [{ stop: () => {} }] }) as unknown as MediaStream,
+        onStateChange: () => {},
+        onTranscript: () => {},
+      });
+
+      await ctrl.start();
+      const rec = FakeSpeechRecognition.instances[0]!;
+      rec.onresult?.({
+        resultIndex: 0,
+        results: { length: 1, 0: { isFinal: true, 0: { transcript: 'hey goodvibes' } } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(resumeCalls).toBeGreaterThanOrEqual(1);
+      expect(vadHolder.cb).not.toBeNull();
+
+      // Advance 20 ticks (3000ms > 1350ms): suspended AudioContext MUST NOT trigger premature silence cutoff!
+      for (let i = 0; i < 20; i += 1) {
+        vadHolder.cb?.();
+      }
+      expect(recorderStopped).toBe(false);
+
+      // Once AudioContext transitions to 'running', 9 ticks (1350ms) of genuine silence stops cleanly
+      fakeCtxState = 'running';
+      for (let i = 0; i < 9; i += 1) {
+        vadHolder.cb?.();
+      }
+      expect(recorderStopped).toBe(true);
+
+      ctrl.stop();
+    } finally {
+      (globalThis as unknown as { setInterval: typeof setInterval }).setInterval = origSetInterval;
+      (globalThis as unknown as { clearInterval: typeof clearInterval }).clearInterval = origClearInterval;
+      if (origAudioContext === undefined) delete (globalThis as { AudioContext?: unknown }).AudioContext;
+      else (globalThis as { AudioContext?: unknown }).AudioContext = origAudioContext;
+      if (origMediaRecorder === undefined) delete (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+      else (globalThis as { MediaRecorder?: unknown }).MediaRecorder = origMediaRecorder;
+    }
+  });
 });

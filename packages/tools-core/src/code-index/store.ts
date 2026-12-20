@@ -1107,6 +1107,7 @@ export class CodeIndexStore {
     readonly reason?: string | undefined;
   }> {
     const startEpoch = this.epoch;
+    const startMutationEpoch = this.mutationEpoch;
     const db = this.requireDb();
     const rawLimit = options?.limit;
     const normalizedLimit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 10;
@@ -1115,20 +1116,37 @@ export class CodeIndexStore {
     const activeSpace = embeddingSpaceKey(provider);
     const storedSpace = this.readMeta(db, 'embedding_space');
 
-    if (storedSpace !== activeSpace) {
+    if (storedSpace !== activeSpace || provider.dimensions !== this.vectorDims) {
       const lexical = await this.searchLexical(query, limit, options?.judgmentPort, options?.secretValues, options?.signal, startEpoch);
       return {
         hits: lexical,
         retrieval: 'lexical',
-        reason: storedSpace
-          ? `Embedding space mismatch (index=${storedSpace}, active=${activeSpace}); degraded to lexical search.`
-          : 'Code index has no stamped embedding space yet; degraded to lexical search.',
+        reason: storedSpace !== activeSpace
+          ? (storedSpace
+            ? `Embedding space mismatch (index=${storedSpace}, active=${activeSpace}); degraded to lexical search.`
+            : 'Code index has no stamped embedding space yet; degraded to lexical search.')
+          : `Embedding dimension mismatch (index=${this.vectorDims}, active=${provider.dimensions}); degraded to lexical search.`,
       };
     }
 
     const [queryVec] = await provider.embedBatch([query], options?.signal);
     if (this.epoch !== startEpoch || !this.db) {
       throw new Error('CodeIndexStore was closed during search.');
+    }
+    const postActiveSpace = embeddingSpaceKey(this.embeddings.getActive());
+    const postStoredSpace = this.readMeta(db, 'embedding_space');
+    if (
+      this.mutationEpoch !== startMutationEpoch
+      || postStoredSpace !== activeSpace
+      || postActiveSpace !== activeSpace
+      || provider.dimensions !== this.vectorDims
+    ) {
+      const lexical = await this.searchLexical(query, limit, options?.judgmentPort, options?.secretValues, options?.signal, startEpoch);
+      return {
+        hits: lexical,
+        retrieval: 'lexical',
+        reason: 'Embedding space or index dimensions changed during search; degraded to lexical search.',
+      };
     }
     if (!queryVec) {
       return { hits: [], retrieval: provider.semanticRetrievalAvailable ? 'semantic' : 'lexical' };

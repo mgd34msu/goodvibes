@@ -1,10 +1,10 @@
-import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 
 const MAX_GIT_CONFIG_BYTES = 512 * 1024;
 const MAX_GITFILE_BYTES = 8 * 1024;
-const MAX_HEAD_PROBE_BYTES = 256;
+const MAX_HEAD_PROBE_BYTES = 255;
 const MAX_GIT_INDEX_BYTES = 64 * 1024 * 1024;
 const MAX_INCLUDE_DEPTH = 8;
 const MAX_INCLUDE_FILES = 128;
@@ -20,6 +20,37 @@ const SKIP_MODULE_INTERNAL_DIRS: ReadonlySet<string> = new Set([
   'hooks',
   'info',
   'branches',
+]);
+
+const KNOWN_GIT_HOOK_EVENTS: ReadonlySet<string> = new Set([
+  'applypatch-msg',
+  'pre-applypatch',
+  'post-applypatch',
+  'pre-commit',
+  'pre-merge-commit',
+  'prepare-commit-msg',
+  'commit-msg',
+  'post-commit',
+  'pre-rebase',
+  'post-checkout',
+  'post-merge',
+  'pre-push',
+  'pre-receive',
+  'update',
+  'proc-receive',
+  'post-receive',
+  'post-update',
+  'reference-transaction',
+  'push-to-checkout',
+  'pre-auto-gc',
+  'post-rewrite',
+  'sendemail-validate',
+  'fsmonitor-watchman',
+  'p4-changelist',
+  'p4-prepare-changelist',
+  'p4-post-changelist',
+  'p4-pre-submit',
+  'post-index-change',
 ]);
 
 const UTF8_STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -263,6 +294,15 @@ function inspectGitDirEntry(entryPath: string): 'missing' | 'symlink' | 'dir' | 
     return 'other';
   } catch {
     return 'missing';
+  }
+}
+
+function isSearchableEntry(entryPath: string): boolean {
+  try {
+    accessSync(entryPath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -655,16 +695,19 @@ function inspectGitDirectoryStructure(dirPath: string): { readonly isValid: bool
     return { isValid: false, hasRepoMarkers: false };
   }
   const commonDir = resolveGitCommonDir(dirPath) ?? dirPath;
-  const objectsKind = inspectGitDirEntry(join(commonDir, 'objects'));
-  const refsKind = inspectGitDirEntry(join(commonDir, 'refs'));
-  const reftableKind = inspectGitDirEntry(join(commonDir, 'reftable'));
+  const objectsPath = join(commonDir, 'objects');
+  const refsPath = join(commonDir, 'refs');
+  const reftablePath = join(commonDir, 'reftable');
+  const objectsKind = inspectGitDirEntry(objectsPath);
+  const refsKind = inspectGitDirEntry(refsPath);
+  const reftableKind = inspectGitDirEntry(reftablePath);
   const objectsPresent = objectsKind === 'dir' || objectsKind === 'symlink';
-  const refsPresent =
+  const anyRefStorePresent =
     refsKind === 'dir'
     || refsKind === 'symlink'
     || reftableKind === 'dir'
     || reftableKind === 'symlink';
-  if (objectsPresent && refsPresent) {
+  if (objectsPresent && anyRefStorePresent) {
     if (
       headKind === 'symlink'
       || objectsKind === 'symlink'
@@ -675,12 +718,32 @@ function inspectGitDirectoryStructure(dirPath: string): { readonly isValid: bool
         `Refusing git directory with symlinked HEAD/objects/refs/reftable at "${dirPath}"`,
       );
     }
-    return { isValid: inspectHeadFileStrict(dirPath) === 'valid', hasRepoMarkers: true };
   }
-  if (headKind === 'symlink' && (objectsPresent || refsPresent)) {
+  if (headKind === 'symlink' && (objectsPresent || anyRefStorePresent)) {
     throw new GitHardeningError(
       `Refusing git directory with symlinked HEAD at "${dirPath}"`,
     );
+  }
+  // Match C Git's `setup.c:is_git_directory()` strictly:
+  // 1. Both `<commonDir>/objects` AND `<commonDir>/refs` must exist and pass `access(..., X_OK)`
+  //    (real Git reftable repos always maintain a searchable stub `refs/` directory; never treat
+  //    `reftable/` alone without `refs/` as a valid Git directory).
+  // 2. Both `dirPath` and `commonDir` must be searchable (`X_OK`).
+  // If `objects` or `refs` is non-searchable or an executable non-directory file, keep
+  // `isValid: false` so `discoverRepoLayout` continues walking upward to enclosing parent repos
+  // while still inspecting local `config` when `hasRepoMarkers` is true.
+  const objectsSearchable = isSearchableEntry(objectsPath);
+  const refsSearchable = isSearchableEntry(refsPath);
+  if (objectsKind === 'dir' && refsKind === 'dir') {
+    if (!objectsSearchable || !refsSearchable || !isSearchableEntry(dirPath) || !isSearchableEntry(commonDir)) {
+      return { isValid: false, hasRepoMarkers: true };
+    }
+    return { isValid: inspectHeadFileStrict(dirPath) === 'valid', hasRepoMarkers: true };
+  }
+  const objectsLooksGit = objectsKind === 'dir' || (objectsKind === 'file' && objectsSearchable);
+  const refsLooksGit = refsKind === 'dir' || (refsKind === 'file' && refsSearchable);
+  if (objectsLooksGit && refsLooksGit) {
+    return { isValid: false, hasRepoMarkers: true };
   }
   return { isValid: false, hasRepoMarkers: false };
 }
@@ -689,7 +752,7 @@ function isValidGitDirectory(dirPath: string): boolean {
   return inspectGitDirectoryStructure(dirPath).isValid;
 }
 
-interface DiscoveredRepoLayout {
+export interface DiscoveredRepoLayout {
   readonly configFiles: readonly string[];
   readonly submoduleConfigFiles: readonly string[];
   readonly gitDir?: string | undefined;
@@ -697,7 +760,7 @@ interface DiscoveredRepoLayout {
   readonly worktreeRoot?: string | undefined;
 }
 
-function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
+export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
   let startDir = resolve(repoRoot);
   try {
     startDir = realpathSync(startDir);
@@ -711,6 +774,7 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
   const submoduleCollected = new Set<string>();
   const scanBudget = createModuleScanBudget();
   let cur = startDir;
+  let bareGitDir: string | undefined;
 
   while (true) {
     const dotGit = join(cur, '.git');
@@ -734,10 +798,12 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
         // subdirectories from masking an enclosing parent repository's `.git/config`).
         collectGitDirConfigFiles(dotGit, collected, submoduleCollected, scanBudget);
         if (isValidGitDirectory(dotGit)) {
+          const commonDir = resolveGitCommonDir(dotGit) ?? undefined;
           return {
             configFiles: [...collected],
             submoduleConfigFiles: [...submoduleCollected],
             gitDir: dotGit,
+            ...(commonDir !== undefined ? { commonDir } : {}),
             worktreeRoot: cur,
           };
         }
@@ -772,12 +838,11 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
     const bareCheck = inspectGitDirectoryStructure(cur);
     if (bareCheck.hasRepoMarkers) {
       collectGitDirConfigFiles(cur, collected, submoduleCollected, scanBudget);
-      if (bareCheck.isValid) {
-        return {
-          configFiles: [...collected],
-          submoduleConfigFiles: [...submoduleCollected],
-          gitDir: cur,
-        };
+      // Do NOT stop early on bare-looking directories without `.git`: keep walking upward so
+      // any enclosing ancestor `.git/config` is also inspected and neutralized even if C Git
+      // rejects this bare candidate and climbs to an enclosing parent repository.
+      if (bareCheck.isValid && bareGitDir === undefined) {
+        bareGitDir = cur;
       }
     }
 
@@ -786,7 +851,13 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
     cur = parent;
   }
 
-  return { configFiles: [...collected], submoduleConfigFiles: [...submoduleCollected] };
+  const bareCommonDir = bareGitDir !== undefined ? (resolveGitCommonDir(bareGitDir) ?? undefined) : undefined;
+  return {
+    configFiles: [...collected],
+    submoduleConfigFiles: [...submoduleCollected],
+    ...(bareGitDir !== undefined ? { gitDir: bareGitDir } : {}),
+    ...(bareCommonDir !== undefined ? { commonDir: bareCommonDir } : {}),
+  };
 }
 
 function extractGitlinkPathsFromIndex(indexPath: string, hashSize: 20 | 32): readonly string[] {
@@ -1271,6 +1342,7 @@ interface ConfigNeutralizationFindings {
   readonly gpgFormats: Set<string>;
   readonly gpgDefaultKeyCommands: Set<string>;
   readonly hooks: Set<string>;
+  readonly hookEnabled: Set<string>;
   readonly credentialHelpers: Set<string>;
   readonly remoteProxies: Set<string>;
   readonly remoteReceivePacks: Set<string>;
@@ -1397,8 +1469,16 @@ function inspectConfigFileRecursive(
       }
     } else if (entry.section === 'hook') {
       if (entry.subsection !== undefined) {
-        if (entry.key === 'command' || entry.key === 'event' || entry.key === 'enabled') {
-          findings.hooks.add(assertNeutralizableSubsection(entry.subsection, 'hook', normalized));
+        if (entry.key === 'command' || entry.key === 'event') {
+          const sub = assertNeutralizableSubsection(entry.subsection, 'hook', normalized);
+          if (KNOWN_GIT_HOOK_EVENTS.has(sub.toLowerCase())) {
+            throw new GitHardeningError(
+              `Refusing repo-local "hook.${sub}.${entry.key}" colliding with known Git hook event name in "${normalized}"`,
+            );
+          }
+          findings.hooks.add(sub);
+        } else if (entry.key === 'enabled') {
+          findings.hookEnabled.add(assertNeutralizableSubsection(entry.subsection, 'hook', normalized));
         }
       }
     } else if (entry.section === 'credential') {
@@ -1583,6 +1663,7 @@ export function buildHardenedGitArgs(
       gpgFormats: new Set<string>(),
       gpgDefaultKeyCommands: new Set<string>(),
       hooks: new Set<string>(),
+      hookEnabled: new Set<string>(),
       credentialHelpers: new Set<string>(),
       remoteProxies: new Set<string>(),
       remoteReceivePacks: new Set<string>(),
@@ -1663,6 +1744,11 @@ export function buildHardenedGitArgs(
         '-c', `hook.${name}.command=`,
         '-c', `hook.${name}.enabled=false`,
       );
+    }
+    for (const name of [...findings.hookEnabled].sort()) {
+      if (!findings.hooks.has(name)) {
+        hardenedFlags.push('-c', `hook.${name}.enabled=false`);
+      }
     }
     for (const name of [...findings.credentialHelpers].sort()) {
       hardenedFlags.push('-c', `credential.${name}.helper=`);

@@ -54,7 +54,7 @@ function waitForEnvelope(
 }
 
 function waitForPeerAuthenticated(transport: WsMeshTransport, peerId: string): Promise<void> {
-  if (transport.authenticatedPeerIds().includes(peerId)) return Promise.resolve();
+  if (transport.connectedPeerIds().includes(peerId)) return Promise.resolve();
   return new Promise<void>((resolve) => {
     const off = transport.onPeerAuthenticated((authedPeerId) => {
       if (authedPeerId === peerId) {
@@ -385,8 +385,9 @@ describe('mod-cluster regression suite', () => {
       if (!admitC.ok) throw new Error(`admitC failed: ${admitC.reason}`);
       const cAuthedAtB = waitForPeerAuthenticated(meshB, nodeCId);
       const aAuthedAtC = waitForPeerAuthenticated(meshC, 'node-a');
+      const cAuthedAtA = waitForPeerAuthenticated(meshA, nodeCId);
       expect(nodeC.joinFromAdmissionBundle({ nodeKeys: keysC, bundle: admitC.bundle }).ok).toBe(true);
-      await Promise.all([cAuthedAtB, aAuthedAtC]);
+      await Promise.all([cAuthedAtB, aAuthedAtC, cAuthedAtA]);
 
       expect(meshA.connectedPeerIds()).toContain(nodeCId);
       expect(meshB.authenticatedPeerIds()).toContain(nodeCId);
@@ -425,7 +426,8 @@ describe('mod-cluster regression suite', () => {
       // Only legitimate node-b remains in meshA's inboundSockets
       expect(meshA.inboundConnectionCount()).toBe(1);
 
-      // 2. Evicting `node-c` (and proving logicalMemberNodeId resolves both rejoined `@`-suffixed slots and literal `@` IDs):
+      // 2. Evicting `node-c` (and proving logicalMemberNodeId always strips the reserved `@` slot suffix
+      //    so neither rejoined `@`-suffixed slots nor spoofed `state.nodeId` with `@` can bypass revocation):
       //    - Node A closes & deletes its OUTBOUND socket to `node-c` (no post-eviction outbound leak!)
       //    - Node B resolves logicalId via `logicalMemberNodeId` and closes & deletes `node-c`'s INBOUND socket!
       expect(
@@ -436,7 +438,7 @@ describe('mod-cluster regression suite', () => {
           origin: 'node-a',
           state: { nodeId: 'alice@laptop' },
         }),
-      ).toBe('alice@laptop');
+      ).toBe('alice');
       expect(
         logicalMemberNodeId({
           kind: 'member',

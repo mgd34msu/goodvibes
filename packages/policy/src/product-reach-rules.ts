@@ -654,16 +654,22 @@ export function checkRawInputEnv(
 ): ProductReachResult | null {
   if (!rawInput) return null;
   const inspectContainer = (obj: Readonly<Record<string, unknown>>, labelPrefix: string): ProductReachResult | null => {
-    if ('env' in obj && obj['env'] !== undefined) {
-      const hit = checkRawInputEnvObject(obj['env'], `${labelPrefix}env`, cmdBaseDirs, gvHomes, homeDir);
-      if (hit) return hit;
+    for (const envKey of ['env', 'environment'] as const) {
+      if (envKey in obj && obj[envKey] !== undefined) {
+        const hit = checkRawInputEnvObject(obj[envKey], `${labelPrefix}${envKey}`, cmdBaseDirs, gvHomes, homeDir);
+        if (hit) return hit;
+      }
     }
     if (Array.isArray(obj['commands'])) {
       for (let i = 0; i < obj['commands'].length; i += 1) {
         const item = obj['commands'][i];
-        if (isPlainRecord(item) && 'env' in item && item['env'] !== undefined) {
-          const hit = checkRawInputEnvObject(item['env'], `${labelPrefix}commands[${i}].env`, cmdBaseDirs, gvHomes, homeDir);
-          if (hit) return hit;
+        if (isPlainRecord(item)) {
+          for (const envKey of ['env', 'environment'] as const) {
+            if (envKey in item && item[envKey] !== undefined) {
+              const hit = checkRawInputEnvObject(item[envKey], `${labelPrefix}commands[${i}].${envKey}`, cmdBaseDirs, gvHomes, homeDir);
+              if (hit) return hit;
+            }
+          }
         }
       }
     }
@@ -861,10 +867,20 @@ export function checkContainerBindMounts(
   }
 
   if (sub === 'volume' && effectiveSub === 'create') {
+    const VOL_CREATE_VALUE_FLAGS = new Set(['--driver', '-d', '--label', '--name']);
+    const VOL_CREATE_BOOL_FLAGS = new Set(['--help', '-h']);
+    let prevVolFlagCouldTakeValue = false;
     for (let vi = subArgsStart; vi < containerTokens.length; vi += 1) {
       const rawTok = containerTokens[vi]!;
       const tok = stripOuterRawQuotes(rawTok);
-      if (tok === '--') break;
+      if (tok === '--') {
+        if (prevVolFlagCouldTakeValue) {
+          prevVolFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      prevVolFlagCouldTakeValue = false;
       if (tokenBuiltFlags?.[vi]) {
         return {
           reachesProduct: true,
@@ -883,6 +899,12 @@ export function checkContainerBindMounts(
       } else if (tok.startsWith('-o') && !tok.startsWith('--') && tok.length > 2) {
         optVal = tok.slice(2);
         optBuilt = tokenBuiltFlags?.[vi];
+      } else if (tok.startsWith('-') && tok !== '-' && !tok.includes('=')) {
+        if (VOL_CREATE_VALUE_FLAGS.has(tok)) {
+          if (vi + 1 < containerTokens.length) vi += 1;
+        } else if (!VOL_CREATE_BOOL_FLAGS.has(tok)) {
+          prevVolFlagCouldTakeValue = true;
+        }
       }
       if (optVal !== undefined) {
         if (optBuilt || /[$`]/.test(optVal)) {
@@ -894,7 +916,7 @@ export function checkContainerBindMounts(
         const eq = optVal.indexOf('=');
         const optKey = (eq >= 0 ? optVal.slice(0, eq) : optVal).trim().toLowerCase();
         const optArg = eq >= 0 ? optVal.slice(eq + 1).trim() : '';
-        if (optKey === 'o' && /(?:^|,)bind(?:,|$)/i.test(optArg)) {
+        if (optKey === 'o' && /(?:^|,)r?bind(?:,|$)/i.test(optArg)) {
           return {
             reachesProduct: true,
             reason: `Container "volume create" creates a host bind-mount volume (${optVal}).`,
@@ -954,11 +976,24 @@ export function checkContainerBindMounts(
       '--cgroup-parent', '--iidfile', '--metadata-file', '--progress', '--provenance', '--sbom',
       '--build-context', '--shm-size', '--memory', '-m', '--cpu-shares', '--cpuset-cpus', '--authfile',
     ]);
+    const BUILD_BOOL_FLAGS = new Set([
+      '--no-cache', '--pull', '--quiet', '-q', '--rm', '--force-rm', '--compress', '--squash',
+      '--load', '--push', '--help', '-h',
+    ]);
     let afterDash = false;
+    let prevBuildFlagCouldTakeValue = false;
     for (let bi = subArgsStart; bi < containerTokens.length; bi += 1) {
       const tok = stripOuterRawQuotes(containerTokens[bi]!);
       const built = tokenBuiltFlags?.[bi];
-      if (!afterDash && tok === '--') { afterDash = true; continue; }
+      if (!afterDash && tok === '--') {
+        if (prevBuildFlagCouldTakeValue) {
+          prevBuildFlagCouldTakeValue = false;
+          continue;
+        }
+        afterDash = true;
+        continue;
+      }
+      prevBuildFlagCouldTakeValue = false;
       if (!afterDash && tok.startsWith('-')) {
         if (tok === '--build-context' && bi + 1 < containerTokens.length) {
           bi += 1;
@@ -1013,6 +1048,8 @@ export function checkContainerBindMounts(
         }
         if (!tok.includes('=') && BUILD_VALUE_FLAGS.has(tok) && bi + 1 < containerTokens.length) {
           bi += 1;
+        } else if (!tok.includes('=') && !BUILD_BOOL_FLAGS.has(tok)) {
+          prevBuildFlagCouldTakeValue = true;
         }
         continue;
       }
@@ -1048,10 +1085,44 @@ export function checkContainerBindMounts(
       }
     }
   }
+  const CONTAINER_RUN_VALUE_LONG_FLAGS = new Set([
+    ...CONTAINER_GLOBAL_VALUE_FLAGS,
+    '--label', '--env', '--name', '--workdir', '--user', '--network', '--net', '--publish',
+    '--hostname', '--entrypoint', '--memory', '--cpus', '--platform', '--restart',
+    '--stop-signal', '--stop-timeout', '--log-driver', '--log-opt', '--add-host', '--dns',
+    '--dns-option', '--dns-search', '--domainname', '--env-file', '--label-file', '--cidfile',
+    '--cgroup-parent', '--security-opt', '--sysctl', '--tmpfs', '--ulimit', '--volumes-from',
+    '--link', '--expose', '--mac-address', '--ip', '--ip6', '--runtime', '--shm-size',
+    '--isolation', '--health-cmd', '--health-interval', '--health-retries', '--health-start-period',
+    '--health-timeout', '--attach', '--cpu-period', '--cpu-quota', '--cpu-shares', '--cpuset-cpus',
+    '--cpuset-mems', '--detach-keys', '--group-add', '--kernel-memory', '--memory-reservation',
+    '--memory-swap', '--memory-swappiness', '--pids-limit', '--userns', '--cap-drop', '--gpus',
+    '--annotation', '--secret', '--tz', '--umask', '--arch', '--os', '--variant', '--tag',
+    '--file', '--target', '--build-arg', '--output', '--cache-from', '--cache-to', '--ssh',
+    '--iidfile', '--metadata-file', '--progress', '--build-context',
+    '--authfile', '--builder', '--driver', '--opt', '--format', '--filter', '--since', '--until',
+    '--tail',
+  ]);
+  const CONTAINER_RUN_BOOL_LONG_FLAGS = new Set([
+    '--rm', '--interactive', '--tty', '--detach', '--init', '--read-only', '--sig-proxy',
+    '--publish-all', '--oom-kill-disable', '--disable-content-trust', '--help', '--no-healthcheck',
+    '--quiet', '--all', '--no-trunc', '--force', '--no-cache', '--debug', '--tls', '--tlsverify',
+    '--version',
+  ]);
+  const CONTAINER_RUN_BOOL_SHORT_CHARS = new Set(['d', 'i', 't', 'P', 'q', 'h', 'D', 'f']);
+
+  let prevContainerFlagCouldTakeValue = false;
   for (let ci = 0; ci < containerTokens.length; ci += 1) {
     const rawTok = containerTokens[ci]!;
     const ct = stripOuterRawQuotes(rawTok);
-    if (ct === '--') break;
+    if (ct === '--') {
+      if (prevContainerFlagCouldTakeValue) {
+        prevContainerFlagCouldTakeValue = false;
+        continue;
+      }
+      break;
+    }
+    prevContainerFlagCouldTakeValue = false;
     if (tokenBuiltFlags?.[ci]) {
       return {
         reachesProduct: true,
@@ -1127,6 +1198,14 @@ export function checkContainerBindMounts(
     } else if (ct.startsWith('--mount=')) {
       mountSpec = stripOuterRawQuotes(ct.slice('--mount='.length));
       specBuilt = tokenBuiltFlags?.[ci];
+    } else if (ct.startsWith('--')) {
+      if (!ct.includes('=')) {
+        if (CONTAINER_RUN_VALUE_LONG_FLAGS.has(ct)) {
+          if (ci + 1 < containerTokens.length) ci += 1;
+        } else if (!CONTAINER_RUN_BOOL_LONG_FLAGS.has(ct)) {
+          prevContainerFlagCouldTakeValue = true;
+        }
+      }
     } else {
       const nextClean = containerTokens[ci + 1]?.replace(/^["']|["']$/g, '');
       const shortV = matchShortValueFlag(ct, nextClean, 'v', CONTAINER_OTHER_SHORT_VALUE_FLAGS);
@@ -1135,15 +1214,24 @@ export function checkContainerBindMounts(
         volumeSpec = rawVol?.startsWith('=') ? rawVol.slice(1).replace(/^["']|["']$/g, '') : rawVol;
         specBuilt = tokenBuiltFlags?.[ci + shortV.step - 1];
         ci += shortV.step - 1;
-      } else if (
-        ct.startsWith('-')
-        && !ct.startsWith('--')
-        && ct.length >= 2
-        && CONTAINER_OTHER_SHORT_VALUE_FLAGS.has(ct[ct.length - 1]!)
-        && ![...ct.slice(1, -1)].some((ch) => CONTAINER_OTHER_SHORT_VALUE_FLAGS.has(ch))
-      ) {
-        // Consume the following token when a short flag ends in a non-volume value flag (e.g. `-e FOO=v/:/host`)
-        if (ci + 1 < containerTokens.length) ci += 1;
+      } else if (ct.startsWith('-') && !ct.startsWith('--') && ct.length >= 2) {
+        let handledShort = false;
+        for (let pos = 1; pos < ct.length; pos += 1) {
+          const ch = ct[pos]!;
+          if (CONTAINER_OTHER_SHORT_VALUE_FLAGS.has(ch)) {
+            if (pos === ct.length - 1 && ci + 1 < containerTokens.length) ci += 1;
+            handledShort = true;
+            break;
+          }
+          if (!CONTAINER_RUN_BOOL_SHORT_CHARS.has(ch)) {
+            prevContainerFlagCouldTakeValue = true;
+            handledShort = true;
+            break;
+          }
+        }
+        if (!handledShort) {
+          // Pure boolean short cluster; `--` following it legitimately ends options.
+        }
       }
     }
     if (volumeSpec) {
@@ -1171,6 +1259,26 @@ export function checkContainerBindMounts(
           const v = part.slice(eq + 1);
           if (checkContainerHostSource(v, specBuilt)) {
             return { reachesProduct: true, reason: `Container bind mount "${mountSpec}" exposes GoodVibes state directory.` };
+          }
+        } else if (k === 'volume-opt' || k === 'opt') {
+          const optVal = part.slice(eq + 1).trim();
+          if (specBuilt !== false && /[$`]/.test(optVal)) {
+            return { reachesProduct: true, reason: `Container mount "${mountSpec}" uses dynamic volume option "${optVal}".` };
+          }
+          const optEq = optVal.indexOf('=');
+          const optKey = (optEq >= 0 ? optVal.slice(0, optEq) : optVal).trim().toLowerCase();
+          const optArg = optEq >= 0 ? optVal.slice(optEq + 1).trim() : '';
+          if (optKey === 'o' && /(?:^|,)r?bind(?:,|$)/i.test(optArg)) {
+            return {
+              reachesProduct: true,
+              reason: `Container mount "${mountSpec}" creates a host bind-mount volume (${optVal}).`,
+            };
+          }
+          if (optKey === 'device' && (!optArg || checkContainerHostSource(optArg, specBuilt))) {
+            return {
+              reachesProduct: true,
+              reason: `Container mount "${mountSpec}" exposes host path "${optArg}" via volume option.`,
+            };
           }
         }
       }
@@ -1546,18 +1654,58 @@ export function extractRsyncRemoteHost(operand: string): string | null {
   return extractScpRemoteHost(clean);
 }
 
+const RSYNC_VALUE_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--exclude', '--include', '--filter', '--exclude-from', '--include-from', '--files-from',
+  '--compare-dest', '--copy-dest', '--link-dest', '--temp-dir', '--backup-dir', '--suffix',
+  '--bwlimit', '--timeout', '--contimeout', '--address', '--port', '--sockopts', '--outbuf',
+  '--iconv', '--chmod', '--chown', '--usermap', '--groupmap', '--out-format', '--log-file',
+  '--log-file-format', '--password-file', '--early-input', '--write-batch', '--only-write-batch',
+  '--read-batch', '--protocol', '--checksum-choice', '--compress-choice', '--compress-level',
+  '--skip-compress', '--max-size', '--min-size', '--max-delete', '--max-alloc', '--partial-dir',
+  '--info', '--debug', '--config', '--dparam', '--modify-window', '--block-size',
+  '--remote-option', '--copy-as', '--stop-after', '--stop-at', '--stderr',
+]);
+const RSYNC_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--archive', '--verbose', '--quiet', '--checksum', '--recursive', '--relative', '--no-relative',
+  '--no-implied-dirs', '--backup', '--update', '--inplace', '--append', '--append-verify',
+  '--dirs', '--links', '--copy-links', '--copy-unsafe-links', '--safe-links', '--munge-links',
+  '--copy-dirlinks', '--keep-dirlinks', '--hard-links', '--perms', '--executability', '--acls',
+  '--xattrs', '--owner', '--group', '--devices', '--specials', '--times', '--atimes', '--crtimes',
+  '--omit-dir-times', '--omit-link-times', '--super', '--fake-super', '--sparse', '--preallocate',
+  '--dry-run', '--whole-file', '--no-whole-file', '--one-file-system', '--existing',
+  '--ignore-existing', '--remove-source-files', '--del', '--delete', '--delete-before',
+  '--delete-during', '--delete-delay', '--delete-after', '--delete-excluded', '--ignore-missing-args',
+  '--delete-missing-args', '--ignore-errors', '--force', '--partial', '--delay-updates',
+  '--prune-empty-dirs', '--numeric-ids', '--ignore-times', '--size-only', '--compress',
+  '--cvs-exclude', '--from0', '--protect-args', '--secluded-args', '--no-secluded-args',
+  '--blocking-io', '--no-blocking-io', '--stats', '--8-bit-output', '--human-readable',
+  '--progress', '--itemize-changes', '--list-only', '--ipv4', '--ipv6', '--version', '--help',
+  '--fsync', '--open-noatime', '--fuzzy', '--mkpath', '--old-args',
+]);
+const RSYNC_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
+  'a', 'v', 'q', 'c', 'r', 'R', 'b', 'u', 'd', 'l', 'L', 'k', 'K', 'H', 'p', 'E', 'A', 'X',
+  'o', 'g', 't', 'O', 'J', 'D', 'S', 'n', 'W', 'x', 'z', 'C', 'F', 'i', 's', '0', '4', '6',
+  '8', 'h', 'P', 'I', 'm', 'U', 'y', 'V',
+]);
+
 export function checkRsyncArgs(
   args: readonly string[],
   localHostNames: readonly string[],
   argBuiltFlags?: readonly boolean[],
 ): ProductReachResult | null {
   let afterDoubleDash = false;
+  let prevFlagCouldTakeValue = false;
   for (let i = 0; i < args.length; i += 1) {
     const word = args[i]!;
     if (!afterDoubleDash && word === '--') {
+      if (prevFlagCouldTakeValue) {
+        prevFlagCouldTakeValue = false;
+        continue;
+      }
       afterDoubleDash = true;
       continue;
     }
+    prevFlagCouldTakeValue = false;
     if (!afterDoubleDash && argBuiltFlags?.[i]) {
       return { reachesProduct: true, reason: `Command "rsync" uses dynamic option or operand "${word}".` };
     }
@@ -1571,22 +1719,35 @@ export function checkRsyncArgs(
       ) {
         return { reachesProduct: true, reason: `Command "rsync" uses arbitrary remote shell/program option (${word}).` };
       }
-      if (!word.startsWith('--') && word.length > 2) {
+      if (word.startsWith('--')) {
+        if (!word.includes('=')) {
+          if (RSYNC_VALUE_LONG_FLAGS.has(word)) {
+            if (i + 1 < args.length) i += 1;
+          } else if (!RSYNC_BOOL_LONG_FLAGS.has(word)) {
+            prevFlagCouldTakeValue = true;
+          }
+        }
+        continue;
+      }
+      if (word.length > 2) {
         const eMatch = matchShortValueFlag(word, args[i + 1], 'e', RSYNC_OTHER_SHORT_VALUE_FLAGS);
         if (eMatch) {
           return { reachesProduct: true, reason: `Command "rsync" uses -e remote shell option (${word}).` };
         }
       }
-      if (!word.startsWith('--') && word.length >= 2) {
+      if (word.length >= 2) {
         for (let pos = 1; pos < word.length; pos += 1) {
           const ch = word[pos]!;
-          if (RSYNC_OTHER_SHORT_VALUE_FLAGS.has(ch)) {
+          if (RSYNC_OTHER_SHORT_VALUE_FLAGS.has(ch) || ch === '@') {
             if (pos === word.length - 1 && i + 1 < args.length) {
               i += 1;
             }
             break;
           }
-          if (!/[A-Za-z]/.test(ch)) break;
+          if (!RSYNC_BOOL_SHORT_CHARS.has(ch)) {
+            prevFlagCouldTakeValue = true;
+            break;
+          }
         }
       }
       continue;
@@ -1634,16 +1795,31 @@ export const TAR_SAFE_OPTIONAL_LONG_FLAGS: ReadonlySet<string> = new Set([
   '--checkpoint', '--backup', '--totals', '--sparse-version',
 ]);
 
+const TAR_SAFE_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
+  'A', 'c', 'd', 'r', 't', 'u', 'x',
+  'a', 'j', 'J', 'z', 'Z',
+  'v', 'p', 'k', 'U', 'm', 'O', 'S', 'h', 'l', 'M', 'P', 'R', 'w', 'W', 'i', 'B', 'G', 'o',
+  'q', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+]);
+
 export function checkTarArgs(
   args: readonly string[],
   localHostNames: readonly string[],
   argBuiltFlags?: readonly boolean[],
 ): ProductReachResult | null {
   let forceLocal = false;
+  let prevFlagCouldTakeValue = false;
   const archiveOperands: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const word = args[i]!;
-    if (word === '--') break;
+    if (word === '--') {
+      if (prevFlagCouldTakeValue) {
+        prevFlagCouldTakeValue = false;
+        continue;
+      }
+      break;
+    }
+    prevFlagCouldTakeValue = false;
     if (argBuiltFlags?.[i]) {
       return {
         reachesProduct: true,
@@ -1749,11 +1925,30 @@ export function checkTarArgs(
       if (fScriptMatch) {
         return { reachesProduct: true, reason: `Command "tar" executes arbitrary script via ${word}.` };
       }
-      // Consume value for `-f <archive>` so archive filename is not misread as a flag and can be checked for remote hosts
-      const fMatch = matchShortValueFlag(word, args[i + 1], 'f', TAR_OTHER_SHORT_VALUE_FLAGS_FOR_F);
-      if (fMatch) {
-        if (fMatch.value !== undefined) archiveOperands.push(fMatch.value);
-        if (fMatch.step === 2) i += 1;
+      // Walk short cluster character-by-character so ALL value-taking short options (`-f`, `-V`, `-C`,
+      // `-b`, `-T`, `-X`, `-L`, `-K`, `-N`, `-H`, `-g`) consume their separate value token (preventing
+      // `-V -- --checkpoint-action=exec=...` and `-V --force-local ...` desyncs).
+      for (let pos = 1; pos < word.length; pos += 1) {
+        const ch = word[pos]!;
+        if (ch === 'f') {
+          const attached = word.slice(pos + 1);
+          if (attached.length > 0) {
+            archiveOperands.push(attached);
+          } else if (i + 1 < args.length) {
+            archiveOperands.push(args[++i]!);
+          }
+          break;
+        }
+        if (TAR_OTHER_SHORT_VALUE_FLAGS_FOR_F.has(ch)) {
+          if (pos === word.length - 1 && i + 1 < args.length) {
+            i += 1;
+          }
+          break;
+        }
+        if (!TAR_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+          prevFlagCouldTakeValue = true;
+          break;
+        }
       }
     }
   }
@@ -1830,10 +2025,23 @@ export function checkGitExecArgs(
     }
     return null;
   };
+  const GIT_GLOBAL_BOOL_FLAGS = new Set([
+    '-p', '--paginate', '-P', '--no-pager', '--bare', '--no-replace-objects',
+    '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs',
+    '--no-optional-locks', '-v', '--version', '-h', '--help', '--html-path', '--man-path', '--info-path',
+  ]);
   let at = 0;
+  let prevGlobalFlagCouldTakeValue = false;
   for (; at < args.length; at += 1) {
     const word = args[at]!;
-    if (word === '--') return null;
+    if (word === '--') {
+      if (prevGlobalFlagCouldTakeValue) {
+        prevGlobalFlagCouldTakeValue = false;
+        continue;
+      }
+      return null;
+    }
+    prevGlobalFlagCouldTakeValue = false;
     if (argBuiltFlags?.[at]) {
       return { reachesProduct: true, reason: `Command "git" uses dynamic option or subcommand "${word}".` };
     }
@@ -1895,7 +2103,12 @@ export function checkGitExecArgs(
       at += 1;
       continue;
     }
-    if (word.startsWith('-')) continue;
+    if (word.startsWith('-')) {
+      if (!word.includes('=') && !GIT_GLOBAL_BOOL_FLAGS.has(word)) {
+        prevGlobalFlagCouldTakeValue = true;
+      }
+      continue;
+    }
     break;
   }
 
@@ -1927,11 +2140,18 @@ export function checkGitExecArgs(
       ['--unset-all', 8],
       ['--remove-section', 5],
     ];
+    const GIT_CONFIG_SAFE_BOOL_FLAGS = new Set([
+      '--global', '--system', '--local', '--worktree', '--list', '--get', '--get-all', '--get-regexp',
+      '--unset', '--unset-all', '--remove-section', '--null', '--includes', '--no-includes',
+      '--show-origin', '--show-scope', '--name-only', '--fixed-value', '--bool', '--int',
+      '--bool-or-int', '--path', '--expiry-date', '--help', '-l', '-z', '-h',
+    ]);
     const shortValueFlags = new Set(['f']);
     const plain: string[] = [];
     let reads = false;
     let renameSection = false;
     let afterDoubleDash = false;
+    let prevCfgFlagCouldTakeValue = false;
     for (let index = 0; index < subArgs.length; index += 1) {
       const word = subArgs[index]!;
       if (afterDoubleDash) {
@@ -1939,9 +2159,14 @@ export function checkGitExecArgs(
         continue;
       }
       if (word === '--') {
+        if (prevCfgFlagCouldTakeValue) {
+          prevCfgFlagCouldTakeValue = false;
+          continue;
+        }
         afterDoubleDash = true;
         continue;
       }
+      prevCfgFlagCouldTakeValue = false;
       if (subBuiltFlags?.[index]) {
         return { reachesProduct: true, reason: `Command "git config" uses dynamic option or key "${word}".` };
       }
@@ -1974,7 +2199,12 @@ export function checkGitExecArgs(
         index += shortF.step - 1;
         continue;
       }
-      if (word.startsWith('-') && word !== '-') continue;
+      if (word.startsWith('-') && word !== '-') {
+        if (!word.includes('=') && !GIT_CONFIG_SAFE_BOOL_FLAGS.has(word)) {
+          prevCfgFlagCouldTakeValue = true;
+        }
+        continue;
+      }
       plain.push(word);
     }
     if (plain[0] === 'edit') {
@@ -2087,9 +2317,72 @@ export function checkGitExecArgs(
     }
   }
 
+  const GIT_SUB_SAFE_BOOL_LONG_FLAGS = new Set([
+    '--all', '--quiet', '--verbose', '--progress', '--no-progress', '--force', '--dry-run',
+    '--prune', '--prune-tags', '--tags', '--no-tags', '--atomic', '--mirror', '--delete',
+    '--bare', '--shared', '--local', '--no-hardlinks', '--no-checkout', '--single-branch',
+    '--no-single-branch', '--shallow-submodules', '--no-shallow-submodules',
+    '--dissociate', '--sparse', '--interactive', '--merge', '--continue', '--abort', '--skip',
+    '--quit', '--autostash', '--no-autostash', '--keep-empty', '--autosquash', '--no-autosquash',
+    '--rebase-merges', '--committer-date-is-author-date', '--ignore-date', '--signoff', '--no-stat',
+    '--stat', '--ignore-whitespace', '--root', '--fork-point', '--no-fork-point', '--apply',
+    '--heads', '--refs', '--symref', '--exit-code', '--get-url', '--cached', '--untracked',
+    '--no-index', '--exclude-standard', '--text', '--textconv', '--no-textconv', '--ignore-case',
+    '--invert-match', '--word-regexp', '--line-number', '--column', '--full-name', '--files-with-matches',
+    '--files-without-match', '--count', '--extended-regexp', '--basic-regexp', '--perl-regexp',
+    '--fixed-strings', '--null', '--no-color', '--break', '--heading', '--show-function',
+    '--function-context', '--dir-diff', '--no-prompt', '--prompt', '--gui', '--no-gui', '--trust-exit-code',
+    '--no-trust-exit-code', '--verify', '--no-verify', '--set-upstream', '--follow-tags',
+    '--no-signed', '--thin', '--no-thin', '--ipv4', '--ipv6', '--porcelain', '--help',
+    '--unshallow', '--refetch',
+  ]);
+  const GIT_SUB_VALUE_LONG_FLAGS = new Set([
+    '--refmap', '--depth', '--shallow-since', '--shallow-exclude', '--negotiation-tip',
+    '--server-option', '--jobs', '--origin', '--branch', '--reference', '--reference-if-able',
+    '--separate-git-dir', '--filter', '--strategy', '--strategy-option', '--onto',
+    '--repo', '--push-option', '--format', '--prefix', '--output',
+    '--remote', '--tool', '--sort', '--max-count', '--max-depth', '--threads', '--after-context',
+    '--before-context', '--context', '--to', '--cc', '--bcc', '--from', '--reply-to', '--subject',
+    '--in-reply-to', '--smtp-user', '--smtp-pass', '--smtp-encryption', '--smtp-server-port',
+    '--smtp-domain', '--port', '--module-path', '--bundle-uri',
+    '--recurse-submodules-default', '--submodule-prefix', '--deepen',
+  ]);
+  const GIT_SUB_SAFE_BOOL_SHORT_CHARS: Readonly<Record<string, ReadonlySet<string>>> = {
+    fetch: new Set(['a', 'f', 'k', 'm', 'n', 'p', 'P', 'q', 't', 'u', 'v', '4', '6']),
+    clone: new Set(['l', 's', 'n', 'q', 'v', '4', '6']),
+    rebase: new Set(['m', 'i', 'f', 'q', 'v', 'n', 'k', 'r']),
+    push: new Set(['f', 'q', 'v', 'u', 'd', 'n', '4', '6']),
+    grep: new Set(['a', 'I', 'i', 'w', 'v', 'h', 'H', 'n', 'l', 'L', 'c', 'E', 'G', 'P', 'F', 'z', 'p', 'W', 'q']),
+    difftool: new Set(['d', 'y', 'g']),
+    'ls-remote': new Set(['h', 't', 'q', '4', '6']),
+    archive: new Set(['l', 'v', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']),
+    instaweb: new Set(['l']),
+  };
+  const GIT_SUB_VALUE_SHORT_CHARS: Readonly<Record<string, ReadonlySet<string>>> = {
+    fetch: new Set(['o', 'j']),
+    clone: new Set(['o', 'b', 'j']),
+    rebase: new Set(['C', 's', 'X']),
+    push: new Set(['o']),
+    grep: grepOtherForO,
+    difftool: difftoolOtherForX,
+    archive: new Set(['o']),
+    instaweb: new Set(['p', 'm']),
+    'web--browse': new Set(['t', 'c']),
+  };
+  const subBoolShorts = GIT_SUB_SAFE_BOOL_SHORT_CHARS[sub];
+  const subValShorts = GIT_SUB_VALUE_SHORT_CHARS[sub];
+
+  let prevSubFlagCouldTakeValue = false;
   for (let index = 0; index < subArgs.length; index += 1) {
     const word = subArgs[index]!;
-    if (word === '--') break;
+    if (word === '--') {
+      if (prevSubFlagCouldTakeValue) {
+        prevSubFlagCouldTakeValue = false;
+        continue;
+      }
+      break;
+    }
+    prevSubFlagCouldTakeValue = false;
     if (subBuiltFlags?.[index]) {
       return { reachesProduct: true, reason: `Command "git ${sub}" uses dynamic option or argument "${word}".` };
     }
@@ -2105,16 +2398,6 @@ export function checkGitExecArgs(
       }
       if (matchShortValueFlag(word, subArgs[index + 1], 'O', grepOtherForO) !== undefined) {
         return { reachesProduct: true, reason: `Command executes arbitrary pager via git grep ${word}.` };
-      }
-      if (!word.startsWith('--') && word.startsWith('-') && word.length >= 2) {
-        for (let pos = 1; pos < word.length; pos += 1) {
-          const ch = word[pos]!;
-          if (grepOtherForO.has(ch)) {
-            if (pos === word.length - 1 && index + 1 < subArgs.length) index += 1;
-            break;
-          }
-          if (!/[A-Za-z]/.test(ch)) break;
-        }
       }
     }
     if (sub === 'send-email') {
@@ -2213,6 +2496,29 @@ export function checkGitExecArgs(
         }
         index += shortC.step - 1;
         continue;
+      }
+    }
+    // Consume known value-taking subcommand options and refuse to break on `--` immediately
+    // following any non-`=` option outside the strict boolean-flag allowlist.
+    if (word.startsWith('--')) {
+      if (!word.includes('=')) {
+        if (GIT_SUB_VALUE_LONG_FLAGS.has(word)) {
+          if (index + 1 < subArgs.length) index += 1;
+        } else if (!GIT_SUB_SAFE_BOOL_LONG_FLAGS.has(word)) {
+          prevSubFlagCouldTakeValue = true;
+        }
+      }
+    } else if (word.startsWith('-') && word.length >= 2) {
+      for (let pos = 1; pos < word.length; pos += 1) {
+        const ch = word[pos]!;
+        if (subValShorts?.has(ch)) {
+          if (pos === word.length - 1 && index + 1 < subArgs.length) index += 1;
+          break;
+        }
+        if (!subBoolShorts?.has(ch)) {
+          prevSubFlagCouldTakeValue = true;
+          break;
+        }
       }
     }
   }

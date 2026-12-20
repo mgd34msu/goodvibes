@@ -6,11 +6,13 @@ import { runContained } from '@goodvibes/sandbox';
 import {
   createHiddenCheckpoint,
   createWorktree,
+  diffWorktree,
   getGitDiff,
   getGitStatus,
   isMarkedProductWorktree,
   listGitBranches,
   listWorktrees,
+  removeManagedWorktree,
   removeWorktree,
   restoreHiddenCheckpoint,
   revertFileChanges,
@@ -491,6 +493,148 @@ describe('vcs-git', () => {
       expect(existsSync(join(repo, 'deps', 'mysub', '.git'))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('OS-contained git (requireOsContainment + useBubblewrap) works across subdirectories, external linked worktrees, v4 worktrees, diffWorktree, hunks, and hidden checkpoints', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-git-bwrap-'));
+    const repo = join(root, 'repo');
+    const subDir = join(repo, 'packages', 'sub');
+    const externalWorktreesRoot = join(root, 'data', 'worktrees');
+    const externalWt = join(externalWorktreesRoot, 'wt-ext');
+    const v4Wt = join(homedir(), '.goodvibes', 'v4', 'worktrees', `bwrap-test-${Date.now()}`);
+    const containment = { requireOsContainment: true, useBubblewrap: true } as const;
+    try {
+      mkdirSync(subDir, { recursive: true });
+      await runContained(['git', 'init', '-b', 'main'], { cwd: repo, workspaceRoot: repo });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: repo, workspaceRoot: repo });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: repo, workspaceRoot: repo });
+      writeFileSync(join(repo, 'root.txt'), 'root-v1\n', 'utf8');
+      writeFileSync(join(subDir, 'nested.txt'), 'line1\nline2\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: repo, workspaceRoot: repo });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: repo, workspaceRoot: repo });
+
+      // 1. Subdirectory under OS containment: status, diff, hunk stage, hidden checkpoint + restore
+      writeFileSync(join(subDir, 'nested.txt'), 'line1\nline2-edited\n', 'utf8');
+      const subStatus = await getGitStatus(subDir, containment);
+      expect(subStatus.branch).toBe('main');
+      expect(subStatus.dirty).toBe(true);
+      expect(subStatus.files.some((f) => f.path === 'packages/sub/nested.txt')).toBe(true);
+
+      const subDiff = await getGitDiff(subDir, 'nested.txt', 'unstaged', containment);
+      expect(subDiff).toContain('+line2-edited');
+
+      const subCp = await createHiddenCheckpoint({
+        cwd: subDir,
+        sessionId: 'sess-bwrap-sub',
+        turnNumber: 1,
+        ...containment,
+      });
+      expect(subCp.commitSha).toMatch(/^[0-9a-f]{40}$/);
+
+      writeFileSync(join(subDir, 'nested.txt'), 'line1\nline2-later\n', 'utf8');
+      writeFileSync(join(subDir, 'extra-sub.txt'), 'temp\n', 'utf8');
+      const subRestored = await restoreHiddenCheckpoint({
+        cwd: subDir,
+        checkpoint: subCp,
+        skipSafetyCheckpoint: true,
+        ...containment,
+      });
+      expect(subRestored.restoredCommitSha).toBe(subCp.commitSha);
+      expect(readFileSync(join(subDir, 'nested.txt'), 'utf8')).toBe('line1\nline2-edited\n');
+      expect(existsSync(join(subDir, 'extra-sub.txt'))).toBe(false);
+
+      // Revert subDir change before worktree tests
+      await revertFileChanges(subDir, 'nested.txt', containment);
+      expect(readFileSync(join(subDir, 'nested.txt'), 'utf8')).toBe('line1\nline2\n');
+
+      // 2. External linked worktree outside repoRoot under OS containment
+      const wt = await createWorktree({
+        repoRoot: repo,
+        branchName: 'gv/subagent-bwrap-ext',
+        worktreePath: externalWt,
+        ...containment,
+      });
+      expect(wt.branch).toBe('gv/subagent-bwrap-ext');
+      expect(wt.headSha).toMatch(/^[0-9a-f]{40}$/);
+      expect(wt.markedByProduct).toBe(true);
+
+      writeFileSync(join(externalWt, 'root.txt'), 'root-v2-in-wt\n', 'utf8');
+      writeFileSync(join(externalWt, 'packages', 'sub', 'wt-new.txt'), 'hello-wt\n', 'utf8');
+
+      const wtStatus = await getGitStatus(externalWt, containment);
+      expect(wtStatus.branch).toBe('gv/subagent-bwrap-ext');
+      expect(wtStatus.dirty).toBe(true);
+
+      const wtSubStatus = await getGitStatus(join(externalWt, 'packages', 'sub'), containment);
+      expect(wtSubStatus.branch).toBe('gv/subagent-bwrap-ext');
+
+      const diffRes = await diffWorktree(repo, externalWt, containment);
+      expect(diffRes.changedFiles).toContain('root.txt');
+      expect(diffRes.changedFiles).toContain('packages/sub/wt-new.txt');
+      expect(diffRes.unifiedDiff).toContain('+root-v2-in-wt');
+
+      const wtCp = await createHiddenCheckpoint({
+        cwd: externalWt,
+        sessionId: 'sess-bwrap-wt',
+        turnNumber: 1,
+        ...containment,
+      });
+      expect(wtCp.commitSha).toMatch(/^[0-9a-f]{40}$/);
+      writeFileSync(join(externalWt, 'root.txt'), 'root-v3-discard\n', 'utf8');
+      await restoreHiddenCheckpoint({
+        cwd: externalWt,
+        checkpoint: wtCp,
+        skipSafetyCheckpoint: true,
+        ...containment,
+      });
+      expect(readFileSync(join(externalWt, 'root.txt'), 'utf8')).toBe('root-v2-in-wt\n');
+
+      const removedExt = await removeManagedWorktree(repo, externalWt, {
+        force: true,
+        deleteBranch: true,
+        ...containment,
+      });
+      expect(removedExt.deletedBranch).toBe('gv/subagent-bwrap-ext');
+      expect(existsSync(externalWt)).toBe(false);
+
+      // 3. Managed worktree under `~/.goodvibes/v4/worktrees/<slug>` (daemon production path) under OS containment
+      const wtV4 = await createWorktree({
+        repoRoot: repo,
+        branchName: 'gv/contract-bwrap-v4',
+        worktreePath: v4Wt,
+        ...containment,
+      });
+      expect(wtV4.branch).toBe('gv/contract-bwrap-v4');
+      expect(wtV4.headSha).toMatch(/^[0-9a-f]{40}$/);
+      writeFileSync(join(v4Wt, 'root.txt'), 'root-v4-wt\n', 'utf8');
+
+      const v4Diff = await diffWorktree(repo, v4Wt, containment);
+      expect(v4Diff.unifiedDiff).toContain('+root-v4-wt');
+
+      const v4SubStatus = await getGitStatus(join(v4Wt, 'packages', 'sub'), containment);
+      expect(v4SubStatus.branch).toBe('gv/contract-bwrap-v4');
+
+      const v4Cp = await createHiddenCheckpoint({
+        cwd: v4Wt,
+        sessionId: 'sess-bwrap-v4',
+        turnNumber: 1,
+        ...containment,
+      });
+      expect(v4Cp.commitSha).toMatch(/^[0-9a-f]{40}$/);
+
+      // Dirty worktree refusal without force, then clean force removal + branch cleanup
+      await expect(removeManagedWorktree(repo, v4Wt, { force: false, ...containment })).rejects.toThrow(/modified or untracked|dirty/i);
+      const removedV4 = await removeManagedWorktree(repo, v4Wt, {
+        force: true,
+        deleteBranch: true,
+        ...containment,
+      });
+      expect(removedV4.deletedBranch).toBe('gv/contract-bwrap-v4');
+      expect(existsSync(v4Wt)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(v4Wt, { recursive: true, force: true });
     }
   });
 });

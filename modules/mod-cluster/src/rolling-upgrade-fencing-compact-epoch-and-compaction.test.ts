@@ -610,7 +610,7 @@ describe('cluster rolling upgrades, split-brain fencing, compact key-epoch admis
           const off = nodeB2.onEnvelope((env) => {
             if (env.kind === 'election.fencing.sync') {
               off();
-              resolve(check());
+              queueMicrotask(() => resolve(check()));
             }
           });
         });

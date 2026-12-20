@@ -430,16 +430,17 @@ describe('mod-remote-access', () => {
     c1.left.sendText(JSON.stringify({ type: 'connect', version: 1, rid: d1.rendezvousId }));
     expect(c1Texts.some((t) => t.includes('"connected"'))).toBe(true);
 
-    // Oversize binary frame rejected by maxMessageBytes=128
-    c1.left.sendBinary(new Uint8Array(256));
-    expect(c1Texts.some((t) => t.includes('"message-too-large"'))).toBe(true);
-
     const c2 = createMemoryRelaySocketPair('198.51.100.5');
     const c2Texts: string[] = [];
     c2.left.onText((t) => c2Texts.push(t));
     srv.attach(c2.right);
     c2.left.sendText(JSON.stringify({ type: 'connect', version: 1, rid: d1.rendezvousId }));
     expect(c2Texts.some((t) => t.includes('"pipe-limit"'))).toBe(true);
+
+    // Oversize binary frame rejected by maxMessageBytes=128 and evicts the offending pipe
+    c1.left.sendBinary(new Uint8Array(256));
+    expect(c1Texts.some((t) => t.includes('"message-too-large"'))).toBe(true);
+    expect(srv.stats().activePipes).toBe(0);
 
     // P2-5: Authenticated pings are NEVER rate-limited; ONLY register/connect handshakes trip the rate limit!
     const rl = createMemoryRelaySocketPair('198.51.100.99');
@@ -568,14 +569,14 @@ describe('mod-remote-access', () => {
 
       // Registration over relay MUST be refused
       expect(() => svc.stepUp.mintRegistrationChallenge({
-        principalId: 'owner-1',
+        principalId: 'owner',
         rpId: 'goodvibes.example.test',
         label: 'MacBook TouchID',
         viaRelay: true,
       })).toThrow(/forbidden|direct local connection/i);
 
       const regChallenge = svc.stepUp.mintRegistrationChallenge({
-        principalId: 'owner-1',
+        principalId: 'owner',
         rpId: 'goodvibes.example.test',
         label: 'MacBook TouchID',
       });
@@ -627,7 +628,7 @@ describe('mod-remote-access', () => {
         });
       };
 
-      const binding = { method: 'POST', path: '/api/rpc', principalId: 'owner-1' };
+      const binding = { method: 'POST', path: '/api/rpc', principalId: 'owner' };
       const ch1 = svc.stepUp.mintChallenge(binding);
       const assertion1 = signEcAssertion({ challenge: ch1.challenge, signCount: 2 });
 
@@ -3336,15 +3337,8 @@ describe('mod-remote-access', () => {
         }) as { credentialId: string };
         expect(completedA.credentialId).toBe(attA.credentialIdBase64Url);
 
-        // [P2-4] Last-passkey removal refused while isStepUpRequired() === true
-        currentCaller = { kind: 'owner' };
-        stepUpRequired = true;
-        await expect(rpcs.get('stepup.credentials.remove')!.handler({
-          credentialId: completedA.credentialId,
-        })).rejects.toThrow(/last active passkey/i);
-        expect(svc!.stepUp.listCredentials(false).length).toBe(1);
-
-        // Adding a 2nd passkey allows removing the 1st, then blocks removing the remaining 2nd!
+        // [P2-4] Last active owner passkey removal refused while isStepUpRequired() === true
+        // (paired device passkeys can still be revoked without locking out the owner)
         const completedOwner = svc!.stepUp.completeRegistration({
           challenge: ownerCh.challenge,
           expectedOrigin: 'https://daemon.example.test',
@@ -3353,12 +3347,38 @@ describe('mod-remote-access', () => {
             attestationObjectBase64Url: attOwner.attestationObjectBase64Url,
           },
         });
-        expect(svc!.stepUp.removeCredential(completedA.credentialId)).toBe(true);
-        expect(() => svc!.stepUp.removeCredential(completedOwner.credentialId)).toThrow(/last active passkey/i);
+        currentCaller = { kind: 'owner' };
+        stepUpRequired = true;
+        await expect(rpcs.get('stepup.credentials.remove')!.handler({
+          credentialId: completedOwner.credentialId,
+        })).rejects.toThrow(/last active passkey/i);
+        expect(svc!.stepUp.listCredentials(false).length).toBe(2);
 
-        // Disabling step-up allows removing the last passkey cleanly
-        stepUpRequired = false;
+        // Revoking a paired device passkey succeeds even while step-up is enabled
+        expect(svc!.stepUp.removeCredential(completedA.credentialId)).toBe(true);
+        expect(svc!.stepUp.listCredentials(false).length).toBe(1);
+
+        // Adding a 2nd owner passkey allows removing the 1st, then blocks removing the remaining 2nd!
+        const ownerCh2 = svc!.stepUp.mintRegistrationChallenge({
+          principalId: 'owner',
+          rpId: 'daemon.example.test',
+          label: 'Owner Backup Key',
+        });
+        const attOwner2 = makeAttestation(ownerCh2.challenge, 'daemon.example.test', 'https://daemon.example.test', 'cred-owner-2', 0x45);
+        const completedOwner2 = svc!.stepUp.completeRegistration({
+          challenge: ownerCh2.challenge,
+          expectedOrigin: 'https://daemon.example.test',
+          registration: {
+            clientDataJSONBase64Url: attOwner2.clientDataJSONBase64Url,
+            attestationObjectBase64Url: attOwner2.attestationObjectBase64Url,
+          },
+        });
         expect(svc!.stepUp.removeCredential(completedOwner.credentialId)).toBe(true);
+        expect(() => svc!.stepUp.removeCredential(completedOwner2.credentialId)).toThrow(/last active passkey/i);
+
+        // Disabling step-up allows removing the last owner passkey cleanly
+        stepUpRequired = false;
+        expect(svc!.stepUp.removeCredential(completedOwner2.credentialId)).toBe(true);
         expect(svc!.stepUp.listCredentials(false).length).toBe(0);
       } finally {
         await mod.dispose?.();

@@ -353,10 +353,12 @@ describe('regressions', () => {
 
     const observedAuthHeaders: Array<string | null> = [];
     const observedCustomHeaders: Array<string | null> = [];
+    let mcpHttpOnline = true;
     const mcpServer = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
       async fetch(req) {
+        if (!mcpHttpOnline) return new Response('offline for startup test', { status: 503 });
         if (req.method === 'DELETE') return new Response(null, { status: 200 });
         observedAuthHeaders.push(req.headers.get('authorization'));
         observedCustomHeaders.push(req.headers.get('x-r11-custom'));
@@ -403,13 +405,16 @@ describe('regressions', () => {
     tempDead.stop(true);
 
     // Tiny stdio MCP stub that records process.env.R11_STDIO_ENV on initialize (constant tool schema for digest pinning)
+    // and exits non-zero when offlineFlagPath exists so startup reconnect sees the same command as offline.
     const stdioEnvLogPath = join(dir, 'stdio-env-log.txt');
+    const stdioOfflineFlagPath = join(dir, 'stdio-offline.flag');
     const stdioStubPath = join(dir, 'stdio-mcp-stub.mjs');
     writeFileSync(
       stdioStubPath,
       [
-        `import { appendFileSync } from 'node:fs';`,
+        `import { appendFileSync, existsSync } from 'node:fs';`,
         `import { createInterface } from 'node:readline';`,
+        `if (existsSync(${JSON.stringify(stdioOfflineFlagPath)})) process.exit(1);`,
         `const rl = createInterface({ input: process.stdin });`,
         `rl.on('line', (line) => {`,
         `  if (!line.trim()) return;`,
@@ -445,18 +450,14 @@ describe('regressions', () => {
           useBubblewrap: false,
         });
         expect(addStdio.ok).toBe(true);
-
-        // Point both persisted rows to dead targets so daemon2 starts with them persisted-but-offline
-        d1.sink.db.query('UPDATE mcp_servers SET url = ? WHERE id = ?').run(deadMcpUrl, 'offline-http');
-        d1.sink.db.query('UPDATE mcp_servers SET command_json = ? WHERE id = ?').run(
-          JSON.stringify(['/nonexistent-r11-mcp-bin']),
-          'offline-stdio',
-        );
       } finally {
         await d1.stop();
       }
 
-      // Phase 2: Boot daemon2 — both servers fail startup reconnect (persisted-but-offline)
+      // Phase 2: Take the SAME endpoints temporarily offline so daemon2 starts with them persisted-but-offline
+      // (preserving exact persisted URL/command so `targetChangedOnReplace` stays false on reconnect)
+      mcpHttpOnline = false;
+      writeFileSync(stdioOfflineFlagPath, 'offline', 'utf8');
       observedAuthHeaders.length = 0;
       observedCustomHeaders.length = 0;
       const d2 = await startDaemon({ host: '127.0.0.1', port: 0, dataDir, dbPath });
@@ -464,6 +465,10 @@ describe('regressions', () => {
         const listedBefore = await callRpc<{ servers: Array<{ id: string }> }>(d2.url, d2.token, 'mcp.servers.list');
         expect(listedBefore.result?.servers.map((s) => s.id)).not.toContain('offline-http');
         expect(listedBefore.result?.servers.map((s) => s.id)).not.toContain('offline-stdio');
+
+        // Bring both endpoints back online before calling replace:true
+        mcpHttpOnline = true;
+        rmSync(stdioOfflineFlagPath, { force: true });
 
         // 4a: replace:true WITHOUT headers MUST preserve saved headers for offline persisted HTTP server
         const repKeepHttp = await callRpc(d2.url, d2.token, 'mcp.servers.add', {
@@ -487,23 +492,20 @@ describe('regressions', () => {
         expect(repKeepStdio.ok).toBe(true);
         const envLogAfterKeep = readFileSync(stdioEnvLogPath, 'utf8').trim().split('\n');
         expect(envLogAfterKeep.at(-1)).toBe('saved-env-v1');
-
-        // Put both back offline for explicit clearing test on daemon3
-        d2.sink.db.query('UPDATE mcp_servers SET url = ? WHERE id = ?').run(deadMcpUrl, 'offline-http');
-        d2.sink.db.query('UPDATE mcp_servers SET command_json = ? WHERE id = ?').run(
-          JSON.stringify(['/nonexistent-r11-mcp-bin']),
-          'offline-stdio',
-        );
       } finally {
         await d2.stop();
       }
 
-      // Phase 3: Boot daemon3 — test explicit empty headers/env clearing, offline remove, and malformed ID 400
+      // Phase 3: Boot daemon3 with both endpoints offline again — test explicit empty headers/env clearing, offline remove, and malformed ID 400
+      mcpHttpOnline = false;
+      writeFileSync(stdioOfflineFlagPath, 'offline', 'utf8');
       observedAuthHeaders.length = 0;
       observedCustomHeaders.length = 0;
       const d3 = await startDaemon({ host: '127.0.0.1', port: 0, dataDir, dbPath });
       const d3Secrets = new EncryptedSecretsStore(dataDir);
       try {
+        mcpHttpOnline = true;
+        rmSync(stdioOfflineFlagPath, { force: true });
         // Explicit headers: {} MUST clear saved headers and NOT send stale ones
         const repClearHttp = await callRpc(d3.url, d3.token, 'mcp.servers.add', {
           id: 'offline-http',

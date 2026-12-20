@@ -416,4 +416,90 @@ describe('mod-knowledge URL/title history scrubbing and untrusted bare-space iso
       db.close();
     }
   });
+
+  test('browser-history scrubber closes encoded-#, double-encoded matrix, path-embedded URL, bare userinfo, space-query, and bracketed IPv6 bypasses', () => {
+    const cardSpaced = ['4111', '1111', '1111', '1111'].join('%20');
+    const urlVectors: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ['https://example.test/auth/api_key%3Dsupersecret12345%23section', ['supersecret12345', 'section']],
+      ['https://example.test/auth/Bearer%20secret_bearer_token_9999%23top', ['secret_bearer_token_9999', 'top']],
+      [`https://example.test/pay/${cardSpaced}%23receipt`, ['4111', 'receipt']],
+      ['https://example.test/app/items%253bjsessionid%253DSECRET_SESSION_999', ['SECRET_SESSION_999']],
+      ['https://example.test/app/items%253bcode%253DOAUTH_CODE_12345', ['OAUTH_CODE_12345']],
+      [['https://proxy.example.test/fetch/custom://', 'admin', ':', 'synth_k_p1', '@internal.corp/cb'].join(''), ['synth_k_p1']],
+      [['https://proxy.example.test/fetch/https://', 'admin', ':', 'synth_k_p2', '%40internal.corp/cb'].join(''), ['synth_k_p2']],
+      [['https://proxy.example.test/fetch/custom://', 'admin', '%3A', 'synth_k_p3', '%40internal.corp/cb'].join(''), ['synth_k_p3']],
+      [['https://proxy.example.test/connect/', 'admin', ':', 'synth_k_p4', '@internal.corp'].join(''), ['synth_k_p4']],
+      [['https://proxy.example.test/connect/', 'admin', ':', 'synth_k_p5', '@[::1]:8080'].join(''), ['synth_k_p5']],
+      ['https://example.test/search?next=my+page%3Fcode%3DOAUTH_SECRET', ['OAUTH_SECRET']],
+      ['https://example.test/search?q=hello+world%26sig%3Ddeadbeef1234', ['deadbeef1234']],
+      ['https://example.test/search?q=hello+world%3Bsession%3DSESS_999', ['SESS_999']],
+      ['https://example.test/search?q=my+page%23access_token%3DSECRET_FRAG', ['SECRET_FRAG']],
+    ];
+    for (const [rawUrl, forbidden] of urlVectors) {
+      const clean = sanitizeHistoryUrl(rawUrl);
+      expect(clean).not.toBeNull();
+      for (const f of forbidden) {
+        expect(clean!.url).not.toContain(f);
+      }
+    }
+
+    // Benign email path segment & plain fragment stay intact, and redacted query markers stay literal
+    expect(sanitizeHistoryUrl('https://example.test/users/alice@example.test')?.url).toBe('https://example.test/users/alice@example.test');
+    expect(sanitizeHistoryUrl('https://example.test/search?q=issue+%2342')?.url).toBe('https://example.test/search?q=issue+%2342');
+    const synthApiKey = ['sk', 'proj', 'AbCdEf1234567890GhIjKlMnOp'].join('-');
+    const redactedQuery = sanitizeHistoryUrl(`https://docs.example.test/search?q=${synthApiKey}&page=2`);
+    expect(redactedQuery?.url).toBe('https://docs.example.test/search?q=[REDACTED_API_KEY]&page=2');
+
+    // Schemeless bracketed IPv6 authority in titles
+    const ipv6Title = sanitizeHistoryTitle(
+      ['admin', ':', 'synth_k_ipv6_pw', '@[::1]:8080/cb?code=SYNTH_K_IPV6_CODE#access_token=xyz'].join(''),
+      'fallback.test',
+    );
+    expect(ipv6Title).toBe('[::1]:8080/cb');
+    expect(ipv6Title).not.toContain('synth_k_ipv6_pw');
+    expect(ipv6Title).not.toContain('SYNTH_K_IPV6_CODE');
+    expect(ipv6Title).not.toContain('access_token');
+  });
+
+  test('H4 & H5: fails closed on depth-3 custom-scheme encoded-@ hosts and depth-4 space-prefixed / tolerant query payloads', () => {
+    const wrapNested = (leaf: string, hops: number): string => {
+      let cur = leaf;
+      for (let i = hops; i >= 1; i -= 1) {
+        cur = `https://hop${i}.example.test/?next=${encodeURIComponent(cur)}`;
+      }
+      return cur;
+    };
+
+    const h4Direct = ['myapp://', 'alice', '%3A', 'SuperSecretPass99', '%40example.com/ok'].join('');
+    const h4Double = ['myapp://', 'alice', '%253A', 'SuperSecretPass99', '%2540example.com/ok'].join('');
+    for (const payload of [h4Direct, `open ${h4Direct}`, h4Double]) {
+      const clean = sanitizeHistoryUrl(wrapNested(payload, 4));
+      expect(clean).not.toBeNull();
+      expect(clean!.url).not.toContain('SuperSecretPass99');
+      expect(clean!.url).not.toContain('alice');
+      expect(clean!.url).toContain('REDACTED_NESTED_URL');
+    }
+    const shallow = sanitizeHistoryUrl(wrapNested(h4Direct, 3));
+    expect(shallow).not.toBeNull();
+    expect(shallow!.url).not.toContain('SuperSecretPass99');
+    expect(shallow!.url).not.toContain('alice');
+    expect(shallow!.url).toContain('example.com');
+
+    const credsTarget = ['user', ':', 'supersecretpass', '@internal.example/p'].join('');
+    const h5Vectors: ReadonlyArray<readonly [string, readonly string[]]> = [
+      [`note ?safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
+      [`note ;safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
+      [`note &safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
+      ['note ?safe=host.example/cb?code=oauth_code_12345', ['oauth_code_12345']],
+      [`safe=${credsTarget} trailing`, ['supersecretpass', 'internal.example']],
+    ];
+    for (const [leaf, forbidden] of h5Vectors) {
+      const clean = sanitizeHistoryUrl(wrapNested(leaf, 5));
+      expect(clean).not.toBeNull();
+      for (const secret of forbidden) {
+        expect(clean!.url).not.toContain(secret);
+      }
+      expect(clean!.url).toContain('REDACTED_NESTED_URL');
+    }
+  });
 });

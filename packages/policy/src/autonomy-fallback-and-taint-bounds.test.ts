@@ -378,7 +378,7 @@ describe('& Graceful Model-Free Autonomy Fallback', () => {
             return { model: 'm', answers, usage: { input_tokens: 1, output_tokens: 1 } } as never;
           },
         },
-        expectedReason: 'invalid-response',
+        expectedReason: 'malformed-response',
       },
     ];
 

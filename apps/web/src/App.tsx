@@ -53,6 +53,7 @@ import { AutonomySlider } from './components/AutonomySlider.tsx';
 import { ChatView } from './components/ChatView.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import { Spark } from './components/Spark.tsx';
+import { hasOpenModal } from './lib/modal-portal.ts';
 import {
   CommandPalette,
   ConfirmDialog,
@@ -131,6 +132,7 @@ import {
   encodeWebAuthnStepUpAssertion,
   isStepUpCancelledError,
   mintStepUpChallenge,
+  nextStepUpPromptId,
   submitConnectionStepUpAssertion,
   type StepUpAssertionPayload,
   type StepUpChallengeContext,
@@ -744,6 +746,7 @@ export function buildClusterMembershipNodes(
 }
 
 interface PendingGlobalStepUpEntry {
+  readonly promptId: string;
   readonly client: GoodVibesClient;
   readonly envId: string;
   readonly hostEpoch: number;
@@ -862,6 +865,7 @@ export function App() {
     pendingPrompt: appPendingStepUpPrompt,
     handleVerified: handleAppStepUpVerified,
     handleCancel: handleAppStepUpCancel,
+    cancelAll: cancelAllAppStepUps,
   } = useStepUpRpc(activeClientState);
 
   const requestGlobalStepUpAssertion = useCallback(
@@ -874,11 +878,16 @@ export function App() {
       const boundEnvId = activeEnvIdRef.current;
       const boundHostEpoch = hostEpochRef.current;
       return new Promise<StepUpAssertionPayload | null | undefined>((resolve) => {
+        const promptId = nextStepUpPromptId();
         const entry: PendingGlobalStepUpEntry = {
+          promptId,
           client: ctx.client,
           envId: boundEnvId,
           hostEpoch: boundHostEpoch,
-          prompt: ctx.prompt,
+          prompt: {
+            ...ctx.prompt,
+            promptId,
+          },
           retryWithAssertion: ctx.retryWithAssertion,
           resolve,
         };
@@ -892,13 +901,16 @@ export function App() {
   );
 
   const handleGlobalStepUpVerified = useCallback(
-    async (entry: PendingGlobalStepUpEntry, assertion: string): Promise<void> => {
-      // Re-verify active host identity & epoch before retrying the privileged RPC
+    async (entry: PendingGlobalStepUpEntry, assertion: string, verifiedPromptId?: string): Promise<void> => {
+      if (verifiedPromptId !== undefined && entry.promptId !== verifiedPromptId) {
+        return;
+      }
+      // Re-verify active host identity, epoch, and queue head before retrying the privileged RPC
       if (
         entry.client !== rawClientRef.current
         || entry.envId !== activeEnvIdRef.current
         || entry.hostEpoch !== hostEpochRef.current
-        || !globalStepUpQueueRef.current.includes(entry)
+        || globalStepUpQueueRef.current[0] !== entry
       ) {
         const staleIdx = globalStepUpQueueRef.current.indexOf(entry);
         if (staleIdx !== -1) {
@@ -912,7 +924,7 @@ export function App() {
         await entry.retryWithAssertion(assertion);
       } catch (err) {
         if (
-          !globalStepUpQueueRef.current.includes(entry)
+          globalStepUpQueueRef.current[0] !== entry
           || entry.client !== rawClientRef.current
           || entry.envId !== activeEnvIdRef.current
           || entry.hostEpoch !== hostEpochRef.current
@@ -931,7 +943,10 @@ export function App() {
     [],
   );
 
-  const handleGlobalStepUpCancel = useCallback((entry: PendingGlobalStepUpEntry): void => {
+  const handleGlobalStepUpCancel = useCallback((entry: PendingGlobalStepUpEntry, cancelledPromptId?: string): void => {
+    if (cancelledPromptId !== undefined && entry.promptId !== cancelledPromptId) {
+      return;
+    }
     const idx = globalStepUpQueueRef.current.indexOf(entry);
     if (idx !== -1) {
       globalStepUpQueueRef.current.splice(idx, 1);
@@ -946,8 +961,8 @@ export function App() {
     for (const entry of pending) {
       entry.resolve(null);
     }
-    handleAppStepUpCancel();
-  }, [handleAppStepUpCancel]);
+    cancelAllAppStepUps('Connection changed before passkey step-up completed.');
+  }, [cancelAllAppStepUps]);
 
   const activeGlobalStepUpMatchesHost = Boolean(
     activeGlobalStepUp
@@ -957,21 +972,21 @@ export function App() {
   );
   const activeStepUpPrompt = (activeGlobalStepUpMatchesHost ? activeGlobalStepUp?.prompt : null) ?? appPendingStepUpPrompt;
 
-  const handleActiveStepUpVerified = useCallback(async (assertion: string): Promise<void> => {
+  const handleActiveStepUpVerified = useCallback(async (assertion: string, verifiedPromptId?: string): Promise<void> => {
     if (activeGlobalStepUp && activeGlobalStepUpMatchesHost) {
-      await handleGlobalStepUpVerified(activeGlobalStepUp, assertion);
+      await handleGlobalStepUpVerified(activeGlobalStepUp, assertion, verifiedPromptId);
       return;
     }
-    await handleAppStepUpVerified(assertion);
-  }, [activeGlobalStepUp, handleAppStepUpVerified, handleGlobalStepUpVerified]);
+    await handleAppStepUpVerified(assertion, verifiedPromptId);
+  }, [activeGlobalStepUp, activeGlobalStepUpMatchesHost, handleAppStepUpVerified, handleGlobalStepUpVerified]);
 
-  const handleActiveStepUpCancel = useCallback((): void => {
-    if (activeGlobalStepUp) {
-      handleGlobalStepUpCancel(activeGlobalStepUp);
+  const handleActiveStepUpCancel = useCallback((cancelledPromptId?: string): void => {
+    if (activeGlobalStepUp && activeGlobalStepUpMatchesHost) {
+      handleGlobalStepUpCancel(activeGlobalStepUp, cancelledPromptId);
       return;
     }
-    handleAppStepUpCancel();
-  }, [activeGlobalStepUp, handleAppStepUpCancel, handleGlobalStepUpCancel]);
+    handleAppStepUpCancel(cancelledPromptId);
+  }, [activeGlobalStepUp, activeGlobalStepUpMatchesHost, handleAppStepUpCancel, handleGlobalStepUpCancel]);
 
   // Persisted UI preferences
   const [theme, setTheme] = useState<UiTheme>(() => (safeGetLocalStorage('gv_theme') as UiTheme) || 'dark');
@@ -1040,8 +1055,9 @@ export function App() {
     };
     const onKey = (ev: KeyboardEvent): void => {
       if (ev.key === 'Escape') {
+        if (ev.defaultPrevented || hasOpenModal()) return;
         ev.preventDefault();
-        ev.stopPropagation();
+        ev.stopImmediatePropagation();
         setAccountMenuOpen(false);
       }
     };
@@ -1526,6 +1542,7 @@ export function App() {
     signedOutRef.current = false;
     recentlyCreatedSessionRef.current = null;
     reconciledPushRef.current = false;
+    clearCachedStepUpWsTickets();
     cancelAllGlobalStepUps();
     phoneDispatchDetachRef.current?.();
     phoneDispatchDetachRef.current = null;
@@ -2221,15 +2238,23 @@ export function App() {
       }
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
-        if (confirmDeleteId !== null) { setConfirmDeleteId(null); return; }
-        if (confirmYoloPending !== null) { setConfirmYoloPending(null); return; }
-        if (confirmDenyApproval !== null) { setConfirmDenyApproval(null); return; }
+        if (hasOpenModal()) return;
         if (accountMenuOpen) { setAccountMenuOpen(false); return; }
-        if (paletteOpen) { setPaletteOpen(false); return; }
-        if (artifactsOpen) { setArtifactsOpen(false); return; }
-        if (settingsOpen) { setSettingsOpen(false); return; }
-        if (shortcutsOpen) { setShortcutsOpen(false); return; }
-        if (pluginPromptQueue.length > 0 || activeStepUpPrompt !== null) return;
+        // All modals handle Escape in capture phase via `isTopmostModal(dialogRef.current)`
+        // against the live modal stack; never dismiss background modals in a static order here.
+        if (
+          confirmDeleteId !== null
+          || confirmYoloPending !== null
+          || confirmDenyApproval !== null
+          || paletteOpen
+          || artifactsOpen
+          || settingsOpen
+          || shortcutsOpen
+          || pluginPromptQueue.length > 0
+          || activeStepUpPrompt !== null
+        ) {
+          return;
+        }
         if (renamingSessionId !== null || inInput) return;
         if (document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop')) return;
         if (destination === 'chat' && activeSession?.status === 'running' && activeSessionId) {
@@ -2475,6 +2500,7 @@ export function App() {
     signedOutRef.current = false;
     recentlyCreatedSessionRef.current = null;
     reconciledPushRef.current = false;
+    clearCachedStepUpWsTickets();
     cancelAllGlobalStepUps();
     phoneDispatchDetachRef.current?.();
     phoneDispatchDetachRef.current = null;
@@ -3371,7 +3397,7 @@ export function App() {
             client={rawClientRef.current ?? clientRef.current}
             onStepUpVerified={async (assertion, prompt) => {
               if (activeStepUpPrompt) {
-                await handleActiveStepUpVerified(assertion);
+                await handleActiveStepUpVerified(assertion, prompt?.promptId);
                 return;
               }
               const targetClient = rawClientRef.current ?? clientRef.current;

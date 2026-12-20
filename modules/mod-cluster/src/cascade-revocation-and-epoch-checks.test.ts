@@ -312,6 +312,12 @@ describe('mod-cluster regression suite', () => {
     const storeNode = createEphemeralClusterSecretStore();
     const host = new ClusterGroupRuntime({ db: dbHost, nodeId: 'host', secretStore: storeHost, clock });
     const node = new ClusterGroupRuntime({ db: dbNode, nodeId: 'node-race', secretStore: storeNode, clock });
+    const releaseHolder: { fn: (() => void) | null } = { fn: null };
+    const releasePendingStop = (): void => {
+      const fn = releaseHolder.fn;
+      releaseHolder.fn = null;
+      fn?.();
+    };
 
     try {
       const hostGroup = await host.createGroup({ name: 'Replacement Group' });
@@ -331,7 +337,6 @@ describe('mod-cluster regression suite', () => {
 
       // Deferred stop gate so leaveGroup() and createGroup() suspend inside previousElection.stop()
       let stopStarted: (() => void) | null = null;
-      let releaseStop: (() => void) | null = null;
       const slowGate: ClusterConsumerGate = {
         id: 'slow-stop-gate',
         surface: providerSurface('custom', 'r9-slow-stop'),
@@ -339,7 +344,7 @@ describe('mod-cluster regression suite', () => {
         stop: () =>
           new Promise<void>((resolve) => {
             stopStarted?.();
-            releaseStop = resolve;
+            releaseHolder.fn = resolve;
           }),
       };
       node.registerGate(slowGate);
@@ -365,8 +370,7 @@ describe('mod-cluster regression suite', () => {
       expect(node.getStatus().groupId).toBe(hostGroup.groupId);
 
       // Now let the old election's stop() complete -> leaveGroup() MUST return early without wiping Replacement Group
-      releaseStop!();
-      releaseStop = null;
+      releasePendingStop();
       await leavePromise;
 
       expect(node.getStatus().inGroup).toBe(true);
@@ -382,7 +386,8 @@ describe('mod-cluster regression suite', () => {
       await expect(createRace1).rejects.toThrow(/changed during group creation/i);
       expect(node.getStatus().inGroup).toBe(false);
 
-      // 3. createGroup() suspended at previousElection.stop() while joinFromAdmissionBundle() switches group -> MUST reject
+      // 3. createGroup() suspended at previousElection.stop(): concurrent joinFromAdmissionBundle() is blocked
+      //    fail-closed while transition is in flight, whereas leaveGroup() supersedes createGroup() so createRace2 rejects.
       await node.createGroup({ name: 'Group Before Second Race' });
       clock.advance(10_000);
       await node.waitUntilSettled();
@@ -398,14 +403,18 @@ describe('mod-cluster regression suite', () => {
         nodeKeys: nodeKeysForHost,
         bundle: admission.bundle,
       });
-      expect(joinedDuringCreateStop.ok).toBe(true);
+      expect(joinedDuringCreateStop.ok).toBe(false);
+      if (!joinedDuringCreateStop.ok) {
+        expect(joinedDuringCreateStop.reason).toMatch(/transition is in flight/i);
+      }
 
-      releaseStop!();
-      releaseStop = null;
+      const leaveDuringCreateStop = node.leaveGroup();
+      releasePendingStop();
       await expect(createRace2).rejects.toThrow(/changed during group creation/i);
-      expect(node.getStatus().groupId).toBe(hostGroup.groupId);
-      expect(node.getStatus().groupName).toBe('Replacement Group');
+      await leaveDuringCreateStop;
+      expect(node.getStatus().inGroup).toBe(false);
     } finally {
+      releasePendingStop();
       await host.dispose();
       await node.dispose();
       dbHost.close();

@@ -79,12 +79,17 @@ export function handleInlineInterpreter(
             otherValueLongs: new Set([
               '--conditions', '--inspect-port', '--env-file', '--env-file-if-exists',
               '--input-type', '--title', '--redirect-warnings', '--diagnostic-dir',
-              '--max-old-space-size', '--v8-pool-size', '--unhandled-rejections',
+              '--max-old-space-size', '--max-semi-space-size', '--max-http-header-size',
+              '--v8-pool-size', '--unhandled-rejections',
               '--dns-result-order', '--cpu-prof-dir', '--cpu-prof-name', '--cpu-prof-interval',
               '--heap-prof-dir', '--heap-prof-name', '--heap-prof-interval',
               '--report-filename', '--report-directory', '--report-signal',
-              '--heapsnapshot-signal', '--openssl-config', '--tls-cipher-list', '--icu-data-dir',
+              '--heapsnapshot-signal', '--heapsnapshot-near-heap-limit',
+              '--openssl-config', '--tls-cipher-list', '--icu-data-dir',
               '--watch-path', '--test-name-pattern', '--test-reporter', '--test-reporter-destination',
+              '--test-concurrency', '--test-shard', '--test-timeout',
+              '--trace-event-file-pattern', '--trace-event-categories',
+              '--secure-heap', '--secure-heap-min', '--allow-fs-read', '--allow-fs-write',
             ]),
             preloadShorts: new Set(['r']),
             preloadLongs: new Set(['--require', '--import', '--loader', '--experimental-loader']),
@@ -94,6 +99,8 @@ export function handleInlineInterpreter(
               '--expose-gc', '--check', '--watch', '--test', '--experimental-strip-types',
               '--experimental-vm-modules', '--pending-deprecation', '--frozen-intrinsics',
               '--disallow-code-generation-from-strings', '--help', '--version',
+              '--inspect', '--inspect-brk', '--inspect-wait', '--trace-events-enabled',
+              '--permission', '--experimental-permission',
             ]),
           }
         : isBunOrDenoProg
@@ -101,7 +108,7 @@ export function handleInlineInterpreter(
               lang: 'javascript',
               shortChars: new Set(['e', 'p']),
               longFlags: new Set(['--eval', '--print']),
-              otherValueShorts: new Set(['F', 'd', 'l']),
+              otherValueShorts: new Set(['F', 'd', 'l', 'L']),
               otherValueLongs: new Set([...BUN_VALUE_FLAGS]),
               preloadShorts: new Set(['r']),
               preloadLongs: new Set(['--require', '--import', '--preload', '--loader', '--experimental-loader']),
@@ -216,9 +223,9 @@ export function handleInlineInterpreter(
                                         lang: 'scheme',
                                         shortChars: new Set(['c']),
                                         longFlags: new Set<string>(),
-                                        otherValueShorts: new Set(['e', 's', 'L', 'C', 'x']),
+                                        otherValueShorts: new Set(['e', 'L', 'C', 'x']),
                                         otherValueLongs: new Set(['--use-srfi']),
-                                        preloadShorts: new Set(['l']),
+                                        preloadShorts: new Set(['l', 's']),
                                       }
                                     : isRacketProg
                                       ? {
@@ -248,9 +255,13 @@ export function handleInlineInterpreter(
     let sawInlineCode = false;
     let sawModuleFlag = false;
     let sawInteractiveFlag = false;
+    let sawPwshStdinCommand = false;
+    let sawInPlaceEditFlag = false;
     let firstPositionalIdx = -1;
     let fallbackPositionalIdx = -1;
+    let extraScriptCandidateIdx = -1;
     let lastWasUnlistedLongFlag = false;
+    let lastUnlistedLongFlagName: string | undefined;
     const phpFileWords: ShellWord[] = [];
 
     const inspectPreloadWord = (flagLabel: string, valWord: ShellWord): void => {
@@ -366,24 +377,33 @@ export function handleInlineInterpreter(
     };
 
     try {
-    for (let ci = 0; ci < rest.length; ci += 1) {
+    let stopOptionScan = false;
+    for (let ci = 0; ci < rest.length && !stopOptionScan; ci += 1) {
       const w = rest[ci]!;
       if (w.value === '--') {
         firstPositionalIdx = ci + 1;
         break;
       }
       if (!w.value.startsWith('-') || w.value === '-') {
-        // If immediately preceded by an unlisted `--long-flag` (e.g. `node --report-filename /etc/hostname -e '...'`)
-        // and more option flags follow, consume this token as that flag's value instead of stopping option scanning.
+        // If immediately preceded by an unlisted `--long-flag` (e.g. `node --report-filename /etc/hostname -e '...'`
+        // or `node --unlisted-flag ./package.json ./evil.js`), consume as value when another flag follows,
+        // or also inspect the following candidate token so unlisted value flags can never hide the real script.
         if (lastWasUnlistedLongFlag && ci + 1 < rest.length && rest[ci + 1]!.value.startsWith('-')) {
           if (fallbackPositionalIdx < 0) fallbackPositionalIdx = ci;
           lastWasUnlistedLongFlag = false;
           continue;
         }
+        if (lastWasUnlistedLongFlag && ci + 1 < rest.length) {
+          extraScriptCandidateIdx = ci + 1;
+          if (lastUnlistedLongFlagName && !lastUnlistedLongFlagName.startsWith('--no-')) {
+            noteUnread(`${prog} uses unrecognized option "${lastUnlistedLongFlagName}" before operand`);
+          }
+        }
         firstPositionalIdx = ci;
         break;
       }
       lastWasUnlistedLongFlag = false;
+      lastUnlistedLongFlagName = undefined;
       if (isBunOrDenoProg && w.value === '--cwd') {
         const dirWord = rest[ci + 1];
         if (dirWord) {
@@ -429,7 +449,11 @@ export function handleInlineInterpreter(
             cmdParts.push(pw.value);
           }
           const joined = cmdParts.join(' ').trim();
-          if (joined) visitor?.onCode?.({ language: 'powershell', code: joined });
+          if (joined === '-') {
+            sawPwshStdinCommand = true;
+          } else if (joined) {
+            visitor?.onCode?.({ language: 'powershell', code: joined });
+          }
           break;
         }
         if (isPwshEncoded) {
@@ -463,22 +487,30 @@ export function handleInlineInterpreter(
           if (sepIdx > 0) {
             const rawSep = w.raw.search(/[=:]/);
             const fileVal = w.value.slice(sepIdx + 1);
-            inspectScriptFile(
-              {
-                raw: rawSep >= 0 ? w.raw.slice(rawSep + 1) : fileVal,
-                value: fileVal,
-                built: w.built,
-                substitutions: w.substitutions,
-              },
-              interpState,
-              depth,
-              false,
-              interpPiped,
-              false,
-              'powershell',
-            );
+            if (fileVal === '-') {
+              sawPwshStdinCommand = true;
+            } else {
+              inspectScriptFile(
+                {
+                  raw: rawSep >= 0 ? w.raw.slice(rawSep + 1) : fileVal,
+                  value: fileVal,
+                  built: w.built,
+                  substitutions: w.substitutions,
+                },
+                interpState,
+                depth,
+                false,
+                interpPiped,
+                false,
+                'powershell',
+              );
+            }
           } else if (ci + 1 < rest.length) {
-            inspectScriptFile(rest[ci + 1]!, interpState, depth, false, interpPiped, false, 'powershell');
+            if (rest[ci + 1]!.value === '-') {
+              sawPwshStdinCommand = true;
+            } else {
+              inspectScriptFile(rest[ci + 1]!, interpState, depth, false, interpPiped, false, 'powershell');
+            }
           }
           sawInlineCode = true;
           break;
@@ -544,7 +576,7 @@ export function handleInlineInterpreter(
         continue;
       }
       if (isErlProg) {
-        if (w.value === '-eval' || w.value === '-s' || w.value === '-run') {
+        if (w.value === '-eval') {
           sawInlineCode = true;
           if (ci + 1 < rest.length) {
             const codeWord = rest[ci + 1]!;
@@ -552,6 +584,20 @@ export function handleInlineInterpreter(
             if (codeWord.value.trim()) visitor?.onCode?.({ language: 'erlang', code: codeWord.value });
             ci += 1;
           }
+          continue;
+        }
+        if (w.value === '-s' || w.value === '-run') {
+          sawInlineCode = true;
+          const parts: string[] = [];
+          while (ci + 1 < rest.length) {
+            const nextW = rest[ci + 1]!;
+            if (!nextW.built && nextW.value.startsWith('-')) break;
+            if (nextW.built) noteUnread(`erl ${w.value} executes dynamic code`);
+            parts.push(nextW.value);
+            ci += 1;
+          }
+          const joined = parts.join(' ').trim();
+          if (joined) visitor?.onCode?.({ language: 'erlang', code: joined });
           continue;
         }
         if (w.value === '-pa' || w.value === '-pz') {
@@ -657,12 +703,16 @@ export function handleInlineInterpreter(
           sawInteractiveFlag = true;
         } else if (eq < 0 && inlineCodeSpec.otherValueLongs.has(flagName)) {
           if (ci + 1 < rest.length) ci += 1;
-        } else if (eq < 0 && !inlineCodeSpec.knownBoolLongs?.has(flagName)) {
+        } else if (eq < 0 && !inlineCodeSpec.knownBoolLongs?.has(flagName) && !flagName.startsWith('--no-')) {
           lastWasUnlistedLongFlag = true;
+          lastUnlistedLongFlagName = w.value;
         }
         continue;
       }
       if (w.value.startsWith('-') && w.value.length > 1) {
+        if ((isPerlProg || isRubyProg) && w.built) {
+          sawInPlaceEditFlag = true;
+        }
         for (let k = 1; k < w.value.length; k += 1) {
           const ch = w.value[k]!;
           if (prog === 'bun' && ch === 'c') {
@@ -693,7 +743,42 @@ export function handleInlineInterpreter(
           }
           if (isPythonProg && ch === 'm') {
             sawModuleFlag = true;
-            if (k + 1 === w.value.length && ci + 1 < rest.length) ci += 1;
+            const attached = w.value.slice(k + 1);
+            const modWord: ShellWord | undefined = attached.length > 0
+              ? { raw: w.raw.slice(k + 1), value: attached, built: w.built, substitutions: w.substitutions }
+              : rest[ci + 1];
+            if (attached.length === 0 && modWord) ci += 1;
+            if (modWord) {
+              if (modWord.built) {
+                noteUnread(`${prog} -m executes dynamic module "${modWord.value}"`);
+              } else if (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(modWord.value) && !interpState.cwdOpaque) {
+                const modRel = modWord.value.replace(/\./g, '/');
+                const pyFile = resolve(interpState.cwd, `${modRel}.py`);
+                const pkgMain = resolve(interpState.cwd, modRel, '__main__.py');
+                if (existsSync(pyFile) || interpState.writtenPaths.has(pyFile)) {
+                  inspectScriptFile(
+                    { raw: `${modRel}.py`, value: `${modRel}.py`, built: false, substitutions: [] },
+                    interpState,
+                    depth,
+                    false,
+                    interpPiped,
+                    false,
+                    'python',
+                  );
+                } else if (existsSync(pkgMain) || interpState.writtenPaths.has(pkgMain)) {
+                  inspectScriptFile(
+                    { raw: `${modRel}/__main__.py`, value: `${modRel}/__main__.py`, built: false, substitutions: [] },
+                    interpState,
+                    depth,
+                    false,
+                    interpPiped,
+                    false,
+                    'python',
+                  );
+                }
+              }
+            }
+            stopOptionScan = true;
             break;
           }
           if (isRubyProg && ch === 'C') {
@@ -750,6 +835,9 @@ export function handleInlineInterpreter(
           }
           if (inlineCodeSpec.attachedOptionalShorts?.has(ch)) {
             const attached = w.value.slice(k + 1);
+            if (ch === 'i' && (isPerlProg || isRubyProg)) {
+              sawInPlaceEditFlag = true;
+            }
             if (ch === 'x' && (isPerlProg || isRubyProg) && attached.length > 0) {
               applyDirectoryChange(
                 interpState,
@@ -771,6 +859,10 @@ export function handleInlineInterpreter(
             } else if (ci + 1 < rest.length) {
               inspectPreloadWord(`-${ch}`, rest[ci + 1]!);
               ci += 1;
+            }
+            if (isGuileProg && ch === 's') {
+              sawInlineCode = true;
+              stopOptionScan = true;
             }
             break;
           }
@@ -843,6 +935,10 @@ export function handleInlineInterpreter(
       noteUnread(`${label} reads code from standard input`);
     };
 
+    if (sawPwshStdinCommand) {
+      inspectStdinCode(`${prog} -Command -`);
+    }
+
     if (firstPositionalIdx >= 0 && firstPositionalIdx < rest.length) {
       const firstPos = rest[firstPositionalIdx]!;
       if (prog === 'deno') {
@@ -892,7 +988,22 @@ export function handleInlineInterpreter(
           }
           return null;
         };
+        const DENO_SHORT_VALUE_FLAGS = new Set(['-L', '-c', '-P']);
+        const DENO_KNOWN_BOOL_LONGS = new Set([
+          '--quiet', '--reload', '--cached-only', '--check', '--watch', '--help', '--version',
+          '--print', '--sloppy-imports', '--vendor', '--frozen', '--lock-write',
+          '--inspect', '--inspect-brk', '--inspect-wait', '--allow-all', '--deny-all',
+          '--allow-env', '--allow-sys', '--allow-hrtime', '--allow-net', '--allow-ffi',
+          '--allow-read', '--allow-run', '--allow-write', '--allow-import',
+        ]);
+        const isDenoKnownBoolFlag = (flag: string): boolean =>
+          DENO_KNOWN_BOOL_LONGS.has(flag)
+          || flag.startsWith('--no-')
+          || flag.startsWith('--unstable')
+          || flag.startsWith('--allow-')
+          || flag.startsWith('--deny-');
         if (firstPos.value === 'eval') {
+          let denoPrevUnknownBareFlag = false;
           for (let di = firstPositionalIdx + 1; di < rest.length; di += 1) {
             const dw = rest[di]!;
             if (dw.value === '--') {
@@ -905,21 +1016,44 @@ export function handleInlineInterpreter(
             }
             const handledDi = handleDenoFlag(dw, di);
             if (handledDi !== null) {
+              denoPrevUnknownBareFlag = false;
               di = handledDi;
               continue;
             }
             if (dw.value.startsWith('-')) {
-              if (!dw.value.includes('=') && inlineCodeSpec.otherValueLongs.has(dw.value) && di + 1 < rest.length) {
-                di += 1;
+              denoPrevUnknownBareFlag = false;
+              if (DENO_SHORT_VALUE_FLAGS.has(dw.value)) {
+                if (di + 1 < rest.length) di += 1;
+                continue;
+              }
+              if (!dw.value.startsWith('--') && dw.value.length > 2 && DENO_SHORT_VALUE_FLAGS.has(dw.value.slice(0, 2))) {
+                continue;
+              }
+              if (dw.value.startsWith('--') && !dw.value.includes('=')) {
+                if (inlineCodeSpec.otherValueLongs.has(dw.value)) {
+                  if (di + 1 < rest.length) di += 1;
+                } else if (!isDenoKnownBoolFlag(dw.value)) {
+                  noteUnread(`deno eval uses unrecognized option "${dw.value}"`);
+                  denoPrevUnknownBareFlag = true;
+                }
               }
               continue;
             }
             if (dw.built) noteUnread('deno eval executes dynamic code');
             if (dw.value.trim()) visitor?.onCode?.({ language: 'javascript', code: dw.value });
+            if (denoPrevUnknownBareFlag && di + 1 < rest.length) {
+              const nextCodeWord = rest[di + 1]!;
+              if (!nextCodeWord.value.startsWith('-')) {
+                if (nextCodeWord.built) noteUnread('deno eval executes dynamic code');
+                if (nextCodeWord.value.trim()) visitor?.onCode?.({ language: 'javascript', code: nextCodeWord.value });
+              }
+            }
             break;
           }
         } else if (firstPos.value === 'run') {
           let runTarget: ShellWord | undefined;
+          let extraRunTarget: ShellWord | undefined;
+          let denoPrevUnknownBareFlag = false;
           for (let di = firstPositionalIdx + 1; di < rest.length; di += 1) {
             const dw = rest[di]!;
             if (dw.value === '--') {
@@ -928,15 +1062,18 @@ export function handleInlineInterpreter(
             }
             const handledDi = handleDenoFlag(dw, di);
             if (handledDi !== null) {
+              denoPrevUnknownBareFlag = false;
               di = handledDi;
               continue;
             }
             if (dw.value === '--cwd' && di + 1 < rest.length) {
+              denoPrevUnknownBareFlag = false;
               applyDirectoryChange(interpState, rest[di + 1]!);
               di += 1;
               continue;
             }
             if (dw.value.startsWith('--cwd=')) {
+              denoPrevUnknownBareFlag = false;
               const rawEq = dw.raw.indexOf('=');
               applyDirectoryChange(
                 interpState,
@@ -951,16 +1088,35 @@ export function handleInlineInterpreter(
               continue;
             }
             if (dw.value.startsWith('-') && dw.value !== '-') {
-              if (!dw.value.includes('=') && inlineCodeSpec.otherValueLongs.has(dw.value) && di + 1 < rest.length) {
-                di += 1;
+              denoPrevUnknownBareFlag = false;
+              if (DENO_SHORT_VALUE_FLAGS.has(dw.value)) {
+                if (di + 1 < rest.length) di += 1;
+                continue;
+              }
+              if (!dw.value.startsWith('--') && dw.value.length > 2 && DENO_SHORT_VALUE_FLAGS.has(dw.value.slice(0, 2))) {
+                continue;
+              }
+              if (dw.value.startsWith('--') && !dw.value.includes('=')) {
+                if (inlineCodeSpec.otherValueLongs.has(dw.value)) {
+                  if (di + 1 < rest.length) di += 1;
+                } else if (!isDenoKnownBoolFlag(dw.value)) {
+                  noteUnread(`deno run uses unrecognized option "${dw.value}"`);
+                  denoPrevUnknownBareFlag = true;
+                }
               }
               continue;
             }
             runTarget = dw;
+            if (denoPrevUnknownBareFlag && di + 1 < rest.length && !rest[di + 1]!.value.startsWith('-')) {
+              extraRunTarget = rest[di + 1];
+            }
             break;
           }
           if (runTarget) {
             inspectDenoTargetWord(runTarget, 'deno run');
+          }
+          if (extraRunTarget) {
+            inspectDenoTargetWord(extraRunTarget, 'deno run');
           }
         } else if (!sawInlineCode && firstPos.value === '-') {
           inspectStdinCode(prog);
@@ -1105,6 +1261,18 @@ export function handleInlineInterpreter(
         ) {
           inspectScriptFile(firstPos, interpState, depth, false, interpPiped, false, 'javascript');
         }
+        if (
+          !sawInlineCode
+          && extraScriptCandidateIdx >= 0
+          && extraScriptCandidateIdx < rest.length
+        ) {
+          const extraCand = rest[extraScriptCandidateIdx]!;
+          if (extraCand.value === '-') {
+            inspectStdinCode(prog);
+          } else if (extraCand.built || extraCand.value.includes('/') || /\.[cm]?[jt]sx?$/.test(extraCand.value)) {
+            inspectScriptFile(extraCand, interpState, depth, false, interpPiped, false, 'javascript');
+          }
+        }
       } else if (prog === 'swift') {
         if (!sawInlineCode && firstPos.value === '-') {
           inspectStdinCode(prog);
@@ -1121,6 +1289,14 @@ export function handleInlineInterpreter(
           inspectStdinCode(prog);
         } else {
           inspectScriptFile(firstPos, interpState, depth, false, interpPiped, false, inlineCodeSpec.lang);
+        }
+        if (extraScriptCandidateIdx >= 0 && extraScriptCandidateIdx < rest.length) {
+          const extraCand = rest[extraScriptCandidateIdx]!;
+          if (extraCand.value === '-') {
+            inspectStdinCode(prog);
+          } else {
+            inspectScriptFile(extraCand, interpState, depth, false, interpPiped, false, inlineCodeSpec.lang);
+          }
         }
       }
       // Interactive mode (`python3 -i <script>`, `lua -i <script>`, `node -i`, `julia -i`, `php -a`)
@@ -1141,6 +1317,9 @@ export function handleInlineInterpreter(
       inspectStdinCode(prog);
     }
     } finally {
+      if (sawInPlaceEditFlag) {
+        interpState.opaqueWrite = true;
+      }
       mergeFilesystemWrites(state, interpState);
     }
   }

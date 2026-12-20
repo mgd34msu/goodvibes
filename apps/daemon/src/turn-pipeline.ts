@@ -16,6 +16,7 @@ import {
   detectUnverifiableCommand,
   extractHarnessApprovalTargets,
   hasHarnessWritePayload,
+  hasRawInputCommandPayload,
   resolveEffectiveHarnessRiskClass,
   type DriverSession,
   type DriverTurnUsage,
@@ -53,6 +54,7 @@ import {
 } from '@goodvibes/vcs-git';
 import {
   intersectAutonomyLevels,
+  isPeerPrincipal,
   readSessionCeiling,
   reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
@@ -171,6 +173,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     );
     CREATE INDEX IF NOT EXISTS idx_daemon_workflow_run_sessions_run
       ON daemon_workflow_run_sessions (run_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_daemon_workflow_run_sessions_session
+      ON daemon_workflow_run_sessions (session_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS daemon_workflow_run_taint (
       run_id TEXT PRIMARY KEY,
       exposed INTEGER NOT NULL DEFAULT 0,
@@ -387,11 +391,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       const effectiveDelegateDriver = parsedDriver?.data ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(effectiveDelegateDriver);
 
+      const callerIsPeer = isPeerPrincipal(requestPrincipalStorage.getStore());
+      if (callerIsPeer && req.worktree === true) {
+        throw new Error('Forbidden: peer principals cannot provision host git worktrees');
+      }
+
       let effectiveWorktreePath = req.worktreePath;
       let effectiveBranchName = req.branchName;
       let provisionedWorktree = false;
       const shouldProvisionWorktree =
-        !effectiveWorktreePath
+        !callerIsPeer
+        && !effectiveWorktreePath
         && (req.worktree === true || (req.worktree !== false && hasConcurrentSubagent))
         && existsSync(join(project.path, '.git'));
       if (shouldProvisionWorktree) {
@@ -403,6 +413,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             repoRoot: project.path,
             branchName: branch,
             worktreePath: targetPath,
+            requireOsContainment: () => policy.requiresOsContainment(),
           });
           effectiveWorktreePath = wt.path;
           effectiveBranchName = wt.branch;
@@ -489,6 +500,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             deleteBranch: true,
             ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
             force: true,
+            requireOsContainment: () => policy.requiresOsContainment(),
           }).catch(() => {});
         }
         throw err;
@@ -1243,8 +1255,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     readonly turnId: string;
     readonly projectId?: string | undefined;
     readonly queryHint: string;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<string> => {
-    if (turnCtx.queryHint.trim().length < 3 || (!live.memoryHandle && !live.knowledgeStore)) return '';
+    if (turnCtx.signal?.aborted || turnCtx.queryHint.trim().length < 3 || (!live.memoryHandle && !live.knowledgeStore)) return '';
     try {
       const isNonOwner = engine.getSessionOverrides(turnCtx.sessionId)?.turnInputParty?.party === 'other';
       const memHandle = live.memoryHandle;
@@ -1268,8 +1281,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         judgmentPort: live.currentJudgmentPort,
         getExtraSecrets: secretValuesProvider,
         history: getTurnInjectionHistory(),
+        ...(turnCtx.signal ? { signal: turnCtx.signal } : {}),
       });
-      if (live.daemonStopped || sink.isClosed() || !sink.getSession(turnCtx.sessionId)) {
+      if (turnCtx.signal?.aborted || live.daemonStopped || sink.isClosed() || !sink.getSession(turnCtx.sessionId)) {
         return '';
       }
       if (memHandle && injected.record.memoryIds.length > 0) {
@@ -1396,10 +1410,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               sessionId: ctx.session.id,
               turnNumber: turnNum,
               turnId: ctx.turnId,
+              requireOsContainment: () => policy.requiresOsContainment(),
             });
             if (!live.daemonStopped && !sink.isClosed() && !ctx.signal.aborted && sink.getSession(ctx.session.id)) {
               sink.commit([{ event: { type: 'checkpoint.created', checkpoint: cp }, sessionId: ctx.session.id }]);
-              void pruneHiddenCheckpoints(cwd).catch(() => {});
+              void pruneHiddenCheckpoints(cwd, {
+                requireOsContainment: () => policy.requiresOsContainment(),
+              }).catch(() => {});
             }
           } catch {
             // Non-fatal if git repo is empty or unavailable
@@ -1413,6 +1430,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           turnId: ctx.turnId,
           projectId: ctx.session.projectId,
           queryHint: ctx.prompt,
+          signal: ctx.signal,
         });
         if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted || !sink.getSession(ctx.session.id)) {
           throw new Error(`Daemon stopped, session deleted, or turn aborted before driver start: ${ctx.session.id}`);
@@ -1610,7 +1628,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 : attemptNonOwner
                   ? { party: 'other' as const, who: 'peer' }
                   : attemptOv?.turnInputParty;
-            const started = await driver.startSession({
+            const startSessionPromise = driver.startSession({
               sessionId: ctx.session.id,
               cwd,
               model: effectiveModel,
@@ -1621,6 +1639,37 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
               ...(mcpServers.length > 0 ? { mcpServers } : {}),
               ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
+            });
+            const started = await new Promise<DriverSession>((resolveStart, rejectStart) => {
+              let settled = false;
+              const onAbort = (): void => {
+                if (settled) return;
+                settled = true;
+                rejectStart(new Error(`Daemon stopped or turn aborted during driver startup: ${ctx.session.id}`));
+              };
+              if (ctx.signal.aborted) {
+                void startSessionPromise.then((late) => late.stop().catch(() => {}), () => {});
+                onAbort();
+                return;
+              }
+              ctx.signal.addEventListener('abort', onAbort, { once: true });
+              startSessionPromise.then(
+                (sess) => {
+                  ctx.signal.removeEventListener('abort', onAbort);
+                  if (settled) {
+                    void sess.stop().catch(() => {});
+                    return;
+                  }
+                  settled = true;
+                  resolveStart(sess);
+                },
+                (err) => {
+                  ctx.signal.removeEventListener('abort', onAbort);
+                  if (settled) return;
+                  settled = true;
+                  rejectStart(err);
+                },
+              );
             });
             let keepStarted = false;
             try {
@@ -1821,21 +1870,36 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const signals = [ctx.signal, req.signal, reqSignal].filter((s): s is AbortSignal => Boolean(s));
             const uniqueSignals = [...new Set(signals)];
             const effectiveSignal = uniqueSignals.length <= 1 ? uniqueSignals[0] : AbortSignal.any(uniqueSignals);
-            if (live.daemonStopped || sink.isClosed() || effectiveSignal?.aborted) {
+            if (live.daemonStopped || sink.isClosed() || effectiveSignal?.aborted || !isCurrentTurnActive()) {
               return { approved: false, scope: 'once' as const };
             }
             const extractedTargets = extractHarnessApprovalTargets(req);
-            const hasCommands = Boolean(req.command?.trim()) || extractedTargets.commands.length > 0;
+            const hasCommands =
+              Boolean(req.command?.trim())
+              || extractedTargets.commands.length > 0
+              || hasRawInputCommandPayload(req.rawInput);
             const effectiveRiskClass = resolveEffectiveHarnessRiskClass(
               req.riskClass,
               hasCommands,
               hasHarnessWritePayload(req.rawInput),
+              { kind: req.kind, acpKind: req.acpKind },
             );
-            const unverifiable = req.unverifiableReason ?? detectUnverifiableCommand({
-              ...req,
-              riskClass: effectiveRiskClass,
-            });
-            const taintSpec = req.rawInput ? extractOutgoingTaintSpecForTool(req.toolName, req.rawInput) : undefined;
+            const mergedTargetPaths = [
+              ...new Set([
+                ...(req.targetPaths ?? []),
+                ...extractedTargets.targetPaths,
+              ]),
+            ];
+            const effectiveCommand = req.command ?? extractedTargets.primaryCommand;
+            const effectiveRawInput = extractedTargets.normalizedRawInput ?? req.rawInput;
+            const unverifiable =
+              req.unverifiableReason
+              ?? extractedTargets.unverifiableReason
+              ?? detectUnverifiableCommand({
+                ...req,
+                riskClass: effectiveRiskClass,
+              });
+            const taintSpec = effectiveRawInput ? extractOutgoingTaintSpecForTool(req.toolName, effectiveRawInput) : undefined;
             const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
             const turnGateParty = effectiveGateTurnInputParty(ctx.session.id);
             const decision = await engine.gateToolAction({
@@ -1846,9 +1910,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               riskClass: effectiveRiskClass,
               summary: req.summary,
               workspaceRoot: cwd,
-              command: req.command,
-              targetPaths: req.targetPaths,
-              rawInput: req.rawInput,
+              command: effectiveCommand,
+              targetPaths: mergedTargetPaths.length > 0 ? mergedTargetPaths : req.targetPaths,
+              rawInput: effectiveRawInput,
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
               ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
@@ -1860,7 +1924,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               autonomous: isTurnAutonomous,
               signal: effectiveSignal,
             });
-            if (live.daemonStopped || sink.isClosed() || effectiveSignal?.aborted) {
+            if (live.daemonStopped || sink.isClosed() || effectiveSignal?.aborted || !isCurrentTurnActive()) {
               return { approved: false, scope: 'once' as const };
             }
             return {

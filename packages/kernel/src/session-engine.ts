@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
@@ -42,6 +43,13 @@ import {
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import type { EventSink, OutboxReplayClass, OutboxRow } from './event-sink.ts';
+
+/**
+ * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining
+ * (`drainOutbox` -> `runEffectRow`) from whatever caller ALS context triggered `sendMessage`
+ * (e.g. a workflow step's `workflowCallStack` or an HTTP/WS request's `requestPrincipalStorage`).
+ */
+const runDetachedFromAsyncContext = AsyncLocalStorage.snapshot();
 
 const UNSAFE_REMEMBERED_PATH_CHARS_RE = /[*?\[$`\0\r\n]/;
 
@@ -696,6 +704,7 @@ export class SessionEngine {
     sessionId: string,
     content: string,
     attachments?: readonly AttachmentRecord[] | undefined,
+    options?: { readonly explicitOwnerTurn?: boolean | undefined } | undefined,
   ): { readonly messageId: string; readonly steered: boolean } {
     const session = this.sink.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
@@ -704,7 +713,8 @@ export class SessionEngine {
     if (!trimmed) throw new Error('Steer content cannot be empty');
 
     if (session.status === 'idle' && !this.isSessionPaused?.(sessionId)) {
-      const { userMessageId } = this.startTurnInternal(session, trimmed, undefined, true, attachments);
+      const explicitOwnerTurn = options?.explicitOwnerTurn ?? true;
+      const { userMessageId } = this.startTurnInternal(session, trimmed, undefined, explicitOwnerTurn, attachments);
       return { messageId: userMessageId, steered: false };
     }
 
@@ -1997,6 +2007,10 @@ export class SessionEngine {
   }
 
   async drainOutbox(): Promise<void> {
+    return runDetachedFromAsyncContext(() => this.drainOutboxDetached());
+  }
+
+  private async drainOutboxDetached(): Promise<void> {
     if (this.disposed || this.sink.isClosed() || this.drainingOutbox) return;
     this.drainingOutbox = true;
     try {
@@ -2008,7 +2022,7 @@ export class SessionEngine {
         if (rows.length === 0) break;
         for (const row of rows) {
           this.activeEffectIds.add(row.id);
-          void this.runEffectRow(row).finally(() => {
+          void runDetachedFromAsyncContext(() => this.runEffectRow(row)).finally(() => {
             this.activeEffectIds.delete(row.id);
             if (!this.disposed && !this.sink.isClosed()) {
               void this.drainOutbox();

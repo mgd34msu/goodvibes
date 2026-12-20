@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
+  assertNotGoodVibesProductHome,
   buildSanitizedEnv,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
@@ -480,8 +481,11 @@ function extractToolsArray(res: unknown): RawMcpTool[] {
   return out;
 }
 
+const MAX_PENDING_SERVER_REQUESTS = 16;
+
 function isValidJsonRpcRequest(msg: JsonRpcMessage): boolean {
-  return msg.jsonrpc === '2.0' && typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null;
+  const validId = typeof msg.id === 'string' || (typeof msg.id === 'number' && Number.isFinite(msg.id));
+  return msg.jsonrpc === '2.0' && typeof msg.method === 'string' && validId;
 }
 
 function isValidJsonRpcResponse(msg: JsonRpcMessage): boolean {
@@ -767,10 +771,13 @@ async function cancelResponseBody(resp: Response | undefined): Promise<void> {
 export class McpStdioPluginClient {
   private proc?: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | undefined;
   private mcpTmpDir?: string | undefined;
+  private teardownPromise?: Promise<void> | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private closed = false;
   private pinnedDigest?: string | undefined;
+  private serverRequestChain: Promise<void> = Promise.resolve();
+  private queuedServerRequests = 0;
 
   constructor(readonly config: McpServerConfig) {
     validateMcpServerId(config.id);
@@ -784,6 +791,54 @@ export class McpStdioPluginClient {
     try { proc.kill(sig); } catch { /* exited */ }
   }
 
+  private beginProcTeardown(
+    proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>,
+    tmpDirToClean: string | undefined,
+  ): Promise<void> {
+    const run = (async (): Promise<void> => {
+      const signalChild = (sig: NodeJS.Signals): void => {
+        this.killProcessGroup(proc, sig);
+      };
+      try { proc.stdin.end(); } catch { /* ignore */ }
+      signalChild('SIGTERM');
+      let exited = false;
+      const exitPromise = proc.exited.then(() => {
+        exited = true;
+      });
+      let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolve) => {
+          sigkillTimer = setTimeout(resolve, 500);
+          (sigkillTimer as unknown as { unref?: () => void }).unref?.();
+        }),
+      ]);
+      if (sigkillTimer) clearTimeout(sigkillTimer);
+      if (!exited) {
+        signalChild('SIGKILL');
+        let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          exitPromise,
+          new Promise<void>((resolve) => {
+            postKillTimer = setTimeout(resolve, 500);
+            (postKillTimer as unknown as { unref?: () => void }).unref?.();
+          }),
+        ]);
+        if (postKillTimer) clearTimeout(postKillTimer);
+      }
+      if (tmpDirToClean) {
+        try { rmSync(tmpDirToClean, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    })();
+    this.teardownPromise = run;
+    void run.finally(() => {
+      if (this.teardownPromise === run) {
+        this.teardownPromise = undefined;
+      }
+    });
+    return run;
+  }
+
   getToolsDigest(): string | undefined {
     return this.pinnedDigest;
   }
@@ -791,8 +846,14 @@ export class McpStdioPluginClient {
   async start(): Promise<void> {
     if (this.proc) return;
     this.closed = false;
+    if (this.teardownPromise) {
+      await this.teardownPromise;
+      if (this.closed) throw new Error(`MCP server "${this.config.id}" stopped during start`);
+      if (this.proc) return;
+    }
     const [bin, ...args] = this.config.command ?? [];
     if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
+    assertNotGoodVibesProductHome(resolve(this.config.cwd), `MCP server "${this.config.id}" working directory`);
     const mcpTmpDir = mkdtempSync(join(tmpdir(), 'gv-mcp-'));
     let keepHostTmpDir = true;
     let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
@@ -911,8 +972,27 @@ export class McpStdioPluginClient {
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
             const msg = parsed as JsonRpcMessage;
             if (isValidJsonRpcRequest(msg)) {
-              void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation)
-                .then((reply) => {
+              if (this.queuedServerRequests >= MAX_PENDING_SERVER_REQUESTS) {
+                if (this.proc === proc && !this.closed) {
+                  try {
+                    proc.stdin.write(
+                      `${JSON.stringify({
+                        jsonrpc: '2.0',
+                        id: msg.id,
+                        error: { code: -32000, message: 'Too many concurrent server-initiated requests' },
+                      })}\n`,
+                    );
+                  } catch {
+                    // child stdin closed
+                  }
+                }
+                continue;
+              }
+              this.queuedServerRequests += 1;
+              this.serverRequestChain = this.serverRequestChain
+                .then(async () => {
+                  if (this.proc !== proc || this.closed) return;
+                  const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
                   if (reply && this.proc === proc && !this.closed) {
                     try {
                       proc.stdin.write(`${JSON.stringify(reply)}\n`);
@@ -923,6 +1003,9 @@ export class McpStdioPluginClient {
                 })
                 .catch(() => {
                   // ignore elicitation handler/write failures on closing child
+                })
+                .finally(() => {
+                  this.queuedServerRequests = Math.max(0, this.queuedServerRequests - 1);
                 });
               continue;
             }
@@ -942,13 +1025,18 @@ export class McpStdioPluginClient {
     } catch {
       // stream closed on kill or plugin exit
     } finally {
+      await reader.cancel().catch(() => {});
       reader.releaseLock();
       if (this.proc === proc) {
+        const tmpDirToClean = this.mcpTmpDir;
         this.proc = undefined;
+        this.mcpTmpDir = undefined;
         for (const p of this.pending.values()) {
           p.reject(new Error(`MCP plugin "${this.config.id}" disconnected`));
         }
         this.pending.clear();
+        // Ensure a child that closes stdout without exiting is terminated and never detached from stop()
+        void this.beginProcTeardown(proc, tmpDirToClean);
       }
     }
   }
@@ -1020,38 +1108,13 @@ export class McpStdioPluginClient {
     }
     this.pending.clear();
     if (proc) {
-      const signalChild = (sig: NodeJS.Signals): void => {
-        this.killProcessGroup(proc, sig);
-      };
-      try { proc.stdin.end(); } catch { /* ignore */ }
-      signalChild('SIGTERM');
-      let exited = false;
-      const exitPromise = proc.exited.then(() => {
-        exited = true;
-      });
-      let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        exitPromise,
-        new Promise<void>((resolve) => {
-          sigkillTimer = setTimeout(resolve, 500);
-          (sigkillTimer as unknown as { unref?: () => void }).unref?.();
-        }),
-      ]);
-      if (sigkillTimer) clearTimeout(sigkillTimer);
-      if (!exited) {
-        signalChild('SIGKILL');
-        let postKillTimer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([
-          exitPromise,
-          new Promise<void>((resolve) => {
-            postKillTimer = setTimeout(resolve, 500);
-            (postKillTimer as unknown as { unref?: () => void }).unref?.();
-          }),
-        ]);
-        if (postKillTimer) clearTimeout(postKillTimer);
+      await this.beginProcTeardown(proc, tmpDirToClean);
+    } else if (this.teardownPromise) {
+      await this.teardownPromise;
+      if (tmpDirToClean) {
+        try { rmSync(tmpDirToClean, { recursive: true, force: true }); } catch { /* ignore */ }
       }
-    }
-    if (tmpDirToClean) {
+    } else if (tmpDirToClean) {
       try { rmSync(tmpDirToClean, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   }
@@ -1087,6 +1150,8 @@ export class McpHttpSseClient {
   private readonly pending = new Map<number, PendingRpc>();
   private closed = false;
   private oauthToken?: McpOAuthTokenRecord | undefined;
+  private serverRequestChain: Promise<void> = Promise.resolve();
+  private queuedServerRequests = 0;
 
   constructor(
     readonly config: McpServerConfig,
@@ -1140,6 +1205,9 @@ export class McpHttpSseClient {
           ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
           : {}),
     });
+    if (this.closed) {
+      throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+    }
     const url = sseDest.url.toString();
     this.sseUrl = url;
     this.sseAbort?.abort();
@@ -1147,6 +1215,9 @@ export class McpHttpSseClient {
     this.sseAbort = abort;
 
     const openSseStream = async (allowOAuthRetry: boolean): Promise<Response> => {
+      if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
+        throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+      }
       const r = await sendMcpHttpRequest(this.fetchImpl, sseDest, {
         method: 'GET',
         headers: mergeMcpProtocolHeaders(this.buildAuthHeaders(url), {
@@ -1175,32 +1246,66 @@ export class McpHttpSseClient {
     };
 
     const resp = await openSseStream(true);
+    if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
+      await cancelResponseBody(resp);
+      throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+    }
     try {
       const endpointReady = new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`MCP HTTP+SSE "${this.config.id}" timed out waiting for endpoint event`)), 15_000);
+        let settled = false;
+        const finishResolve = (ep: string): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          abort.signal.removeEventListener('abort', onAbort);
+          resolve(ep);
+        };
+        const finishReject = (err: Error): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          abort.signal.removeEventListener('abort', onAbort);
+          reject(err);
+        };
+        const onAbort = (): void => {
+          finishReject(new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`));
+        };
+        const timer = setTimeout(
+          () => finishReject(new Error(`MCP HTTP+SSE "${this.config.id}" timed out waiting for endpoint event`)),
+          15_000,
+        );
         (timer as unknown as { unref?: () => void }).unref?.();
+        if (abort.signal.aborted) {
+          onAbort();
+          return;
+        }
+        abort.signal.addEventListener('abort', onAbort, { once: true });
         void this.consumeSse(
           resp.body!,
           abort,
-          (ep) => {
-            clearTimeout(timer);
-            resolve(ep);
-          },
-          (err) => {
-            clearTimeout(timer);
-            reject(err);
-          },
+          finishResolve,
+          finishReject,
         );
       });
 
       const advertised = await endpointReady;
-      this.messageEndpoint = await validateSseEndpointUrl(url, advertised, this.fetchImpl !== fetch, this.config.dnsLookupFn);
+      if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
+        throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+      }
+      const validatedEndpoint = await validateSseEndpointUrl(url, advertised, this.fetchImpl !== fetch, this.config.dnsLookupFn);
+      if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
+        throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+      }
+      this.messageEndpoint = validatedEndpoint;
 
       await this.request('initialize', {
         protocolVersion: '2024-11-05',
         clientInfo: CLIENT_INFO,
         capabilities: this.config.onElicitation ? { elicitation: {} } : {},
       });
+      if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
+        throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+      }
       await this.notify('notifications/initialized', {});
     } catch (err) {
       await this.stop();
@@ -1248,6 +1353,10 @@ export class McpHttpSseClient {
       const error = err instanceof Error ? err : new Error(String(err));
       if (!resolvedEndpoint) onEndpointError(error);
     } finally {
+      if (!abort.signal.aborted) {
+        abort.abort();
+      }
+      await reader.cancel().catch(() => {});
       reader.releaseLock();
       if (this.sseAbort === abort) {
         this.sseAbort = undefined;
@@ -1272,11 +1381,31 @@ export class McpHttpSseClient {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const msg = parsed as JsonRpcMessage;
     if (isValidJsonRpcRequest(msg)) {
-      void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation).then((reply) => {
-        if (reply && this.messageEndpoint && !this.closed) {
-          void this.postRaw(reply).then((r) => cancelResponseBody(r)).catch(() => {});
+      if (this.queuedServerRequests >= MAX_PENDING_SERVER_REQUESTS) {
+        if (this.messageEndpoint && !this.closed) {
+          void this.postRaw({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32000, message: 'Too many concurrent server-initiated requests' },
+          })
+            .then((r) => cancelResponseBody(r))
+            .catch(() => {});
         }
-      });
+        return;
+      }
+      this.queuedServerRequests += 1;
+      this.serverRequestChain = this.serverRequestChain
+        .then(async () => {
+          if (!this.messageEndpoint || this.closed) return;
+          const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
+          if (reply && this.messageEndpoint && !this.closed) {
+            await this.postRaw(reply).then((r) => cancelResponseBody(r)).catch(() => {});
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.queuedServerRequests = Math.max(0, this.queuedServerRequests - 1);
+        });
       return;
     }
     if (typeof msg.id === 'number' && isValidJsonRpcResponse(msg)) {
@@ -1318,8 +1447,12 @@ export class McpHttpSseClient {
   }
 
   private async postRaw(payload: unknown, allowOAuthRetry = true): Promise<Response> {
-    if (!this.messageEndpoint) throw new Error(`MCP HTTP+SSE "${this.config.id}" is not started`);
-    const dest = await resolveSafeServiceDestination(this.messageEndpoint, `MCP HTTP+SSE server "${this.config.id}" endpoint`, {
+    const endpoint = this.messageEndpoint;
+    const abort = this.sseAbort;
+    if (this.closed || !endpoint || !abort || abort.signal.aborted) {
+      throw new Error(`MCP HTTP+SSE "${this.config.id}" is not started`);
+    }
+    const dest = await resolveSafeServiceDestination(endpoint, `MCP HTTP+SSE server "${this.config.id}" endpoint`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.config.dnsLookupFn
@@ -1328,10 +1461,11 @@ export class McpHttpSseClient {
           ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
           : {}),
     });
+    if (this.closed || this.sseAbort !== abort || abort.signal.aborted || !this.messageEndpoint) {
+      throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped`);
+    }
     const authTargetUrl = this.resolvePostOAuthTargetUrl();
-    const signal = this.sseAbort
-      ? AbortSignal.any([this.sseAbort.signal, AbortSignal.timeout(30_000)])
-      : AbortSignal.timeout(30_000);
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]);
     const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
       headers: mergeMcpProtocolHeaders(this.buildAuthHeaders(authTargetUrl), {
@@ -1349,7 +1483,7 @@ export class McpHttpSseClient {
     if (resp.status === 401) {
       const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
       await cancelResponseBody(resp);
-      if (allowOAuthRetry && (await this.tryRefreshOAuthOn401(authTargetUrl))) {
+      if (allowOAuthRetry && !this.closed && this.sseAbort === abort && (await this.tryRefreshOAuthOn401(authTargetUrl))) {
         return this.postRaw(payload, false);
       }
       throw new McpUnauthorizedError(this.config.id, challenge);
@@ -1706,6 +1840,9 @@ export class McpHttpClient {
       throw new Error(`MCP HTTP "${this.config.id}" is stopped`);
     }
     const dest = await this.resolveDestination();
+    if (this.closed || this.lifecycleAbort.signal.aborted) {
+      throw new Error(`MCP HTTP "${this.config.id}" is stopped`);
+    }
     const url = dest.url.toString();
     const id = this.nextId++;
     const isInit = internalOpts?.isInitialize ?? method === 'initialize';
@@ -1828,7 +1965,9 @@ export class McpHttpClient {
   }
 
   private async notify(method: string, params: unknown): Promise<void> {
+    if (this.closed || this.lifecycleAbort.signal.aborted) return;
     const dest = await this.resolveDestination();
+    if (this.closed || this.lifecycleAbort.signal.aborted) return;
     const url = dest.url.toString();
     const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
@@ -1869,13 +2008,38 @@ export class McpHttpClient {
     if (this.lifecycleAbort.signal.aborted) {
       this.lifecycleAbort = new AbortController();
     }
-    if (this.config.transport === 'sse') {
+    const startAbort = this.lifecycleAbort;
+    const startLegacySseDelegate = async (): Promise<void> => {
+      if (this.closed || startAbort.signal.aborted) {
+        throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+      }
       const sse = new McpHttpSseClient(
         { ...this.config, ...(this.oauthToken ? { oauthToken: this.oauthToken } : {}) },
         this.fetchImpl,
       );
-      await sse.start();
       this.legacySseDelegate = sse;
+      const onStop = (): void => {
+        void sse.stop();
+      };
+      startAbort.signal.addEventListener('abort', onStop, { once: true });
+      try {
+        await sse.start();
+        if (this.closed || startAbort.signal.aborted || this.legacySseDelegate !== sse) {
+          await sse.stop();
+          if (this.legacySseDelegate === sse) this.legacySseDelegate = undefined;
+          throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+        }
+      } catch (err) {
+        if (this.legacySseDelegate === sse) this.legacySseDelegate = undefined;
+        await sse.stop().catch(() => {});
+        throw err;
+      } finally {
+        startAbort.signal.removeEventListener('abort', onStop);
+      }
+    };
+
+    if (this.config.transport === 'sse') {
+      await startLegacySseDelegate();
       return;
     }
 
@@ -1886,10 +2050,16 @@ export class McpHttpClient {
         const discovered = (await this.request('server/discover', {}, { allowSessionRenew: false })) as {
           protocolVersion?: string;
         } | undefined;
+        if (this.closed || startAbort.signal.aborted) {
+          throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+        }
         if (discovered && (!discovered.protocolVersion || discovered.protocolVersion === LATEST_MCP_PROTOCOL_VERSION)) {
           return;
         }
       } catch (err) {
+        if (this.closed || startAbort.signal.aborted) {
+          throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+        }
         if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError) throw err;
         // Fall through to legacy Streamable HTTP handshake
       }
@@ -1897,22 +2067,26 @@ export class McpHttpClient {
 
     // Step 2: Try stateful Streamable HTTP `initialize` (2025-11-25)
     try {
+      if (this.closed || startAbort.signal.aborted) {
+        throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+      }
       await this.performLegacyInitialize();
+      if (this.closed || startAbort.signal.aborted) {
+        throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+      }
       if (this.config.enableStandaloneSse && this.mcpSessionId) {
         void this.openStandaloneSseStream().catch(() => {});
       }
       return;
     } catch (err) {
+      if (this.closed || startAbort.signal.aborted) {
+        throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+      }
       if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError) throw err;
       const status = (err as { status?: number }).status;
       if (status === 404 || status === 405) {
         // Step 3: Auto-fallback to legacy 2024-11-05 HTTP+SSE (preserve any refreshed OAuth token)
-        const sse = new McpHttpSseClient(
-          { ...this.config, ...(this.oauthToken ? { oauthToken: this.oauthToken } : {}) },
-          this.fetchImpl,
-        );
-        await sse.start();
-        this.legacySseDelegate = sse;
+        await startLegacySseDelegate();
         return;
       }
       throw err;
@@ -2011,10 +2185,12 @@ export class McpHttpClient {
             }
           }
         } catch {
-          // Do not retry read errors
+          // Do not retry read errors; abort request so pinned HTTP socket is immediately torn down
+          if (!abort.signal.aborted) abort.abort();
           this.standaloneSseStatus = 'closed';
           return;
         } finally {
+          await reader.cancel().catch(() => {});
           reader.releaseLock();
         }
         // Do not retry 0-event streams
@@ -2056,6 +2232,7 @@ export class McpHttpClient {
         });
       }
     } finally {
+      if (!abort.signal.aborted) abort.abort();
       this.lifecycleAbort.signal.removeEventListener('abort', onLifecycleAbort);
       if (this.standaloneSseAbort === abort) {
         this.standaloneSseAbort = undefined;

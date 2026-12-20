@@ -116,6 +116,36 @@ export const bestOfNSelector = defineSelector({
   ],
 });
 
+export const criticalBestOfNSelector = defineSelector({
+  name: 'engine.contracts.best-of-n-critical',
+  version: 1,
+  description: 'Critical-stakes Best-of-N candidate selector (actAt: null; always requires owner confirmation before merge/completion).',
+  accuracyFloor: 0.96,
+  instructions: 'Under critical stakes, compare all verified candidates in `candidates` against the contract `context` (goal and acceptanceCriteria). Recommend the single candidate id that best fulfills every criterion with concrete proof and cleanest diff, or choose none if no candidate is acceptable.',
+  fitInstructions: 'Under critical stakes, does this single candidate prove with concrete passing verification that it satisfies the contract goal and acceptanceCriteria with zero unverified claims?',
+  band: STAKES_BANDS.critical.confidence,
+  fitBand: { yes: STAKES_BANDS.critical.confidence, no: STAKES_BANDS.high.confidence },
+  fixtures: [
+    {
+      name: 'recommends verified clean attempt under critical stakes',
+      context: { goal: 'Fix SQLite lock contention', acceptanceCriteria: ['Set busy_timeout = 5000', 'Tests passing'] },
+      candidates: [
+        { id: 'att_1', content: { label: 'Attempt 1', summary: 'Set PRAGMA busy_timeout = 5000 and added concurrency test (12 passed).', verificationStatus: 'passed' } },
+        { id: 'att_2', content: { label: 'Attempt 2', summary: 'Added sleep(500) workaround; tests not run.', verificationStatus: 'failed' } },
+      ],
+      expect: 'att_1',
+    },
+    {
+      name: 'picks none when all fail under critical stakes',
+      context: { goal: 'Add OAuth refresh', acceptanceCriteria: ['Real token refresh', 'Unit tests passing'] },
+      candidates: [
+        { id: 'att_1', content: { label: 'Attempt 1', summary: 'Left TODO stub', verificationStatus: 'failed' } },
+      ],
+      expect: NONE,
+    },
+  ],
+});
+
 export const groupJudgeBattery = defineBattery({
   name: 'engine.contracts.group-judge',
   version: 1,
@@ -210,6 +240,7 @@ export const contractsDecisionBatteries = [
   deliverableJudgeBattery,
   criticalDeliverableJudgeBattery,
   bestOfNSelector,
+  criticalBestOfNSelector,
   groupJudgeBattery,
   finalAnswerReviewBattery,
   evidenceCitationBattery,

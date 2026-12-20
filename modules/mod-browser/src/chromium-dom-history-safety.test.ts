@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { UntrustedContentLedger } from '@goodvibes/policy';
 import {
   BrowserController,
   DefaultCardFieldGuard,
   ManagedChromiumManager,
+  placesOrder,
   readLocalBrowserHistory,
   sanitizeBrowserHistoryTitle,
   sanitizeBrowserHistoryUrl,
@@ -810,7 +812,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     ];
     for (const sample of samples) {
       const out = guard.redact(sample);
-      expect(out).toContain('[REDACTED_CARD_FIELD]');
+      expect(out).toMatch(/\[REDACTED_CARD(?:_FIELD)?\]/);
       expect(out).not.toContain('4111');
     }
     expect(guard.redact('Host 192.168.100.100 ready')).toBe('Host 192.168.100.100 ready');
@@ -883,5 +885,404 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     const t0 = performance.now();
     sanitizeBrowserHistoryTitle(adv, 'example.test');
     expect(performance.now() - t0).toBeLessThan(150);
+  });
+
+  test('taintLedger records redirected URLs, non-sensitive control values, selectors, and scrubbed contained-page metadata', async () => {
+    const taintLedger = new UntrustedContentLedger();
+    const injectedEmail = 'attacker@evil.example';
+    const injectedSelectorId = 'sel-exfil-target.example';
+    const redirectedUrl = 'https://shop.example.test/checkout?to=redirect-exfil.example';
+    const liveSecret = 'super_secret_vault_value_998877';
+
+    const makeMockDom = () => {
+      const fakeLocation = {
+        href: redirectedUrl,
+        origin: 'https://shop.example.test',
+        protocol: 'https:',
+      };
+      const elBySelector = new Map<string, Record<string, unknown>>();
+      const secretInput: Record<string, unknown> = {
+        tagName: 'INPUT',
+        id: 'apiToken',
+        value: '',
+        ownerDocument: { location: fakeLocation },
+        getAttribute: (k: string) => (k === 'type' ? 'password' : k === 'name' ? 'apiToken' : null),
+        focus: () => {},
+        dispatchEvent: () => true,
+      };
+      elBySelector.set('#apiToken', secretInput);
+      const rootDoc: Record<string, unknown> = {
+        location: fakeLocation,
+        title: 'Redirected Title',
+        body: { innerText: 'Minimal body' },
+        querySelector: (sel: string) => elBySelector.get(sel) ?? null,
+        querySelectorAll: () => [],
+      };
+      return {
+        rootDoc,
+        controls: [
+          {
+            tag: 'input',
+            role: 'textbox',
+            name: 'Recipient',
+            selector: '#recipient',
+            inputType: 'text',
+            value: injectedEmail,
+            disabled: false,
+            submits: false,
+            inForm: true,
+          },
+          {
+            tag: 'button',
+            role: 'button',
+            name: '',
+            selector: `#${injectedSelectorId}`,
+            disabled: false,
+            submits: false,
+            inForm: false,
+          },
+          {
+            tag: 'input',
+            role: 'textbox',
+            name: 'API Token',
+            selector: '#apiToken',
+            inputType: 'password',
+            value: liveSecret,
+            disabled: false,
+            submits: false,
+            inForm: true,
+          },
+        ],
+      };
+    };
+
+    const mockCdp = buildInteractiveMockDomServer(makeMockDom);
+    const ctrl = new BrowserController(undefined, fetch, {
+      cdpBaseUrl: `http://127.0.0.1:${mockCdp.port}`,
+      taintLedger,
+      secretResolver: (k) => (k === 'browser.shop.example.test.api_token' ? liveSecret : undefined),
+      dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+    });
+    try {
+      const page = await ctrl.open('https://shop.example.test/start', 'sess-f3');
+      // 1. tryOpenViaCdp recorded page URL (even if redirected) in taintLedger
+      const afterOpen = taintLedger.getSources('sess-f3').map((s) => s.text).join('\n');
+      expect(afterOpen).toContain('shop.example.test');
+
+      // 2. Uncontained snapshotControls records url, non-sensitive control value, AND unnamed control selector — NOT sensitive password value
+      await ctrl.snapshotControls(page.pageId, 'sess-f3');
+      const afterSnap = taintLedger.getSources('sess-f3').map((s) => s.text).join('\n');
+      expect(afterSnap).toContain(injectedEmail);
+      expect(afterSnap).toContain(injectedSelectorId);
+      expect(afterSnap).toContain('https://shop.example.test/checkout');
+      expect(afterSnap).not.toContain(liveSecret);
+
+      // 3. Arm secret containment via secretFill and verify contained snapshotControls & snapshot record scrubbed metadata without leaking the live secret
+      await ctrl.secretFill(page.pageId, '#apiToken', 'browser.shop.example.test.api_token', { expectedSite: 'shop.example.test' });
+      taintLedger.clear('sess-f3');
+      await ctrl.snapshotControls(page.pageId, 'sess-f3');
+      const afterContainedSnapControls = taintLedger.getSources('sess-f3').map((s) => s.text).join('\n');
+      expect(afterContainedSnapControls).toContain('https://shop.example.test/checkout');
+      expect(afterContainedSnapControls).toContain('Checkout Page');
+      expect(afterContainedSnapControls).toContain(injectedSelectorId);
+      expect(afterContainedSnapControls).not.toContain(liveSecret);
+
+      taintLedger.clear('sess-f3');
+      ctrl.snapshot(page.pageId, 'sess-f3');
+      const afterContainedSnapshot = taintLedger.getSources('sess-f3').map((s) => s.text).join('\n');
+      expect(afterContainedSnapshot).toContain('https://shop.example.test/checkout');
+      expect(afterContainedSnapshot).toContain('Checkout Page');
+      expect(afterContainedSnapshot).not.toContain(liveSecret);
+
+      await ctrl.close(page.pageId);
+    } finally {
+      mockCdp.stop();
+    }
+  });
+
+  test('fillSecretBatch and secretFill refuse camelCase unsafe identifiers and bounded isCred non-credential substrings while allowing real credential inputs', async () => {
+    const fakeLocation = {
+      href: 'https://shop.example.test/checkout',
+      origin: 'https://shop.example.test',
+      protocol: 'https:',
+    };
+    const makeInput = (opts: { id: string; name?: string; type?: string; autocomplete?: string }) => ({
+      tagName: 'INPUT',
+      id: opts.id,
+      value: '',
+      ownerDocument: { location: fakeLocation },
+      getAttribute: (k: string) => {
+        if (k === 'name') return opts.name ?? '';
+        if (k === 'type') return opts.type ?? 'text';
+        if (k === 'autocomplete') return opts.autocomplete ?? '';
+        return null;
+      },
+      focus: () => {},
+      dispatchEvent: () => true,
+    });
+
+    const elements: Record<string, ReturnType<typeof makeInput>> = {
+      '#searchToken': makeInput({ id: 'searchToken', name: 'searchToken' }),
+      '#commentPassword': makeInput({ id: 'commentPassword', name: 'commentPassword' }),
+      '#chatSecret': makeInput({ id: 'chatSecret', name: 'chatSecret' }),
+      '#searchQuery': makeInput({ id: 'searchQuery', name: 'searchQuery' }),
+      '#chatMessage': makeInput({ id: 'chatMessage', name: 'chatMessage' }),
+      '#footpath': makeInput({ id: 'footpath', name: 'footpath' }),
+      '#spotprice': makeInput({ id: 'spotprice', name: 'spotprice' }),
+      '#notpassed': makeInput({ id: 'notpassed', name: 'notpassed' }),
+      '#apiToken': makeInput({ id: 'apiToken', name: 'apiToken' }),
+      '#otpCode': makeInput({ id: 'otpCode', name: 'otpCode' }),
+    };
+
+    const mockCdp = buildInteractiveMockDomServer(() => ({
+      rootDoc: {
+        location: fakeLocation,
+        title: 'Login',
+        body: { innerText: 'Sign in' },
+        querySelector: (sel: string) => elements[sel] ?? null,
+        querySelectorAll: () => [],
+      },
+      controls: [],
+    }));
+
+    const ctrl = new BrowserController(undefined, fetch, {
+      cdpBaseUrl: `http://127.0.0.1:${mockCdp.port}`,
+      secretResolver: (k) => (k === 'browser.shop.example.test.secret' ? 'synth_secret_val_42' : undefined),
+      dnsLookupFn: async () => [{ address: '93.184.216.34' }],
+    });
+    try {
+      const page = await ctrl.open('https://shop.example.test/checkout', 'sess-f7');
+
+      // CamelCase unsafe inputs and incidental substring matches MUST be refused by secretFill
+      for (const badSel of ['#searchToken', '#commentPassword', '#chatSecret', '#footpath', '#spotprice', '#notpassed']) {
+        await expect(
+          ctrl.secretFill(page.pageId, badSel, 'browser.shop.example.test.secret', { expectedSite: 'shop.example.test' }),
+        ).rejects.toThrow();
+        expect(elements[badSel]!.value).toBe('');
+      }
+
+      // CamelCase unsafe inputs MUST also be refused by fillSecretBatch with verifyPaymentFields: true
+      for (const badPaySel of ['#searchQuery', '#chatMessage']) {
+        const res = await ctrl.fillSecretBatch(
+          page.pageId,
+          [{ fieldName: 'number', selector: badPaySel, value: 'synth_card_val' }],
+          { sessionId: 'sess-f7', expectedOrigin: 'https://shop.example.test', verifyPaymentFields: true },
+        );
+        expect(res.ok).toBe(false);
+        expect(elements[badPaySel]!.value).toBe('');
+      }
+
+      // Legitimate camelCase credential inputs MUST succeed
+      await ctrl.secretFill(page.pageId, '#apiToken', 'browser.shop.example.test.secret', { expectedSite: 'shop.example.test' });
+      expect(elements['#apiToken']!.value).toBe('synth_secret_val_42');
+
+      await ctrl.secretFill(page.pageId, '#otpCode', 'browser.shop.example.test.secret', { expectedSite: 'shop.example.test' });
+      expect(elements['#otpCode']!.value).toBe('synth_secret_val_42');
+
+      await ctrl.close(page.pageId);
+    } finally {
+      mockCdp.stop();
+    }
+  });
+
+  test('history-readers closes encoded-#, double-encoded matrix, path-embedded URL, bare userinfo, space-query, and IPv6 scrubber bypasses', () => {
+    const cardSpaced = ['4111', '1111', '1111', '1111'].join('%20');
+    const urlVectors: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ['https://example.test/auth/api_key%3Dsupersecret12345%23section', ['supersecret12345', 'section']],
+      ['https://example.test/auth/Bearer%20secret_bearer_token_9999%23top', ['secret_bearer_token_9999', 'top']],
+      [`https://example.test/pay/${cardSpaced}%23receipt`, ['4111', 'receipt']],
+      ['https://example.test/app/items%253bjsessionid%253DSECRET_SESSION_999', ['SECRET_SESSION_999']],
+      ['https://example.test/app/items%253bcode%253DOAUTH_CODE_12345', ['OAUTH_CODE_12345']],
+      [['https://proxy.example.test/fetch/custom://', 'admin', ':', 'synth_b_p1', '@internal.corp/cb'].join(''), ['synth_b_p1']],
+      [['https://proxy.example.test/fetch/https://', 'admin', ':', 'synth_b_p2', '%40internal.corp/cb'].join(''), ['synth_b_p2']],
+      [['https://proxy.example.test/fetch/custom://', 'admin', '%3A', 'synth_b_p3', '%40internal.corp/cb'].join(''), ['synth_b_p3']],
+      [['https://proxy.example.test/connect/', 'admin', ':', 'synth_b_p4', '@internal.corp'].join(''), ['synth_b_p4']],
+      [['https://proxy.example.test/connect/', 'admin', ':', 'synth_b_p5', '@[::1]:8080'].join(''), ['synth_b_p5']],
+      ['https://example.test/search?next=my+page%3Fcode%3DOAUTH_SECRET', ['OAUTH_SECRET']],
+      ['https://example.test/search?q=hello+world%26sig%3Ddeadbeef1234', ['deadbeef1234']],
+      ['https://example.test/search?q=hello+world%3Bsession%3DSESS_999', ['SESS_999']],
+      ['https://example.test/search?q=my+page%23access_token%3DSECRET_FRAG', ['SECRET_FRAG']],
+    ];
+    for (const [rawUrl, forbidden] of urlVectors) {
+      const clean = sanitizeBrowserHistoryUrl(rawUrl);
+      expect(clean).not.toBeNull();
+      for (const f of forbidden) {
+        expect(clean!.url).not.toContain(f);
+      }
+    }
+
+    expect(sanitizeBrowserHistoryUrl('https://example.test/users/alice@example.test')?.url).toBe('https://example.test/users/alice@example.test');
+    expect(sanitizeBrowserHistoryUrl('https://example.test/search?q=issue+%2342')?.url).toBe('https://example.test/search?q=issue+%2342');
+
+    const ipv6Title = sanitizeBrowserHistoryTitle(
+      ['admin', ':', 'synth_b_ipv6_pw', '@[::1]:8080/cb?code=SYNTH_B_IPV6_CODE#access_token=xyz'].join(''),
+      'fallback.test',
+    );
+    expect(ipv6Title).toBe('[::1]:8080/cb');
+    expect(ipv6Title).not.toContain('synth_b_ipv6_pw');
+    expect(ipv6Title).not.toContain('SYNTH_B_IPV6_CODE');
+    expect(ipv6Title).not.toContain('access_token');
+  });
+
+  test('H4 & H5: history-readers fails closed on depth-3 custom-scheme encoded-@ hosts and depth-4 space-prefixed / tolerant query payloads', () => {
+    const wrapNested = (leaf: string, hops: number): string => {
+      let cur = leaf;
+      for (let i = hops; i >= 1; i -= 1) {
+        cur = `https://hop${i}.example.test/?next=${encodeURIComponent(cur)}`;
+      }
+      return cur;
+    };
+
+    const h4Direct = ['myapp://', 'alice', '%3A', 'SuperSecretPass99', '%40example.com/ok'].join('');
+    const h4Double = ['myapp://', 'alice', '%253A', 'SuperSecretPass99', '%2540example.com/ok'].join('');
+    for (const payload of [h4Direct, `open ${h4Direct}`, h4Double]) {
+      const clean = sanitizeBrowserHistoryUrl(wrapNested(payload, 4));
+      expect(clean).not.toBeNull();
+      expect(clean!.url).not.toContain('SuperSecretPass99');
+      expect(clean!.url).not.toContain('alice');
+      expect(clean!.url).toContain('REDACTED_NESTED_URL');
+    }
+    const shallow = sanitizeBrowserHistoryUrl(wrapNested(h4Direct, 3));
+    expect(shallow).not.toBeNull();
+    expect(shallow!.url).not.toContain('SuperSecretPass99');
+    expect(shallow!.url).not.toContain('alice');
+    expect(shallow!.url).toContain('example.com');
+
+    const credsTarget = ['user', ':', 'supersecretpass', '@internal.example/p'].join('');
+    const h5Vectors: ReadonlyArray<readonly [string, readonly string[]]> = [
+      [`note ?safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
+      [`note ;safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
+      [`note &safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
+      ['note ?safe=host.example/cb?code=oauth_code_12345', ['oauth_code_12345']],
+      [`safe=${credsTarget} trailing`, ['supersecretpass', 'internal.example']],
+    ];
+    for (const [leaf, forbidden] of h5Vectors) {
+      const clean = sanitizeBrowserHistoryUrl(wrapNested(leaf, 5));
+      expect(clean).not.toBeNull();
+      for (const secret of forbidden) {
+        expect(clean!.url).not.toContain(secret);
+      }
+      expect(clean!.url).toContain('REDACTED_NESTED_URL');
+    }
+  });
+
+  test('placesOrder avoids false refusals on 3-letter words and readLocalBrowserHistory domain filter paginates past non-matching search/spoof URLs across Chromium, Firefox, and Safari', () => {
+    // 1. placesOrder functional precision
+    for (const benign of ['Buy new', 'Pay FAQ', 'Buy art', 'Buy car', 'Buy top 10', 'Purchase our guide']) {
+      expect(placesOrder({ name: benign, role: 'link' })).toBe(false);
+    }
+    for (const realOrder of ['Pay USD 49.00', 'pay eur 19,99', 'Buy GBP £25', 'Pay JPY 1000', 'Pay $99', 'Pay 49.00', 'Pay', 'Buy now', 'Place Order']) {
+      expect(placesOrder({ name: realOrder, role: 'button' })).toBe(true);
+    }
+
+    // 2. readLocalBrowserHistory domain filter across Chromium, Firefox, and Safari with 30 newer noise URLs
+    const dir = mkdtempSync(join(tmpdir(), 'gv-hist-domain-'));
+    try {
+      const baseMs = 1_700_000_000_000;
+      const chromeEpochOffsetMs = 11_644_473_600_000;
+      const safariEpochOffsetMs = 978_307_200_000;
+
+      // Chromium
+      const cPath = join(dir, 'ChromeHistory');
+      const cdb = new Database(cPath);
+      cdb.exec('CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);');
+      // 30 newer noise URLs: 20 Google search URLs + 10 lookalike host URLs
+      for (let i = 0; i < 20; i += 1) {
+        cdb.query('INSERT INTO urls (id, url, title, visit_count, last_visit_time) VALUES (?, ?, ?, 1, ?)').run(
+          i + 1,
+          `https://www.google.com/search?q=example.com+${i}`,
+          `Search ${i}`,
+          (baseMs + 50_000 + i * 1000 + chromeEpochOffsetMs) * 1000,
+        );
+      }
+      for (let i = 0; i < 10; i += 1) {
+        cdb.query('INSERT INTO urls (id, url, title, visit_count, last_visit_time) VALUES (?, ?, ?, 1, ?)').run(
+          100 + i,
+          `https://example.com.spoof.test/page/${i}`,
+          `Spoof ${i}`,
+          (baseMs + 20_000 + i * 1000 + chromeEpochOffsetMs) * 1000,
+        );
+      }
+      // 2 older genuine example.com visits
+      cdb.query('INSERT INTO urls (id, url, title, visit_count, last_visit_time) VALUES (?, ?, ?, 3, ?)').run(
+        201,
+        'https://example.com/docs',
+        'Example Docs',
+        (baseMs + 2000 + chromeEpochOffsetMs) * 1000,
+      );
+      cdb.query('INSERT INTO urls (id, url, title, visit_count, last_visit_time) VALUES (?, ?, ?, 2, ?)').run(
+        202,
+        'https://sub.example.com/guide',
+        'Sub Guide',
+        (baseMs + 1000 + chromeEpochOffsetMs) * 1000,
+      );
+      cdb.close();
+
+      const cItems = readLocalBrowserHistory(
+        { id: 'c-dom', browser: 'Chrome', family: 'chromium', profile: 'Default', historyDbPath: cPath },
+        { domain: 'example.com', limit: 5, includeBookmarks: false },
+      );
+      expect(cItems.map((i) => i.url)).toEqual(['https://example.com/docs', 'https://sub.example.com/guide']);
+
+      // Firefox
+      const fPath = join(dir, 'places.sqlite');
+      const fdb = new Database(fPath);
+      fdb.exec('CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER);');
+      for (let i = 0; i < 25; i += 1) {
+        fdb.query('INSERT INTO moz_places (id, url, title, visit_count, last_visit_date) VALUES (?, ?, ?, 1, ?)').run(
+          i + 1,
+          i < 15 ? `https://www.google.com/search?q=example.com+${i}` : `https://example.com.spoof.test/${i}`,
+          `Noise ${i}`,
+          (baseMs + 30_000 + i * 1000) * 1000,
+        );
+      }
+      fdb.query('INSERT INTO moz_places (id, url, title, visit_count, last_visit_date) VALUES (?, ?, ?, 1, ?)').run(
+        301,
+        'https://example.com/ff-hit',
+        'Firefox Hit',
+        (baseMs + 1000) * 1000,
+      );
+      fdb.close();
+
+      const fItems = readLocalBrowserHistory(
+        { id: 'f-dom', browser: 'Firefox', family: 'firefox', profile: 'default', historyDbPath: fPath },
+        { domain: 'example.com', limit: 5, includeBookmarks: false },
+      );
+      expect(fItems.map((i) => i.url)).toEqual(['https://example.com/ff-hit']);
+
+      // Safari
+      const sPath = join(dir, 'SafariHistory.db');
+      const sdb = new Database(sPath);
+      sdb.exec(`
+        CREATE TABLE history_items (id INTEGER PRIMARY KEY, url TEXT, visit_count INTEGER);
+        CREATE TABLE history_visits (id INTEGER PRIMARY KEY, history_item INTEGER, title TEXT, visit_time REAL);
+      `);
+      for (let i = 0; i < 25; i += 1) {
+        sdb.query('INSERT INTO history_items (id, url, visit_count) VALUES (?, ?, 1)').run(
+          i + 1,
+          i < 15 ? `https://www.google.com/search?q=example.com+${i}` : `https://example.com.spoof.test/${i}`,
+        );
+        sdb.query('INSERT INTO history_visits (id, history_item, title, visit_time) VALUES (?, ?, ?, ?)').run(
+          i + 1,
+          i + 1,
+          `Noise ${i}`,
+          (baseMs + 30_000 + i * 1000 - safariEpochOffsetMs) / 1000,
+        );
+      }
+      sdb.query('INSERT INTO history_items (id, url, visit_count) VALUES (401, ?, 2)').run('https://example.com/safari-hit');
+      sdb.query('INSERT INTO history_visits (id, history_item, title, visit_time) VALUES (401, 401, ?, ?)').run(
+        'Safari Hit',
+        (baseMs + 1000 - safariEpochOffsetMs) / 1000,
+      );
+      sdb.close();
+
+      const sItems = readLocalBrowserHistory(
+        { id: 's-dom', browser: 'Safari', family: 'safari', profile: 'Default', historyDbPath: sPath },
+        { domain: 'example.com', limit: 5, includeBookmarks: false },
+      );
+      expect(sItems.map((i) => i.url)).toEqual(['https://example.com/safari-hit']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

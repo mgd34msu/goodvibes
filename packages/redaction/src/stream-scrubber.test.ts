@@ -491,4 +491,175 @@ describe('StreamingSecretScrubber', () => {
     expect(camelCvvLargeGapRes.full).not.toContain('4567');
     expect(camelCvvLargeGapRes.full).toContain('[REDACTED_CVV]');
   });
+
+  test('redacts secrets inside streaming OSC/DCS/SOS/PM/APC escape sequences including chunk splits, overflow, and whitespace-wait', () => {
+    const exactSecret = ['mySuper', 'Secret', '123'].join('');
+    const ghPat = ['ghp_', '1234567890', 'abcdefghijklmnopqrstuvwxyz'].join('');
+    const oscUrl = `\x1b]8;;https://user:${exactSecret}@example.com/repo\x07repo\x1b]8;;\x07`;
+    const oscPat = `\x1b]8;;https://${ghPat}@github.com/a/b\x07link\x1b]8;;\x07`;
+    const dcsPay = `\x1bPpassword=${exactSecret}\x1b\\ok`;
+
+    for (const size of [1, 7, 19]) {
+      const r1 = feedChunks(new StreamingSecretScrubber({ secretValues: [exactSecret] }), splitIntoChunks(oscUrl, size));
+      expect(r1.full, `oscUrl size=${size}`).not.toContain(exactSecret);
+      expect(r1.full, `oscUrl size=${size}`).toContain('\x07repo\x1b]8;;\x07');
+
+      const r2 = feedChunks(new StreamingSecretScrubber(), splitIntoChunks(oscPat, size));
+      expect(r2.full, `oscPat size=${size}`).not.toContain(ghPat);
+      expect(r2.full, `oscPat size=${size}`).toContain('[REDACTED_GITHUB_TOKEN]');
+
+      const r3 = feedChunks(new StreamingSecretScrubber(), splitIntoChunks(dcsPay, size));
+      expect(r3.full, `dcsPay size=${size}`).not.toContain(exactSecret);
+      expect(r3.full, `dcsPay size=${size}`).toContain('ok');
+    }
+
+    // Oversized incomplete OSC exceeding maxHoldbackChars still redacts secrets inside its payload without leaking
+    const longOsc = `\x1b]8;;https://example.com/${'a'.repeat(160)}?token=${ghPat}\x07link\x1b]8;;\x07`;
+    const longOscRes = feedChunks(new StreamingSecretScrubber({ maxHoldbackChars: 128 }), splitIntoChunks(longOsc, 40));
+    expect(longOscRes.full).not.toContain(ghPat);
+    expect(longOscRes.full).toContain('[REDACTED');
+    expect(longOscRes.full).toContain('\x07link\x1b]8;;\x07');
+
+    // Payload-bearing OSC hidden inside an oversized await_ws_value gap must never leak
+    const wsOscRes = feedChunks(new StreamingSecretScrubber({ maxHoldbackChars: 128 }), [
+      `secret=${' '.repeat(200)}`,
+      `\x1b]8;;https://user:${exactSecret}@example.com\x07 `,
+      'afterSecret999\n',
+    ]);
+    expect(wsOscRes.full).not.toContain(exactSecret);
+    expect(wsOscRes.full).not.toContain('afterSecret999');
+  });
+
+  test('holds back and redacts streaming payment cards preceded by non-card numbers separated by space or hyphen', () => {
+    const cardHead = ['4532', '0151', '1283'].join(' ');
+    const cardTail = ' 0366';
+
+    const dateScrubber = new StreamingSecretScrubber();
+    const c1 = dateScrubber.push(`2026-04-12 ${cardHead}`);
+    expect(c1).toBe('2026-04-12 ');
+    expect(c1).not.toContain('4532');
+    const c2 = dateScrubber.push(cardTail);
+    const tail = dateScrubber.flush();
+    expect(c1 + c2 + tail).toBe('2026-04-12 [REDACTED_CARD]');
+
+    const dashedFull = `Order 98765-${['4532', '0151', '1283', '0366'].join('-')} paid`;
+    for (const size of [1, 6, 17]) {
+      const { full, emittedChunks } = feedChunks(new StreamingSecretScrubber(), splitIntoChunks(dashedFull, size));
+      expect(full, `dashed size=${size}`).toBe('Order 98765-[REDACTED_CARD] paid');
+      for (const piece of emittedChunks) {
+        expect(piece, `dashed chunk leaked size=${size}`).not.toContain('4532');
+        expect(piece, `dashed chunk leaked size=${size}`).not.toContain('0366');
+      }
+    }
+  });
+
+  test('redacts overlapping registered exact secrets even when S2.length <= S1.length', () => {
+    const s1 = ['secret', 'alpha', '123456'].join('_'); // len 19
+    const s2 = ['56', 'my', 'password', '999'].join('_'); // len 18 <= 19
+    expect(s2.length).toBeLessThanOrEqual(s1.length);
+
+    const scrubber = new StreamingSecretScrubber({ secretValues: [s1, s2] });
+    const c1 = scrubber.push(s1);
+    expect(c1).toBe('');
+    const c2 = scrubber.push('_my_password_999 done');
+    const tail = scrubber.flush();
+    const full = c1 + c2 + tail;
+    expect(full).toBe('[REDACTED] done');
+    expect(full).not.toContain('my_password_999');
+    expect(full).not.toContain('secret_alpha');
+
+    // Equal-length overlap and 1-char-at-a-time streaming
+    const eq1 = ['token', 'first', 'abcd'].join('_'); // len 16
+    const eq2 = ['abcd', 'second', '9999'].join('_'); // len 16
+    const fullText = `pre ${eq1}_second_9999 post`;
+    for (const size of [1, 5, eq1.length + 4]) {
+      const res = feedChunks(new StreamingSecretScrubber({ secretValues: [eq1, eq2] }), splitIntoChunks(fullText, size));
+      expect(res.full, `eq overlap size=${size}`).toBe('pre [REDACTED] post');
+      expect(res.full).not.toContain('second_9999');
+    }
+  });
+
+  test('chunk split immediately after : or = following >256 chars of pre-delimiter whitespace still redacts the value', () => {
+    const secretVal = ['MY', 'PADDED', 'SECRET', 'VALUE'].join('_');
+
+    for (const gapLen of [260, 4200]) {
+      const pwRes = feedChunks(new StreamingSecretScrubber(), [
+        `password${' '.repeat(gapLen)}=`,
+        `${secretVal}\n`,
+      ]);
+      expect(pwRes.full, `password gap=${gapLen}`).not.toContain(secretVal);
+      expect(pwRes.full, `password gap=${gapLen}`).toContain('[REDACTED]');
+
+      const authRes = feedChunks(new StreamingSecretScrubber(), [
+        `Authorization${' '.repeat(gapLen)}:`,
+        ` CustomScheme ${secretVal}\n`,
+      ]);
+      expect(authRes.full, `Authorization gap=${gapLen}`).not.toContain(secretVal);
+      expect(authRes.full, `Authorization gap=${gapLen}`).not.toContain('CustomScheme');
+
+      const authWithOneSpaceRes = feedChunks(new StreamingSecretScrubber(), [
+        `Authorization${' '.repeat(gapLen)}: `,
+        `CustomScheme ${secretVal}\n`,
+      ]);
+      expect(authWithOneSpaceRes.full, `Authorization+space gap=${gapLen}`).not.toContain(secretVal);
+
+      const cookieRes = feedChunks(new StreamingSecretScrubber(), [
+        `Cookie${' '.repeat(gapLen)}:`,
+        ` sid=${secretVal}\n`,
+      ]);
+      expect(cookieRes.full, `Cookie gap=${gapLen}`).not.toContain(secretVal);
+
+      const cvvRes = feedChunks(new StreamingSecretScrubber(), [
+        `cvv${' '.repeat(gapLen)}=`,
+        '789',
+      ]);
+      expect(cvvRes.full, `cvv gap=${gapLen}`).not.toContain('789');
+      expect(cvvRes.full, `cvv gap=${gapLen}`).toContain('[REDACTED_CVV]');
+
+      const camelCvvRes = feedChunks(new StreamingSecretScrubber(), [
+        `cardCvv${' '.repeat(gapLen)}=`,
+        '4567',
+      ]);
+      expect(camelCvvRes.full, `cardCvv gap=${gapLen}`).not.toContain('4567');
+      expect(camelCvvRes.full, `cardCvv gap=${gapLen}`).toContain('[REDACTED_CVV]');
+    }
+  });
+
+  test('redacts streaming JSON-escaped and double-encoded inline credentials and CVVs across arbitrary chunk splits and holdback overflow', () => {
+    const pw = ['mySuper', 'Secret', '999'].join('');
+    const apiKey = ['raw', 'key', '123'].join('_');
+    const doubleEncoded = `Error: ${JSON.stringify({
+      payload: JSON.stringify({
+        password: pw,
+        api_key: apiKey,
+        cvv: '739',
+        cardCvv: '4567',
+        ok: true,
+      }),
+    })}`;
+
+    for (const size of [1, 3, 11]) {
+      const { full, emittedChunks } = feedChunks(new StreamingSecretScrubber(), splitIntoChunks(doubleEncoded, size));
+      expect(full, `doubleEncoded size=${size}`).not.toContain(pw);
+      expect(full, `doubleEncoded size=${size}`).not.toContain(apiKey);
+      expect(full, `doubleEncoded size=${size}`).not.toContain('739');
+      expect(full, `doubleEncoded size=${size}`).not.toContain('4567');
+      expect(full, `doubleEncoded size=${size}`).toContain('ok');
+      for (const piece of emittedChunks) {
+        expect(piece).not.toContain(pw.slice(0, 5));
+        expect(piece).not.toContain(apiKey.slice(0, 5));
+      }
+    }
+
+    // Oversized JSON-escaped quoted credential value (> maxHoldbackChars) with inner escaped quote `\\\"` transitions cleanly to escaped_quoted swallow
+    const hugeInner = JSON.stringify({
+      password: `${'z'.repeat(200)}"LEAKED_AFTER_INNER_QUOTE`,
+      after: 'visible_tail',
+    });
+    const hugeOuter = JSON.stringify({ payload: hugeInner });
+    const hugeRes = feedChunks(new StreamingSecretScrubber({ maxHoldbackChars: 128 }), splitIntoChunks(hugeOuter, 31));
+    expect(hugeRes.full).not.toContain('zzzzz');
+    expect(hugeRes.full).not.toContain('LEAKED_AFTER_INNER_QUOTE');
+    expect(hugeRes.full).toContain('visible_tail');
+  });
 });

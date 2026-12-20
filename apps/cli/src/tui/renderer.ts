@@ -300,7 +300,9 @@ export function renderMarkdownAnsi(
   let inCodeFence = false;
   let codeLang = 'code';
   let codeBuf: string[] = [];
+  let codeBufChars = 0;
   let tableBuf: string[] = [];
+  let tableBufChars = 0;
 
   const flushTable = (): void => {
     if (tableBuf.length === 0) return;
@@ -311,12 +313,14 @@ export function renderMarkdownAnsi(
       for (const r of tableBuf) out.push(formatMarkdownProseLine(r, theme, width));
     }
     tableBuf = [];
+    tableBufChars = 0;
   };
 
   const flushCodeFence = (): void => {
     const rawLines = codeBuf;
     const source = rawLines.join('\n');
     codeBuf = [];
+    codeBufChars = 0;
     if (codeLang === 'mermaid') {
       const renderedDiagram = renderMermaidBlock(rawLines, Math.max(20, width - 2));
       if (renderedDiagram) {
@@ -347,6 +351,7 @@ export function renderMarkdownAnsi(
         inCodeFence = true;
         codeLang = sanitizeDisplayText(fenceMatch[1] ?? '').toLowerCase().split(/\s+/)[0] || 'code';
         codeBuf = [];
+        codeBufChars = 0;
       } else {
         inCodeFence = false;
         flushCodeFence();
@@ -354,11 +359,18 @@ export function renderMarkdownAnsi(
       continue;
     }
     if (inCodeFence) {
-      codeBuf.push(raw);
+      if (codeBuf.length < MAX_STREAM_BLOCK_LINES && codeBufChars + raw.length <= MAX_STREAM_BLOCK_CHARS) {
+        codeBuf.push(raw);
+        codeBufChars += raw.length;
+      }
       continue;
     }
     if (isTableRow(raw)) {
       tableBuf.push(raw);
+      tableBufChars += raw.length;
+      if (tableBuf.length >= MAX_STREAM_BLOCK_LINES || tableBufChars >= MAX_STREAM_BLOCK_CHARS) {
+        flushTable();
+      }
       continue;
     }
     flushTable();

@@ -49,13 +49,19 @@ export function looksLikeJsonPayload(text: string): boolean {
   );
 }
 
-export function redactJsonScalars(value: unknown, depth = 0, jsonUnwrapDepth = 0): unknown {
+export function redactJsonScalars(
+  value: unknown,
+  depth = 0,
+  jsonUnwrapDepth = 0,
+  extraSecrets?: readonly string[],
+): unknown {
   if (value === null || typeof value === 'boolean' || typeof value === 'undefined') {
     return value;
   }
+  const redactOpts = extraSecrets && extraSecrets.length > 0 ? { secretValues: extraSecrets } : undefined;
   if (typeof value === 'number') {
     const asStr = String(value);
-    const redacted = redactLocalText(asStr);
+    const redacted = redactLocalText(asStr, extraSecrets);
     return redacted !== asStr ? redacted : value;
   }
   if (typeof value === 'string') {
@@ -70,26 +76,28 @@ export function redactJsonScalars(value: unknown, depth = 0, jsonUnwrapDepth = 0
         if (jsonUnwrapDepth >= 4) {
           return '[NESTED_JSON_REDACTED]';
         }
-        return JSON.stringify(redactJsonScalars(redactValue(parsed, 'local'), 0, jsonUnwrapDepth + 1));
+        return JSON.stringify(
+          redactJsonScalars(redactValue(parsed, 'local', redactOpts), 0, jsonUnwrapDepth + 1, extraSecrets),
+        );
       } catch {
         // Not valid JSON; fall through to text redaction
       }
     }
-    return redactLocalText(value);
+    return redactLocalText(value, extraSecrets);
   }
   if (depth >= MAX_OBSERVED_DEPTH) {
     return '[...]';
   }
   if (Array.isArray(value)) {
-    return value.map((item: unknown) => redactJsonScalars(item, depth + 1, jsonUnwrapDepth));
+    return value.map((item: unknown) => redactJsonScalars(item, depth + 1, jsonUnwrapDepth, extraSecrets));
   }
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, raw] of Object.entries(value as Record<string, unknown>)) {
-      let safeVal = redactJsonScalars(raw, depth + 1, jsonUnwrapDepth);
+      let safeVal = redactJsonScalars(raw, depth + 1, jsonUnwrapDepth, extraSecrets);
       if (typeof safeVal === 'number' || (typeof safeVal === 'string' && !safeVal.startsWith('[REDACTED'))) {
         const pair = `${k}:${String(safeVal)}`;
-        const redactedPair = redactLocalText(pair);
+        const redactedPair = redactLocalText(pair, extraSecrets);
         if (redactedPair !== pair) {
           safeVal = redactedPair.startsWith(`${k}:`) ? redactedPair.slice(k.length + 1) : '[REDACTED]';
         }
@@ -110,7 +118,8 @@ export function redactJsonScalars(value: unknown, depth = 0, jsonUnwrapDepth = 0
   return value;
 }
 
-export function redactPayloadForExtraction(payloadText: string): string {
+export function redactPayloadForExtraction(payloadText: string, extraSecrets?: readonly string[]): string {
+  const redactOpts = extraSecrets && extraSecrets.length > 0 ? { secretValues: extraSecrets } : undefined;
   const trimmed = payloadText.trim();
   const looksLikeJson = looksLikeJsonPayload(trimmed);
   if (looksLikeJson) {
@@ -119,7 +128,7 @@ export function redactPayloadForExtraction(payloadText: string): string {
     }
     try {
       const parsed: unknown = JSON.parse(trimmed);
-      return JSON.stringify(redactJsonScalars(redactValue(parsed, 'local')));
+      return JSON.stringify(redactJsonScalars(redactValue(parsed, 'local', redactOpts), 0, 0, extraSecrets));
     } catch {
       // Not valid JSON; fall through to bounded text redaction
     }
@@ -127,8 +136,8 @@ export function redactPayloadForExtraction(payloadText: string): string {
   const bounded = payloadText.length > MAX_TRIGGER_PAYLOAD_CHARS
     ? payloadText.slice(0, MAX_TRIGGER_PAYLOAD_CHARS)
     : payloadText;
-  const redacted = redactValue(bounded, 'local');
-  return typeof redacted === 'string' ? redacted : redactLocalText(bounded);
+  const redacted = redactValue(bounded, 'local', redactOpts);
+  return typeof redacted === 'string' ? redacted : redactLocalText(bounded, extraSecrets);
 }
 
 export function stableText(value: TriggerValue): string {

@@ -813,4 +813,252 @@ describe('import-v3', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('blocks SQLite generated-column amplification & virtual tables, scrubs webhook URLs, prevents cross-session message ID collisions, isolates relative watchers, and rejects v3 symlinks in archive', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-v3-hardening-r11-'));
+    const v3Dir = join(root, 'v3-src');
+    const unrelatedV4Proj = join(root, 'preexisting-v4-project');
+    const sink = new EventSink(':memory:');
+    try {
+      mkdirSync(join(v3Dir, 'shared'), { recursive: true });
+      mkdirSync(join(v3Dir, 'chats'), { recursive: true });
+      mkdirSync(join(v3Dir, 'daemon'), { recursive: true });
+      mkdirSync(unrelatedV4Proj, { recursive: true });
+
+      // Pre-existing unrelated v4 project in sink (must NOT be silently bound by relative v3 watchers)
+      sink.commit([{
+        event: {
+          type: 'project.upserted',
+          project: {
+            id: 'proj_existing_v4',
+            name: 'Preexisting V4',
+            path: unrelatedV4Proj,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+        },
+      }]);
+
+      // 1. D4-H14: Craft v3 memory.sqlite with a huge VIRTUAL generated column AND a virtual table
+      const memDb = new Database(join(v3Dir, 'shared', 'memory.sqlite'));
+      try {
+        memDb.exec(`
+          CREATE TABLE memory_records (
+            id TEXT PRIMARY KEY,
+            summary TEXT,
+            detail TEXT GENERATED ALWAYS AS (hex(zeroblob(10000000))) VIRTUAL,
+            content TEXT
+          );
+          INSERT INTO memory_records (id, summary, content) VALUES ('m1', 'Safe Title', 'Safe Content');
+          CREATE VIRTUAL TABLE knowledge_nodes USING fts5(title, body);
+          INSERT INTO knowledge_nodes (title, body) VALUES ('vtab', 'should be skipped');
+        `);
+      } finally {
+        memDb.close();
+      }
+
+      // 2. D4-M23: Discord webhook URLs under both webhookUrl key and arbitrary key + protocol-relative & scheme-less channel targets
+      const fakeDiscordSecret = 'synthetic_discord_hook_secret_9876543210';
+      const fakeDiscordUrl = `https://discord.com/api/webhooks/123456789012345678/${fakeDiscordSecret}`;
+      writeFileSync(
+        join(v3Dir, 'settings.json'),
+        JSON.stringify({
+          discord: {
+            webhookUrl: fakeDiscordUrl,
+            notes: `alert endpoint: ${fakeDiscordUrl}`,
+          },
+        }),
+        'utf8',
+      );
+      writeFileSync(
+        join(v3Dir, 'daemon', 'channels.json'),
+        JSON.stringify([
+          { id: 'ch_proto_rel', kind: 'discord', label: 'ProtoRel', target: `//discord.com/api/webhooks/123456789012345678/${fakeDiscordSecret}` },
+          { id: 'ch_schemeless', kind: 'discord', label: 'SchemeLess', target: `discord.com/api/webhooks/123456789012345678/${fakeDiscordSecret}` },
+          { id: 'ch_proto_local', kind: 'discord', label: 'ProtoLocal', target: '//127.0.0.1/api/webhooks/123/abc' },
+        ]),
+        'utf8',
+      );
+
+      // 3. D4-M24: Underscore collision between chats/foo.jsonl (id: bar_1) and chats/foo_bar.jsonl (id: 1)
+      writeFileSync(
+        join(v3Dir, 'chats', 'foo.jsonl'),
+        `${JSON.stringify({ id: 'bar_1', role: 'user', content: 'Message in foo session' })}\n`,
+        'utf8',
+      );
+      writeFileSync(
+        join(v3Dir, 'chats', 'foo_bar.jsonl'),
+        `${JSON.stringify({ id: '1', role: 'user', content: 'Message in foo_bar session' })}\n`,
+        'utf8',
+      );
+
+      // 4. D4-L14: Relative watcher without workspaceRoot when v3 has NO imported project must NOT bind to unrelatedV4Proj
+      writeFileSync(
+        join(v3Dir, 'shared', 'watchers.json'),
+        JSON.stringify([{ id: 'w_rel', path: 'src/app.ts', label: 'Rel Watch' }]),
+        'utf8',
+      );
+
+      const beforeTree = snapshotTree(v3Dir);
+      const report = importFromV3({ sourceDir: v3Dir, sink });
+
+      // D4-H14 assertions: memory imported safely from non-generated `content` without evaluating 10MB virtual `detail`, virtual table skipped
+      expect(report.memoriesImported).toBe(1);
+      expect(report.knowledgeNodesImported).toBe(0);
+      expect(report.warnings.some((w) => /virtual table/i.test(w))).toBe(true);
+      const memRows = sink.db.query<{ content: string }, []>('SELECT content FROM mod_memories').all();
+      expect(memRows).toEqual([{ content: 'Safe Content' }]);
+
+      // D4-M23 assertions: zero plaintext Discord webhook secret in settings or channels; protocol-relative/schemeless disabled & masked; local rejected
+      const importedDiscordSetting = sink.getSetting<Record<string, unknown>>('v3.discord', {});
+      expect(importedDiscordSetting['webhookUrl']).toBeUndefined();
+      expect(JSON.stringify(importedDiscordSetting)).not.toContain(fakeDiscordSecret);
+      expect(JSON.stringify(importedDiscordSetting)).toContain('[REDACTED_WEBHOOK]');
+
+      expect(report.channelsImported).toBe(2);
+      const chRows = sink.db
+        .query<{ id: string; target: string; enabled: number }, []>('SELECT id, target, enabled FROM mod_channel_profiles ORDER BY id ASC')
+        .all();
+      expect(chRows.length).toBe(2);
+      for (const row of chRows) {
+        expect(row.enabled).toBe(0);
+        expect(row.target).toContain('[REDACTED_WEBHOOK]');
+        expect(row.target).not.toContain(fakeDiscordSecret);
+      }
+
+      // D4-M24 assertions: both sessions retain their own distinct messages (no cross-session overwrite!)
+      expect(report.sessionsImported).toBe(2);
+      expect(report.messagesImported).toBe(2);
+      expect(sink.getSessionDetail('v3_foo')?.messages.map((m) => m.content)).toEqual(['Message in foo session']);
+      expect(sink.getSessionDetail('v3_foo_bar')?.messages.map((m) => m.content)).toEqual(['Message in foo_bar session']);
+
+      // D4-L14 assertions: relative watcher skipped instead of attaching to unrelatedV4Proj
+      expect(report.watchersImported).toBe(0);
+      expect(report.warnings.some((w) => /no imported v3 project/i.test(w))).toBe(true);
+
+      // D4-L14 assertions: archiveLegacyV3ToSubdir throws on a symlink ending in `v3` instead of silent no-op
+      const realTarget = join(root, 'real-dir');
+      mkdirSync(realTarget, { recursive: true });
+      const symlinkV3 = join(root, 'v3');
+      symlinkSync(realTarget, symlinkV3);
+      expect(() => archiveLegacyV3ToSubdir(symlinkV3)).toThrow(/symlinked or non-directory root/i);
+
+      // Strictly read-only on v3 sourceDir
+      expect(snapshotTree(v3Dir)).toEqual(beforeTree);
+    } finally {
+      sink.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('rolled-back SQLite transactions do not inflate report counters or poison existingRuleIds (L2)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-v3-tx-rollback-'));
+    const v3Dir = join(root, 'v3');
+    mkdirSync(join(v3Dir, 'shared'), { recursive: true });
+    mkdirSync(join(v3Dir, 'tui'), { recursive: true });
+    mkdirSync(join(v3Dir, 'daemon', 'calendar'), { recursive: true });
+    const sink = new EventSink(':memory:');
+    try {
+      // Pre-create target tables with real SQLite BEFORE INSERT triggers that abort on the 2nd row,
+      // forcing an authentic mid-transaction SQLite rollback after row 1 has already executed.
+      sink.db.exec(`
+        CREATE TABLE IF NOT EXISTS mod_memories (
+          id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          scope_id TEXT,
+          title TEXT NOT NULL,
+          content TEXT NOT NULL,
+          tags_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TRIGGER fail_second_memory BEFORE INSERT ON mod_memories
+        WHEN NEW.id = 'v3_mem_fail'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated mid-tx memory failure');
+        END;
+
+        CREATE TABLE IF NOT EXISTS mod_calendar_events (
+          id TEXT PRIMARY KEY,
+          calendar_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          start_ms INTEGER NOT NULL,
+          end_ms INTEGER NOT NULL,
+          start_iso TEXT NOT NULL,
+          end_iso TEXT NOT NULL,
+          location TEXT,
+          notes TEXT
+        );
+        CREATE TRIGGER fail_second_calendar BEFORE INSERT ON mod_calendar_events
+        WHEN NEW.id = 'v3_cal_fail'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated mid-tx calendar failure');
+        END;
+
+        CREATE TRIGGER fail_second_rule BEFORE INSERT ON permission_rules
+        WHEN NEW.id = 'v3_rule_fail'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated mid-tx permission rule failure');
+        END;
+      `);
+
+      // 1. SQLite memory source with 2 rows: row 1 succeeds in tx, row 2 aborts & rolls back tx
+      const memDb = new Database(join(v3Dir, 'shared', 'memory.sqlite'));
+      try {
+        memDb.exec(`
+          CREATE TABLE memory_records (id TEXT PRIMARY KEY, summary TEXT, detail TEXT);
+          INSERT INTO memory_records VALUES ('mem_ok', 'First', 'Should roll back');
+          INSERT INTO memory_records VALUES ('mem_fail', 'Second', 'Triggers abort');
+        `);
+      } finally {
+        memDb.close();
+      }
+
+      // 2. Calendar events JSON with 2 items: item 1 succeeds in tx, item 2 aborts & rolls back tx
+      writeFileSync(
+        join(v3Dir, 'daemon', 'calendar', 'events.json'),
+        JSON.stringify([
+          { id: 'cal_ok', title: 'Standup', startIso: '2026-05-01T09:00:00Z', endIso: '2026-05-01T09:30:00Z' },
+          { id: 'cal_fail', title: 'Abort Event', startIso: '2026-05-01T10:00:00Z', endIso: '2026-05-01T10:30:00Z' },
+        ]),
+        'utf8',
+      );
+
+      // 3. Permission rules: shared/permission-rules.json inserts rule_shared then aborts on rule_fail;
+      //    tui/permission-rules.json then supplies rule_shared cleanly and MUST succeed (proving existingRuleIds was NOT poisoned!).
+      writeFileSync(
+        join(v3Dir, 'shared', 'permission-rules.json'),
+        JSON.stringify([
+          { id: 'rule_shared', scope: 'always', toolName: 'read_file', action: 'allow' },
+          { id: 'rule_fail', scope: 'always', toolName: 'read_file', action: 'allow' },
+        ]),
+        'utf8',
+      );
+      writeFileSync(
+        join(v3Dir, 'tui', 'permission-rules.json'),
+        JSON.stringify([
+          { id: 'rule_shared', scope: 'always', toolName: 'read_file', action: 'allow' },
+        ]),
+        'utf8',
+      );
+
+      const report = importFromV3({ sourceDir: v3Dir, sink });
+
+      // Rolled-back transactions must leave DB empty and report counters at 0
+      expect(report.memoriesImported).toBe(0);
+      expect(sink.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_memories').get()?.c).toBe(0);
+      expect(report.calendarEventsImported).toBe(0);
+      expect(sink.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_calendar_events').get()?.c).toBe(0);
+
+      // Permission rule from rolled-back shared/ file was NOT added to existingRuleIds, so tui/ imported it cleanly once
+      expect(report.permissionRulesImported).toBe(1);
+      expect(sink.listPermissionRules().map((r) => r.id)).toEqual(['v3_rule_shared']);
+
+      expect(report.warnings.some((w) => /memory\.sqlite/i.test(w))).toBe(true);
+      expect(report.warnings.some((w) => /calendar/i.test(w))).toBe(true);
+      expect(report.warnings.some((w) => /shared[\\/]permission-rules\.json/i.test(w))).toBe(true);
+    } finally {
+      sink.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -34,6 +34,7 @@ import {
   loadChangesModalFiles,
   loadRecentCommits,
   loadResourceInspector,
+  mapRpcMcpServerEntry,
 } from './modal-key-handlers.ts';
 import {
   filterProviderModalEntries,
@@ -115,6 +116,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   });
 
   const refreshGitDirty = (): void => {
+    if (tui.deps.sshActive) {
+      if (tui.gitDirty) {
+        tui.gitDirty = false;
+        renderNow();
+      }
+      return;
+    }
     const hostGen = tui.hostGen;
     void tui.client.call<{ files?: Array<unknown> }>('git.status', { cwd: tui.cwd })
       .then((res) => {
@@ -330,6 +338,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.pasteGuard.timestamps = [];
     tui.pasteGuard.suspended = false;
     tui.pasteGuard.hintShown = false;
+    tui.approvalPasteGuard.timestamps = [];
+    tui.approvalPasteGuard.suspended = false;
+    tui.approvalPasteGuard.hintShown = false;
     syncSpinner();
     renderNow();
     resolver?.(picked);
@@ -715,9 +726,34 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
 
+  const SSH_DISABLED_WORKSPACE_MODALS: ReadonlySet<WorkspaceModalKind> = new Set([
+    'changes',
+    'mcp',
+    'modules',
+    'checkpoints',
+    'worktrees',
+    'memory',
+    'knowledge',
+    'skills',
+    'hooks',
+    'workflows',
+    'schedules',
+    'channels',
+    'templates',
+    'browser',
+    'ssh',
+    'cluster',
+    'work',
+  ]);
+
   const openWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions): Promise<void> => {
     if (tui.closed) return;
     tui.keybindings.cancelLeader();
+    if (tui.deps.sshActive && SSH_DISABLED_WORKSPACE_MODALS.has(kind)) {
+      setTransientStatus(`"${kind}" is disabled while --ssh remote-only isolation is active`);
+      renderNow();
+      return;
+    }
     const hostGen = tui.hostGen;
     const modalGen = ++tui.modalGen;
     const isStaleOpen = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.modalGen !== modalGen;
@@ -1207,7 +1243,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'mcp') {
       const [mcpRes, scopesRes] = await Promise.all([
         tui.client.call<{
-          servers: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string }>;
+          servers: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string; oauthConnected?: boolean }>;
         }>('mcp.servers.list', {}).catch(() => ({ servers: [] })),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'mcp.serverScopes' }).catch(() => null),
       ]);
@@ -1216,14 +1252,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         scopesRes?.value && typeof scopesRes.value === 'object' && !Array.isArray(scopesRes.value)
           ? (scopesRes.value as Record<string, unknown>)
           : {};
-      const servers: McpWorkspaceServerEntry[] = (Array.isArray(mcpRes?.servers) ? mcpRes.servers : []).map((s) => ({
-        id: s.id,
-        scope: s.scope === 'global' || savedScopes[s.id] === 'global' ? 'global' : 'project',
-        transport: s.transport === 'http' ? 'http' : s.transport === 'sse' || s.transport === 'http-sse' ? 'sse' : 'stdio',
-        status: s.status === 'error' ? 'error' : s.status === 'disconnected' ? 'disconnected' : 'connected',
-        toolCount: s.toolCount ?? 0,
-        target: s.target ?? '',
-      }));
+      const servers: McpWorkspaceServerEntry[] = (Array.isArray(mcpRes?.servers) ? mcpRes.servers : []).map((s) =>
+        mapRpcMcpServerEntry(s, savedScopes),
+      );
       tui.activeWorkspaceModal = {
         kind: 'mcp',
         mode: 'browse',
@@ -1677,6 +1708,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.shownApprovalId = undefined;
       tui.shownApprovalAt = 0;
       tui.pendingApprovalScopeConfirm = null;
+      tui.approvalPasteGuard.timestamps = [];
+      tui.approvalPasteGuard.suspended = false;
+      tui.approvalPasteGuard.hintShown = false;
       tui.pendingYoloConfirmUntil = 0;
       deps.onSessionChanged?.(id);
       tui.workTreeFocus.leaveFocus();
@@ -1794,6 +1828,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.shownApprovalId = undefined;
       tui.shownApprovalAt = 0;
       tui.pendingApprovalScopeConfirm = null;
+      tui.approvalPasteGuard.timestamps = [];
+      tui.approvalPasteGuard.suspended = false;
+      tui.approvalPasteGuard.hintShown = false;
       tui.pendingYoloConfirmUntil = 0;
       // Clear host-scoped prompts, plugin slash completions, overrides, and live streaming state.
       tui.pendingPluginPrompts.length = 0;
@@ -2344,8 +2381,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.pasteTimeoutTimer = null;
     }
     const wasInPaste = tui.decoder.isInPaste();
-    for (const ev of tui.decoder.feed(chunk)) {
-      handleTerminalEvent(tui, actions, ev);
+    const decodedEvents = tui.decoder.feed(chunk);
+    let keyEventCount = 0;
+    for (const ev of decodedEvents) {
+      if (ev.kind === 'key') keyEventCount += 1;
+    }
+    const isBurstBatch = keyEventCount > 1;
+    for (const ev of decodedEvents) {
+      handleTerminalEvent(tui, actions, ev, { isBurstBatch });
     }
     if (wasInPaste && !tui.decoder.isInPaste()) {
       tui.pasteTrackerState.inPaste = false;

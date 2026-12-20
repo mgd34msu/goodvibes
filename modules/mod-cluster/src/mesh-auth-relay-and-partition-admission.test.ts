@@ -232,9 +232,13 @@ describe('security & convergence regressions', () => {
       });
 
       const mitmUrl = `ws://127.0.0.1:${mitmServer.port}`;
-      await meshA.connectPeer({ peerId: 'node-b', url: mitmUrl }, { localNodeId: 'node-a' });
-
+      // connectPeer waits for mutual Ed25519 auth (mesh.auth.ok) which mitmServer never sends;
+      // harvest node-a's outbound mesh.auth, verify mitmServer is never considered authenticated, then disconnect cleanly.
+      const mitmConnectP = meshA.connectPeer({ peerId: 'node-b', url: mitmUrl }, { localNodeId: 'node-a' });
       const harvestedAuthRaw = await harvestedAuthP;
+      expect(meshA.connectedPeerIds()).not.toContain('node-b');
+      meshA.disconnectPeer('node-b');
+      await expect(mitmConnectP).rejects.toThrow(/superseded or disconnected/i);
       const harvestedAuth = JSON.parse(harvestedAuthRaw) as Record<string, unknown>;
       expect(harvestedAuth.kind).toBe('mesh.auth');
       expect(harvestedAuth.nodeId).toBe('node-a');

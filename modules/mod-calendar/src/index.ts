@@ -1173,6 +1173,8 @@ export class CalendarStore {
 
   private static readonly EXTERNAL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
   private static readonly UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+  private static readonly DISALLOWED_INTERNAL_OR_LOCAL_REF_RE = /(?:^|[\s=,;:'"])(?:(?:secret|goodvibes):\/\/|(?:env|file):)/i;
+  private static readonly ALLOWED_OP_REF_RE = /^op:\/\//i;
   private static readonly URL_CONFIG_KEYS = new Set(['CALDAV_URL']);
 
   private static failClosedSecretValue(raw: string | undefined, isUrlKey = false): string | undefined {
@@ -1189,7 +1191,10 @@ export class CalendarStore {
   private async resolveExternalRefAsync(raw: string | undefined, isUrlKey = false): Promise<string | undefined> {
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
-    if (CalendarStore.EXTERNAL_SECRET_REF_RE.test(trimmed)) {
+    if (CalendarStore.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)) {
+      return undefined;
+    }
+    if (CalendarStore.ALLOWED_OP_REF_RE.test(trimmed)) {
       const resolver = this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync;
       if (!resolver) return undefined;
       const resolved = (await resolver(trimmed))?.trim();
@@ -1204,12 +1209,10 @@ export class CalendarStore {
     }
     const trimmed = raw.trim();
     if (!trimmed) return raw;
+    // Never dereference secret reference URIs (secret://, goodvibes://, op://, env:, file:, etc.)
+    // supplied in one-shot RPC credential parameters alongside a caller-chosen endpoint.
     if (CalendarStore.EXTERNAL_SECRET_REF_RE.test(trimmed) || CalendarStore.UNRESOLVED_SECRET_REF_RE.test(trimmed)) {
-      const resolved = await this.resolveExternalRefAsync(trimmed, false);
-      if (!resolved) {
-        throw new Error(`Refused CalDAV request: ${label} contains an unresolved secret reference`);
-      }
-      return resolved;
+      throw new Error(`Refused CalDAV request: ${label} must not contain a secret reference URI`);
     }
     return raw;
   }

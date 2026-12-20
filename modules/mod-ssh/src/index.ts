@@ -62,6 +62,8 @@ export interface SshServiceOptions {
   readonly exposure?: SshExposurePort | undefined;
   readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly hasAnyExposedSession?: (() => boolean) | undefined;
+  readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+  readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   readonly taintLedger?: SshTaintLedgerPort | undefined;
   readonly homeDir?: string | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -263,24 +265,71 @@ export class SshService {
     return this.options?.getExtraSecrets?.();
   }
 
+  hasSessionsTable(): boolean {
+    try {
+      const row = this.db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
+      ).get();
+      return row !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  hasSessionVerifier(): boolean {
+    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
+  }
+
+  isVerifiedSession(sessionId: string): boolean {
+    if (this.options?.isKnownSession) {
+      return Boolean(this.options.isKnownSession(sessionId));
+    }
+    if (this.hasSessionsTable()) {
+      try {
+        const row = this.db.query<{ status: string }, [string]>(
+          'SELECT status FROM sessions WHERE id = ?',
+        ).get(sessionId);
+        return row !== null && row.status !== 'closed';
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   private assertNotExposed(method: string, sessionId?: string): string | undefined {
-    const normalized = sessionId !== undefined ? sessionId.trim() : '';
+    const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
     if (sessionId !== undefined && !normalized) {
       throw new Error('sessionId cannot be empty or whitespace-only.');
     }
+    const callerSessionId = this.options?.resolveCallerSessionId?.()?.trim() || undefined;
+    if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
+      throw new Error(
+        `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
+      );
+    }
+    const effectiveSessionId = normalized ?? callerSessionId;
     const checkSessionExposed =
       this.options?.isSessionExposed
       ?? (this.options?.exposure?.isExposed ? (sid: string) => this.options!.exposure!.isExposed!(sid) : undefined);
     const checkAnyExposed =
       this.options?.hasAnyExposedSession
       ?? (this.options?.exposure?.hasAnyExposed ? () => this.options!.exposure!.hasAnyExposed!() : undefined);
-    if (normalized) {
-      if (checkSessionExposed?.(normalized)) {
+    if (effectiveSessionId) {
+      if (checkSessionExposed?.(effectiveSessionId) || this.options?.isNonOwnerSession?.(effectiveSessionId)) {
         throw new Error(
-          `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing SSH operation.`,
+          `Refused ${method}: session "${effectiveSessionId}" has been exposed to untrusted external content; refusing SSH operation.`,
         );
       }
-      return normalized;
+      if (checkAnyExposed?.() && !this.isVerifiedSession(effectiveSessionId)) {
+        throw new Error(
+          `Refused ${method}: unverified sessionId "${effectiveSessionId}" cannot bypass active untrusted exposure.`,
+        );
+      }
+      if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
+        throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+      }
+      return effectiveSessionId;
     }
     if (checkSessionExposed?.('')) {
       throw new Error(
@@ -456,7 +505,7 @@ export class SshService {
     const stdout = redactLocalText(res.stdout, extra);
     const stderr = redactLocalText(res.stderr, extra);
     const combinedOutput = [stdout, stderr].filter(Boolean).join('\n');
-    if (cleanSessionId && combinedOutput) {
+    if (cleanSessionId && combinedOutput && (!this.hasSessionVerifier() || this.isVerifiedSession(cleanSessionId))) {
       const origin = `ssh:${r.id}:${username}@${host}:${r.port}`;
       this.options?.exposure?.record(cleanSessionId, 'ssh', origin);
       this.options?.taintLedger?.recordRead(cleanSessionId, 'ssh', origin, combinedOutput);
@@ -500,16 +549,28 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         }
         return activeService;
       };
-      const assertOwnerSession = (method: string, sessionId?: string): void => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : '';
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
         if (sessionId !== undefined && !normalized) {
           throw new Error('sessionId cannot be empty or whitespace-only.');
         }
-        if (options?.isNonOwnerSession?.(normalized)) {
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access private owner SSH hosts.`,
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
           );
         }
+        const effectiveSessionId = normalized ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access private owner SSH hosts.`,
+          );
+        }
+        const active = assertActive();
+        if (effectiveSessionId && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
       ctx.registerRpc({
         method: 'ssh.hosts.upsert',
@@ -525,8 +586,8 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('ssh.hosts.upsert', p.sessionId);
-          return assertActive().upsertHost(p);
+          const sid = assertOwnerSession('ssh.hosts.upsert', p.sessionId);
+          return assertActive().upsertHost({ ...p, ...(sid !== undefined ? { sessionId: sid } : {}) });
         },
       });
       ctx.registerRpc({
@@ -545,8 +606,8 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         description: 'Remove an SSH host profile',
         inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).max(256).optional() }),
         handler: async (p) => {
-          assertOwnerSession('ssh.hosts.delete', p.sessionId);
-          return { deleted: assertActive().deleteHost(p.id, p.sessionId) };
+          const sid = assertOwnerSession('ssh.hosts.delete', p.sessionId);
+          return { deleted: assertActive().deleteHost(p.id, sid) };
         },
       });
       ctx.registerRpc({
@@ -561,8 +622,8 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('ssh.exec', p.sessionId);
-          return assertActive().exec(p);
+          const sid = assertOwnerSession('ssh.exec', p.sessionId);
+          return assertActive().exec({ ...p, ...(sid !== undefined ? { sessionId: sid } : {}) });
         },
       });
       ctx.registerTool?.({

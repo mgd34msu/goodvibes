@@ -303,6 +303,15 @@ export function describeDeployedResources(
     if (record.access.serviceTokenId) {
       out.push({ kind: 'access-service-token', id: record.access.serviceTokenId, message: `Access service token ${record.access.serviceTokenId}` });
     }
+    for (const retiredStId of record.access.retiredServiceTokenIds ?? []) {
+      if (retiredStId && retiredStId !== record.access.serviceTokenId) {
+        out.push({
+          kind: 'access-service-token',
+          id: retiredStId,
+          message: `Retired Access service token ${retiredStId}`,
+        });
+      }
+    }
   }
   for (const entry of record.dns ?? []) {
     out.push({ kind: 'dns-record', id: entry.id ?? entry.name, message: `DNS record ${entry.name} -> ${entry.target}` });

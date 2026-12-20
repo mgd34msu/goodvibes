@@ -1,5 +1,6 @@
 import { defineBattery, oneOf, STAKES_BANDS, yesNo, type JudgmentPort, type Outcome } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
+import { redactLocalText } from '@goodvibes/redaction';
 import {
   COMPACTION_CONVERSATION_SUBSTANCE_BATTERY,
   COMPACTION_EVIDENCE_DEPENDENCY_BATTERY,
@@ -186,6 +187,21 @@ export interface ModelReadinessEvaluation {
   readonly confidence?: number | undefined;
 }
 
+const MAX_BATTERY_PROMPT_CHARS = 4_000;
+const MAX_BATTERY_SUMMARY_CHARS = 4_000;
+const MAX_BATTERY_ERROR_BODY_CHARS = 4_000;
+
+function sanitizeBatteryText(
+  raw: string,
+  maxChars: number,
+  extraSecrets?: readonly string[],
+  secretValuesProvider?: () => readonly string[],
+): string {
+  const combinedSecrets = extraSecrets ?? secretValuesProvider?.();
+  const redacted = redactLocalText(raw, combinedSecrets);
+  return redacted.length <= maxChars ? redacted : `${redacted.slice(0, maxChars)}…`;
+}
+
 /**
  * Evaluate whether a candidate model is capable of completing `taskSummary`
  * using `modelReadinessBattery` when `judgmentPort` is configured.
@@ -195,12 +211,20 @@ export async function evaluateModelReadiness(input: {
   readonly candidateModel: ModelReadinessCandidate;
   readonly taskSummary: string;
   readonly judgmentPort?: JudgmentPort | undefined;
+  readonly extraSecrets?: readonly string[] | undefined;
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<ModelReadinessEvaluation> {
   if (!input.judgmentPort || input.signal?.aborted) {
     return { capable: true, verdict: 'uncertain', usedBattery: false };
   }
   try {
+    const safeSummary = sanitizeBatteryText(
+      input.taskSummary,
+      MAX_BATTERY_SUMMARY_CHARS,
+      input.extraSecrets,
+      input.secretValuesProvider,
+    );
     const run = await modelReadinessBattery.run(
       input.judgmentPort,
       {
@@ -210,7 +234,7 @@ export async function evaluateModelReadiness(input: {
           supportsTools: input.candidateModel.supportsTools,
           supportsReasoning: input.candidateModel.supportsReasoning,
         },
-        taskSummary: input.taskSummary,
+        taskSummary: safeSummary,
       },
       input.signal ? { signal: input.signal } : undefined,
     );
@@ -249,6 +273,8 @@ export async function routeDecisionWithBattery(input: {
   readonly prompt: string;
   readonly judgmentPort?: JudgmentPort | undefined;
   readonly defaultTier?: DecisionRouterTier | undefined;
+  readonly extraSecrets?: readonly string[] | undefined;
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<DecisionRouterResult> {
   const fallbackTier: DecisionRouterTier = input.defaultTier ?? 'standard';
@@ -256,9 +282,15 @@ export async function routeDecisionWithBattery(input: {
     return { tier: fallbackTier, usedBattery: false };
   }
   try {
+    const safePrompt = sanitizeBatteryText(
+      input.prompt,
+      MAX_BATTERY_PROMPT_CHARS,
+      input.extraSecrets,
+      input.secretValuesProvider,
+    );
     const run = await decisionRouterBattery.run(
       input.judgmentPort,
-      { prompt: input.prompt },
+      { prompt: safePrompt },
       input.signal ? { signal: input.signal } : undefined,
     );
     const reading = run.readings.tier;
@@ -315,6 +347,8 @@ export async function evaluateModelLimits(input: {
   readonly status: number;
   readonly body: string;
   readonly judgmentPort?: JudgmentPort | undefined;
+  readonly extraSecrets?: readonly string[] | undefined;
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<ModelLimitsEvaluation> {
   const deterministic = classifyModelLimitsDeterministic(input.status, input.body);
@@ -322,9 +356,15 @@ export async function evaluateModelLimits(input: {
     return { failureKind: deterministic, usedBattery: false };
   }
   try {
+    const safeBody = sanitizeBatteryText(
+      input.body,
+      MAX_BATTERY_ERROR_BODY_CHARS,
+      input.extraSecrets,
+      input.secretValuesProvider,
+    );
     const run = await modelLimitsBattery.run(
       input.judgmentPort,
-      { status: input.status, body: input.body },
+      { status: input.status, body: safeBody },
       input.signal ? { signal: input.signal } : undefined,
     );
     const reading = run.readings.failure_kind;

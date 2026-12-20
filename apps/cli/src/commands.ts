@@ -193,6 +193,11 @@ async function callWithAutoEnable<T>(
   method: string,
   params: Record<string, unknown>,
 ): Promise<T> {
+  if (ctx.sshActive) {
+    throw new Error(
+      `Refused invoking opt-in module "${moduleId}" (${method}) while --ssh remote-only isolation is active.`,
+    );
+  }
   try {
     return await ctx.client.call<T>(method, params);
   } catch (err) {
@@ -421,11 +426,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const res = await ctx.client.call<{ removedMessages: number; workspaceRestored?: boolean }>('session.rewind', {
           sessionId: ctx.sessionId,
           upToMessageId: anchor.id,
-          restoreWorkspace: true,
+          restoreWorkspace: !ctx.sshActive,
         });
         ctx.pushUndoPrompt?.(undonePrompt);
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        ctx.write(`Undid last turn (${res.removedMessages} messages removed${res.workspaceRestored ? ', workspace files restored' : ''}). Use /redo to resend.\n`);
+        const workspaceNote = ctx.sshActive
+          ? ', local workspace untouched in --ssh mode'
+          : (res.workspaceRestored ? ', workspace files restored' : '');
+        ctx.write(`Undid last turn (${res.removedMessages} messages removed${workspaceNote}). Use /redo to resend.\n`);
       },
     }),
     defineCommand({
@@ -459,7 +467,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.client.call('session.rewind', {
             sessionId: ctx.sessionId,
             upToMessageId: msgs[lastUserIdx - 1]!.id,
-            restoreWorkspace: true,
+            restoreWorkspace: !ctx.sshActive,
           });
           await ctx.client.loadSessionDetail(ctx.sessionId);
         }
@@ -1047,6 +1055,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Open interactive Changes & Diff Review modal (or print Git status summary)',
       usage: '/diff',
       async run(_args, ctx) {
+        if (ctx.sshActive) {
+          ctx.write('Refused /diff while --ssh is active: Git status/diff commands inspect the local repository, not the remote SSH workspace (run `!git status` or `!git diff` instead).\n');
+          return;
+        }
         if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('changes');
           return;
@@ -1062,6 +1074,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Open interactive Changes & Diff Review modal (or print unified Git diff)',
       usage: '/changes',
       async run(_args, ctx) {
+        if (ctx.sshActive) {
+          ctx.write('Refused /changes while --ssh is active: Git diff commands inspect the local repository, not the remote SSH workspace (run `!git diff` instead).\n');
+          return;
+        }
         if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('changes');
           return;
@@ -1188,11 +1204,19 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['enable', 'disable'] : []),
       async run(args, ctx) {
         if ((args[0] === 'enable' || args[0] === 'disable') && args[1]) {
+          if (ctx.sshActive) {
+            ctx.write(`Refused /modules ${args[0]} while --ssh is active: opt-in modules run locally and cannot be enabled or modified under remote-only SSH isolation.\n`);
+            return;
+          }
           await ctx.client.call('modules.setEnabled', { moduleId: args[1], enabled: args[0] === 'enable' });
           ctx.write(`Module "${sanitizeDisplayText(args[1])}" ${args[0]}d.\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
+          if (ctx.sshActive) {
+            ctx.write('Opt-in modules modal is disabled while --ssh remote-only isolation is active.\n');
+            return;
+          }
           await ctx.openWorkspaceModal('modules');
           return;
         }
@@ -1218,6 +1242,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'remove' && args[1]) {
+          if (ctx.sshActive) {
+            ctx.write('Refused /mcp remove while --ssh is active: local MCP server management is disabled under remote-only SSH isolation.\n');
+            return;
+          }
           await ctx.client.call('mcp.servers.remove', { id: args[1] });
           ctx.write(`Disconnected MCP server "${sanitizeDisplayText(args[1])}".\n`);
           return;
@@ -1235,6 +1263,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
+          if (ctx.sshActive) {
+            ctx.write('Refused opening MCP workspace modal while --ssh is active: local MCP servers are disabled under remote-only SSH isolation.\n');
+            return;
+          }
           await ctx.openWorkspaceModal('mcp');
           return;
         }
@@ -1284,6 +1316,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           try { val = JSON.parse(String(val)); } catch { /* string */ }
           if (ctx.sshActive && args[1] === 'drivers.default' && val !== 'native') {
             ctx.write(`Refused setting "drivers.default" to "${sanitizeDisplayText(String(val))}" while --ssh is active: only "native" driver can execute tools over SSH.\n`);
+            return;
+          }
+          if (ctx.sshActive && (args[1].toLowerCase() === 'modules.enabled' || args[1].toLowerCase().startsWith('modules.'))) {
+            ctx.write(`Refused setting "${sanitizeDisplayText(args[1])}" while --ssh is active: opt-in modules cannot be modified under remote-only SSH isolation.\n`);
             return;
           }
           await ctx.client.call('settings.set', { key: args[1], value: val });

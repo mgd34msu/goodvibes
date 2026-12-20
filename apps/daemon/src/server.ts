@@ -126,6 +126,7 @@ import {
   deleteSessionCeiling,
   isLoopbackHostName,
   isPeerPrincipal,
+  isRestrictedDevicePrincipal,
   isValidWildcardOriginPattern,
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
   LOCAL_EMBEDDINGS_REPLICATED_SETTING,
@@ -211,7 +212,28 @@ export function resolveGoodVibesV4Home(): string {
 /** Backwards-compatible alias for `resolveGoodVibesV4Home`. */
 export const resolveGoodVibesNextHome = resolveGoodVibesV4Home;
 
+const MIN_EXPLICIT_DAEMON_TOKEN_LENGTH = 12;
+
+function validateExplicitDaemonToken(raw: string): string {
+  if (raw.trim() !== raw || raw.length === 0) {
+    throw new Error('Invalid daemon token: token must be non-empty and must not contain leading or trailing whitespace.');
+  }
+  if (/[\s\p{Cc}]/u.test(raw)) {
+    throw new Error('Invalid daemon token: token must not contain whitespace or control characters.');
+  }
+  if (raw.length < MIN_EXPLICIT_DAEMON_TOKEN_LENGTH) {
+    throw new Error(`Invalid daemon token: token must be at least ${MIN_EXPLICIT_DAEMON_TOKEN_LENGTH} characters long.`);
+  }
+  if (new Set(raw).size < 2) {
+    throw new Error('Invalid daemon token: token is too weak (repeated single character).');
+  }
+  return raw;
+}
+
 export async function startDaemon(options: DaemonOptions = {}): Promise<RunningDaemon> {
+  const token = options.token !== undefined
+    ? validateExplicitDaemonToken(options.token)
+    : randomBytes(24).toString('hex');
   const host = options.host ?? '127.0.0.1';
   const requestedPort = options.port ?? 4878;
   const clockNow = options.now ?? Date.now;
@@ -257,7 +279,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   }
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
-  const token = options.token ?? randomBytes(24).toString('hex');
 
   sweepStaleWebSocketOutboxes();
 
@@ -1242,6 +1263,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       return out;
     };
 
+    const requireGitOsContainment = (): boolean => policy.requiresOsContainment();
     const contractWorktreeProvisioner: ContractWorktreeProvisioner = {
       createWorktree: async (input) => {
         const safeContractSlug = input.contractId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 32);
@@ -1252,6 +1274,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           repoRoot: input.projectPath,
           branchName,
           worktreePath,
+          requireOsContainment: requireGitOsContainment,
         });
         return {
           worktreePath: wt.path,
@@ -1260,7 +1283,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         };
       },
       diffWorktree: async (input) => {
-        const res = await diffWorktree(input.projectPath, input.worktreePath);
+        const res = await diffWorktree(input.projectPath, input.worktreePath, {
+          requireOsContainment: requireGitOsContainment,
+        });
         return {
           diffStat: res.diffStat,
           unifiedDiff: res.unifiedDiff,
@@ -1291,6 +1316,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             timeoutMs: 15_000,
             env: hardenedEnv,
             replaceEnv: true,
+            ...(requireGitOsContainment() ? { boundary: 'required' as const, useBubblewrap: true } : {}),
           });
           const actualSha = revRes.exitCode === 0 ? revRes.stdout.trim().toLowerCase() : '';
           if (!actualSha || actualSha !== expectedSha) {
@@ -1305,6 +1331,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const res = await mergeWorktreeBranch(input.projectPath, input.branchName, {
           strategy: 'merge',
           commitMessage: `Merge contract ${input.contractId} winner (${input.attemptId})`,
+          requireOsContainment: requireGitOsContainment,
         });
         if (res.ok) {
           return { ok: true, mergeCommitSha: res.mergedCommit };
@@ -1321,6 +1348,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           deleteBranch: true,
           branchName: input.branchName,
           force: input.force ?? true,
+          requireOsContainment: requireGitOsContainment,
         });
       },
       verifyWorktree: async (input) => {
@@ -1333,7 +1361,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (!isMarkedProductWorktree(safeWorktreePath)) {
             return { valid: false, reason: 'Worktree is missing the GoodVibes ownership marker' };
           }
-          const worktrees = await listWorktrees(safeProjectPath);
+          const worktrees = await listWorktrees(safeProjectPath, {
+            requireOsContainment: requireGitOsContainment,
+          });
           const matched = worktrees.find((wt) => {
             if (wt.isMain) return false;
             try {
@@ -1345,7 +1375,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (!matched || !matched.markedByProduct) {
             return { valid: false, reason: 'Worktree is not a registered GoodVibes-managed worktree of the project' };
           }
-          const wtStatus = await getGitStatus(safeWorktreePath);
+          const wtStatus = await getGitStatus(safeWorktreePath, {
+            requireOsContainment: requireGitOsContainment,
+          });
           const clean = !wtStatus.dirty;
           const headSha = (wtStatus.headSha || matched.headSha).trim() || undefined;
           const branchMatches = Boolean(
@@ -1916,11 +1948,23 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           );
           if (securityBoundaryDrifted && ds) {
             activeDriverSessions.delete(targetSessionId);
+            if (sess.status === 'idle') {
+              await ds.session.stop().catch(() => {});
+              if (live.daemonStopped || sink.isClosed()) return false;
+              const liveAfterStop = sink.getSession(targetSessionId);
+              if (!liveAfterStop || liveAfterStop.status === 'closed') return false;
+              engine.steerMessage(targetSessionId, safeMessage);
+              return true;
+            }
+            // Mirror rpc-sessions.ts: commit steerMessage (priority enqueue + cancel) BEFORE awaiting slow stop()
+            // so lower-priority queued turns cannot drain ahead of this steer while the drifted driver exits.
+            try {
+              engine.steerMessage(targetSessionId, safeMessage);
+            } catch (err) {
+              await ds.session.stop().catch(() => {});
+              throw err;
+            }
             await ds.session.stop().catch(() => {});
-            if (live.daemonStopped || sink.isClosed()) return false;
-            const liveAfterStop = sink.getSession(targetSessionId);
-            if (!liveAfterStop || liveAfterStop.status === 'closed') return false;
-            engine.steerMessage(targetSessionId, safeMessage);
             return true;
           }
           if (sess.status === 'running' && ds?.session.steer) {
@@ -1959,6 +2003,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             if (postHookDrifted && liveDs) {
               if (activeDriverSessions.get(targetSessionId) === liveDs) {
                 activeDriverSessions.delete(targetSessionId);
+              }
+              if (liveSess.status !== 'idle') {
+                try {
+                  engine.steerMessage(targetSessionId, safeMessage);
+                } catch (err) {
+                  await liveDs.session.stop().catch(() => {});
+                  throw err;
+                }
+                await liveDs.session.stop().catch(() => {});
+                return true;
               }
               await liveDs.session.stop().catch(() => {});
             } else if (liveSess.status === 'running' && liveDs?.session.steer) {
@@ -3208,12 +3262,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     daemonCtx.narrowSessionCeiling = turnPipeline.narrowSessionCeiling;
     daemonCtx.spawnDelegatedSession = turnPipeline.spawnDelegatedSession;
 
-    const handleChannelInbound = async (msg: {
-      readonly channelId: string;
-      readonly sender: string;
-      readonly content: string;
-      readonly sessionId?: string | undefined;
-    }): Promise<void> => {
+    const handleChannelInbound = async (
+      msg: {
+        readonly channelId: string;
+        readonly sender: string;
+        readonly content: string;
+        readonly sessionId?: string | undefined;
+      },
+      opts?: { readonly allowAdminImplicitBind?: boolean | undefined },
+    ): Promise<void> => {
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
       if (!isSurfaceLeader('channels')) return;
       const screenedSender = await screenUntrustedContent(`channel-sender:${msg.channelId}`, msg.sender);
@@ -3226,12 +3283,37 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         ? (screenedSender.holdReason ?? 'protected-sender')
         : (screened.holdReason ?? 'protected-input');
       let targetSessionId: string | undefined;
+      let isNewlyBoundSession = false;
+      sink.db.exec(`
+        CREATE TABLE IF NOT EXISTS channel_session_bindings (
+          channel_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (channel_id, session_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_channel_session_bindings_session
+          ON channel_session_bindings (session_id);
+      `);
+      const inboundCaller = requestPrincipalStorage.getStore();
+      const canImplicitBindExistingSession =
+        opts?.allowAdminImplicitBind === true && !isRestrictedDevicePrincipal(inboundCaller);
       if (msg.sessionId) {
         const existingTarget = sink.getSession(msg.sessionId);
-        if (existingTarget) {
-          if (existingTarget.status === 'closed') return;
-          targetSessionId = existingTarget.id;
+        if (!existingTarget || existingTarget.status === 'closed') return;
+        const bound = sink.db.query<{ channel_id: string }, [string, string]>(
+          'SELECT channel_id FROM channel_session_bindings WHERE channel_id = ? AND session_id = ?',
+        ).get(msg.channelId, existingTarget.id);
+        if (!bound) {
+          if (!canImplicitBindExistingSession) {
+            // Reject untrusted/unbound sessionId targeting so external webhooks/channels can never
+            // lock down, taint, or kill an unrelated live owner session.
+            return;
+          }
+          sink.db.query(
+            'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at) VALUES (?, ?, ?)',
+          ).run(msg.channelId, existingTarget.id, Date.now());
         }
+        targetSessionId = existingTarget.id;
       }
       if (!targetSessionId) {
         let project: ProjectRecord | undefined;
@@ -3254,7 +3336,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           }
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
           const created = engine.createSession({ projectId: project.id, title: channelTitle });
+          sink.db.query(
+            'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at) VALUES (?, ?, ?)',
+          ).run(msg.channelId, created.id, Date.now());
           targetSessionId = created.id;
+          isNewlyBoundSession = true;
         }
       }
       if (targetSessionId) {
@@ -3263,23 +3349,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
           const lockedSess = sink.getSession(lockedTargetSessionId);
           if (!lockedSess || lockedSess.status === 'closed') return;
-          markTriggerOrigin(lockedTargetSessionId);
-          turnPipeline.narrowSessionCeiling(lockedTargetSessionId, undefined, {
-            permissionMode: 'plan',
-            turnInputParty: { party: 'other', who: safeSender },
-          });
-          exposure.record(lockedTargetSessionId, 'channel', msg.channelId);
-          policy.taintLedger.recordRead(lockedTargetSessionId, 'channel', msg.channelId, `${safeSender}\n${screened.text}`);
-          const cached = activeDriverSessions.get(lockedTargetSessionId);
-          if (cached) {
-            activeDriverSessions.delete(lockedTargetSessionId);
-            await cached.session.stop().catch(() => {});
-          }
-          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
-          const postStopSess = sink.getSession(lockedTargetSessionId);
-          if (!postStopSess || postStopSess.status === 'closed') return;
           if (isHeld) {
-            // Fail closed: quarantine held channel sender/content and NEVER inject verbatim into a model turn
+            if (isNewlyBoundSession) {
+              markTriggerOrigin(lockedTargetSessionId);
+              turnPipeline.narrowSessionCeiling(lockedTargetSessionId, undefined, {
+                permissionMode: 'plan',
+                turnInputParty: { party: 'other', who: safeSender },
+              });
+              exposure.record(lockedTargetSessionId, 'channel', msg.channelId);
+            }
+            // Fail closed: quarantine held channel sender/content without killing any active turn or injecting into a model turn
             sink.commit([{
               sessionId: lockedTargetSessionId,
               event: {
@@ -3297,11 +3376,26 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             }]);
             return;
           }
+          markTriggerOrigin(lockedTargetSessionId);
+          turnPipeline.narrowSessionCeiling(lockedTargetSessionId, undefined, {
+            permissionMode: 'plan',
+            turnInputParty: { party: 'other', who: safeSender },
+          });
+          exposure.record(lockedTargetSessionId, 'channel', msg.channelId);
+          policy.taintLedger.recordRead(lockedTargetSessionId, 'channel', msg.channelId, `${safeSender}\n${screened.text}`);
+          const cached = activeDriverSessions.get(lockedTargetSessionId);
+          if (cached) {
+            activeDriverSessions.delete(lockedTargetSessionId);
+            await cached.session.stop().catch(() => {});
+          }
+          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+          const postStopSess = sink.getSession(lockedTargetSessionId);
+          if (!postStopSess || postStopSess.status === 'closed') return;
           engine.sendMessage(lockedTargetSessionId, `[Channel ${msg.channelId} from ${safeSender}]: ${screened.text}`, { explicitOwnerTurn: false });
         });
       }
     };
-    daemonCtx.handleChannelInbound = handleChannelInbound;
+    daemonCtx.handleChannelInbound = (msg) => handleChannelInbound(msg, { allowAdminImplicitBind: false });
 
     turnPipeline.wireLifecycleHooks();
     turnPipeline.registerCoreTools();
@@ -3830,7 +3924,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (live.daemonStopped || sink.isClosed()) {
           throw new Error('Daemon shutting down');
         }
-        const spawned = await turnPipeline.spawnDelegatedSession(req);
+        const spawned = await turnPipeline.spawnDelegatedSession({
+          ...req,
+          ...(req.worktree !== undefined ? { worktree: req.worktree } : {}),
+        });
         return { sessionId: spawned.sessionId };
       },
       contractWorktreeProvisioner,
@@ -3840,6 +3937,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       onContractsReady: (eng) => { live.contractsEngine = eng; },
       workflowStepRunner: turnPipeline.runWorkflowStepInDaemon,
       workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
+      resolveWorkflowParentRunId: (sessionId) => {
+        if (live.daemonStopped || sink.isClosed()) return undefined;
+        const trimmed = sessionId.trim();
+        if (!trimmed) return undefined;
+        try {
+          const row = sink.db.query<{ run_id: string }, [string]>(
+            'SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1',
+          ).get(trimmed);
+          return row?.run_id?.trim() || undefined;
+        } catch {
+          return undefined;
+        }
+      },
       autoResumeInterruptedWorkflows: true,
       getEmbeddingProvider: resolveEmbeddingProvider,
       getProjectRoot: () => {
@@ -4410,7 +4520,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           });
         }
       },
-      onChannelInbound: handleChannelInbound,
+      onChannelInbound: (msg) => handleChannelInbound(msg, { allowAdminImplicitBind: true }),
       isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
     })) {
       builtinOptInIds.add(entry.manifest.id);
@@ -4458,6 +4568,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       },
     }));
     const rawVcsGitModule = createVcsGitModule({
+      requireOsContainment: requireGitOsContainment,
       rollbackDriverForSession: async (sessionId, turns) => {
         const ds = activeDriverSessions.get(sessionId);
         if (!ds?.session.rollback) return false;
@@ -4772,7 +4883,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
 
     if (dbPath !== ':memory:') {
-      bootRollback.markBootHealthy();
       if (nativeDriver && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
         void nativeDriver.modelCatalog.refresh({ force: false }).catch(() => {});
       }
@@ -4787,7 +4897,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
       for (const proj of sink.listProjects()) {
         if (existsSync(join(proj.path, '.git'))) {
-          void pruneOrphanManagedWorktrees(proj.path, activeWorktrees, { deleteBranches: true }).catch(() => {});
+          void pruneOrphanManagedWorktrees(proj.path, activeWorktrees, {
+            deleteBranches: true,
+            requireOsContainment: requireGitOsContainment,
+          }).catch(() => {});
         }
       }
     }
@@ -4821,12 +4934,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       );
     }
 
+    // Mark boot healthy ONLY at the very end of startup after updater, queue drain, and discovery file succeed.
+    if (dbPath !== ':memory:') {
+      bootRollback.markBootHealthy();
+    }
+
     let stopPromise: Promise<void> | null = null;
     const stopDaemon = (): Promise<void> => {
       if (stopPromise) return stopPromise;
       live.daemonStopped = true;
       daemonShutdownAbort.abort();
       stopPromise = (async () => {
+        const STOP_PHASE_DEADLINE_MS = 6_000;
+        const runBoundedPhase = async (tasks: readonly Promise<unknown>[], deadlineMs = STOP_PHASE_DEADLINE_MS): Promise<void> => {
+          if (tasks.length === 0) return;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              Promise.allSettled(tasks),
+              new Promise<void>((resolveDeadline) => {
+                timer = setTimeout(resolveDeadline, deadlineMs);
+                (timer as unknown as { unref?: () => void }).unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        };
         try {
           live.relayReachabilityController?.dispose();
           setRelayReachabilityController(null);
@@ -4842,10 +4976,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         } catch { /* ignore */ }
         try { auth.browserSessions.clear(); } catch { /* ignore */ }
         try { auth.wsTickets.clear(); } catch { /* ignore */ }
+        for (const closers of [...auth.activeCookieWsClosers.values()]) {
+          for (const closeFn of [...closers]) {
+            try { closeFn(); } catch { /* ignore */ }
+          }
+        }
         try { auth.activeCookieWsClosers.clear(); } catch { /* ignore */ }
+        for (const entry of [...auth.activeDeviceWsEntries]) {
+          try { entry.close(); } catch { /* ignore */ }
+        }
         try { auth.activeDeviceWsEntries.clear(); } catch { /* ignore */ }
-        try { auth.activeLiveWsClients.clear(); } catch { /* ignore */ }
+        for (const entry of [...auth.activeRelayCodeWsEntries]) {
+          try { entry.close(); } catch { /* ignore */ }
+        }
         try { auth.activeRelayCodeWsEntries.clear(); } catch { /* ignore */ }
+        try { auth.activeLiveWsClients.clear(); } catch { /* ignore */ }
         try { autoUpdater.stop(); } catch { /* ignore */ }
         try { unsubRuntimeEvents(); } catch { /* ignore */ }
         for (const sse of [...auth.activeSseClients]) {
@@ -4860,8 +5005,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           try { tunnel.close(1001, 'Daemon shutting down'); } catch { /* ignore */ }
         }
         activePreviewTunnels.clear();
-        // Stop listening for new HTTP/WS connections immediately before async subsystem teardown
+        // Stop listening for new HTTP/WS connections and detach live WS hub clients immediately before async teardown
         try { server.stop(false); } catch { /* ignore */ }
+        try { hub.dispose(); } catch { /* ignore */ }
         const shutdownAt = clockNow();
         for (const pending of [...pendingPhoneCommands.values()]) {
           clearTimeout(pending.timer);
@@ -4879,10 +5025,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         pendingPhoneCommands.clear();
         try { pluginHost.dispose(); } catch { /* ignore */ }
         try { engine.dispose(); } catch { /* ignore */ }
-        for (const ds of [...activeDriverSessions.values()]) {
-          try { await ds.session.stop(); } catch { /* ignore */ }
-        }
+        const activeDriverEntries = [...activeDriverSessions.values()];
         activeDriverSessions.clear();
+        await runBoundedPhase(
+          activeDriverEntries.map((ds) =>
+            Promise.resolve()
+              .then(() => ds.session.stop())
+              .catch(() => {}),
+          ),
+        );
         for (const fid of [...activeSubscriptionFlows.keys()]) {
           try { cleanupSubscriptionFlow(fid); } catch { /* ignore */ }
         }
@@ -4896,10 +5047,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (d === nativeDriver || d === claudeDriver) continue;
           try { d.dispose?.(); } catch { /* ignore */ }
         }
-        for (const entry of [...mcpClients.values()]) {
-          try { await entry.client.stop(); } catch { /* ignore */ }
-        }
+        const mcpClientEntries = [...mcpClients.values()];
         mcpClients.clear();
+        await runBoundedPhase(
+          mcpClientEntries.map((entry) =>
+            Promise.resolve()
+              .then(() => entry.client.stop())
+              .catch(() => {}),
+          ),
+        );
         for (const sched of [...codeIndexSchedulers.values()]) {
           try { sched.dispose(); } catch { /* ignore */ }
         }
@@ -4911,7 +5067,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         try { httpRouter.universalHttpMcp.close(); } catch { /* ignore */ }
         try { turnPipeline.clearAllCoreToolState(); } catch { /* ignore */ }
         try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
-        try { hub.dispose(); } catch { /* ignore */ }
         try { await registry.disposeAll(); } catch { /* ignore */ }
         try { server.stop(true); } catch { /* ignore */ }
         try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }

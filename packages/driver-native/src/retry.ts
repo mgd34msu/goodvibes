@@ -119,7 +119,9 @@ export function parseRetryAfterMs(rawHeader: string | null | undefined, now = Da
   if (!trimmed) return undefined;
   if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
     const seconds = Number(trimmed);
-    return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : undefined;
+    if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+    const ms = Math.round(seconds * 1000);
+    return Number.isFinite(ms) ? ms : undefined;
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {

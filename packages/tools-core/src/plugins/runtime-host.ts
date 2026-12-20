@@ -2602,15 +2602,28 @@ export class PluginRuntimeHost {
 
   private async performUnloadPlugin(pluginId: string): Promise<boolean> {
     if (this.disposed) return false;
-    const active = this.activePlugins.get(pluginId);
+    const colonIdx = pluginId.indexOf(':');
+    const prefix = colonIdx > 0 ? pluginId.slice(0, colonIdx) : '';
+    const rest = colonIdx > 0 ? pluginId.slice(colonIdx + 1) : '';
+    const isQualifiedPlugin = prefix === 'plugin' && rest.length > 0;
+    const isQualifiedNonPlugin =
+      (prefix === 'skill' || prefix === 'hook-pack' || prefix === 'policy-pack') && rest.length > 0;
+
+    if (isQualifiedNonPlugin) {
+      return this.bundleLoader.unloadBundle(pluginId);
+    }
+
+    const pluginKey = isQualifiedPlugin ? rest : pluginId;
+    let unloadedPlugin = false;
+    const active = this.activePlugins.get(pluginKey);
     if (active) {
-      this.activePlugins.delete(pluginId);
+      this.activePlugins.delete(pluginKey);
       this.unregisterActiveSynchronously(active);
       // Invoke plugin deactivate() hook (bounded by timeout) before terminating & freeing the QuickJS WASM VM
       await this.deactivateWithTimeout(active.instance);
       if (this.disposed) return true;
       this.statuses.set(
-        pluginId,
+        pluginKey,
         buildInactivePluginStatus({
           id: active.id,
           displayName: active.displayName,
@@ -2620,12 +2633,17 @@ export class PluginRuntimeHost {
           reason: 'unloaded_by_owner',
         }),
       );
-      return true;
+      unloadedPlugin = true;
     }
 
-    // Already disabled/quarantined/error plugins have no live VM or active registration to unload;
-    // delegate solely to non-plugin bundleLoader so unload returns false when nothing active was unloaded.
-    return this.bundleLoader.unloadBundle(pluginId);
+    if (isQualifiedPlugin) {
+      return unloadedPlugin;
+    }
+
+    // For bare IDs, also unload any active same-ID non-plugin bundles so unloading "acme"
+    // never leaves same-ID skill/hook-pack/policy-pack bundles running.
+    const unloadedBundle = await this.bundleLoader.unloadBundle(pluginId);
+    return unloadedPlugin || unloadedBundle;
   }
 
   private async deactivateAndUnloadPlugin(pluginId: string): Promise<void> {

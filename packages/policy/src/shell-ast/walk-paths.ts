@@ -20,6 +20,8 @@ import {
   MAX_TRACKED_VAR_VALUE_CHARS,
   MAX_TRACKED_VARS,
   mergeFilesystemWrites,
+  parseSocatCliArgs,
+  splitSocatAddressKeywordAndRest,
   splitSocatAddressParamAndOptions,
   splitSocatDualAddresses,
   stripArraySubscript,
@@ -121,8 +123,22 @@ function hasNativeBinaryMagic(buf: Buffer, length: number): boolean {
       return true;
     }
   }
-  // Windows PE/MZ executable (never a `#!` shebang script)
-  if (length >= 2 && buf[0] === 0x4d && buf[1] === 0x5a) return true;
+  // Windows PE/MZ executable: only on Windows, and only with a valid PE header (`e_lfanew` -> `PE\0\0`).
+  // On Linux/macOS, the kernel rejects `MZ` with ENOEXEC and the shell falls back to `/bin/sh`,
+  // so an `MZ`-prefixed NUL-byte polyglot script must NEVER be exempted as a native binary.
+  if (process.platform === 'win32' && length >= 64 && buf[0] === 0x4d && buf[1] === 0x5a) {
+    const peOffset = buf.readUInt32LE(0x3c);
+    if (
+      peOffset >= 0x40
+      && peOffset + 4 <= length
+      && buf[peOffset] === 0x50
+      && buf[peOffset + 1] === 0x45
+      && buf[peOffset + 2] === 0x00
+      && buf[peOffset + 3] === 0x00
+    ) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -375,10 +391,14 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     }
     recordArithmeticAssignments(expr, targetState);
     const subs: string[] = [];
+    const currentShellSubs: string[] = [];
     const overflow = { truncated: false };
-    extractEmbeddedSubstitutions(expr, subs, 0, false, overflow);
+    extractEmbeddedSubstitutions(expr, subs, 0, false, overflow, currentShellSubs);
     if (overflow.truncated) {
       noteUnread(`Arithmetic expression nesting exceeded cap in "${expr.slice(0, 80)}"`);
+    }
+    for (const csub of currentShellSubs) {
+      walkText(csub, targetState, depth + 1);
     }
     for (const sub of subs) {
       const subState = cloneWalkState(targetState);
@@ -616,7 +636,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         }
         if (repEnd >= n) return true;
         let f = repEnd + 1;
-        while (f < n && /[0-9gipImM]/.test(script[f]!)) f += 1;
+        while (f < n && /[0-9gipImM \t]/.test(script[f]!)) f += 1;
         if (f < n && (script[f] === 'e' || script[f] === 'w' || script[f] === 'W')) {
           return true;
         }
@@ -652,8 +672,14 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           const nl = script.indexOf('\n', p);
           if (nl < 0) { p = n; break; }
           const prevNonCr = nl > 0 && script[nl - 1] === '\r' ? nl - 2 : nl - 1;
+          let bsCount = 0;
+          let k = prevNonCr;
+          while (k >= 0 && script[k] === '\\') {
+            bsCount += 1;
+            k -= 1;
+          }
           p = nl + 1;
-          if (prevNonCr < 0 || script[prevNonCr] !== '\\') break;
+          if (bsCount % 2 === 0) break;
         }
         i = p;
         atCmdStart = true;
@@ -719,21 +745,31 @@ export function createPathWalkHelpers(ctx: WalkContext) {
             isRecursiveCp = true;
             continue;
           }
-          if (w.value === '-t' || w.value === '--target-directory') {
+          if (prog === 'cp' && w.value.startsWith('--') && !w.value.includes('=')) {
+            if (w.value.length >= 4 && ('--parents'.startsWith(w.value) || '--recursive'.startsWith(w.value) || '--archive'.startsWith(w.value))) {
+              isRecursiveCp = true;
+              continue;
+            }
+          }
+          if (w.value === '-t' || (w.value.startsWith('--') && !w.value.includes('=') && w.value.length >= 4 && '--target-directory'.startsWith(w.value))) {
             targetDirWord = rest[idx + 1];
             if (targetDirWord) idx += 1;
             else targetState.opaqueWrite = true;
             continue;
           }
-          if (w.value.startsWith('--target-directory=')) {
-            const rawEq = w.raw.indexOf('=');
-            targetDirWord = {
-              raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice('--target-directory='.length),
-              value: w.value.slice('--target-directory='.length),
-              built: w.built,
-              substitutions: w.substitutions,
-            };
-            continue;
+          if (w.value.startsWith('--') && w.value.includes('=')) {
+            const eq = w.value.indexOf('=');
+            const flagName = w.value.slice(0, eq);
+            if (flagName.length >= 4 && '--target-directory'.startsWith(flagName)) {
+              const rawEq = w.raw.indexOf('=');
+              targetDirWord = {
+                raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(eq + 1),
+                value: w.value.slice(eq + 1),
+                built: w.built,
+                substitutions: w.substitutions,
+              };
+              continue;
+            }
           }
           if (!w.value.startsWith('--') && w.value.length > 2) {
             for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
@@ -920,8 +956,61 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       let sawRemoteHeaderName = false;
       const writeTargets: ShellWord[] = [];
       const urlWords: ShellWord[] = [];
+      const resolveWithOutputDir = (baseDirWord: ShellWord | undefined): string | undefined => {
+        if (!baseDirWord) return targetState.cwdOpaque ? undefined : targetState.cwd;
+        if (baseDirWord.built || baseDirWord.hasUnquotedGlob || targetState.cwdOpaque) return undefined;
+        const c = classifyShellPath(baseDirWord, homeDir);
+        if (c.kind === 'opaque-tilde' || (c.kind === 'home' && targetState.homeMutated)) return undefined;
+        return c.kind === 'home' || c.kind === 'absolute' ? c.resolved : resolve(targetState.cwd, c.value);
+      };
+      const flushTransfer = (): void => {
+        for (const tw of writeTargets) {
+          if (outputDirWord && !tw.built && !isAbsolute(tw.value) && !tw.value.startsWith('~')) {
+            const outDir = resolveWithOutputDir(outputDirWord);
+            if (!outDir) targetState.opaqueWrite = true;
+            else recordWritePathString(join(outDir, tw.value), targetState);
+          } else {
+            recordWriteWord(tw, targetState);
+          }
+        }
+        if (sawRemoteName) {
+          const outDir = resolveWithOutputDir(outputDirWord);
+          if (sawRemoteHeaderName || !outDir || urlWords.length === 0) {
+            targetState.opaqueWrite = true;
+          } else {
+            for (const uw of urlWords) {
+              if (uw.built || uw.hasUnquotedGlob || uw.hasUnquotedBrace || /[*?[{]/.test(uw.value)) {
+                targetState.opaqueWrite = true;
+                continue;
+              }
+              let fileName = '';
+              try {
+                const parsed = new URL(uw.value.includes('://') ? uw.value : `https://${uw.value}`);
+                fileName = basename(parsed.pathname);
+              } catch {
+                fileName = '';
+              }
+              if (!fileName || fileName === '/' || fileName === '.' || fileName === '..') {
+                targetState.opaqueWrite = true;
+              } else {
+                recordWritePathString(join(outDir, fileName), targetState);
+              }
+            }
+          }
+        }
+        afterDash = false;
+        outputDirWord = undefined;
+        sawRemoteName = false;
+        sawRemoteHeaderName = false;
+        writeTargets.length = 0;
+        urlWords.length = 0;
+      };
       for (let idx = 0; idx < rest.length; idx += 1) {
         const w = rest[idx]!;
+        if (!afterDash && (w.value === '--next' || w.value === '-:')) {
+          flushTransfer();
+          continue;
+        }
         if (!afterDash && w.value === '--') { afterDash = true; continue; }
         if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
           if (w.built) {
@@ -962,6 +1051,10 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           }
           for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
             const ch = w.value[cIdx]!;
+            if (ch === ':') {
+              flushTransfer();
+              continue;
+            }
             if (ch === 'O') {
               sawRemoteName = true;
               continue;
@@ -994,47 +1087,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         }
         urlWords.push(w);
       }
-      const resolveWithOutputDir = (baseDirWord: ShellWord | undefined): string | undefined => {
-        if (!baseDirWord) return targetState.cwdOpaque ? undefined : targetState.cwd;
-        if (baseDirWord.built || baseDirWord.hasUnquotedGlob || targetState.cwdOpaque) return undefined;
-        const c = classifyShellPath(baseDirWord, homeDir);
-        if (c.kind === 'opaque-tilde' || (c.kind === 'home' && targetState.homeMutated)) return undefined;
-        return c.kind === 'home' || c.kind === 'absolute' ? c.resolved : resolve(targetState.cwd, c.value);
-      };
-      for (const tw of writeTargets) {
-        if (outputDirWord && !tw.built && !isAbsolute(tw.value) && !tw.value.startsWith('~')) {
-          const outDir = resolveWithOutputDir(outputDirWord);
-          if (!outDir) targetState.opaqueWrite = true;
-          else recordWritePathString(join(outDir, tw.value), targetState);
-        } else {
-          recordWriteWord(tw, targetState);
-        }
-      }
-      if (sawRemoteName) {
-        const outDir = resolveWithOutputDir(outputDirWord);
-        if (sawRemoteHeaderName || !outDir || urlWords.length === 0) {
-          targetState.opaqueWrite = true;
-        } else {
-          for (const uw of urlWords) {
-            if (uw.built || uw.hasUnquotedGlob || uw.hasUnquotedBrace || /[*?[{]/.test(uw.value)) {
-              targetState.opaqueWrite = true;
-              continue;
-            }
-            let fileName = '';
-            try {
-              const parsed = new URL(uw.value.includes('://') ? uw.value : `https://${uw.value}`);
-              fileName = basename(parsed.pathname);
-            } catch {
-              fileName = '';
-            }
-            if (!fileName || fileName === '/' || fileName === '.' || fileName === '..') {
-              targetState.opaqueWrite = true;
-            } else {
-              recordWritePathString(join(outDir, fileName), targetState);
-            }
-          }
-        }
-      }
+      flushTransfer();
       return;
     }
     if (prog === 'wget') {
@@ -1213,7 +1266,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
             const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
             if (flagName === '--dry-run') {
               isDryRun = true;
-            } else if (flagName === '--recursive' || flagName === '--archive') {
+            } else if (flagName === '--recursive' || flagName === '--archive' || flagName === '--relative') {
               isRecursive = true;
             } else if (flagName === '--write-batch' || flagName === '--only-write-batch' || flagName === '--log-file') {
               const valWord: ShellWord | undefined = eq > 0
@@ -1229,7 +1282,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
             const ch = w.value[cIdx]!;
             if (ch === 'n') isDryRun = true;
-            else if (ch === 'r' || ch === 'a') isRecursive = true;
+            else if (ch === 'r' || ch === 'a' || ch === 'R') isRecursive = true;
             else if (RSYNC_SHORT_VALUE_CHARS.has(ch)) {
               if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
               break;
@@ -1244,7 +1297,9 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         const isRemoteDest = !dest.built && /^(?:rsync:\/\/|[^/\s]+:)/.test(dest.value);
         if (!isRemoteDest) {
           recordWriteWord(dest, targetState);
-          if (!dest.built && !dest.hasUnquotedGlob && !targetState.cwdOpaque) {
+          if (isRecursive) {
+            targetState.opaqueWrite = true;
+          } else if (!dest.built && !dest.hasUnquotedGlob && !targetState.cwdOpaque) {
             const classifiedDest = classifyShellPath(dest, homeDir);
             if (classifiedDest.kind !== 'opaque-tilde' && !(classifiedDest.kind === 'home' && targetState.homeMutated)) {
               const resolvedDest =
@@ -1260,22 +1315,18 @@ export function createPathWalkHelpers(ctx: WalkContext) {
                 }
               }
               if (destIsDir) {
-                if (isRecursive) {
-                  targetState.opaqueWrite = true;
-                } else {
-                  for (const src of positionals.slice(0, -1)) {
-                    if (src.built || src.hasUnquotedGlob || /[*?[{]/.test(src.value)) {
-                      targetState.opaqueWrite = true;
+                for (const src of positionals.slice(0, -1)) {
+                  if (src.built || src.hasUnquotedGlob || /[*?[{]/.test(src.value)) {
+                    targetState.opaqueWrite = true;
+                  } else {
+                    const cleanSrc = src.value.replace(/\/+$/, '');
+                    const colonAt = cleanSrc.lastIndexOf(':');
+                    const srcPath = colonAt >= 0 && !cleanSrc.slice(0, colonAt).includes('/') ? cleanSrc.slice(colonAt + 1) : cleanSrc;
+                    const base = basename(srcPath);
+                    if (base && base !== '.' && base !== '..') {
+                      recordWritePathString(join(resolvedDest, base), targetState);
                     } else {
-                      const cleanSrc = src.value.replace(/\/+$/, '');
-                      const colonAt = cleanSrc.lastIndexOf(':');
-                      const srcPath = colonAt >= 0 && !cleanSrc.slice(0, colonAt).includes('/') ? cleanSrc.slice(colonAt + 1) : cleanSrc;
-                      const base = basename(srcPath);
-                      if (base && base !== '.' && base !== '..') {
-                        recordWritePathString(join(resolvedDest, base), targetState);
-                      } else {
-                        targetState.opaqueWrite = true;
-                      }
+                      targetState.opaqueWrite = true;
                     }
                   }
                 }
@@ -1539,16 +1590,30 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       return;
     }
     if (prog === 'socat') {
-      for (const w of rest) {
-        if (w.value.startsWith('-')) continue;
+      const { addresses, writeFiles } = parseSocatCliArgs(rest);
+      for (const wf of writeFiles) {
+        recordWriteWord(
+          {
+            raw: wf.path,
+            value: wf.path,
+            built: wf.source.built,
+            substitutions: wf.source.substitutions,
+          },
+          targetState,
+        );
+      }
+      for (const w of addresses) {
         if (w.built) {
           targetState.opaqueWrite = true;
           continue;
         }
         for (const segment of splitSocatDualAddresses(w.value)) {
-          const m = /^(?:OPEN|CREATE|GOPEN|FILE):(.+)$/i.exec(segment.trim());
-          if (m?.[1]) {
-            const { param } = splitSocatAddressParamAndOptions(m[1]);
+          const parsed = splitSocatAddressKeywordAndRest(segment);
+          if (
+            parsed
+            && (parsed.keyword === 'OPEN' || parsed.keyword === 'CREATE' || parsed.keyword === 'GOPEN' || parsed.keyword === 'FILE')
+          ) {
+            const { param } = splitSocatAddressParamAndOptions(parsed.rest);
             const unquotedPath = unquoteSocatArg(param);
             if (unquotedPath.length > 0) {
               recordWriteWord(
@@ -1600,11 +1665,77 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       return;
     }
     if (prog === 'gawk' || prog === 'awk' || prog === 'mawk' || prog === 'nawk') {
-      for (const w of rest) {
-        if (w.value === '--') break;
-        if (w.built || w.value === '-i' || w.value === '--include' || w.value.startsWith('--include=') || (w.value.startsWith('-i') && !w.value.startsWith('--'))) {
+      const AWK_OTHER_VAL_SHORTS = new Set(['F', 'v', 'W']);
+      const AWK_OTHER_VAL_LONGS = new Set(['--field-separator', '--assign', '--debug', '--dump-variables', '--pretty-print', '--profile']);
+      let sawMainSourceFlag = false;
+      const inlinePrograms: string[] = [];
+      let afterDash = false;
+      for (let idx = 0; idx < rest.length; idx += 1) {
+        const w = rest[idx]!;
+        if (!afterDash && w.value === '--') { afterDash = true; continue; }
+        if (w.built) {
           targetState.opaqueWrite = true;
-          break;
+          return;
+        }
+        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+          if (w.value.startsWith('--')) {
+            const eq = w.value.indexOf('=');
+            const flag = eq > 0 ? w.value.slice(0, eq) : w.value;
+            if (
+              (flag.length >= 3 && '--include'.startsWith(flag))
+              || (flag.length >= 3 && '--file'.startsWith(flag))
+              || (flag.length >= 3 && '--exec'.startsWith(flag))
+              || (flag.length >= 3 && '--load'.startsWith(flag))
+            ) {
+              targetState.opaqueWrite = true;
+              return;
+            }
+            if (flag.length >= 3 && '--source'.startsWith(flag)) {
+              sawMainSourceFlag = true;
+              if (eq > 0) inlinePrograms.push(w.value.slice(eq + 1));
+              else if (idx + 1 < rest.length) {
+                inlinePrograms.push(rest[idx + 1]!.value);
+                idx += 1;
+              }
+              continue;
+            }
+            if (eq < 0 && AWK_OTHER_VAL_LONGS.has(flag) && idx + 1 < rest.length) {
+              idx += 1;
+            }
+            continue;
+          }
+          for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+            const ch = w.value[cIdx]!;
+            if (ch === 'i' || ch === 'f' || ch === 'E' || ch === 'l') {
+              targetState.opaqueWrite = true;
+              return;
+            }
+            if (ch === 'e') {
+              sawMainSourceFlag = true;
+              const rem = w.value.slice(cIdx + 1);
+              if (rem.length > 0) inlinePrograms.push(rem);
+              else if (idx + 1 < rest.length) {
+                inlinePrograms.push(rest[idx + 1]!.value);
+                idx += 1;
+              }
+              break;
+            }
+            if (AWK_OTHER_VAL_SHORTS.has(ch)) {
+              if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+              break;
+            }
+          }
+          continue;
+        }
+        if (!sawMainSourceFlag) {
+          sawMainSourceFlag = true;
+          inlinePrograms.push(w.value);
+        }
+      }
+      for (const snippet of inlinePrograms) {
+        if (snippet.includes('>') || snippet.includes('|') || /\bsystem\s*\(/.test(snippet)) {
+          targetState.opaqueWrite = true;
+          return;
         }
       }
       return;
@@ -1662,7 +1793,13 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     }
   };
 
-  const applyEnvAssignments = (assignments: readonly ShellWord[], targetState: WalkState, depth = 0, exportAssigned = false): void => {
+  const applyEnvAssignments = (
+    assignments: readonly ShellWord[],
+    targetState: WalkState,
+    depth = 0,
+    exportAssigned = false,
+    isNamerefDeclaration = false,
+  ): void => {
     for (const a of assignments) {
       const eq = findAssignmentEquals(a.value);
       const rawEq = findAssignmentEquals(a.raw);
@@ -1712,7 +1849,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         markDynamicVarMutation(targetState);
         continue;
       }
-      if (name && targetState.namerefs.has(name)) {
+      if (!isNamerefDeclaration && name && targetState.namerefs.has(name)) {
         scanArraySubscripts(val, rawRhs, targetState, depth);
         markDynamicVarMutation(targetState);
         noteUnread(`Assignment to nameref variable "${name}"`);
@@ -1722,12 +1859,18 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         if (exportAssigned || targetState.allexport) {
           targetState.exportedVars.add(name);
         }
+        if (isNamerefDeclaration) {
+          // A `declare -n ref=TARGET` binding points `ref` at `TARGET` rather than storing a scalar value;
+          // keep `ref` opaque so subsequent `$ref` / `(( ref ))` / `${!ref}` never treat `TARGET` as its value.
+          targetState.varValues.delete(name);
+          targetState.opaqueVars.add(name);
+        } else {
         const isArrayElement = rawName.includes('[');
         const isAppend = a.value.slice(0, eq).endsWith('+');
         let trackedVal = val;
         let builtRemainsOpaque = false;
         if (a.built) {
-          if (a.substitutions.length > 0) {
+          if (a.substitutions.length > 0 || (a.currentShellSubstitutions?.length ?? 0) > 0) {
             builtRemainsOpaque = true;
           }
           trackedVal = val.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (match, bVar?: string, sVar?: string) => {
@@ -1774,6 +1917,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           targetState.varTrackingOverflowed = true;
           targetState.opaqueVars.add(name);
         }
+        }
       }
       if (name && targetState.integers.has(name)) {
         inspectArithmeticExpr(val, targetState, depth);
@@ -1805,6 +1949,24 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           });
           targetState.mutations += 1;
         }
+      } else if (name === 'ZDOTDIR') {
+        if (val.length > 0 || a.built) {
+          targetState.zdotdirWords.push({
+            raw: rawEq >= 0 ? a.raw.slice(rawEq + 1) : val,
+            value: val,
+            built: a.built,
+            substitutions: a.substitutions,
+          });
+          targetState.mutations += 1;
+        }
+      } else if (name === 'SHELLOPTS') {
+        if (a.built || /(?:^|:)xtrace(?::|$)/.test(val)) {
+          targetState.xtraceEnabled = true;
+          targetState.mutations += 1;
+          ctx.inspectPs4IfXtrace(targetState, depth);
+        }
+      } else if (name === 'PS4') {
+        ctx.inspectPs4IfXtrace(targetState, depth);
       }
     }
   };
@@ -1990,7 +2152,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         return;
       }
     } else {
-      const visitKey = `${resolved}\0${state.cwd}\0${state.cwdOpaque ? '1' : '0'}\0${pipedStdin ? '1' : '0'}\0${state.mutations}\0${state.envRevision}`;
+      const visitKey = `${resolved}\0${state.cwd}\0${state.cwdOpaque ? '1' : '0'}\0${pipedStdin ? '1' : '0'}\0${state.mutations}\0${state.envRevision}\0${forceShell ? '1' : '0'}\0${forcedLanguage ?? ''}`;
       if (visitedScripts.has(visitKey)) return;
       visitedScripts.add(visitKey);
     }

@@ -16,6 +16,8 @@ import {
   MAX_PARALLEL_JOBS_TOTAL,
   mergeConservativeBranchFlags,
   mergeFilesystemWrites,
+  parseSocatCliArgs,
+  splitSocatAddressKeywordAndRest,
   splitSocatAddressParamAndOptions,
   splitSocatDualAddresses,
   stripArraySubscript,
@@ -100,6 +102,12 @@ export function handleVarAndOptionBuiltins(
       state.bashEnvWords.push({ raw: w.raw, value: '', built: true, substitutions: [] });
       state.mutations += 1;
       state.envRevision += 1;
+    } else if (baseName === 'ZDOTDIR') {
+      state.zdotdirWords.push({ raw: w.raw, value: '', built: true, substitutions: [] });
+      state.mutations += 1;
+      state.envRevision += 1;
+    } else if (baseName === 'PS4') {
+      ctx.inspectPs4IfXtrace(state, depth);
     }
   };
   if (prog === 'export' || prog === 'declare' || prog === 'typeset' || prog === 'local' || prog === 'readonly') {
@@ -124,8 +132,9 @@ export function handleVarAndOptionBuiltins(
           if (w.value.includes('x')) hasX = true;
           if (w.value.includes('n')) hasN = true;
           if (w.value.includes('i')) hasI = true;
-        } else if (w.value.includes('i')) {
-          hasI = false;
+        } else {
+          if (w.value.includes('i')) hasI = false;
+          if (w.value.includes('n')) hasN = false;
         }
         continue;
       }
@@ -193,7 +202,8 @@ export function handleVarAndOptionBuiltins(
         }
       }
     }
-    applyEnvAssignments(operandWords, state, depth);
+    const isNamerefDeclaration = (prog === 'declare' || prog === 'typeset' || prog === 'local') && hasN;
+    applyEnvAssignments(operandWords, state, depth, false, isNamerefDeclaration);
   } else if (prog === 'let') {
     for (const w of rest) {
       if (w.built) {
@@ -355,8 +365,10 @@ export function handleVarAndOptionBuiltins(
       if (w.value === '--' || w.value === '-') break;
       if (w.built) {
         state.allexport = true;
+        state.xtraceEnabled = true;
         markDynamicVarMutation(state);
         noteUnread(`set uses dynamic option "${w.value}"`);
+        ctx.inspectPs4IfXtrace(state, depth);
         continue;
       }
       if (!w.value.startsWith('-') && !w.value.startsWith('+')) break;
@@ -369,6 +381,10 @@ export function handleVarAndOptionBuiltins(
         if (ch === 'a') {
           state.allexport = enable;
           state.mutations += 1;
+        } else if (ch === 'x') {
+          state.xtraceEnabled = enable;
+          state.mutations += 1;
+          if (enable) ctx.inspectPs4IfXtrace(state, depth);
         } else if (ch === 'k' && enable) {
           markDynamicVarMutation(state);
           noteUnread('set -k promotes argument assignments to environment variables');
@@ -378,11 +394,17 @@ export function handleVarAndOptionBuiltins(
           if (optWord) {
             if (optWord.built) {
               state.allexport = true;
+              state.xtraceEnabled = true;
               markDynamicVarMutation(state);
               noteUnread(`set -o uses dynamic option "${optWord.value}"`);
+              ctx.inspectPs4IfXtrace(state, depth);
             } else if (optWord.value === 'allexport') {
               state.allexport = enable;
               state.mutations += 1;
+            } else if (optWord.value === 'xtrace') {
+              state.xtraceEnabled = enable;
+              state.mutations += 1;
+              if (enable) ctx.inspectPs4IfXtrace(state, depth);
             } else if (enable && optWord.value === 'keyword') {
               markDynamicVarMutation(state);
               noteUnread('set -o keyword promotes argument assignments to environment variables');
@@ -738,6 +760,12 @@ export function handleShellInterpreter(
   let sawCommandFlag = false;
   let sawStdinFlag = false;
   let shellRanInlineCommand = false;
+  let zshNoRcs = false;
+  const isZshProg = prog === 'zsh' || prog === 'zsh5';
+  const inheritedShellopts = subShellState.varValues.get('SHELLOPTS');
+  if (inheritedShellopts && /(?:^|:)xtrace(?::|$)/.test(inheritedShellopts)) {
+    subShellState.xtraceEnabled = true;
+  }
   const runShellCommandWord = (flagLabel: string, cmdWord: ShellWord | undefined, isMainCommand: boolean): void => {
     if (isMainCommand) shellRanInlineCommand = true;
     if (!cmdWord) {
@@ -750,7 +778,7 @@ export function handleShellInterpreter(
     walkText(cmdWord.value, subShellState, depth + 1, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
   };
   const SHELL_SAFE_BOOL_LONG_FLAGS = new Set([
-    '--login', '--noprofile', '--norc', '--posix', '--verbose', '--version', '--help',
+    '--login', '--noprofile', '--norc', '--no-rcs', '--norcs', '--rcs', '--posix', '--verbose', '--version', '--help',
     '--noediting', '--no-config', '--no-config-file', '--no-std-lib', '--no-history',
     '--no-newline', '--interactive', '--stdin', '--private', '--restricted',
     '--dump-strings', '--dump-po-strings', '--wordexp', '--rpm-requires', '--protected',
@@ -1006,10 +1034,23 @@ export function handleShellInterpreter(
           subShellState.allexport = true;
           subShellState.mutations += 1;
         }
+        if (valWord.built || valWord.value === 'xtrace') {
+          subShellState.xtraceEnabled = true;
+          subShellState.mutations += 1;
+        }
+        if (isZshProg && !valWord.built) {
+          const normOpt = valWord.value.toLowerCase().replace(/_/g, '');
+          if (normOpt === 'norcs') zshNoRcs = true;
+          else if (normOpt === 'rcs') zshNoRcs = false;
+        }
         if (valWord.built || valWord.value === 'keyword') {
           markDynamicVarMutation(subShellState);
           noteUnread(`${prog} -o ${valWord.value} enables keyword environment assignments`);
         }
+      } else if (w.value === '+o' && valWord && isZshProg && !valWord.built) {
+        const normOpt = valWord.value.toLowerCase().replace(/_/g, '');
+        if (normOpt === 'rcs') zshNoRcs = true;
+        else if (normOpt === 'norcs') zshNoRcs = false;
       } else if (w.value === '-O' && valWord) {
         if (valWord.built || valWord.value === 'extglob') {
           noteUnread(`${prog} -O ${valWord.value} enables extended glob syntax`);
@@ -1060,8 +1101,13 @@ export function handleShellInterpreter(
         const ch = w.value[cIdx]!;
         if (enableFlag && ch === 'c') sawCommandFlag = true;
         if (enableFlag && ch === 's') sawStdinFlag = true;
+        if (isZshProg && ch === 'f') zshNoRcs = enableFlag;
         if (ch === 'a') {
           subShellState.allexport = enableFlag;
+          subShellState.mutations += 1;
+        }
+        if (ch === 'x') {
+          subShellState.xtraceEnabled = enableFlag;
           subShellState.mutations += 1;
         }
         if (enableFlag && ch === 'k') {
@@ -1077,10 +1123,23 @@ export function handleShellInterpreter(
                 subShellState.allexport = true;
                 subShellState.mutations += 1;
               }
+              if (optWord.built || optWord.value === 'xtrace') {
+                subShellState.xtraceEnabled = true;
+                subShellState.mutations += 1;
+              }
+              if (isZshProg && !optWord.built) {
+                const normOpt = optWord.value.toLowerCase().replace(/_/g, '');
+                if (normOpt === 'norcs') zshNoRcs = true;
+                else if (normOpt === 'rcs') zshNoRcs = false;
+              }
               if (optWord.built || optWord.value === 'keyword') {
                 markDynamicVarMutation(subShellState);
                 noteUnread(`${prog} -o ${optWord.value} enables keyword environment assignments`);
               }
+            } else if (ch === 'o' && !enableFlag && isZshProg && !optWord.built) {
+              const normOpt = optWord.value.toLowerCase().replace(/_/g, '');
+              if (normOpt === 'rcs') zshNoRcs = true;
+              else if (normOpt === 'norcs') zshNoRcs = false;
             } else if (ch === 'O' && enableFlag) {
               if (optWord.built || optWord.value === 'extglob') {
                 noteUnread(`${prog} -O ${optWord.value} enables extended glob syntax`);
@@ -1108,6 +1167,8 @@ export function handleShellInterpreter(
     if (w.value.startsWith('--')) {
       if (SHELL_SAFE_BOOL_LONG_FLAGS.has(w.value)) {
         if (w.value === '--stdin') sawStdinFlag = true;
+        if (isZshProg && (w.value === '--no-rcs' || w.value === '--norcs')) zshNoRcs = true;
+        if (isZshProg && w.value === '--rcs') zshNoRcs = false;
         i += 1;
         continue;
       }
@@ -1119,6 +1180,28 @@ export function handleShellInterpreter(
       continue;
     }
     break;
+  }
+  // Non-interactive `zsh` unconditionally sources `$ZDOTDIR/.zshenv` unless `-f` / `--no-rcs` is passed.
+  if (isZshProg && !zshNoRcs && subShellState.zdotdirWords.length > 0) {
+    const rcPiped = optionsWalk?.pipedStdin === true || state.stdinRedirected || hasInputRedirect(redirects);
+    for (const zw of subShellState.zdotdirWords) {
+      if (zw.built || zw.hasUnquotedGlob || zw.hasUnquotedBrace) {
+        noteUnread(`zsh sources .zshenv from dynamic ZDOTDIR "${zw.value}"`);
+      } else if (zw.value.length > 0) {
+        const zshenvPath = zw.value.endsWith('/') ? `${zw.value}.zshenv` : `${zw.value}/.zshenv`;
+        inspectScriptFile(
+          { raw: zshenvPath, value: zshenvPath, built: false, substitutions: [] },
+          subShellState,
+          depth,
+          true,
+          rcPiped,
+          true,
+        );
+      }
+    }
+  }
+  if (subShellState.xtraceEnabled) {
+    ctx.inspectPs4IfXtrace(subShellState, depth);
   }
   if (sawCommandFlag) {
     const cmdWord = rest[i];
@@ -1354,6 +1437,19 @@ export function handleBusyboxAndRunners(
           at += at + 1 < args.length ? 2 : 1;
           continue;
         }
+        if (arg.value.startsWith('--') && arg.value.includes('=')) {
+          at += 1;
+          continue;
+        }
+        const BUN_BOOL_FLAGS = new Set([
+          '--watch', '--hot', '--smol', '--bun', '--silent', '--verbose', '--no-clear-screen',
+          '--no-macros', '--no-env-file', '--expose-gc', '--inspect', '--inspect-wait', '--inspect-brk',
+          '--help', '-h', '--version', '-v', '-V', '--revision', '--prefer-offline', '--prefer-latest',
+          '--no-install', '--zero-fill-buffers', '--use-system-ca', '--use-openssl-ca', '--use-bundled-ca',
+        ]);
+        if (!BUN_BOOL_FLAGS.has(arg.value) && !arg.value.startsWith('--no-')) {
+          unknownOption ??= arg.value;
+        }
         at += 1;
       }
       return { index: at, sawEvalFlag: false, sawPackageFlag, unknownOption, sawDynamicOption };
@@ -1385,10 +1481,27 @@ export function handleBusyboxAndRunners(
       return true;
     }
     const beforeVerb = scanBunOptions(rest, bunState, 'bun');
-    const verbWord = beforeVerb.sawEvalFlag ? undefined : rest[beforeVerb.index];
+    let verbIdx = beforeVerb.index;
+    let verbWord = beforeVerb.sawEvalFlag ? undefined : rest[verbIdx];
+    if (
+      beforeVerb.unknownOption
+      && !beforeVerb.sawEvalFlag
+      && verbWord
+      && !verbWord.built
+      && verbWord.value !== 'exec'
+      && verbWord.value !== 'x'
+      && verbWord.value !== 'run'
+    ) {
+      const nextCand = rest[verbIdx + 1];
+      if (nextCand && !nextCand.built && (nextCand.value === 'exec' || nextCand.value === 'x' || nextCand.value === 'run')) {
+        noteUnread(`bun uses unrecognized option "${beforeVerb.unknownOption}"`);
+        verbIdx += 1;
+        verbWord = nextCand;
+      }
+    }
     if (verbWord && !verbWord.built) {
       const verb = verbWord.value;
-      const afterVerb = rest.slice(beforeVerb.index + 1);
+      const afterVerb = rest.slice(verbIdx + 1);
       if (verb === 'exec') {
         const afterExec = scanBunOptions(afterVerb, bunState, 'bun');
         if (afterExec.sawEvalFlag) {
@@ -1439,6 +1552,19 @@ export function handleBusyboxAndRunners(
           return true;
         }
         const target = tail[0]!;
+        if (target.value === '-') {
+          for (const redir of redirects) {
+            const op = stripRedirectFdPrefix(redir.operator);
+            if (op === '<' || op === '<>') {
+              inspectScriptFile(redir.target, bunState, depth, false, false, false, 'javascript');
+            } else if (op === '<<<' && redir.target.value.trim()) {
+              ctx.visitor?.onCode?.({ language: 'javascript', code: redir.target.value });
+            }
+          }
+          noteUnread('bun run - reads JavaScript from standard input');
+          mergeFilesystemWrites(state, bunState);
+          return true;
+        }
         if (target.built || /\.[cm]?[jt]sx?$/.test(target.value) || target.value.includes('/')) {
           inspectScriptFile(target, bunState, depth, false, bunPiped, false, 'javascript');
           mergeFilesystemWrites(state, bunState);
@@ -1637,11 +1763,28 @@ export function handleBusyboxAndRunners(
       '--prefix', '--dir', '--cwd', '-C', '--workspace', '-w', '--filter', '-F',
       '--userconfig', '--globalconfig', '--shell', '--script-shell', '--node-options',
       '--cache', '--registry', '--loglevel', '--location',
+      '--color', '--scope', '--tag', '--fetch-retries', '--fetch-retry-mintimeout',
+      '--fetch-retry-maxtimeout', '--fetch-timeout', '--proxy', '--https-proxy', '--noproxy',
+      '--store-dir', '--virtual-store-dir', '--modules-dir', '--ca', '--cafile', '--cert', '--key',
+      '--otp', '--access', '--before', '--cpu', '--os', '--libc', '--maxsockets', '--npm-version',
+      '--reporter', '--workspace-concurrency', '--config', '--env-file', '--depth', '-L',
+    ]);
+    const PKG_GLOBAL_BOOL_FLAGS = new Set([
+      '--silent', '-s', '--quiet', '-q', '--verbose', '-v', '--version', '-V', '--help', '-h',
+      '--yes', '-y', '--no', '--json', '--long', '-l', '--global', '-g', '--offline',
+      '--prefer-offline', '--prefer-online', '--ignore-scripts', '--workspaces', '--ws',
+      '--if-present', '--recursive', '-r', '--parallel', '--stream', '--save', '--save-dev',
+      '-D', '--save-exact', '-E', '--frozen-lockfile', '--immutable', '--dry-run', '--parseable', '-p',
+      '--fund', '--audit', '--engine-strict', '--package-lock-only',
     ]);
     const PKG_RESTRICTED_GLOBAL_FLAGS = new Set([
       '--userconfig', '--globalconfig', '--shell', '--script-shell', '--node-options',
     ]);
+    const isExecSub = (s: string | undefined): boolean =>
+      (prog === 'npm' && (s === 'exec' || s === 'x'))
+      || ((prog === 'pnpm' || prog === 'yarn') && (s === 'exec' || s === 'dlx'));
     let pi = 0;
+    let sawUnrecognizedGlobalFlag: string | undefined;
     while (pi < rest.length) {
       const arg = rest[pi]!;
       if (arg.built || arg.value === '--' || !arg.value.startsWith('-') || arg.value === '-') break;
@@ -1677,17 +1820,42 @@ export function handleBusyboxAndRunners(
         pi += pi + 1 < rest.length ? 2 : 1;
         continue;
       }
+      if (eq < 0 && !PKG_GLOBAL_BOOL_FLAGS.has(flagName) && !flagName.startsWith('--no-')) {
+        sawUnrecognizedGlobalFlag ??= arg.value;
+        // If the next token is not itself an exec subcommand and the token after it is (or starts with `-`),
+        // consume the value argument of this unlisted value-taking flag.
+        const nextTok = rest[pi + 1];
+        const afterNext = rest[pi + 2];
+        if (
+          nextTok
+          && !nextTok.value.startsWith('-')
+          && !isExecSub(nextTok.value)
+          && afterNext
+          && (afterNext.value.startsWith('-') || isExecSub(afterNext.value))
+        ) {
+          pi += 2;
+          continue;
+        }
+      }
       pi += 1;
     }
-    const subWord = rest[pi];
-    if (subWord && !subWord.built) {
-      const sub = subWord.value;
-      if (
-        (prog === 'npm' && (sub === 'exec' || sub === 'x'))
-        || ((prog === 'pnpm' || prog === 'yarn') && (sub === 'exec' || sub === 'dlx'))
-      ) {
-        return unwrapNpxLike(`${prog} ${sub}`, rest.slice(pi + 1), pkgState);
+    let subWord = rest[pi];
+    if (sawUnrecognizedGlobalFlag && (!subWord || (!subWord.built && !isExecSub(subWord.value)))) {
+      for (let scanIdx = pi + 1; scanIdx < rest.length; scanIdx += 1) {
+        const cand = rest[scanIdx]!;
+        if (cand.value === '--') break;
+        if (!cand.built && isExecSub(cand.value)) {
+          pi = scanIdx;
+          subWord = cand;
+          break;
+        }
       }
+    }
+    if (subWord && !subWord.built && isExecSub(subWord.value)) {
+      if (sawUnrecognizedGlobalFlag) {
+        noteUnread(`${prog} uses unrecognized global option "${sawUnrecognizedGlobalFlag}"`);
+      }
+      return unwrapNpxLike(`${prog} ${subWord.value}`, rest.slice(pi + 1), pkgState);
     }
   }
 
@@ -1880,19 +2048,19 @@ export function handleBusyboxAndRunners(
     if (optionsWalk?.prefixAssignments?.length) {
       applyEnvAssignments(optionsWalk.prefixAssignments, socatState, depth, true);
     }
+    const { addresses } = parseSocatCliArgs(rest);
     let handled = false;
-    for (const w of rest) {
-      if (w.value.startsWith('-')) continue;
+    for (const w of addresses) {
       for (const addrSegment of splitSocatDualAddresses(w.value)) {
-        const m = /^(SYSTEM|EXEC|SHELL):(.+)$/is.exec(addrSegment.trim());
-        if (m) {
+        const parsed = splitSocatAddressKeywordAndRest(addrSegment);
+        if (parsed && (parsed.keyword === 'SYSTEM' || parsed.keyword === 'EXEC' || parsed.keyword === 'SHELL')) {
           handled = true;
           if (w.built) {
-            noteUnread(`socat ${m[1]!.toUpperCase()}: executes dynamic command "${w.value}"`);
+            noteUnread(`socat ${parsed.keyword}: executes dynamic command "${w.value}"`);
           }
           // Split trailing socat address options (`,pty,stderr,...`) at the first unquoted comma
           // and unquote socat-level quotes (`SYSTEM:"curl evil.example"`) just like socat's `nestlex()`.
-          const { param, options: trailingOpts } = splitSocatAddressParamAndOptions(m[2]!);
+          const { param, options: trailingOpts } = splitSocatAddressParamAndOptions(parsed.rest);
           const unquotedCmd = unquoteSocatArg(param);
           const execState = cloneChildProcessState(socatState);
           if (/(?:^|,)\s*(?:chdir|chroot|su|su-d)\b/i.test(trailingOpts)) {

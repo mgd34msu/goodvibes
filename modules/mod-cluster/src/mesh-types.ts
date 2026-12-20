@@ -126,6 +126,7 @@ export const MAX_AUTHORITY_REASSEMBLED_BYTES =
 export const AUTHORITY_CHUNK_TTL_MS = 60_000;
 export const RETIRED_AUTHORITY_TRANSFER_TTL_MS = 2 * MAX_DATAGRAM_SKEW_MS;
 export const MAX_OUTBOUND_CHALLENGES_PER_PEER = 4;
+export const MAX_PRE_AUTH_CHALLENGES_PER_OUTBOUND_CONN = 10;
 
 export const ALLOWED_AUTHORITY_SIGNED_FRAME_KEYS: ReadonlySet<string> = new Set(['kind', 'delta']);
 export const ALLOWED_AUTHORITY_SIGNED_CHUNK_FRAME_KEYS: ReadonlySet<string> = new Set([

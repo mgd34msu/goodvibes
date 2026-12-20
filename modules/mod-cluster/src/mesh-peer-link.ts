@@ -10,6 +10,7 @@ import {
   MAX_INBOUND_SOCKETS,
   MAX_OUTBOUND_PENDING_QUEUE,
   MAX_PEER_WRITE_BUFFER_BYTES,
+  MAX_PRE_AUTH_CHALLENGES_PER_OUTBOUND_CONN,
   MAX_UNAUTHENTICATED_INBOUND_PER_IP,
   MAX_UNAUTHENTICATED_INBOUND_SOCKETS,
   MAX_WAIT_FOR_OPEN_MS,
@@ -64,7 +65,10 @@ function classifyWireControlKind(raw: string): string | null {
 interface OutboundPeerSocketState {
   readonly ws: WsLikeSocket;
   readonly peerId: string;
+  readonly createdAt: number;
   authenticated: boolean;
+  preAuthChallenges: number;
+  preAuthArmedAt: number | null;
   readonly pendingQueue: string[];
   pendingQueueBytes: number;
   readonly authWaiters: Array<{
@@ -216,7 +220,7 @@ function encodeMaskedClientFrame(opcode: number, payload: Buffer): Buffer {
  * This client always sends TLS SNI (`servername` for DNS hostnames) and enforces strict
  * RFC 6125 certificate verification via `tls.checkServerIdentity(expectedHostname, cert)`.
  */
-class PinnedTlsWebSocket implements WsLikeSocket {
+export class PinnedTlsWebSocket implements WsLikeSocket {
   private _readyState = 0;
   private readonly listeners = new Map<string, Set<(ev: { readonly data?: unknown }) => void>>();
   private readonly socket: tls.TLSSocket;
@@ -637,8 +641,13 @@ class PinnedTlsWebSocket implements WsLikeSocket {
       }
       if (opcode === 0x9) {
         // Ping -> Pong
+        const pong = encodeMaskedClientFrame(0xA, payload);
+        if (this.socket.writableLength + pong.byteLength > MAX_PEER_WRITE_BUFFER_BYTES) {
+          this.failAndClose();
+          return;
+        }
         try {
-          this.socket.write(encodeMaskedClientFrame(0xA, payload));
+          this.socket.write(pong);
         } catch {
           this.failAndClose();
           return;
@@ -771,9 +780,13 @@ export class WsMeshTransport implements ClusterTransport {
     if (authenticator !== null && authenticator !== prev) {
       for (const [connId, ws] of [...this.inboundSockets.entries()]) {
         if (ws.data.authenticated) {
+          const disconnectedPeerId = ws.data.verifiedPeerId;
           ws.data.authenticated = false;
           ws.data.verifiedPeerId = null;
           this.inboundSockets.delete(connId);
+          if (disconnectedPeerId !== null && !this.hasAuthenticatedConnectionForPeer(disconnectedPeerId)) {
+            this.notifyPeerDisconnected(disconnectedPeerId);
+          }
           try {
             ws.close(1008, 'Re-authentication required');
           } catch {
@@ -826,6 +839,37 @@ export class WsMeshTransport implements ClusterTransport {
     };
   }
 
+  private hasAuthenticatedConnectionForPeer(peerId: string): boolean {
+    const out = this.outboundSockets.get(peerId);
+    if (out && out.authenticated && out.ws.readyState === 1) {
+      return true;
+    }
+    for (const ws of this.inboundSockets.values()) {
+      if (ws.data.authenticated && ws.data.verifiedPeerId === peerId && ws.readyState === 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private ensurePreAuthPruneTimer(): void {
+    if (this.closed || this.preAuthPruneTimer !== null) return;
+    const pruneIntervalMs = Math.max(250, Math.min(5_000, Math.floor(this.preAuthTimeoutMs / 2)));
+    this.preAuthPruneTimer = setInterval(() => {
+      if (this.closed) return;
+      this.pruneStaleUnauthenticatedSockets();
+    }, pruneIntervalMs);
+    (this.preAuthPruneTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private armOutboundPreAuthDeadline(peerId: string, state: OutboundPeerSocketState): void {
+    if (state.authenticated || this.outboundAuthenticator === null) return;
+    if (state.preAuthArmedAt === null && this.canAuthenticateOutboundPeer?.(peerId)) {
+      state.preAuthArmedAt = this.nowFn();
+      this.ensurePreAuthPruneTimer();
+    }
+  }
+
   private notifyPeerDisconnected(peerId: string): void {
     for (const fn of [...this.disconnectListeners]) {
       try {
@@ -864,6 +908,7 @@ export class WsMeshTransport implements ClusterTransport {
 
   revokePeerAuth(peerId: string): void {
     this.peerConnectEpochs.delete(peerId);
+    let notified = false;
     const out = this.outboundSockets.get(peerId);
     if (out) {
       out.authenticated = false;
@@ -872,14 +917,19 @@ export class WsMeshTransport implements ClusterTransport {
       this.outboundSockets.delete(peerId);
       this.rejectOutboundWaiters(out, new Error(`Cluster mesh peer "${peerId}" was revoked`));
       this.notifyPeerDisconnected(peerId);
+      notified = true;
       try {
         out.ws.close();
       } catch {
         // ignore
       }
     }
+    let revokedAuthedInbound = false;
     for (const [connId, ws] of [...this.inboundSockets.entries()]) {
       if (ws.data.verifiedPeerId === peerId || (!ws.data.authenticated && ws.data.peerId === peerId)) {
+        if (ws.data.authenticated && ws.data.verifiedPeerId === peerId) {
+          revokedAuthedInbound = true;
+        }
         ws.data.authenticated = false;
         ws.data.verifiedPeerId = null;
         this.inboundSockets.delete(connId);
@@ -889,6 +939,9 @@ export class WsMeshTransport implements ClusterTransport {
           // ignore
         }
       }
+    }
+    if (!notified && revokedAuthedInbound && !this.hasAuthenticatedConnectionForPeer(peerId)) {
+      this.notifyPeerDisconnected(peerId);
     }
   }
 
@@ -961,15 +1014,15 @@ export class WsMeshTransport implements ClusterTransport {
   }
 
   /**
-   * Close (`1008`, `'auth-timeout'`) and remove any unauthenticated inbound sockets that have
-   * exceeded `preAuthTimeoutMs` without completing Ed25519 challenge-response authentication.
+   * Close (`1008`, `'auth-timeout'`) and remove any unauthenticated inbound or armed outbound sockets
+   * that have exceeded `preAuthTimeoutMs` without completing Ed25519 challenge-response authentication.
    */
   pruneStaleUnauthenticatedSockets(now: number = this.nowFn()): number {
     let pruned = 0;
     for (const [connId, ws] of [...this.inboundSockets.entries()]) {
       if (ws.data.authenticated) continue;
       if (
-        ws.readyState !== 1 ||
+        (ws.readyState !== 0 && ws.readyState !== 1) ||
         now < ws.data.connectedAt ||
         now - ws.data.connectedAt >= this.preAuthTimeoutMs
       ) {
@@ -980,6 +1033,37 @@ export class WsMeshTransport implements ClusterTransport {
         } catch {
           // ignore
         }
+      }
+    }
+    for (const [peerId, state] of [...this.outboundSockets.entries()]) {
+      if (state.authenticated || this.outboundAuthenticator === null) continue;
+      if (state.ws.readyState !== 0 && state.ws.readyState !== 1) {
+        this.evictOutboundSocket(peerId, state, `Outbound socket closed before auth for cluster mesh peer "${peerId}"`);
+        pruned += 1;
+        continue;
+      }
+      if (state.ws.readyState === 0) {
+        if (
+          now < state.createdAt ||
+          now - state.createdAt >= this.preAuthTimeoutMs ||
+          (state.preAuthArmedAt !== null &&
+            (now < state.preAuthArmedAt || now - state.preAuthArmedAt >= this.preAuthTimeoutMs))
+        ) {
+          this.evictOutboundSocket(peerId, state, `Pre-auth timeout exceeded for cluster mesh peer "${peerId}"`);
+          pruned += 1;
+        }
+        continue;
+      }
+      if (state.preAuthArmedAt === null && this.canAuthenticateOutboundPeer?.(peerId)) {
+        state.preAuthArmedAt = now;
+        this.ensurePreAuthPruneTimer();
+      }
+      if (
+        state.preAuthArmedAt !== null &&
+        (now < state.preAuthArmedAt || now - state.preAuthArmedAt >= this.preAuthTimeoutMs)
+      ) {
+        this.evictOutboundSocket(peerId, state, `Pre-auth timeout exceeded for cluster mesh peer "${peerId}"`);
+        pruned += 1;
       }
     }
     return pruned;
@@ -1002,6 +1086,11 @@ export class WsMeshTransport implements ClusterTransport {
         this.safeSendInbound(connId, ws, JSON.stringify({ kind: 'mesh.challenge', challenge: ws.data.challenge }));
       }
     }
+    for (const [peerId, state] of [...this.outboundSockets.entries()]) {
+      if (!state.authenticated && state.ws.readyState === 1) {
+        this.armOutboundPreAuthDeadline(peerId, state);
+      }
+    }
   }
 
   sendHandshakeFrame(peerId: string, rawFrame: string): void {
@@ -1012,6 +1101,12 @@ export class WsMeshTransport implements ClusterTransport {
     }
     const state = this.outboundSockets.get(peerId);
     if (state) {
+      if (!state.authenticated && this.outboundAuthenticator !== null) {
+        if (state.preAuthArmedAt === null) {
+          state.preAuthArmedAt = this.nowFn();
+          this.ensurePreAuthPruneTimer();
+        }
+      }
       this.safeSendOutbound(peerId, state, rawFrame);
     }
   }
@@ -1104,10 +1199,15 @@ export class WsMeshTransport implements ClusterTransport {
     closeCode?: number,
     closeReason?: string,
   ): void {
+    const disconnectedPeerId = ws.data.authenticated ? ws.data.verifiedPeerId : null;
     ws.data.authenticated = false;
     ws.data.verifiedPeerId = null;
-    if (this.inboundSockets.get(connId) === ws) {
+    const wasTracked = this.inboundSockets.get(connId) === ws;
+    if (wasTracked) {
       this.inboundSockets.delete(connId);
+    }
+    if (wasTracked && disconnectedPeerId !== null && !this.hasAuthenticatedConnectionForPeer(disconnectedPeerId)) {
+      this.notifyPeerDisconnected(disconnectedPeerId);
     }
     try {
       if (closeCode !== undefined) {
@@ -1320,12 +1420,14 @@ export class WsMeshTransport implements ClusterTransport {
                 return;
               }
               if (decision.authenticated && typeof decision.peerId === 'string' && decision.peerId.length > 0) {
+                let supersededExisting = false;
                 for (const [existingConnId, existingWs] of [...self.inboundSockets.entries()]) {
                   if (
                     existingConnId !== ws.data.connId &&
                     existingWs.data.authenticated &&
                     existingWs.data.verifiedPeerId === decision.peerId
                   ) {
+                    supersededExisting = true;
                     existingWs.data.authenticated = false;
                     existingWs.data.verifiedPeerId = null;
                     self.inboundSockets.delete(existingConnId);
@@ -1336,12 +1438,23 @@ export class WsMeshTransport implements ClusterTransport {
                     }
                   }
                 }
+                if (decision.authAckRaw) {
+                  if (!self.safeSendInbound(ws.data.connId, ws, decision.authAckRaw)) {
+                    if (supersededExisting && !self.hasAuthenticatedConnectionForPeer(decision.peerId)) {
+                      self.notifyPeerDisconnected(decision.peerId);
+                    }
+                    return;
+                  }
+                }
+                if (self.closed || self.inboundSockets.get(ws.data.connId) !== ws) {
+                  if (supersededExisting && !self.hasAuthenticatedConnectionForPeer(decision.peerId)) {
+                    self.notifyPeerDisconnected(decision.peerId);
+                  }
+                  return;
+                }
                 ws.data.authenticated = true;
                 ws.data.verifiedPeerId = decision.peerId;
                 ws.data.authFailures = 0;
-                if (decision.authAckRaw) {
-                  self.safeSendInbound(ws.data.connId, ws, decision.authAckRaw);
-                }
                 self.notifyPeerAuthenticated(decision.peerId);
                 if (
                   self.closed ||
@@ -1419,9 +1532,20 @@ export class WsMeshTransport implements ClusterTransport {
           }
         },
         close(ws) {
+          const disconnectedPeerId = ws.data.authenticated ? ws.data.verifiedPeerId : null;
           ws.data.authenticated = false;
           ws.data.verifiedPeerId = null;
-          self.inboundSockets.delete(ws.data.connId);
+          const wasTracked = self.inboundSockets.get(ws.data.connId) === ws;
+          if (wasTracked) {
+            self.inboundSockets.delete(ws.data.connId);
+          }
+          if (
+            wasTracked &&
+            disconnectedPeerId !== null &&
+            !self.hasAuthenticatedConnectionForPeer(disconnectedPeerId)
+          ) {
+            self.notifyPeerDisconnected(disconnectedPeerId);
+          }
         },
       },
     });
@@ -1434,12 +1558,7 @@ export class WsMeshTransport implements ClusterTransport {
       port: boundPort,
       url: `ws://${urlHost}:${boundPort}/mesh`,
     };
-    const pruneIntervalMs = Math.max(250, Math.min(5_000, Math.floor(this.preAuthTimeoutMs / 2)));
-    this.preAuthPruneTimer = setInterval(() => {
-      if (this.closed) return;
-      this.pruneStaleUnauthenticatedSockets();
-    }, pruneIntervalMs);
-    (this.preAuthPruneTimer as unknown as { unref?: () => void }).unref?.();
+    this.ensurePreAuthPruneTimer();
     return this.listeningInfo;
   }
 
@@ -1632,7 +1751,10 @@ export class WsMeshTransport implements ClusterTransport {
         const state: OutboundPeerSocketState = {
           ws,
           peerId,
+          createdAt: this.nowFn(),
           authenticated: this.outboundAuthenticator === null,
+          preAuthChallenges: 0,
+          preAuthArmedAt: null,
           pendingQueue: [],
           pendingQueueBytes: 0,
           authWaiters: [],
@@ -1676,6 +1798,8 @@ export class WsMeshTransport implements ClusterTransport {
               if (this.closed || this.outboundSockets.get(peerId) !== state) return;
               if (decision.authenticated && decision.peerId === peerId) {
                 state.authenticated = true;
+                state.preAuthChallenges = 0;
+                state.preAuthArmedAt = null;
                 this.flushOutboundPending(peerId, state);
                 this.resolveOutboundWaiters(state);
                 this.notifyPeerAuthenticated(peerId);
@@ -1687,7 +1811,23 @@ export class WsMeshTransport implements ClusterTransport {
             // Before server identity auth completes, allow ONLY mesh.challenge (to complete mutual auth)
             // and single-frame Ed25519-signed authority.signed revocation notices (so evicted peers release roles).
             // Chunked authority.signed.chunk transfers are NEVER accepted pre-auth to prevent chunk-slot DoS.
-            if (controlKind !== 'mesh.challenge' && controlKind !== 'authority.signed') {
+            if (controlKind === 'mesh.challenge') {
+              state.preAuthChallenges += 1;
+              if (state.preAuthChallenges > MAX_PRE_AUTH_CHALLENGES_PER_OUTBOUND_CONN) {
+                cleanupFailedSocket(
+                  new Error(`Pre-auth mesh.challenge limit exceeded for cluster mesh peer "${peerId}"`),
+                );
+                return;
+              }
+              this.armOutboundPreAuthDeadline(peerId, state);
+              if (state.preAuthArmedAt !== null) {
+                const now = this.nowFn();
+                if (now < state.preAuthArmedAt || now - state.preAuthArmedAt >= this.preAuthTimeoutMs) {
+                  cleanupFailedSocket(new Error(`Pre-auth timeout exceeded for cluster mesh peer "${peerId}"`));
+                  return;
+                }
+              }
+            } else if (controlKind !== 'authority.signed') {
               return;
             }
           } else if (controlKind === 'mesh.auth.ok') {
@@ -1840,6 +1980,7 @@ export class WsMeshTransport implements ClusterTransport {
 
   disconnectPeer(peerId: string): void {
     this.peerConnectEpochs.delete(peerId);
+    let notified = false;
     const out = this.outboundSockets.get(peerId);
     if (out) {
       out.authenticated = false;
@@ -1851,14 +1992,19 @@ export class WsMeshTransport implements ClusterTransport {
         new Error(`Outbound connection to cluster mesh peer "${peerId}" was superseded or disconnected`),
       );
       this.notifyPeerDisconnected(peerId);
+      notified = true;
       try {
         out.ws.close();
       } catch {
         // ignore
       }
     }
+    let closedAuthedInbound = false;
     for (const [connId, inc] of [...this.inboundSockets.entries()]) {
       if (inc.data.verifiedPeerId === peerId || (!inc.data.authenticated && inc.data.peerId === peerId)) {
+        if (inc.data.authenticated && inc.data.verifiedPeerId === peerId) {
+          closedAuthedInbound = true;
+        }
         inc.data.authenticated = false;
         inc.data.verifiedPeerId = null;
         this.inboundSockets.delete(connId);
@@ -1868,6 +2014,9 @@ export class WsMeshTransport implements ClusterTransport {
           // ignore
         }
       }
+    }
+    if (!notified && closedAuthedInbound && !this.hasAuthenticatedConnectionForPeer(peerId)) {
+      this.notifyPeerDisconnected(peerId);
     }
   }
 

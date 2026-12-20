@@ -508,6 +508,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     }
 
     let activeTurn: ActiveTurn | null = null;
+    let activeTurnInterruptFn: (() => void) | null = null;
     const abortedDrainSlots: AbortedDrainSlot[] = [];
     let pendingTurnWrite: (() => void) | null = null;
     let childAbort = new AbortController();
@@ -559,6 +560,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       if (proc === staleChild) {
         proc = null;
         childAbort.abort();
+        cleanupMcpConfig();
       }
       void stopChildGracefully(staleChild, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
       if (queuedWrite && !closed) {
@@ -590,6 +592,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     let stopPromise: Promise<void> | null = null;
     const stderrRing = createStderrRingBuffer();
     let handoffPrefix = formatHandoffPrefix(sessionOpts);
+    let handoffDeliveredToChild: ClaudeSubprocessLike | null = null;
 
     const ensureProcess = (): ClaudeSubprocessLike => {
       if (proc) return proc;
@@ -690,8 +693,21 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       }
       proc = child;
       childAbort = new AbortController();
+      const childMcpFile = mcpConfigPath;
+      const childMcpDir = mcpBindDir;
+      const cleanupChildMcp = (): void => {
+        if (childMcpFile) {
+          try { writeFileSync(childMcpFile, '', { encoding: 'utf8', mode: 0o600 }); } catch { /* ignore */ }
+          try { rmSync(childMcpFile, { force: true }); } catch { /* ignore */ }
+          if (mcpConfigFile === childMcpFile) mcpConfigFile = null;
+        }
+        if (childMcpDir) {
+          try { rmSync(childMcpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+          if (mcpConfigDir === childMcpDir) mcpConfigDir = null;
+        }
+      };
       void drainStream(child.stderr, stderrRing, childAbort.signal);
-      void readLoop(child, childAbort);
+      void readLoop(child, childAbort, cleanupChildMcp);
       return child;
     };
 
@@ -740,6 +756,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         const trimmedSid = msg['session_id'].trim();
         if (trimmedSid && !trimmedSid.startsWith('-')) {
           claudeSessionId = trimmedSid;
+          // Once Claude CLI emits a resumable session_id, `--resume` carries history across respawns.
+          handoffPrefix = '';
         }
       }
       const type = String(msg['type'] ?? '');
@@ -1077,11 +1095,14 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       }
     };
 
-    const readLoop = async (child: ClaudeSubprocessLike, currentChildAbort: AbortController): Promise<void> => {
+    const readLoop = async (
+      child: ClaudeSubprocessLike,
+      currentChildAbort: AbortController,
+      cleanupChildMcp: () => void,
+    ): Promise<void> => {
       const reader = child.stdout.getReader();
       const decoder = new TextDecoder();
       const lineBuf = new NdjsonLineBuffer(MAX_CLAUDE_NDJSON_LINE_CHARS);
-      let readLoopErrored = false;
       let cancelPromise: Promise<void> | null = null;
       const cancelReaderOnce = (): Promise<void> => {
         if (!cancelPromise) cancelPromise = reader.cancel().catch(() => {});
@@ -1118,7 +1139,6 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         }
       } catch (err) {
         if (!currentChildAbort.signal.aborted && !closed) {
-          readLoopErrored = true;
           stderrRing.append(err instanceof Error ? err.message : String(err));
         }
       } finally {
@@ -1132,12 +1152,14 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           clearAbortedResultDrainState();
           cleanupMcpConfig();
         }
-        if (readLoopErrored && !closed) {
+        cleanupChildMcp();
+        if (!closed) {
           void stopChildGracefully(child, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
         }
         if (activeTurn && (activeTurn.child === child || (wasCurrentChild && activeTurn.child === null))) {
           const turn = activeTurn;
           activeTurn = null;
+          activeTurnInterruptFn = null;
           const tail = stderrRing.tail();
           turn.reject(new Error(`Claude Code CLI exited before completing turn${tail ? ` (stderr: ${tail})` : ''}`));
         }
@@ -1160,8 +1182,12 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         ensureProcess();
         return new Promise<DriverTurnResult>((resolve, reject) => {
           const turnAbort = new AbortController();
+          let abortHandled = false;
           const cleanup = (): void => {
             signal.removeEventListener('abort', onAbort);
+            if (activeTurnInterruptFn === onAbort) {
+              activeTurnInterruptFn = null;
+            }
             turnAbort.abort();
           };
           const myTurn: ActiveTurn = {
@@ -1190,7 +1216,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
               return;
             }
             myTurn.child = targetChild;
-            const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
+            const useHandoff = Boolean(handoffPrefix && handoffDeliveredToChild !== targetChild);
+            const effectivePrompt = useHandoff ? `${handoffPrefix}${prompt}` : prompt;
             const writeRes = writeJson(targetChild, {
               type: 'user',
               message: { role: 'user', content: effectivePrompt },
@@ -1203,9 +1230,16 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
               return;
             }
             myTurn.promptWritten = true;
-            handoffPrefix = '';
+            if (useHandoff) {
+              handoffDeliveredToChild = targetChild;
+            }
           };
           const onAbort = (): void => {
+            if (abortHandled) return;
+            abortHandled = true;
+            if (activeTurnInterruptFn === onAbort) {
+              activeTurnInterruptFn = null;
+            }
             if (!myTurn.promptWritten) {
               if (pendingTurnWrite === dispatchPromptWrite) {
                 pendingTurnWrite = null;
@@ -1234,6 +1268,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             }
           };
           activeTurn = myTurn;
+          activeTurnInterruptFn = onAbort;
           signal.addEventListener('abort', onAbort, { once: true });
           if (hasPendingAbortedResults()) {
             pendingTurnWrite = dispatchPromptWrite;
@@ -1272,18 +1307,14 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         activeModel = model;
       },
       interrupt: async () => {
-        if (proc) {
-          writeJson(proc, {
-            type: 'control_request',
-            request_id: randomUUID(),
-            request: { subtype: 'interrupt' },
-          });
-        }
+        if (closed) return;
+        activeTurnInterruptFn?.();
       },
       stop: async () => {
         if (stopPromise) return stopPromise;
         stopPromise = (async () => {
           closed = true;
+          activeTurnInterruptFn = null;
           clearAbortedResultDrainState();
           childAbort.abort();
           sessionAbort.abort();

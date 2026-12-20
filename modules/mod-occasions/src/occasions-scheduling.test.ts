@@ -224,6 +224,7 @@ describe('mod-occasions', () => {
         getOwnerNames: () => ['Jordan'],
         exposure,
         isSessionExposed: (sid) => sid === 'sess-callback-exposed',
+        isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed' || sid === 'sess-callback-exposed',
         judgmentPort: () => spyPort as never,
         getExtraSecrets: () => [customSecret],
       });
@@ -327,7 +328,15 @@ describe('mod-occasions', () => {
         rpcs.get('occasions.delete')!({ id: saved.id, sessionId: 'sess-exposed' }),
       ).rejects.toThrow(/exposed session/i);
 
-      // Clean session can still ack, delete plan, and delete occasion while another session is exposed
+      // Fabricated/unknown sessionId MUST NOT bypass active exposure
+      await expect(
+        rpcs.get('occasions.save')!({ title: 'Forged Session', month: 1, day: 1, sessionId: 'sess-forged-clean' }),
+      ).rejects.toThrow(/unknown or closed sessionId/i);
+      await expect(
+        rpcs.get('occasions.delete')!({ id: saved.id, sessionId: 'sess-forged-clean' }),
+      ).rejects.toThrow(/unknown or closed sessionId/i);
+
+      // Clean verified session can still ack, delete plan, and delete occasion while another session is exposed
       await rpcs.get('occasions.ack')!({ occasionId: saved.id, year: 2026, note: `Ack ${customSecret}`, sessionId: 'sess-clean' });
       const ackRow = db.query<{ note: string | null }, [string]>('SELECT note FROM mod_occasion_acks WHERE occasion_id = ?').get(saved.id);
       expect(ackRow?.note ?? '').not.toContain(customSecret);

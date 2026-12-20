@@ -844,7 +844,8 @@ export class RelayServer {
       }
       const prior = this.daemons.get(pending.rid);
       const addr = this.socketAddress.get(socket) ?? socket.remoteAddress ?? 'unknown';
-      if (!prior && this.countDaemonsForIp(addr) >= this.maxDaemonsPerIp) {
+      const isNewDaemonForAddr = !prior || prior.remoteAddress !== addr;
+      if (isNewDaemonForAddr && this.countDaemonsForIp(addr) >= this.maxDaemonsPerIp) {
         this.socketRole.set(socket, 'unknown');
         this.sendError(socket, 'rate-limited', 'Too many registered daemons from this address');
         this.evictSocket(socket, 1008, 'rate-limited');
@@ -1130,12 +1131,22 @@ const DEFAULT_PRE_AUTH_PIPE_RECV_QUEUE_BYTES = 64 * 1024;
 const DEFAULT_DAEMON_PIPE_AUTH_TIMEOUT_MS = 30_000;
 const DEFAULT_DAEMON_PIPE_IDLE_TIMEOUT_MS = 15 * 60_000;
 
+export interface ClosePipesPresentingOptions {
+  /**
+   * When `false`, skip pipes that have not yet presented any relay code (e.g. brand-new
+   * pre-first-request pipes still bounded by `pipeAuthTimeoutMs`). Defaults to `true` so
+   * unconditional teardown (e.g. module disabled) still severs all pipes.
+   */
+  readonly includeUnpresented?: boolean | undefined;
+}
+
 interface DaemonPipeRuntime {
   readonly pipeId: string;
   readonly keyAgreement: RelayKeyAgreement;
   readonly cipherSuite: RelayCipherSuite;
   channel: RelaySecureChannel | null;
   authenticated: boolean;
+  closing: boolean;
   readonly joiner: TunnelFragmentJoiner;
   readonly inflightControllers: Map<string, AbortController>;
   recvQueue: Promise<void>;
@@ -1445,7 +1456,7 @@ export class RelayDaemonRegistration {
         return;
       }
       const pipe = this.pipes.get(decoded.pipeId);
-      if (!pipe) return;
+      if (!pipe || pipe.closing) return;
       const payloadBytes = decoded.payload.byteLength;
       const maxFrames = pipe.authenticated
         ? this.maxPipeRecvQueueFrames
@@ -1461,7 +1472,7 @@ export class RelayDaemonRegistration {
       pipe.pendingRecvBytes += payloadBytes;
       pipe.recvQueue = pipe.recvQueue
         .then(() => {
-          if (this.socket !== socket || this.state !== 'registered' || this.pipes.get(pipe.pipeId) !== pipe) return;
+          if (this.socket !== socket || this.state !== 'registered' || this.pipes.get(pipe.pipeId) !== pipe || pipe.closing) return;
           return this.handlePipePayload(pipe, decoded.payload);
         })
         .catch(() => {
@@ -1599,6 +1610,7 @@ export class RelayDaemonRegistration {
         cipherSuite,
         channel: null,
         authenticated: initiallyAuthenticated,
+        closing: false,
         joiner: new TunnelFragmentJoiner(
           initiallyAuthenticated ? DEFAULT_MAX_TUNNEL_MESSAGE_BYTES : DEFAULT_PRE_AUTH_PIPE_FRAGMENT_BYTES,
           initiallyAuthenticated ? MAX_CONCURRENT_FRAGMENT_STREAMS : 1,
@@ -1664,7 +1676,7 @@ export class RelayDaemonRegistration {
 
   private async handlePipePayload(pipe: DaemonPipeRuntime, payload: Uint8Array): Promise<void> {
     const activeSocket = this.socket;
-    if (!activeSocket || this.pipes.get(pipe.pipeId) !== pipe) return;
+    if (!activeSocket || this.pipes.get(pipe.pipeId) !== pipe || pipe.closing) return;
     this.touchPipeIdleTimer(pipe);
 
     // First message on a new pipe is Noise-NK handshake message1 (65B P-256 or 32B X25519 client ephemeral pub)
@@ -1710,7 +1722,7 @@ export class RelayDaemonRegistration {
       this.closePipeInstance(pipe, 'decrypt-failed');
       return;
     }
-    if (this.socket !== activeSocket || this.pipes.get(pipe.pipeId) !== pipe) return;
+    if (this.socket !== activeSocket || this.pipes.get(pipe.pipeId) !== pipe || pipe.closing) return;
 
     if (plaintext.byteLength > DEFAULT_MAX_TUNNEL_MESSAGE_BYTES) {
       this.closePipeInstance(pipe, 'too-large');
@@ -1753,6 +1765,47 @@ export class RelayDaemonRegistration {
       this.closePipeInstance(pipe, 'duplicate-request-id');
       return;
     }
+
+    // Normalize headers (stripping untrusted hop-by-hop framing headers) and verify the relay code
+    // synchronously BEFORE consuming any global `activeInFlightRequests` slot so unauthenticated
+    // pipes cannot exhaust in-flight capacity with queued invalid-code bursts.
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(msg.headers)) {
+      const lower = k.toLowerCase();
+      if (lower === 'transfer-encoding' || lower === 'content-length') continue;
+      headers[lower] = v;
+    }
+    const presentedCode = headers[RELAY_CODE_HEADER]?.trim();
+    if (this.options.verifyRelayCode) {
+      if (!presentedCode || !this.options.verifyRelayCode(presentedCode)) {
+        pipe.closing = true;
+        void this.sendTunnelResponse(pipe, {
+          kind: 'response',
+          id: msg.id,
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+          bodyBase64: Buffer.from(JSON.stringify({ error: 'Invalid or revoked relay code' })).toString('base64url'),
+        })
+          .catch(() => {})
+          .finally(() => {
+            this.closePipeInstance(pipe, 'relay-code-revoked');
+          });
+        return;
+      }
+      if (!pipe.authenticated) {
+        pipe.authenticated = true;
+        this.clearPipeAuthTimer(pipe);
+        pipe.joiner.setLimits(DEFAULT_MAX_TUNNEL_MESSAGE_BYTES, MAX_CONCURRENT_FRAGMENT_STREAMS, MAX_TUNNEL_FRAGMENTS);
+        this.touchPipeIdleTimer(pipe);
+      }
+    }
+    if (!pipe.authenticated && pipe.inflightControllers.size >= 1) {
+      this.closePipeInstance(pipe, 'unauthenticated-concurrency');
+      return;
+    }
+    if (presentedCode) pipe.presentedRelayCodes.add(presentedCode);
+    headers[RELAY_VIA_HEADER] = '1';
+
     // Enforce global maxInFlightRequests cap (default 64) using actual active execution count
     if (this.activeInFlightRequests >= this.maxInFlightRequests) {
       void this.sendTunnelResponse(pipe, {
@@ -1773,7 +1826,7 @@ export class RelayDaemonRegistration {
 
     // Launch request dispatch & streaming concurrently OUTSIDE `pipe.recvQueue` so `request-cancel`
     // and multiplexed requests execute immediately without head-of-line blocking!
-    void this.executeTunnelRequest(pipe, msg, ac).catch(() => {
+    void this.executeTunnelRequest(pipe, msg, headers, ac).catch(() => {
       this.closePipeInstance(pipe, 'tunnel-request-error');
     });
   }
@@ -1781,40 +1834,10 @@ export class RelayDaemonRegistration {
   private async executeTunnelRequest(
     pipe: DaemonPipeRuntime,
     msg: Extract<RelayTunnelMessage, { readonly kind: 'request' }>,
+    headers: Record<string, string>,
     ac: AbortController,
   ): Promise<void> {
     try {
-      // Normalize headers (stripping untrusted hop-by-hop framing headers), enforce relay code verification,
-      // and ALWAYS stamp `x-goodvibes-via-relay: 1`
-      const headers: Record<string, string> = {};
-      for (const [k, v] of Object.entries(msg.headers)) {
-        const lower = k.toLowerCase();
-        if (lower === 'transfer-encoding' || lower === 'content-length') continue;
-        headers[lower] = v;
-      }
-      const presentedCode = headers[RELAY_CODE_HEADER]?.trim();
-      if (this.options.verifyRelayCode) {
-        if (!presentedCode || !this.options.verifyRelayCode(presentedCode)) {
-          await this.sendTunnelResponse(pipe, {
-            kind: 'response',
-            id: msg.id,
-            status: 401,
-            headers: { 'content-type': 'application/json' },
-            bodyBase64: Buffer.from(JSON.stringify({ error: 'Invalid or revoked relay code' })).toString('base64url'),
-          });
-          this.closePipeInstance(pipe, 'relay-code-revoked');
-          return;
-        }
-        if (!pipe.authenticated) {
-          pipe.authenticated = true;
-          this.clearPipeAuthTimer(pipe);
-          pipe.joiner.setLimits(DEFAULT_MAX_TUNNEL_MESSAGE_BYTES, MAX_CONCURRENT_FRAGMENT_STREAMS, MAX_TUNNEL_FRAGMENTS);
-          this.touchPipeIdleTimer(pipe);
-        }
-      }
-      if (presentedCode) pipe.presentedRelayCodes.add(presentedCode);
-      headers[RELAY_VIA_HEADER] = '1';
-
       const bodyBytes = msg.bodyBase64 !== undefined ? base64UrlDecode(msg.bodyBase64) : undefined;
       if (bodyBytes !== undefined) {
         headers['content-length'] = String(bodyBytes.byteLength);
@@ -1965,6 +1988,7 @@ export class RelayDaemonRegistration {
       const initialCh = pipe.channel;
       if (!initialSock || !initialCh || initialCh.closed || this.pipes.get(pipe.pipeId) !== pipe || signal?.aborted) return;
       let effectiveResp = resp;
+      let sendSignal = signal;
       let encoded = encodeTunnelMessage(effectiveResp);
       if (encoded.byteLength > DEFAULT_MAX_TUNNEL_MESSAGE_BYTES) {
         if (effectiveResp.kind === 'response') {
@@ -1981,6 +2005,9 @@ export class RelayDaemonRegistration {
           encoded = encodeTunnelMessage(effectiveResp);
         } else if (effectiveResp.kind === 'stream-data' || effectiveResp.kind === 'stream-open') {
           pipe.inflightControllers.get(effectiveResp.id)?.abort();
+          // Clear sendSignal so the terminal stream-close error frame is still delivered
+          // instead of being dropped by waitForOutboundCapacity() observing the self-aborted signal.
+          sendSignal = undefined;
           effectiveResp = {
             kind: 'stream-close',
             id: effectiveResp.id,
@@ -2003,7 +2030,7 @@ export class RelayDaemonRegistration {
           if (!sock || !ch || ch.closed || this.pipes.get(pipe.pipeId) !== pipe) return;
           // Respect outbound socket backpressure before sealing each fragment.
           // Abort signal may cancel before fragment 0 (no AEAD counter consumed yet).
-          const canSend = await this.waitForOutboundCapacity(sock, pipe, i === 0 ? signal : undefined);
+          const canSend = await this.waitForOutboundCapacity(sock, pipe, i === 0 ? sendSignal : undefined);
           if (!canSend || this.socket !== sock || pipe.channel !== ch || ch.closed || this.pipes.get(pipe.pipeId) !== pipe) return;
           const sealed = await ch.seal(encodeTunnelMessage(f));
           if (this.socket !== sock || pipe.channel !== ch || ch.closed || this.pipes.get(pipe.pipeId) !== pipe) return;
@@ -2016,7 +2043,7 @@ export class RelayDaemonRegistration {
         }
         return;
       }
-      const canSend = await this.waitForOutboundCapacity(initialSock, pipe, signal);
+      const canSend = await this.waitForOutboundCapacity(initialSock, pipe, sendSignal);
       if (!canSend || this.socket !== initialSock || pipe.channel !== initialCh || initialCh.closed || this.pipes.get(pipe.pipeId) !== pipe) return;
       const sealed = await initialCh.seal(encoded);
       if (this.socket !== initialSock || pipe.channel !== initialCh || initialCh.closed || this.pipes.get(pipe.pipeId) !== pipe) return;
@@ -2044,13 +2071,23 @@ export class RelayDaemonRegistration {
   }
 
   /** Immediately sever all live E2E pipes presenting any revoked relay code. */
-  closePipesPresenting(predicate: (relayCode: string | undefined) => boolean, reason = 'revoked'): number {
+  closePipesPresenting(
+    predicate: (relayCode: string | undefined) => boolean,
+    reason = 'revoked',
+    options?: ClosePipesPresentingOptions | undefined,
+  ): number {
+    const includeUnpresented = options?.includeUnpresented ?? true;
     let closed = 0;
     for (const [pipeId, pipe] of [...this.pipes.entries()]) {
-      const matched = pipe.presentedRelayCodes.size === 0
-        ? predicate(undefined)
-        : [...pipe.presentedRelayCodes].some((code) => predicate(code));
-      if (matched) {
+      if (pipe.presentedRelayCodes.size === 0) {
+        if (!includeUnpresented) continue;
+        if (predicate(undefined)) {
+          this.closePipe(pipeId, reason);
+          closed += 1;
+        }
+        continue;
+      }
+      if ([...pipe.presentedRelayCodes].some((code) => predicate(code))) {
         this.closePipe(pipeId, reason);
         closed += 1;
       }

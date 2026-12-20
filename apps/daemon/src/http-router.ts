@@ -38,6 +38,7 @@ import {
   isLoopbackHostName,
   isPeerPrincipal,
   isRelayedHttpRequest,
+  isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   makeRoomForSessionEntry,
   parseHostHeaderHostname,
@@ -48,6 +49,8 @@ import {
   requestRelayedStorage,
   requestRpcTransportStorage,
   requestTransportStorage,
+  RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
+  sanitizeEventEnvelopeForPrincipal,
   sanitizeSnapshotForPrincipal,
   securityHeaders,
   toPrincipalIdempotencyScope,
@@ -101,8 +104,10 @@ function isProcLoopbackIp(hexIp: string, isV6: boolean): boolean {
  * connection belongs to the same OS UID as the daemon process, blocking cross-user local
  * privilege escalation and different-UID port-forwarders.
  *
- * Fails CLOSED on Linux when `remotePort` is missing, `/proc/net/tcp*` is unreadable, or
- * no matching loopback socket row is found (callers fall back to explicit bearer-token login).
+ * Fails CLOSED when OS-level peer-UID verification is unavailable (non-Linux hosts where
+ * `/proc/net/tcp*` does not exist), or on Linux when `remotePort` is missing, `/proc/net/tcp*`
+ * is unreadable, or no matching loopback socket row is found (callers fall back to explicit
+ * bearer-token login).
  */
 export function isLoopbackPeerSameUid(
   remoteAddress: string,
@@ -116,7 +121,7 @@ export function isLoopbackPeerSameUid(
 ): boolean {
   const platform = opts?.platform ?? process.platform;
   if (platform !== 'linux') {
-    return true;
+    return false;
   }
   const myUid = opts?.myUid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
   if (myUid === undefined) {
@@ -1366,12 +1371,25 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           if (parsedDomains.length > 0) domainFilter = new Set<EventDomain>(parsedDomains);
         }
         const isPeerSse = isPeerPrincipal(principal);
+        const isRestrictedSse = isRestrictedDevicePrincipal(principal);
         if (isPeerSse && domainFilter) {
           for (const d of domainFilter) {
             if (PEER_DENIED_EVENT_DOMAINS.has(d)) {
               return withCors(
                 Response.json(
                   { ok: false, code: 'FORBIDDEN', message: `Peer links cannot subscribe to restricted event domain "${d}"` },
+                  { status: 403 },
+                ),
+              );
+            }
+          }
+        }
+        if (isRestrictedSse && domainFilter) {
+          for (const d of domainFilter) {
+            if (RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(d)) {
+              return withCors(
+                Response.json(
+                  { ok: false, code: 'FORBIDDEN', message: `Device lacks admin scope to subscribe to restricted event domain "${d}"` },
                   { status: 403 },
                 ),
               );
@@ -1429,12 +1447,12 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             const sendEvent = (env: EventEnvelope): boolean => {
               const liveSsePrincipal = revalidateSsePrincipal();
               if (!liveSsePrincipal) return false;
-              if (isPeerPrincipal(liveSsePrincipal) && PEER_DENIED_EVENT_DOMAINS.has(getEventDomain(env.event))) return false;
-              if (liveSsePrincipal.sessionId && env.sessionId !== liveSsePrincipal.sessionId) return false;
               if (sessionFilter && env.sessionId && env.sessionId !== sessionFilter) return false;
               if (domainFilter && !domainFilter.has(getEventDomain(env.event))) return false;
-              const idLine = env.seq > 0 ? `id: ${env.seq}\n` : '';
-              enqueueText(`event: event\n${idLine}data: ${encodeSsePayload(env)}\n\n`);
+              const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(env, liveSsePrincipal);
+              if (!sanitizedEnv) return false;
+              const idLine = sanitizedEnv.seq > 0 ? `id: ${sanitizedEnv.seq}\n` : '';
+              enqueueText(`event: event\n${idLine}data: ${encodeSsePayload(sanitizedEnv)}\n\n`);
               return !closed;
             };
 
@@ -3243,16 +3261,20 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
               }
               let outFrame: unknown = frame;
               const liveWsPrincipal = ws.data.principal;
-              if (isPeerPrincipal(liveWsPrincipal) || isSessionScopedPrincipal(liveWsPrincipal)) {
+              if (
+                isPeerPrincipal(liveWsPrincipal)
+                || isRestrictedDevicePrincipal(liveWsPrincipal)
+                || isSessionScopedPrincipal(liveWsPrincipal)
+              ) {
                 if (frame.kind === 'event') {
-                  if (isPeerPrincipal(liveWsPrincipal) && PEER_DENIED_EVENT_DOMAINS.has(getEventDomain(frame.envelope.event))) {
+                  const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(frame.envelope, liveWsPrincipal);
+                  if (!sanitizedEnv) {
                     return true;
                   }
-                  if (liveWsPrincipal?.sessionId && frame.envelope.sessionId !== liveWsPrincipal.sessionId) {
-                    return true;
-                  }
-                }
-                if (frame.kind === 'snapshot') {
+                  outFrame = sanitizedEnv === frame.envelope
+                    ? frame
+                    : { ...frame, envelope: sanitizedEnv };
+                } else if (frame.kind === 'snapshot') {
                   outFrame = {
                     ...frame,
                     snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
@@ -3263,7 +3285,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
               outbox.send(JSON.stringify(payload));
               return true;
             },
-            ...(!peerWs && !isSessionScopedPrincipal(principal) && ws.data.compactWire !== true
+            ...(!peerWs && !isRestrictedDevicePrincipal(principal) && !isSessionScopedPrincipal(principal) && ws.data.compactWire !== true
               ? {
                   sendRaw: (serialized: string) => {
                     if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
@@ -3280,6 +3302,14 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
                       return false;
                     }
                     ws.data.principal = liveRawNow;
+                    if (
+                      isPeerPrincipal(liveRawNow)
+                      || isRestrictedDevicePrincipal(liveRawNow)
+                      || isSessionScopedPrincipal(liveRawNow)
+                    ) {
+                      detachAndClose(4001, 'Principal scope narrowed');
+                      return false;
+                    }
                     if (ws.data.presentedRelayCode && !auth.isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
                       detachAndClose(4001, 'Relay code revoked');
                       return false;
@@ -3305,6 +3335,12 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
               if (!livePrincipal) return 'Unauthorized';
               if (isPeerPrincipal(livePrincipal) && domains?.some((d) => PEER_DENIED_EVENT_DOMAINS.has(d))) {
                 return 'Peer links cannot subscribe to restricted event domains';
+              }
+              if (
+                isRestrictedDevicePrincipal(livePrincipal)
+                && domains?.some((d) => RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(d))
+              ) {
+                return 'Device lacks admin scope to subscribe to restricted event domains';
               }
               return null;
             },

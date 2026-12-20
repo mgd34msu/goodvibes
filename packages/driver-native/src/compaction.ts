@@ -12,6 +12,57 @@ import {
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 
+function isTextLikeMime(mime: unknown): boolean {
+  if (typeof mime !== 'string') return false;
+  const baseMime = (mime.split(';', 1)[0] ?? '').trim().toLowerCase();
+  return (
+    baseMime.startsWith('text/')
+    || baseMime === 'application/json'
+    || baseMime === 'application/xml'
+    || baseMime === 'application/javascript'
+    || baseMime === 'application/typescript'
+    || baseMime === 'application/x-yaml'
+    || baseMime === 'application/yaml'
+    || baseMime === 'image/svg+xml'
+    || baseMime.endsWith('+json')
+    || baseMime.endsWith('+xml')
+  );
+}
+
+function redactSnapshotMediaEntry(
+  entry: unknown,
+  extraSecrets: readonly string[] | undefined,
+  redactInlineTextBase64: boolean,
+): unknown {
+  if (typeof entry === 'string') {
+    return redactLocalText(entry, extraSecrets);
+  }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    return entry;
+  }
+  const rec = { ...(entry as Record<string, unknown>) };
+  for (const field of ['path', 'name', 'filename', 'label', 'url', 'uri', 'text', 'summary', 'description'] as const) {
+    if (typeof rec[field] === 'string') {
+      rec[field] = redactLocalText(rec[field], extraSecrets);
+    }
+  }
+  if (redactInlineTextBase64 && typeof rec['dataBase64'] === 'string' && rec['dataBase64'].length > 0) {
+    const rawMediaType = typeof rec['mediaType'] === 'string' && rec['mediaType'].trim().length > 0 ? rec['mediaType'] : undefined;
+    const rawMimeType = typeof rec['mimeType'] === 'string' && rec['mimeType'].trim().length > 0 ? rec['mimeType'] : undefined;
+    const mime = rawMediaType ?? rawMimeType;
+    if (isTextLikeMime(mime) || mime === undefined) {
+      try {
+        const decoded = Buffer.from(rec['dataBase64'], 'base64').toString('utf8');
+        const redacted = redactLocalText(decoded, extraSecrets);
+        rec['dataBase64'] = Buffer.from(redacted, 'utf8').toString('base64');
+      } catch {
+        delete rec['dataBase64'];
+      }
+    }
+  }
+  return rec;
+}
+
 function redactCompactableMessage<T extends CompactableMessage>(
   msg: T,
   extraSecrets?: readonly string[],
@@ -36,6 +87,16 @@ function redactCompactableMessage<T extends CompactableMessage>(
       }
       return tb;
     });
+  }
+  if (Array.isArray(rec['images'])) {
+    rec['images'] = (rec['images'] as unknown[]).map((img) =>
+      redactSnapshotMediaEntry(img, extraSecrets, true),
+    );
+  }
+  if (Array.isArray(rec['attachments'])) {
+    rec['attachments'] = (rec['attachments'] as unknown[]).map((att) =>
+      redactSnapshotMediaEntry(att, extraSecrets, true),
+    );
   }
   return cloned;
 }
@@ -548,6 +609,18 @@ export function estimateTextTokens(text: string): number {
 
 export function estimateMessageTokens(msg: CompactableMessage): number {
   let total = estimateTextTokens(msg.content);
+  const rec = msg as unknown as Record<string, unknown>;
+  if (Array.isArray(rec['thinkingBlocks'])) {
+    for (const tb of rec['thinkingBlocks'] as unknown[]) {
+      if (!tb || typeof tb !== 'object' || Array.isArray(tb)) continue;
+      const tbRec = tb as Record<string, unknown>;
+      if (typeof tbRec['thinking'] === 'string' && tbRec['thinking'].length > 0) {
+        total += estimateTextTokens(tbRec['thinking']);
+      } else if (typeof tbRec['data'] === 'string' && tbRec['data'].length > 0) {
+        total += estimateTextTokens(tbRec['data']);
+      }
+    }
+  }
   if (msg.toolCalls && msg.toolCalls.length > 0) {
     total += estimateTextTokens(JSON.stringify(msg.toolCalls));
   }

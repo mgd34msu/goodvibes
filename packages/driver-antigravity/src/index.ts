@@ -322,6 +322,7 @@ export class AntigravityAgentDriver implements AgentDriver {
       buildEnv: (hostEnv, partyEnv) => sanitizeAntigravityHostEnvironment(hostEnv, partyEnv),
       extraStripEnv: FORBIDDEN_ANTIGRAVITY_ENV_VARS,
       extraRwBinds: [paths.appDataDir, paths.geminiDir],
+      allowDangerousEnvKeys: ['SSL_CERT_FILE'],
       sandboxPolicy: this.driverOptions.sandboxPolicy,
       requireOsContainment: this.driverOptions.requireOsContainment,
       spawnContainedImpl: this.driverOptions.spawnContainedImpl,

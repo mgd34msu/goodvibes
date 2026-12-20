@@ -959,21 +959,23 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
     ];
 
     // Unique logical decisions: req_dup (1) + dec_no_lineage (1) + req_lineage (1) = 3
-    // Wire attempts: vol1 (2) + entryNoLineage (0) + entryWithLineage (1 dispatched:true) = 3
-    // Unknown dispatch: vol1 (1 + 1 callsWithoutAttemptEvidence = 2) + entryNoLineage (1) + entryWithLineage (1 undefined + 2 omitted = 3) = 6
+    // Wire attempts (high-water-mark per logicalRequestId to prevent undercounting):
+    //   max(vol1=2, volDup=5) + entryNoLineage (0) + entryWithLineage (1 dispatched:true) = 6
+    // Unknown dispatch (high-water-mark per logicalRequestId):
+    //   max(vol1=1+1=2, volDup=5+1=6) + entryNoLineage (1) + entryWithLineage (1 undefined + 2 omitted = 3) = 10
     const breaches = evaluateVolumeBreaches(entries, [
       { name: 'decisions-cap', scope: 'battery', match: 'bat_a', kind: 'decisions', maximum: 2 },
-      { name: 'wire-cap', scope: 'battery', match: 'bat_a', kind: 'wireAttempts', maximum: 2 },
-      { name: 'unknown-cap', scope: 'battery', match: 'bat_a', kind: 'unknownDispatchAttempts', maximum: 5 },
+      { name: 'wire-cap', scope: 'battery', match: 'bat_a', kind: 'wireAttempts', maximum: 5 },
+      { name: 'unknown-cap', scope: 'battery', match: 'bat_a', kind: 'unknownDispatchAttempts', maximum: 9 },
       { name: 'decisions-ok', scope: 'battery', match: 'bat_a', kind: 'decisions', maximum: 3 },
-      { name: 'wire-ok', scope: 'battery', match: 'bat_a', kind: 'wireAttempts', maximum: 3 },
-      { name: 'unknown-ok', scope: 'battery', match: 'bat_a', kind: 'unknownDispatchAttempts', maximum: 6 },
+      { name: 'wire-ok', scope: 'battery', match: 'bat_a', kind: 'wireAttempts', maximum: 6 },
+      { name: 'unknown-ok', scope: 'battery', match: 'bat_a', kind: 'unknownDispatchAttempts', maximum: 10 },
     ]);
 
     expect(breaches).toEqual([
       { budget: 'decisions-cap', kind: 'decisions', actual: 3, maximum: 2 },
-      { budget: 'wire-cap', kind: 'wireAttempts', actual: 3, maximum: 2 },
-      { budget: 'unknown-cap', kind: 'unknownDispatchAttempts', actual: 6, maximum: 5 },
+      { budget: 'wire-cap', kind: 'wireAttempts', actual: 6, maximum: 5 },
+      { budget: 'unknown-cap', kind: 'unknownDispatchAttempts', actual: 10, maximum: 9 },
     ]);
   });
 

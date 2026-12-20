@@ -126,8 +126,9 @@ const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_EMAIL = 10;
 const MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-const EXTERNAL_MAIL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_MAIL_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+const DISALLOWED_INTERNAL_MAIL_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:(?:secret|goodvibes):\/\/|(?:env|file):)/i;
+const ALLOWED_OP_MAIL_SECRET_REF_RE = /^op:\/\//i;
 
 function assertNoHeaderInjection(value: string, label: string): string {
   if (/[\r\n\0]/.test(value)) {
@@ -1144,6 +1145,60 @@ export async function fetchRecentViaImap(config: {
       // Discover UIDs first using lightweight `(UID)` fetch; window large UID gaps when UIDNEXT is known
       // so massive offline backlogs never exceed the 2 MiB IMAP response cap.
       const discoveredUids = new Set<number>();
+      // M-15: Reassemble multi-chunk `* <seq> FETCH` responses (preserving literal placeholders for BODY
+      // and safely quoting non-BODY literals so literal payloads can never spoof UIDs) before calling
+      // quote/literal/paren-aware `parseImapFetchItems`.
+      const collectDiscoveredUids = (
+        uidChunks: readonly ImapResponseChunk[],
+        tag: string,
+      ): string => {
+        const tagRe = new RegExp(`^${tag}\\s+(?:OK|NO|BAD)\\b`, 'i');
+        let uidStatusLine = '';
+        let metaBuffer = '';
+        let prevEndedWithNonBodyLiteral = false;
+        const flushFetchMeta = (): void => {
+          if (!metaBuffer) return;
+          const parsed = parseImapFetchItems(metaBuffer);
+          if (parsed.uid !== undefined && Number.isSafeInteger(parsed.uid) && parsed.uid > config.sinceUid!) {
+            discoveredUids.add(parsed.uid);
+          }
+          metaBuffer = '';
+          prevEndedWithNonBodyLiteral = false;
+        };
+        for (const ch of uidChunks) {
+          const line = ch.line;
+          if (tagRe.test(line)) {
+            uidStatusLine = line;
+            flushFetchMeta();
+            break;
+          }
+          if (/^\*\s+\d+\s+FETCH\b/i.test(line)) {
+            flushFetchMeta();
+          } else if (/^\*\s+/.test(line)) {
+            flushFetchMeta();
+            continue;
+          } else if (!metaBuffer) {
+            continue;
+          }
+          const joinSep = metaBuffer.length === 0 || prevEndedWithNonBodyLiteral ? '' : ' ';
+          if (ch.literal !== undefined) {
+            if (/BODY(?:\.PEEK)?\[[^\]]*\]\s*(?:<\d+>)?\s*\{\d+\+?\}$/i.test(line)) {
+              metaBuffer += `${joinSep}${line}`;
+              prevEndedWithNonBodyLiteral = false;
+            } else {
+              const safeLit = quoteImapString(ch.literal.replace(/[\r\n\0]+/g, ' '), 'literal');
+              const expanded = line.replace(/\{\d+\+?\}$/, () => safeLit);
+              metaBuffer += `${joinSep}${expanded}`;
+              prevEndedWithNonBodyLiteral = true;
+            }
+          } else {
+            metaBuffer += `${joinSep}${line}`;
+            prevEndedWithNonBodyLiteral = false;
+          }
+        }
+        flushFetchMeta();
+        return uidStatusLine;
+      };
       const UID_WINDOW_SIZE = 5_000;
       const MAX_UID_WINDOWS = 16;
       const startUid = config.sinceUid! + 1;
@@ -1157,19 +1212,7 @@ export async function fetchRecentViaImap(config: {
           const tag = w === 0 ? 'A2U' : `A2U${w}`;
           io.sendLine(`${tag} UID FETCH ${winStart}:${winEnd} (UID)`);
           const uidChunks = await io.readImapChunksUntilTag(tag);
-          let uidStatusLine = '';
-          for (const ch of uidChunks) {
-            if (new RegExp(`^${tag}\\s+(?:OK|NO|BAD)\\b`, 'i').test(ch.line)) {
-              uidStatusLine = ch.line;
-              break;
-            }
-            if (/^\*\s+\d+\s+FETCH\b/i.test(ch.line)) {
-              const parsed = parseImapFetchItems(ch.line);
-              if (parsed.uid !== undefined && Number.isSafeInteger(parsed.uid) && parsed.uid > config.sinceUid!) {
-                discoveredUids.add(parsed.uid);
-              }
-            }
-          }
+          const uidStatusLine = collectDiscoveredUids(uidChunks, tag);
           if (!new RegExp(`^${tag}\\s+OK\\b`, 'i').test(uidStatusLine)) {
             throw new Error(`IMAP FETCH failed: ${redactLocalText(uidStatusLine || 'missing tagged response', [config.pass])}`);
           }
@@ -1178,20 +1221,7 @@ export async function fetchRecentViaImap(config: {
       } else {
         io.sendLine(`A2U UID FETCH ${startUid}:* (UID)`);
         const uidChunks = await io.readImapChunksUntilTag('A2U');
-        let uidStatusLine = '';
-        for (const ch of uidChunks) {
-          if (/^A2U\s+(?:OK|NO|BAD)\b/i.test(ch.line)) {
-            uidStatusLine = ch.line;
-            break;
-          }
-          // M-15: Use strict quote/literal/paren-aware parseImapFetchItems instead of unquoted regex UID scraping
-          if (/^\*\s+\d+\s+FETCH\b/i.test(ch.line)) {
-            const parsed = parseImapFetchItems(ch.line);
-            if (parsed.uid !== undefined && Number.isSafeInteger(parsed.uid) && parsed.uid > config.sinceUid!) {
-              discoveredUids.add(parsed.uid);
-            }
-          }
-        }
+        const uidStatusLine = collectDiscoveredUids(uidChunks, 'A2U');
         if (!/^A2U\s+OK\b/i.test(uidStatusLine)) {
           throw new Error(`IMAP FETCH failed: ${redactLocalText(uidStatusLine || 'missing tagged response', [config.pass])}`);
         }
@@ -1777,7 +1807,10 @@ export class EmailService {
   private async resolveExternalRefAsync(raw: string | undefined): Promise<string | undefined> {
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
-    if (EXTERNAL_MAIL_SECRET_REF_RE.test(trimmed)) {
+    if (DISALLOWED_INTERNAL_MAIL_SECRET_REF_RE.test(trimmed)) {
+      return undefined;
+    }
+    if (ALLOWED_OP_MAIL_SECRET_REF_RE.test(trimmed)) {
       const resolver = this.transport?.secretResolverAsync ?? this.transport?.vaultSecretResolverAsync;
       if (!resolver) return undefined;
       const resolved = (await resolver(trimmed))?.trim();

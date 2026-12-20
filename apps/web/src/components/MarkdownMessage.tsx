@@ -2,7 +2,7 @@ import { createContext, memo, useContext, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Image as ImageIcon } from 'lucide-react';
-import { openExternalUrl, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
+import { getAppBasePath, openExternalUrl, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
@@ -66,9 +66,7 @@ export function classifyMarkdownImageSource(
 
   try {
     const pageUrl = new URL(baseHref);
-    const pageBasePath = pageUrl.pathname
-      .replace(/\/index\.html?$/i, '')
-      .replace(/\/+$/, '');
+    const pageBasePath = getAppBasePath(pageUrl.pathname);
     const artifactPrefix = `${pageBasePath}/api/artifacts/`;
     if (
       resolved.origin === pageUrl.origin &&

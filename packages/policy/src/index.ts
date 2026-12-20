@@ -41,6 +41,7 @@ import {
   matchLongOpt,
   recordProgramWriteRedirects,
   recordProgramWritesForScriptCheck,
+  shellQuoteArgv,
   wasPathWrittenInCommand,
 } from './product-reach-paths.ts';
 import { analyzeSedScript } from './product-reach-interpreters.ts';
@@ -55,6 +56,7 @@ import {
   shellGlobMatches,
   stripRedirectFdPrefix,
   walkShellCommand,
+  type ShellWord,
   type WalkedProgram,
 } from './shell-ast/index.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
@@ -585,6 +587,136 @@ function targetIsCatastrophicOrUnresolvableDynamic(
   return false;
 }
 
+interface ExpandedArgToken {
+  readonly value: string;
+  readonly built: boolean;
+  readonly unresolved: boolean;
+  readonly canSplit: boolean;
+  readonly argIdx: number;
+}
+
+function isWordStrictlySingleTokenQuoted(word: ShellWord | undefined): boolean {
+  if (!word) return false;
+  const raw = word.raw;
+  if (raw.length < 2) return false;
+  if (raw.startsWith("'") && raw.endsWith("'") && raw.indexOf("'", 1) === raw.length - 1) {
+    return true;
+  }
+  if (!raw.startsWith('"') || !raw.endsWith('"')) return false;
+  let depth = 0;
+  for (let i = 1; i < raw.length - 1; i += 1) {
+    const ch = raw[i]!;
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' && depth === 0) return false;
+    if (ch === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (depth > 0 && (ch === ')' || ch === '}')) {
+      depth -= 1;
+    }
+  }
+  if (depth !== 0) return false;
+  if (/\$(?:@|\*|\{[^}]*(?:\[@\]|\[\*\]|[@*])\})/.test(raw)) return false;
+  return true;
+}
+
+function expandProgramArgCandidates(
+  prog: WalkedProgram,
+  assignedMap: ReadonlyMap<string, readonly string[]>,
+  homeDir: string,
+  cwd: string,
+): { readonly combos: readonly (readonly ExpandedArgToken[])[]; readonly truncated: boolean } {
+  // Fast O(N) path when no argument is dynamically built
+  let anyBuilt = false;
+  for (let idx = 0; idx < prog.args.length; idx += 1) {
+    if (prog.words[idx + 1]?.built) {
+      anyBuilt = true;
+      break;
+    }
+  }
+  if (!anyBuilt) {
+    const single: ExpandedArgToken[] = prog.args.map((tok, idx) => ({
+      value: tok,
+      built: false,
+      unresolved: false,
+      canSplit: false,
+      argIdx: idx,
+    }));
+    return { combos: [single], truncated: false };
+  }
+
+  const MAX_COMBOS = 16;
+  let combos: ExpandedArgToken[][] = [[]];
+  let truncated = false;
+  for (let idx = 0; idx < prog.args.length; idx += 1) {
+    const tok = prog.args[idx]!;
+    const word = prog.words[idx + 1];
+    const built = word?.built ?? false;
+    let choices: ExpandedArgToken[][];
+    if (!built) {
+      choices = [[{ value: tok, built: false, unresolved: false, canSplit: false, argIdx: idx }]];
+    } else {
+      const exp = expandShellAssignedVars(tok, assignedMap, homeDir, cwd);
+      const unresolved =
+        exp.truncated
+        || exp.hasOpaqueAssignedVar
+        || exp.hasUnresolvedVar
+        || exp.hasUnsupportedExpansion
+        || Boolean(word?.truncated)
+        || (word?.substitutions.length ?? 0) > 0
+        || exp.values.some((v) => v.includes('$') || v.includes('`'));
+      const canSplit = !isWordStrictlySingleTokenQuoted(word);
+      choices = [];
+      const seenKey = new Set<string>();
+      const pushChoice = (items: ExpandedArgToken[]): void => {
+        const key = items.map((it) => `${it.unresolved ? 'U' : 'C'}:${it.value}`).join('\0');
+        if (seenKey.has(key)) return;
+        seenKey.add(key);
+        choices.push(items);
+      };
+      for (const v of exp.values) {
+        if (v.includes('$') || v.includes('`')) continue;
+        if (canSplit) {
+          const parts = v.trim().split(/\s+/).filter(Boolean);
+          pushChoice(parts.map((p) => ({ value: p, built: false, unresolved: false, canSplit: false, argIdx: idx })));
+        } else {
+          pushChoice([{ value: v, built: false, unresolved: false, canSplit: false, argIdx: idx }]);
+        }
+      }
+      if (unresolved || choices.length === 0) {
+        pushChoice([{ value: tok, built: true, unresolved: true, canSplit, argIdx: idx }]);
+      }
+    }
+    if (choices.length === 1) {
+      const only = choices[0]!;
+      if (only.length > 0) {
+        for (const prefix of combos) {
+          for (const item of only) prefix.push(item);
+        }
+      }
+    } else {
+      const nextCombos: ExpandedArgToken[][] = [];
+      for (const prefix of combos) {
+        for (const choice of choices) {
+          if (nextCombos.length >= MAX_COMBOS) {
+            truncated = true;
+            break;
+          }
+          nextCombos.push(choice.length === 0 ? [...prefix] : [...prefix, ...choice]);
+        }
+        if (nextCombos.length >= MAX_COMBOS) break;
+      }
+      combos = nextCombos;
+    }
+  }
+  return { combos, truncated };
+}
+
 function hasCatastrophicRmInPrograms(
   programs: readonly WalkedProgram[],
   defaultCwd: string,
@@ -599,49 +731,80 @@ function hasCatastrophicRmInPrograms(
       : [];
   for (const prog of programs) {
     if (prog.program !== 'rm') continue;
-    let hasRecursive = false;
-    let afterDoubleDash = false;
-    const targets: Array<{ readonly value: string; readonly built: boolean }> = [];
-    for (let idx = 0; idx < prog.args.length; idx += 1) {
-      const tok = prog.args[idx]!;
-      const built = prog.words[idx + 1]?.built ?? false;
-      if (!afterDoubleDash && tok === '--') {
-        afterDoubleDash = true;
-        continue;
-      }
-      if (!afterDoubleDash && tok.startsWith('--')) {
-        if (matchesBoolLongOpt(tok, '--recursive', 3) || built) hasRecursive = true;
-        continue;
-      }
-      if (!afterDoubleDash && tok.startsWith('-') && tok.length > 1) {
-        if (/[rR]/.test(tok) || built) hasRecursive = true;
-        continue;
-      }
-      targets.push({ value: tok, built });
-    }
     const cwd = prog.cwd || defaultCwd;
-    if (hasRecursive && rawBraceTokens.length > 0) {
-      for (const rawTok of rawBraceTokens) {
-        if (targetIsCatastrophicOrUnresolvableDynamic(rawTok, false, cwd, homeDir, assignedMap)) {
-          return true;
+    const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+    if (expanded.truncated) return true;
+    for (const combo of expanded.combos) {
+      let hasRecursive = false;
+      let hasUnresolvedSplittablePreDash = false;
+      const unresolvedPreDashArgIndices: number[] = [];
+      let afterDoubleDash = false;
+      const targets: Array<{ readonly value: string; readonly built: boolean; readonly argIdx: number }> = [];
+      for (const item of combo) {
+        const tok = item.value;
+        const built = item.built;
+        if (!afterDoubleDash && !item.unresolved && tok === '--') {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (!afterDoubleDash && item.unresolved) {
+          if (item.canSplit) hasUnresolvedSplittablePreDash = true;
+          unresolvedPreDashArgIndices.push(item.argIdx);
+          if (tok.startsWith('-') && tok.length > 1) {
+            hasRecursive = true;
+            continue;
+          }
+          targets.push({ value: tok, built: true, argIdx: item.argIdx });
+          continue;
+        }
+        if (!afterDoubleDash && tok.startsWith('--')) {
+          if (matchesBoolLongOpt(tok, '--recursive', 3) || built) hasRecursive = true;
+          continue;
+        }
+        if (!afterDoubleDash && tok.startsWith('-') && tok.length > 1) {
+          if (/[rR]/.test(tok) || built) hasRecursive = true;
+          continue;
+        }
+        targets.push({ value: tok, built, argIdx: item.argIdx });
+      }
+      if (hasUnresolvedSplittablePreDash) return true;
+      if (!hasRecursive && unresolvedPreDashArgIndices.length > 0) {
+        if (unresolvedPreDashArgIndices.length >= 2) {
+          hasRecursive = true;
+        } else {
+          const soleIdx = unresolvedPreDashArgIndices[0]!;
+          if (
+            targets.some(
+              (t) => t.argIdx !== soleIdx && targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap),
+            )
+          ) {
+            hasRecursive = true;
+          }
         }
       }
-    }
-    if (
-      hasRecursive
-      && targets.some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
-    ) {
-      return true;
-    }
-    if (
-      prog.cwdOpaque === true
-      && hasRecursive
-      && targets.some((t) => {
-        const cleaned = t.value.trim().replace(/^["']|["']$/g, '');
-        return Boolean(cleaned) && (t.built || !cleaned.startsWith('/') || /[*?[{]|[@+!]\(/.test(cleaned));
-      })
-    ) {
-      return true;
+      if (hasRecursive && rawBraceTokens.length > 0) {
+        for (const rawTok of rawBraceTokens) {
+          if (targetIsCatastrophicOrUnresolvableDynamic(rawTok, false, cwd, homeDir, assignedMap)) {
+            return true;
+          }
+        }
+      }
+      if (
+        hasRecursive
+        && targets.some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
+      ) {
+        return true;
+      }
+      if (
+        prog.cwdOpaque === true
+        && hasRecursive
+        && targets.some((t) => {
+          const cleaned = t.value.trim().replace(/^["']|["']$/g, '');
+          return Boolean(cleaned) && (t.built || !cleaned.startsWith('/') || /[*?[{]|[@+!]\(/.test(cleaned));
+        })
+      ) {
+        return true;
+      }
     }
   }
   return false;
@@ -989,89 +1152,142 @@ function hasCatastrophicSystemOpInPrograms(
       }
     }
     if (p === 'chmod') {
-      let recursive = false;
-      let hasReference = false;
-      let afterDash = false;
-      const positionals: Array<{ readonly value: string; readonly built: boolean }> = [];
-      for (let idx = 0; idx < prog.args.length; idx += 1) {
-        const tok = prog.args[idx]!;
-        const built = prog.words[idx + 1]?.built ?? false;
-        if (!afterDash && tok === '--') { afterDash = true; continue; }
-        if (!afterDash && tok.startsWith('--')) {
-          if (matchesBoolLongOpt(tok, '--recursive', 5) || built) recursive = true;
-          const refKind = isChmodReferenceFlag(tok);
-          if (refKind) {
-            hasReference = true;
-            if (refKind === 'sep') idx += 1;
-          }
-          continue;
-        }
-        if (!afterDash && tok.startsWith('-') && tok.length > 1) {
-          if (
-            !hasReference
-            && positionals.length === 0
-            && (isCatastrophicChmodMode(tok) !== null || /^-[rwxXstugo]+(?:,.*)?$/.test(tok))
-          ) {
-            positionals.push({ value: tok, built });
+      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+      if (expanded.truncated) {
+        return 'recursively wiping permissions on / or home directory with chmod';
+      }
+      for (const combo of expanded.combos) {
+        let recursive = false;
+        let hasReference = false;
+        let hasUnresolvedSplittablePreDash = false;
+        const unresolvedPreDashArgIndices: number[] = [];
+        let afterDash = false;
+        const positionals: Array<{ readonly value: string; readonly built: boolean; readonly argIdx: number }> = [];
+        for (let idx = 0; idx < combo.length; idx += 1) {
+          const item = combo[idx]!;
+          const tok = item.value;
+          const built = item.built;
+          if (!afterDash && !item.unresolved && tok === '--') { afterDash = true; continue; }
+          if (!afterDash && item.unresolved) {
+            if (item.canSplit) hasUnresolvedSplittablePreDash = true;
+            unresolvedPreDashArgIndices.push(item.argIdx);
+            if (tok.startsWith('-') && tok.length > 1) {
+              if (
+                !hasReference
+                && positionals.length === 0
+                && (isCatastrophicChmodMode(tok) !== null || /^-[rwxXstugo]+(?:,.*)?$/.test(tok))
+              ) {
+                positionals.push({ value: tok, built: true, argIdx: item.argIdx });
+              } else {
+                recursive = true;
+              }
+              continue;
+            }
+            positionals.push({ value: tok, built: true, argIdx: item.argIdx });
             continue;
           }
-          if (tok.includes('R') || built) recursive = true;
-          continue;
+          if (!afterDash && tok.startsWith('--')) {
+            if (matchesBoolLongOpt(tok, '--recursive', 5) || built) recursive = true;
+            const refKind = isChmodReferenceFlag(tok);
+            if (refKind) {
+              hasReference = true;
+              if (refKind === 'sep') idx += 1;
+            }
+            continue;
+          }
+          if (!afterDash && tok.startsWith('-') && tok.length > 1) {
+            if (
+              !hasReference
+              && positionals.length === 0
+              && (isCatastrophicChmodMode(tok) !== null || /^-[rwxXstugo]+(?:,.*)?$/.test(tok))
+            ) {
+              positionals.push({ value: tok, built, argIdx: item.argIdx });
+              continue;
+            }
+            if (tok.includes('R') || built) recursive = true;
+            continue;
+          }
+          positionals.push({ value: tok, built, argIdx: item.argIdx });
         }
-        positionals.push({ value: tok, built });
-      }
-      if (recursive && hasReference && positionals.length >= 1) {
-        if (
-          positionals.some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
-        ) {
-          return 'recursively copying arbitrary permissions onto / or home directory with chmod --reference';
+        if (hasUnresolvedSplittablePreDash) {
+          return 'recursively wiping permissions on / or home directory with chmod';
         }
-      }
-      if (recursive && !hasReference && positionals.length >= 2) {
-        const modeArg = positionals[0]!;
-        const modeKind = isCatastrophicChmodMode(modeArg.value);
-        const modeIsDynamic = modeArg.built && (() => {
-          const modeExp = expandShellAssignedVars(modeArg.value, assignedMap, homeDir, cwd);
-          return (
-            modeExp.truncated
-            || modeExp.hasOpaqueAssignedVar
-            || modeExp.hasUnresolvedVar
-            || modeExp.values.some((m) => m.includes('$') || m.includes('`') || isCatastrophicChmodMode(m) !== null)
-          );
-        })();
-        if (
-          (modeKind || modeIsDynamic)
-          && positionals.slice(1).some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
-        ) {
-          return modeKind === 'world-writable'
-            ? 'recursively making / or home directory world-writable with chmod'
-            : 'recursively wiping permissions on / or home directory with chmod';
+        const checkChmodPositionals = (
+          posList: ReadonlyArray<{ readonly value: string; readonly built: boolean; readonly argIdx: number }>,
+          isRef: boolean,
+        ): string | undefined => {
+          if (isRef && posList.length >= 1) {
+            if (
+              posList.some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
+            ) {
+              return 'recursively copying arbitrary permissions onto / or home directory with chmod --reference';
+            }
+          }
+          if (!isRef && posList.length >= 2) {
+            const modeArg = posList[0]!;
+            const modeKind = isCatastrophicChmodMode(modeArg.value);
+            const modeIsDynamic = modeArg.built && (() => {
+              const modeExp = expandShellAssignedVars(modeArg.value, assignedMap, homeDir, cwd);
+              return (
+                modeExp.truncated
+                || modeExp.hasOpaqueAssignedVar
+                || modeExp.hasUnresolvedVar
+                || modeExp.values.some((m) => m.includes('$') || m.includes('`') || isCatastrophicChmodMode(m) !== null)
+              );
+            })();
+            if (
+              (modeKind || modeIsDynamic)
+              && posList.slice(1).some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
+            ) {
+              return modeKind === 'world-writable'
+                ? 'recursively making / or home directory world-writable with chmod'
+                : 'recursively wiping permissions on / or home directory with chmod';
+            }
+          }
+          return undefined;
+        };
+        if (recursive) {
+          const hit = checkChmodPositionals(positionals, hasReference);
+          if (hit) return hit;
+        } else if (unresolvedPreDashArgIndices.length > 0) {
+          // Any unresolved pre-`--` token could expand to `-R`: check if removing it as `-R` leaves a catastrophic invocation.
+          for (const dropIdx of unresolvedPreDashArgIndices) {
+            const remaining = positionals.filter((pItem) => pItem.argIdx !== dropIdx);
+            const hit = checkChmodPositionals(remaining, hasReference);
+            if (hit) return hit;
+          }
         }
       }
     }
     if (p === 'tee') {
-      let afterDash = false;
-      for (let idx = 0; idx < prog.args.length; idx += 1) {
-        const tok = prog.args[idx]!;
-        const built = prog.words[idx + 1]?.built ?? false;
-        if (!afterDash && tok === '--') { afterDash = true; continue; }
-        if (!afterDash && tok.startsWith('-') && tok.length > 1) continue;
-        if (isRawBlockDeviceTargetOrDynamic(tok, built, cwd, homeDir, assignedMap)) {
-          return 'writing directly to a raw block device with tee';
+      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+      for (const combo of expanded.combos) {
+        let afterDash = false;
+        for (const item of combo) {
+          const tok = item.value;
+          const built = item.built;
+          if (!afterDash && !item.unresolved && tok === '--') { afterDash = true; continue; }
+          if (!afterDash && !item.unresolved && tok.startsWith('-') && tok.length > 1) continue;
+          if (isRawBlockDeviceTargetOrDynamic(tok, built, cwd, homeDir, assignedMap)) {
+            return 'writing directly to a raw block device with tee';
+          }
         }
       }
     }
     if (p === 'dd') {
-      for (let idx = 0; idx < prog.args.length; idx += 1) {
-        const tok = prog.args[idx]!;
-        const built = prog.words[idx + 1]?.built ?? false;
-        const ddCands = built
-          ? [...new Set([tok, ...expandShellAssignedVars(tok, assignedMap, homeDir, cwd).values])]
-          : [tok];
-        for (const cand of ddCands) {
-          if (cand.startsWith('of=')) {
-            if (isRawBlockDeviceTargetOrDynamic(cand.slice(3), built, cwd, homeDir, assignedMap)) {
-              return 'overwriting a raw block device with dd';
+      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+      for (const combo of expanded.combos) {
+        for (const item of combo) {
+          const tok = item.value;
+          const built = item.built;
+          const ddCands = built
+            ? [...new Set([tok, ...expandShellAssignedVars(tok, assignedMap, homeDir, cwd).values])]
+            : [tok];
+          for (const cand of ddCands) {
+            if (cand.startsWith('of=')) {
+              if (isRawBlockDeviceTargetOrDynamic(cand.slice(3), built, cwd, homeDir, assignedMap)) {
+                return 'overwriting a raw block device with dd';
+              }
             }
           }
         }
@@ -1105,162 +1321,212 @@ function hasCatastrophicSystemOpInPrograms(
         taskset: new Set(['-c', '--cpu-list']),
         chrt: new Set(['-p']),
       };
-      let fi = 0;
-      while (fi < prog.args.length) {
-        const tok = prog.args[fi]!;
-        if (tok === '-H' || tok === '-L' || tok === '-P' || /^-O[0-3]?$/.test(tok)) {
-          fi += 1;
-          continue;
-        }
-        if (tok === '-D') {
-          fi += 2;
-          continue;
-        }
-        if (tok === '--') {
-          fi += 1;
-          break;
-        }
-        break;
+      const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
+      if (expanded.truncated) {
+        return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
       }
-      const startPoints: Array<{ readonly value: string; readonly built: boolean }> = [];
-      while (fi < prog.args.length) {
-        const tok = prog.args[fi]!;
-        if (tok.startsWith('-') || tok === '!' || tok === '(' || tok === ')' || tok === ',') {
-          break;
-        }
-        startPoints.push({ value: tok, built: prog.words[fi + 1]?.built ?? false });
-        fi += 1;
-      }
-      if (startPoints.length === 0) {
-        startPoints.push({ value: '.', built: false });
-      }
-      let hasDeleteAction = false;
-      for (; fi < prog.args.length; fi += 1) {
-        const tok = prog.args[fi]!;
-        if (tok === '-delete') {
-          hasDeleteAction = true;
-          break;
-        }
-        if (tok === '-exec' || tok === '-execdir' || tok === '-ok' || tok === '-okdir') {
-          const execTokens: string[] = [];
-          while (fi + 1 < prog.args.length) {
+      for (const combo of expanded.combos) {
+        let fi = 0;
+        while (fi < combo.length) {
+          const item = combo[fi]!;
+          const tok = item.value;
+          if (item.unresolved) break;
+          if (tok === '-H' || tok === '-L' || tok === '-P' || /^-O[0-3]?$/.test(tok)) {
             fi += 1;
-            const execTok = prog.args[fi]!;
-            if (execTok === ';' || (execTok === '+' && execTokens[execTokens.length - 1] === '{}')) break;
-            execTokens.push(execTok);
+            continue;
           }
-          if (execTokens.length > 0) {
-            let headIdx = 0;
-            while (headIdx < execTokens.length) {
-              const cand = basename(execTokens[headIdx]!).toLowerCase();
-              if (!FIND_EXEC_WRAPPERS.has(cand)) break;
-              headIdx += 1;
-              const valFlags = FIND_WRAPPER_VALUE_FLAGS[cand];
-              let sawTasksetCpuList = false;
-              while (headIdx < execTokens.length) {
-                const wt = execTokens[headIdx]!;
-                if (wt === '--') {
-                  headIdx += 1;
-                  break;
-                }
-                if (cand === 'env' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(wt)) {
-                  headIdx += 1;
-                  continue;
-                }
-                if (wt.startsWith('-') && wt.length > 1) {
-                  if (cand === 'taskset' && (wt === '-c' || wt === '--cpu-list' || wt.startsWith('-c') || wt.startsWith('--cpu-list='))) {
-                    sawTasksetCpuList = true;
-                  }
-                  if (!wt.includes('=') && valFlags?.has(wt)) {
-                    headIdx += headIdx + 1 < execTokens.length ? 2 : 1;
-                    continue;
-                  }
-                  // Handle clustered short flags ending with a valued flag (e.g. `nice -n`, `sudo -nu root`)
-                  if (!wt.startsWith('--') && valFlags && wt.length > 2) {
-                    const lastFlag = `-${wt[wt.length - 1]!}`;
-                    let attached = false;
-                    for (let k = 1; k < wt.length - 1; k += 1) {
-                      if (valFlags.has(`-${wt[k]!}`)) { attached = true; break; }
-                    }
-                    if (!attached && valFlags.has(lastFlag) && headIdx + 1 < execTokens.length) {
-                      headIdx += 2;
-                      continue;
-                    }
-                  }
-                  headIdx += 1;
-                  continue;
-                }
+          if (tok === '-D') {
+            fi += 2;
+            continue;
+          }
+          if (tok === '--') {
+            fi += 1;
+            break;
+          }
+          break;
+        }
+        const startPoints: Array<{ readonly value: string; readonly built: boolean }> = [];
+        let hasDeleteAction = false;
+        while (fi < combo.length) {
+          const item = combo[fi]!;
+          const tok = item.value;
+          if (!item.unresolved && (tok.startsWith('-') || tok === '!' || tok === '(' || tok === ')' || tok === ',')) {
+            break;
+          }
+          if (item.unresolved && item.canSplit) {
+            // Unquoted unresolved expansion in find could split into startPoint + `-delete` / `-exec rm`
+            hasDeleteAction = true;
+            startPoints.push({ value: tok, built: true });
+            fi += 1;
+            continue;
+          }
+          if (item.unresolved && startPoints.length > 0) {
+            // After an explicit start point (e.g. `find / "$F"`), an unresolved token could be `-delete` or `-exec`
+            break;
+          }
+          startPoints.push({ value: tok, built: item.built });
+          fi += 1;
+        }
+        if (startPoints.length === 0) {
+          startPoints.push({ value: '.', built: false });
+        }
+        for (; !hasDeleteAction && fi < combo.length; fi += 1) {
+          const item = combo[fi]!;
+          const tok = item.value;
+          if (item.unresolved) {
+            hasDeleteAction = true;
+            break;
+          }
+          if (tok === '-delete') {
+            hasDeleteAction = true;
+            break;
+          }
+          if (tok === '-exec' || tok === '-execdir' || tok === '-ok' || tok === '-okdir') {
+            const execItems: ExpandedArgToken[] = [];
+            while (fi + 1 < combo.length) {
+              fi += 1;
+              const execItem = combo[fi]!;
+              if (
+                !execItem.unresolved
+                && (execItem.value === ';' || (execItem.value === '+' && execItems[execItems.length - 1]?.value === '{}'))
+              ) {
                 break;
               }
-              // Consume mandatory positional operands on wrappers like `timeout <duration>`, `taskset <mask>`, `chrt <prio>`
-              if (cand === 'timeout' && headIdx < execTokens.length) {
+              execItems.push(execItem);
+            }
+            if (execItems.length > 0) {
+              let headIdx = 0;
+              while (headIdx < execItems.length) {
+                if (execItems[headIdx]!.unresolved) {
+                  hasDeleteAction = true;
+                  break;
+                }
+                const cand = basename(execItems[headIdx]!.value).toLowerCase();
+                if (!FIND_EXEC_WRAPPERS.has(cand)) break;
                 headIdx += 1;
-              } else if (cand === 'taskset' && !sawTasksetCpuList && headIdx < execTokens.length) {
-                headIdx += 1;
-              } else if (cand === 'chrt' && headIdx < execTokens.length && /^\d+$/.test(execTokens[headIdx]!)) {
-                headIdx += 1;
+                const valFlags = FIND_WRAPPER_VALUE_FLAGS[cand];
+                let sawTasksetCpuList = false;
+                while (headIdx < execItems.length) {
+                  const wItem = execItems[headIdx]!;
+                  const wt = wItem.value;
+                  if (wItem.unresolved) {
+                    hasDeleteAction = true;
+                    break;
+                  }
+                  if (wt === '--') {
+                    headIdx += 1;
+                    break;
+                  }
+                  if (cand === 'env' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(wt)) {
+                    headIdx += 1;
+                    continue;
+                  }
+                  if (wt.startsWith('-') && wt.length > 1) {
+                    if (cand === 'taskset' && (wt === '-c' || wt === '--cpu-list' || wt.startsWith('-c') || wt.startsWith('--cpu-list='))) {
+                      sawTasksetCpuList = true;
+                    }
+                    if (!wt.includes('=') && valFlags?.has(wt)) {
+                      headIdx += headIdx + 1 < execItems.length ? 2 : 1;
+                      continue;
+                    }
+                    // Handle clustered short flags ending with a valued flag (e.g. `nice -n`, `sudo -nu root`)
+                    if (!wt.startsWith('--') && valFlags && wt.length > 2) {
+                      const lastFlag = `-${wt[wt.length - 1]!}`;
+                      let attached = false;
+                      for (let k = 1; k < wt.length - 1; k += 1) {
+                        if (valFlags.has(`-${wt[k]!}`)) { attached = true; break; }
+                      }
+                      if (!attached && valFlags.has(lastFlag) && headIdx + 1 < execItems.length) {
+                        headIdx += 2;
+                        continue;
+                      }
+                    }
+                    headIdx += 1;
+                    continue;
+                  }
+                  break;
+                }
+                if (hasDeleteAction) break;
+                // Consume mandatory positional operands on wrappers like `timeout <duration>`, `taskset <mask>`, `chrt <prio>`
+                if (cand === 'timeout' && headIdx < execItems.length) {
+                  headIdx += 1;
+                } else if (cand === 'taskset' && !sawTasksetCpuList && headIdx < execItems.length) {
+                  headIdx += 1;
+                } else if (cand === 'chrt' && headIdx < execItems.length && /^\d+$/.test(execItems[headIdx]!.value)) {
+                  headIdx += 1;
+                }
+              }
+              if (hasDeleteAction) break;
+              const headItem = execItems[headIdx];
+              if (headItem?.unresolved) {
+                hasDeleteAction = true;
+                break;
+              }
+              const execHead = basename(headItem?.value ?? '').toLowerCase();
+              const execTokens = execItems.map((it) => it.value);
+              if (
+                FIND_DESTRUCTIVE_EXEC_PROGS.has(execHead)
+                && (execTokens.some((t) => t.includes('{}')) || execItems.some((it) => it.unresolved))
+              ) {
+                hasDeleteAction = true;
+                break;
+              }
+              if (
+                (execHead === 'sh' || execHead === 'bash' || execHead === 'zsh' || execHead === 'dash')
+                && (execTokens.some((t) => /\b(?:rm|unlink|shred|rmdir)\b/.test(t)) || execItems.some((it) => it.unresolved))
+              ) {
+                hasDeleteAction = true;
+                break;
               }
             }
-            const execHead = basename(execTokens[headIdx] ?? '').toLowerCase();
-            if (FIND_DESTRUCTIVE_EXEC_PROGS.has(execHead) && execTokens.some((t) => t.includes('{}'))) {
-              hasDeleteAction = true;
-              break;
-            }
-            if (
-              (execHead === 'sh' || execHead === 'bash' || execHead === 'zsh' || execHead === 'dash')
-              && execTokens.some((t) => /\b(?:rm|unlink|shred|rmdir)\b/.test(t))
-            ) {
-              hasDeleteAction = true;
-              break;
-            }
+            continue;
           }
-          continue;
+          if (FIND_VALUE_PREDS.has(tok)) {
+            fi += 1;
+          }
         }
-        if (FIND_VALUE_PREDS.has(tok)) {
-          fi += 1;
-        }
-      }
-      if (hasDeleteAction) {
-        for (const sp of startPoints) {
-          if (targetIsCatastrophicOrUnresolvableDynamic(sp.value, sp.built, cwd, homeDir, assignedMap)) {
-            return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
-          }
-          const cleaned = sp.value.trim().replace(/^["']|["']$/g, '');
-          if (prog.cwdOpaque === true && cleaned && (sp.built || !cleaned.startsWith('/'))) {
-            return 'recursively deleting files under an opaque working directory with find -delete / -exec rm';
-          }
-          const spExpanded = expandShellAssignedVars(cleaned, assignedMap, homeDir, cwd);
-          for (const expVal of spExpanded.values) {
-            const braceRes = expandShellBraces(expVal, 64);
-            if (
-              braceRes.truncated
-              && (expVal.startsWith('/') || expVal.startsWith('{') || expVal.includes('..') || CATASTROPHIC_FIND_SYSTEM_DIRS.has(resolve(cwd)))
-            ) {
+        if (hasDeleteAction) {
+          for (const sp of startPoints) {
+            if (targetIsCatastrophicOrUnresolvableDynamic(sp.value, sp.built, cwd, homeDir, assignedMap)) {
               return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
             }
-            for (const variant of braceRes.values) {
-              const resolvedSp = normalizeCandidatePath(variant, cwd, homeDir) ?? resolve(cwd, variant);
-              const normSp = resolvedSp.length > 1 ? resolvedSp.replace(/\/+$/, '') : resolvedSp;
-              let realSp = normSp;
-              try {
-                realSp = resolvePathThroughSymlinks(normSp);
-              } catch {
-                // keep lexical path
-              }
-              const extglobHit = /[@+!*?]\(/.test(normSp) && (
-                normSp.startsWith('/')
-                && (
-                  normSp.slice(0, /[@+!*?]\(/.exec(normSp)!.index).lastIndexOf('/') <= 0
-                  || CATASTROPHIC_FIND_SYSTEM_DIRS.has(normSp.slice(0, normSp.slice(0, /[@+!*?]\(/.exec(normSp)!.index).lastIndexOf('/')))
-                )
-              );
+            const cleaned = sp.value.trim().replace(/^["']|["']$/g, '');
+            if (prog.cwdOpaque === true && cleaned && (sp.built || !cleaned.startsWith('/'))) {
+              return 'recursively deleting files under an opaque working directory with find -delete / -exec rm';
+            }
+            const spExpanded = expandShellAssignedVars(cleaned, assignedMap, homeDir, cwd);
+            for (const expVal of spExpanded.values) {
+              const braceRes = expandShellBraces(expVal, 64);
               if (
-                CATASTROPHIC_FIND_SYSTEM_DIRS.has(normSp)
-                || CATASTROPHIC_FIND_SYSTEM_DIRS.has(realSp)
-                || extglobHit
-                || (/[*?[]/.test(normSp) && [...CATASTROPHIC_FIND_SYSTEM_DIRS].some((dir) => shellGlobMatches(normSp, dir)))
+                braceRes.truncated
+                && (expVal.startsWith('/') || expVal.startsWith('{') || expVal.includes('..') || CATASTROPHIC_FIND_SYSTEM_DIRS.has(resolve(cwd)))
               ) {
                 return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
+              }
+              for (const variant of braceRes.values) {
+                const resolvedSp = normalizeCandidatePath(variant, cwd, homeDir) ?? resolve(cwd, variant);
+                const normSp = resolvedSp.length > 1 ? resolvedSp.replace(/\/+$/, '') : resolvedSp;
+                let realSp = normSp;
+                try {
+                  realSp = resolvePathThroughSymlinks(normSp);
+                } catch {
+                  // keep lexical path
+                }
+                const extglobHit = /[@+!*?]\(/.test(normSp) && (
+                  normSp.startsWith('/')
+                  && (
+                    normSp.slice(0, /[@+!*?]\(/.exec(normSp)!.index).lastIndexOf('/') <= 0
+                    || CATASTROPHIC_FIND_SYSTEM_DIRS.has(normSp.slice(0, normSp.slice(0, /[@+!*?]\(/.exec(normSp)!.index).lastIndexOf('/')))
+                  )
+                );
+                if (
+                  CATASTROPHIC_FIND_SYSTEM_DIRS.has(normSp)
+                  || CATASTROPHIC_FIND_SYSTEM_DIRS.has(realSp)
+                  || extglobHit
+                  || (/[*?[]/.test(normSp) && [...CATASTROPHIC_FIND_SYSTEM_DIRS].some((dir) => shellGlobMatches(normSp, dir)))
+                ) {
+                  return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
+                }
               }
             }
           }
@@ -1290,12 +1556,102 @@ const CONTAINER_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   '--storage-opt', '--tmpdir', '--transient-store', '--url', '--volumepath',
 ]);
 
+function splitGitSubcommandOptions(
+  sub: string | undefined,
+  subArgs: readonly string[],
+): { readonly optionArgs: readonly string[]; readonly pathArgs: readonly string[]; readonly hasDoubleDash: boolean } {
+  const GIT_SUB_VAL_LONGS: Readonly<Record<string, ReadonlySet<string>>> = {
+    clean: new Set(['--exclude']),
+    reset: new Set(['--pathspec-from-file']),
+    checkout: new Set(['--conflict', '--pathspec-from-file', '--unified', '--inter-hunk-context', '--orphan']),
+    switch: new Set(['--create', '--force-create', '--conflict', '--orphan']),
+    restore: new Set(['--source', '--conflict', '--unified', '--inter-hunk-context', '--pathspec-from-file']),
+    branch: new Set(['--sort', '--format', '--points-at', '--contains', '--no-contains', '--merged', '--no-merged']),
+    push: new Set(['--repo', '--receive-pack', '--exec', '--push-option']),
+    worktree: new Set([]),
+  };
+  const GIT_SUB_VAL_SHORTS: Readonly<Record<string, ReadonlySet<string>>> = {
+    clean: new Set(['e']),
+    checkout: new Set(['b', 'B', 'U']),
+    switch: new Set(['c', 'C']),
+    restore: new Set(['s', 'U']),
+    push: new Set(['o']),
+  };
+  const GIT_SUB_BOOL_LONGS = new Set([
+    '--force', '--hard', '--merge', '--keep', '--soft', '--mixed', '--quiet', '--verbose',
+    '--dry-run', '--no-dry-run', '--staged', '--no-staged', '--worktree', '--no-worktree',
+    '--delete', '--all', '--mirror', '--prune', '--tags', '--atomic', '--set-upstream',
+    '--discard-changes', '--detach', '--guess', '--no-guess', '--ignore-other-worktrees',
+    '--track', '--no-track', '--progress', '--no-progress', '--help',
+  ]);
+  const GIT_SUB_BOOL_SHORTS: Readonly<Record<string, ReadonlySet<string>>> = {
+    clean: new Set(['d', 'f', 'i', 'n', 'q', 'x', 'X']),
+    reset: new Set(['q', 'p', 'N']),
+    checkout: new Set(['q', 'f', 'm', 'l', 't', 'd', 'p']),
+    switch: new Set(['f', 'm', 'q', 'd', 't']),
+    restore: new Set(['S', 'W', 'q', 'p', 'm', '2', '3']),
+    branch: new Set(['d', 'D', 'f', 'a', 'r', 'v', 'q', 'm', 'M', 'c', 'C', 'l', 't', 'u']),
+    push: new Set(['f', 'd', 'q', 'v', 'u', 'n', '4', '6']),
+    worktree: new Set(['f', 'q']),
+  };
+  const valLongs = sub ? GIT_SUB_VAL_LONGS[sub] : undefined;
+  const valShorts = sub ? GIT_SUB_VAL_SHORTS[sub] : undefined;
+  const boolShorts = sub ? GIT_SUB_BOOL_SHORTS[sub] : undefined;
+
+  let prevFlagCouldTakeValue = false;
+  for (let i = 0; i < subArgs.length; i += 1) {
+    const word = subArgs[i]!;
+    if (word === '--') {
+      if (prevFlagCouldTakeValue) {
+        prevFlagCouldTakeValue = false;
+        continue;
+      }
+      return {
+        optionArgs: subArgs.slice(0, i),
+        pathArgs: subArgs.slice(i + 1),
+        hasDoubleDash: true,
+      };
+    }
+    prevFlagCouldTakeValue = false;
+    if (!word.startsWith('-') || word === '-') continue;
+    if (word.startsWith('--')) {
+      if (!word.includes('=')) {
+        if (valLongs?.has(word)) {
+          if (i + 1 < subArgs.length) i += 1;
+        } else if (!GIT_SUB_BOOL_LONGS.has(word)) {
+          prevFlagCouldTakeValue = true;
+        }
+      }
+      continue;
+    }
+    for (let pos = 1; pos < word.length; pos += 1) {
+      const ch = word[pos]!;
+      if (valShorts?.has(ch)) {
+        if (pos === word.length - 1 && i + 1 < subArgs.length) i += 1;
+        break;
+      }
+      if (!boolShorts?.has(ch)) {
+        prevFlagCouldTakeValue = true;
+        break;
+      }
+    }
+  }
+  return { optionArgs: subArgs, pathArgs: [], hasDoubleDash: false };
+}
+
 /**
  * Deterministic AST unrecoverable-deletion rail (lifted from v3 `platform/gate/unrecoverable-commands.ts`):
  * flags destructive data/history-losing commands that cannot be reversed via git/trash,
  * requiring confirmation even in `just-vibes` (`max`) mode.
  */
-export function detectUnrecoverableDeletion(programs: readonly WalkedProgram[]): string | undefined {
+export function detectUnrecoverableDeletion(
+  programs: readonly WalkedProgram[],
+  assignments: readonly string[] = [],
+): string | undefined {
+  const homeDir = process.env['HOME']?.trim() || homedir();
+  const assignedMap = assignments.length > 0
+    ? buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env)
+    : undefined;
   for (const prog of programs) {
     const p = prog.program;
     const args = prog.args;
@@ -1306,14 +1662,30 @@ export function detectUnrecoverableDeletion(programs: readonly WalkedProgram[]):
     if (p.startsWith('mkfs')) {
       return `filesystem formatting via "${p}"`;
     }
-    if (p === 'dd' && args.some((a) => a.startsWith('of='))) {
-      return 'in-place overwrite via "dd of="';
+    if (p === 'dd') {
+      if (args.some((a) => a.startsWith('of='))) {
+        return 'in-place overwrite via "dd of="';
+      }
+      if (assignedMap) {
+        const exp = expandProgramArgCandidates(prog, assignedMap, homeDir, prog.cwd || process.cwd());
+        if (exp.combos.some((combo) => combo.some((it) => it.value.startsWith('of=')))) {
+          return 'in-place overwrite via "dd of="';
+        }
+      }
     }
     if (p === 'truncate') {
       return 'in-place file truncation via "truncate"';
     }
-    if (p === 'find' && args.includes('-delete')) {
-      return 'permanent bulk deletion via "find -delete"';
+    if (p === 'find') {
+      if (args.includes('-delete')) {
+        return 'permanent bulk deletion via "find -delete"';
+      }
+      if (assignedMap) {
+        const exp = expandProgramArgCandidates(prog, assignedMap, homeDir, prog.cwd || process.cwd());
+        if (exp.combos.some((combo) => combo.some((it) => it.value === '-delete'))) {
+          return 'permanent bulk deletion via "find -delete"';
+        }
+      }
     }
     if (p === 'git') {
       let gi = 0;
@@ -1324,13 +1696,20 @@ export function detectUnrecoverableDeletion(programs: readonly WalkedProgram[]):
       }
       const sub = args[gi];
       const subArgs = args.slice(gi + 1);
-      const dashDash = subArgs.indexOf('--');
-      const optionArgs = dashDash >= 0 ? subArgs.slice(0, dashDash) : subArgs;
-      const pathArgs = dashDash >= 0 ? subArgs.slice(dashDash + 1) : [];
+      const { optionArgs, pathArgs, hasDoubleDash } = splitGitSubcommandOptions(sub, subArgs);
       const has = (...flags: string[]) => optionArgs.some((word) => flags.includes(word));
       const hasGitBoolOpt = (fullOpt: string, minPrefixLen: number): boolean =>
         optionArgs.some((word) => matchesBoolLongOpt(word, fullOpt, minPrefixLen));
-      const shortFlag = (letter: string) => optionArgs.some((word) => /^-[A-Za-z]+$/.test(word) && word.includes(letter));
+      const shortFlag = (letter: string, stopBeforeChars?: ReadonlySet<string>) =>
+        optionArgs.some((word) => {
+          if (!word.startsWith('-') || word.startsWith('--') || word.length < 2) return false;
+          for (let pos = 1; pos < word.length; pos += 1) {
+            const ch = word[pos]!;
+            if (ch === letter) return true;
+            if (!/[A-Za-z]/.test(ch) || stopBeforeChars?.has(ch)) return false;
+          }
+          return false;
+        });
 
       if (sub === 'clean') {
         let dryRun = false;
@@ -1355,8 +1734,31 @@ export function detectUnrecoverableDeletion(programs: readonly WalkedProgram[]):
       if (sub === 'reset' && (hasGitBoolOpt('--hard', 3) || hasGitBoolOpt('--merge', 4) || hasGitBoolOpt('--keep', 3))) {
         return 'unrecoverable working-tree reset via "git reset"';
       }
-      if (sub === 'checkout' && (dashDash >= 0 || optionArgs.includes('.') || pathArgs.includes('.') || has('-f') || hasGitBoolOpt('--force', 3) || shortFlag('f'))) {
+      if (
+        sub === 'checkout'
+        && (
+          hasDoubleDash
+          || optionArgs.includes('.')
+          || pathArgs.includes('.')
+          || has('-f', '-B')
+          || hasGitBoolOpt('--force', 3)
+          || shortFlag('f', new Set(['b', 'B', 'U']))
+          || shortFlag('B', new Set(['b', 'U']))
+        )
+      ) {
         return 'unrecoverable working-tree discard via "git checkout"';
+      }
+      if (sub === 'switch') {
+        const switchStopBefore = new Set(['c']);
+        const hasForceOrDiscard =
+          has('-f', '-C', '--force')
+          || hasGitBoolOpt('--discard-changes', 4)
+          || optionArgs.some((word) => matchesLongOpt(word, '--force-create', 8))
+          || shortFlag('f', new Set(['c', 'C']))
+          || shortFlag('C', switchStopBefore);
+        if (hasForceOrDiscard) {
+          return 'unrecoverable working-tree or branch discard via "git switch"';
+        }
       }
       if (sub === 'restore') {
         const restoreValLongSpecs: ReadonlyArray<readonly [string, number]> = [
@@ -1421,8 +1823,8 @@ export function detectUnrecoverableDeletion(programs: readonly WalkedProgram[]):
           || hasGitBoolOpt('--delete', 4)
           || hasGitBoolOpt('--prune', 5)
           || optionArgs.some((a) => matchesLongOpt(a, '--force-with-lease', 9))
-          || shortFlag('f')
-          || shortFlag('d')
+          || shortFlag('f', new Set(['o']))
+          || shortFlag('d', new Set(['o']))
           || subArgs.some((a) => (a.startsWith('+') || a.startsWith(':')) && a.length > 1)
         )
       ) {
@@ -1526,7 +1928,7 @@ const UNSAFE_REMEMBER_PREFIX_HEADS: ReadonlySet<string> = new Set([
 ]);
 
 const UNSAFE_REMEMBER_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
-  'push', 'reset', 'clean', 'restore', 'checkout', 'branch', 'rebase', 'filter-branch',
+  'push', 'reset', 'clean', 'restore', 'checkout', 'switch', 'branch', 'rebase', 'filter-branch',
   'config', 'remote', 'tag', 'merge', 'cherry-pick', 'am', 'apply', 'submodule', 'maintenance',
   'send-email', 'difftool', 'mergetool', 'bisect', 'clone', 'worktree', 'instaweb', 'web--browse',
 ]);
@@ -2614,6 +3016,12 @@ function detectRunByItselfMutation(
               }
             }
           } else if (p === 'sed' || p === 'gsed') {
+            const SED_BOOL_LONG_FLAGS = new Set([
+              '--quiet', '--silent', '--regexp-extended', '--posix', '--separate', '--unbuffered',
+              '--null-data', '--zero-terminated', '--sandbox', '--follow-symlinks', '--debug',
+              '--binary', '--help', '--version',
+            ]);
+            const SED_BOOL_SHORT_CHARS = new Set(['n', 'E', 'r', 's', 'u', 'z', 'b', 'c', 'h', 'V']);
             let isInPlace = false;
             let sawBareShortInPlace = false;
             let sawScriptOpt = false;
@@ -2621,13 +3029,19 @@ function detectRunByItselfMutation(
             const sedScriptFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
             const positionalArgs: Array<{ readonly value: string; readonly built: boolean }> = [];
             let afterDoubleDash = false;
+            let prevSedFlagCouldTakeValue = false;
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') {
+                if (prevSedFlagCouldTakeValue) {
+                  prevSedFlagCouldTakeValue = false;
+                  continue;
+                }
                 afterDoubleDash = true;
                 continue;
               }
+              prevSedFlagCouldTakeValue = false;
               if (afterDoubleDash || !a.startsWith('-') || a === '-') {
                 positionalArgs.push({ value: a, built });
                 continue;
@@ -2661,6 +3075,15 @@ function detectRunByItselfMutation(
                   }
                   continue;
                 }
+                const lineLenOpt = matchLongOpt(a, '--line-length', 4);
+                if (lineLenOpt) {
+                  if (!lineLenOpt.hasEq && prog.args[i + 1] !== undefined) i += 1;
+                  continue;
+                }
+                if (!a.includes('=') && !SED_BOOL_LONG_FLAGS.has(a)) {
+                  prevSedFlagCouldTakeValue = true;
+                }
+                continue;
               }
               if (!a.startsWith('--') && a.length > 1) {
                 for (let j = 1; j < a.length; j += 1) {
@@ -2698,7 +3121,14 @@ function detectRunByItselfMutation(
                     }
                     break;
                   }
-                  if (!/[A-Za-z]/.test(ch)) break;
+                  if (ch === 'l') {
+                    if (j === a.length - 1 && prog.args[i + 1] !== undefined) i += 1;
+                    break;
+                  }
+                  if (!SED_BOOL_SHORT_CHARS.has(ch)) {
+                    prevSedFlagCouldTakeValue = true;
+                    break;
+                  }
                 }
               }
             }
@@ -2755,11 +3185,34 @@ function detectRunByItselfMutation(
               }
             }
           } else if (p === 'sort') {
+            const SORT_VAL_SHORTS = new Set(['k', 't', 'S', 'T']);
+            const SORT_BOOL_SHORTS = new Set(['b', 'c', 'C', 'd', 'f', 'g', 'h', 'i', 'm', 'M', 'n', 'r', 'R', 's', 'u', 'V', 'z']);
+            const SORT_VAL_LONGS = new Set([
+              '--key', '--field-separator', '--buffer-size', '--temporary-directory',
+              '--compress-program', '--random-source', '--batch-size', '--files0-from',
+              '--sort', '--parallel',
+            ]);
+            const SORT_BOOL_LONGS = new Set([
+              '--ignore-leading-blanks', '--dictionary-order', '--ignore-case',
+              '--general-numeric-sort', '--ignore-nonprinting', '--month-sort',
+              '--human-numeric-sort', '--numeric-sort', '--random-sort', '--reverse',
+              '--version-sort', '--check', '--merge', '--stable', '--unique',
+              '--zero-terminated', '--debug', '--help', '--version',
+            ]);
             let afterDoubleDash = false;
+            let prevSortFlagCouldTakeValue = false;
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
-              if (!afterDoubleDash && a === '--') { afterDoubleDash = true; break; }
+              if (!afterDoubleDash && a === '--') {
+                if (prevSortFlagCouldTakeValue) {
+                  prevSortFlagCouldTakeValue = false;
+                  continue;
+                }
+                afterDoubleDash = true;
+                break;
+              }
+              prevSortFlagCouldTakeValue = false;
               const sortOutOpt = matchLongOpt(a, '--output', 3);
               if (a === '-o' || (sortOutOpt !== null && !sortOutOpt.hasEq)) {
                 if (prog.args[i + 1] !== undefined) {
@@ -2769,15 +3222,34 @@ function detectRunByItselfMutation(
               } else if (sortOutOpt !== null && sortOutOpt.hasEq) {
                 const target = sortOutOpt.eqValue ?? '';
                 if (target) pushTarget(target, built);
-              } else if (!a.startsWith('--') && a.startsWith('-') && a.length > 1) {
-                const oIdx = a.indexOf('o', 1);
-                if (oIdx > 0) {
-                  const attached = a.slice(oIdx + 1);
-                  if (attached.length > 0) {
-                    pushTarget(attached, built);
-                  } else if (prog.args[i + 1] !== undefined) {
-                    const nextIdx = ++i;
-                    pushTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
+              } else if (a.startsWith('--')) {
+                if (!a.includes('=')) {
+                  if (SORT_VAL_LONGS.has(a)) {
+                    if (i + 1 < prog.args.length) i += 1;
+                  } else if (!SORT_BOOL_LONGS.has(a)) {
+                    prevSortFlagCouldTakeValue = true;
+                  }
+                }
+              } else if (a.startsWith('-') && a.length > 1) {
+                for (let j = 1; j < a.length; j += 1) {
+                  const ch = a[j]!;
+                  if (ch === 'o') {
+                    const attached = a.slice(j + 1);
+                    if (attached.length > 0) {
+                      pushTarget(attached, built);
+                    } else if (prog.args[i + 1] !== undefined) {
+                      const nextIdx = ++i;
+                      pushTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
+                    }
+                    break;
+                  }
+                  if (SORT_VAL_SHORTS.has(ch)) {
+                    if (j === a.length - 1 && i + 1 < prog.args.length) i += 1;
+                    break;
+                  }
+                  if (!SORT_BOOL_SHORTS.has(ch)) {
+                    prevSortFlagCouldTakeValue = true;
+                    break;
                   }
                 }
               }
@@ -2792,17 +3264,25 @@ function detectRunByItselfMutation(
               pushTarget(a, built);
             }
           } else if (p === 'git') {
+            const GIT_ARCHIVE_VAL_LONGS = new Set(['--format', '--prefix', '--remote', '--exec', '--add-file', '--add-virtual-file']);
+            const GIT_ARCHIVE_BOOL_FLAGS = new Set(['-l', '--list', '-v', '--verbose', '--worktree-attributes', '--help']);
             let gitSub: string | undefined;
             let gitSubAction: string | undefined;
             let gitSubIdx = -1;
             let afterDoubleDash = false;
+            let prevGitFlagCouldTakeValue = false;
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') {
+                if (prevGitFlagCouldTakeValue) {
+                  prevGitFlagCouldTakeValue = false;
+                  continue;
+                }
                 afterDoubleDash = true;
                 break;
               }
+              prevGitFlagCouldTakeValue = false;
               if (gitSub === undefined) {
                 if (a === '-C' || a === '-c' || a === '--git-dir' || a === '--work-tree' || a === '--namespace' || a === '--config-env' || a === '--attr-source') {
                   if (prog.args[i + 1] !== undefined) i += 1;
@@ -2828,6 +3308,12 @@ function detectRunByItselfMutation(
                 pushTarget(prog.args[nextIdx]!, Boolean(prog.words[nextIdx + 1]?.built));
               } else if (gitSub === 'archive' && !a.startsWith('--') && a.startsWith('-o') && a.length > 2) {
                 pushTarget(a.slice(2), built);
+              } else if (a.startsWith('-') && a !== '-' && !a.includes('=')) {
+                if (gitSub === 'archive' && GIT_ARCHIVE_VAL_LONGS.has(a)) {
+                  if (prog.args[i + 1] !== undefined) i += 1;
+                } else if (!GIT_ARCHIVE_BOOL_FLAGS.has(a)) {
+                  prevGitFlagCouldTakeValue = true;
+                }
               }
             }
             if (gitSub === 'maintenance' && (gitSubAction === 'start' || gitSubAction === 'register' || gitSubAction === undefined)) {
@@ -2862,44 +3348,125 @@ function detectRunByItselfMutation(
                 ['--comment', 3],
                 ['--value', 3],
                 ['--url', 4],
+                ['--get-color', 10],
+                ['--get-colorbool', 10],
+                ['--get-urlmatch', 10],
               ];
+              const BOOL_CONFIG_LONG_FLAGS = new Set([
+                '--global', '--system', '--local', '--worktree', '--list', '--get', '--get-all',
+                '--get-regexp', '--null', '--includes', '--no-includes', '--show-origin',
+                '--show-scope', '--name-only', '--fixed-value', '--bool', '--int',
+                '--bool-or-int', '--path', '--expiry-date', '--help',
+              ]);
               let hasReadOnlyFlag = false;
               let hasMutatingFlag = false;
               let cfgAfterDash = false;
+              let prevCfgFlagCouldTakeValue = false;
               const cfgPositionals: string[] = [];
+              const configFileTargets: Array<{ readonly value: string; readonly built: boolean }> = [];
               for (let ci = 0; ci < configArgs.length; ci += 1) {
                 const rawCa = configArgs[ci]!;
-                const caBuilt = Boolean(prog.words[gitSubIdx + 2 + ci]?.built);
-                const expandedCas = caBuilt
-                  ? [...new Set([rawCa, ...expandShellAssignedVars(rawCa, assignedMap, homeDir, cwd).values])]
-                  : [rawCa];
-                const ca = expandedCas.find((v) => v !== rawCa) ?? rawCa;
-                if (!cfgAfterDash && ca === '--') { cfgAfterDash = true; continue; }
-                if (!cfgAfterDash && ca.startsWith('-') && ca.length > 1) {
+                const caWord = prog.words[gitSubIdx + 2 + ci];
+                const caBuilt = Boolean(caWord?.built);
+                let ca = rawCa;
+                if (caBuilt) {
+                  const exp = expandShellAssignedVars(rawCa, assignedMap, homeDir, cwd);
                   if (
-                    MUTATING_CONFIG_LONG_SPECS.some(([full, min]) => matchesBoolLongOpt(ca, full, min))
-                    || ca === '-e'
-                    || (!ca.startsWith('--') && ca.includes('e'))
+                    exp.truncated
+                    || exp.hasOpaqueAssignedVar
+                    || exp.hasUnresolvedVar
+                    || exp.hasUnsupportedExpansion
+                    || Boolean(caWord?.truncated)
+                    || (caWord?.substitutions.length ?? 0) > 0
+                    || exp.values.length !== 1
+                    || exp.values.some((v) => /[\s$`]/.test(v))
                   ) {
                     hasMutatingFlag = true;
-                  } else if (
-                    READONLY_CONFIG_LONG_SPECS.some(([full, min]) => matchesBoolLongOpt(ca, full, min))
-                    || ca === '-l'
-                    || (!ca.startsWith('--') && ca.includes('l'))
-                  ) {
-                    hasReadOnlyFlag = true;
-                  } else if (ca === '-f') {
-                    if (ci + 1 < configArgs.length) ci += 1;
-                  } else {
-                    const matchedVal = VALUE_CONFIG_LONG_SPECS.map(([full, min]) => matchLongOpt(ca, full, min)).find((m) => m !== null);
-                    if (matchedVal && !matchedVal.hasEq && ci + 1 < configArgs.length) {
-                      ci += 1;
-                    }
+                    continue;
                   }
+                  ca = exp.values[0]!;
+                }
+                if (!cfgAfterDash && ca === '--') {
+                  if (prevCfgFlagCouldTakeValue) {
+                    prevCfgFlagCouldTakeValue = false;
+                    continue;
+                  }
+                  cfgAfterDash = true;
                   continue;
                 }
-                if (!cfgAfterDash && caBuilt && (rawCa.includes('$(') || rawCa.includes('`'))) {
-                  hasMutatingFlag = true;
+                prevCfgFlagCouldTakeValue = false;
+                if (!cfgAfterDash && ca.startsWith('-') && ca.length > 1) {
+                  if (ca.startsWith('--')) {
+                    if (MUTATING_CONFIG_LONG_SPECS.some(([full, min]) => matchesBoolLongOpt(ca, full, min))) {
+                      hasMutatingFlag = true;
+                      continue;
+                    }
+                    if (READONLY_CONFIG_LONG_SPECS.some(([full, min]) => matchesBoolLongOpt(ca, full, min))) {
+                      hasReadOnlyFlag = true;
+                      const matchedRoVal = VALUE_CONFIG_LONG_SPECS.map(([full, min]) => matchLongOpt(ca, full, min)).find((m) => m !== null);
+                      if (matchedRoVal && !matchedRoVal.hasEq && ci + 1 < configArgs.length) {
+                        ci += 1;
+                      }
+                      continue;
+                    }
+                    const fileOpt = matchLongOpt(ca, '--file', 4);
+                    if (fileOpt) {
+                      if (fileOpt.hasEq) {
+                        if (fileOpt.eqValue) configFileTargets.push({ value: fileOpt.eqValue, built: caBuilt });
+                      } else if (ci + 1 < configArgs.length) {
+                        const nextIdx = ++ci;
+                        configFileTargets.push({ value: configArgs[nextIdx]!, built: Boolean(prog.words[gitSubIdx + 2 + nextIdx]?.built) });
+                      }
+                      continue;
+                    }
+                    const matchedVal = VALUE_CONFIG_LONG_SPECS.map(([full, min]) => matchLongOpt(ca, full, min)).find((m) => m !== null);
+                    if (matchedVal) {
+                      if (!matchedVal.hasEq && ci + 1 < configArgs.length) {
+                        ci += 1;
+                      }
+                      continue;
+                    }
+                    if (!ca.includes('=') && !BOOL_CONFIG_LONG_FLAGS.has(ca)) {
+                      prevCfgFlagCouldTakeValue = true;
+                    }
+                    continue;
+                  }
+                  // Short option cluster: parse char-by-char and stop immediately on `-f` or `-b`
+                  // so filename characters (e.g. `-f.zlogin`, `-f.bash_login`, `-fl.pth`) are NEVER
+                  // misread as read-only `-l` or mutating `-e`.
+                  for (let j = 1; j < ca.length; j += 1) {
+                    const ch = ca[j]!;
+                    if (ch === 'f') {
+                      const attached = ca.slice(j + 1);
+                      if (attached.length > 0) {
+                        configFileTargets.push({ value: attached, built: caBuilt });
+                      } else if (ci + 1 < configArgs.length) {
+                        const nextIdx = ++ci;
+                        configFileTargets.push({ value: configArgs[nextIdx]!, built: Boolean(prog.words[gitSubIdx + 2 + nextIdx]?.built) });
+                      }
+                      break;
+                    }
+                    if (ch === 'b') {
+                      if (j === ca.length - 1 && ci + 1 < configArgs.length) {
+                        prevCfgFlagCouldTakeValue = true;
+                      }
+                      break;
+                    }
+                    if (ch === 'e') {
+                      hasMutatingFlag = true;
+                      continue;
+                    }
+                    if (ch === 'l') {
+                      hasReadOnlyFlag = true;
+                      continue;
+                    }
+                    if (ch === 'z' || ch === 'h') {
+                      continue;
+                    }
+                    prevCfgFlagCouldTakeValue = true;
+                    break;
+                  }
+                  continue;
                 }
                 cfgPositionals.push(ca);
               }
@@ -2916,7 +3483,10 @@ function detectRunByItselfMutation(
                 && !isMutatingSub
                 && (hasReadOnlyFlag || isReadOnlySub || cfgPositionals.length <= 1);
               if (!isReadOnlyConfig) {
-                return 'git config (.git/config or ~/.gitconfig)';
+                for (const ft of configFileTargets) pushTarget(ft.value, ft.built);
+                return configFileTargets.length > 0
+                  ? `git config (${configFileTargets[0]!.value})`
+                  : 'git config (.git/config or ~/.gitconfig)';
               }
             }
           } else if (p === 'curl') {
@@ -3217,7 +3787,23 @@ function detectRunByItselfMutation(
               pushTarget(cwd, false);
             }
           } else if (p === 'tar' || p === 'gtar' || p === 'bsdtar') {
-            const TAR_SHORT_VALUE_CHARS = new Set(['f', 'T', 'X', 'b', 'V', 'L', 'F']);
+            const TAR_SHORT_VALUE_CHARS = new Set(['f', 'T', 'X', 'b', 'V', 'L', 'F', 'K', 'N', 'H', 'g', 'I']);
+            const TAR_BOOL_LONG_FLAGS = new Set([
+              '--gzip', '--gunzip', '--ungzip', '--bzip2', '--xz', '--lzip', '--lzma', '--lzop', '--zstd',
+              '--auto-compress', '--no-auto-compress', '--compress', '--uncompress', '--verbose',
+              '--preserve-permissions', '--same-permissions', '--same-owner', '--no-same-owner',
+              '--no-same-permissions', '--numeric-owner', '--keep-old-files', '--skip-old-files',
+              '--overwrite', '--unlink-first', '--recursive-unlink', '--remove-files', '--dereference',
+              '--hard-dereference', '--one-file-system', '--sparse', '--to-stdout', '--force-local',
+              '--help', '--version',
+            ]);
+            const TAR_VAL_LONG_FLAGS = new Set([
+              '--exclude', '--exclude-from', '--files-from', '--strip-components', '--strip',
+              '--transform', '--xform', '--format', '--blocking-factor', '--record-size',
+              '--tape-length', '--label', '--newer', '--after-date', '--newer-mtime', '--mtime',
+              '--owner', '--group', '--mode', '--sort', '--quoting-style', '--add-file',
+              '--starting-file', '--listed-incremental', '--level', '--suffix', '--warning',
+            ]);
             let isList = false;
             let isCreate = false;
             let isExtract = false;
@@ -3253,13 +3839,19 @@ function detectRunByItselfMutation(
               startIdx = cursor;
             }
             let afterDoubleDash = false;
+            let prevTarFlagCouldTakeValue = false;
             for (let i = startIdx; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
               const built = Boolean(prog.words[i + 1]?.built);
               if (!afterDoubleDash && a === '--') {
+                if (prevTarFlagCouldTakeValue) {
+                  prevTarFlagCouldTakeValue = false;
+                  continue;
+                }
                 afterDoubleDash = true;
                 continue;
               }
+              prevTarFlagCouldTakeValue = false;
               if (afterDoubleDash || !a.startsWith('-') || a === '-') continue;
               const tarDirOpt = matchLongOpt(a, '--directory', 5);
               const tarFileOpt = matchLongOpt(a, '--file', 4);
@@ -3281,6 +3873,14 @@ function detectRunByItselfMutation(
               } else if (tarFileOpt !== null && tarFileOpt.hasEq) {
                 const archive = tarFileOpt.eqValue ?? '';
                 if (archive && archive !== '-') archiveFiles.push({ value: archive, built });
+              } else if (a.startsWith('--')) {
+                if (!a.includes('=')) {
+                  if (TAR_VAL_LONG_FLAGS.has(a)) {
+                    if (prog.args[i + 1] !== undefined) i += 1;
+                  } else if (!TAR_BOOL_LONG_FLAGS.has(a)) {
+                    prevTarFlagCouldTakeValue = true;
+                  }
+                }
               } else if (!a.startsWith('--') && a.length > 1) {
                 for (let j = 1; j < a.length; j += 1) {
                   const ch = a[j]!;
@@ -4622,6 +5222,148 @@ export class PolicyGate {
         }
       }
     }
+    // Defense-in-depth (D1-44): when a wrapper aborted early on an unrecognized or abbreviated option
+    // (e.g. `nice --10 sh -c 'cd / && rm -rf .'`, `env --ig sh -c ...`, `gdb --ex '!rm -rf /'`),
+    // recover and walk trailing command operands / debugger shell hooks so built-in hard safety rails
+    // still enforce hard `deny` even in default `yolo` mode.
+    if (astUnread) {
+      const WRAPPER_RECOVERY_PROGS = new Set([
+        'nice', 'env', 'sudo', 'doas', 'timeout', 'ionice', 'chrt', 'taskset', 'stdbuf',
+        'nohup', 'setsid', 'strace', 'ltrace', 'bwrap', 'proot', 'firejail', 'unshare',
+        'nsenter', 'chroot', 'systemd-run', 'su', 'runuser', 'watch', 'flock', 'script',
+        'time', 'command', 'builtin', 'exec', 'busybox', 'chronic', 'unbuffer', 'caffeinate',
+      ]);
+      const GDB_RECOVERY_PROGS = new Set(['gdb', 'gdb-multiarch', 'rust-gdb', 'cgdb']);
+      const recoveredWalks: string[] = [];
+      let recoveryBudget = 16;
+      const checkRecoveredCommand = (rawSubCmd: string, baseCwd: string): string | undefined => {
+        const trimmedSub = rawSubCmd.trim();
+        if (!trimmedSub || recoveryBudget <= 0 || recoveredWalks.includes(`${baseCwd}\0${trimmedSub}`)) {
+          return undefined;
+        }
+        recoveredWalks.push(`${baseCwd}\0${trimmedSub}`);
+        recoveryBudget -= 1;
+        const subWalked = walkShellCommand(trimmedSub, { cwd: baseCwd, readScripts });
+        if (
+          hasCatastrophicRmInPrograms(subWalked.programs, baseCwd, subWalked.assignments, trimmedSub)
+          || hasCatastrophicRm(trimmedSub, baseCwd)
+        ) {
+          return 'Blocked by never-run hard safety rail: catastrophic recursive deletion of root or home directory.';
+        }
+        const subSysOp = hasCatastrophicSystemOpInPrograms(subWalked.programs, baseCwd, subWalked.assignments);
+        if (subSysOp) {
+          return `Blocked by never-run hard safety rail: ${subSysOp}.`;
+        }
+        const subChmodOp = hasCatastrophicChmod(trimmedSub, baseCwd);
+        if (subChmodOp) {
+          return `Blocked by never-run hard safety rail: ${subChmodOp}.`;
+        }
+        for (const { test, label } of BUILTIN_NEVER_RUN_PATTERNS) {
+          if (test(trimmedSub)) {
+            return `Blocked by never-run hard safety rail: ${label}.`;
+          }
+        }
+        return undefined;
+      };
+      for (const { cwd, programs } of walkedByCwd) {
+        for (const prog of programs) {
+          const pName = prog.program.toLowerCase();
+          const progCwd = prog.cwd || cwd;
+          if (GDB_RECOVERY_PROGS.has(pName)) {
+            for (let i = 0; i < prog.args.length && recoveryBudget > 0; i += 1) {
+              const a = prog.args[i]!;
+              let expr: string | undefined;
+              if (
+                a === '-ex' || a === '--ex' || a === '-iex' || a === '--iex'
+                || a === '--eval-command' || a === '--init-eval-command'
+              ) {
+                expr = prog.args[i + 1];
+                if (expr !== undefined) i += 1;
+              } else if (
+                a.startsWith('--ex=') || a.startsWith('--iex=')
+                || a.startsWith('--eval-command=') || a.startsWith('--init-eval-command=')
+              ) {
+                expr = a.slice(a.indexOf('=') + 1);
+              }
+              if (expr) {
+                const trimmedExpr = expr.trim();
+                const shellBody = trimmedExpr.startsWith('!')
+                  ? trimmedExpr.slice(1)
+                  : /^(?:shell|sh)\s+/i.test(trimmedExpr)
+                    ? trimmedExpr.replace(/^(?:shell|sh)\s+/i, '')
+                    : undefined;
+                if (shellBody) {
+                  const hit = checkRecoveredCommand(shellBody, progCwd);
+                  if (hit) return hit;
+                }
+              }
+            }
+            continue;
+          }
+          if (pName === 'lldb') {
+            for (let i = 0; i < prog.args.length && recoveryBudget > 0; i += 1) {
+              const a = prog.args[i]!;
+              let expr: string | undefined;
+              if (a === '-o' || a === '--one-line' || a === '-O' || a === '--one-line-before-file') {
+                expr = prog.args[i + 1];
+                if (expr !== undefined) i += 1;
+              } else if (a.startsWith('--one-line=') || a.startsWith('--one-line-before-file=')) {
+                expr = a.slice(a.indexOf('=') + 1);
+              }
+              if (expr) {
+                const trimmedExpr = expr.trim();
+                let shellBody: string | undefined;
+                if (trimmedExpr.startsWith('!')) {
+                  shellBody = trimmedExpr.slice(1);
+                } else if (/^platform\s+shell\s+/i.test(trimmedExpr)) {
+                  let rest = trimmedExpr.replace(/^platform\s+shell\s+/i, '');
+                  while (/^-(?:[A-Za-z]\S*|--[A-Za-z-]+(?:=\S+)?)\s+/.test(rest)) {
+                    if (/^--\s+/.test(rest)) {
+                      rest = rest.replace(/^--\s+/, '');
+                      break;
+                    }
+                    rest = rest.replace(/^-(?:[A-Za-z]\S*|--[A-Za-z-]+(?:=\S+)?)\s+/, '');
+                  }
+                  shellBody = rest;
+                }
+                if (shellBody) {
+                  const hit = checkRecoveredCommand(shellBody, progCwd);
+                  if (hit) return hit;
+                }
+              }
+            }
+            continue;
+          }
+          if (!WRAPPER_RECOVERY_PROGS.has(pName)) continue;
+          let idx0 = 0;
+          let prevUnknownOpt = false;
+          while (idx0 < prog.args.length) {
+            const a = prog.args[idx0]!;
+            if (a === '--') {
+              idx0 += 1;
+              prevUnknownOpt = false;
+              break;
+            }
+            if ((pName === 'env' || pName === 'sudo') && /^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+              idx0 += 1;
+              prevUnknownOpt = false;
+              continue;
+            }
+            if (!a.startsWith('-') || a === '-') break;
+            prevUnknownOpt = !(pName === 'nice' && /^--?\d+$/.test(a)) && !a.includes('=');
+            idx0 += 1;
+          }
+          if (idx0 < prog.args.length) {
+            const hit0 = checkRecoveredCommand(shellQuoteArgv(prog.args.slice(idx0)), progCwd);
+            if (hit0) return hit0;
+            if (prevUnknownOpt && idx0 + 1 < prog.args.length) {
+              const hit1 = checkRecoveredCommand(shellQuoteArgv(prog.args.slice(idx0 + 1)), progCwd);
+              if (hit1) return hit1;
+            }
+          }
+        }
+      }
+    }
     for (const { test, label } of BUILTIN_NEVER_RUN_PATTERNS) {
       if (cmdCandidates.some((c) => test(c))) {
         return `Blocked by never-run hard safety rail: ${label}.`;
@@ -5191,7 +5933,7 @@ export class PolicyGate {
       for (const rawCmd of allRawCommands) {
         for (const cwd of candidateCwds) {
           const walked = walkShellCommand(rawCmd, { cwd, readScripts: true });
-          const unrecoverable = detectUnrecoverableDeletion(walked.programs);
+          const unrecoverable = detectUnrecoverableDeletion(walked.programs, walked.assignments);
           if (unrecoverable) {
             return {
               action: 'ask',

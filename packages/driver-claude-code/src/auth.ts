@@ -50,7 +50,20 @@ function sanitizeDriverErrorText(raw: unknown): string {
   return redacted.length <= MAX_AUTH_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_AUTH_ERROR_CHARS - 3)}...`;
 }
 const ALLOWED_CLAUDE_AUTH_HOST_RE = /(?:^|\.)(?:claude\.ai|claude\.com|anthropic\.com)$/i;
-const URL_EXTRACT_RE = /https:\/\/[^\s"'<>]+/gi;
+const URL_EXTRACT_RE = /https:\/\/[^\s"'<>\x00-\x1f\x7f]+/gi;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const OSC8_HYPERLINK_RE = /\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
+
+function stripTerminalEscapesForUrlScan(text: string): string {
+  return text
+    .replace(OSC8_HYPERLINK_RE, (_m, url: string) => (url ? ` ${url} ` : ' '))
+    .replace(ANSI_OSC_RE, ' ')
+    .replace(ANSI_CSI_RE, ' ')
+    .replace(ANSI_ESC_RE, ' ');
+}
 
 export type ClaudeCommandRunner = (
   argv: readonly string[],
@@ -96,10 +109,11 @@ export function resolveClaudeProfileDir(
   return dir;
 }
 
-/** Validate a Claude OAuth sign-in URL (`https:` only, no userinfo, allowed Anthropic/Claude host, <=16 KiB). */
+/** Validate a Claude OAuth sign-in URL (`https:` only, no userinfo/control chars, allowed Anthropic/Claude host, <=16 KiB). */
 export function claudeSignInUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_SIGNIN_URL_CHARS) return null;
+  if (CONTROL_CHAR_RE.test(trimmed)) return null;
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -477,12 +491,13 @@ export class ClaudeAuthFlowManager {
       }
       streamAbort.signal.addEventListener('abort', onStreamAbort, { once: true });
       const scanText = (text: string, allowTrailingMatch: boolean): void => {
-        for (const m of text.matchAll(URL_EXTRACT_RE)) {
+        const cleaned = stripTerminalEscapesForUrlScan(text);
+        for (const m of cleaned.matchAll(URL_EXTRACT_RE)) {
           if (!m[0]) continue;
           const endIdx = (m.index ?? 0) + m[0].length;
           // If this line has no terminating newline yet and the URL touches the very end of the
           // current chunk, wait for the next chunk/delimiter/EOF so we never capture a truncated URL.
-          if (!allowTrailingMatch && endIdx >= text.length) continue;
+          if (!allowTrailingMatch && endIdx >= cleaned.length) continue;
           captureUrl(m[0], 'stream');
         }
       };

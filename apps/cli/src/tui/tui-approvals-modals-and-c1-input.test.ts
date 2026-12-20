@@ -10,6 +10,14 @@ import { runCli } from '../cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from '../commands.ts';
 import { TerminalInputDecoder } from './compositor.ts';
 import { handleWorkspaceModalKey } from './modal-key-handlers.ts';
+import {
+  buildChangesModal,
+  buildContextInspectorModal,
+  buildSurfaceModalLayer,
+  measureChangesDiffMaxScroll,
+  measureContextInspectorScroll,
+  measureSurfaceModalScroll,
+} from './modals.ts';
 import { OscPaletteFilter } from './palette-probe.ts';
 import { renderApprovalCard } from './renderer.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './session-loop.ts';
@@ -682,5 +690,107 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
     const passthrough2 = filter.feed('\x1b]11;rgb:0000/0000/0000\x07ok');
     expect(passthrough2).toBe('ok');
     expect(oscReplies.length).toBe(1);
+  });
+
+  test('M6: surface modal scroll geometry matches buildSurfaceModalLayer on narrow (40x14) and short (120x10) terminals so End reaches the exact final line', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-m6-scroll-'));
+    try {
+      const bodyLines = Array.from({ length: 20 }, (_, i) => `item-line-${String(i + 1).padStart(2, '0')}`);
+
+      const renderLayerText = (layer: ReturnType<typeof buildSurfaceModalLayer>): string =>
+        layer.lines.map((row) => row.map((c) => c.char || ' ').join('').trimEnd()).join('\n');
+
+      const session: SessionRecord = {
+        id: 'sess-m6',
+        projectId: 'proj-m6',
+        title: 'M6 Scroll Proof',
+        driverId: 'native',
+        status: 'idle',
+        activeTurnId: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      };
+
+      for (const size of [
+        { cols: 40, rows: 14 },
+        { cols: 120, rows: 10 },
+        { cols: 40, rows: 10 },
+      ]) {
+        const measured = measureSurfaceModalScroll(bodyLines, size.cols, size.rows);
+        expect(measured.totalWrappedRows).toBe(20);
+        expect(measured.maxScroll).toBe(20 - measured.maxRows);
+
+        // Drive real End key handling via handleTerminalEvent
+        const tui = {
+          ...makeTestTuiState(createInitialClientState(), session, async () => ({}), dir),
+          getSize: () => ({ cols: size.cols, rows: size.rows }),
+        };
+        tui.modal = {
+          kind: 'surface',
+          title: 'Scroll Proof',
+          items: [],
+          query: '',
+          selectedIndex: 0,
+          bodyLines,
+        };
+        const { actions } = makeStubActions();
+
+        handleTerminalEvent(tui, actions, { kind: 'key', name: 'end' });
+        expect(tui.modal.selectedIndex).toBe(measured.maxScroll);
+
+        const atEndLayer = buildSurfaceModalLayer({
+          title: 'Scroll Proof',
+          cols: size.cols,
+          rows: size.rows,
+          bodyLines,
+          scrollOffset: tui.modal.selectedIndex,
+        });
+        const atEndText = renderLayerText(atEndLayer);
+        // Exact final line MUST be visible and zero hidden lines below may remain!
+        expect(atEndText).toContain('item-line-20');
+        expect(atEndText).not.toContain('more line');
+        expect(atEndText).toContain(`-${measured.totalWrappedRows}/${measured.totalWrappedRows}`);
+      }
+
+      // Sibling M6 audit: Context Inspector on narrow (40x14) wraps footer hints to 2 rows;
+      // pressing Home via handleWorkspaceModalKey must scroll all the way back to message #1.
+      const ctxMessages = Array.from({ length: 12 }, (_, i) => ({
+        role: 'user' as const,
+        label: `ctx-msg-${i + 1}`,
+        tokens: 100,
+      }));
+      const ctxMeasured = measureContextInspectorScroll(ctxMessages.length, 40, 14, false);
+      const ctxLayer = buildContextInspectorModal({
+        messages: ctxMessages,
+        contextWindow: 100_000,
+        systemTokens: 100,
+        toolSchemaTokens: 100,
+        scrollBack: ctxMeasured.maxScrollBack,
+        cols: 40,
+        rows: 14,
+      });
+      const ctxText = renderLayerText(ctxLayer);
+      expect(ctxText).toContain('#1 [user]');
+      expect(ctxText).toContain('10 more ↓');
+      expect(ctxText).not.toContain('more ↑');
+      expect(ctxText).not.toContain('↑ ·');
+
+      // Sibling M6 audit: Changes modal diff scroll on narrow (40x18) compact pane must reach the last hunk line
+      const hunks = Array.from({ length: 15 }, (_, i) => `+hunk-line-${String(i + 1).padStart(2, '0')}`);
+      const files = [{ path: 'src/demo.ts', added: 15, removed: 0, hunks }];
+      const maxDiff = measureChangesDiffMaxScroll({ files, selectedIndex: 0, cols: 40, rows: 18 });
+      expect(maxDiff).toBeGreaterThan(15 - 8);
+      const chgLayer = buildChangesModal({
+        scope: 'working',
+        files,
+        selectedIndex: 0,
+        diffScrollOffset: maxDiff,
+        cols: 40,
+        rows: 18,
+      });
+      expect(renderLayerText(chgLayer)).toContain('+hunk-line-15');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -27,6 +27,7 @@ import {
   deleteHeaderCaseInsensitive,
   fetchProviderOnce,
   finiteNumber,
+  nonNegativeFiniteNumber,
   hasHeaderCaseInsensitive,
   MAX_ACCUMULATED_RESPONSE_CHARS,
   MAX_NON_SSE_RESPONSE_BYTES,
@@ -717,11 +718,42 @@ export async function callAnthropic(
           };
       const activeBlocks = new Map<number, ActiveAnthropicBlock>();
       const maxActiveBlocks = MAX_STREAM_TOOL_CALLS + MAX_STREAM_THINKING_BLOCKS;
+      let nextSyntheticThinkingIndex = -1;
       const setActiveBlock = (index: number, block: ActiveAnthropicBlock): void => {
+        const prior = activeBlocks.get(index);
+        if (prior && prior !== block) {
+          activeBlocks.delete(index);
+          finalizeBlock(prior);
+        }
         if (!activeBlocks.has(index) && activeBlocks.size >= maxActiveBlocks) {
           throw new Error(`${anthropicLabel} stream exceeded ${maxActiveBlocks} active content block cap`);
         }
         activeBlocks.set(index, block);
+      };
+      const resolveThinkingBlockForDelta = (
+        explicitIndex: number | undefined,
+      ): ActiveAnthropicBlock & { readonly kind: 'thinking' } => {
+        if (explicitIndex !== undefined) {
+          const existing = activeBlocks.get(explicitIndex);
+          if (existing?.kind === 'thinking') return existing;
+          // Never overwrite an active `tool_use` block from a mismatched thinking/signature delta.
+          if (!existing) {
+            const created: ActiveAnthropicBlock = { kind: 'thinking', thinking: '', signature: '' };
+            setActiveBlock(explicitIndex, created);
+            return created;
+          }
+        }
+        // For omitted or colliding index, reuse the most recent active thinking block if any.
+        let latestThinking: (ActiveAnthropicBlock & { readonly kind: 'thinking' }) | undefined;
+        for (const blk of activeBlocks.values()) {
+          if (blk.kind === 'thinking') latestThinking = blk;
+        }
+        if (latestThinking) return latestThinking;
+        const synthIdx = nextSyntheticThinkingIndex;
+        nextSyntheticThinkingIndex -= 1;
+        const created: ActiveAnthropicBlock = { kind: 'thinking', thinking: '', signature: '' };
+        setActiveBlock(synthIdx, created);
+        return created;
       };
       const pushThinkingBlock = (block: ThinkingBlockRecord): void => {
         if (thinkingBlocks.length >= MAX_STREAM_THINKING_BLOCKS) {
@@ -778,12 +810,12 @@ export async function callAnthropic(
       const applyAnthropicUsage = (rawUsage: unknown, isDelta: boolean): void => {
         const u = asRecord(rawUsage);
         if (!u) return;
-        const inTok = finiteNumber(u['input_tokens']);
-        const outTok = finiteNumber(u['output_tokens']);
-        const cacheRead = finiteNumber(u['cache_read_input_tokens']);
-        const cacheWrite = finiteNumber(u['cache_creation_input_tokens']);
+        const inTok = nonNegativeFiniteNumber(u['input_tokens']);
+        const outTok = nonNegativeFiniteNumber(u['output_tokens']);
+        const cacheRead = nonNegativeFiniteNumber(u['cache_read_input_tokens']);
+        const cacheWrite = nonNegativeFiniteNumber(u['cache_creation_input_tokens']);
         const cacheCreation = asRecord(u['cache_creation']);
-        const cacheWriteLong = finiteNumber(cacheCreation?.['ephemeral_1h_input_tokens']);
+        const cacheWriteLong = nonNegativeFiniteNumber(cacheCreation?.['ephemeral_1h_input_tokens']);
         if (inTok !== undefined && (!isDelta || inTok > 0)) inputTokens = inTok;
         if (outTok !== undefined && (!isDelta || outTok > 0)) outputTokens = outTok;
         if (cacheRead !== undefined && (!isDelta || cacheRead > 0)) cacheReadTokens = cacheRead;
@@ -823,7 +855,8 @@ export async function callAnthropic(
             body: safeBody,
           });
         }
-        const idx = finiteNumber(ev.index) ?? 0;
+        const explicitIdx = finiteNumber(ev.index);
+        const idx = explicitIdx ?? 0;
         const msgRec = asRecord(ev.message);
         const blockRec = asRecord(ev.content_block);
         const deltaRec = asRecord(ev.delta);
@@ -900,11 +933,7 @@ export async function callAnthropic(
             const thinkingChunk = nonEmptyString(deltaRec['thinking']);
             if (thinkingChunk) {
               chargeAccumulatedChars(thinkingChunk.length);
-              let blk = activeBlocks.get(idx);
-              if (!blk || blk.kind !== 'thinking') {
-                blk = { kind: 'thinking', thinking: '', signature: '' };
-                setActiveBlock(idx, blk);
-              }
+              const blk = resolveThinkingBlockForDelta(explicitIdx);
               blk.thinking += thinkingChunk;
               emitThinkingDelta(thinkingChunk);
             }
@@ -912,11 +941,7 @@ export async function callAnthropic(
             const sigChunk = nonEmptyString(deltaRec['signature']);
             if (sigChunk) {
               chargeAccumulatedChars(sigChunk.length);
-              let blk = activeBlocks.get(idx);
-              if (!blk || blk.kind !== 'thinking') {
-                blk = { kind: 'thinking', thinking: '', signature: '' };
-                setActiveBlock(idx, blk);
-              }
+              const blk = resolveThinkingBlockForDelta(explicitIdx);
               blk.signature += sigChunk;
             }
           } else if (deltaType === 'text_delta') {
@@ -1058,13 +1083,15 @@ export async function callAnthropic(
       }
 
       const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
-      const costUsd = providerCostOrFallback(model, {
-        inputTokens,
-        outputTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-        cacheWriteLongTokens,
-      });
+      const costUsd = endpoint.localOnly
+        ? undefined
+        : providerCostOrFallback(model, {
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+            cacheWriteLongTokens,
+          });
       return {
         text,
         ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {}),

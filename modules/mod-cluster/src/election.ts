@@ -906,6 +906,7 @@ export class ElectionNode {
     if (msg.state === 'holding') {
       this.holdingsLedger.noteHolder(msg.surfaceId, msg.nodeId, nowMono);
     } else if (msg.state === 'standby' || msg.state === 'contesting') {
+      this.holdingsLedger.noteReleased(msg.surfaceId, msg.nodeId);
       this.holdingsLedger.noteCandidate(msg.surfaceId, msg.nodeId, nowMono);
     } else if (msg.state === 'fenced') {
       this.holdingsLedger.noteReleased(msg.surfaceId, msg.nodeId);
@@ -986,6 +987,7 @@ export class ElectionNode {
       tracker.leaseExpiresAtMono = nowMono + this.timing.peerTimeoutMs;
       this.holdingsLedger.noteHolder(tracker.surfaceId, this.opts.nodeId, nowMono);
     } else if (tracker.state === 'standby' || tracker.state === 'contesting') {
+      this.holdingsLedger.noteReleased(tracker.surfaceId, this.opts.nodeId);
       this.holdingsLedger.noteCandidate(tracker.surfaceId, this.opts.nodeId, nowMono);
     }
     const announceFencingToken =

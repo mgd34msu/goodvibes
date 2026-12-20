@@ -56,6 +56,7 @@ export {
   hasHarnessWritePayload,
   hasRawInputCommandPayload,
   normalizeHarnessRawInputForPolicy,
+  parsePatchTargetPaths,
   resolveEffectiveHarnessRiskClass,
   type CreateHarnessApprovalRouterOptions,
   type HarnessApprovalDecision,
@@ -522,23 +523,27 @@ export class NdjsonLineBuffer {
   push(chunk: string): string[] {
     this.buf += chunk;
     const lines: string[] = [];
+    let start = 0;
     while (true) {
-      const idx = this.buf.indexOf('\n');
+      const idx = this.buf.indexOf('\n', start);
       if (idx === -1) {
-        if (this.buf.length > this.maxLineBytes) {
+        if (this.buf.length - start > this.maxLineBytes) {
           this.buf = '';
           throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
         }
         break;
       }
-      if (idx > this.maxLineBytes) {
+      if (idx - start > this.maxLineBytes) {
         this.buf = '';
         throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
       }
-      const line = this.buf.slice(0, idx).replace(/\r$/, '');
-      this.buf = this.buf.slice(idx + 1);
-      if (line.length > 0) lines.push(line);
+      const end = idx > start && this.buf.charCodeAt(idx - 1) === 13 ? idx - 1 : idx;
+      if (end > start) {
+        lines.push(this.buf.slice(start, end));
+      }
+      start = idx + 1;
     }
+    this.buf = start === 0 ? this.buf : this.buf.slice(start);
     return lines;
   }
 

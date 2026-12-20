@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface, emitKeypressEvents } from 'node:readline';
@@ -855,6 +855,47 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         errOut,
       );
     }
+    const invalidModulesConfig = (parsed.configOverrides ?? []).find(
+      (ov) => ov.key.toLowerCase() === 'modules.enabled' || ov.key.toLowerCase().startsWith('modules.'),
+    );
+    if (invalidModulesConfig) {
+      return emitUsageError(
+        `Refused -c "${invalidModulesConfig.key}" while --ssh is active: opt-in modules run locally and cannot be enabled under remote-only SSH isolation.`,
+        parsed.output,
+        out,
+        errOut,
+      );
+    }
+  }
+
+  // Stateful multi-step OAuth & pairing commands require a running persistent daemon so in-memory
+  // device/PKCE flows and HTTP callback/pairing endpoints stay alive after this CLI command exits.
+  const requiresLiveDaemonReason = (() => {
+    if (parsed.command === 'auth' && (parsed.subArgs[0] === 'login' || parsed.subArgs[0] === 'poll')) {
+      return `\`goodvibes auth ${parsed.subArgs[0]}\` requires a running persistent daemon so OAuth device flow state stays alive between login and poll.`;
+    }
+    if (parsed.command === 'mcp' && parsed.subArgs[0] === 'oauth') {
+      return '`goodvibes mcp oauth` requires a running persistent daemon to keep its OAuth PKCE state and callback listener alive.';
+    }
+    if (
+      parsed.command === 'pair'
+      || (parsed.command === 'remote' && (parsed.subArgs[0] === undefined || parsed.subArgs[0] === 'pair'))
+    ) {
+      return `\`goodvibes ${parsed.command}\` requires a running persistent daemon so the pairing code and endpoint remain reachable.`;
+    }
+    return null;
+  })();
+  if (requiresLiveDaemonReason && !parsed.standalone && !options.standaloneDaemonOptions) {
+    const live = await readLiveDiscovery(dataDir);
+    if (!live) {
+      const msg = `${requiresLiveDaemonReason} Start it with \`goodvibes daemon\` first.`;
+      if (parsed.output === 'json' || parsed.output === 'stream-json') {
+        out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
+      } else {
+        errOut(`Error: ${stripAllAnsi(msg)}\n`);
+      }
+      return 1;
+    }
   }
 
   let embeddedDaemon: RunningDaemon | null = null;
@@ -925,6 +966,9 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         dataDir,
         client: activeClient,
         wsUrl,
+        yes: parsed.yes,
+        isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        stdin: options.stdin,
         out,
         errOut,
       });
@@ -975,7 +1019,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     if (extCode !== null) return extCode;
 
     // Apply explicit `-c/--config` overrides (restored in `finally`), NEVER mutating global security-sensitive
-    // settings on a shared daemon where concurrent sessions or SIGKILL/SIGHUP would inherit/persist them.
+    // or admin-only runtime settings on a shared daemon where concurrent sessions or SIGKILL/SIGHUP would inherit/persist them.
     const SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES = [
       'permissions.',
       'autonomy.',
@@ -986,6 +1030,29 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       'cluster.',
       'relay.',
       'auth.',
+      'decision.',
+      'modules.',
+      'embeddings.',
+      'update.',
+      'mcp.',
+      'tailscale.',
+      'cloudflare.',
+      'peers.',
+      'peer.',
+      'peer_link.',
+      'secrets.',
+      'hooks.',
+      'channels.',
+      'email.',
+      'calendar.',
+      'payments.',
+      'push.',
+      'owner.',
+      'v3.',
+      'local.',
+      'session.',
+      'safety.',
+      'drivers.',
     ];
     for (const ov of parsed.configOverrides ?? []) {
       const lowerKey = ov.key.toLowerCase();
@@ -1048,9 +1115,19 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       if (resumedCode !== null) return resumedCode;
     }
 
+    // In `--ssh` mode, bind the session's project to an empty non-Git directory inside the
+    // ephemeral standalone home so turn auto-checkpointing and `/undo`/`/retry` NEVER create,
+    // prune, or restore Git checkpoints against the operator's local working tree.
+    const projectPathForUpsert = parsed.sshTarget
+      ? (() => {
+          const sshWorkspaceDir = join(ephemeralStandaloneDir ?? dataDir, 'ssh-workspace');
+          mkdirSync(sshWorkspaceDir, { recursive: true, mode: 0o700 });
+          return sshWorkspaceDir;
+        })()
+      : cwd;
     const project = await client.call<{ id: string }>('project.upsert', {
-      name: basename(cwd) || 'workspace',
-      path: cwd,
+      name: parsed.sshTarget ? `ssh:${parsed.sshTarget}` : (basename(cwd) || 'workspace'),
+      path: projectPathForUpsert,
     });
 
     // Resolve or create session (explicit error on --continue when no prior session exists)
@@ -1330,6 +1407,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     let pendingLineScopeConfirm: {
       readonly approvalId: string;
       readonly scope: 'session' | 'workspace';
+      readonly armedAt: number;
       readonly expiresAt: number;
     } | null = null;
     const lineApprovalFirstSeenAt = new Map<string, number>();
@@ -1387,18 +1465,24 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         }
         if (trimmed === 'a' || trimmed === 'w') {
           const targetScope: 'session' | 'workspace' = trimmed === 'a' ? 'session' : 'workspace';
-          const confirmed =
-            pendingLineScopeConfirm !== null
-            && pendingLineScopeConfirm.approvalId === pendingApproval.id
-            && pendingLineScopeConfirm.scope === targetScope
-            && now <= pendingLineScopeConfirm.expiresAt;
-          if (!confirmed) {
+          const curLineConfirm = pendingLineScopeConfirm;
+          const sameArmed =
+            curLineConfirm !== null
+            && curLineConfirm.approvalId === pendingApproval.id
+            && curLineConfirm.scope === targetScope
+            && now <= curLineConfirm.expiresAt;
+          if (!sameArmed) {
             pendingLineScopeConfirm = {
               approvalId: pendingApproval.id,
               scope: targetScope,
+              armedAt: now,
               expiresAt: now + 5_000,
             };
             hooks.out(`Submit "${trimmed}" again within 5s to confirm persistent ${targetScope} approval for "${sanitizeDisplayText(pendingApproval.toolName)}" (submit "n" to deny).\n`);
+            return;
+          }
+          if (now - curLineConfirm.armedAt < 250) {
+            hooks.out(`Pause briefly and submit "${trimmed}" again to confirm persistent ${targetScope} approval.\n`);
             return;
           }
         }
@@ -2116,6 +2200,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             ? 'Compaction History: no snapshots recorded yet.\n'
             : `Compaction History (${snaps.length}):\n${snaps.map((s) => `  - ${sanitizeDisplayText(s.snapshotId)} [${sanitizeDisplayText(s.trigger)}] ${s.messagesBefore}→${s.messagesAfter} msgs`).join('\n')}\n`);
         } else if (kind === 'changes') {
+          if (parsed.sshTarget) {
+            writeInline('Local Git changes/diff are disabled while --ssh is active (run `!git status` or `!git diff` for the remote repository).\n');
+            return;
+          }
           const st = await activeClient.call<{ branch: string; totalAdditions: number; totalDeletions: number; files: Array<{ path: string; additions: number; deletions: number }> }>('git.status', { cwd }).catch(() => null);
           if (!st) {
             writeInline('Git status unavailable.\n');
@@ -2130,6 +2218,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             ? 'Bookmarks: none saved yet.\n'
             : `Bookmarks (${items.length}):\n${items.map((b) => `  - ${sanitizeDisplayText(b.label)} [${sanitizeDisplayText(b.key)}]${b.savedPath ? ` (${sanitizeDisplayText(b.savedPath)})` : ''}`).join('\n')}\n`);
         } else if (kind === 'mcp') {
+          if (parsed.sshTarget) {
+            writeInline('Local MCP servers are disabled while --ssh remote-only isolation is active.\n');
+            return;
+          }
           const mcpRes = await activeClient.call<{ servers?: Array<{ id: string; transport?: string; toolCount?: number }> }>('mcp.servers.list', {}).catch(() => ({ servers: [] }));
           const list = mcpRes.servers ?? [];
           writeInline(list.length === 0
@@ -2186,6 +2278,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           const sessions = activeClient.getState().sessions;
           writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.slice(0, 20).map((s) => `  ${s.id === activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}`).join('\n')}\n`);
         } else if (kind === 'modules') {
+          if (parsed.sshTarget) {
+            writeInline('Opt-in modules are disabled while --ssh remote-only isolation is active.\n');
+            return;
+          }
           const res = await activeClient.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {}).catch(() => ({ modules: [] }));
           writeInline(`Modules:\n${res.modules.map((m) => `  [${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id)} — ${sanitizeDisplayText(m.name)}`).join('\n')}\n`);
         } else if (kind === 'help') {
@@ -2603,6 +2699,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             return null;
           }
           if (picked.id === '__modal:modules') {
+            if (parsed.sshTarget) {
+              writeInline('Refused toggling opt-in modules while --ssh remote-only isolation is active.\n');
+              return null;
+            }
             const modRes = await activeClient.call<{ modules: Array<{ id: string; name: string; enabled: boolean; builtIn: boolean }> }>('modules.list', {});
             const mPicked = await invokePicker({
               title: 'Toggle Opt-In Module',
@@ -2709,7 +2809,12 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const resolvingApprovalIds = new Set<string>();
       const inlineKeyPasteGuard = createPasteBurstGuard();
       let inlineKeypressSeq = 0;
-      let pendingInlineScopeConfirm: { readonly approvalId: string; readonly scope: 'session' | 'workspace'; readonly expiresAt: number } | null = null;
+      let pendingInlineScopeConfirm: {
+        readonly approvalId: string;
+        readonly scope: 'session' | 'workspace';
+        readonly armedAt: number;
+        readonly expiresAt: number;
+      } | null = null;
       // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
       const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
         if (rlClosed || modalActive || !key) return;
@@ -2756,20 +2861,27 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             }
             if (exactCh === 'a' || exactCh === 'w') {
               const targetScope: 'session' | 'workspace' = exactCh === 'a' ? 'session' : 'workspace';
-              const confirmed =
-                pendingInlineScopeConfirm !== null
-                && pendingInlineScopeConfirm.approvalId === candidateApproval.id
-                && pendingInlineScopeConfirm.scope === targetScope
-                && Date.now() <= pendingInlineScopeConfirm.expiresAt;
-              if (!confirmed) {
+              const confirmNow = Date.now();
+              const curConfirm = pendingInlineScopeConfirm;
+              const sameArmed =
+                curConfirm !== null
+                && curConfirm.approvalId === candidateApproval.id
+                && curConfirm.scope === targetScope
+                && confirmNow <= curConfirm.expiresAt;
+              if (!sameArmed) {
                 pendingInlineScopeConfirm = {
                   approvalId: candidateApproval.id,
                   scope: targetScope,
-                  expiresAt: Date.now() + 5_000,
+                  armedAt: confirmNow,
+                  expiresAt: confirmNow + 5_000,
                 };
                 rl.write(null, { ctrl: true, name: 'u' });
                 writeInline(`\nPress "${exactCh}" again within 5s to confirm persistent ${targetScope} approval for "${sanitizeDisplayText(candidateApproval.toolName)}" (n to deny).\n`);
                 safePrompt();
+                return;
+              }
+              if (confirmNow - curConfirm.armedAt < 250) {
+                rl.write(null, { ctrl: true, name: 'u' });
                 return;
               }
             }

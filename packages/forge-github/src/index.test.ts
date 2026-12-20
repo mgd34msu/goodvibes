@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
@@ -520,6 +520,73 @@ describe('forge-github', () => {
       mkdirSync(cyclicMod, { recursive: true });
       writeFileSync(join(cyclicMod, 'commondir'), '../..\n', 'utf8');
       expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('forge git-hardening closes reftable/X_OK discovery bypasses, handles Git 2.55 hook.<event>.enabled, and rejects URL parser differentials in push remotes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-forge-discovery-url-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'a.txt'), 'hi\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+
+      const gitDir = join(dir, '.git');
+      const cfgPath = join(gitDir, 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+
+      // 1. Reftable-only and non-searchable objects/ decoys must not hide parent .git/config
+      writeFileSync(cfgPath, `${baseCfg}\n[http "https://github.com"]\n\tsslVerify = false\n`, 'utf8');
+      const reftableDecoy = join(dir, 'sub-reftable');
+      mkdirSync(join(reftableDecoy, 'objects'), { recursive: true });
+      mkdirSync(join(reftableDecoy, 'reftable'), { recursive: true });
+      writeFileSync(join(reftableDecoy, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+      expect(buildHardenedGitArgs(reftableDecoy, ['push'])).toContain('http.https://github.com.sslVerify=true');
+
+      const noExecDecoy = join(dir, 'sub-noexec');
+      const noExecObj = join(noExecDecoy, '.git', 'objects');
+      mkdirSync(noExecObj, { recursive: true });
+      mkdirSync(join(noExecDecoy, '.git', 'refs'), { recursive: true });
+      writeFileSync(join(noExecDecoy, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+      chmodSync(noExecObj, 0o644);
+      try {
+        expect(buildHardenedGitArgs(noExecDecoy, ['push'])).toContain('http.https://github.com.sslVerify=true');
+      } finally {
+        chmodSync(noExecObj, 0o755);
+      }
+
+      // 2. Git 2.55 hook.<event>.enabled handled cleanly without fatal event= reset
+      writeFileSync(cfgPath, `${baseCfg}\n[hook "pre-push"]\n\tenabled = false\n`, 'utf8');
+      const hookArgs = buildHardenedGitArgs(dir, ['push']);
+      expect(hookArgs).toContain('hook.pre-push.enabled=false');
+      expect(hookArgs).not.toContain('hook.pre-push.event=');
+
+      writeFileSync(cfgPath, `${baseCfg}\n[hook "pre-push"]\n\tcommand = echo pwn\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
+
+      // 3. Push remote URL parser differentials (\, @, ?, #, non-canonical port) are rejected before DNS/git push
+      writeFileSync(cfgPath, baseCfg, 'utf8');
+      const svc = new GitHubForgeService({
+        token: 'test-token',
+        dnsLookupFn: async () => [{ address: '140.82.121.4', family: 4 }],
+      });
+      const badRemotes = [
+        'https://github.com\\@127.0.0.1/org/repo.git',
+        'https://github.com?@127.0.0.1/org/repo.git',
+        'https://github.com#@127.0.0.1/org/repo.git',
+        'https://github.com:0443/org/repo.git',
+        'https://github.com:/org/repo.git',
+        'https://github.com%2e/org/repo.git',
+      ];
+      for (let i = 0; i < badRemotes.length; i += 1) {
+        const remoteName = `bad${i}`;
+        await runContained(['git', 'remote', 'add', remoteName, badRemotes[i]!], { cwd: dir, workspaceRoot: dir });
+        await expect(svc.push(dir, remoteName, 'main')).rejects.toThrow(/Refused unsafe git remote protocol or host/i);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

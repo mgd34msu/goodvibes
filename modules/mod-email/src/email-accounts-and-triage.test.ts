@@ -1930,9 +1930,22 @@ describe('mod-email', () => {
     try {
       const secrets = memorySecrets();
       let resolveTokenFetch: ((r: Response) => void) | null = null;
+      let notifyTokenFetchStarted: (() => void) | null = null;
+      const awaitTokenFetchStarted = (): Promise<void> =>
+        new Promise<void>((resolve) => {
+          if (resolveTokenFetch) {
+            resolve();
+          } else {
+            notifyTokenFetchStarted = resolve;
+          }
+        });
       const svc = new EmailService(db, undefined, undefined, {
         secretStore: secrets,
-        fetchImpl: (async () => new Promise<Response>((resolve) => { resolveTokenFetch = resolve; })) as unknown as typeof fetch,
+        fetchImpl: (async () => new Promise<Response>((resolve) => {
+          resolveTokenFetch = resolve;
+          notifyTokenFetchStarted?.();
+          notifyTokenFetchStarted = null;
+        })) as unknown as typeof fetch,
       });
 
       // Deletion during in-flight refresh
@@ -1944,7 +1957,7 @@ describe('mod-email', () => {
         credentials: { accessToken: 'old-expired', refreshToken: 'rt-1', clientId: 'cid-1', expiresAt: 1000 },
       });
       const pDel = svc.accounts.resolveFreshAccessToken('em-del-r17', 5000);
-      await Promise.resolve();
+      await awaitTokenFetchStarted();
       expect(resolveTokenFetch).not.toBeNull();
       svc.accounts.removeAccount('em-del-r17');
       resolveTokenFetch!(Response.json({ access_token: 'resurrected-tok', expires_in: 3600 }));
@@ -1961,7 +1974,7 @@ describe('mod-email', () => {
         credentials: { accessToken: 'old-expired', refreshToken: 'rt-old', clientId: 'cid-1', expiresAt: 1000 },
       });
       const pRot = svc.accounts.resolveFreshAccessToken('em-rot-r17', 5000);
-      await Promise.resolve();
+      await awaitTokenFetchStarted();
       expect(resolveTokenFetch).not.toBeNull();
       svc.accounts.registerAccount({
         id: 'em-rot-r17',

@@ -9,6 +9,7 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
+  assertSafeWorkspaceDir,
   assertWithinWorkspace,
   buildSanitizedEnv,
   compileSafeRegex,
@@ -747,6 +748,11 @@ function extractDuckDuckGoResultsLinear(
     while (i < tagEnd) {
       while (i < tagEnd && /\s/.test(html[i]!)) i += 1;
       if (i >= tagEnd) break;
+      if (html[i] === '/') {
+        i += 1;
+        continue;
+      }
+      const iterStart = i;
       const nameStart = i;
       while (i < tagEnd && !/[\s=/>]/.test(html[i]!)) i += 1;
       const attrName = lower.slice(nameStart, i);
@@ -778,6 +784,9 @@ function extractDuckDuckGoResultsLinear(
         if (classes.includes('result__a')) isResultClass = true;
       } else if (attrName === 'href' && attrVal.length > 0) {
         href = attrVal;
+      }
+      if (i <= iterStart) {
+        i = iterStart + 1;
       }
     }
 
@@ -2326,6 +2335,8 @@ export function createBuiltinCoreTools(options?: {
           summary: 'containment unavailable',
         };
       }
+      const safeWorkspaceRoot = assertSafeWorkspaceDir(ctx.workspaceRoot, 'workspace root');
+      const safeCwd = assertWithinWorkspace(safeWorkspaceRoot, '.');
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const bgTmpDir = mkdtempSync(join(tmpdir(), 'gv-bg-'));
       let keepHostTmpDir = true;
@@ -2333,7 +2344,7 @@ export function createBuiltinCoreTools(options?: {
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
         wrapped = wrapContainedCommand(['sh', '-c', cmd], {
-          cwd: ctx.workspaceRoot,
+          cwd: safeCwd,
           useBubblewrap: true,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -2349,7 +2360,7 @@ export function createBuiltinCoreTools(options?: {
         const setsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
         const spawnCmd = setsidBin ? [setsidBin, '--', ...wrapped.cmd] : wrapped.cmd;
         proc = Bun.spawn(spawnCmd, {
-          cwd: ctx.workspaceRoot,
+          cwd: safeCwd,
           env: buildSanitizedEnv(env, {
             TMPDIR: effectiveTmpDir,
             TEMP: effectiveTmpDir,
@@ -2383,7 +2394,7 @@ export function createBuiltinCoreTools(options?: {
         id,
         sessionId: ctx.sessionId,
         command: cmd,
-        cwd: ctx.workspaceRoot,
+        cwd: safeCwd,
         startedAt: Date.now(),
         proc,
         streamAbort,

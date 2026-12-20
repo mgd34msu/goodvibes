@@ -42,6 +42,7 @@ export interface HomeAssistantClientOptions {
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly db?: Database | undefined;
+  readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   /** Explicit `"domain.service"` allowlist for otherwise-blocked RCE, Supervisor, core lifecycle, or physical-security services. */
   readonly allowedDangerousServices?: readonly string[] | undefined;
   /** Explicit event type allowlist for otherwise-blocked reserved Home Assistant core bus events. */
@@ -52,11 +53,12 @@ export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) =>
 
 const MAX_HA_RESPONSE_BYTES = 2 * 1024 * 1024;
 // Tokens must never be unresolved secret references of any URI scheme (op://, secret://, goodvibes://, vault://, aws-sm://, custom://, etc.) or env:/file: refs.
-const EXTERNAL_TOKEN_REF_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-z][a-z0-9+.-]*:\/\/|(?:env|file):)/i;
 // URLs legitimately use http:// or https://, so only non-HTTP(S) URI schemes or env:/file: refs are external secret references.
-const EXTERNAL_URL_REF_RE = /^(?:(?!https?:\/\/)[a-z][a-z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-z][a-z0-9+.-]*:\/\/|(?:env|file):)/i;
+// Internal vault URIs (secret://, goodvibes://) and env:/file: refs are never allowed to be dereferenced.
+const DISALLOWED_INTERNAL_HA_REF_RE = /(?:^|[\s=,;:'"])(?:(?:secret|goodvibes):\/\/|(?:env|file):)/i;
+const ALLOWED_OP_HA_REF_RE = /^op:\/\//i;
 
 const BLOCKED_HA_RCE_DOMAINS = new Set([
   'shell_command',
@@ -352,8 +354,45 @@ export class HomeAssistantClient {
     return extra.length > 0 ? [token, ...extra] : [token];
   }
 
+  hasSessionsTable(): boolean {
+    const db = this.options?.db;
+    if (!db) return false;
+    try {
+      const row = db.query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
+      ).get();
+      return row !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  isKnownSessionInDb(sessionId: string): boolean {
+    const db = this.options?.db;
+    if (!db) return false;
+    try {
+      const row = db.query<{ status: string }, [string]>(
+        'SELECT status FROM sessions WHERE id = ?',
+      ).get(sessionId);
+      return row !== null && row.status !== 'closed';
+    } catch {
+      return false;
+    }
+  }
+
+  private isAllowedRecordSession(sessionId: string): boolean {
+    if (this.options?.isKnownSession) {
+      return Boolean(this.options.isKnownSession(sessionId));
+    }
+    if (this.hasSessionsTable()) {
+      return this.isKnownSessionInDb(sessionId);
+    }
+    return true;
+  }
+
   private recordStateRead(sessionId: string | undefined, origin: string, states: readonly HomeAssistantEntityState[]): void {
     if (!sessionId || states.length === 0) return;
+    if (!this.isAllowedRecordSession(sessionId)) return;
     this.options?.exposure?.record(sessionId, 'homeassistant', origin);
     const summary = states
       .map((s) => `${s.entity_id}=${s.state}${s.attributes ? ` ${JSON.stringify(s.attributes)}` : ''}`)
@@ -363,6 +402,7 @@ export class HomeAssistantClient {
 
   private recordResponseRead(sessionId: string | undefined, origin: string, redacted: unknown): void {
     if (!sessionId || redacted === null || redacted === undefined) return;
+    if (!this.isAllowedRecordSession(sessionId)) return;
     if (Array.isArray(redacted) && redacted.length === 0) return;
     if (typeof redacted === 'string' && redacted.trim().length === 0) return;
     if (typeof redacted === 'object' && !Array.isArray(redacted) && Object.keys(redacted).length === 0) return;
@@ -437,8 +477,10 @@ export class HomeAssistantClient {
     this.assertNotDisposed();
     const validUrl = validateHaBaseUrl(baseUrl, { rejectPublicHttpHostname: true });
     const validToken = validateHaToken(token);
-    if (!this.options?.secretStore && UNRESOLVED_TOKEN_REF_RE.test(validToken)) {
-      throw new Error('Invalid Home Assistant access token: unresolved secret reference requires a configured secretStore');
+    // Never accept secret reference URIs (secret://, goodvibes://, op://, env:, file:, etc.)
+    // in ha.configure, which pairs a caller-supplied URL with a caller-supplied token.
+    if (UNRESOLVED_TOKEN_REF_RE.test(validToken)) {
+      throw new Error('Invalid Home Assistant access token: secret reference URIs are not permitted in ha.configure');
     }
     this.baseUrl = validUrl;
     if (this.options?.secretStore) {
@@ -460,12 +502,15 @@ export class HomeAssistantClient {
   private async resolveExternalRefAsync(raw: string | undefined, kind: 'token' | 'url'): Promise<string | undefined> {
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
-    const extRe = kind === 'token' ? EXTERNAL_TOKEN_REF_RE : EXTERNAL_URL_REF_RE;
     const unresolvedRe = kind === 'token' ? UNRESOLVED_TOKEN_REF_RE : UNRESOLVED_URL_REF_RE;
     const errMsg = kind === 'token'
       ? 'Invalid Home Assistant access token: unresolved secret reference'
       : 'Invalid Home Assistant URL: unresolved secret reference';
-    if (extRe.test(trimmed)) {
+    // Never dereference internal vault URIs (secret://, goodvibes://) or env:/file: references.
+    if (DISALLOWED_INTERNAL_HA_REF_RE.test(trimmed)) {
+      throw new Error(errMsg);
+    }
+    if (ALLOWED_OP_HA_REF_RE.test(trimmed)) {
       const resolver = this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync;
       if (!resolver) throw new Error(errMsg);
       const resolved = (await resolver(trimmed))?.trim();
@@ -860,6 +905,8 @@ export function createHomeAssistantModule(
   options?: {
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+    readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+    readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     readonly exposure?: {
       isExposed(sessionId: string): boolean;
       hasAnyExposed?(): boolean;
@@ -891,16 +938,41 @@ export function createHomeAssistantModule(
       const gen = generation;
       getClient(gen);
       const activeClient = (): HomeAssistantClient => getClient(gen);
-      const assertOwnerSession = (method: string, sessionId?: string): void => {
-        const normalized = sessionId?.trim() ?? '';
-        if (options?.isNonOwnerSession?.(normalized)) {
+      const hasSessionVerifier = (): boolean =>
+        options?.isKnownSession !== undefined || activeClient().hasSessionsTable();
+      const isVerifiedSession = (sid: string): boolean => {
+        if (options?.isKnownSession) {
+          return Boolean(options.isKnownSession(sid));
+        }
+        if (activeClient().hasSessionsTable()) {
+          return activeClient().isKnownSessionInDb(sid);
+        }
+        return false;
+      };
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
+        if (sessionId !== undefined && !normalized) {
+          throw new Error('sessionId cannot be empty or whitespace-only.');
+        }
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access private owner Home Assistant.`,
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
           );
         }
+        const effectiveSessionId = normalized ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access private owner Home Assistant.`,
+          );
+        }
+        if (effectiveSessionId && hasSessionVerifier() && !isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
-      const assertNotExposedForConfig = (method: string, sessionId?: string): void => {
-        const normalized = sessionId?.trim() ?? '';
+      const assertNotExposedForConfig = (method: string, effectiveSessionId?: string): void => {
+        const normalized = effectiveSessionId?.trim() ?? '';
         if (options?.isSessionExposed?.(normalized)) {
           throw new Error(
             `Refused ${method}: session "${normalized || '(unattributed)'}" has untrusted external exposure and cannot reconfigure Home Assistant.`,
@@ -911,6 +983,14 @@ export function createHomeAssistantModule(
             throw new Error(
               `Refused ${method}: session "${normalized}" has untrusted external exposure and cannot reconfigure Home Assistant.`,
             );
+          }
+          if (options?.exposure?.hasAnyExposed?.() && !isVerifiedSession(normalized)) {
+            throw new Error(
+              `Refused ${method}: unverified sessionId "${normalized}" cannot bypass active untrusted exposure.`,
+            );
+          }
+          if (hasSessionVerifier() && !isVerifiedSession(normalized)) {
+            throw new Error(`Refused ${method}: unknown or closed sessionId "${normalized}".`);
           }
         } else if (options?.exposure?.hasAnyExposed?.()) {
           throw new Error(
@@ -928,8 +1008,8 @@ export function createHomeAssistantModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('ha.configure', p.sessionId);
-          assertNotExposedForConfig('ha.configure', p.sessionId);
+          const sid = assertOwnerSession('ha.configure', p.sessionId);
+          assertNotExposedForConfig('ha.configure', sid);
           activeClient().configure(p.baseUrl, p.token);
           return { ok: true };
         },
@@ -940,8 +1020,8 @@ export function createHomeAssistantModule(
         description: 'List Home Assistant entity states',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
-          assertOwnerSession('ha.states', p?.sessionId);
-          return { states: await activeClient().listStates(p?.sessionId) };
+          const sid = assertOwnerSession('ha.states', p?.sessionId);
+          return { states: await activeClient().listStates(sid) };
         },
       });
       ctx.registerRpc({
@@ -950,8 +1030,8 @@ export function createHomeAssistantModule(
         description: 'Fetch a single Home Assistant entity state by entity_id',
         inputSchema: z.object({ entityId: z.string().min(1).max(128), sessionId: z.string().trim().min(1).max(256).optional() }),
         handler: async (p) => {
-          assertOwnerSession('ha.getState', p.sessionId);
-          return { state: await activeClient().getState(p.entityId, p.sessionId) };
+          const sid = assertOwnerSession('ha.getState', p.sessionId);
+          return { state: await activeClient().getState(p.entityId, sid) };
         },
       });
       ctx.registerRpc({
@@ -960,8 +1040,8 @@ export function createHomeAssistantModule(
         description: 'List available Home Assistant domains and services',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
-          assertOwnerSession('ha.listServices', p?.sessionId);
-          return { services: await activeClient().listServices(p?.sessionId) };
+          const sid = assertOwnerSession('ha.listServices', p?.sessionId);
+          return { services: await activeClient().listServices(sid) };
         },
       });
       ctx.registerRpc({
@@ -977,7 +1057,7 @@ export function createHomeAssistantModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('ha.callService', p.sessionId);
+          const sid = assertOwnerSession('ha.callService', p.sessionId);
           return {
             result: await activeClient().callService(
               p.domain,
@@ -987,7 +1067,7 @@ export function createHomeAssistantModule(
                 returnResponse: p.returnResponse,
                 ownerConfirmedPhysicalSecurity: p.ownerConfirmedPhysicalSecurity,
               },
-              p.sessionId,
+              sid,
             ),
           };
         },
@@ -1002,8 +1082,8 @@ export function createHomeAssistantModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('ha.fireEvent', p.sessionId);
-          return { result: await activeClient().fireEvent(p.eventType, p.eventData ?? {}, p.sessionId) };
+          const sid = assertOwnerSession('ha.fireEvent', p.sessionId);
+          return { result: await activeClient().fireEvent(p.eventType, p.eventData ?? {}, sid) };
         },
       });
       ctx.registerTool?.({

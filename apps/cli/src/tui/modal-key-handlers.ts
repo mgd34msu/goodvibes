@@ -18,8 +18,6 @@ import type { TerminalEvent } from './compositor.ts';
 import type { KeybindingsManager } from './keybindings.ts';
 import {
   buildSteerMessageFromReviewComments,
-  computeContextInspectorMaxScrollBack,
-  computeModalBodyHeight,
   filterBookmarks,
   filterInspectorItems,
   filterMcpServers,
@@ -27,11 +25,14 @@ import {
   filterProviderModalEntries,
   filterSessionModalEntries,
   filterSettingsEntries,
+  measureChangesDiffMaxScroll,
+  measureContextInspectorScroll,
   ONBOARDING_TOPICS,
   resolveModelWorkspaceView,
   SETTINGS_TOPICS,
   type ChangedFileEntry,
   type ChangesViewScope,
+  type McpWorkspaceServerEntry,
   type ModelCategoryFilter,
   type ModelGroupBy,
   type ModuleModalEntry,
@@ -182,12 +183,59 @@ function parseDiffGitHeader(line: string): { readonly oldPath: string; readonly 
   return null;
 }
 
+export function mapRpcMcpServerEntry(
+  srv: {
+    readonly id: string;
+    readonly scope?: string | undefined;
+    readonly transport?: string | undefined;
+    readonly toolCount?: number | undefined;
+    readonly status?: string | undefined;
+    readonly target?: string | undefined;
+    readonly oauthConnected?: boolean | undefined;
+  },
+  savedScopes: Readonly<Record<string, unknown>>,
+): McpWorkspaceServerEntry {
+  const savedScope = savedScopes[srv.id];
+  const scope: 'project' | 'global' =
+    savedScope === 'global'
+      ? 'global'
+      : savedScope === 'project'
+        ? 'project'
+        : srv.scope === 'global'
+          ? 'global'
+          : 'project';
+  const transport: 'stdio' | 'http' | 'sse' =
+    srv.transport === 'http'
+      ? 'http'
+      : srv.transport === 'sse' || srv.transport === 'http-sse'
+        ? 'sse'
+        : 'stdio';
+  const status: 'connected' | 'disconnected' | 'error' =
+    srv.status === 'error'
+      ? 'error'
+      : srv.status === 'disconnected'
+        ? 'disconnected'
+        : 'connected';
+  return {
+    id: srv.id,
+    scope,
+    transport,
+    status,
+    toolCount: srv.toolCount ?? 0,
+    target: redactLocalText(srv.target ?? ''),
+    ...(srv.oauthConnected ? { oauthConnected: true } : {}),
+  };
+}
+
 export async function callAutoEnableRpc<T>(
   tui: TuiSessionState,
   moduleId: string,
   method: string,
   params: Record<string, unknown>,
 ): Promise<T> {
+  if (tui.deps.sshActive) {
+    throw new Error(`Module "${moduleId}" is disabled while --ssh remote-only isolation is active.`);
+  }
   try {
     return await tui.client.call<T>(method, params);
   } catch (err) {
@@ -404,6 +452,13 @@ export async function loadResourceInspector(
       };
     }
     case 'worktrees': {
+      if (tui.deps.sshActive) {
+        return {
+          title: 'Git Worktrees',
+          emptyMessage: 'Local Git worktrees are disabled while --ssh is active.',
+          items: [],
+        };
+      }
       const res = await tui.client.call<{ worktrees?: Array<{ branch: string; path: string; isMain: boolean }> }>('git.worktree.list', { cwd: tui.cwd }).catch(() => ({ worktrees: [] }));
       const list = Array.isArray(res?.worktrees) ? res.worktrees : [];
       return {
@@ -457,6 +512,7 @@ export async function loadResourceInspector(
 
 
 export async function loadRecentCommits(tui: TuiSessionState): Promise<string[]> {
+  if (tui.deps.sshActive) return [];
   try {
     const res = await runContained(['git', 'log', '-n', '5', '--oneline'], {
       cwd: tui.cwd,
@@ -473,6 +529,7 @@ export async function loadRecentCommits(tui: TuiSessionState): Promise<string[]>
 }
 
 export async function loadChangesModalFiles(tui: TuiSessionState, scope: ChangesViewScope): Promise<ChangedFileEntry[]> {
+  if (tui.deps.sshActive) return [];
   const mode = scope === 'staged' ? 'staged' : scope === 'head' ? 'head' : 'unstaged';
   const [statusRes, diffRes] = await Promise.all([
     tui.client.call<{
@@ -911,6 +968,13 @@ export function toggleModuleEntry(
   wm: Extract<ActiveWorkspaceModal, { kind: 'modules' }>,
   picked: ModuleModalEntry,
 ): void {
+  if (tui.deps.sshActive) {
+    const msg = 'Opt-in modules cannot be enabled or disabled while --ssh remote-only isolation is active.';
+    wm.statusNotice = msg;
+    actions.setTransientStatus(msg);
+    actions.renderNow();
+    return;
+  }
   const hostGen = tui.hostGen;
   const seq = nextModalEntrySeq(wm, `module:${picked.id}`);
   const nextEnabled = !picked.enabled;
@@ -1341,9 +1405,11 @@ export function handleWorkspaceModalKey(
 
   if (wm.kind === 'context') {
     const ctxData = getContextInspectorData(tui);
-    const maxScrollBack = computeContextInspectorMaxScrollBack(
+    const { cols, rows } = tui.getSize();
+    const { maxScrollBack } = measureContextInspectorScroll(
       ctxData.messages.length,
-      computeModalBodyHeight(tui.getSize().rows),
+      cols,
+      rows,
       ctxData.warnCompact,
     );
     if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
@@ -1451,6 +1517,13 @@ export function handleWorkspaceModalKey(
         const msg = wm.commitDraft.trim();
         wm.commitMode = false;
         wm.commitDraft = '';
+        if (tui.deps.sshActive) {
+          const notice = 'Local Git commit is disabled while --ssh is active.';
+          wm.statusNotice = notice;
+          actions.setTransientStatus(notice);
+          actions.renderNow();
+          return;
+        }
         if (msg && !isModalInFlight(wm, 'changes:commit')) {
           const hostGen = tui.hostGen;
           const reqScope = wm.scope;
@@ -1513,7 +1586,17 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
     } else if (nav === 'move-right' || ev.name === 'right') {
       clearModalConfirm(wm);
-      const maxHunks = Math.max(0, (wm.files[wm.selectedIndex]?.hunks?.length ?? 0) - 8);
+      const { cols, rows } = tui.getSize();
+      const maxHunks = measureChangesDiffMaxScroll({
+        files: wm.files,
+        selectedIndex: wm.selectedIndex,
+        recentCommits: wm.recentCommits,
+        commentDraft: wm.commentMode ? wm.commentDraft : undefined,
+        commitDraft: wm.commitMode ? wm.commitDraft : undefined,
+        statusNotice: wm.statusNotice,
+        cols,
+        rows,
+      });
       wm.diffScrollOffset = Math.min(maxHunks, wm.diffScrollOffset + 4);
       actions.renderNow();
     } else if (ev.name === 'tab' || ev.char === 'v') {
@@ -1524,6 +1607,13 @@ export function handleWorkspaceModalKey(
       switchChangesScope(tui, actions, wm, nextScope);
     } else if (ev.char === 's') {
       clearModalConfirm(wm);
+      if (tui.deps.sshActive) {
+        const notice = 'Local Git staging is disabled while --ssh is active.';
+        wm.statusNotice = notice;
+        actions.setTransientStatus(notice);
+        actions.renderNow();
+        return;
+      }
       const cur = wm.files[wm.selectedIndex];
       if (cur) {
         const opKey = `changes:stage:${cur.path}`;
@@ -1556,6 +1646,13 @@ export function handleWorkspaceModalKey(
           });
       }
     } else if (ev.char === 'r' && !ev.ctrl && !ev.alt) {
+      if (tui.deps.sshActive) {
+        const notice = 'Local Git revert is disabled while --ssh is active.';
+        wm.statusNotice = notice;
+        actions.setTransientStatus(notice);
+        actions.renderNow();
+        return;
+      }
       const cur = wm.files[wm.selectedIndex];
       if (cur) {
         const revertingHunk = Boolean(cur.firstHunkPatch && wm.scope !== 'staged');
@@ -1600,6 +1697,13 @@ export function handleWorkspaceModalKey(
       }
     } else if (ev.char === 'e') {
       clearModalConfirm(wm);
+      if (tui.deps.sshActive) {
+        const notice = 'Opening local $EDITOR is disabled while --ssh is active.';
+        wm.statusNotice = notice;
+        actions.setTransientStatus(notice);
+        actions.renderNow();
+        return;
+      }
       const cur = wm.files[wm.selectedIndex];
       if (cur) {
         try {
@@ -1836,6 +1940,13 @@ export function handleWorkspaceModalKey(
         }
         actions.renderNow();
       } else if (ev.name === 'return') {
+        if (tui.deps.sshActive) {
+          const msg = 'Local MCP servers cannot be added or modified while --ssh remote-only isolation is active.';
+          wm.statusNotice = msg;
+          actions.setTransientStatus(msg);
+          actions.renderNow();
+          return;
+        }
         if (isModalInFlight(wm, 'mcp:save')) return;
         const id = wm.form.name.trim();
         const target = wm.form.target.trim();
@@ -1910,15 +2021,7 @@ export function handleWorkspaceModalKey(
               const msg = `${editingId ? 'Updated' : 'Connected & saved'} MCP server "${id}" (${scope})`;
               if (tui.activeWorkspaceModal === wm) {
                 if (Array.isArray(listedRes?.servers)) {
-                  wm.servers = listedRes.servers.map((srv) => ({
-                    id: srv.id,
-                    scope: savedScopes[srv.id] ?? (srv.scope === 'global' ? 'global' : 'project'),
-                    transport: srv.transport === 'http' || srv.transport === 'sse' ? srv.transport : 'stdio',
-                    status: srv.status === 'connected' || srv.status === 'error' ? srv.status : 'disconnected',
-                    toolCount: srv.toolCount ?? 0,
-                    target: redactLocalText(srv.target ?? ''),
-                    ...(srv.oauthConnected ? { oauthConnected: true } : {}),
-                  }));
+                  wm.servers = listedRes.servers.map((srv) => mapRpcMcpServerEntry(srv, savedScopes));
                 } else {
                   wm.servers = [
                     ...wm.servers.filter((s) => s.id !== id && s.id !== editingId),
@@ -1973,22 +2076,33 @@ export function handleWorkspaceModalKey(
     }
     const filtered = filterMcpServers(wm.servers, wm.query);
     if (ev.ctrl && ev.name === 'u') {
+      clearModalConfirm(wm);
       wm.query = '';
       wm.selectedIndex = 0;
       actions.renderNow();
       return;
     }
     if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
+      clearModalConfirm(wm);
       const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
       wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
       wm.statusNotice = undefined;
       actions.renderNow();
     } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
+      clearModalConfirm(wm);
       const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
       wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
       wm.statusNotice = undefined;
       actions.renderNow();
     } else if (ev.ctrl && ev.name === 'n') {
+      clearModalConfirm(wm);
+      if (tui.deps.sshActive) {
+        const msg = 'Local MCP servers cannot be added while --ssh remote-only isolation is active.';
+        wm.statusNotice = msg;
+        actions.setTransientStatus(msg);
+        actions.renderNow();
+        return;
+      }
       bumpMcpFormGen(wm);
       wm.mode = 'form';
       wm.editingId = undefined;
@@ -1996,6 +2110,14 @@ export function handleWorkspaceModalKey(
       wm.formField = 0;
       actions.renderNow();
     } else if (ev.ctrl && ev.name === 'e') {
+      clearModalConfirm(wm);
+      if (tui.deps.sshActive) {
+        const msg = 'Local MCP servers cannot be edited while --ssh remote-only isolation is active.';
+        wm.statusNotice = msg;
+        actions.setTransientStatus(msg);
+        actions.renderNow();
+        return;
+      }
       const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
       if (cur) {
         bumpMcpFormGen(wm);
@@ -2009,6 +2131,7 @@ export function handleWorkspaceModalKey(
         actions.renderNow();
       }
     } else if (ev.name === 'delete' || (ev.ctrl && ev.name === 'd')) {
+      clearModalConfirm(wm);
       if (wm.query.length > 0 && ev.name === 'delete') {
         wm.statusNotice = 'Clear search (Ctrl+U) before pressing Delete, or press Ctrl+D to remove';
         actions.renderNow();
@@ -2021,14 +2144,30 @@ export function handleWorkspaceModalKey(
         actions.renderNow();
       }
     } else if (ev.ctrl && ev.name === 'o') {
+      if (tui.deps.sshActive) {
+        const msg = 'Importing local .mcp.json servers is disabled while --ssh remote-only isolation is active.';
+        wm.statusNotice = msg;
+        actions.setTransientStatus(msg);
+        actions.renderNow();
+        return;
+      }
+      if (isModalInFlight(wm, 'mcp:import')) return;
+      if (!checkOrArmModalConfirm(wm, 'mcp:import')) {
+        wm.statusNotice = 'Press Ctrl+O again within 5s to confirm importing & spawning MCP servers from .mcp.json (Esc to cancel)';
+        actions.renderNow();
+        return;
+      }
       const hostGen = tui.hostGen;
       const ticket = ++tui.mcpLoadSeq;
+      setModalInFlight(wm, 'mcp:import', true);
+      wm.statusNotice = 'Importing MCP servers from .mcp.json…';
+      actions.renderNow();
       void tui.client.call<{ imported?: string[]; warnings?: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: tui.cwd })
         .then(async (imp) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
           const [mcpRes, savedScopes] = await Promise.all([
             tui.client.call<{
-              servers: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string }>;
+              servers: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string; oauthConnected?: boolean }>;
             }>('mcp.servers.list', {}).catch(() => ({ servers: [] })),
             readSavedMcpScopes(),
           ]);
@@ -2039,14 +2178,7 @@ export function handleWorkspaceModalKey(
             ? `Imported ${count} MCP server${count === 1 ? '' : 's'} from .mcp.json`
             : (warn ?? 'No servers imported from .mcp.json');
           if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
-            wm.servers = (mcpRes.servers ?? []).map((s) => ({
-              id: s.id,
-              scope: s.scope === 'global' || savedScopes[s.id] === 'global' ? 'global' : 'project',
-              transport: s.transport === 'http' ? 'http' : s.transport === 'sse' || s.transport === 'http-sse' ? 'sse' : 'stdio',
-              status: s.status === 'error' ? 'error' : s.status === 'disconnected' ? 'disconnected' : 'connected',
-              toolCount: s.toolCount ?? 0,
-              target: s.target ?? '',
-            }));
+            wm.servers = (mcpRes.servers ?? []).map((s) => mapRpcMcpServerEntry(s, savedScopes));
             const nextFiltered = filterMcpServers(wm.servers, wm.query);
             wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
             wm.statusNotice = msg;
@@ -2060,13 +2192,17 @@ export function handleWorkspaceModalKey(
           if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
           actions.setTransientStatus(msg);
           actions.renderNow();
+        })
+        .finally(() => {
+          setModalInFlight(wm, 'mcp:import', false);
         });
     } else if (ev.ctrl && ev.name === 'r') {
+      clearModalConfirm(wm);
       const hostGen = tui.hostGen;
       const ticket = ++tui.mcpLoadSeq;
       void Promise.all([
         tui.client.call<{
-          servers: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string }>;
+          servers: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string; oauthConnected?: boolean }>;
         }>('mcp.servers.list', {}),
         readSavedMcpScopes(),
       ])
@@ -2074,14 +2210,7 @@ export function handleWorkspaceModalKey(
           if (tui.closed || tui.hostGen !== hostGen) return;
           const msg = `Reloaded MCP runtime (${(mcpRes.servers ?? []).length} servers)`;
           if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
-            wm.servers = (mcpRes.servers ?? []).map((s) => ({
-              id: s.id,
-              scope: s.scope === 'global' || savedScopes[s.id] === 'global' ? 'global' : 'project',
-              transport: s.transport === 'http' ? 'http' : s.transport === 'sse' || s.transport === 'http-sse' ? 'sse' : 'stdio',
-              status: s.status === 'error' ? 'error' : s.status === 'disconnected' ? 'disconnected' : 'connected',
-              toolCount: s.toolCount ?? 0,
-              target: s.target ?? '',
-            }));
+            wm.servers = (mcpRes.servers ?? []).map((s) => mapRpcMcpServerEntry(s, savedScopes));
             const nextFiltered = filterMcpServers(wm.servers, wm.query);
             wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
             wm.statusNotice = msg;
@@ -2896,6 +3025,13 @@ export function handleWorkspaceModalKey(
             }
           });
       } else if (wm.resourceKind === 'checkpoints') {
+        if (tui.deps.sshActive) {
+          const msg = 'Restoring local Git checkpoints is disabled while --ssh is active.';
+          wm.statusNotice = msg;
+          actions.setTransientStatus(msg);
+          actions.renderNow();
+          return;
+        }
         const cps = tui.client.getState().checkpointsBySession[tui.activeSessionId] ?? [];
         const target = cps.find((c) => c.id === focused.id);
         if (target) {
@@ -2952,7 +3088,12 @@ export function handleWorkspaceModalKey(
         else if (wm.resourceKind === 'schedules') await callAutoEnableRpc(tui, 'mod-schedules', 'schedules.delete', { id: focused.id });
         else if (wm.resourceKind === 'templates') await callAutoEnableRpc(tui, 'mod-templates', 'templates.delete', { id: focused.id });
         else if (wm.resourceKind === 'browser') await callAutoEnableRpc(tui, 'mod-browser', 'browser.close', { pageId: focused.id });
-        else if (wm.resourceKind === 'worktrees') await tui.client.call('git.worktree.remove', { repoRoot: tui.cwd, worktreePath: focused.id });
+        else if (wm.resourceKind === 'worktrees') {
+          if (tui.deps.sshActive) {
+            throw new Error('Removing local Git worktrees is disabled while --ssh is active.');
+          }
+          await tui.client.call('git.worktree.remove', { repoRoot: tui.cwd, worktreePath: focused.id });
+        }
         else return;
         if (tui.closed || tui.hostGen !== hostGen) return;
         const fresh = await loadResourceInspector(tui, wm.resourceKind);
@@ -3233,7 +3374,8 @@ export function handleWorkspaceModalKey(
             });
           }
         } else {
-          const settingVal = typeof f.value === 'string' ? f.value.trim() : f.value;
+          const rawVal = typeof f.value === 'string' ? f.value.trim() : f.value;
+          const settingVal = f.id === 'context.autoCompactThreshold' ? Number(rawVal) : rawVal;
           saveTasks.push({
             topicIdx: tIdx,
             fieldIdx: fIdx,

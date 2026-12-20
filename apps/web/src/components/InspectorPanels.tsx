@@ -316,6 +316,8 @@ export function InspectorPanels(props: {
   const activeClientRef = useRef<GoodVibesClient>(client);
   activeClientRef.current = client;
   const panelHostGenRef = useRef(0);
+  const ghPrReqGenRef = useRef(0);
+  const ghChecksReqGenRef = useRef(0);
   const clientHostKeyRef = useRef<{ client: GoodVibesClient; key: number }>({ client, key: 0 });
   if (clientHostKeyRef.current.client !== client) {
     clientHostKeyRef.current = { client, key: clientHostKeyRef.current.key + 1 };
@@ -331,6 +333,8 @@ export function InspectorPanels(props: {
       mountedRef.current = false;
       panelHostGenRef.current += 1;
       gitReqGenRef.current += 1;
+      ghPrReqGenRef.current += 1;
+      ghChecksReqGenRef.current += 1;
       pluginPanelGenRef.current += 1;
     };
   }, []);
@@ -371,6 +375,8 @@ export function InspectorPanels(props: {
       creatingPrRef.current = false;
       setCreatingPr(false);
       gitReqGenRef.current += 1;
+      ghPrReqGenRef.current += 1;
+      ghChecksReqGenRef.current += 1;
       setGitStatus(null);
       setGitDiff('');
       setWorktrees([]);
@@ -393,6 +399,10 @@ export function InspectorPanels(props: {
     if (prevCwdRef.current !== activeCwd) {
       prevCwdRef.current = activeCwd;
       gitReqGenRef.current += 1;
+      ghPrReqGenRef.current += 1;
+      ghChecksReqGenRef.current += 1;
+      creatingPrRef.current = false;
+      setCreatingPr(false);
       setConfirmRevertFilePath(null);
       setConfirmRevertHunk(null);
       setConfirmRemoveWorktree(null);
@@ -1410,12 +1420,14 @@ export function InspectorPanels(props: {
                       if (!owner || !repo) return;
                       const reqClient = client;
                       const reqHostGen = panelHostGenRef.current;
+                      const reqCwd = activeCwd;
+                      const reqPrGen = ++ghPrReqGenRef.current;
                       try {
                         const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
                         setPullRequests(res.pullRequests ?? []);
                       } catch (err) {
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
                         notifyRpcErr(err);
                       }
                     }}
@@ -1430,17 +1442,19 @@ export function InspectorPanels(props: {
                       if (!owner || !repo) return;
                       const reqClient = client;
                       const reqHostGen = panelHostGenRef.current;
+                      const reqCwd = activeCwd;
+                      const reqChecksGen = ++ghChecksReqGenRef.current;
                       try {
                         const res = await reqClient.call<{ checks: typeof ghChecks }>('github.checks', {
                           owner,
                           repo,
                           ref: gitStatus?.branch || 'HEAD',
                         });
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen) return;
                         setGhChecks(res.checks ?? []);
                         onNotify(`Loaded ${(res.checks ?? []).length} CI check(s)`, 'info');
                       } catch (err) {
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen) return;
                         notifyRpcErr(err);
                       }
                     }}
@@ -1463,6 +1477,8 @@ export function InspectorPanels(props: {
                     if (!owner || !repo) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
+                    const reqCwd = activeCwd;
+                    const reqPrGen = ++ghPrReqGenRef.current;
                     creatingPrRef.current = true;
                     setCreatingPr(true);
                     try {
@@ -1473,17 +1489,17 @@ export function InspectorPanels(props: {
                         head: prHead.trim() || gitStatus?.branch || 'HEAD',
                         base: prBase.trim() || 'main',
                       });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
                       setPrTitle('');
                       const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
                       setPullRequests(res.pullRequests ?? []);
                       onNotify('Created GitHub pull request', 'success');
                     } catch (err) {
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      if (!isCurrentHost(reqClient, reqHostGen) || prevCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
                       notifyRpcErr(err);
                     } finally {
-                      if (isCurrentHost(reqClient, reqHostGen)) {
+                      if (isCurrentHost(reqClient, reqHostGen) && prevCwdRef.current === reqCwd && ghPrReqGenRef.current === reqPrGen) {
                         creatingPrRef.current = false;
                         setCreatingPr(false);
                       }

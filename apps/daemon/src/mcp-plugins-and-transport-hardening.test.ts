@@ -772,8 +772,10 @@ describe('Transport hardening: isLoopbackPeerSameUid fail-closed and /api/previe
       }),
     ).toBe(true);
 
-    // Non-Linux platforms remain allowed
-    expect(isLoopbackPeerSameUid('127.0.0.1', undefined, boundPort, { platform: 'darwin' })).toBe(true);
+    // Non-Linux platforms fail closed when OS-level peer-UID verification is unavailable
+    expect(isLoopbackPeerSameUid('127.0.0.1', undefined, boundPort, { platform: 'darwin' })).toBe(false);
+    expect(isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, { platform: 'darwin' })).toBe(false);
+    expect(isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, { platform: 'win32' })).toBe(false);
   });
 
   test('GET /api/preview/tunnel enforces WebAuthn step-up when relayed and requireStepUpForMutations is enabled, while preserving local browser auto-connect', async () => {

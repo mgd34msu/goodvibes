@@ -132,7 +132,13 @@ const BWRAP_BIND_TWO_ARG_FLAGS = new Set([
   '--bind', '--bind-try', '--dev-bind', '--dev-bind-try', '--ro-bind', '--ro-bind-try',
 ]);
 const BWRAP_OTHER_TWO_ARG_FLAGS = new Set([
-  '--bind-fd', '--ro-bind-fd', '--file', '--bind-data', '--ro-bind-data', '--symlink', '--chmod',
+  '--file', '--bind-data', '--ro-bind-data', '--symlink', '--chmod',
+]);
+const BWRAP_BOOL_FLAGS = new Set([
+  '--unshare-all', '--unshare-user', '--unshare-user-try', '--unshare-ipc', '--unshare-pid',
+  '--unshare-net', '--unshare-uts', '--unshare-cgroup', '--unshare-cgroup-try', '--share-net',
+  '--die-with-parent', '--new-session', '--as-pid-1', '--disable-userns', '--assert-userns-disabled',
+  '--help', '--version',
 ]);
 const BWRAP_ONE_ARG_FLAGS = getWrapperValueFlags('bwrap');
 
@@ -145,11 +151,36 @@ function checkSandboxWrapperArgs(
   gvHomes: readonly string[],
 ): ProductReachResult | null {
   if (name === 'bwrap') {
+    let prevBwrapFlagCouldTakeValue = false;
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
-      if (a === '--' || !a.startsWith('-')) break;
+      const w = words?.[i + 1];
+      if (a === '--') {
+        if (prevBwrapFlagCouldTakeValue) {
+          prevBwrapFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      if (!a.startsWith('-')) {
+        if (prevBwrapFlagCouldTakeValue) {
+          prevBwrapFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      prevBwrapFlagCouldTakeValue = false;
+      if (w?.built) {
+        return { reachesProduct: true, reason: `Command "bwrap" uses dynamic option "${a}".` };
+      }
       if (a === '--args') {
         return { reachesProduct: true, reason: 'Command "bwrap --args" reads opaque arguments from a file descriptor.' };
+      }
+      if (a === '--bind-fd' || a === '--ro-bind-fd') {
+        return {
+          reachesProduct: true,
+          reason: `Command "bwrap ${a}" bind-mounts a host directory from an opaque file descriptor.`,
+        };
       }
       if (a === '--clearenv') {
         return { reachesProduct: true, reason: 'Command "bwrap --clearenv" clears environment variables.' };
@@ -221,6 +252,9 @@ function checkSandboxWrapperArgs(
       if (BWRAP_ONE_ARG_FLAGS.has(a)) {
         i += 1;
         continue;
+      }
+      if (!a.includes('=') && !BWRAP_BOOL_FLAGS.has(a)) {
+        prevBwrapFlagCouldTakeValue = true;
       }
     }
     return null;
@@ -295,6 +329,10 @@ function checkSandboxWrapperArgs(
   }
 
   if (name === 'proot') {
+    const PROOT_BOOL_FLAGS = new Set([
+      '-0', '-l', '-H', '-L', '-n', '--kill-on-exit', '--link2symlink', '--sysvipc', '--help', '-h', '--version', '-V',
+    ]);
+    const PROOT_BOOL_SHORT_CHARS = new Set(['0', 'l', 'H', 'L', 'n', 'h', 'V']);
     const checkProotPath = (flag: string, rawVal: string | undefined, isBind: boolean, built: boolean | undefined): ProductReachResult | null => {
       if (!rawVal) return { reachesProduct: true, reason: `Command "proot ${flag}" is missing mount/root path.` };
       const hostPath = isBind ? (rawVal.split(':')[0] ?? rawVal) : rawVal;
@@ -303,10 +341,31 @@ function checkSandboxWrapperArgs(
       }
       return null;
     };
+    let prevProotFlagCouldTakeValue = false;
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
       const w = words?.[i + 1];
-      if (a === '--' || !a.startsWith('-')) break;
+      if (a === '--') {
+        if (prevProotFlagCouldTakeValue) {
+          prevProotFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      if (!a.startsWith('-')) {
+        if (prevProotFlagCouldTakeValue) {
+          prevProotFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      prevProotFlagCouldTakeValue = false;
+      if (w?.built) {
+        return { reachesProduct: true, reason: `Command "proot" uses dynamic option "${a}".` };
+      }
+      if (a === '-q' || a === '--qemu' || a.startsWith('--qemu=')) {
+        return { reachesProduct: true, reason: `Command "proot ${a}" executes an unverified emulator command.` };
+      }
       if (a === '-r' || a === '--rootfs' || a === '-R' || a === '-S') {
         const hit = checkProotPath(a, args[i + 1], false, words?.[i + 2]?.built);
         if (hit) return hit;
@@ -355,24 +414,25 @@ function checkSandboxWrapperArgs(
             break;
           }
           if (ch === 'q') {
-            const val = rem.length > 0 ? rem : args[i + 1];
-            const isBuilt = rem.length > 0 ? w?.built : words?.[i + 2]?.built;
-            if (!val || isBuilt) {
-              return { reachesProduct: true, reason: `Command "proot -q" executes dynamic or missing emulator.` };
-            }
-            if (rem.length === 0) i += 1;
-            break;
+            return { reachesProduct: true, reason: `Command "proot -q" executes an unverified emulator command.` };
           }
           if (ch === 'k' || ch === 'i' || ch === 'v' || ch === 'p' || ch === 'w') {
             if (rem.length === 0) i += 1;
             break;
           }
+          if (!PROOT_BOOL_SHORT_CHARS.has(ch)) {
+            prevProotFlagCouldTakeValue = true;
+            break;
+          }
         }
         continue;
       }
-      if (a === '-w' || a === '--pwd' || a === '--cwd' || a === '-q' || a === '--qemu' || a === '-k' || a === '--kernel-release' || a === '-i' || a === '--change-id' || a === '-v' || a === '--verbose' || a === '-p' || a === '--port') {
+      if (a === '-w' || a === '--pwd' || a === '--cwd' || a === '-k' || a === '--kernel-release' || a === '-i' || a === '--change-id' || a === '-v' || a === '--verbose' || a === '-p' || a === '--port') {
         i += 1;
         continue;
+      }
+      if (!a.includes('=') && !PROOT_BOOL_FLAGS.has(a)) {
+        prevProotFlagCouldTakeValue = true;
       }
     }
     return null;
@@ -400,8 +460,16 @@ function checkWalkedProgram(
     }
   }
 
-  const isLiteralTest = !prog.programBuilt && isLiteralShellTestCommand(prog.rawProgram);
-  if (!isLiteralTest && (SHELL_GLOB_ONLY_RE.test(prog.rawProgram) || prog.rawProgram.includes('}') || prog.programBuilt)) {
+  const isLiteralTest = !prog.programBuilt && !prog.programBraceExpanded && isLiteralShellTestCommand(prog.rawProgram);
+  if (
+    !isLiteralTest
+    && (
+      SHELL_GLOB_ONLY_RE.test(prog.rawProgram)
+      || prog.rawProgram.includes('}')
+      || prog.programBuilt
+      || prog.programBraceExpanded
+    )
+  ) {
     return {
       reachesProduct: true,
       reason: `Command executable "${prog.rawProgram}" uses glob, brace, or dynamic expansion and cannot be statically verified.`,
@@ -613,11 +681,31 @@ function checkWalkedProgram(
       const otherLongValueFlags = name === 'unshare'
         ? new Set(['--setuid', '--setgid', '--propagation', '--setgroups', '--map-user', '--map-group', '--map-users', '--map-groups', '--boottime', '--monotonic', '--load-interp'])
         : new Set(['--target', '--setuid', '--setgid', '--follow-context']);
+      const safeBoolLongFlags = name === 'unshare'
+        ? new Set(['--mount', '--uts', '--ipc', '--net', '--pid', '--user', '--cgroup', '--time', '--fork', '--map-root-user', '--map-current-user', '--map-auto', '--keep-caps', '--help', '--version'])
+        : new Set(['--all', '--mount', '--uts', '--ipc', '--net', '--pid', '--user', '--cgroup', '--time', '--no-fork', '--preserve-credentials', '--keep-caps', '--help', '--version']);
+      const safeBoolShortChars = name === 'unshare'
+        ? new Set(['m', 'u', 'i', 'n', 'p', 'U', 'C', 'T', 'f', 'r', 'c', 'h', 'V'])
+        : new Set(['a', 'm', 'u', 'i', 'n', 'p', 'U', 'C', 'T', 'F', 'h', 'V']);
+      let prevFlagCouldTakeValue = false;
       for (let ui = 0; ui < prog.args.length; ui += 1) {
         const a = prog.args[ui]!;
         const w = prog.words[ui + 1];
-        if (a === '--') break;
-        if (!a.startsWith('-') || a === '-') break;
+        if (a === '--') {
+          if (prevFlagCouldTakeValue) {
+            prevFlagCouldTakeValue = false;
+            continue;
+          }
+          break;
+        }
+        if (!a.startsWith('-') || a === '-') {
+          if (prevFlagCouldTakeValue) {
+            prevFlagCouldTakeValue = false;
+            continue;
+          }
+          break;
+        }
+        prevFlagCouldTakeValue = false;
         if (a === '--root' || a === '--wd') {
           const val = prog.args[ui + 1];
           const valBuilt = prog.words[ui + 2]?.built;
@@ -638,7 +726,13 @@ function checkWalkedProgram(
           if (ui + 1 < prog.args.length) ui += 1;
           continue;
         }
-        if (!a.startsWith('--') && a.length > 1) {
+        if (a.startsWith('--')) {
+          if (!a.includes('=') && !safeBoolLongFlags.has(a)) {
+            prevFlagCouldTakeValue = true;
+          }
+          continue;
+        }
+        if (a.length > 1) {
           for (let j = 1; j < a.length; j += 1) {
             const ch = a[j]!;
             if (ch === chrootShortChar || ch === wdShortChar) {
@@ -655,6 +749,10 @@ function checkWalkedProgram(
               if (j === a.length - 1 && ui + 1 < prog.args.length) {
                 ui += 1;
               }
+              break;
+            }
+            if (!safeBoolShortChars.has(ch)) {
+              prevFlagCouldTakeValue = true;
               break;
             }
           }
@@ -1268,23 +1366,26 @@ export function reachesProductPastGate(
   input: ProductReachInput,
   expandedCommands?: readonly string[],
 ): ProductReachResult {
+  const trustedEnv: Readonly<Record<string, string | undefined>> = input.env ?? process.env;
   const rawInputEnv = extractRawInputEnvMap(input.rawInput);
+  // Always derive host `homeDir` and baseline `gvHomes` strictly from trusted host env so
+  // untrusted `rawInput.env` / `rawInput.environment` payloads can never poison `HOME` or default GoodVibes homes.
+  const homeDir = trustedEnv['HOME']?.trim() || homedir();
   const env: Readonly<Record<string, string | undefined>> =
     Object.keys(rawInputEnv).length > 0
-      ? { ...(input.env ?? process.env), ...rawInputEnv }
-      : (input.env ?? process.env);
+      ? { ...trustedEnv, ...rawInputEnv, HOME: trustedEnv['HOME'] }
+      : trustedEnv;
   const unsandboxed = input.sandboxed !== true;
-  const homeDir = env['HOME']?.trim() || homedir();
   const gvHomes = input.goodvibesHomes && input.goodvibesHomes.length > 0
     ? [...new Set([
-        ...resolveDefaultGoodVibesHomes(env),
+        ...resolveDefaultGoodVibesHomes(trustedEnv),
         ...input.goodvibesHomes.flatMap((h) => {
           const list = [resolve(h)];
           try { list.push(resolvePathThroughSymlinks(h)); } catch { /* ignore */ }
           return list;
         }),
       ])]
-    : resolveDefaultGoodVibesHomes(env);
+    : resolveDefaultGoodVibesHomes(trustedEnv);
 
   const normalizedToolName = input.toolName.trim().toLowerCase();
   const baseToolName = normalizedToolName.includes(':')

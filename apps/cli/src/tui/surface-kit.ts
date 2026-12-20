@@ -440,9 +440,58 @@ function drawHintRow(canvas: SurfaceCanvas, x: number, y: number, row: readonly 
   return cx;
 }
 
+export interface ModalFrameLayout {
+  readonly geometry: ModalGeometry;
+  readonly l: number;
+  readonly r: number;
+  readonly t: number;
+  readonly top: number;
+  readonly bottom: number;
+  readonly hintTop: number;
+  readonly hintRows: readonly (readonly KitHint[])[];
+  readonly innerWidth: number;
+  readonly bodyHeight: number;
+}
+
+export function computeModalFrameLayout(
+  screenW: number,
+  screenH: number,
+  options: Pick<ModalOptions, 'width' | 'height' | 'center' | 'hints'> = {},
+): ModalFrameLayout {
+  const geometry = modalGeometry(screenW, screenH, options);
+  const { w, h } = geometry;
+  const l = Math.min(MODAL_PAD_X, Math.max(1, Math.floor((w - 6) / 2)));
+  const r = Math.max(l, w - l - 1);
+  const titleRow = 2;
+  const hints = options.hints ?? [];
+  const innerW = Math.max(0, r - l + 1);
+  const hintBudget = innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
+  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget)) : [];
+  const lastHintRow = h - 1;
+  const hintTop = hintRows.length > 0 ? Math.max(titleRow + 1, lastHintRow - hintRows.length + 1) : lastHintRow;
+  const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - 2 : lastHintRow);
+  const top = titleRow + 2;
+  const canvasHeight = h + 2;
+  const innerWidth = Math.max(0, Math.min(w - l, r - l + 1));
+  const bodyHeight = Math.max(0, Math.min(canvasHeight - 1 - top, bottom - top + 1));
+  return {
+    geometry,
+    l,
+    r,
+    t: titleRow,
+    top,
+    bottom,
+    hintTop,
+    hintRows,
+    innerWidth,
+    bodyHeight,
+  };
+}
+
 export function beginModal(screenW: number, screenH: number, options: ModalOptions): ModalFrame {
   const t = resolveKitTokens(options.tokens, options.isLight);
-  const geometry = modalGeometry(screenW, screenH, options);
+  const layout = computeModalFrameLayout(screenW, screenH, options);
+  const { geometry, l, r, t: titleRow, top, bottom, hintTop, hintRows } = layout;
   const { w, h } = geometry;
   const canvas = new SurfaceCanvas(w, h + 2, t);
   canvas.compact = screenW < NARROW_MODAL_BREAKPOINT;
@@ -455,17 +504,6 @@ export function beginModal(screenW: number, screenH: number, options: ModalOptio
     canvas.lines[0]![q] = { ...createEmptyCell(), char: '▄', fg: gradientAt(capFrom, capTo, q, w), bg: '', chrome: true };
     canvas.lines[h + 1]![q] = { ...createEmptyCell(), char: '▀', fg: t.backgroundPanel, bg: '', chrome: true };
   }
-
-  const l = Math.min(MODAL_PAD_X, Math.max(1, Math.floor((w - 6) / 2)));
-  const r = Math.max(l, w - l - 1);
-  const titleRow = 2;
-  const hints = options.hints ?? [];
-  const innerW = Math.max(0, r - l + 1);
-  const hintBudget = innerW >= 60 ? innerW - HINT_RIGHT_RESERVE : innerW;
-  const hintRows = hints.length > 0 ? layoutHintRows(hints, Math.max(10, hintBudget)) : [];
-  const lastHintRow = h - 1;
-  const hintTop = hintRows.length > 0 ? Math.max(titleRow + 1, lastHintRow - hintRows.length + 1) : lastHintRow;
-  const bottom = Math.min(lastHintRow, hintRows.length > 0 ? hintTop - 2 : lastHintRow);
 
   const escW = options.escKey === false ? 0 : keycapWidth('esc') + 2;
   let tx = l;
@@ -493,7 +531,7 @@ export function beginModal(screenW: number, screenH: number, options: ModalOptio
     l,
     r,
     t: titleRow,
-    top: titleRow + 2,
+    top,
     bottom,
     hintTop,
     hintRows,

@@ -2775,26 +2775,48 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     }
   });
 
-  test('regressions: commitWorkPlanTasks retains newest 200 finished tasks in one batch and same-ms consolidate keeps newest node', () => {
+  test('regressions: commitWorkPlanTasks retains newest 200 finished tasks across bounded batches at identical updated_at, enforces batch cap, and same-ms consolidate keeps newest node', () => {
     const db = new Database(':memory:');
     try {
       const store = new KnowledgeGraphStore(db);
 
-      // 1. 205 finished tasks committed in a single batch (identical updated_at) retains task_006..task_205 and deletes task_001..task_005
+      // 1a. Batches exceeding MAX_WORK_PLAN_BATCH_SIZE (100) MUST be refused
       const batchUpserts = Array.from({ length: 205 }, (_, i) => ({
         taskId: `task_${String(i + 1).padStart(3, '0')}`,
         status: 'completed',
         sortOrder: i + 1,
         task: { title: `Finished task ${i + 1}` },
       }));
-      const commitRes = store.commitWorkPlanTasks({
+      expect(() =>
+        store.commitWorkPlanTasks({
+          spaceId: 'proj-r11',
+          workPlanId: 'plan-r11',
+          upserts: batchUpserts,
+          now: 1_700_000_000_000,
+        }),
+      ).toThrow(/exceeds maximum batch size/i);
+
+      // 1b. 205 finished tasks committed with identical updated_at across bounded <=100 batches retains task_006..task_205 and deletes task_001..task_005
+      const c1 = store.commitWorkPlanTasks({
         spaceId: 'proj-r11',
         workPlanId: 'plan-r11',
-        upserts: batchUpserts,
+        upserts: batchUpserts.slice(0, 100),
         now: 1_700_000_000_000,
       });
-      expect(commitRes.upserted).toBe(205);
-      expect(commitRes.reclaimed).toBe(5);
+      const c2 = store.commitWorkPlanTasks({
+        spaceId: 'proj-r11',
+        workPlanId: 'plan-r11',
+        upserts: batchUpserts.slice(100, 200),
+        now: 1_700_000_000_000,
+      });
+      const c3 = store.commitWorkPlanTasks({
+        spaceId: 'proj-r11',
+        workPlanId: 'plan-r11',
+        upserts: batchUpserts.slice(200),
+        now: 1_700_000_000_000,
+      });
+      expect(c1.upserted + c2.upserted + c3.upserted).toBe(205);
+      expect(c1.reclaimed + c2.reclaimed + c3.reclaimed).toBe(5);
 
       const retained = store.listWorkPlanTasks('proj-r11', 'plan-r11');
       expect(retained).toHaveLength(200);

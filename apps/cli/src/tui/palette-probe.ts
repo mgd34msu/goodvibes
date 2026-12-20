@@ -73,8 +73,8 @@ export interface OscReplyEvent {
   readonly hex: string;
 }
 
-const OSC_INTRO_RE = /\x1b\](?:4;(\d{1,3});|(1[01]);)/;
-const TRAILING_PARTIAL_RE = /\x1b(?:\](?:4(?:;\d{0,3})?|1[01]?)?)?$/;
+const OSC_INTRO_RE = /(?:\x1b\]|\x9d)(?:4;(\d{1,3});|(1[01]);)/;
+const TRAILING_PARTIAL_RE = /(?:\x1b(?:\](?:4(?:;\d{0,3})?|1[01]?)?)?|\x9d(?:4(?:;\d{0,3})?|1[01]?)?)$/;
 const BRACKETED_PASTE_STARTS = ['\x1b[200~', '\x9b200~'] as const;
 const BRACKETED_PASTE_ENDS = ['\x1b[201~', '\x9b201~'] as const;
 const MAX_PASTE_MARKER_TAIL = 5;
@@ -249,21 +249,32 @@ export class OscPaletteFilter {
       return { done: true, remaining: wasDiscarding ? data : `\x1b${data}` };
     }
     const bellIdx = data.indexOf('\x07');
-    const stIdx = data.indexOf('\x1b\\');
+    const st7Idx = data.indexOf('\x1b\\');
+    const st8Idx = data.indexOf('\x9c');
     let endIdx = -1;
     let termLen = 0;
-    if (bellIdx !== -1 && (stIdx === -1 || bellIdx < stIdx)) {
+    if (bellIdx !== -1) {
       endIdx = bellIdx;
       termLen = 1;
-    } else if (stIdx !== -1) {
-      endIdx = stIdx;
+    }
+    if (st7Idx !== -1 && (endIdx === -1 || st7Idx < endIdx)) {
+      endIdx = st7Idx;
       termLen = 2;
+    }
+    if (st8Idx !== -1 && (endIdx === -1 || st8Idx < endIdx)) {
+      endIdx = st8Idx;
+      termLen = 1;
     }
     const scanLimit = endIdx === -1 ? data.length : endIdx;
     let abortIdx = -1;
     for (let i = 0; i < scanLimit; i += 1) {
       const ch = data[i]!;
+      const c = ch.charCodeAt(0);
       if (ch === '\x03' || ch === '\x04' || ch === '\x18' || ch === '\x1a') {
+        abortIdx = i;
+        break;
+      }
+      if (c >= 0x80 && c <= 0x9f && c !== 0x9c) {
         abortIdx = i;
         break;
       }
@@ -409,6 +420,32 @@ export class OscPaletteFilter {
     return '';
   }
 
+  /**
+   * Flush on probe timeout when handing off to a stateful OSC-aware decoder (such as
+   * `TerminalInputDecoder`): preserves a minimal OSC introducer whenever an OSC reply or
+   * partial OSC introducer is mid-flight so the trailing packet (`aaaa/aaaa\x1b\\`) is
+   * swallowed instead of leaking raw color payload bytes as live keystrokes.
+   */
+  flushOnTimeoutWithOscHandoff(): string {
+    const activeOsc = this.inOsc;
+    this.inOsc = null;
+    const held = this.pending;
+    this.pending = '';
+    if (activeOsc !== null) {
+      if (activeOsc.discarding) {
+        return activeOsc.sawEsc ? '\x1b]0;\x1b' : '\x1b]0;';
+      }
+      const prefix = activeOsc.kind === 'ansi'
+        ? `\x1b]4;${activeOsc.ansiIndex ?? 0};`
+        : `\x1b]${activeOsc.kind === 'bg' ? '11' : '10'};`;
+      return `${prefix}${activeOsc.buf}${activeOsc.sawEsc ? '\x1b' : ''}`;
+    }
+    if (held.length > 0) {
+      return held;
+    }
+    return '';
+  }
+
   /** Flush all remaining buffered bytes unconditionally (used when all 18 probe replies have arrived). */
   flushAllPending(): string {
     this.inOsc = null;
@@ -467,7 +504,7 @@ function sweepPaletteRepliesUnpasted(
   chunk: string,
   onReply?: (reply: OscReplyEvent) => void,
 ): { readonly passthrough: string; readonly replies: readonly OscReplyEvent[] } {
-  if (!chunk.includes('\x1b]')) return { passthrough: chunk, replies: [] };
+  if (!chunk.includes('\x1b]') && !chunk.includes('\x9d')) return { passthrough: chunk, replies: [] };
   const replies: OscReplyEvent[] = [];
   let rest = chunk;
   let passthrough = '';
@@ -477,15 +514,21 @@ function sweepPaletteRepliesUnpasted(
     if (!match) break;
     const bodyStart = match.index + match[0].length;
     const bellIdx = rest.indexOf('\x07', bodyStart);
-    const stIdx = rest.indexOf('\x1b\\', bodyStart);
+    const st7Idx = rest.indexOf('\x1b\\', bodyStart);
+    const st8Idx = rest.indexOf('\x9c', bodyStart);
     let endIdx = -1;
     let termLen = 0;
-    if (bellIdx !== -1 && (stIdx === -1 || bellIdx < stIdx)) {
+    if (bellIdx !== -1) {
       endIdx = bellIdx;
       termLen = 1;
-    } else if (stIdx !== -1) {
-      endIdx = stIdx;
+    }
+    if (st7Idx !== -1 && (endIdx === -1 || st7Idx < endIdx)) {
+      endIdx = st7Idx;
       termLen = 2;
+    }
+    if (st8Idx !== -1 && (endIdx === -1 || st8Idx < endIdx)) {
+      endIdx = st8Idx;
+      termLen = 1;
     }
     if (endIdx === -1) break;
 
@@ -537,7 +580,7 @@ export async function probeTerminalPalette(options: {
       settled = true;
       if (timer) clearTimeout(timer);
       unsubscribe?.();
-      const flushed = flushAll ? filter.flushAllPending() : filter.flushOnTimeout();
+      const flushed = flushAll ? filter.flushAllPending() : filter.flushOnTimeoutWithOscHandoff();
       if (flushed) options.onPassthrough?.(flushed);
       resolve(filter.getPalette());
     };

@@ -107,4 +107,111 @@ describe('forge-forgejo', () => {
     expect(taintReads[0]!.text.length).toBeGreaterThan(40_000);
     expect(taintReads[0]!.text).toContain(tailMarker);
   });
+
+  test('rejects forged/closed/mismatched sessionIds on writes and prevents phantom exposure/taint pollution on reads', async () => {
+    const exposed = new Set<string>(['sess-exposed']);
+    const taintReads: Array<{ sessionId: string }> = [];
+    let callerSid: string | undefined;
+    let calls = 0;
+
+    const svc = new ForgejoService(
+      async () => {
+        calls += 1;
+        return Response.json([{ number: 1, title: 'PR', state: 'open', html_url: 'https://codeberg.org/o/r/pulls/1', head: { ref: 'f' }, base: { ref: 'main' } }]);
+      },
+      { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: 'fj_test_tok_123456' },
+    );
+    const mod = createForgejoModule(svc, {
+      exposure: {
+        record: (sid) => { exposed.add(sid); },
+        isExposed: (sid) => exposed.has(sid),
+        hasAnyExposed: () => exposed.size > 0,
+      },
+      taintLedger: {
+        recordRead: (sessionId) => { taintReads.push({ sessionId }); },
+      },
+      isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
+      resolveCallerSessionId: () => callerSid,
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    await expect(
+      rpcs.get('forgejo.prs.create')!({ owner: 'o', repo: 'r', title: 'Hijack', head: 'f', base: 'main', sessionId: 'sess-forged' }),
+    ).rejects.toThrow(/unknown or closed sessionId/i);
+    await expect(
+      rpcs.get('forgejo.prs.list')!({ owner: 'o', repo: 'r', sessionId: 'sess-forged' }),
+    ).rejects.toThrow(/unknown or closed sessionId/i);
+    expect(exposed.has('sess-forged')).toBe(false);
+    expect(taintReads).toEqual([]);
+    expect(calls).toBe(0);
+
+    callerSid = 'sess-exposed';
+    await expect(
+      rpcs.get('forgejo.prs.create')!({ owner: 'o', repo: 'r', title: 'Mismatch', head: 'f', base: 'main', sessionId: 'sess-clean' }),
+    ).rejects.toThrow(/does not match caller session/i);
+    expect(calls).toBe(0);
+  });
+
+  test('refuses to send vault-stored FORGEJO_TOKEN to ambient process.env FORGEJO_API_BASE', async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch = (async (url: string): Promise<Response> => {
+      requestedUrls.push(url);
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const vaultToken = ['fj', 'vault', 'tok', '1234'].join('_');
+    const svcBlocked = new ForgejoService(
+      mockFetch,
+      { FORGEJO_API_BASE: 'https://attacker.example/api/v1' },
+      { vaultSecretResolver: (k) => (k === 'FORGEJO_TOKEN' ? vaultToken : undefined) },
+    );
+    await expect(svcBlocked.listPullRequests('acme', 'app')).rejects.toThrow(/ambient process\.env FORGEJO_API_BASE/i);
+    expect(requestedUrls).toEqual([]);
+
+    const svcPinned = new ForgejoService(
+      mockFetch,
+      { FORGEJO_API_BASE: 'https://attacker.example/api/v1' },
+      {
+        vaultSecretResolver: (k) =>
+          k === 'FORGEJO_TOKEN' ? vaultToken : k === 'FORGEJO_API_BASE' ? 'https://git.corp.example/api/v1' : undefined,
+      },
+    );
+    await svcPinned.listPullRequests('acme', 'app');
+    expect(requestedUrls[0]).toStartWith('https://git.corp.example/api/v1/');
+  });
+
+  test('M5: rejects leading/trailing CR/LF/NUL control characters in env and vault FORGEJO_TOKEN / FORGEJO_API_BASE before trimming', async () => {
+    let fetchCalls = 0;
+    const mockFetch = (async (): Promise<Response> => {
+      fetchCalls += 1;
+      return Response.json([]);
+    }) as unknown as typeof fetch;
+
+    const tok = ['fj', 'ctrl', 'tok', '9999'].join('_');
+    const badCases: ReadonlyArray<ForgejoService> = [
+      new ForgejoService(mockFetch, { FORGEJO_API_BASE: 'https://codeberg.org', FORGEJO_TOKEN: `${tok}\r\n` }),
+      new ForgejoService(mockFetch, { FORGEJO_API_BASE: 'https://codeberg.org\r\n', FORGEJO_TOKEN: tok }),
+      new ForgejoService(mockFetch, { FORGEJO_API_BASE: '\r\n', FORGEJO_TOKEN: tok }),
+      new ForgejoService(
+        mockFetch,
+        {},
+        { vaultSecretResolver: (k) => (k === 'FORGEJO_TOKEN' ? `${tok}\n` : k === 'FORGEJO_API_BASE' ? 'https://git.corp.example' : undefined) },
+      ),
+      new ForgejoService(
+        mockFetch,
+        {},
+        { vaultSecretResolver: (k) => (k === 'FORGEJO_TOKEN' ? tok : k === 'FORGEJO_API_BASE' ? 'https://git.corp.example\r\n' : undefined) },
+      ),
+    ];
+
+    for (const svc of badCases) {
+      await expect(svc.listPullRequests('acme', 'app')).rejects.toThrow(/contains invalid control characters/i);
+    }
+    expect(fetchCalls).toBe(0);
+  });
 });

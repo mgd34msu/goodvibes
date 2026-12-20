@@ -97,6 +97,7 @@ export interface TriggerEngineOptions {
   readonly useBubblewrap?: boolean | undefined;
   readonly boundary?: 'required' | 'host-allowed' | undefined;
   readonly isolateNetwork?: boolean | undefined;
+  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 export const DEFAULT_MAX_CONCURRENT_TRIGGER_RUNS = 8;
@@ -157,28 +158,29 @@ interface OriginSessionDbRow {
   readonly expires_at: number;
 }
 
-function redactExtractorSpec(spec: ExtractorSpec): ExtractorSpec {
+function redactExtractorSpec(spec: ExtractorSpec, extraSecrets?: readonly string[]): ExtractorSpec {
   switch (spec.kind) {
     case 'raw':
       return spec;
     case 'jsonpath':
-      return { kind: 'jsonpath', path: redactLocalText(spec.path) };
+      return { kind: 'jsonpath', path: redactLocalText(spec.path, extraSecrets) };
     case 'regex':
       return {
         kind: 'regex',
-        pattern: redactLocalText(spec.pattern),
+        pattern: redactLocalText(spec.pattern, extraSecrets),
         ...(spec.group !== undefined ? { group: spec.group } : {}),
       };
     case 'jq':
-      return { kind: 'jq', expr: redactLocalText(spec.expr) };
+      return { kind: 'jq', expr: redactLocalText(spec.expr, extraSecrets) };
   }
 }
 
-function redactTriggerObservation(obs: TriggerObservation): TriggerObservation {
-  const redactedValue = redactValue(obs.value, 'local') as TriggerObservation['value'];
+function redactTriggerObservation(obs: TriggerObservation, extraSecrets?: readonly string[]): TriggerObservation {
+  const redactOpts = extraSecrets && extraSecrets.length > 0 ? { secretValues: extraSecrets } : undefined;
+  const redactedValue = redactValue(obs.value, 'local', redactOpts) as TriggerObservation['value'];
   const rawStable = stableText(redactedValue);
-  const redactedStable = redactLocalText(rawStable);
-  const redactedText = redactLocalText(obs.text);
+  const redactedStable = redactLocalText(rawStable, extraSecrets);
+  const redactedText = redactLocalText(obs.text, extraSecrets);
   const safeValue: TriggerObservation['value'] = redactedStable !== rawStable ? redactedStable : redactedValue;
   const safeHash = obs.truncated === true
     ? obs.hash
@@ -195,18 +197,18 @@ function redactTriggerObservation(obs: TriggerObservation): TriggerObservation {
   };
 }
 
-export function redactTriggerRule(rule: TriggerRule): TriggerRule {
+export function redactTriggerRule(rule: TriggerRule, extraSecrets?: readonly string[]): TriggerRule {
   return {
     ...rule,
-    name: redactLocalText(rule.name),
-    eventType: redactLocalText(rule.eventType),
-    actionPrompt: redactLocalText(rule.actionPrompt),
-    ...(rule.contains !== undefined ? { contains: redactLocalText(rule.contains) } : {}),
-    ...(rule.targetValue !== undefined ? { targetValue: redactLocalText(rule.targetValue) } : {}),
-    ...(rule.fromValue !== undefined ? { fromValue: redactLocalText(rule.fromValue) } : {}),
-    ...(rule.extractor !== undefined ? { extractor: redactExtractorSpec(rule.extractor) } : {}),
-    ...(rule.grantApprovedAction !== undefined ? { grantApprovedAction: redactApprovedAction(rule.grantApprovedAction) } : {}),
-    ...(rule.lastObservation !== undefined ? { lastObservation: redactTriggerObservation(rule.lastObservation) } : {}),
+    name: redactLocalText(rule.name, extraSecrets),
+    eventType: redactLocalText(rule.eventType, extraSecrets),
+    actionPrompt: redactLocalText(rule.actionPrompt, extraSecrets),
+    ...(rule.contains !== undefined ? { contains: redactLocalText(rule.contains, extraSecrets) } : {}),
+    ...(rule.targetValue !== undefined ? { targetValue: redactLocalText(rule.targetValue, extraSecrets) } : {}),
+    ...(rule.fromValue !== undefined ? { fromValue: redactLocalText(rule.fromValue, extraSecrets) } : {}),
+    ...(rule.extractor !== undefined ? { extractor: redactExtractorSpec(rule.extractor, extraSecrets) } : {}),
+    ...(rule.grantApprovedAction !== undefined ? { grantApprovedAction: redactApprovedAction(rule.grantApprovedAction, extraSecrets) } : {}),
+    ...(rule.lastObservation !== undefined ? { lastObservation: redactTriggerObservation(rule.lastObservation, extraSecrets) } : {}),
   };
 }
 
@@ -252,6 +254,7 @@ export class TriggerEngine {
   private readonly useBubblewrap?: boolean | undefined;
   private readonly boundary?: 'required' | 'host-allowed' | undefined;
   private readonly isolateNetwork?: boolean | undefined;
+  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly maxConcurrentTriggerRuns: number;
   private readonly originSessionTtlMs: number;
   private activeTriggerRuns = 0;
@@ -266,6 +269,7 @@ export class TriggerEngine {
     this.useBubblewrap = options?.useBubblewrap;
     this.boundary = options?.boundary;
     this.isolateNetwork = options?.isolateNetwork;
+    this.getExtraSecrets = options?.getExtraSecrets;
     const rawCap = options?.maxConcurrentTriggerRuns ?? DEFAULT_MAX_CONCURRENT_TRIGGER_RUNS;
     this.maxConcurrentTriggerRuns = Math.max(
       1,
@@ -504,12 +508,16 @@ export class TriggerEngine {
     }
   }
 
+  private extraSecrets(): readonly string[] | undefined {
+    return this.getExtraSecrets?.();
+  }
+
   // ---- Action Grants ----
 
   registerGrant(input: RegisterGrantInput): TriggerActionGrant {
     if (this.disposed) throw new Error('TriggerEngine is disposed');
     const previous = this.getGrant(input.id.trim());
-    const grant = createActionGrant(input, previous);
+    const grant = createActionGrant(input, previous, this.extraSecrets());
     this.db.query(`
       INSERT OR REPLACE INTO mod_trigger_grants
       (id, description, command, args_json, cwd, created_at, confirmed_at, confirmed_by, digest, approved_action_json)
@@ -557,10 +565,11 @@ export class TriggerEngine {
     const rows = this.db.query<GrantDbRow, []>(
       'SELECT * FROM mod_trigger_grants ORDER BY confirmed_at DESC, rowid DESC',
     ).all();
+    const extra = this.extraSecrets();
     const result: TriggerActionGrant[] = [];
     for (const r of rows) {
       const g = this.getGrant(r.id);
-      if (g) result.push(redactActionGrant(g));
+      if (g) result.push(redactActionGrant(g, extra));
     }
     return result;
   }
@@ -612,6 +621,7 @@ export class TriggerEngine {
         ...(this.useBubblewrap !== undefined ? { useBubblewrap: this.useBubblewrap } : {}),
         ...(this.boundary !== undefined ? { boundary: this.boundary } : {}),
         ...(this.isolateNetwork !== undefined ? { isolateNetwork: this.isolateNetwork } : {}),
+        ...(this.getExtraSecrets !== undefined ? { getExtraSecrets: this.getExtraSecrets } : {}),
         signal: controller.signal,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(options?.requirePinnedAction !== undefined ? { requirePinnedAction: options.requirePinnedAction } : {}),
@@ -639,13 +649,14 @@ export class TriggerEngine {
     readonly maxPerHour?: number | undefined;
   }): TriggerRule {
     if (this.disposed) throw new Error('TriggerEngine is disposed');
-    const name = redactLocalText(input.name.trim());
-    const eventType = redactLocalText(input.eventType.trim());
-    const actionPrompt = redactLocalText(input.actionPrompt.trim());
+    const extra = this.extraSecrets();
+    const name = redactLocalText(input.name.trim(), extra);
+    const eventType = redactLocalText(input.eventType.trim(), extra);
+    const actionPrompt = redactLocalText(input.actionPrompt.trim(), extra);
     const operator: TriggerRuleOperator = input.operator ?? 'contains';
     const rawTarget = input.targetValue ?? input.contains;
-    const targetValue = rawTarget !== undefined ? redactLocalText(rawTarget) : undefined;
-    const fromValue = input.fromValue !== undefined ? redactLocalText(input.fromValue) : undefined;
+    const targetValue = rawTarget !== undefined ? redactLocalText(rawTarget, extra) : undefined;
+    const fromValue = input.fromValue !== undefined ? redactLocalText(input.fromValue, extra) : undefined;
     if (!name || !eventType || !actionPrompt) {
       throw new Error('Trigger name, eventType, and actionPrompt cannot be empty');
     }
@@ -657,7 +668,7 @@ export class TriggerEngine {
     let safeExtractor: ExtractorSpec | undefined;
     if (input.extractor) {
       validateExtractorSpec(input.extractor);
-      safeExtractor = redactExtractorSpec(input.extractor);
+      safeExtractor = redactExtractorSpec(input.extractor, extra);
       validateExtractorSpec(safeExtractor);
     }
 
@@ -714,7 +725,7 @@ export class TriggerEngine {
       cooldownMs,
       ...(maxPerHour !== undefined ? { maxPerHour } : {}),
       enabled: true,
-    });
+    }, extra);
   }
 
   private listRaw(): TriggerRule[] {
@@ -748,7 +759,8 @@ export class TriggerEngine {
   }
 
   list(): TriggerRule[] {
-    return this.listRaw().map(redactTriggerRule);
+    const extra = this.extraSecrets();
+    return this.listRaw().map((rule) => redactTriggerRule(rule, extra));
   }
 
   delete(id: string): boolean {
@@ -767,15 +779,16 @@ export class TriggerEngine {
       : this.db.query<FiringDbRow, [number]>(
           'SELECT * FROM mod_trigger_firings ORDER BY fired_at DESC, rowid DESC LIMIT ?',
         ).all(cap);
+    const extra = this.extraSecrets();
     return rows.map((r) => ({
       id: r.id,
       triggerId: r.trigger_id,
-      eventType: redactLocalText(r.event_type),
+      eventType: redactLocalText(r.event_type, extra),
       observationHash: r.observation_hash,
-      observationSample: redactLocalText(r.observation_sample),
+      observationSample: redactLocalText(r.observation_sample, extra),
       ...(r.grant_id !== null ? { grantId: r.grant_id } : {}),
       status: r.status as TriggerFiringRecord['status'],
-      ...(r.detail !== null ? { detail: redactLocalText(r.detail) } : {}),
+      ...(r.detail !== null ? { detail: redactLocalText(r.detail, extra) } : {}),
       firedAt: r.fired_at,
     }));
   }
@@ -792,9 +805,11 @@ export class TriggerEngine {
   }
 
   private redactFullObservation(obs: TriggerObservation): TriggerObservation {
-    const redactedValue = redactValue(obs.value, 'local') as TriggerObservation['value'];
+    const extra = this.extraSecrets();
+    const redactOpts = extra && extra.length > 0 ? { secretValues: extra } : undefined;
+    const redactedValue = redactValue(obs.value, 'local', redactOpts) as TriggerObservation['value'];
     const rawStable = stableText(redactedValue);
-    const redactedText = redactLocalText(rawStable);
+    const redactedText = redactLocalText(rawStable, extra);
     const safeValue: TriggerObservation['value'] = redactedText !== rawStable ? redactedText : redactedValue;
     const safeHash = obs.truncated === true ? observationHash(obs) : textHash(redactedText);
     return {
@@ -821,9 +836,10 @@ export class TriggerEngine {
     detail?: string,
   ): string {
     const id = `fire_${randomUUID().slice(0, 10)}`;
-    const safeEventType = redactLocalText(eventType.trim());
+    const extra = this.extraSecrets();
+    const safeEventType = redactLocalText(eventType.trim(), extra);
     const stored = this.redactObservationForStorage(obs);
-    const safeDetail = detail !== undefined ? redactLocalText(detail) : null;
+    const safeDetail = detail !== undefined ? redactLocalText(detail, extra) : null;
     this.db.query(`
       INSERT INTO mod_trigger_firings
       (id, trigger_id, event_type, observation_hash, observation_sample, grant_id, status, detail, fired_at)
@@ -895,7 +911,7 @@ export class TriggerEngine {
     detail?: string,
   ): void {
     if (this.disposed) return;
-    const safeDetail = detail !== undefined ? redactLocalText(detail) : null;
+    const safeDetail = detail !== undefined ? redactLocalText(detail, this.extraSecrets()) : null;
     try {
       this.db.query('UPDATE mod_trigger_firings SET status = ?, detail = ? WHERE id = ?').run(
         status,
@@ -927,7 +943,8 @@ export class TriggerEngine {
     readonly firingId: string;
   }> {
     if (this.disposed) return [];
-    const safeEventType = redactLocalText(eventType.trim());
+    const extra = this.extraSecrets();
+    const safeEventType = redactLocalText(eventType.trim(), extra);
     const runAtomic = this.db.transaction(() => {
       const matches: Array<{
         readonly rule: TriggerRule;
@@ -937,7 +954,7 @@ export class TriggerEngine {
       let cachedSafePayload: string | undefined;
       const getSafePayload = (): string => {
         if (cachedSafePayload === undefined) {
-          cachedSafePayload = redactPayloadForExtraction(payloadText);
+          cachedSafePayload = redactPayloadForExtraction(payloadText, extra);
         }
         return cachedSafePayload;
       };
@@ -1007,9 +1024,10 @@ export class TriggerEngine {
     if (originSessionId && this.isTriggerOriginSession(originSessionId, now)) {
       return [];
     }
+    const extra = this.extraSecrets();
     return this.evaluateInternal(eventType, payloadText, now, false).map((m) => ({
       ...m,
-      rule: redactTriggerRule(m.rule),
+      rule: redactTriggerRule(m.rule, extra),
     }));
   }
 
@@ -1034,9 +1052,10 @@ export class TriggerEngine {
     }
     const matched = this.evaluateInternal(eventType, payloadText, now, true);
     const outcomes: TriggerEvaluationOutcome[] = [];
+    const extra = this.extraSecrets();
     for (const m of matched) {
       if (this.disposed) break;
-      const safeRule = redactTriggerRule(m.rule);
+      const safeRule = redactTriggerRule(m.rule, extra);
       if (m.rule.grantId) {
         if (!m.rule.grantApprovedAction) {
           const corruptMsg = `Trigger "${m.rule.id}" is missing a valid independently pinned action record for grant "${m.rule.grantId}"; refusing to fire`;
@@ -1083,11 +1102,12 @@ export class TriggerEngine {
             { requirePinnedAction: true },
           );
           if (this.disposed) break;
+          const postExtra = this.extraSecrets();
           const safeRes: GrantExecutionResult = {
             ...res,
-            stdout: redactLocalText(res.stdout),
-            stderr: redactLocalText(res.stderr),
-            ...(res.error !== undefined ? { error: redactLocalText(res.error) } : {}),
+            stdout: redactLocalText(res.stdout, postExtra),
+            stderr: redactLocalText(res.stderr, postExtra),
+            ...(res.error !== undefined ? { error: redactLocalText(res.error, postExtra) } : {}),
           };
           const status: TriggerFiringRecord['status'] = safeRes.ok
             ? 'grant_executed'
@@ -1100,7 +1120,7 @@ export class TriggerEngine {
           outcomes.push({ rule: safeRule, observation: m.observation, firingId: m.firingId, grantResult: safeRes });
         } catch (err) {
           if (this.disposed) break;
-          const errMsg = redactLocalText(err instanceof Error ? err.message : String(err));
+          const errMsg = redactLocalText(err instanceof Error ? err.message : String(err), this.extraSecrets());
           this.updateFiringStatus(m.firingId, 'grant_failed', errMsg.slice(0, 240));
           outcomes.push({
             rule: safeRule,
@@ -1136,8 +1156,13 @@ export class TriggerEngine {
     if (!this.streamWatchers.has(id) && this.streamWatchers.size >= 64) {
       throw new Error('Maximum stream watcher limit (64) reached');
     }
-    const safeEventType = redactLocalText(config.eventType.trim());
-    const proc = new StreamLineProcessor({ ...config, id, eventType: safeEventType });
+    const safeEventType = redactLocalText(config.eventType.trim(), this.extraSecrets());
+    const proc = new StreamLineProcessor({
+      ...config,
+      id,
+      eventType: safeEventType,
+      getExtraSecrets: config.getExtraSecrets ?? this.getExtraSecrets,
+    });
     this.streamWatchers.set(id, proc);
     return { id, eventType: proc.eventType };
   }
@@ -1502,7 +1527,7 @@ export function createTriggersModule(
           cwd: z.string().trim().min(1).optional(),
           confirmedBy: z.string().trim().min(1).max(128),
         }),
-        handler: async (p) => redactActionGrant(assertActive().registerGrant(p)),
+        handler: async (p) => redactActionGrant(assertActive().registerGrant(p), options?.getExtraSecrets?.()),
       });
       ctx.registerRpc({
         method: 'triggers.grants.list',

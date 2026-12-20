@@ -301,7 +301,11 @@ const DEFAULT_MAX_CAPTURE_TOTAL_BYTES = 8 * 1024 * 1024;
 function walkPluginDirectorySnapshot(
   pluginDir: string,
   mainFile = 'index.js',
-  capture?: { readonly maxFileBytes: number; readonly maxTotalBytes: number },
+  capture?: {
+    readonly maxFileBytes: number;
+    readonly maxTotalBytes: number;
+    readonly shouldCapture?: ((relPosix: string, size: number) => boolean) | undefined;
+  },
 ): CapturedPluginDirectorySnapshot {
   const rootReal = realpathSync(resolve(pluginDir));
   const normalizedMain = posix.normalize(mainFile.replaceAll('\\', '/')).replace(/^\.\//, '');
@@ -345,7 +349,12 @@ function walkPluginDirectorySnapshot(
       if (shouldHashCode) {
         files[relPosix] = digest;
       }
-      if (capture && bytes.byteLength <= capture.maxFileBytes && totalCapturedBytes + bytes.byteLength <= capture.maxTotalBytes) {
+      if (
+        capture
+        && (!capture.shouldCapture || capture.shouldCapture(relPosix, bytes.byteLength))
+        && bytes.byteLength <= capture.maxFileBytes
+        && totalCapturedBytes + bytes.byteLength <= capture.maxTotalBytes
+      ) {
         fileContents[relPosix] = bytes;
         totalCapturedBytes += bytes.byteLength;
       }
@@ -395,11 +404,16 @@ export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'in
 export function capturePluginDirectorySnapshot(
   pluginDir: string,
   mainFile = 'index.js',
-  opts?: { readonly maxFileBytes?: number | undefined; readonly maxTotalBytes?: number | undefined },
+  opts?: {
+    readonly maxFileBytes?: number | undefined;
+    readonly maxTotalBytes?: number | undefined;
+    readonly shouldCapture?: ((relPosix: string, size: number) => boolean) | undefined;
+  },
 ): CapturedPluginDirectorySnapshot {
   return walkPluginDirectorySnapshot(pluginDir, mainFile, {
     maxFileBytes: opts?.maxFileBytes ?? DEFAULT_MAX_CAPTURE_FILE_BYTES,
     maxTotalBytes: opts?.maxTotalBytes ?? DEFAULT_MAX_CAPTURE_TOTAL_BYTES,
+    ...(opts?.shouldCapture ? { shouldCapture: opts.shouldCapture } : {}),
   });
 }
 
@@ -469,6 +483,7 @@ export interface PluginSignatureVerificationResult {
   readonly codeVerified: boolean;
   readonly signatureFingerprint?: string | undefined;
   readonly aggregateDigest?: string | undefined;
+  readonly snapshot?: PluginDirectorySnapshot | undefined;
 }
 
 /**
@@ -587,6 +602,7 @@ export function validatePluginSignature(
     codeVerified: true,
     signatureFingerprint: fingerprint,
     aggregateDigest: snapshot.aggregateDigest,
+    snapshot,
   };
 }
 
@@ -682,23 +698,61 @@ export class PluginTrustStore {
 
   private load(): TrustFileShape {
     const empty = (): TrustFileShape => ({ version: 1, plugins: Object.create(null) as Record<string, PluginTrustRecord> });
-    if (!existsSync(this.filePath)) return empty();
     try {
-      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as unknown;
+      const raw = readRegularFileNoFollow(this.filePath, MAX_MANIFEST_BYTES).toString('utf8');
+      const parsed = JSON.parse(raw) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const obj = parsed as Record<string, unknown>;
         if (obj['version'] === 1 && obj['plugins'] && typeof obj['plugins'] === 'object' && !Array.isArray(obj['plugins'])) {
           const cleanPlugins: Record<string, PluginTrustRecord> = Object.create(null) as Record<string, PluginTrustRecord>;
           for (const [k, v] of Object.entries(obj['plugins'] as Record<string, unknown>)) {
             if (FORBIDDEN_PROTO_KEYS.has(k)) continue;
-            if (v && typeof v === 'object' && !Array.isArray(v)) {
-              cleanPlugins[k] = v as PluginTrustRecord;
+            if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+            const rec = v as Record<string, unknown>;
+            const tier = rec['tier'];
+            if (tier !== 'untrusted' && tier !== 'limited' && tier !== 'trusted') continue;
+            const pluginName = rec['pluginName'];
+            if (typeof pluginName !== 'string' || pluginName.trim().length === 0 || FORBIDDEN_PROTO_KEYS.has(pluginName)) {
+              continue;
             }
+            const kind = rec['kind'];
+            if (kind !== undefined && (typeof kind !== 'string' || kind.trim().length === 0)) continue;
+            const boundDir = rec['boundDir'];
+            if (boundDir !== undefined && (typeof boundDir !== 'string' || boundDir.trim().length === 0)) continue;
+            const contentDigest = rec['contentDigest'];
+            if (contentDigest !== undefined && (typeof contentDigest !== 'string' || !SHA256_DIGEST_RE.test(contentDigest))) {
+              continue;
+            }
+            const codeVerified = rec['codeVerified'];
+            if (codeVerified !== undefined && typeof codeVerified !== 'boolean') continue;
+            const grantedByRaw = rec['grantedBy'];
+            if (grantedByRaw !== undefined && grantedByRaw !== 'operator' && grantedByRaw !== 'signed-manifest') {
+              continue;
+            }
+            const updatedAtRaw = rec['updatedAt'];
+            if (updatedAtRaw !== undefined && typeof updatedAtRaw !== 'string') continue;
+            const sigFp = rec['signatureFingerprint'];
+            if (sigFp !== undefined && (typeof sigFp !== 'string' || sigFp.trim().length === 0)) continue;
+            const sigAlg = rec['signatureAlgorithm'];
+            if (sigAlg !== undefined && sigAlg !== 'ed25519-v1') continue;
+
+            cleanPlugins[k] = {
+              pluginName,
+              ...(kind !== undefined ? { kind } : {}),
+              tier,
+              updatedAt: updatedAtRaw ?? '',
+              grantedBy: grantedByRaw ?? 'operator',
+              ...(sigFp !== undefined ? { signatureFingerprint: sigFp } : {}),
+              ...(sigAlg !== undefined ? { signatureAlgorithm: sigAlg } : {}),
+              ...(codeVerified !== undefined ? { codeVerified } : {}),
+              ...(boundDir !== undefined ? { boundDir } : {}),
+              ...(contentDigest !== undefined ? { contentDigest } : {}),
+            };
           }
           return { version: 1, plugins: cleanPlugins };
         }
       }
-    } catch { /* corrupt store fails closed to empty */ }
+    } catch { /* missing, symlinked, oversize, or corrupt store fails closed to empty */ }
     return empty();
   }
 
@@ -716,6 +770,8 @@ export class PluginTrustStore {
       readonly kind?: string | undefined;
       readonly pluginDir?: string | undefined;
       readonly mainFile?: string | undefined;
+      readonly snapshot?: PluginDirectorySnapshot | undefined;
+      readonly expectedAggregateDigest?: string | undefined;
       readonly grantedBy?: 'operator' | 'signed-manifest' | undefined;
       readonly signatureFingerprint?: string | undefined;
       readonly codeVerified?: boolean | undefined;
@@ -724,20 +780,52 @@ export class PluginTrustStore {
     if (!pluginName || FORBIDDEN_PROTO_KEYS.has(pluginName)) {
       throw new Error(`Invalid plugin name: "${pluginName}"`);
     }
+    if (tier !== 'untrusted' && tier !== 'limited' && tier !== 'trusted') {
+      throw new Error(`Invalid plugin trust tier: "${String(tier)}"`);
+    }
     const split = splitQualifiedTrustName(pluginName);
     if (!split.id || FORBIDDEN_PROTO_KEYS.has(split.id)) {
       throw new Error(`Invalid plugin name: "${pluginName}"`);
     }
+    if (opts?.expectedAggregateDigest !== undefined && !SHA256_DIGEST_RE.test(opts.expectedAggregateDigest)) {
+      throw new Error(`Invalid expectedAggregateDigest: "${opts.expectedAggregateDigest}"`);
+    }
     let effectiveKind =
       opts?.kind?.trim()
       || split.kind
-      || inferBundleKindFromDir(opts?.pluginDir, split.id);
+      || inferBundleKindFromDir(opts?.pluginDir ?? opts?.snapshot?.rootRealpath, split.id);
     let boundDir: string | undefined;
     let contentDigest: string | undefined;
-    if (opts?.pluginDir) {
+    if (opts?.snapshot) {
+      if (!opts.snapshot.rootRealpath || !SHA256_DIGEST_RE.test(opts.snapshot.aggregateDigest)) {
+        throw new Error('Invalid plugin directory snapshot provided to setTrust()');
+      }
+      if (opts.pluginDir) {
+        const expectedRoot = realpathSync(resolve(opts.pluginDir));
+        if (opts.snapshot.rootRealpath !== expectedRoot) {
+          throw new Error(
+            `Snapshot root "${opts.snapshot.rootRealpath}" does not match pluginDir "${expectedRoot}"`,
+          );
+        }
+      }
+      if (opts.expectedAggregateDigest !== undefined && opts.snapshot.aggregateDigest !== opts.expectedAggregateDigest) {
+        throw new Error(
+          `Plugin directory snapshot digest mismatch (expected ${opts.expectedAggregateDigest}, got ${opts.snapshot.aggregateDigest})`,
+        );
+      }
+      boundDir = opts.snapshot.rootRealpath;
+      contentDigest = opts.snapshot.aggregateDigest;
+    } else if (opts?.pluginDir) {
       const snap = computePluginDirectorySnapshot(opts.pluginDir, opts.mainFile);
+      if (opts.expectedAggregateDigest !== undefined && snap.aggregateDigest !== opts.expectedAggregateDigest) {
+        throw new Error(
+          `Plugin directory contents changed during trust grant (expected ${opts.expectedAggregateDigest}, got ${snap.aggregateDigest})`,
+        );
+      }
       boundDir = snap.rootRealpath;
       contentDigest = snap.aggregateDigest;
+    } else if (opts?.expectedAggregateDigest !== undefined) {
+      throw new Error('expectedAggregateDigest requires pluginDir or snapshot');
     }
     const data = this.load();
     if (!effectiveKind) {
@@ -979,7 +1067,9 @@ export class PluginTrustStore {
       }
     }
     if (!record) return { effectiveTier: 'untrusted' };
-    if (record.tier === 'untrusted') return { effectiveTier: 'untrusted', record };
+    if (record.tier !== 'limited' && record.tier !== 'trusted') {
+      return { effectiveTier: 'untrusted', record };
+    }
 
     if (!pluginDir && !snap) {
       if (!record.boundDir || !record.contentDigest) {

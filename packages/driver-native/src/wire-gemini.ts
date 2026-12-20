@@ -16,7 +16,7 @@ import {
   classifyResponseStream,
   collectEndpointSecrets,
   fetchProviderOnce,
-  finiteNumber,
+  nonNegativeFiniteNumber,
   MAX_ACCUMULATED_RESPONSE_CHARS,
   MAX_NON_SSE_RESPONSE_BYTES,
   MAX_STREAM_TOOL_CALLS,
@@ -369,18 +369,18 @@ export async function callGemini(
         }
         const usageMetadata = asRecord(chunk['usageMetadata']);
         if (usageMetadata) {
-          const promptTokens = finiteNumber(usageMetadata['promptTokenCount']);
+          const promptTokens = nonNegativeFiniteNumber(usageMetadata['promptTokenCount']);
           if (promptTokens !== undefined) {
             inputTokens = promptTokens;
           }
-          const candTokens = finiteNumber(usageMetadata['candidatesTokenCount']);
-          const thoughtTokens = finiteNumber(usageMetadata['thoughtsTokenCount']);
+          const candTokens = nonNegativeFiniteNumber(usageMetadata['candidatesTokenCount']);
+          const thoughtTokens = nonNegativeFiniteNumber(usageMetadata['thoughtsTokenCount']);
           if (candTokens !== undefined) lastCandidatesTokens = candTokens;
           if (thoughtTokens !== undefined) lastThoughtsTokens = thoughtTokens;
           if (candTokens !== undefined || thoughtTokens !== undefined) {
             outputTokens = lastCandidatesTokens + lastThoughtsTokens;
           }
-          const cachedTokens = finiteNumber(usageMetadata['cachedContentTokenCount']);
+          const cachedTokens = nonNegativeFiniteNumber(usageMetadata['cachedContentTokenCount']);
           if (cachedTokens !== undefined) {
             cacheReadTokens = cachedTokens;
           }
@@ -424,7 +424,9 @@ export async function callGemini(
         }
       }
       const freshInput = Math.max(0, inputTokens - cacheReadTokens);
-      const costUsd = providerCostOrFallback(model, { inputTokens: freshInput, outputTokens, cacheReadTokens });
+      const costUsd = endpoint.localOnly
+        ? undefined
+        : providerCostOrFallback(model, { inputTokens: freshInput, outputTokens, cacheReadTokens });
       return {
         text,
         toolCalls,

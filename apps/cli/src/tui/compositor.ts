@@ -1257,10 +1257,13 @@ export function buildScreenFrame(
 
   // Pre-build the approval bar so `fleetBudget` accounts for its exact wrapped height.
   const approvalBarRows: string[] = [];
+  let approvalActionRowCount = 0;
+  let approvalHorizontallyComplete = false;
   if (state.pendingApproval) {
     const a = state.pendingApproval;
     const fillW = Math.max(10, cols - 5);
     const innerW = Math.max(6, fillW - 4);
+    const availW = colorOn ? innerW : Math.max(6, cols - 5);
     const safeRisk = singleLine(a.riskClass);
     const safeTool = singleLine(a.toolName);
     const isHighRisk = a.riskClass === 'admin' || a.riskClass === 'exec';
@@ -1271,20 +1274,31 @@ export function buildScreenFrame(
 
     // Place `[riskClass]` BEFORE `toolName` so long tool/MCP names can never push riskClass off-screen.
     const riskBadge = `[${safeRisk}]`;
-    const headerPrefixPlain = colorOn ? `▲ Approval ${riskBadge}: ` : `Approval ${riskBadge}: `;
-    const toolBudget = Math.max(6, innerW - getDisplayWidth(headerPrefixPlain));
-    const shownTool = truncateDisplay(safeTool, toolBudget);
-    const row1Inner = fitDisplayWidth(
-      `${riskFg}▲ Approval ${riskBadge}:${rst} ${fg(tokens.text, { bold: true })}${shownTool}${rst}`,
-      innerW,
-    );
+    const fullHeaderPrefixPlain = colorOn ? `▲ Approval ${riskBadge}: ` : `Approval ${riskBadge}: `;
+    const compactHeaderPrefixPlain = `${riskBadge} `;
+    const minToolCols = Math.min(getDisplayWidth(safeTool), 4);
+    const useCompactHeader = availW < getDisplayWidth(fullHeaderPrefixPlain) + minToolCols;
+    const activePrefixWidth = getDisplayWidth(useCompactHeader ? compactHeaderPrefixPlain : fullHeaderPrefixPlain);
+    const toolBudget = Math.max(0, availW - activePrefixWidth);
+    const shownTool = toolBudget > 0 ? truncateDisplay(safeTool, toolBudget) : '';
+    const row1Styled = useCompactHeader
+      ? `${riskFg}${riskBadge}${rst} ${fg(tokens.text, { bold: true })}${shownTool}${rst}`
+      : `${riskFg}▲ Approval ${riskBadge}:${rst} ${fg(tokens.text, { bold: true })}${shownTool}${rst}`;
+    const row1Inner = fitDisplayWidth(row1Styled, innerW);
+    const row1PlainLine = useCompactHeader
+      ? fitDisplayWidth(`  ┃  ${riskBadge} ${shownTool}`, cols)
+      : fitDisplayWidth(`  ┃  Approval ${riskBadge}: ${shownTool}`, cols);
+    const renderedHeaderPlain = stripAnsi(colorOn ? row1Inner : row1PlainLine);
+    const approvalHeaderVisible =
+      renderedHeaderPlain.includes(riskBadge)
+      && (safeTool.length === 0 || (toolBudget >= Math.min(getDisplayWidth(safeTool), 3) && shownTool.length > 0 && renderedHeaderPlain.includes(shownTool)));
 
     const maxBodyLines = height <= 16
       ? 2
       : Math.min(8, Math.max(3, Math.floor((height - headerRows.length - composerChromeRows - 7) / 2)));
-    const summaryWrapped = wrapApprovalText(a.summary, innerW);
+    const summaryWrapped = wrapApprovalText(a.summary, availW);
     const hasDetail = Boolean(a.detail && a.detail.trim().length > 0);
-    const detailWrapped = hasDetail ? wrapApprovalText(`Command: ${a.detail!}`, innerW) : [];
+    const detailWrapped = hasDetail ? wrapApprovalText(`Command: ${a.detail!}`, availW) : [];
 
     const summaryBudget = hasDetail
       ? Math.min(summaryWrapped.length, Math.max(1, Math.min(2, maxBodyLines - 1)))
@@ -1301,21 +1315,31 @@ export function buildScreenFrame(
       ...shownSummary.map((text) => ({ text, isDetail: false })),
       ...shownDetail.map((text) => ({ text, isDetail: true })),
     ];
+    let approvalTruncationVisible = true;
     if (truncatedAny && bodyEntries.length > 0) {
-      const moreSuffix = ' … [d] full detail';
+      const moreSuffix = availW >= 22 ? ' … [d] full detail' : availW >= 12 ? ' … [d]' : '…[d]';
+      const suffixW = getDisplayWidth(moreSuffix);
+      approvalTruncationVisible = availW >= suffixW;
       const last = bodyEntries[bodyEntries.length - 1]!;
-      const avail = Math.max(4, innerW - getDisplayWidth(moreSuffix));
+      const avail = Math.max(0, availW - suffixW);
       bodyEntries[bodyEntries.length - 1] = {
-        text: `${truncateDisplay(last.text, avail)}${moreSuffix}`,
+        text: `${avail > 0 ? truncateDisplay(last.text, avail) : ''}${moreSuffix}`,
         isDetail: last.isDetail,
       };
     }
 
-    const rowActionInner = fitDisplayWidth(
-      `${renderKeycapPill('y', tokens, colorOn)} ${fg(tokens.success)}once${rst}  ${renderKeycapPill('a', tokens, colorOn)} ${fg(tokens.primary)}session${rst}  ${renderKeycapPill('w', tokens, colorOn)} ${fg(tokens.primary)}workspace${rst}  ${renderKeycapPill('n', tokens, colorOn)} ${fg(tokens.error)}deny${rst}  ${renderKeycapPill('d', tokens, colorOn)} ${fg(tokens.textMuted)}details${rst}`,
-      innerW,
-    );
+    const singleActionStyled =
+      `${renderKeycapPill('y', tokens, colorOn)} ${fg(tokens.success)}once${rst}  ${renderKeycapPill('a', tokens, colorOn)} ${fg(tokens.primary)}session${rst}  ${renderKeycapPill('w', tokens, colorOn)} ${fg(tokens.primary)}workspace${rst}  ${renderKeycapPill('n', tokens, colorOn)} ${fg(tokens.error)}deny${rst}  ${renderKeycapPill('d', tokens, colorOn)} ${fg(tokens.textMuted)}details${rst}`;
+    const wrappedActionRow1Styled =
+      `${renderKeycapPill('y', tokens, colorOn)} ${fg(tokens.success)}once${rst}  ${renderKeycapPill('n', tokens, colorOn)} ${fg(tokens.error)}deny${rst}  ${renderKeycapPill('d', tokens, colorOn)} ${fg(tokens.textMuted)}details${rst}`;
+    const wrappedActionRow2Styled =
+      `${renderKeycapPill('a', tokens, colorOn)} ${fg(tokens.primary)}session${rst}  ${renderKeycapPill('w', tokens, colorOn)} ${fg(tokens.primary)}workspace${rst}`;
 
+    const singleActionPlain = '[y] once  [a] session  [w] workspace  [n] deny  [d] details';
+    const wrappedActionRow1Plain = '[y] once  [n] deny  [d] details';
+    const wrappedActionRow2Plain = '[a] session  [w] workspace';
+
+    const renderedActionLines: string[] = [];
     if (colorOn) {
       approvalBarRows.push(fitDisplayWidth(`  ${barFg}╻${'▄'.repeat(fillW)}${rst}`, cols));
       approvalBarRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${row1Inner}  ${rst}`, cols));
@@ -1324,14 +1348,40 @@ export function buildScreenFrame(
         const bodyInner = fitDisplayWidth(`${lineColor}${entry.text}${rst}`, innerW);
         approvalBarRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${bodyInner}  ${rst}`, cols));
       }
-      approvalBarRows.push(fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${rowActionInner}  ${rst}`, cols));
+      const actionInners = getDisplayWidth(stripAnsi(singleActionStyled)) <= innerW
+        ? [fitDisplayWidth(singleActionStyled, innerW)]
+        : [fitDisplayWidth(wrappedActionRow1Styled, innerW), fitDisplayWidth(wrappedActionRow2Styled, innerW)];
+      for (const actInner of actionInners) {
+        const line = fitDisplayWidth(`  ${barFg}┃${rst}${elemBg}  ${actInner}  ${rst}`, cols);
+        approvalBarRows.push(line);
+        renderedActionLines.push(stripAnsi(line));
+      }
+      approvalActionRowCount = actionInners.length;
     } else {
-      approvalBarRows.push(fitDisplayWidth(`  ┃  Approval ${riskBadge}: ${shownTool}`, cols));
+      approvalBarRows.push(row1PlainLine);
       for (const entry of bodyEntries) {
         approvalBarRows.push(fitDisplayWidth(`  ┃  ${entry.text}`, cols));
       }
-      approvalBarRows.push(fitDisplayWidth(`  ┃  [y] once  [a] session  [w] workspace  [n] deny  [d] details`, cols));
+      const actionPlains = getDisplayWidth(singleActionPlain) <= availW
+        ? [singleActionPlain]
+        : [wrappedActionRow1Plain, wrappedActionRow2Plain];
+      for (const actPlain of actionPlains) {
+        const line = fitDisplayWidth(`  ┃  ${actPlain}`, cols);
+        approvalBarRows.push(line);
+        renderedActionLines.push(stripAnsi(line));
+      }
+      approvalActionRowCount = actionPlains.length;
     }
+
+    const joinedActionsPlain = renderedActionLines.join('\n');
+    const hasActionButton = (key: string, label: string): boolean =>
+      joinedActionsPlain.includes(`${key}  ${label}`) || joinedActionsPlain.includes(`[${key}] ${label}`);
+    const approvalActionsVisible =
+      hasActionButton('y', 'once')
+      && hasActionButton('n', 'deny')
+      && hasActionButton('d', 'details');
+    approvalHorizontallyComplete =
+      approvalHeaderVisible && approvalTruncationVisible && approvalActionsVisible;
   }
 
   const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0);
@@ -1383,10 +1433,14 @@ export function buildScreenFrame(
 
   let approvalStartRowOffset: number | null = null;
   let approvalActionRowOffset: number | null = null;
+  const approvalActionRowOffsets: number[] = [];
   if (approvalBarRows.length > 0) {
     approvalStartRowOffset = footerPreRows.length;
     footerPreRows.push(...approvalBarRows);
     approvalActionRowOffset = footerPreRows.length - 1;
+    for (let i = approvalActionRowCount; i >= 1; i -= 1) {
+      approvalActionRowOffsets.push(footerPreRows.length - i);
+    }
   }
 
   if (state.queued.length > 0) {
@@ -1826,7 +1880,7 @@ export function buildScreenFrame(
       + approvalActionRowOffset
       - trimmedBottomCount
       - trimmedTopCount;
-    if (approvalStartY >= 0 && approvalRowY >= approvalStartY && approvalRowY < height - 1) {
+    if (approvalHorizontallyComplete && approvalStartY >= 0 && approvalRowY >= approvalStartY && approvalRowY < height - 1) {
       visibleApprovalId = state.pendingApproval.id;
     }
   }
@@ -1872,23 +1926,31 @@ export function buildScreenFrame(
   }
 
   // Register clickable approval buttons ONLY when the full approval bar is visible and unobstructed.
-  if (visibleApprovalId && approvalActionRowOffset !== null && state.pendingApproval) {
-    const plainApprovalRow = stripAnsi(footerPreRows[approvalActionRowOffset] ?? '');
-    for (const [key, label] of [['y', 'once'], ['a', 'session'], ['w', 'workspace'], ['n', 'deny'], ['d', 'details']] as const) {
-      const needle = `${key}  ${label}`;
-      const altNeedle = `[${key}] ${label}`;
-      const matchNeedle = plainApprovalRow.indexOf(needle) >= 0 ? needle : altNeedle;
-      const charPos = plainApprovalRow.indexOf(matchNeedle);
-      if (charPos >= 0) {
-        const displayX = getDisplayWidth(plainApprovalRow.slice(0, charPos));
-        const span = matchNeedle === needle ? getDisplayWidth(needle) + 2 : getDisplayWidth(altNeedle);
-        modalHitTargets.push({
-          id: `approval:${key}:${state.pendingApproval.id}`,
-          x: Math.max(0, displayX - 1),
-          y: approvalRowY,
-          width: span,
-          height: 1,
-        });
+  if (visibleApprovalId && approvalActionRowOffsets.length > 0 && state.pendingApproval) {
+    for (const rowOffset of approvalActionRowOffsets) {
+      const targetRowY =
+        headerRows.length
+        + fittedViewportRows.length
+        + rowOffset
+        - trimmedBottomCount
+        - trimmedTopCount;
+      const plainApprovalRow = stripAnsi(footerPreRows[rowOffset] ?? '');
+      for (const [key, label] of [['y', 'once'], ['a', 'session'], ['w', 'workspace'], ['n', 'deny'], ['d', 'details']] as const) {
+        const needle = `${key}  ${label}`;
+        const altNeedle = `[${key}] ${label}`;
+        const matchNeedle = plainApprovalRow.indexOf(needle) >= 0 ? needle : altNeedle;
+        const charPos = plainApprovalRow.indexOf(matchNeedle);
+        if (charPos >= 0) {
+          const displayX = getDisplayWidth(plainApprovalRow.slice(0, charPos));
+          const span = matchNeedle === needle ? getDisplayWidth(needle) + 2 : getDisplayWidth(altNeedle);
+          modalHitTargets.push({
+            id: `approval:${key}:${state.pendingApproval.id}`,
+            x: Math.max(0, displayX - 1),
+            y: targetRowY,
+            width: span,
+            height: 1,
+          });
+        }
       }
     }
   }
@@ -1940,13 +2002,12 @@ export function buildScreenFrame(
       cursor = { row: 1, col: 1, visible: false };
     } else {
       const allBodyLines = modal.bodyLines ?? [];
-      const scrollOffset = Math.max(0, Math.min(Math.max(0, allBodyLines.length - 1), modal.selectedIndex));
       const layer = buildSurfaceModalLayer({
         title: modal.title,
         cols,
         rows: height,
-        bodyLines: allBodyLines.slice(scrollOffset),
-        footerHint: allBodyLines.length > 10 ? '↑↓ scroll · esc close · ⏎ close' : 'esc close · ⏎ close',
+        bodyLines: allBodyLines,
+        scrollOffset: modal.selectedIndex,
         isLight: state.isLightTheme,
         tokens,
       });

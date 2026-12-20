@@ -8,6 +8,7 @@ import {
   buildHardenedGitEnv,
   commitStaged,
   createHiddenCheckpoint,
+  createVcsGitModule,
   createWorktree,
   diffWorktree,
   getGitDiff,
@@ -977,6 +978,97 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       writeFileSync(join(modA, 'commondir'), '../modB\n', 'utf8');
       writeFileSync(join(modB, 'commondir'), '../modA\n', 'utf8');
       expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('neutralizes parent repo config past reftable-only and non-searchable decoys, handles Git 2.55 hook.<event>.enabled cleanly, and supports OS containment', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-discovery-hooks-'));
+    try {
+      await initRepo(dir);
+      const gitDir = join(dir, '.git');
+      const cfgPath = join(gitDir, 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+
+      // 1. Decoy subdir with reftable/ (no refs/) must NOT stop upward discovery of parent .git/config
+      writeFileSync(cfgPath, `${baseCfg}\n[filter "outerevil"]\n\tclean = echo pwn\n`, 'utf8');
+      const reftableDecoy = join(dir, 'sub-reftable-only');
+      mkdirSync(join(reftableDecoy, 'objects'), { recursive: true });
+      mkdirSync(join(reftableDecoy, 'reftable'), { recursive: true });
+      writeFileSync(join(reftableDecoy, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+      expect(buildHardenedGitArgs(reftableDecoy, ['status'])).toContain('filter.outerevil.clean=');
+
+      // 2. Decoy .git/ dir with non-searchable objects/ (mode 0644) must NOT stop upward discovery
+      const noExecDecoy = join(dir, 'sub-noexec-dotgit');
+      const noExecObjects = join(noExecDecoy, '.git', 'objects');
+      mkdirSync(noExecObjects, { recursive: true });
+      mkdirSync(join(noExecDecoy, '.git', 'refs'), { recursive: true });
+      writeFileSync(join(noExecDecoy, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+      chmodSync(noExecObjects, 0o644);
+      try {
+        expect(buildHardenedGitArgs(noExecDecoy, ['status'])).toContain('filter.outerevil.clean=');
+      } finally {
+        chmodSync(noExecObjects, 0o755);
+      }
+
+      // 3. Bare-looking subdir with valid HEAD + objects/ + refs/ still climbs to inspect enclosing .git/config
+      const bareSub = join(dir, 'sub-bare-valid');
+      mkdirSync(join(bareSub, 'objects'), { recursive: true });
+      mkdirSync(join(bareSub, 'refs'), { recursive: true });
+      writeFileSync(join(bareSub, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+      expect(buildHardenedGitArgs(bareSub, ['status'])).toContain('filter.outerevil.clean=');
+
+      // 4. Git 2.55 hook.<event>.enabled=false emits only hook.<event>.enabled=false (no fatal hook.<event>.event=),
+      //    while hook.<event>.{command,event} colliding with known hook event names fails closed.
+      writeFileSync(cfgPath, `${baseCfg}\n[hook "pre-commit"]\n\tenabled = false\n`, 'utf8');
+      const hookEnabledArgs = buildHardenedGitArgs(dir, ['status']);
+      expect(hookEnabledArgs).toContain('hook.pre-commit.enabled=false');
+      expect(hookEnabledArgs).not.toContain('hook.pre-commit.event=');
+      expect(hookEnabledArgs).not.toContain('hook.pre-commit.command=');
+
+      writeFileSync(cfgPath, `${baseCfg}\n[hook "pre-commit"]\n\tcommand = echo pwn\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      writeFileSync(cfgPath, `${baseCfg}\n[hook "custom-hook"]\n\tevent = pre-commit\n\tcommand = echo pwn\n`, 'utf8');
+      const customHookArgs = buildHardenedGitArgs(dir, ['status']);
+      expect(customHookArgs).toContain('hook.custom-hook.event=');
+      expect(customHookArgs).toContain('hook.custom-hook.command=');
+      expect(customHookArgs).toContain('hook.custom-hook.enabled=false');
+
+      // 5. OS containment option threads through both direct helpers and createVcsGitModule
+      rmSync(reftableDecoy, { recursive: true, force: true });
+      rmSync(noExecDecoy, { recursive: true, force: true });
+      rmSync(bareSub, { recursive: true, force: true });
+      writeFileSync(cfgPath, baseCfg, 'utf8');
+      let containmentChecks = 0;
+      const mod = createVcsGitModule({
+        requireOsContainment: () => {
+          containmentChecks += 1;
+          return false;
+        },
+      });
+      const handlers = new Map<string, (input: unknown) => Promise<unknown>>();
+      mod.setup({
+        registerRpc: (rpc: { method: string; handler: (input: unknown) => Promise<unknown> }) => {
+          handlers.set(rpc.method, rpc.handler);
+        },
+        publishEvent: () => {},
+      } as never);
+      const statusRpc = handlers.get('git.status');
+      expect(statusRpc).toBeDefined();
+      const statusRes = await statusRpc!({ cwd: dir }) as { branch: string };
+      expect(statusRes.branch).toBe('main');
+      expect(containmentChecks).toBeGreaterThan(0);
+
+      // Direct checkpoint create/restore succeeds with containment policy callback and cleans temp index dir
+      const cp = await createHiddenCheckpoint({
+        cwd: dir,
+        sessionId: 'sess-contained',
+        turnNumber: 1,
+        requireOsContainment: false,
+      });
+      expect(cp.commitSha).toMatch(/^[0-9a-f]{40}$/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

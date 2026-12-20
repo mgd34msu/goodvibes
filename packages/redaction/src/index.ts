@@ -54,11 +54,11 @@ const URL_SINGLE_USERINFO_RE = /\b(https?|wss?|ftp|sftp|imap|imaps|smtp|smtps|po
 const COOKIE_HEADER_RE = /\b((?:set-)?cookie\s*:\s*)([^\r\n]+)/gi;
 const AUTH_HEADER_RE = /\b((?:proxy-)?authorization\s*:\s*)([^\r\n]+)/gi;
 const INLINE_ASSIGN_PREFIX_RE =
-  /(?:["'])?(?:[A-Za-z0-9_-]{0,48}[_-])?(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\b(?:["'])?\s*[:=]\s*/gi;
+  /(?:\\?["'])?(?:[A-Za-z0-9_-]{0,48}[_-])?(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\b(?:\\?["'])?\s*[:=]\s*/gi;
 const INLINE_CVV_DELIM_RE =
-  /((?:["'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/gi;
+  /((?:\\?["'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)\b(?:\\?["'])?\s*[:=]\s*)(?:"\d{3,4}"|\\"\d{3,4}\\"|'\d{3,4}'|\\'\d{3,4}\\'|\d{3,4}(?!\d))/gi;
 const INLINE_CVV_CAMEL_RE =
-  /((?:["'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/g;
+  /((?:\\?["'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\b(?:\\?["'])?\s*[:=]\s*)(?:"\d{3,4}"|\\"\d{3,4}\\"|'\d{3,4}'|\\'\d{3,4}\\'|\d{3,4}(?!\d))/g;
 const PAYMENT_CARD_RUN_RE = /(?<!\d)\d+(?:[\s-]{1,3}\d+)*/g;
 const DIGIT_SEGMENT_RE = /\d+/g;
 
@@ -67,7 +67,7 @@ interface RedactionSpan {
   readonly end: number;
   readonly replacement: string;
   readonly priority: number;
-  readonly quotePrefix?: '"' | "'" | undefined;
+  readonly quotePrefix?: '"' | "'" | '\\"' | "\\'" | undefined;
 }
 
 interface Interval {
@@ -229,6 +229,58 @@ export function stripAnsiWithMap(text: string): AnsiStripResult {
   }
   strippedToRaw.push(trailingIncompleteAnsiStart);
   return { stripped, strippedToRaw, trailingIncompleteAnsiStart };
+}
+
+/** True for ESC second-byte introducers of payload-bearing ANSI strings: OSC `]`, DCS `P`, SOS `X`, PM `^`, APC `_`. */
+export function isPayloadBearingAnsiIntroducer(code: number): boolean {
+  return code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f;
+}
+
+/**
+ * Inspect and redact the inner payload of complete payload-bearing ANSI sequences
+ * (OSC `ESC ] ... BEL|ST`, DCS `ESC P ... ST`, SOS `ESC X ... ST`, PM `ESC ^ ... ST`, APC `ESC _ ... ST`)
+ * while preserving introducers, terminators, benign SGR color codes, and benign hyperlinks intact.
+ */
+export function redactPayloadBearingAnsiEscapes(
+  text: string,
+  redactPayload: (payload: string) => string,
+): string {
+  if (!text.includes('\x1b')) return text;
+  let out = '';
+  let chunkStart = 0;
+  let modified = false;
+  let i = 0;
+  while (i < text.length) {
+    if (text.charCodeAt(i) === 0x1b) {
+      const scan = scanAnsiEscapeAt(text, i);
+      if (scan.kind === 'complete') {
+        const c1 = text.charCodeAt(i + 1);
+        if (isPayloadBearingAnsiIntroducer(c1)) {
+          const termLen = c1 === 0x5d && text.charCodeAt(scan.end - 1) === 0x07 ? 1 : 2;
+          const payloadStart = i + 2;
+          const payloadEnd = scan.end - termLen;
+          if (payloadEnd > payloadStart) {
+            const payload = text.slice(payloadStart, payloadEnd);
+            const redactedPayload = redactPayload(payload);
+            if (redactedPayload !== payload) {
+              if (!modified) {
+                modified = true;
+              }
+              out += text.slice(chunkStart, payloadStart);
+              out += redactedPayload;
+              chunkStart = payloadEnd;
+            }
+          }
+        }
+        i = scan.end;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (!modified) return text;
+  if (chunkStart < text.length) out += text.slice(chunkStart);
+  return out;
 }
 
 /** Fast O(N) ANSI escape stripper (removes all complete CSI/OSC/DCS/charset/2-byte ESC sequences). */
@@ -594,6 +646,77 @@ function collectInlineAssignmentSpans(
     if (overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) continue;
 
     const firstCh = text[valStart]!;
+    if (
+      firstCh === '\\'
+      && valStart + 1 < text.length
+      && (text[valStart + 1] === '"' || text[valStart + 1] === "'")
+    ) {
+      // Backslash-escaped quoted value (e.g. JSON-escaped `\"password\":\"secret\"` or `\'password\':\'secret\'`).
+      // Inside a JSON-encoded string, a quote preceded by `k` backslashes means:
+      // - `k % 2 === 0`: unescaped outer closing quote (inner string was truncated before outer quote); stop before it.
+      // - `k % 4 === 1`: closing escaped quote `\"` (after `2m` escaped backslashes `\\\\`); close here.
+      // - `k % 4 === 3`: inner escaped quote `\\\"` (representing `\"` inside inner JSON); keep scanning.
+      const escQuote = text[valStart + 1] as '"' | "'";
+      const quotePrefix: '\\"' | "\\'" = escQuote === '"' ? '\\"' : "\\'";
+      let i = valStart + 2;
+      let backslashes = 0;
+      let closed = false;
+      let truncatedAtOuterQuote = false;
+      while (i < text.length) {
+        const ch = text[i]!;
+        if (ch === '\\') {
+          backslashes += 1;
+          i += 1;
+          continue;
+        }
+        if (ch === escQuote) {
+          const k = backslashes;
+          backslashes = 0;
+          if ((k & 1) === 0) {
+            truncatedAtOuterQuote = true;
+            outSpans.push({
+              start: valStart,
+              end: i,
+              replacement: `${quotePrefix}[REDACTED]`,
+              priority: 60,
+              quotePrefix,
+            });
+            INLINE_ASSIGN_PREFIX_RE.lastIndex = i;
+            break;
+          }
+          if ((k & 3) === 1) {
+            closed = true;
+            outSpans.push({
+              start: valStart,
+              end: i + 1,
+              replacement: `${quotePrefix}[REDACTED]${quotePrefix}`,
+              priority: 60,
+              quotePrefix,
+            });
+            INLINE_ASSIGN_PREFIX_RE.lastIndex = i + 1;
+            break;
+          }
+          // k % 4 === 3: inner escaped quote (`\\\"`), stay inside value
+          i += 1;
+          continue;
+        }
+        backslashes = 0;
+        i += 1;
+      }
+      if (!closed && !truncatedAtOuterQuote) {
+        outSpans.push({
+          start: valStart,
+          end: text.length,
+          replacement: `${quotePrefix}[REDACTED]`,
+          priority: 60,
+          quotePrefix,
+        });
+        INLINE_ASSIGN_PREFIX_RE.lastIndex = text.length;
+        break;
+      }
+      continue;
+    }
+
     if (firstCh === '"' || firstCh === "'") {
       // Linear O(N) scan with no length cap: handles arbitrarily large multiline quoted values
       // and redacts through EOF when a multiline quoted credential is truncated without a closing quote.
@@ -891,8 +1014,12 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
   if (redactedStripped !== stripped) {
     return redactedStripped;
   }
+  let out = redactPayloadBearingAnsiEscapes(text, (payload) => redactLocalTextCore(payload, secretValues));
   const hasAnsiSecretValue = secretValues.some((s) => s.length >= 4 && s.includes('\x1b'));
-  return hasAnsiSecretValue ? redactLocalTextCore(text, secretValues) : text;
+  if (hasAnsiSecretValue) {
+    out = redactLocalTextCore(out, secretValues);
+  }
+  return out;
 }
 
 function applyExportIdentityRedaction(text: string, ctx: ExportRedactionContext): string {
@@ -935,11 +1062,15 @@ export function redactExportText(text: string, ctx: ExportRedactionContext = {})
   if (redactedStripped !== stripped) {
     return redactedStripped;
   }
+  let out = redactPayloadBearingAnsiEscapes(local, (payload) => applyExportIdentityRedaction(payload, ctx));
   const hasAnsiExportValue =
     Boolean(ctx.homeDirectory?.includes('\x1b'))
     || Boolean(ctx.userName?.includes('\x1b'))
     || Boolean(ctx.profileValues?.some((v) => v.includes('\x1b')));
-  return hasAnsiExportValue ? applyExportIdentityRedaction(local, ctx) : local;
+  if (hasAnsiExportValue) {
+    out = applyExportIdentityRedaction(out, ctx);
+  }
+  return out;
 }
 
 function splitKeyWords(key: string): string[] {

@@ -636,10 +636,17 @@ function parseIntervalMsInput(intervalMs: number | undefined, interval: string |
 
 const MAX_RETAINED_SCHEDULE_RUNS = 2_000;
 
+export interface ScheduleStoreOptions {
+  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+}
+
 export class ScheduleStore {
   private readonly manuallyDisabledIds = new Set<string>();
 
-  constructor(private readonly db: Database) {
+  constructor(
+    private readonly db: Database,
+    private readonly options?: ScheduleStoreOptions,
+  ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_schedules (
         id TEXT PRIMARY KEY,
@@ -689,9 +696,14 @@ export class ScheduleStore {
     }
   }
 
+  extraSecrets(): readonly string[] | undefined {
+    return this.options?.getExtraSecrets?.();
+  }
+
   create(input: CreateScheduleInput): ScheduleRecord {
-    const name = redactLocalText(input.name.trim());
-    const prompt = redactLocalText(input.prompt.trim());
+    const extra = this.extraSecrets();
+    const name = redactLocalText(input.name.trim(), extra);
+    const prompt = redactLocalText(input.prompt.trim(), extra);
     if (!name || !prompt) throw new Error('Schedule name and prompt cannot be empty');
 
     const projectId = input.projectId?.trim() || undefined;
@@ -1005,7 +1017,7 @@ export class ScheduleStore {
         ).run(at, at, slotKey, id);
       }
       const runId = `srun_${randomUUID().slice(0, 10)}`;
-      const safeNote = note !== undefined ? redactLocalText(note) : null;
+      const safeNote = note !== undefined ? redactLocalText(note, this.extraSecrets()) : null;
       this.db.query('INSERT INTO mod_schedule_runs (id, schedule_id, ran_at, status, note) VALUES (?, ?, ?, ?, ?)')
         .run(runId, id, at, status, safeNote);
       this.db.query(`
@@ -1035,7 +1047,7 @@ export class ScheduleStore {
 
   /** Update status/note on an existing run record WITHOUT mutating `mod_schedules.last_run_at`. */
   updateRunStatus(runId: string, status: ScheduleRunStatus, note?: string): boolean {
-    const safeNote = note !== undefined ? redactLocalText(note) : null;
+    const safeNote = note !== undefined ? redactLocalText(note, this.extraSecrets()) : null;
     return this.db.query('UPDATE mod_schedule_runs SET status = ?, note = ? WHERE id = ?')
       .run(status, safeNote, runId).changes > 0;
   }
@@ -1128,6 +1140,7 @@ export interface ScheduleTickerOptions {
   readonly now?: (() => Date) | undefined;
   readonly setTimeoutFn?: ((fn: () => void, ms: number) => ReturnType<typeof setTimeout>) | undefined;
   readonly clearTimeoutFn?: ((handle: ReturnType<typeof setTimeout>) => void) | undefined;
+  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 /**
@@ -1366,7 +1379,8 @@ export class ScheduleTicker {
         if (!this.started || gen !== this.generation) return;
         const msg = err instanceof Error ? err.message : String(err);
         try {
-          this.store.updateRunStatus(runId, 'error', redactLocalText(msg).slice(0, 300));
+          const extra = this.options.getExtraSecrets?.() ?? this.store.extraSecrets();
+          this.store.updateRunStatus(runId, 'error', redactLocalText(msg, extra).slice(0, 300));
         } catch {
           // Ignore if DB closed during shutdown
         }
@@ -1637,6 +1651,7 @@ export function createSchedulesModule(
     readonly maxConcurrentRuns?: number | undefined;
     readonly maxConcurrentPerSchedule?: number | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly now?: (() => Date) | undefined;
     readonly onTickerReady?: ((ticker: ScheduleTicker | null) => void) | undefined;
   },
@@ -1647,7 +1662,7 @@ export function createSchedulesModule(
   let setupGeneration = 0;
   const currentNow = (): Date => (options?.now ? options.now() : new Date());
   const getStore = (): ScheduleStore => {
-    if (!store) store = new ScheduleStore(db);
+    if (!store) store = new ScheduleStore(db, { getExtraSecrets: options?.getExtraSecrets });
     return store;
   };
   return defineModule({
@@ -1678,6 +1693,7 @@ export function createSchedulesModule(
           maxTickIntervalMs: options.tickIntervalMs,
           maxConcurrentRuns: options.maxConcurrentRuns,
           maxConcurrentPerSchedule: options.maxConcurrentPerSchedule,
+          getExtraSecrets: options.getExtraSecrets,
           now: options.now,
         });
         ticker.start(true);
@@ -1749,7 +1765,8 @@ export function createSchedulesModule(
         description: 'Create a cron, one-shot (at), or interval (every) schedule with optional IANA timezone.',
         riskClass: 'admin',
         inputSchema: createScheduleInputSchema,
-        activityLabel: (i) => redactLocalText(`Creating schedule: ${(i as { name?: string }).name ?? ''}`).slice(0, 120),
+        activityLabel: (i) =>
+          redactLocalText(`Creating schedule: ${(i as { name?: string }).name ?? ''}`, options?.getExtraSecrets?.()).slice(0, 120),
         execute: async (i, toolCtx) => {
           const s = assertActive();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {

@@ -434,6 +434,7 @@ function writeAllSync(fd: number, buf: Uint8Array): void {
 
 const inProcessAsyncLockQueues = new Map<string, Promise<void>>();
 const activeInProcessAsyncLocks = new Set<string>();
+const activeInProcessSyncLocks = new Set<string>();
 
 /**
  * Acquire a kernel-released cross-process exclusive lock via SQLite `BEGIN IMMEDIATE`
@@ -441,13 +442,18 @@ const activeInProcessAsyncLocks = new Set<string>();
  * and releases automatically if a holder crashes or receives SIGKILL).
  *
  * Fails fast instead of deadlocking the JS event loop if the same lock path is currently held
- * asynchronously by this process.
+ * synchronously or asynchronously by this process.
  */
 function withCrossProcessLock<T>(lockDbPath: string, fn: () => T): T {
   const lockKey = resolve(lockDbPath);
   if (activeInProcessAsyncLocks.has(lockKey)) {
     throw new Error(
       `Refused synchronous vault lock acquisition on "${lockKey}" while already held asynchronously in this process`,
+    );
+  }
+  if (activeInProcessSyncLocks.has(lockKey)) {
+    throw new Error(
+      `Refused re-entrant synchronous vault lock acquisition on "${lockKey}" in this process`,
     );
   }
   const db = new Database(lockDbPath);
@@ -457,6 +463,7 @@ function withCrossProcessLock<T>(lockDbPath: string, fn: () => T): T {
     db.exec('PRAGMA journal_mode = DELETE;');
     db.exec('CREATE TABLE IF NOT EXISTS _secrets_lock (id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL, updated_at INTEGER NOT NULL);');
     db.exec('BEGIN IMMEDIATE;');
+    activeInProcessSyncLocks.add(lockKey);
     try {
       db.query('INSERT INTO _secrets_lock (id, pid, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET pid = excluded.pid, updated_at = excluded.updated_at')
         .run(process.pid, Date.now());
@@ -466,6 +473,8 @@ function withCrossProcessLock<T>(lockDbPath: string, fn: () => T): T {
     } catch (err) {
       try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
       throw err;
+    } finally {
+      activeInProcessSyncLocks.delete(lockKey);
     }
   } finally {
     try { db.close(); } catch { /* ignore */ }
@@ -1386,10 +1395,10 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return kcKey;
   }
 
-  private resolveMasterKeyForRead(): Buffer {
+  private resolveMasterKeyForRead(alreadyLocked = false): Buffer {
     const hasPlaintextKey = statIdentity(this.keyPath) !== null;
     if (hasPlaintextKey && this.isKeychainUsable()) {
-      const migrated = this.tryMigratePlaintextKeyToKeychain(false);
+      const migrated = this.tryMigratePlaintextKeyToKeychain(alreadyLocked);
       if (migrated !== null) {
         return migrated;
       }
@@ -1604,12 +1613,12 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return fresh;
   }
 
-  private load(): void {
+  private load(alreadyLocked = false): void {
     const id = statIdentity(this.storePath);
     if (id === null) {
       // Even before `secrets.enc` exists, transparently migrate a pre-existing plaintext `secrets.key` if keychain is usable.
       if (statIdentity(this.keyPath) !== null && this.isKeychainUsable()) {
-        const migrated = this.tryMigratePlaintextKeyToKeychain(false);
+        const migrated = this.tryMigratePlaintextKeyToKeychain(alreadyLocked);
         if (migrated !== null) {
           this.setCachedMasterKey(migrated);
         }
@@ -1642,7 +1651,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       return;
     }
 
-    const key = this.resolveMasterKeyForRead();
+    const key = this.resolveMasterKeyForRead(alreadyLocked);
     let raw: EncryptedEnvelope;
     try {
       raw = JSON.parse(readFileSync(this.storePath, 'utf8')) as EncryptedEnvelope;
@@ -1730,10 +1739,10 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   }
 
   /** Reload from disk whenever another process modified `secrets.enc`. */
-  private syncFromDiskIfChanged(): void {
+  private syncFromDiskIfChanged(alreadyLocked = false): void {
     const id = statIdentity(this.storePath);
     if (id !== this.lastStoreIdentity) {
-      this.load();
+      this.load(alreadyLocked);
       this.cacheGeneration += 1;
     }
   }
@@ -1857,7 +1866,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const key = validateSecretKey(keyRaw);
     if (!value) throw new Error('Secret value cannot be empty');
     return this.withWriteLock(() => {
-      this.syncFromDiskIfChanged();
+      this.syncFromDiskIfChanged(true);
       const resolved = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
       const effectiveScope: CredentialScopeClass = resolved.scope;
       const updatedAt = Date.now();
@@ -1902,7 +1911,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   delete(keyRaw: string): boolean {
     const key = validateSecretKey(keyRaw);
     return this.withWriteLock(() => {
-      this.syncFromDiskIfChanged();
+      this.syncFromDiskIfChanged(true);
       if (!Object.prototype.hasOwnProperty.call(this.entries, key)) return false;
       const previous = this.entries[key]!;
       delete this.entries[key];
@@ -2049,9 +2058,41 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     }
   }
 
+  private static isBlockedInternalRefTarget(key: string): boolean {
+    const lower = key.toLowerCase();
+    return (
+      lower.startsWith('payments.')
+      || lower.startsWith('peer.')
+      || lower.startsWith('peers.')
+      || lower.startsWith('peer_link.')
+      || lower.startsWith('push.')
+      || lower.startsWith('cluster.')
+      || lower.startsWith('remote.relay.')
+      || lower.startsWith('email.account.')
+      || lower.startsWith('calendar.account.')
+      || lower.startsWith('channels.')
+      || lower === 'goodvibes_relay_identity'
+      || lower === 'goodvibes_cluster_group_material'
+      || lower === 'goodvibes_daemon_token'
+      || lower === 'goodvibes_control_token'
+      || lower.startsWith('goodvibes_relay_')
+      || lower.startsWith('goodvibes_cluster_')
+      || lower.startsWith('goodvibes_mcp_oauth_')
+      || lower === 'op_service_account_token'
+      || lower === 'op_connect_token'
+      || lower.startsWith('op_session_')
+    );
+  }
+
   private safeGetInternalKey(keyRaw: string): string | undefined {
     const key = keyRaw.trim();
-    if (!SECRET_KEY_RE.test(key) || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+    if (
+      !SECRET_KEY_RE.test(key)
+      || key === '__proto__'
+      || key === 'constructor'
+      || key === 'prototype'
+      || EncryptedSecretsStore.isBlockedInternalRefTarget(key)
+    ) {
       return undefined;
     }
     this.syncFromDiskIfChanged();

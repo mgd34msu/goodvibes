@@ -105,4 +105,48 @@ describe('VoiceStreamClient spoken cleanup and capture generation safety', () =>
     expect(voice.getCaptureStatus().captureId).toBe('cap_2');
     expect(voice.getCaptureStatus().state).toBe('capturing');
   });
+
+  test('startCapture does not spawn voice.capture.start if dispose() runs while cancelCapture() is awaiting', async () => {
+    let resolveCancel!: (val: { cancelled: boolean }) => void;
+    let startCalls = 0;
+
+    const client: VoiceRpcCaller = {
+      call<T>(method: string): Promise<T> {
+        if (method === 'voice.capture.start') {
+          startCalls += 1;
+          return Promise.resolve({
+            captureId: `cap_${startCalls}`,
+            spec: { backend: 'pw-record', sampleRate: 16000, channels: 1 },
+          } as T);
+        }
+        if (method === 'voice.capture.cancel') {
+          return new Promise((resolve) => {
+            resolveCancel = resolve as unknown as typeof resolveCancel;
+          });
+        }
+        return Promise.resolve({} as T);
+      },
+    };
+
+    const voice = new VoiceStreamClient(client);
+    const first = await voice.startCapture();
+    expect(first.mode).toBe('daemon');
+    expect(startCalls).toBe(1);
+
+    // Start a second capture -> awaits cancelCapture() for cap_1 first
+    const secondPromise = voice.startCapture();
+    await Promise.resolve();
+
+    // Dispose while cancelCapture() is still in flight
+    voice.dispose();
+    resolveCancel({ cancelled: true });
+
+    const second = await secondPromise;
+    expect(second.mode).toBe('fallback');
+    if (second.mode === 'fallback') {
+      expect(second.reason).toContain('disposed');
+    }
+    // MUST NOT have invoked voice.capture.start after dispose()!
+    expect(startCalls).toBe(1);
+  });
 });

@@ -17,6 +17,7 @@ import {
 } from './handoff-posture.ts';
 import {
   CompanionTokenManager,
+  expandEffectiveScopeSet,
   NativeContinuationStore,
   PairingAuthorityStore,
   type PairingAuthoritySnapshot,
@@ -1809,25 +1810,19 @@ export function createRemoteAccessModule(
       }
       effectiveCallerScopes = dbInfo.scopes;
     }
-    const callerScopeSet = new Set(effectiveCallerScopes.map((s) => s.trim()).filter(Boolean));
-    const callerHasWildcard = callerScopeSet.has('*');
+    const effectiveCallerScopesSet = expandEffectiveScopeSet(effectiveCallerScopes);
     if (requestedScopes !== undefined) {
       const normalized = [...new Set(requestedScopes.map((s) => s.trim()).filter(Boolean))];
       if (normalized.length === 0) {
         throw new Error('Pairing code must specify at least one scope');
       }
-      if (!callerHasWildcard) {
-        const disallowed = normalized.filter((s) => !callerScopeSet.has(s));
-        if (disallowed.length > 0) {
-          throw new Error(`Forbidden: requested pairing scopes exceed caller scopes: ${disallowed.join(', ')}`);
-        }
+      const disallowed = normalized.filter((s) => !effectiveCallerScopesSet.has(s));
+      if (disallowed.length > 0) {
+        throw new Error(`Forbidden: requested pairing scopes exceed caller scopes: ${disallowed.join(', ')}`);
       }
       return normalized;
     }
-    if (callerHasWildcard) {
-      return defaultScopes;
-    }
-    const narrowed = defaultScopes.filter((s) => callerScopeSet.has(s));
+    const narrowed = defaultScopes.filter((s) => effectiveCallerScopesSet.has(s));
     if (narrowed.length === 0) {
       throw new Error(
         `Forbidden: caller scopes do not permit default pairing scopes (${defaultScopes.join(', ')})`,

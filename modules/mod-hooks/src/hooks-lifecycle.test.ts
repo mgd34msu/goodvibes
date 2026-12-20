@@ -1655,4 +1655,152 @@ describe('mod-hooks', () => {
       db.close();
     }
   });
+
+  test('HTTP hook runner enforces abort/dispose BEFORE DNS resolution and bounds DNS + fetch inside a single deadline', async () => {
+    const db = new Database(':memory:');
+    try {
+      const eng = new HookChainEngine(db);
+      eng.register({
+        name: 'http-pre-dns-gate',
+        stage: 'pre-tool',
+        toolPattern: 'deploy_*',
+        action: 'allow',
+        message: 'blocked',
+        runner: 'http',
+        url: 'https://hooks.example.test/gate',
+      });
+      eng.register({
+        name: 'http-bg-post',
+        stage: 'post-tool',
+        toolPattern: 'deploy_*',
+        action: 'allow',
+        message: 'notify',
+        runner: 'http',
+        url: 'https://hooks.example.test/notify',
+        asyncBackground: true,
+      });
+
+      // 1. Pre-aborted caller signal skips DNS & fetch completely (blocking fails closed, background skips)
+      let dnsCalls = 0;
+      let fetchCalls = 0;
+      const aborted = new AbortController();
+      aborted.abort(new Error('turn cancelled'));
+
+      const preAbortedRes = await eng.dispatchAsync('pre-tool', 'deploy_app', {
+        signal: aborted.signal,
+        dnsLookupFn: async () => {
+          dnsCalls += 1;
+          return [{ address: '93.184.216.34' }];
+        },
+        fetchImpl: (async () => {
+          fetchCalls += 1;
+          return Response.json({ decision: 'allow' });
+        }) as unknown as typeof fetch,
+      });
+      expect(preAbortedRes.allowed).toBe(false);
+      expect(preAbortedRes.decision).toBe('deny');
+      expect(preAbortedRes.reason).toMatch(/cancelled/i);
+      expect(dnsCalls).toBe(0);
+      expect(fetchCalls).toBe(0);
+
+      const bgAbortedRes = await eng.dispatchAsync('post-tool', 'deploy_app', {
+        signal: aborted.signal,
+        dnsLookupFn: async () => {
+          dnsCalls += 1;
+          return [{ address: '93.184.216.34' }];
+        },
+        fetchImpl: (async () => {
+          fetchCalls += 1;
+          return Response.json({ decision: 'allow' });
+        }) as unknown as typeof fetch,
+      });
+      expect(bgAbortedRes.allowed).toBe(true);
+      expect(dnsCalls).toBe(0);
+      expect(fetchCalls).toBe(0);
+      const latestBgTrace = eng.listTraces()[0];
+      expect(latestBgTrace?.ruleName).toBe('http-bg-post');
+      expect(latestBgTrace?.decision).toBe('skip');
+
+      // 2. Stalling DNS resolution aborts immediately on caller cancel without invoking fetch
+      let dnsStarted!: () => void;
+      const dnsStartedP = new Promise<void>((r) => { dnsStarted = r; });
+      const midCancel = new AbortController();
+      const midDnsP = eng.dispatchAsync('pre-tool', 'deploy_app', {
+        signal: midCancel.signal,
+        dnsLookupFn: async () => {
+          dnsCalls += 1;
+          dnsStarted();
+          return new Promise<readonly { readonly address: string }[]>(() => {});
+        },
+        fetchImpl: (async () => {
+          fetchCalls += 1;
+          return Response.json({ decision: 'allow' });
+        }) as unknown as typeof fetch,
+      });
+      await dnsStartedP;
+      midCancel.abort(new Error('operator cancelled mid-DNS'));
+      const midDnsRes = await midDnsP;
+      expect(midDnsRes.allowed).toBe(false);
+      expect(midDnsRes.decision).toBe('deny');
+      expect(midDnsRes.reason).toMatch(/operator cancelled mid-DNS/i);
+      expect(dnsCalls).toBe(1);
+      expect(fetchCalls).toBe(0);
+
+      // 3. Stalling DNS resolution fails closed when the single shared deadline expires
+      const timeoutRes = await eng.dispatchAsync('pre-tool', 'deploy_app', {
+        httpTimeoutMs: 25,
+        dnsLookupFn: async () => {
+          dnsCalls += 1;
+          return new Promise<readonly { readonly address: string }[]>(() => {});
+        },
+        fetchImpl: (async () => {
+          fetchCalls += 1;
+          return Response.json({ decision: 'allow' });
+        }) as unknown as typeof fetch,
+      });
+      expect(timeoutRes.allowed).toBe(false);
+      expect(timeoutRes.decision).toBe('deny');
+      expect(timeoutRes.reason).toMatch(/timed out/i);
+      expect(dnsCalls).toBe(2);
+      expect(fetchCalls).toBe(0);
+
+      // 4. Mid-DNS dispose() unblocks immediately, and post-dispose calls do zero DNS/fetch
+      let disposeDnsStarted!: () => void;
+      const disposeDnsStartedP = new Promise<void>((r) => { disposeDnsStarted = r; });
+      const disposeDnsP = eng.dispatchAsync('pre-tool', 'deploy_app', {
+        dnsLookupFn: async () => {
+          dnsCalls += 1;
+          disposeDnsStarted();
+          return new Promise<readonly { readonly address: string }[]>(() => {});
+        },
+        fetchImpl: (async () => {
+          fetchCalls += 1;
+          return Response.json({ decision: 'allow' });
+        }) as unknown as typeof fetch,
+      });
+      await disposeDnsStartedP;
+      eng.dispose();
+      const disposeDnsRes = await disposeDnsP;
+      expect(disposeDnsRes.allowed).toBe(false);
+      expect(disposeDnsRes.decision).toBe('deny');
+      expect(dnsCalls).toBe(3);
+      expect(fetchCalls).toBe(0);
+
+      const postDisposeBg = await eng.dispatchAsync('post-tool', 'deploy_app', {
+        dnsLookupFn: async () => {
+          dnsCalls += 1;
+          return [{ address: '93.184.216.34' }];
+        },
+        fetchImpl: (async () => {
+          fetchCalls += 1;
+          return Response.json({ decision: 'allow' });
+        }) as unknown as typeof fetch,
+      });
+      expect(postDisposeBg.allowed).toBe(true);
+      expect(dnsCalls).toBe(3);
+      expect(fetchCalls).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
 });

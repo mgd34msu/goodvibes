@@ -17,7 +17,7 @@ import {
 } from 'node:fs';
 import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import {
   assertSafePublicHttpsUrl,
   pinnedHttpRequestAnyAddress,
@@ -31,6 +31,7 @@ import {
   isHighRiskCapability,
   isPluginCapability,
   PLUGIN_NAME_RE,
+  PluginTrustStore,
   readRegularFileNoFollow,
   type PluginCapability,
   type PluginTrustTier,
@@ -859,6 +860,40 @@ export interface InstalledBundleReceipt {
   readonly revokedCapabilities: readonly PluginCapability[];
 }
 
+function ensureConfinedRealDirectory(
+  dirPath: string,
+  label: string,
+  expectedParentReal?: string,
+): { readonly abs: string; readonly real: string } {
+  const abs = resolve(dirPath);
+  let lst: ReturnType<typeof lstatSync> | undefined;
+  try {
+    lst = lstatSync(abs);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') throw err;
+  }
+  if (lst) {
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      throw new Error(`Refused symlinked or non-directory ${label}: "${abs}"`);
+    }
+  } else {
+    mkdirSync(abs, { recursive: true, mode: 0o700 });
+    const created = lstatSync(abs);
+    if (created.isSymbolicLink() || !created.isDirectory()) {
+      throw new Error(`Refused symlinked or non-directory ${label}: "${abs}"`);
+    }
+  }
+  const real = realpathSync(abs);
+  if (expectedParentReal !== undefined) {
+    const rel = relative(expectedParentReal, real);
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+      throw new Error(`Refused ${label} escaping "${expectedParentReal}": "${real}"`);
+    }
+  }
+  return { abs, real };
+}
+
 export function installVerifiedBundle(params: {
   readonly unpacked: UnpackedBundle;
   readonly source: PinnedBundleSource;
@@ -868,11 +903,26 @@ export function installVerifiedBundle(params: {
 }): InstalledBundleReceipt {
   const plan = planBundleActivation(params.unpacked.manifest, { trustTier: params.trustTier });
   const m = params.unpacked.manifest;
-  const bundlesRoot = join(params.ecosystemDir, 'bundles');
-  mkdirSync(bundlesRoot, { recursive: true, mode: 0o700 });
+  if (typeof m.id !== 'string' || !PLUGIN_NAME_RE.test(m.id) || typeof m.kind !== 'string' || !ALLOWED_BUNDLE_KINDS.has(m.kind)) {
+    throw new Error(`Refused to install bundle with invalid identity: "${String(m.kind)}:${String(m.id)}"`);
+  }
+  const ecosystemRoot = ensureConfinedRealDirectory(params.ecosystemDir, 'ecosystem directory');
+  const bundlesRootDir = ensureConfinedRealDirectory(join(ecosystemRoot.abs, 'bundles'), 'bundles root', ecosystemRoot.real);
+  const bundlesRoot = bundlesRootDir.abs;
   const installDir = join(bundlesRoot, `${m.kind}-${m.id}`);
   const stageDir = join(bundlesRoot, `.staging-${m.kind}-${m.id}-${randomUUID().slice(0, 12)}`);
   const backupDir = join(bundlesRoot, `.backup-${m.kind}-${m.id}-${randomUUID().slice(0, 12)}`);
+
+  let existingInstallLst: ReturnType<typeof lstatSync> | undefined;
+  try {
+    existingInstallLst = lstatSync(installDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') throw err;
+  }
+  if (existingInstallLst && (existingInstallLst.isSymbolicLink() || !existingInstallLst.isDirectory())) {
+    throw new Error(`Refused to overwrite symlinked or non-directory bundle install path: "${installDir}"`);
+  }
 
   mkdirSync(stageDir, { recursive: true, mode: 0o700 });
   const stageRoot = resolve(stageDir);
@@ -904,7 +954,17 @@ export function installVerifiedBundle(params: {
       { mode: 0o600 },
     );
 
-    const hadExisting = existsSync(installDir);
+    let postInstallLst: ReturnType<typeof lstatSync> | undefined;
+    try {
+      postInstallLst = lstatSync(installDir);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') throw err;
+    }
+    if (postInstallLst && (postInstallLst.isSymbolicLink() || !postInstallLst.isDirectory())) {
+      throw new Error(`Refused to overwrite symlinked or non-directory bundle install path: "${installDir}"`);
+    }
+    const hadExisting = postInstallLst !== undefined;
     if (hadExisting) {
       renameSync(installDir, backupDir);
     }
@@ -938,9 +998,22 @@ export function installVerifiedBundle(params: {
     grantedCapabilities: plan.activeCapabilities,
     revokedCapabilities: plan.quarantine.revokedCapabilities,
   };
-  const receiptsDir = join(params.ecosystemDir, 'installed');
-  mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
+  const receiptsDir = ensureConfinedRealDirectory(
+    join(ecosystemRoot.abs, 'installed'),
+    'bundle receipts directory',
+    ecosystemRoot.real,
+  ).abs;
   const receiptPath = join(receiptsDir, `${m.kind}-${m.id}.json`);
+  let existingReceiptLst: ReturnType<typeof lstatSync> | undefined;
+  try {
+    existingReceiptLst = lstatSync(receiptPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') throw err;
+  }
+  if (existingReceiptLst && (existingReceiptLst.isSymbolicLink() || !existingReceiptLst.isFile())) {
+    throw new Error(`Refused to overwrite symlinked or non-regular bundle receipt: "${receiptPath}"`);
+  }
   const receiptTmp = `${receiptPath}.tmp.${process.pid}.${randomUUID()}`;
   writeFileSync(receiptTmp, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
   renameSync(receiptTmp, receiptPath);
@@ -980,6 +1053,9 @@ function listInstalledBundleRecords(ecosystemDir: string): InstalledBundleRecord
       if (typeof id !== 'string' || !PLUGIN_NAME_RE.test(id)) continue;
       if (typeof kind !== 'string' || !ALLOWED_BUNDLE_KINDS.has(kind)) continue;
       if (typeof installDir !== 'string' || installDir.trim().length === 0) continue;
+      // Enforce canonical receipt filenames `${kind}-${id}.json` so duplicate non-canonical receipts
+      // cannot collide or shadow installed records.
+      if (file !== `${kind}-${id}.json`) continue;
       out.push({ receipt: parsed as InstalledBundleReceipt, receiptFile: file });
     } catch { /* skip corrupt or symlinked receipt */ }
   }
@@ -990,13 +1066,30 @@ export function listInstalledBundles(ecosystemDir: string): InstalledBundleRecei
   return listInstalledBundleRecords(ecosystemDir).map((entry) => entry.receipt);
 }
 
-export function uninstallBundle(ecosystemDir: string, bundleId: string, kind?: BundleKind): boolean {
+export interface UninstallBundleOptions {
+  readonly kind?: BundleKind | undefined;
+  readonly trustStore?: PluginTrustStore | undefined;
+  readonly trustStorePath?: string | undefined;
+}
+
+export function uninstallBundle(
+  ecosystemDir: string,
+  bundleId: string,
+  kindOrOpts?: BundleKind | UninstallBundleOptions,
+): boolean {
+  const kind = typeof kindOrOpts === 'string' ? kindOrOpts : kindOrOpts?.kind;
+  const opts: UninstallBundleOptions | undefined = typeof kindOrOpts === 'object' ? kindOrOpts : undefined;
   const installed = listInstalledBundleRecords(ecosystemDir);
   let matches: InstalledBundleRecordWithFile[];
   if (kind) {
     matches = installed.filter((r) => r.receipt.id === bundleId && r.receipt.kind === kind);
   } else {
-    matches = installed.filter((r) => r.receipt.id === bundleId || `${r.receipt.kind}-${r.receipt.id}` === bundleId);
+    matches = installed.filter(
+      (r) =>
+        r.receipt.id === bundleId
+        || `${r.receipt.kind}-${r.receipt.id}` === bundleId
+        || `${r.receipt.kind}:${r.receipt.id}` === bundleId,
+    );
     if (matches.length > 1) {
       throw new Error(
         `Multiple installed bundles match "${bundleId}" (${matches.map((m) => `${m.receipt.kind}-${m.receipt.id}`).join(', ')}); specify kind.`,
@@ -1074,6 +1167,25 @@ export function uninstallBundle(ecosystemDir: string, bundleId: string, kind?: B
     const canonicalName = `${match.kind}-${match.id}.json`;
     if (canonicalName !== matchedEntry.receiptFile) {
       removeConfinedReceipt(canonicalName);
+    }
+  }
+
+  // Revoke any matching trust-store record so re-installing the same bundle starts fresh at 'untrusted'.
+  const explicitTrustStore = opts?.trustStore ?? (opts?.trustStorePath ? new PluginTrustStore(opts.trustStorePath) : undefined);
+  if (explicitTrustStore) {
+    explicitTrustStore.revoke(match.id, match.kind);
+  } else {
+    const resolvedEco = resolve(ecosystemDir);
+    if (basename(resolvedEco) === 'ecosystem') {
+      const siblingTrustPath = join(dirname(resolvedEco), 'plugin-trust.json');
+      try {
+        const trustLst = lstatSync(siblingTrustPath);
+        if (!trustLst.isSymbolicLink() && trustLst.isFile()) {
+          new PluginTrustStore(siblingTrustPath).revoke(match.id, match.kind);
+        }
+      } catch {
+        // no conventional sibling plugin-trust.json present
+      }
     }
   }
   return true;

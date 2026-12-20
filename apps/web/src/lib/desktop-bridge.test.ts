@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
   consumePairingFragment,
+  defaultSameOriginWsUrl,
+  getAppBasePath,
+  matchesCurrentSwScope,
   parseSafeDaemonUrl,
   resolveDaemonConnection,
   validateDaemonWsUrl,
@@ -168,6 +171,20 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect(resolvedPlain.wsUrl).toBe('wss://app.goodvibes.test/ws');
     expect(resolvedPlain.token).toBeUndefined();
     expect(resolvedPlain.blockedExternalWs?.reason).toContain('Refusing plaintext remote daemon URL');
+
+    // Reverse-proxy subpath deployments preserve directory subpath while root SPA routes resolve to `/`
+    expect(getAppBasePath('/')).toBe('');
+    expect(getAppBasePath('/chat')).toBe('');
+    expect(getAppBasePath('/index.html')).toBe('');
+    expect(getAppBasePath('/goodvibes/')).toBe('/goodvibes');
+    expect(getAppBasePath('/goodvibes/index.html')).toBe('/goodvibes');
+    expect(getAppBasePath('/goodvibes/chat')).toBe('/goodvibes');
+
+    installFakeWindow('https://proxy.example/goodvibes/chat');
+    expect(defaultSameOriginWsUrl()).toBe('wss://proxy.example/goodvibes/ws');
+    expect(matchesCurrentSwScope('/goodvibes/')).toBe(true);
+    expect(matchesCurrentSwScope('/other/')).toBe(false);
+    expect(matchesCurrentSwScope('/')).toBe(false);
   });
 
   test('consumePairingFragment validates URL, sets crossOriginWarning, and scrubs fragment', () => {

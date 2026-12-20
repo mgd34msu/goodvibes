@@ -1,7 +1,13 @@
 import { walkShellCommand, type WalkedProgram } from './command-walk.ts';
 import { expandShellBraces, tokenizeShell } from './tokenizer.ts';
 import { resolvePathFollowSymlinks } from './walk-paths.ts';
-import { splitSocatDualAddresses, unquoteSocatArg } from './walk-types.ts';
+import {
+  parseSocatCliArgs,
+  splitSocatAddressKeywordAndRest,
+  splitSocatAddressParamAndOptions,
+  splitSocatDualAddresses,
+  unquoteSocatArg,
+} from './walk-types.ts';
 
 /**
  * Outward shell send-recipient extractor lifted from `main@0793f5bee:platform/gate/send-recipients.ts`.
@@ -27,7 +33,7 @@ export interface ShellSendInspection {
 type Fields = Map<string, unknown[]>;
 
 const URL_RE = /^(?:https?|ftps?|sftp|tftp|smtps?|imaps?|pop3s?|ldaps?|scp|gophers?|dict|telnet|wss?|mqtts?|smbs?|rtsps?):\/\/[^\s"'<>]+$/i;
-const CURL_SCHEMELESS_HOST_RE = /^(?:[^\s@/?#]+@)?(?:(?:\d{1,3}\.){1,3}\d{1,3}|0x[0-9a-fA-F]+|\d{1,10}|\[[0-9a-fA-F:]+\]|localhost|[a-zA-Z0-9.-]+\.(?:[a-zA-Z]{2,}|xn--[a-zA-Z0-9]{2,})\.?)(?::\d+)?(?:\/|\?|#|$)/i;
+const CURL_SCHEMELESS_HOST_RE = /^(?:[^\s@/?#]+@)?(?:(?:(?:0x[0-9a-fA-F]+|0[0-7]+|[1-9]\d{0,2}|0)\.){1,3}(?:0x[0-9a-fA-F]+|0[0-7]+|[1-9]\d{0,2}|0)|0x[0-9a-fA-F]+|0[0-7]{1,12}|\d{1,10}|\[[0-9a-fA-F:]+\]|localhost|[a-zA-Z0-9.-]+\.(?:[a-zA-Z]{2,}|xn--[a-zA-Z0-9]{2,})\.?)(?::\d+)?(?:\/|\?|#|$)/i;
 const SYSTEM_BINARY_FOLDERS: readonly string[] = ['/usr/', '/bin/', '/sbin/', '/opt/', '/nix/', '/System/', '/Library/'];
 const EMAIL_RE = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
 const INLINE_EMAIL_RE = /[^\s@<>,;"']+@[^\s@<>,;"']+\.[^\s@<>,;"']+/g;
@@ -99,9 +105,22 @@ const GIT_PUSH_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '-o', '--push-option', '--receive-pack', '--exec', '--repo',
 ]);
 const PKG_MGR_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  '--prefix', '-C', '--cwd', '--dir', '--registry', '--userconfig',
+  '--prefix', '-C', '--cwd', '--dir', '--registry', '--userconfig', '--globalconfig',
   '--workspace', '-w', '--filter', '-F', '--cache', '--location', '--loglevel',
   '--config', '--env-file', '--tag', '--otp', '--access',
+  '--color', '--scope', '--fetch-retries', '--fetch-retry-mintimeout',
+  '--fetch-retry-maxtimeout', '--fetch-timeout', '--proxy', '--https-proxy', '--noproxy',
+  '--store-dir', '--virtual-store-dir', '--modules-dir', '--user-agent',
+  '--ca', '--cafile', '--cert', '--key', '--shell', '--script-shell', '--node-options',
+  '--before', '--cpu', '--os', '--libc', '--maxsockets', '--reporter',
+  '--workspace-concurrency', '--depth', '-L',
+]);
+const PKG_MGR_GLOBAL_BOOL_FLAGS: ReadonlySet<string> = new Set([
+  '--silent', '-s', '--quiet', '-q', '--verbose', '-v', '--version', '-V', '--help', '-h',
+  '--yes', '-y', '--no', '--json', '--long', '-l', '--global', '-g', '--offline',
+  '--prefer-offline', '--prefer-online', '--ignore-scripts', '--workspaces', '--ws',
+  '--if-present', '--recursive', '-r', '--parallel', '--stream', '--dry-run', '--parseable', '-p',
+  '--watch', '--hot', '--smol', '--bun',
 ]);
 
 function stripIpv6Brackets(host: string): string {
@@ -601,6 +620,7 @@ const splitCsv = (values: readonly string[]): string[] =>
 
 const MAIL_PROGRAMS: ReadonlySet<string> = new Set(['mail', 'mailx', 's-nail', 'bsd-mailx', 'heirloom-mailx', 'nail']);
 const SENDMAIL_PROGRAMS: ReadonlySet<string> = new Set(['sendmail', 'msmtp', 'ssmtp', 'sendmail.postfix', 'exim', 'exim4', 'esmtp']);
+const SENDMAIL_QUEUE_ONLY_PROGRAMS: ReadonlySet<string> = new Set(['sendmail', 'sendmail.postfix', 'exim', 'exim4']);
 const MUTT_PROGRAMS: ReadonlySet<string> = new Set(['mutt', 'neomutt']);
 
 const MAIL_VALUED = new Set([
@@ -1343,15 +1363,29 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       unread.push(`${p} -bs/-bS runs an interactive SMTP session on stdin`);
       return { recipients: out, unreadReasons: unread };
     }
-    const isNonSendMode = flags.some((f) => (/^-b[a-z]$/.test(f) && f !== '-bm') || f === '-q' || /^-q\w/.test(f));
+    const hasReadRecipientsFlag = flags.some(
+      (f) => f === '-t' || f === '--read-recipients' || (!f.startsWith('--') && /^-[A-Za-z]*t[A-Za-z]*$/.test(f)),
+    );
+    const found = splitCsv(words).flatMap(extractEmailAddresses);
+    const isNonSendMode = flags.some((f) => {
+      if (/^-b[a-z]$/.test(f) && f !== '-bm') return true;
+      if (
+        (f === '-q' || /^-q\w/.test(f))
+        && SENDMAIL_QUEUE_ONLY_PROGRAMS.has(p)
+        && !hasReadRecipientsFlag
+        && found.length === 0
+      ) {
+        return true;
+      }
+      return false;
+    });
     if (isNonSendMode) {
       return { recipients: out, unreadReasons: unread };
     }
-    if (flags.some((f) => f === '-t' || f === '--read-recipients' || (!f.startsWith('--') && /^-[A-Za-z]*t[A-Za-z]*$/.test(f)))) {
+    if (hasReadRecipientsFlag) {
       unread.push(`${p} -t/--read-recipients reads recipients dynamically from stdin headers`);
       return { recipients: out, unreadReasons: unread };
     }
-    const found = splitCsv(words).flatMap(extractEmailAddresses);
     if (found.length === 0) {
       unread.push(`${p} invoked without readable explicit recipients`);
     } else {
@@ -1773,13 +1807,22 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
   }
 
   if (p === 'socat') {
-    for (const a of args) {
-      if (a.startsWith('-')) continue;
-      for (const seg of splitSocatDualAddresses(a)) {
-        const m = /^(?:TCP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|UDP(?:4|6)?(?:-(?:CONNECT|SENDTO|DATAGRAM|LISTEN))?|SCTP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|OPENSSL(?:-CONNECT)?|SSL(?:-CONNECT)?|PROXY|SOCKS4A?|SOCKS5|IP(?:4|6)?-(?:SENDTO|DATAGRAM)):(\[[^\]]+\]|[^:,]+)(?::(\d+))?/i.exec(seg.trim());
-        if (m?.[1]) {
-          const host = unquoteSocatArg(m[1]);
-          out.push({ program: p, kind: 'host', target: m[2] ? `${host}:${m[2]}` : stripIpv6Brackets(host) });
+    const SOCAT_NET_KEYWORD_RE = /^(?:TCP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|UDP(?:4|6)?(?:-(?:CONNECT|SENDTO|DATAGRAM|LISTEN))?|SCTP(?:4|6)?(?:-(?:CONNECT|LISTEN))?|OPENSSL(?:-CONNECT)?|SSL(?:-CONNECT)?|PROXY|SOCKS4A?|SOCKS5|IP(?:4|6)?-(?:SENDTO|DATAGRAM))$/i;
+    const { addresses } = parseSocatCliArgs(prog.words.slice(1));
+    for (const addrWord of addresses) {
+      for (const seg of splitSocatDualAddresses(addrWord.value)) {
+        const parsed = splitSocatAddressKeywordAndRest(seg);
+        if (parsed && SOCAT_NET_KEYWORD_RE.test(parsed.keyword)) {
+          const { param } = splitSocatAddressParamAndOptions(parsed.rest);
+          const hostMatch = /^(\[[^\]]+\]|[^:,]+)(?::(\d+))?/.exec(param.trim());
+          if (hostMatch?.[1]) {
+            const host = unquoteSocatArg(hostMatch[1]);
+            out.push({
+              program: p,
+              kind: 'host',
+              target: hostMatch[2] ? `${host}:${hostMatch[2]}` : stripIpv6Brackets(host),
+            });
+          }
         }
       }
     }
@@ -2064,6 +2107,7 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
   if (p === 'npm' || p === 'pnpm' || p === 'yarn' || p === 'bun') {
     let sub: string | undefined;
     let subIdx = -1;
+    let sawUnrecognizedGlobalFlag: string | undefined;
     for (let si = 0; si < args.length; si += 1) {
       const a = args[si]!;
       if (a === '--') {
@@ -2078,6 +2122,22 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
       }
       if (!a.includes('=') && PKG_MGR_GLOBAL_VALUE_FLAGS.has(a)) {
         si += 1;
+        continue;
+      }
+      if (!a.includes('=') && !PKG_MGR_GLOBAL_BOOL_FLAGS.has(a) && !a.startsWith('--no-')) {
+        sawUnrecognizedGlobalFlag ??= a;
+        const nextTok = args[si + 1];
+        const afterNext = args[si + 2];
+        if (
+          nextTok
+          && !nextTok.startsWith('-')
+          && nextTok !== 'publish'
+          && !(p === 'yarn' && nextTok === 'npm')
+          && afterNext
+          && (afterNext.startsWith('-') || afterNext === 'publish' || (p === 'yarn' && afterNext === 'npm'))
+        ) {
+          si += 1;
+        }
       }
     }
     let isPublish = sub === 'publish';
@@ -2102,6 +2162,16 @@ function analyzeProgramSend(prog: WalkedProgram): ProgramSendAnalysis {
         if (!na.includes('=') && PKG_MGR_GLOBAL_VALUE_FLAGS.has(na)) {
           ni += 1;
         }
+      }
+    }
+    if (!isPublish && sawUnrecognizedGlobalFlag) {
+      const ddIdx = args.indexOf('--');
+      const scanEnd = ddIdx >= 0 ? ddIdx : args.length;
+      const pubIdx = args.slice(0, scanEnd).indexOf('publish');
+      if (pubIdx >= 0) {
+        isPublish = true;
+        publishArgsStart = pubIdx + 1;
+        unread.push(`${p} uses unrecognized global option "${sawUnrecognizedGlobalFlag}" before publish`);
       }
     }
     if (isPublish) {

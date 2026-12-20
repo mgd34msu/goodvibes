@@ -97,7 +97,7 @@ export interface ContainedRunResult {
   readonly containmentWarning?: string | undefined;
 }
 
-const SECRET_ENV_PATTERN = /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|AUTH)(?:$|_)/i;
+const SECRET_ENV_PATTERN = /^(?:PGPASSWORD|MYSQL_PWD)$|(?:^|_)(?:API_?KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_?KEYS?|ACCESS_?KEYS?|CREDENTIALS?|AUTH)(?:$|_)/i;
 export const DANGEROUS_INJECTION_ENV_KEYS: ReadonlySet<string> = new Set([
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
@@ -3146,8 +3146,14 @@ export async function runContained(
       stderr: 'pipe',
     });
 
+    let procExited = false;
+    const procExitedPromise = proc.exited.finally(() => {
+      procExited = true;
+    });
+
     const readerKillController = new AbortController();
     const signalTree = (sig: NodeJS.Signals): void => {
+      if (procExited || proc.exitCode !== null || proc.signalCode !== null) return;
       if (process.platform !== 'win32' && proc.pid > 0) {
         try { process.kill(-proc.pid, sig); } catch { /* not a process group leader; fall back below */ }
       }
@@ -3183,7 +3189,7 @@ export async function runContained(
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
       readStreamBounded(proc.stdout, maxBytes, readerKillController.signal),
       readStreamBounded(proc.stderr, maxBytes, readerKillController.signal),
-      proc.exited,
+      procExitedPromise,
     ]);
     return {
       exitCode,
@@ -3329,7 +3335,8 @@ export function spawnContainedProcess(
       const allowDangerous = new Set(options.allowDangerousEnvKeys.map((k) => k.trim().toUpperCase()).filter(Boolean));
       for (const [k, v] of Object.entries(options.env)) {
         if (v === undefined) continue;
-        if (!isDangerousEnvKey(k) || !allowDangerous.has(k.toUpperCase())) continue;
+        const upper = k.toUpperCase();
+        if (!(isDangerousEnvKey(k) || SANDBOX_TLS_OVERRIDE_ENV_KEYS.has(upper)) || !allowDangerous.has(upper)) continue;
         if (!allowSecret.has(k) && SECRET_ENV_PATTERN.test(k)) continue;
         explicitDangerousOverrides ??= {};
         explicitDangerousOverrides[k] = v;
@@ -3378,13 +3385,18 @@ export function spawnContainedProcess(
       stderr: options.stderr ?? 'pipe',
     });
 
+    let procExited = false;
+    const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;
+    let handle!: ContainedProcessHandle;
     const exited = proc.exited.finally(() => {
+      procExited = true;
+      exitedContainedProcesses.add(handle);
       if (privateTmpDir) {
         try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
     });
 
-    return {
+    handle = {
       pid: proc.pid,
       stdin: options.stdin === 'ignore' ? undefined : proc.stdin,
       stdout: options.stdout === 'ignore' ? undefined : proc.stdout,
@@ -3396,6 +3408,7 @@ export function spawnContainedProcess(
       containmentStatus: wrapped.containmentStatus,
       ...(wrapped.containmentWarning !== undefined ? { containmentWarning: wrapped.containmentWarning } : {}),
       kill: (sig?: number | NodeJS.Signals) => {
+        if (isProcExited()) return;
         if (setsidBin && process.platform !== 'win32' && proc.pid > 0) {
           try {
             process.kill(-proc.pid, sig ?? 'SIGTERM');
@@ -3411,12 +3424,26 @@ export function spawnContainedProcess(
         }
       },
     };
+    liveContainedProcessCheck.set(handle, isProcExited);
+    return handle;
   } catch (err) {
     if (privateTmpDir) {
       try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
     throw err;
   }
+}
+
+const exitedContainedProcesses = new WeakSet<object>();
+const liveContainedProcessCheck = new WeakMap<object, () => boolean>();
+
+function hasSyncChildExitStatus(child: object): boolean {
+  const rec = child as { readonly exitCode?: unknown; readonly signalCode?: unknown };
+  return (
+    typeof rec.exitCode === 'number'
+    || (typeof rec.signalCode === 'string' && rec.signalCode.length > 0)
+    || typeof rec.signalCode === 'number'
+  );
 }
 
 export interface StopChildOptions {
@@ -3427,9 +3454,10 @@ export interface StopChildOptions {
 
 /**
  * Deterministic graceful child teardown matching `main`'s `stopAcpChild`:
- * 1. Optional protocol cancel (bounded by `graceMs`)
- * 2. Close stdin + send `SIGTERM` + wait up to `graceMs` (default 250ms)
- * 3. Escalate to `SIGKILL` + wait up to `forcedExitMs` (default 5000ms)
+ * 1. Observe any already-settled `child.exited` (never signaling a reaped / PID-reusable child)
+ * 2. Optional protocol cancel (bounded by `graceMs`)
+ * 3. Close stdin + send `SIGTERM` + wait up to `graceMs` (default 250ms)
+ * 4. Escalate to `SIGKILL` + wait up to `forcedExitMs` (default 5000ms)
  */
 export async function stopChildGracefully(
   child: Pick<ContainedProcessHandle, 'exited' | 'kill'> & { readonly pid?: number | undefined; readonly stdin?: ContainedProcessHandle['stdin'] | undefined },
@@ -3438,14 +3466,36 @@ export async function stopChildGracefully(
   const graceMs = Math.max(10, options?.graceMs ?? 250);
   const forcedExitMs = Math.max(50, options?.forcedExitMs ?? 5_000);
 
-  let exited = false;
-  const exitDone = child.exited.then(
-    () => { exited = true; },
-    () => { exited = true; },
+  const checkSyncExited = liveContainedProcessCheck.get(child);
+  let exited = exitedContainedProcesses.has(child) || (checkSyncExited?.() ?? false) || hasSyncChildExitStatus(child);
+  const markExited = (): void => {
+    exited = true;
+    exitedContainedProcesses.add(child);
+  };
+  const exitDone = child.exited.then(markExited, markExited);
+  const isExited = (): boolean => (
+    exited
+    || exitedContainedProcesses.has(child)
+    || (checkSyncExited?.() ?? false)
+    || hasSyncChildExitStatus(child)
   );
 
+  // Flush queued microtasks before sending any OS signal so an already-resolved
+  // `child.exited` promise is observed before `process.kill(-pid, ...)` can fire
+  // against an already-reaped (and potentially OS-recycled) PID.
+  if (!isExited()) {
+    await Promise.race([
+      exitDone,
+      Promise.resolve().then(() => undefined),
+    ]);
+  }
+  if (isExited()) {
+    try { child.stdin?.end?.(); } catch { /* ignore */ }
+    return;
+  }
+
   const waitWithTimer = async (ms: number): Promise<boolean> => {
-    if (exited) return true;
+    if (isExited()) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -3455,13 +3505,13 @@ export async function stopChildGracefully(
           (timer as unknown as { unref?: () => void }).unref?.();
         }),
       ]);
-      return exited;
+      return isExited();
     } finally {
       if (timer) clearTimeout(timer);
     }
   };
 
-  if (options?.cancel && !exited) {
+  if (options?.cancel && !isExited()) {
     try {
       let cancelTimer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
@@ -3479,9 +3529,10 @@ export async function stopChildGracefully(
   }
 
   try { child.stdin?.end?.(); } catch { /* ignore */ }
-  if (exited) return;
+  if (isExited()) return;
 
   const signalChild = (sig: NodeJS.Signals): void => {
+    if (isExited()) return;
     if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
       try { process.kill(-child.pid, sig); } catch { /* ignore if not pgid leader */ }
     }

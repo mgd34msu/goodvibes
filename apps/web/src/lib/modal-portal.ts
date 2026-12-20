@@ -1,5 +1,376 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
+
+export type ModalLayer = 'default' | 'confirm' | 'stepup';
+
+const LAYER_PRIORITY: Record<ModalLayer, number> = {
+  default: 0,
+  confirm: 1,
+  stepup: 2,
+};
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'area[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  'iframe',
+  '[tabindex]:not([tabindex="-1"])',
+  '[contenteditable="true"]',
+].join(', ');
+
+interface ModalStackEntry {
+  readonly seq: number;
+  readonly priority: number;
+  readonly getBackdrop: () => HTMLElement | null;
+  readonly getDialog: () => HTMLElement | null;
+}
+
+const modalStack: ModalStackEntry[] = [];
+let modalSeq = 0;
+let listenersAttached = false;
+
+function setElementInert(el: HTMLElement, inert: boolean): void {
+  const inertEl = el as HTMLElement & { inert?: boolean };
+  if (inert) {
+    inertEl.inert = true;
+    el.setAttribute('inert', '');
+  } else {
+    inertEl.inert = false;
+    el.removeAttribute('inert');
+  }
+}
+
+function getTopmostEntry(): ModalStackEntry | null {
+  let top: ModalStackEntry | null = null;
+  for (const entry of modalStack) {
+    if (!top || entry.priority > top.priority || (entry.priority === top.priority && entry.seq > top.seq)) {
+      top = entry;
+    }
+  }
+  return top;
+}
+
+function isElementHiddenOrInert(el: HTMLElement, boundary: HTMLElement | null): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur && cur !== boundary) {
+    if (cur.hidden || cur.hasAttribute('inert') || cur.getAttribute('aria-hidden') === 'true') {
+      return true;
+    }
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      try {
+        const style = window.getComputedStyle(cur);
+        if (style.display === 'none' || style.visibility === 'hidden') {
+          return true;
+        }
+      } catch {
+        // Ignore computed style failures in synthetic DOMs
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isFocusableHostElement(node: unknown): node is HTMLElement {
+  if (!node || typeof node !== 'object') return false;
+  if (typeof HTMLElement !== 'undefined') return node instanceof HTMLElement;
+  return typeof (node as { focus?: unknown }).focus === 'function';
+}
+
+function canRestoreFocusTo(el: HTMLElement, boundary: HTMLElement | null): boolean {
+  if (!el.isConnected) return false;
+  if ('disabled' in el && Boolean((el as HTMLButtonElement).disabled)) return false;
+  if (typeof el.closest === 'function' && el.closest('[inert]')) return false;
+  return !isElementHiddenOrInert(el, boundary);
+}
+
+function restoreModalFocus(prev: HTMLElement | null): void {
+  if (typeof document === 'undefined') return;
+  const top = getTopmostEntry();
+  if (!top) {
+    if (prev && canRestoreFocusTo(prev, null)) {
+      try {
+        prev.focus();
+      } catch {
+        // Ignore unfocusable elements
+      }
+    }
+    return;
+  }
+  const topDialog = top.getDialog();
+  if (
+    topDialog
+    && topDialog.isConnected
+    && prev
+    && topDialog.contains(prev)
+    && canRestoreFocusTo(prev, topDialog)
+  ) {
+    try {
+      prev.focus();
+      return;
+    } catch {
+      // Fall through to focusing the topmost remaining modal
+    }
+  }
+  focusModalEntry(top);
+}
+
+function isElementFocusable(el: HTMLElement, dialog: HTMLElement): boolean {
+  if (!el.isConnected) return false;
+  if ('disabled' in el && Boolean((el as HTMLButtonElement).disabled)) return false;
+  if (el.getAttribute('tabindex') === '-1') return false;
+  return !isElementHiddenOrInert(el, dialog);
+}
+
+export function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  if (typeof container.querySelectorAll !== 'function') return [];
+  const candidates = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+  return candidates.filter((el) => isElementFocusable(el, container));
+}
+
+function focusModalEntry(entry: ModalStackEntry): void {
+  if (typeof document === 'undefined') return;
+  const dialog = entry.getDialog();
+  if (!dialog || !dialog.isConnected) return;
+  const active = document.activeElement as HTMLElement | null;
+  if (active && dialog.contains(active) && !isElementHiddenOrInert(active, dialog)) {
+    return;
+  }
+  const preferred = dialog.querySelector<HTMLElement>('[data-modal-initial-focus]');
+  if (preferred && isElementFocusable(preferred, dialog)) {
+    preferred.focus();
+    return;
+  }
+  const focusables = getFocusableElements(dialog);
+  if (focusables.length > 0) {
+    focusables[0]!.focus();
+    return;
+  }
+  if (!dialog.hasAttribute('tabindex')) {
+    dialog.setAttribute('tabindex', '-1');
+  }
+  dialog.focus();
+}
+
+function syncModalInertState(): void {
+  if (typeof document === 'undefined') return;
+  const rootEl = document.getElementById('root');
+  const top = getTopmostEntry();
+  if (!top) {
+    if (rootEl) setElementInert(rootEl, false);
+    return;
+  }
+  const topBackdrop = top.getBackdrop();
+  const topDialog = top.getDialog();
+  const topAnchor = topBackdrop ?? topDialog;
+
+  if (rootEl) {
+    const topIsInsideRoot = Boolean(topAnchor && rootEl.contains(topAnchor));
+    setElementInert(rootEl, !topIsInsideRoot);
+  }
+
+  for (const entry of modalStack) {
+    const backdrop = entry.getBackdrop() ?? entry.getDialog();
+    if (!backdrop) continue;
+    if (entry === top) {
+      setElementInert(backdrop, false);
+    } else if (topAnchor && backdrop !== topAnchor && !backdrop.contains(topAnchor)) {
+      setElementInert(backdrop, true);
+    }
+  }
+}
+
+function handleGlobalModalKeyDown(e: KeyboardEvent): void {
+  if (e.key !== 'Tab') return;
+  const top = getTopmostEntry();
+  if (!top) return;
+  const dialog = top.getDialog();
+  if (!dialog || !dialog.isConnected) return;
+
+  const focusables = getFocusableElements(dialog);
+  if (focusables.length === 0) {
+    e.preventDefault();
+    if (!dialog.hasAttribute('tabindex')) {
+      dialog.setAttribute('tabindex', '-1');
+    }
+    dialog.focus();
+    return;
+  }
+
+  const first = focusables[0]!;
+  const last = focusables[focusables.length - 1]!;
+  const active = document.activeElement as HTMLElement | null;
+
+  if (!active || !dialog.contains(active)) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+    return;
+  }
+
+  if (e.shiftKey) {
+    if (active === first || active === dialog) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (active === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
+function handleGlobalModalFocusIn(e: FocusEvent): void {
+  const top = getTopmostEntry();
+  if (!top) return;
+  const dialog = top.getDialog();
+  if (!dialog || !dialog.isConnected) return;
+  const target = e.target as HTMLElement | null;
+  if (target && !dialog.contains(target)) {
+    focusModalEntry(top);
+  }
+}
+
+function ensureGlobalModalListeners(): void {
+  if (listenersAttached || typeof document === 'undefined') return;
+  document.addEventListener('keydown', handleGlobalModalKeyDown, true);
+  document.addEventListener('focusin', handleGlobalModalFocusIn, true);
+  listenersAttached = true;
+}
+
+function maybeDetachGlobalModalListeners(): void {
+  if (!listenersAttached || modalStack.length > 0 || typeof document === 'undefined') return;
+  document.removeEventListener('keydown', handleGlobalModalKeyDown, true);
+  document.removeEventListener('focusin', handleGlobalModalFocusIn, true);
+  listenersAttached = false;
+}
+
+/** Returns `true` when at least one modal is currently registered in the focus-trap stack. */
+export function hasOpenModal(): boolean {
+  return modalStack.length > 0;
+}
+
+/**
+ * Returns `true` when `dialogEl` belongs to the currently active topmost modal (or when no modals
+ * are registered), so stacked `Escape` listeners only dismiss the topmost dialog.
+ */
+export function isTopmostModal(dialogEl: HTMLElement | null | undefined): boolean {
+  const top = getTopmostEntry();
+  if (!top) return true;
+  if (!dialogEl) return false;
+  return top.getDialog() === dialogEl || top.getBackdrop() === dialogEl;
+}
+
+/**
+ * Imperatively registers a modal in the focus-trap and `inert` stack.
+ * Used internally by `useModalFocusTrap` and directly testable in headless unit tests.
+ */
+export function registerModalFocusEntry(options: {
+  readonly getBackdrop: () => HTMLElement | null;
+  readonly getDialog: () => HTMLElement | null;
+  readonly layer?: ModalLayer | undefined;
+}): () => void {
+  if (typeof document === 'undefined') return () => {};
+  const layer = options.layer ?? 'default';
+  modalSeq += 1;
+  const entry: ModalStackEntry = {
+    seq: modalSeq,
+    priority: LAYER_PRIORITY[layer],
+    getBackdrop: options.getBackdrop,
+    getDialog: options.getDialog,
+  };
+  modalStack.push(entry);
+  ensureGlobalModalListeners();
+  syncModalInertState();
+
+  const top = getTopmostEntry();
+  if (top) {
+    focusModalEntry(top);
+  }
+
+  return () => {
+    const idx = modalStack.indexOf(entry);
+    if (idx !== -1) {
+      modalStack.splice(idx, 1);
+    }
+    const backdrop = options.getBackdrop();
+    if (backdrop) {
+      setElementInert(backdrop, false);
+    }
+    syncModalInertState();
+    maybeDetachGlobalModalListeners();
+    const nextTop = getTopmostEntry();
+    if (nextTop) {
+      focusModalEntry(nextTop);
+    }
+  };
+}
+
+/**
+ * Coordinates modal focus trapping, initial focus placement, `#root` + lower-modal `inert`
+ * isolation, and focus restoration across all portaled dialogs in the WebUI.
+ */
+export function useModalFocusTrap(options: {
+  readonly open: boolean;
+  readonly backdropRef: RefObject<HTMLElement | null>;
+  readonly dialogRef: RefObject<HTMLElement | null>;
+  readonly portalTarget: HTMLElement | null;
+  readonly layer?: ModalLayer | undefined;
+}): void {
+  const { open, backdropRef, dialogRef, portalTarget, layer = 'default' } = options;
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const openSessionRef = useRef(false);
+
+  // Capture previously focused element before DOM commit on closed -> open so even modals
+  // with `autoFocus` inputs restore focus to the exact trigger element when dismissed.
+  // Never wipe `previousFocusRef` inside effect cleanup so React `<StrictMode>` simulated
+  // unmount -> remount preserves the trigger; reset only when `open` becomes `false`.
+  if (open && !openSessionRef.current) {
+    openSessionRef.current = true;
+    if (typeof document !== 'undefined') {
+      const active = document.activeElement;
+      if (
+        isFocusableHostElement(active)
+        && !backdropRef.current?.contains(active)
+        && !dialogRef.current?.contains(active)
+      ) {
+        previousFocusRef.current = active;
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return undefined;
+    return registerModalFocusEntry({
+      getBackdrop: () => backdropRef.current,
+      getDialog: () => dialogRef.current,
+      layer,
+    });
+  }, [open, portalTarget, layer, backdropRef, dialogRef]);
+
+  // Runs after stack removal & un-inert cleanup above on `open: true -> false` or unmount.
+  useEffect(() => {
+    if (!open) {
+      openSessionRef.current = false;
+      previousFocusRef.current = null;
+      return undefined;
+    }
+    if (typeof document !== 'undefined' && !previousFocusRef.current) {
+      const active = document.activeElement;
+      if (
+        isFocusableHostElement(active)
+        && !backdropRef.current?.contains(active)
+        && !dialogRef.current?.contains(active)
+      ) {
+        previousFocusRef.current = active;
+      }
+    }
+    return () => {
+      restoreModalFocus(previousFocusRef.current);
+    };
+  }, [open, backdropRef, dialogRef]);
+}
 
 /**
  * Returns `document.body` after client mount so modals escape nested stacking contexts

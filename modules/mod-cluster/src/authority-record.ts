@@ -9,6 +9,8 @@ import {
   isValidX25519PublicPem,
   isWrappedKeyEnvelope,
   openSealedEnvelope,
+  sameEd25519PublicKey,
+  sameX25519PublicKey,
   sealForMember,
   signWithIdentity,
   verifyWithIdentity,
@@ -140,7 +142,18 @@ export const MAX_AUTHORITY_REMOVED_UNDER_LENGTH = 128;
 export const MAX_AUTHORITY_CLOCK_SKEW_MS = 5 * 60_000;
 export const DEFAULT_AUTHORITY_COMPACTION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-function isValidAuthorityParentKey(value: unknown, selfKey?: string): value is string {
+function extractAuthorityParentKind(parentKey: string): AuthorityKind | null {
+  const sep = parentKey.indexOf(':');
+  if (sep <= 0) return null;
+  const kind = parentKey.slice(0, sep);
+  return AUTHORITY_KIND_SET.has(kind) ? (kind as AuthorityKind) : null;
+}
+
+function isValidAuthorityParentKey(
+  value: unknown,
+  selfKey?: string,
+  childKind?: AuthorityKind,
+): value is string {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
   if (
@@ -155,6 +168,13 @@ function isValidAuthorityParentKey(value: unknown, selfKey?: string): value is s
   const parentKind = trimmed.slice(0, sep);
   const parentId = trimmed.slice(sep + 1);
   if (!AUTHORITY_KIND_SET.has(parentKind)) return false;
+  if (
+    childKind !== undefined &&
+    NON_COMPACTABLE_AUTHORITY_KINDS.has(childKind) &&
+    !NON_COMPACTABLE_AUTHORITY_KINDS.has(parentKind as AuthorityKind)
+  ) {
+    return false;
+  }
   if (
     parentId.trim().length === 0 ||
     parentId !== parentId.trim() ||
@@ -265,9 +285,10 @@ export function isValidAuthorityEntry(value: unknown): value is AuthorityEntry {
   ) {
     return false;
   }
+  const entryKind = value.kind as AuthorityKind;
   const uniqueParents = new Set<string>();
   if (value.parentKey !== undefined) {
-    if (!isValidAuthorityParentKey(value.parentKey, selfKey)) {
+    if (!isValidAuthorityParentKey(value.parentKey, selfKey, entryKind)) {
       return false;
     }
     uniqueParents.add(value.parentKey);
@@ -275,7 +296,7 @@ export function isValidAuthorityEntry(value: unknown): value is AuthorityEntry {
   if (value.parentKeys !== undefined) {
     if (!Array.isArray(value.parentKeys) || value.parentKeys.length > MAX_AUTHORITY_PARENT_KEYS) return false;
     for (const pk of value.parentKeys) {
-      if (!isValidAuthorityParentKey(pk, selfKey)) return false;
+      if (!isValidAuthorityParentKey(pk, selfKey, entryKind)) return false;
       uniqueParents.add(pk);
     }
   }
@@ -470,20 +491,12 @@ export function isLogicalMemberActive(
   if (!winningSlot) return false;
   if (expectedPublicKeys !== undefined) {
     if (Object.prototype.hasOwnProperty.call(expectedPublicKeys, 'identityPublicPem')) {
-      if (
-        typeof expectedPublicKeys.identityPublicPem !== 'string' ||
-        expectedPublicKeys.identityPublicPem.length === 0 ||
-        winningSlot.state.identityPublicPem !== expectedPublicKeys.identityPublicPem
-      ) {
+      if (!sameEd25519PublicKey(winningSlot.state.identityPublicPem, expectedPublicKeys.identityPublicPem)) {
         return false;
       }
     }
     if (Object.prototype.hasOwnProperty.call(expectedPublicKeys, 'agreementPublicPem')) {
-      if (
-        typeof expectedPublicKeys.agreementPublicPem !== 'string' ||
-        expectedPublicKeys.agreementPublicPem.length === 0 ||
-        winningSlot.state.agreementPublicPem !== expectedPublicKeys.agreementPublicPem
-      ) {
+      if (!sameX25519PublicKey(winningSlot.state.agreementPublicPem, expectedPublicKeys.agreementPublicPem)) {
         return false;
       }
     }
@@ -698,7 +711,7 @@ export function issueAuthorityEntry(
     if (input.parentKey.length === 0) {
       throw new Error(`Authority entry "${key}" parentKey cannot be empty`);
     }
-    if (!isValidAuthorityParentKey(input.parentKey, key)) {
+    if (!isValidAuthorityParentKey(input.parentKey, key, input.kind)) {
       throw new Error(`Authority entry "${key}" has invalid parentKey "${input.parentKey}"`);
     }
   }
@@ -1307,12 +1320,8 @@ export function verifyAndApplyAuthorityDelta(params: {
       return { ok: false, doc: params.doc, reason: `Revoked member "${params.delta.senderNodeId}" cannot apply authority delta` };
     }
     const keysMatch =
-      typeof authoritativeSenderSlot.state.identityPublicPem === 'string' &&
-      authoritativeSenderSlot.state.identityPublicPem.length > 0 &&
-      authoritativeSenderSlot.state.identityPublicPem === params.senderKeys.identityPublicPem &&
-      typeof authoritativeSenderSlot.state.agreementPublicPem === 'string' &&
-      authoritativeSenderSlot.state.agreementPublicPem.length > 0 &&
-      authoritativeSenderSlot.state.agreementPublicPem === params.senderKeys.agreementPublicPem;
+      sameEd25519PublicKey(authoritativeSenderSlot.state.identityPublicPem, params.senderKeys.identityPublicPem) &&
+      sameX25519PublicKey(authoritativeSenderSlot.state.agreementPublicPem, params.senderKeys.agreementPublicPem);
     if (!keysMatch) {
       return {
         ok: false,
@@ -1436,9 +1445,8 @@ export function verifyAndApplyAuthorityDelta(params: {
     Number.isSafeInteger(params.localCompactionHorizonMs) &&
     params.localCompactionHorizonMs > 0;
   const seenIncomingKeys = new Set<string>();
-  const mergeableIncomingEntries: AuthorityEntry[] = [];
-  const mergeableIncomingKeys = new Set<string>();
-  const skippedCompactedKeys: string[] = [];
+  const keptIncomingByKey = new Map<string, AuthorityEntry>();
+  const tentativelySkippedByKey = new Map<string, AuthorityEntry>();
   for (const incoming of allIncomingEntries) {
     const key = authorityEntryKey(incoming.kind, incoming.id);
     if (seenIncomingKeys.has(key)) {
@@ -1484,12 +1492,11 @@ export function verifyAndApplyAuthorityDelta(params: {
             ? incoming.revoked.at <= horizon
             : incoming.createdAt === undefined || incoming.createdAt <= horizon;
         if (predatesHorizon) {
-          skippedCompactedKeys.push(key);
+          tentativelySkippedByKey.set(key, incoming);
           continue;
         }
       }
-      mergeableIncomingEntries.push(incoming);
-      mergeableIncomingKeys.add(key);
+      keptIncomingByKey.set(key, incoming);
       continue;
     }
     const existingParents = collectEntryParentKeys(existing);
@@ -1519,8 +1526,116 @@ export function verifyAndApplyAuthorityDelta(params: {
         };
       }
     }
-    mergeableIncomingEntries.push(incoming);
-    mergeableIncomingKeys.add(key);
+    keptIncomingByKey.set(key, incoming);
+  }
+
+  // Never skip incoming revoked tombstones (or cascade-revoked intermediate ancestors) that are
+  // transitively referenced as ancestors of any non-revoked local or accepted incoming entry
+  // (prevents cascade-revoked child resurrection across compaction horizons).
+  if (hasLocalHorizon && tentativelySkippedByKey.size > 0) {
+    const combinedLookup = (k: string): AuthorityEntry | undefined =>
+      keptIncomingByKey.get(k) ??
+      tentativelySkippedByKey.get(k) ??
+      (Object.prototype.hasOwnProperty.call(params.doc.entries, k) ? params.doc.entries[k] : undefined);
+
+    const isRevokedInCombined = (startKey: string): boolean => {
+      const seen = new Set<string>();
+      const q: string[] = [startKey];
+      while (q.length > 0) {
+        const cur = q.pop()!;
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        const ent = combinedLookup(cur);
+        if (!ent) continue;
+        if (ent.revoked !== undefined) return true;
+        for (const gp of collectEntryParentKeys(ent)) {
+          if (!seen.has(gp)) q.push(gp);
+        }
+      }
+      return false;
+    };
+
+    const visited = new Set<string>();
+    const stack: string[] = [];
+    for (const entry of Object.values(params.doc.entries)) {
+      if (entry.revoked) continue;
+      for (const pk of collectEntryParentKeys(entry)) {
+        stack.push(pk);
+      }
+    }
+    for (const entry of keptIncomingByKey.values()) {
+      if (entry.revoked) continue;
+      for (const pk of collectEntryParentKeys(entry)) {
+        stack.push(pk);
+      }
+    }
+    while (stack.length > 0) {
+      const ancestorKey = stack.pop()!;
+      if (visited.has(ancestorKey)) continue;
+      visited.add(ancestorKey);
+      const skipped = tentativelySkippedByKey.get(ancestorKey);
+      if (skipped && (skipped.revoked !== undefined || isRevokedInCombined(ancestorKey))) {
+        tentativelySkippedByKey.delete(ancestorKey);
+        keptIncomingByKey.set(ancestorKey, skipped);
+        for (const gp of collectEntryParentKeys(skipped)) {
+          if (!visited.has(gp)) stack.push(gp);
+        }
+        continue;
+      }
+      const kept = keptIncomingByKey.get(ancestorKey);
+      if (kept) {
+        for (const gp of collectEntryParentKeys(kept)) {
+          if (!visited.has(gp)) stack.push(gp);
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(params.doc.entries, ancestorKey)) {
+        const existingAnc = params.doc.entries[ancestorKey];
+        if (existingAnc) {
+          for (const gp of collectEntryParentKeys(existingAnc)) {
+            if (!visited.has(gp)) stack.push(gp);
+          }
+        }
+      }
+    }
+  }
+
+  // Under a non-zero compaction horizon, fail closed if an accepted non-revoked incoming entry
+  // references a compactable parent absent from both `params.doc` and the accepted incoming entries
+  // (the parent could have been compacted away after revocation on this node).
+  if (hasLocalHorizon) {
+    for (const [key, entry] of keptIncomingByKey.entries()) {
+      if (entry.revoked !== undefined) continue;
+      const existingLocal = Object.prototype.hasOwnProperty.call(params.doc.entries, key)
+        ? params.doc.entries[key]
+        : undefined;
+      if (existingLocal?.revoked !== undefined) continue;
+      for (const parentKey of collectEntryParentKeys(entry)) {
+        const parentKind = extractAuthorityParentKind(parentKey);
+        if (parentKind === null || NON_COMPACTABLE_AUTHORITY_KINDS.has(parentKind)) continue;
+        const inLocal = Object.prototype.hasOwnProperty.call(params.doc.entries, parentKey);
+        const inIncoming = keptIncomingByKey.has(parentKey);
+        if (!inLocal && !inIncoming) {
+          return {
+            ok: false,
+            doc: params.doc,
+            reason: `Authority entry "${key}" references missing compactable parent "${parentKey}" under active compaction horizon`,
+          };
+        }
+      }
+    }
+  }
+
+  const mergeableIncomingEntries: AuthorityEntry[] = [];
+  const mergeableIncomingKeys = new Set<string>();
+  const skippedCompactedKeys: string[] = [];
+  for (const incoming of allIncomingEntries) {
+    const key = authorityEntryKey(incoming.kind, incoming.id);
+    if (keptIncomingByKey.has(key)) {
+      mergeableIncomingEntries.push(incoming);
+      mergeableIncomingKeys.add(key);
+    } else if (tentativelySkippedByKey.has(key)) {
+      skippedCompactedKeys.push(key);
+    }
   }
 
   const rollbackViolations = detectAuthorityRollbacks(params.doc, mergeableIncomingEntries);

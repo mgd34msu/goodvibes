@@ -57,6 +57,8 @@ const MAX_IMPORT_JSON_OR_MD_BYTES = 8 * 1024 * 1024;
 const MAX_IMPORT_JSONL_BYTES = 32 * 1024 * 1024;
 const MAX_IMPORT_SQLITE_BYTES = 128 * 1024 * 1024;
 const MAX_IMPORT_SQLITE_ROWS = 50_000;
+const MAX_IMPORT_SQLITE_EXTRACTED_BYTES = 64 * 1024 * 1024;
+const MAX_IMPORT_JSON_ARRAY_ITEMS = 10_000;
 const MAX_IMPORT_JSONL_LINES = 50_000;
 const MAX_IMPORT_DIR_ENTRIES = 5_000;
 
@@ -454,12 +456,6 @@ export function archiveLegacyV3ToSubdir(
   const resolvedRoot = resolve(goodvibesRoot);
   const activeDataDirs = collectActiveV4DataDirs(options?.activeDataDir);
   assertSafeArchiveRoot(resolvedRoot, activeDataDirs);
-  if (RESERVED_VERSION_DIR_RE.test(basename(resolvedRoot))) {
-    if (basename(resolvedRoot).toLowerCase() === 'v3') {
-      return { rootDir: resolvedRoot, targetDir: resolvedRoot, archivedEntries, skippedEntries, warnings };
-    }
-    throw new Error(`Refused to archive legacy v3 state from versioned directory "${resolvedRoot}"`);
-  }
 
   const targetDir = join(resolvedRoot, 'v3');
   let rootStat: ReturnType<typeof lstatSync>;
@@ -468,12 +464,24 @@ export function archiveLegacyV3ToSubdir(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') {
+      if (RESERVED_VERSION_DIR_RE.test(basename(resolvedRoot))) {
+        if (basename(resolvedRoot).toLowerCase() === 'v3') {
+          return { rootDir: resolvedRoot, targetDir: resolvedRoot, archivedEntries, skippedEntries, warnings };
+        }
+        throw new Error(`Refused to archive legacy v3 state from versioned directory "${resolvedRoot}"`);
+      }
       return { rootDir: resolvedRoot, targetDir, archivedEntries, skippedEntries, warnings };
     }
     throw err;
   }
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     throw new Error(`Refused to archive legacy v3 from symlinked or non-directory root "${resolvedRoot}"`);
+  }
+  if (RESERVED_VERSION_DIR_RE.test(basename(resolvedRoot))) {
+    if (basename(resolvedRoot).toLowerCase() === 'v3') {
+      return { rootDir: resolvedRoot, targetDir: resolvedRoot, archivedEntries, skippedEntries, warnings };
+    }
+    throw new Error(`Refused to archive legacy v3 state from versioned directory "${resolvedRoot}"`);
   }
 
   // Canonicalize through any symlinked ancestors (e.g. `/tmp/link -> /` with `/tmp/link/etc`)
@@ -689,7 +697,7 @@ export interface ImportV3Report {
   readonly warnings: readonly string[];
 }
 
-const SENSITIVE_SETTING_RE = /(?:secret|token|api[_-]?key|access[_-]?key|signing[_-]?key|master[_-]?key|encryption[_-]?key|private[_-]?key|key$|password|passwd|passphrase|credential|auth|cookie|bearer|jwt|oauth|cvv|cvc|pan$|card[_-]?number|ssn|pin$)/i;
+const SENSITIVE_SETTING_RE = /(?:secret|token|api[_-]?key|access[_-]?key|signing[_-]?key|master[_-]?key|encryption[_-]?key|private[_-]?key|key$|password|passwd|passphrase|credential|auth|cookie|bearer|jwt|oauth|webhook(?:[_-]?url)?|cvv|cvc|pan$|card[_-]?number|ssn|pin$)/i;
 const SENSITIVE_QUERY_PARAM_RE = /(?:token|api[_-]?key|key|secret|password|passwd|passphrase|auth|access[_-]?token|session|sig|signature)/i;
 const VALID_OCCASION_KINDS = new Set(['birthday', 'anniversary', 'holiday', 'other']);
 const VALID_CHANNEL_KINDS = new Set(['telegram', 'slack', 'discord', 'webhook']);
@@ -888,10 +896,13 @@ function openReadOnlyStagedSqlite(
       try { chmodSync(stagedSidecar, 0o600); } catch { /* ignore */ }
     }
     // Recover and checkpoint any uncheckpointed WAL / missing -shm on the private staged copy
-    // (source v3 files are NEVER touched), then reopen strictly `{ readonly: true }`.
+    // (source v3 files are NEVER touched), then reopen strictly `{ readonly: true }` with
+    // `PRAGMA trusted_schema = OFF` and `PRAGMA query_only = ON` so untrusted SQLite schemas
+    // cannot evaluate unsafe functions, triggers, or virtual tables.
     let recoveryDb: Database | null = null;
     try {
       recoveryDb = new Database(stagedDb);
+      recoveryDb.exec('PRAGMA trusted_schema = OFF;');
       recoveryDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       recoveryDb.exec('PRAGMA journal_mode = DELETE;');
     } catch {
@@ -900,6 +911,8 @@ function openReadOnlyStagedSqlite(
       try { recoveryDb?.close(); } catch { /* ignore */ }
     }
     db = new Database(stagedDb, { readonly: true });
+    db.exec('PRAGMA trusted_schema = OFF;');
+    db.exec('PRAGMA query_only = ON;');
     return {
       db,
       cleanup: () => {
@@ -936,6 +949,52 @@ function readJsonRecordSafe(sourceRoot: string, sourceRootReal: string, path: st
   }
 }
 
+const MEMORY_TABLE_ALLOWED_COLS: ReadonlySet<string> = new Set([
+  'id', 'scope', 'scope_id', 'scopeId', 'project', 'title', 'summary', 'detail', 'content', 'body', 'tags_json', 'tags', 'updated_at', 'updatedAt',
+]);
+const KNOWLEDGE_NODES_ALLOWED_COLS: ReadonlySet<string> = new Set([
+  'id', 'space', 'kind', 'slug', 'title', 'body', 'content', 'summary', 'source_uri', 'revision', 'updated_at',
+]);
+const KNOWLEDGE_EDGES_ALLOWED_COLS: ReadonlySet<string> = new Set([
+  'id', 'from_id', 'source_id', 'to_id', 'target_id', 'relation', 'kind', 'created_at',
+]);
+
+function selectNonGeneratedAllowedColumns(
+  srcDb: Database,
+  tableName: string,
+  allowedCols: ReadonlySet<string>,
+): readonly string[] {
+  // Use `PRAGMA table_xinfo` (falling back to `PRAGMA table_info`, which also omits generated columns)
+  // to strictly exclude virtual/stored generated columns (`hidden !== 0`) and prevent schema-amplification DoS.
+  let cols: Array<{ readonly name: string; readonly hidden?: number | undefined }>;
+  try {
+    cols = srcDb.query<{ name: string; hidden: number }, []>(`PRAGMA table_xinfo("${tableName}")`).all();
+  } catch {
+    cols = srcDb.query<{ name: string }, []>(`PRAGMA table_info("${tableName}")`).all();
+  }
+  const selected: string[] = [];
+  for (const col of cols) {
+    if (col.hidden !== undefined && col.hidden !== 0) continue;
+    if (!allowedCols.has(col.name) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(col.name)) continue;
+    selected.push(col.name);
+  }
+  return selected;
+}
+
+function estimateRowExtractedBytes(row: Readonly<Record<string, unknown>>): number {
+  let bytes = 32;
+  for (const val of Object.values(row)) {
+    if (typeof val === 'string') {
+      bytes += val.length * 2;
+    } else if (val instanceof Uint8Array) {
+      bytes += val.byteLength;
+    } else {
+      bytes += 16;
+    }
+  }
+  return bytes;
+}
+
 function extractArrayFromJson(parsed: unknown, keys: readonly string[]): unknown[] {
   if (Array.isArray(parsed)) return parsed;
   if (parsed && typeof parsed === 'object') {
@@ -947,9 +1006,34 @@ function extractArrayFromJson(parsed: unknown, keys: readonly string[]): unknown
   return [];
 }
 
+function extractBoundedArrayFromJson(
+  parsed: unknown,
+  keys: readonly string[],
+  rel: string,
+  addWarning: (msg: string) => void,
+): unknown[] {
+  const list = extractArrayFromJson(parsed, keys);
+  if (list.length > MAX_IMPORT_JSON_ARRAY_ITEMS) {
+    addWarning(`Truncated ${rel} JSON array import at ${MAX_IMPORT_JSON_ARRAY_ITEMS} entries`);
+    return list.slice(0, MAX_IMPORT_JSON_ARRAY_ITEMS);
+  }
+  return list;
+}
+
+const DISCORD_WEBHOOK_URL_RE = /(https?:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/|\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/|(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/)[^\s"'`?#]+/gi;
+const SLACK_WEBHOOK_URL_RE = /(https?:\/\/hooks\.slack\.com\/services\/|\/\/hooks\.slack\.com\/services\/|hooks\.slack\.com\/services\/)[^\s"'`?#]+/gi;
+
+function scrubWebhookAndBotUrls(text: string): string {
+  return maskInlineBotTokens(
+    text
+      .replace(DISCORD_WEBHOOK_URL_RE, '$1[REDACTED_WEBHOOK]')
+      .replace(SLACK_WEBHOOK_URL_RE, '$1[REDACTED_WEBHOOK]'),
+  );
+}
+
 function stripSensitiveSettingKeys(val: unknown, depth = 0): unknown {
   if (depth > 32) return '[REDACTED_DEPTH_LIMIT]';
-  if (typeof val === 'string') return redactLocalText(val);
+  if (typeof val === 'string') return redactLocalText(scrubWebhookAndBotUrls(val));
   if (Array.isArray(val)) return val.map((item) => stripSensitiveSettingKeys(item, depth + 1));
   if (val && typeof val === 'object') {
     const clean: Record<string, unknown> = {};
@@ -1327,10 +1411,11 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     || pendingUiTheme !== undefined
     || pendingDisplayTheme !== undefined
   ) {
+    let txSettingsImported = 0;
     const commitSettingsTx = options.sink.db.transaction(() => {
       for (const [v3Key, safeVal] of pendingV3Settings) {
         options.sink.setSetting(v3Key, safeVal);
-        settingsImported += 1;
+        txSettingsImported += 1;
       }
       if (pendingPermMode !== undefined) {
         options.sink.setSetting('permissions.mode', pendingPermMode);
@@ -1343,6 +1428,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
       }
     });
     commitSettingsTx();
+    settingsImported += txSettingsImported;
   }
 
   // 2. Workspaces / projects (includes real v3 `shared/workspace-registrations.json`)
@@ -1363,7 +1449,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     if (!safeFile(full)) continue;
     try {
       const parsed = JSON.parse(readSafeText(full)) as unknown;
-      const list = extractArrayFromJson(parsed, ['registrations', 'workspaces', 'projects']);
+      const list = extractBoundedArrayFromJson(parsed, ['registrations', 'workspaces', 'projects'], rel, addWarning);
       for (const item of list) {
         if (!item || typeof item !== 'object') continue;
         const r = item as Record<string, unknown>;
@@ -1504,10 +1590,12 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
           const rawContent = typeof row['content'] === 'string' ? row['content'] : typeof row['text'] === 'string' ? row['text'] : undefined;
           if (!role || !rawContent) continue;
           seqIdx += 1;
-          // Namespace explicit v3 IDs with `sessionId` so two sessions (or existing v4 messages) NEVER clobber each other
-          const msgId = typeof row['id'] === 'string' && row['id'].trim()
-            ? `${sessionId}_${row['id'].trim()}`
-            : `msg_${sessionId}_${seqIdx}`;
+          // Derive collision-free per-session message IDs via null-delimited hash so underscore-bearing
+          // session stems (`foo` vs `foo_bar`) and message IDs (`bar_1` vs `1`) can NEVER collide.
+          const rawMsgId = typeof row['id'] === 'string' && row['id'].trim() ? row['id'].trim() : undefined;
+          const msgId = rawMsgId !== undefined
+            ? deterministicId('msg', `${sessionId}\0id\0${rawMsgId}`)
+            : deterministicId('msg', `${sessionId}\0seq\0${seqIdx}`);
           const createdAt = typeof row['createdAt'] === 'number'
             ? row['createdAt']
             : typeof parsedRow['ts'] === 'number'
@@ -1642,156 +1730,221 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     try {
       staged = openReadOnlyStagedSqlite(sourceDirReal, sourceDirReal, dbFile);
       const srcDb = staged.db;
-      const tables = new Set(
-        srcDb.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'").all().map((t) => t.name),
-      );
+      const masterTables = srcDb
+        .query<{ name: string; sql: string | null }, []>("SELECT name, sql FROM sqlite_master WHERE type='table'")
+        .all();
+      const tables = new Set<string>();
+      for (const tbl of masterTables) {
+        if (typeof tbl.sql === 'string' && /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(tbl.sql)) {
+          addWarning(`Skipped untrusted SQLite virtual table "${tbl.name}" in ${sqliteRel}`);
+          continue;
+        }
+        tables.add(tbl.name);
+      }
 
-      // 4a. Memories (`memory_records` uses `summary`/`detail` and `project` column; maps v3 `workspace` scope -> v4 `project`)
       const memTable = tables.has('memory_records') ? 'memory_records' : tables.has('memories') ? 'memories' : undefined;
-      if (memTable) {
-        ensureMemoryTable();
-        const rows = srcDb.query<Record<string, unknown>, [number]>(`SELECT * FROM "${memTable}" LIMIT ?`).all(MAX_IMPORT_SQLITE_ROWS);
-        if (rows.length >= MAX_IMPORT_SQLITE_ROWS) {
-          warnings.push(`Truncated ${sqliteRel} (${memTable}) import at ${MAX_IMPORT_SQLITE_ROWS} rows`);
-        }
-        const insert = options.sink.db.query(
-          'INSERT OR IGNORE INTO mod_memories (id, scope, scope_id, title, content, tags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        );
-        for (let idx = 0; idx < rows.length; idx += 1) {
-          const r = rows[idx]!;
-          const detail = typeof r['detail'] === 'string' && r['detail'].trim()
-            ? r['detail'].trim()
-            : typeof r['content'] === 'string' && r['content'].trim()
-              ? r['content'].trim()
-              : typeof r['body'] === 'string' && r['body'].trim()
-                ? r['body'].trim()
-                : typeof r['summary'] === 'string' && r['summary'].trim()
-                  ? r['summary'].trim()
-                  : '';
-          if (!detail) continue;
-          const rawTitle = typeof r['summary'] === 'string' && r['summary'].trim()
-            ? r['summary'].trim()
-            : typeof r['title'] === 'string' && r['title'].trim()
-              ? r['title'].trim()
-              : detail.split('\n')[0]!.slice(0, 80);
-          const id = typeof r['id'] === 'string' && r['id'].trim()
-            ? `v3_${r['id'].trim()}`
-            : deterministicId('mem', `${sqliteRel}:${idx}:${rawTitle}:${detail}`);
-          const rawScope = typeof r['scope'] === 'string' ? r['scope'].trim().toLowerCase() : 'global';
-          const scope = rawScope === 'workspace' || rawScope === 'project'
-            ? 'project'
-            : rawScope === 'session'
-              ? 'session'
-              : 'global';
-          const scopeId = typeof r['scope_id'] === 'string' && r['scope_id'].trim()
-            ? r['scope_id'].trim()
-            : typeof r['scopeId'] === 'string' && r['scopeId'].trim()
-              ? r['scopeId'].trim()
-              : typeof r['project'] === 'string' && r['project'].trim()
-                ? r['project'].trim()
-                : null;
-          let tags: string[] = ['v3-import'];
-          const rawTags = r['tags_json'] ?? r['tags'];
-          if (typeof rawTags === 'string') {
-            try {
-              const parsedTags = JSON.parse(rawTags) as unknown;
-              if (Array.isArray(parsedTags)) {
-                tags = [...new Set(['v3-import', ...parsedTags.filter((t): t is string => typeof t === 'string').map((t) => redactLocalText(t))])];
-              }
-            } catch {
-              const split = rawTags.split(',').map((s) => redactLocalText(s.trim())).filter(Boolean);
-              tags = [...new Set(['v3-import', ...split])];
-            }
-          }
-          const updatedAt = typeof r['updated_at'] === 'number'
-            ? r['updated_at']
-            : typeof r['updatedAt'] === 'number'
-              ? r['updatedAt']
-              : Date.now();
-          const res = insert.run(id, scope, scopeId, redactLocalText(rawTitle), redactLocalText(detail), JSON.stringify(tags), updatedAt);
-          if (res.changes > 0) memoriesImported += 1;
-        }
-      }
+      if (memTable) ensureMemoryTable();
+      if (tables.has('knowledge_nodes')) ensureKnowledgeTables();
 
-      // 4b. Knowledge graph nodes & edges (handles real v3 `kind` column & per-DB spaces without FK failures)
-      if (tables.has('knowledge_nodes')) {
-        ensureKnowledgeTables();
-        const dbSpace = knowledgeDbSpacePrefix(sqliteRel);
-        const nodeIdMap = new Map<string, string>();
-        const nodes = srcDb.query<Record<string, unknown>, [number]>('SELECT * FROM knowledge_nodes LIMIT ?').all(MAX_IMPORT_SQLITE_ROWS);
-        if (nodes.length >= MAX_IMPORT_SQLITE_ROWS) {
-          warnings.push(`Truncated ${sqliteRel} (knowledge_nodes) import at ${MAX_IMPORT_SQLITE_ROWS} rows`);
-        }
-        const insertNode = options.sink.db.query(
-          'INSERT OR IGNORE INTO mod_knowledge_nodes (id, space, slug, title, body, source_uri, revision, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        );
-        const lookupNode = options.sink.db.query<{ id: string }, [string, string, string]>(
-          'SELECT id FROM mod_knowledge_nodes WHERE id = ? OR (space = ? AND slug = ?) LIMIT 1',
-        );
-        for (let idx = 0; idx < nodes.length; idx += 1) {
-          const n = nodes[idx]!;
-          const title = typeof n['title'] === 'string' && n['title'].trim() ? n['title'].trim() : `node_${idx + 1}`;
-          const explicitSpace = typeof n['space'] === 'string' && n['space'].trim() ? n['space'].trim() : '';
-          const rawKind = typeof n['kind'] === 'string' && n['kind'].trim() ? n['kind'].trim() : '';
-          const space = explicitSpace
-            ? explicitSpace
-            : rawKind
-              ? (dbSpace === 'default' ? rawKind : `${dbSpace}:${rawKind}`)
-              : dbSpace;
-          const slug = typeof n['slug'] === 'string' && n['slug'].trim() ? n['slug'].trim() : slugify(title);
-          const origId = typeof n['id'] === 'string' && n['id'].trim() ? n['id'].trim() : `${space}:${slug}:${idx}`;
-          const rawNodeId = typeof n['id'] === 'string' && n['id'].trim() ? n['id'].trim() : '';
-          const newId = rawNodeId
-            ? (dbSpace === 'default' || dbSpace === 'memory' ? `v3_${rawNodeId}` : `v3_${dbSpace}_${rawNodeId}`)
-            : deterministicId('kn', `${sqliteRel}:${origId}`);
-          const body = typeof n['body'] === 'string'
-            ? n['body']
-            : typeof n['content'] === 'string'
-              ? n['content']
-              : typeof n['summary'] === 'string'
-                ? n['summary']
-                : '';
-          const rawSourceUri = typeof n['source_uri'] === 'string' && n['source_uri'].trim() ? n['source_uri'].trim() : null;
-          const sourceUri = rawSourceUri ? (sanitizeHttpUrl(rawSourceUri) ?? redactLocalText(rawSourceUri)) : null;
-          const revision = typeof n['revision'] === 'number' ? n['revision'] : 1;
-          const updatedAt = typeof n['updated_at'] === 'number' ? n['updated_at'] : Date.now();
-          const res = insertNode.run(newId, space, slug, redactLocalText(title), redactLocalText(body), sourceUri, revision, updatedAt);
-          if (res.changes > 0) {
-            nodeIdMap.set(origId, newId);
-            knowledgeNodesImported += 1;
+      let extractedBytes = 0;
+      let hitByteCap = false;
+      let txMemoriesImported = 0;
+      let txKnowledgeNodesImported = 0;
+      let txKnowledgeEdgesImported = 0;
+      const importSqliteTx = options.sink.db.transaction(() => {
+        // 4a. Memories (`memory_records` uses `summary`/`detail` and `project` column; maps v3 `workspace` scope -> v4 `project`)
+        if (memTable) {
+          const safeCols = selectNonGeneratedAllowedColumns(srcDb, memTable, MEMORY_TABLE_ALLOWED_COLS);
+          if (safeCols.length === 0) {
+            addWarning(`Skipped ${sqliteRel} (${memTable}): no safe non-generated columns found`);
           } else {
-            const existing = lookupNode.get(newId, space, slug);
-            if (existing) {
-              nodeIdMap.set(origId, existing.id);
+            const colListSql = safeCols.map((c) => `"${c}"`).join(', ');
+            const query = srcDb.query<Record<string, unknown>, [number]>(`SELECT ${colListSql} FROM "${memTable}" LIMIT ?`);
+            const insert = options.sink.db.query(
+              'INSERT OR IGNORE INTO mod_memories (id, scope, scope_id, title, content, tags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            );
+            let idx = 0;
+            for (const r of query.iterate(MAX_IMPORT_SQLITE_ROWS)) {
+              extractedBytes += estimateRowExtractedBytes(r);
+              if (extractedBytes > MAX_IMPORT_SQLITE_EXTRACTED_BYTES) {
+                hitByteCap = true;
+                addWarning(`Truncated ${sqliteRel} (${memTable}) import at ${MAX_IMPORT_SQLITE_EXTRACTED_BYTES} extracted bytes`);
+                break;
+              }
+              const detail = typeof r['detail'] === 'string' && r['detail'].trim()
+                ? r['detail'].trim()
+                : typeof r['content'] === 'string' && r['content'].trim()
+                  ? r['content'].trim()
+                  : typeof r['body'] === 'string' && r['body'].trim()
+                    ? r['body'].trim()
+                    : typeof r['summary'] === 'string' && r['summary'].trim()
+                      ? r['summary'].trim()
+                      : '';
+              if (!detail) {
+                idx += 1;
+                continue;
+              }
+              const rawTitle = typeof r['summary'] === 'string' && r['summary'].trim()
+                ? r['summary'].trim()
+                : typeof r['title'] === 'string' && r['title'].trim()
+                  ? r['title'].trim()
+                  : detail.split('\n')[0]!.slice(0, 80);
+              const id = typeof r['id'] === 'string' && r['id'].trim()
+                ? `v3_${r['id'].trim()}`
+                : deterministicId('mem', `${sqliteRel}:${idx}:${rawTitle}:${detail}`);
+              const rawScope = typeof r['scope'] === 'string' ? r['scope'].trim().toLowerCase() : 'global';
+              const scope = rawScope === 'workspace' || rawScope === 'project'
+                ? 'project'
+                : rawScope === 'session'
+                  ? 'session'
+                  : 'global';
+              const scopeId = typeof r['scope_id'] === 'string' && r['scope_id'].trim()
+                ? r['scope_id'].trim()
+                : typeof r['scopeId'] === 'string' && r['scopeId'].trim()
+                  ? r['scopeId'].trim()
+                  : typeof r['project'] === 'string' && r['project'].trim()
+                    ? r['project'].trim()
+                    : null;
+              let tags: string[] = ['v3-import'];
+              const rawTags = r['tags_json'] ?? r['tags'];
+              if (typeof rawTags === 'string') {
+                try {
+                  const parsedTags = JSON.parse(rawTags) as unknown;
+                  if (Array.isArray(parsedTags)) {
+                    tags = [...new Set(['v3-import', ...parsedTags.filter((t): t is string => typeof t === 'string').map((t) => redactLocalText(t))])];
+                  }
+                } catch {
+                  const split = rawTags.split(',').map((s) => redactLocalText(s.trim())).filter(Boolean);
+                  tags = [...new Set(['v3-import', ...split])];
+                }
+              }
+              const updatedAt = typeof r['updated_at'] === 'number'
+                ? r['updated_at']
+                : typeof r['updatedAt'] === 'number'
+                  ? r['updatedAt']
+                  : Date.now();
+              const res = insert.run(id, scope, scopeId, redactLocalText(rawTitle), redactLocalText(detail), JSON.stringify(tags), updatedAt);
+              if (res.changes > 0) txMemoriesImported += 1;
+              idx += 1;
+            }
+            if (!hitByteCap && idx >= MAX_IMPORT_SQLITE_ROWS) {
+              addWarning(`Truncated ${sqliteRel} (${memTable}) import at ${MAX_IMPORT_SQLITE_ROWS} rows`);
             }
           }
         }
-        if (tables.has('knowledge_edges')) {
-          const edges = srcDb.query<Record<string, unknown>, [number]>('SELECT * FROM knowledge_edges LIMIT ?').all(MAX_IMPORT_SQLITE_ROWS);
-          if (edges.length >= MAX_IMPORT_SQLITE_ROWS) {
-            warnings.push(`Truncated ${sqliteRel} (knowledge_edges) import at ${MAX_IMPORT_SQLITE_ROWS} rows`);
-          }
-          const insertEdge = options.sink.db.query(
-            'INSERT OR IGNORE INTO mod_knowledge_edges (id, from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?, ?)',
-          );
-          for (let idx = 0; idx < edges.length; idx += 1) {
-            const e = edges[idx]!;
-            const fromOrig = typeof e['from_id'] === 'string' ? e['from_id'] : typeof e['source_id'] === 'string' ? e['source_id'] : '';
-            const toOrig = typeof e['to_id'] === 'string' ? e['to_id'] : typeof e['target_id'] === 'string' ? e['target_id'] : '';
-            const fromId = nodeIdMap.get(fromOrig);
-            const toId = nodeIdMap.get(toOrig);
-            if (!fromId || !toId) continue;
-            const relation = typeof e['relation'] === 'string' ? e['relation'] : typeof e['kind'] === 'string' ? e['kind'] : 'related';
-            const rawEdgeId = typeof e['id'] === 'string' && e['id'].trim() ? e['id'].trim() : '';
-            const edgeId = rawEdgeId
-              ? (dbSpace === 'default' || dbSpace === 'memory' ? `v3_${rawEdgeId}` : `v3_${dbSpace}_${rawEdgeId}`)
-              : deterministicId('ke', `${sqliteRel}:${fromId}:${toId}:${relation}:${idx}`);
-            const createdAt = typeof e['created_at'] === 'number' ? e['created_at'] : Date.now();
-            const res = insertEdge.run(edgeId, fromId, toId, redactLocalText(relation), createdAt);
-            if (res.changes > 0) knowledgeEdgesImported += 1;
+
+        // 4b. Knowledge graph nodes & edges (handles real v3 `kind` column & per-DB spaces without FK failures)
+        if (!hitByteCap && tables.has('knowledge_nodes')) {
+          const safeNodeCols = selectNonGeneratedAllowedColumns(srcDb, 'knowledge_nodes', KNOWLEDGE_NODES_ALLOWED_COLS);
+          if (safeNodeCols.length === 0) {
+            addWarning(`Skipped ${sqliteRel} (knowledge_nodes): no safe non-generated columns found`);
+          } else {
+            const dbSpace = knowledgeDbSpacePrefix(sqliteRel);
+            const nodeIdMap = new Map<string, string>();
+            const nodeQuery = srcDb.query<Record<string, unknown>, [number]>(
+              `SELECT ${safeNodeCols.map((c) => `"${c}"`).join(', ')} FROM "knowledge_nodes" LIMIT ?`,
+            );
+            const insertNode = options.sink.db.query(
+              'INSERT OR IGNORE INTO mod_knowledge_nodes (id, space, slug, title, body, source_uri, revision, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            );
+            const lookupNode = options.sink.db.query<{ id: string }, [string, string, string]>(
+              'SELECT id FROM mod_knowledge_nodes WHERE id = ? OR (space = ? AND slug = ?) LIMIT 1',
+            );
+            let idx = 0;
+            for (const n of nodeQuery.iterate(MAX_IMPORT_SQLITE_ROWS)) {
+              extractedBytes += estimateRowExtractedBytes(n);
+              if (extractedBytes > MAX_IMPORT_SQLITE_EXTRACTED_BYTES) {
+                hitByteCap = true;
+                addWarning(`Truncated ${sqliteRel} (knowledge_nodes) import at ${MAX_IMPORT_SQLITE_EXTRACTED_BYTES} extracted bytes`);
+                break;
+              }
+              const title = typeof n['title'] === 'string' && n['title'].trim() ? n['title'].trim() : `node_${idx + 1}`;
+              const explicitSpace = typeof n['space'] === 'string' && n['space'].trim() ? n['space'].trim() : '';
+              const rawKind = typeof n['kind'] === 'string' && n['kind'].trim() ? n['kind'].trim() : '';
+              const space = explicitSpace
+                ? explicitSpace
+                : rawKind
+                  ? (dbSpace === 'default' ? rawKind : `${dbSpace}:${rawKind}`)
+                  : dbSpace;
+              const slug = typeof n['slug'] === 'string' && n['slug'].trim() ? n['slug'].trim() : slugify(title);
+              const origId = typeof n['id'] === 'string' && n['id'].trim() ? n['id'].trim() : `${space}:${slug}:${idx}`;
+              const rawNodeId = typeof n['id'] === 'string' && n['id'].trim() ? n['id'].trim() : '';
+              const newId = rawNodeId
+                ? (dbSpace === 'default' || dbSpace === 'memory' ? `v3_${rawNodeId}` : `v3_${dbSpace}_${rawNodeId}`)
+                : deterministicId('kn', `${sqliteRel}:${origId}`);
+              const body = typeof n['body'] === 'string'
+                ? n['body']
+                : typeof n['content'] === 'string'
+                  ? n['content']
+                  : typeof n['summary'] === 'string'
+                    ? n['summary']
+                    : '';
+              const rawSourceUri = typeof n['source_uri'] === 'string' && n['source_uri'].trim() ? n['source_uri'].trim() : null;
+              const sourceUri = rawSourceUri ? (sanitizeHttpUrl(rawSourceUri) ?? redactLocalText(rawSourceUri)) : null;
+              const revision = typeof n['revision'] === 'number' ? n['revision'] : 1;
+              const updatedAt = typeof n['updated_at'] === 'number' ? n['updated_at'] : Date.now();
+              const res = insertNode.run(newId, space, slug, redactLocalText(title), redactLocalText(body), sourceUri, revision, updatedAt);
+              if (res.changes > 0) {
+                nodeIdMap.set(origId, newId);
+                txKnowledgeNodesImported += 1;
+              } else {
+                const existing = lookupNode.get(newId, space, slug);
+                if (existing) {
+                  nodeIdMap.set(origId, existing.id);
+                }
+              }
+              idx += 1;
+            }
+            if (!hitByteCap && idx >= MAX_IMPORT_SQLITE_ROWS) {
+              addWarning(`Truncated ${sqliteRel} (knowledge_nodes) import at ${MAX_IMPORT_SQLITE_ROWS} rows`);
+            }
+            if (!hitByteCap && tables.has('knowledge_edges')) {
+              const safeEdgeCols = selectNonGeneratedAllowedColumns(srcDb, 'knowledge_edges', KNOWLEDGE_EDGES_ALLOWED_COLS);
+              if (safeEdgeCols.length > 0) {
+                const edgeQuery = srcDb.query<Record<string, unknown>, [number]>(
+                  `SELECT ${safeEdgeCols.map((c) => `"${c}"`).join(', ')} FROM "knowledge_edges" LIMIT ?`,
+                );
+                const insertEdge = options.sink.db.query(
+                  'INSERT OR IGNORE INTO mod_knowledge_edges (id, from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?, ?)',
+                );
+                let edgeIdx = 0;
+                for (const e of edgeQuery.iterate(MAX_IMPORT_SQLITE_ROWS)) {
+                  extractedBytes += estimateRowExtractedBytes(e);
+                  if (extractedBytes > MAX_IMPORT_SQLITE_EXTRACTED_BYTES) {
+                    hitByteCap = true;
+                    addWarning(`Truncated ${sqliteRel} (knowledge_edges) import at ${MAX_IMPORT_SQLITE_EXTRACTED_BYTES} extracted bytes`);
+                    break;
+                  }
+                  const fromOrig = typeof e['from_id'] === 'string' ? e['from_id'] : typeof e['source_id'] === 'string' ? e['source_id'] : '';
+                  const toOrig = typeof e['to_id'] === 'string' ? e['to_id'] : typeof e['target_id'] === 'string' ? e['target_id'] : '';
+                  const fromId = nodeIdMap.get(fromOrig);
+                  const toId = nodeIdMap.get(toOrig);
+                  if (!fromId || !toId) {
+                    edgeIdx += 1;
+                    continue;
+                  }
+                  const relation = typeof e['relation'] === 'string' ? e['relation'] : typeof e['kind'] === 'string' ? e['kind'] : 'related';
+                  const rawEdgeId = typeof e['id'] === 'string' && e['id'].trim() ? e['id'].trim() : '';
+                  const edgeId = rawEdgeId
+                    ? (dbSpace === 'default' || dbSpace === 'memory' ? `v3_${rawEdgeId}` : `v3_${dbSpace}_${rawEdgeId}`)
+                    : deterministicId('ke', `${sqliteRel}:${fromId}:${toId}:${relation}:${edgeIdx}`);
+                  const createdAt = typeof e['created_at'] === 'number' ? e['created_at'] : Date.now();
+                  const res = insertEdge.run(edgeId, fromId, toId, redactLocalText(relation), createdAt);
+                  if (res.changes > 0) txKnowledgeEdgesImported += 1;
+                  edgeIdx += 1;
+                }
+                if (!hitByteCap && edgeIdx >= MAX_IMPORT_SQLITE_ROWS) {
+                  addWarning(`Truncated ${sqliteRel} (knowledge_edges) import at ${MAX_IMPORT_SQLITE_ROWS} rows`);
+                }
+              }
+            }
           }
         }
-      }
+      });
+      importSqliteTx();
+      memoriesImported += txMemoriesImported;
+      knowledgeNodesImported += txKnowledgeNodesImported;
+      knowledgeEdgesImported += txKnowledgeEdgesImported;
     } catch (err) {
       addWarning(`Could not import ${sqliteRel}: ${safeErrorSummary(err)}`);
     } finally {
@@ -1805,7 +1958,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     if (!safeFile(v3CalPath)) continue;
     try {
       const parsed = JSON.parse(readSafeText(v3CalPath)) as unknown;
-      const list = extractArrayFromJson(parsed, ['events', 'items']);
+      const list = extractBoundedArrayFromJson(parsed, ['events', 'items'], calRel, addWarning);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_calendar_events (
@@ -1823,30 +1976,35 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         const insert = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_calendar_events (id, calendar_id, title, start_ms, end_ms, start_iso, end_iso, location, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         );
-        for (let idx = 0; idx < list.length; idx += 1) {
-          const item = list[idx];
-          if (!item || typeof item !== 'object') continue;
-          const r = item as Record<string, unknown>;
-          const title = typeof r['title'] === 'string' ? redactLocalText(r['title']) : '';
-          const startIso = typeof r['startIso'] === 'string' ? r['startIso'] : typeof r['start'] === 'string' ? r['start'] : '';
-          const endIso = typeof r['endIso'] === 'string' ? r['endIso'] : typeof r['end'] === 'string' ? r['end'] : '';
-          const startMs = Date.parse(startIso);
-          if (!title || !Number.isFinite(startMs)) continue;
-          const parsedEnd = endIso ? Date.parse(endIso) : startMs + 3_600_000;
-          const endMs = Number.isFinite(parsedEnd) && parsedEnd >= startMs ? parsedEnd : startMs + 3_600_000;
-          const id = typeof r['id'] === 'string' && r['id'].trim()
-            ? `v3_${r['id'].trim()}`
-            : deterministicId('cal', `${calRel}:${idx}:${title}:${startMs}:${endMs}`);
-          const calendarId = typeof r['calendarId'] === 'string' && r['calendarId'].trim() ? r['calendarId'].trim() : 'primary';
-          const location = typeof r['location'] === 'string' && r['location'].trim() ? redactLocalText(r['location'].trim()) : null;
-          const notes = typeof r['notes'] === 'string' && r['notes'].trim()
-            ? redactLocalText(r['notes'].trim())
-            : typeof r['description'] === 'string' && r['description'].trim()
-              ? redactLocalText(r['description'].trim())
-              : null;
-          const res = insert.run(id, calendarId, title, startMs, endMs, new Date(startMs).toISOString(), new Date(endMs).toISOString(), location, notes);
-          if (res.changes > 0) calendarEventsImported += 1;
-        }
+        let txCalendarEventsImported = 0;
+        const tx = options.sink.db.transaction(() => {
+          for (let idx = 0; idx < list.length; idx += 1) {
+            const item = list[idx];
+            if (!item || typeof item !== 'object') continue;
+            const r = item as Record<string, unknown>;
+            const title = typeof r['title'] === 'string' ? redactLocalText(r['title']) : '';
+            const startIso = typeof r['startIso'] === 'string' ? r['startIso'] : typeof r['start'] === 'string' ? r['start'] : '';
+            const endIso = typeof r['endIso'] === 'string' ? r['endIso'] : typeof r['end'] === 'string' ? r['end'] : '';
+            const startMs = Date.parse(startIso);
+            if (!title || !Number.isFinite(startMs)) continue;
+            const parsedEnd = endIso ? Date.parse(endIso) : startMs + 3_600_000;
+            const endMs = Number.isFinite(parsedEnd) && parsedEnd >= startMs ? parsedEnd : startMs + 3_600_000;
+            const id = typeof r['id'] === 'string' && r['id'].trim()
+              ? `v3_${r['id'].trim()}`
+              : deterministicId('cal', `${calRel}:${idx}:${title}:${startMs}:${endMs}`);
+            const calendarId = typeof r['calendarId'] === 'string' && r['calendarId'].trim() ? r['calendarId'].trim() : 'primary';
+            const location = typeof r['location'] === 'string' && r['location'].trim() ? redactLocalText(r['location'].trim()) : null;
+            const notes = typeof r['notes'] === 'string' && r['notes'].trim()
+              ? redactLocalText(r['notes'].trim())
+              : typeof r['description'] === 'string' && r['description'].trim()
+                ? redactLocalText(r['description'].trim())
+                : null;
+            const res = insert.run(id, calendarId, title, startMs, endMs, new Date(startMs).toISOString(), new Date(endMs).toISOString(), location, notes);
+            if (res.changes > 0) txCalendarEventsImported += 1;
+          }
+        });
+        tx();
+        calendarEventsImported += txCalendarEventsImported;
       }
     } catch (err) {
       addWarning(`Could not import v3 calendar events (${calRel}): ${safeErrorSummary(err)}`);
@@ -1865,189 +2023,198 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     if (!safeFile(full)) continue;
     try {
       const parsed = JSON.parse(readSafeText(full)) as unknown;
-      const list = extractArrayFromJson(parsed, ['rules', 'items']);
-      for (let idx = 0; idx < list.length; idx += 1) {
-        const item = list[idx];
-        if (!item || typeof item !== 'object') continue;
-        const r = item as Record<string, unknown>;
-        const rawToolName = typeof r['toolName'] === 'string' ? r['toolName'] : typeof r['tool'] === 'string' ? r['tool'] : undefined;
-        const toolName = rawToolName?.trim();
-        const action = r['action'] === 'allow' || r['action'] === 'deny'
-          ? r['action']
-          : r['decision'] === 'allow' || r['decision'] === 'deny'
-            ? r['decision']
-            : undefined;
-        if (!toolName || !action) continue;
-        // Reject wildcard tool names on `'allow'` rules so imported v3 rules can never install
-        // a broad catch-all auto-allow bypass across v4 tools.
-        if (action === 'allow' && (toolName === '*' || toolName.includes('*'))) {
-          addWarning(`Skipped overly broad wildcard v3 allow permission rule for "${toolName}" in ${rel}`);
-          continue;
-        }
-        if (typeof r['scope'] !== 'string' || !r['scope'].trim()) {
-          addWarning(`Skipped v3 permission rule for "${toolName}" in ${rel}: missing scope`);
-          continue;
-        }
-        const rawScope = r['scope'].trim().toLowerCase();
-        let scope: 'workspace' | 'session' | 'always';
-        if (rawScope === 'workspace' || rawScope === 'project') {
-          scope = 'workspace';
-        } else if (rawScope === 'session') {
-          scope = 'session';
-        } else if (rawScope === 'always') {
-          scope = 'always';
-        } else {
-          // Never escalate ephemeral (`once`, `turn`, `request`) or unrecognized scopes to global `'always'`.
-          addWarning(`Skipped non-durable or unsupported v3 permission rule scope "${r['scope']}" for "${toolName}" in ${rel}`);
-          continue;
-        }
-
-        const rawWorkspaceRoot =
-          typeof r['workspaceRoot'] === 'string' && r['workspaceRoot'].trim()
-            ? r['workspaceRoot'].trim()
-            : typeof r['projectRoot'] === 'string' && r['projectRoot'].trim()
-              ? r['projectRoot'].trim()
-              : typeof r['projectPath'] === 'string' && r['projectPath'].trim()
-                ? r['projectPath'].trim()
-                : rawScope === 'project' && typeof r['path'] === 'string' && r['path'].trim()
-                  ? r['path'].trim()
-                  : undefined;
-
-        let workspaceRoot: string | undefined;
-        if (rawWorkspaceRoot !== undefined) {
-          if (action === 'allow') {
-            try {
-              workspaceRoot = validateImportedWorkspaceRoot(
-                rawWorkspaceRoot,
-                sourceDir,
-                sourceDirReal,
-                'permission rule workspaceRoot',
-                activeV4Variants,
-              );
-            } catch (err) {
-              addWarning(
-                `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe workspaceRoot "${rawWorkspaceRoot}" (${safeErrorSummary(err)})`,
-              );
-              continue;
-            }
+      const list = extractBoundedArrayFromJson(parsed, ['rules', 'items'], rel, addWarning);
+      const pendingRuleIds = new Set<string>();
+      let txPermissionRulesImported = 0;
+      const tx = options.sink.db.transaction(() => {
+        for (let idx = 0; idx < list.length; idx += 1) {
+          const item = list[idx];
+          if (!item || typeof item !== 'object') continue;
+          const r = item as Record<string, unknown>;
+          const rawToolName = typeof r['toolName'] === 'string' ? r['toolName'] : typeof r['tool'] === 'string' ? r['tool'] : undefined;
+          const toolName = rawToolName?.trim();
+          const action = r['action'] === 'allow' || r['action'] === 'deny'
+            ? r['action']
+            : r['decision'] === 'allow' || r['decision'] === 'deny'
+              ? r['decision']
+              : undefined;
+          if (!toolName || !action) continue;
+          // Reject wildcard tool names on `'allow'` rules so imported v3 rules can never install
+          // a broad catch-all auto-allow bypass across v4 tools.
+          if (action === 'allow' && (toolName === '*' || toolName.includes('*'))) {
+            addWarning(`Skipped overly broad wildcard v3 allow permission rule for "${toolName}" in ${rel}`);
+            continue;
+          }
+          if (typeof r['scope'] !== 'string' || !r['scope'].trim()) {
+            addWarning(`Skipped v3 permission rule for "${toolName}" in ${rel}: missing scope`);
+            continue;
+          }
+          const rawScope = r['scope'].trim().toLowerCase();
+          let scope: 'workspace' | 'session' | 'always';
+          if (rawScope === 'workspace' || rawScope === 'project') {
+            scope = 'workspace';
+          } else if (rawScope === 'session') {
+            scope = 'session';
+          } else if (rawScope === 'always') {
+            scope = 'always';
           } else {
+            // Never escalate ephemeral (`once`, `turn`, `request`) or unrecognized scopes to global `'always'`.
+            addWarning(`Skipped non-durable or unsupported v3 permission rule scope "${r['scope']}" for "${toolName}" in ${rel}`);
+            continue;
+          }
+
+          const rawWorkspaceRoot =
+            typeof r['workspaceRoot'] === 'string' && r['workspaceRoot'].trim()
+              ? r['workspaceRoot'].trim()
+              : typeof r['projectRoot'] === 'string' && r['projectRoot'].trim()
+                ? r['projectRoot'].trim()
+                : typeof r['projectPath'] === 'string' && r['projectPath'].trim()
+                  ? r['projectPath'].trim()
+                  : rawScope === 'project' && typeof r['path'] === 'string' && r['path'].trim()
+                    ? r['path'].trim()
+                    : undefined;
+
+          let workspaceRoot: string | undefined;
+          if (rawWorkspaceRoot !== undefined) {
+            if (action === 'allow') {
+              try {
+                workspaceRoot = validateImportedWorkspaceRoot(
+                  rawWorkspaceRoot,
+                  sourceDir,
+                  sourceDirReal,
+                  'permission rule workspaceRoot',
+                  activeV4Variants,
+                );
+              } catch (err) {
+                addWarning(
+                  `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe workspaceRoot "${rawWorkspaceRoot}" (${safeErrorSummary(err)})`,
+                );
+                continue;
+              }
+            } else {
+              if (
+                rawWorkspaceRoot.includes('\0')
+                || /[\x00-\x1f\x7f]/.test(rawWorkspaceRoot)
+                || !isAbsolute(rawWorkspaceRoot)
+                || rawWorkspaceRoot.startsWith('~')
+                || rawWorkspaceRoot.includes('$HOME')
+                || rawWorkspaceRoot.split(/[\\/]+/).includes('..')
+              ) {
+                addWarning(
+                  `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe workspaceRoot "${rawWorkspaceRoot}"`,
+                );
+                continue;
+              }
+              const normWs = resolve(rawWorkspaceRoot);
+              workspaceRoot = normWs.length > 1 ? normWs.replace(/\/+$/, '') : normWs;
+            }
+          }
+          if (scope === 'workspace' && workspaceRoot === undefined) {
+            addWarning(`Skipped ${rawScope}-scoped v3 permission rule for "${toolName}" in ${rel}: missing workspaceRoot`);
+            continue;
+          }
+
+          const rawSessionId = typeof r['sessionId'] === 'string' && r['sessionId'].trim()
+            ? r['sessionId'].trim()
+            : undefined;
+          if (scope === 'session' && rawSessionId === undefined) {
+            addWarning(`Skipped session-scoped v3 permission rule for "${toolName}" in ${rel}: missing sessionId`);
+            continue;
+          }
+          // Always normalize imported session IDs to the `v3_` namespace and require session-scoped
+          // rules to bind only to an actually imported v3 session (never a live v4 session ID).
+          let sessionId: string | undefined;
+          if (rawSessionId !== undefined) {
+            const normalizedSessionId = rawSessionId.startsWith('v3_') ? rawSessionId : `v3_${rawSessionId}`;
             if (
-              rawWorkspaceRoot.includes('\0')
-              || /[\x00-\x1f\x7f]/.test(rawWorkspaceRoot)
-              || !isAbsolute(rawWorkspaceRoot)
-              || rawWorkspaceRoot.startsWith('~')
-              || rawWorkspaceRoot.includes('$HOME')
-              || rawWorkspaceRoot.split(/[\\/]+/).includes('..')
+              scope === 'session'
+              && !seenSessions.has(normalizedSessionId)
+              && !options.sink.getSessionDetail(normalizedSessionId)
             ) {
               addWarning(
-                `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe workspaceRoot "${rawWorkspaceRoot}"`,
+                `Skipped session-scoped v3 permission rule for "${toolName}" in ${rel}: session "${rawSessionId}" was not imported`,
               );
               continue;
             }
-            const normWs = resolve(rawWorkspaceRoot);
-            workspaceRoot = normWs.length > 1 ? normWs.replace(/\/+$/, '') : normWs;
+            sessionId = normalizedSessionId;
           }
-        }
-        if (scope === 'workspace' && workspaceRoot === undefined) {
-          addWarning(`Skipped ${rawScope}-scoped v3 permission rule for "${toolName}" in ${rel}: missing workspaceRoot`);
-          continue;
-        }
 
-        const rawSessionId = typeof r['sessionId'] === 'string' && r['sessionId'].trim()
-          ? r['sessionId'].trim()
-          : undefined;
-        if (scope === 'session' && rawSessionId === undefined) {
-          addWarning(`Skipped session-scoped v3 permission rule for "${toolName}" in ${rel}: missing sessionId`);
-          continue;
-        }
-        // Always normalize imported session IDs to the `v3_` namespace and require session-scoped
-        // rules to bind only to an actually imported v3 session (never a live v4 session ID).
-        let sessionId: string | undefined;
-        if (rawSessionId !== undefined) {
-          const normalizedSessionId = rawSessionId.startsWith('v3_') ? rawSessionId : `v3_${rawSessionId}`;
-          if (
-            scope === 'session'
-            && !seenSessions.has(normalizedSessionId)
-            && !options.sink.getSessionDetail(normalizedSessionId)
-          ) {
-            addWarning(
-              `Skipped session-scoped v3 permission rule for "${toolName}" in ${rel}: session "${rawSessionId}" was not imported`,
-            );
-            continue;
-          }
-          sessionId = normalizedSessionId;
-        }
-
-        const commandPrefix = typeof r['commandPrefix'] === 'string' && r['commandPrefix'].trim()
-          ? redactLocalText(r['commandPrefix'])
-          : undefined;
-        const rawPathPrefix = typeof r['pathPrefix'] === 'string' && r['pathPrefix'].trim()
-          ? r['pathPrefix'].trim()
-          : undefined;
-        let pathPrefix: string | undefined;
-        if (rawPathPrefix !== undefined) {
-          if (
-            rawPathPrefix.includes('\0')
-            || /[\x00-\x1f\x7f]/.test(rawPathPrefix)
-            || rawPathPrefix.startsWith('~')
-            || rawPathPrefix.includes('$HOME')
-            || rawPathPrefix.split(/[\\/]+/).includes('..')
-          ) {
-            addWarning(`Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe pathPrefix`);
-            continue;
-          }
-          if (action === 'allow') {
-            try {
-              pathPrefix = validateImportedWorkspaceRoot(
-                rawPathPrefix,
-                sourceDir,
-                sourceDirReal,
-                'permission rule pathPrefix',
-                activeV4Variants,
-              );
-            } catch (err) {
-              addWarning(
-                `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe pathPrefix (${safeErrorSummary(err)})`,
-              );
+          const commandPrefix = typeof r['commandPrefix'] === 'string' && r['commandPrefix'].trim()
+            ? redactLocalText(r['commandPrefix'])
+            : undefined;
+          const rawPathPrefix = typeof r['pathPrefix'] === 'string' && r['pathPrefix'].trim()
+            ? r['pathPrefix'].trim()
+            : undefined;
+          let pathPrefix: string | undefined;
+          if (rawPathPrefix !== undefined) {
+            if (
+              rawPathPrefix.includes('\0')
+              || /[\x00-\x1f\x7f]/.test(rawPathPrefix)
+              || rawPathPrefix.startsWith('~')
+              || rawPathPrefix.includes('$HOME')
+              || rawPathPrefix.split(/[\\/]+/).includes('..')
+            ) {
+              addWarning(`Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe pathPrefix`);
               continue;
             }
-          } else if (isAbsolute(rawPathPrefix)) {
-            const normAbs = resolve(rawPathPrefix);
-            pathPrefix = normAbs.length > 1 ? normAbs.replace(/\/+$/, '') : normAbs;
-          } else {
-            // Preserve clean workspace-relative deny prefixes (e.g. `secrets/`, `./private/keys`)
-            const normRel = rawPathPrefix
-              .replace(/\\/g, '/')
-              .replace(/^(?:\.\/)+/, '')
-              .replace(/\/+$/, '');
-            if (!normRel || normRel === '.') {
-              addWarning(`Skipped v3 permission rule for "${toolName}" in ${rel}: empty relative pathPrefix`);
-              continue;
+            if (action === 'allow') {
+              try {
+                pathPrefix = validateImportedWorkspaceRoot(
+                  rawPathPrefix,
+                  sourceDir,
+                  sourceDirReal,
+                  'permission rule pathPrefix',
+                  activeV4Variants,
+                );
+              } catch (err) {
+                addWarning(
+                  `Skipped v3 permission rule for "${toolName}" in ${rel}: unsafe pathPrefix (${safeErrorSummary(err)})`,
+                );
+                continue;
+              }
+            } else if (isAbsolute(rawPathPrefix)) {
+              const normAbs = resolve(rawPathPrefix);
+              pathPrefix = normAbs.length > 1 ? normAbs.replace(/\/+$/, '') : normAbs;
+            } else {
+              // Preserve clean workspace-relative deny prefixes (e.g. `secrets/`, `./private/keys`)
+              const normRel = rawPathPrefix
+                .replace(/\\/g, '/')
+                .replace(/^(?:\.\/)+/, '')
+                .replace(/\/+$/, '');
+              if (!normRel || normRel === '.') {
+                addWarning(`Skipped v3 permission rule for "${toolName}" in ${rel}: empty relative pathPrefix`);
+                continue;
+              }
+              pathPrefix = normRel;
             }
-            pathPrefix = normRel;
           }
+          const id = typeof r['id'] === 'string' && r['id'].trim()
+            ? `v3_${r['id'].trim()}`
+            : deterministicId(
+                'rule',
+                `${rel}:${idx}:${scope}:${sessionId ?? ''}:${workspaceRoot ?? ''}:${toolName}:${action}:${commandPrefix ?? ''}:${pathPrefix ?? ''}`,
+              );
+          if (existingRuleIds.has(id) || pendingRuleIds.has(id)) continue;
+          options.sink.savePermissionRule({
+            id,
+            scope,
+            toolName,
+            action,
+            ...(sessionId ? { sessionId } : {}),
+            ...(workspaceRoot ? { workspaceRoot } : {}),
+            ...(commandPrefix ? { commandPrefix } : {}),
+            ...(pathPrefix ? { pathPrefix } : {}),
+            createdAt: typeof r['createdAt'] === 'number' ? r['createdAt'] : Date.now(),
+          });
+          pendingRuleIds.add(id);
+          txPermissionRulesImported += 1;
         }
-        const id = typeof r['id'] === 'string' && r['id'].trim()
-          ? `v3_${r['id'].trim()}`
-          : deterministicId(
-              'rule',
-              `${rel}:${idx}:${scope}:${sessionId ?? ''}:${workspaceRoot ?? ''}:${toolName}:${action}:${commandPrefix ?? ''}:${pathPrefix ?? ''}`,
-            );
-        if (existingRuleIds.has(id)) continue;
-        options.sink.savePermissionRule({
-          id,
-          scope,
-          toolName,
-          action,
-          ...(sessionId ? { sessionId } : {}),
-          ...(workspaceRoot ? { workspaceRoot } : {}),
-          ...(commandPrefix ? { commandPrefix } : {}),
-          ...(pathPrefix ? { pathPrefix } : {}),
-          createdAt: typeof r['createdAt'] === 'number' ? r['createdAt'] : Date.now(),
-        });
+      });
+      tx();
+      for (const id of pendingRuleIds) {
         existingRuleIds.add(id);
-        permissionRulesImported += 1;
       }
+      permissionRulesImported += txPermissionRulesImported;
     } catch (err) {
       addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
     }
@@ -2211,33 +2378,38 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
          (id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state, triggers_json, tags_json, requires_env_json, requires_cmds_json)
          VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, '[]', '[]')`,
       );
-      for (const c of candidates) {
-        try {
-          const raw = readSafeText(c.filePath);
-          const { meta, body } = parseMarkdownFrontmatter(raw);
-          const name = meta['name'] || c.name;
-          const desc = meta['description'] || body.split('\n')[0]?.slice(0, 140) || `Imported skill ${name}`;
-          const gov = resolveImportedSkillGovernance(meta);
-          const triggers = parseFrontmatterList(meta['triggers']).map((t) => redactLocalText(t));
-          const tags = parseFrontmatterList(meta['tags']).map((t) => redactLocalText(t));
-          const res = insert.run(
-            `v3_skill_${slugify(name)}`,
-            redactLocalText(name),
-            redactLocalText(desc),
-            redactLocalText(body),
-            c.filePath,
-            gov.sourceTier,
-            Date.now(),
-            gov.enabled,
-            gov.reviewState,
-            JSON.stringify(triggers),
-            JSON.stringify(tags),
-          );
-          if (res.changes > 0) skillsImported += 1;
-        } catch (err) {
-          addWarning(`Could not import skill ${basename(c.filePath)}: ${safeErrorSummary(err)}`);
+      let txSkillsImported = 0;
+      const tx = options.sink.db.transaction(() => {
+        for (const c of candidates) {
+          try {
+            const raw = readSafeText(c.filePath);
+            const { meta, body } = parseMarkdownFrontmatter(raw);
+            const name = meta['name'] || c.name;
+            const desc = meta['description'] || body.split('\n')[0]?.slice(0, 140) || `Imported skill ${name}`;
+            const gov = resolveImportedSkillGovernance(meta);
+            const triggers = parseFrontmatterList(meta['triggers']).map((t) => redactLocalText(t));
+            const tags = parseFrontmatterList(meta['tags']).map((t) => redactLocalText(t));
+            const res = insert.run(
+              `v3_skill_${slugify(name)}`,
+              redactLocalText(name),
+              redactLocalText(desc),
+              redactLocalText(body),
+              c.filePath,
+              gov.sourceTier,
+              Date.now(),
+              gov.enabled,
+              gov.reviewState,
+              JSON.stringify(triggers),
+              JSON.stringify(tags),
+            );
+            if (res.changes > 0) txSkillsImported += 1;
+          } catch (err) {
+            addWarning(`Could not import skill ${basename(c.filePath)}: ${safeErrorSummary(err)}`);
+          }
         }
-      }
+      });
+      tx();
+      skillsImported += txSkillsImported;
     }
   }
 
@@ -2274,51 +2446,61 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     const insert = options.sink.db.query(
       'INSERT OR IGNORE INTO mod_templates (id, name, scope, project_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
     );
-    for (const entry of entries) {
-      const fullTpl = join(dir, entry);
-      if (!safeFile(fullTpl)) continue;
-      const name = basename(entry, extname(entry));
-      let body: string;
-      try {
-        body = readSafeText(fullTpl).trim();
-      } catch (err) {
-        addWarning(`Could not read template ${join(sub, entry)}: ${safeErrorSummary(err)}`);
-        continue;
+    let txTemplatesImported = 0;
+    const tx = options.sink.db.transaction(() => {
+      for (const entry of entries) {
+        const fullTpl = join(dir, entry);
+        if (!safeFile(fullTpl)) continue;
+        const name = basename(entry, extname(entry));
+        let body: string;
+        try {
+          body = readSafeText(fullTpl).trim();
+        } catch (err) {
+          addWarning(`Could not read template ${join(sub, entry)}: ${safeErrorSummary(err)}`);
+          continue;
+        }
+        if (!body) continue;
+        const res = insert.run(`v3_tpl_${slugify(name)}`, redactLocalText(name), 'global', '', redactLocalText(body), Date.now());
+        if (res.changes > 0) txTemplatesImported += 1;
       }
-      if (!body) continue;
-      const res = insert.run(`v3_tpl_${slugify(name)}`, redactLocalText(name), 'global', '', redactLocalText(body), Date.now());
-      if (res.changes > 0) templatesImported += 1;
-    }
+    });
+    tx();
+    templatesImported += txTemplatesImported;
   }
   for (const rel of ['templates.json', join('shared', 'templates.json')]) {
     const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['templates', 'items']);
+      const list = extractBoundedArrayFromJson(JSON.parse(readSafeText(full)), ['templates', 'items'], rel, addWarning);
       if (list.length > 0) {
         ensureTemplatesTable();
         const insert = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_templates (id, name, scope, project_id, body, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
         );
-        for (const item of list) {
-          if (!item || typeof item !== 'object') continue;
-          const r = item as Record<string, unknown>;
-          const name = typeof r['name'] === 'string' ? r['name'].trim() : '';
-          const body = typeof r['body'] === 'string' ? r['body'] : typeof r['content'] === 'string' ? r['content'] : '';
-          if (!name || !body.trim()) continue;
-          const id = typeof r['id'] === 'string' && r['id'].trim() ? `v3_${r['id'].trim()}` : `v3_tpl_${slugify(name)}`;
-          const rawScope = typeof r['scope'] === 'string' ? r['scope'].trim().toLowerCase() : 'global';
-          const rawProjectId =
-            typeof r['projectId'] === 'string'
-              ? r['projectId'].trim()
-              : typeof r['project_id'] === 'string'
-                ? r['project_id'].trim()
-                : '';
-          const scope = rawScope === 'project' || Boolean(rawProjectId) ? 'project' : 'global';
-          const projectId = scope === 'project' ? (rawProjectId || 'default') : '';
-          const res = insert.run(id, redactLocalText(name), scope, projectId, redactLocalText(body), Date.now());
-          if (res.changes > 0) templatesImported += 1;
-        }
+        let txTemplatesImported = 0;
+        const tx = options.sink.db.transaction(() => {
+          for (const item of list) {
+            if (!item || typeof item !== 'object') continue;
+            const r = item as Record<string, unknown>;
+            const name = typeof r['name'] === 'string' ? r['name'].trim() : '';
+            const body = typeof r['body'] === 'string' ? r['body'] : typeof r['content'] === 'string' ? r['content'] : '';
+            if (!name || !body.trim()) continue;
+            const id = typeof r['id'] === 'string' && r['id'].trim() ? `v3_${r['id'].trim()}` : `v3_tpl_${slugify(name)}`;
+            const rawScope = typeof r['scope'] === 'string' ? r['scope'].trim().toLowerCase() : 'global';
+            const rawProjectId =
+              typeof r['projectId'] === 'string'
+                ? r['projectId'].trim()
+                : typeof r['project_id'] === 'string'
+                  ? r['project_id'].trim()
+                  : '';
+            const scope = rawScope === 'project' || Boolean(rawProjectId) ? 'project' : 'global';
+            const projectId = scope === 'project' ? (rawProjectId || 'default') : '';
+            const res = insert.run(id, redactLocalText(name), scope, projectId, redactLocalText(body), Date.now());
+            if (res.changes > 0) txTemplatesImported += 1;
+          }
+        });
+        tx();
+        templatesImported += txTemplatesImported;
       }
     } catch (err) {
       addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
@@ -2338,57 +2520,76 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
       );
     `);
   };
-  const insertSafeBookmark = (id: string, rawUrl: string, rawTitle: string, notes: string | null, tags: string[]): void => {
+  const insertSafeBookmark = (id: string, rawUrl: string, rawTitle: string, notes: string | null, tags: string[]): boolean => {
     const safeUrl = sanitizeHttpUrl(rawUrl, false);
-    if (!safeUrl) return;
+    if (!safeUrl) return false;
     ensureBookmarksTable();
     const cleanTags = [...new Set(tags.map((t) => redactLocalText(t.trim()).toLowerCase()).filter(Boolean))];
     const title = redactLocalText(rawTitle.trim()) || safeUrl;
     const res = options.sink.db.query(
       'INSERT OR IGNORE INTO mod_bookmarks (id, url, title, notes, tags_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).run(id, safeUrl, title, notes ? redactLocalText(notes) : null, JSON.stringify(cleanTags), Date.now());
-    if (res.changes > 0) bookmarksImported += 1;
+    return res.changes > 0;
   };
   for (const sub of ['bookmarks', join('shared', 'bookmarks')]) {
     const dir = resolveSrc(sub);
     if (!safeDir(dir)) continue;
     let entries: string[];
     try { entries = readdirSync(dir).filter((f) => f.endsWith('.txt')).sort().slice(0, MAX_IMPORT_DIR_ENTRIES); } catch { continue; }
-    for (const entry of entries) {
-      const fullBm = join(dir, entry);
-      if (!safeFile(fullBm)) continue;
-      let rawBm: string;
-      try {
-        rawBm = readSafeText(fullBm);
-      } catch (err) {
-        addWarning(`Could not read bookmark ${join(sub, entry)}: ${safeErrorSummary(err)}`);
-        continue;
+    if (entries.length === 0) continue;
+    ensureBookmarksTable();
+    let txBookmarksImported = 0;
+    const tx = options.sink.db.transaction(() => {
+      for (const entry of entries) {
+        const fullBm = join(dir, entry);
+        if (!safeFile(fullBm)) continue;
+        let rawBm: string;
+        try {
+          rawBm = readSafeText(fullBm);
+        } catch (err) {
+          addWarning(`Could not read bookmark ${join(sub, entry)}: ${safeErrorSummary(err)}`);
+          continue;
+        }
+        const lines = rawBm.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const urlLine = lines.find((l) => /^https?:\/\//i.test(l));
+        if (!urlLine) continue;
+        const title = basename(entry, '.txt');
+        const notes = lines.filter((l) => l !== urlLine).join('\n') || null;
+        if (insertSafeBookmark(`v3_bm_${slugify(title)}`, urlLine, title, notes, ['v3-import'])) {
+          txBookmarksImported += 1;
+        }
       }
-      const lines = rawBm.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      const urlLine = lines.find((l) => /^https?:\/\//i.test(l));
-      if (!urlLine) continue;
-      const title = basename(entry, '.txt');
-      const notes = lines.filter((l) => l !== urlLine).join('\n') || null;
-      insertSafeBookmark(`v3_bm_${slugify(title)}`, urlLine, title, notes, ['v3-import']);
-    }
+    });
+    tx();
+    bookmarksImported += txBookmarksImported;
   }
   for (const rel of ['bookmarks.json', join('shared', 'bookmarks.json')]) {
     const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['bookmarks', 'items']);
-      for (let idx = 0; idx < list.length; idx += 1) {
-        const item = list[idx];
-        if (!item || typeof item !== 'object') continue;
-        const r = item as Record<string, unknown>;
-        const url = typeof r['url'] === 'string' ? r['url'] : '';
-        const title = typeof r['title'] === 'string' ? r['title'] : url;
-        const notes = typeof r['notes'] === 'string' ? r['notes'] : null;
-        const tags = Array.isArray(r['tags']) ? r['tags'].filter((t): t is string => typeof t === 'string') : [];
-        const id = typeof r['id'] === 'string' && r['id'].trim()
-          ? `v3_${r['id'].trim()}`
-          : deterministicId('bm', `${rel}:${idx}:${url}:${title}`);
-        insertSafeBookmark(id, url, title, notes, ['v3-import', ...tags]);
+      const list = extractBoundedArrayFromJson(JSON.parse(readSafeText(full)), ['bookmarks', 'items'], rel, addWarning);
+      if (list.length > 0) {
+        ensureBookmarksTable();
+        let txBookmarksImported = 0;
+        const tx = options.sink.db.transaction(() => {
+          for (let idx = 0; idx < list.length; idx += 1) {
+            const item = list[idx];
+            if (!item || typeof item !== 'object') continue;
+            const r = item as Record<string, unknown>;
+            const url = typeof r['url'] === 'string' ? r['url'] : '';
+            const title = typeof r['title'] === 'string' ? r['title'] : url;
+            const notes = typeof r['notes'] === 'string' ? r['notes'] : null;
+            const tags = Array.isArray(r['tags']) ? r['tags'].filter((t): t is string => typeof t === 'string') : [];
+            const id = typeof r['id'] === 'string' && r['id'].trim()
+              ? `v3_${r['id'].trim()}`
+              : deterministicId('bm', `${rel}:${idx}:${url}:${title}`);
+            if (insertSafeBookmark(id, url, title, notes, ['v3-import', ...tags])) {
+              txBookmarksImported += 1;
+            }
+          }
+        });
+        tx();
+        bookmarksImported += txBookmarksImported;
       }
     } catch (err) {
       addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
@@ -2405,7 +2606,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['jobs', 'schedules', 'items']);
+      const list = extractBoundedArrayFromJson(JSON.parse(readSafeText(full)), ['jobs', 'schedules', 'items'], rel, addWarning);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_schedules (
@@ -2421,34 +2622,39 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         const insert = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_schedules (id, name, cron, prompt, enabled, last_run_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
         );
-        for (let idx = 0; idx < list.length; idx += 1) {
-          const item = list[idx];
-          if (!item || typeof item !== 'object') continue;
-          const r = item as Record<string, unknown>;
-          const name = typeof r['name'] === 'string' ? r['name'].trim() : '';
-          const schedObj = r['schedule'] && typeof r['schedule'] === 'object' ? (r['schedule'] as Record<string, unknown>) : null;
-          const cron = typeof r['cron'] === 'string'
-            ? r['cron'].trim()
-            : typeof r['schedule'] === 'string'
-              ? r['schedule'].trim()
-              : schedObj && typeof schedObj['expr'] === 'string'
-                ? schedObj['expr'].trim()
-                : '';
-          const prompt = typeof r['prompt'] === 'string'
-            ? r['prompt'].trim()
-            : typeof r['command'] === 'string'
-              ? r['command'].trim()
-              : typeof r['task'] === 'string'
-                ? r['task'].trim()
-                : '';
-          if (!name || !cron || !prompt || cron.split(/\s+/).length !== 5) continue;
-          const id = typeof r['id'] === 'string' && r['id'].trim()
-            ? `v3_${r['id'].trim()}`
-            : deterministicId('sched', `${rel}:${idx}:${name}:${cron}`);
-          const enabled = r['enabled'] === false ? 0 : 1;
-          const res = insert.run(id, redactLocalText(name), cron, redactLocalText(prompt), enabled, null, Date.now());
-          if (res.changes > 0) schedulesImported += 1;
-        }
+        let txSchedulesImported = 0;
+        const tx = options.sink.db.transaction(() => {
+          for (let idx = 0; idx < list.length; idx += 1) {
+            const item = list[idx];
+            if (!item || typeof item !== 'object') continue;
+            const r = item as Record<string, unknown>;
+            const name = typeof r['name'] === 'string' ? r['name'].trim() : '';
+            const schedObj = r['schedule'] && typeof r['schedule'] === 'object' ? (r['schedule'] as Record<string, unknown>) : null;
+            const cron = typeof r['cron'] === 'string'
+              ? r['cron'].trim()
+              : typeof r['schedule'] === 'string'
+                ? r['schedule'].trim()
+                : schedObj && typeof schedObj['expr'] === 'string'
+                  ? schedObj['expr'].trim()
+                  : '';
+            const prompt = typeof r['prompt'] === 'string'
+              ? r['prompt'].trim()
+              : typeof r['command'] === 'string'
+                ? r['command'].trim()
+                : typeof r['task'] === 'string'
+                  ? r['task'].trim()
+                  : '';
+            if (!name || !cron || !prompt || cron.split(/\s+/).length !== 5) continue;
+            const id = typeof r['id'] === 'string' && r['id'].trim()
+              ? `v3_${r['id'].trim()}`
+              : deterministicId('sched', `${rel}:${idx}:${name}:${cron}`);
+            const enabled = r['enabled'] === false ? 0 : 1;
+            const res = insert.run(id, redactLocalText(name), cron, redactLocalText(prompt), enabled, null, Date.now());
+            if (res.changes > 0) txSchedulesImported += 1;
+          }
+        });
+        tx();
+        schedulesImported += txSchedulesImported;
       }
     } catch (err) {
       addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
@@ -2460,7 +2666,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['routines', 'workflows', 'items']);
+      const list = extractBoundedArrayFromJson(JSON.parse(readSafeText(full)), ['routines', 'workflows', 'items'], rel, addWarning);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_workflows (
@@ -2474,44 +2680,49 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         const insert = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_workflows (id, name, description, steps_json, updated_at) VALUES (?, ?, ?, ?, ?)',
         );
-        for (let idx = 0; idx < list.length; idx += 1) {
-          const item = list[idx];
-          if (!item || typeof item !== 'object') continue;
-          const r = item as Record<string, unknown>;
-          const name = typeof r['name'] === 'string' ? r['name'].trim() : '';
-          if (!name) continue;
-          const desc = typeof r['description'] === 'string' ? r['description'] : '';
-          const rawSteps = Array.isArray(r['steps'])
-            ? r['steps']
-            : typeof r['prompt'] === 'string'
-              ? [{ id: 'step_1', name: 'Step 1', prompt: r['prompt'] }]
-              : [];
-          const normalizedSteps = rawSteps
-            .map((st, sIdx) => {
-              if (!st || typeof st !== 'object') return null;
-              const sr = st as Record<string, unknown>;
-              const prompt = typeof sr['prompt'] === 'string' ? sr['prompt'].trim() : '';
-              if (!prompt) return null;
-              const sid = typeof sr['id'] === 'string' && sr['id'].trim() ? sr['id'].trim() : `step_${sIdx + 1}`;
-              const sname = typeof sr['name'] === 'string' && sr['name'].trim() ? sr['name'].trim() : `Step ${sIdx + 1}`;
-              const dependsOn = Array.isArray(sr['dependsOn'])
-                ? sr['dependsOn'].filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
-                : undefined;
-              return {
-                id: sid,
-                name: redactLocalText(sname),
-                prompt: redactLocalText(prompt),
-                ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
-              };
-            })
-            .filter((s): s is NonNullable<typeof s> => s !== null);
-          if (normalizedSteps.length === 0) continue;
-          const id = typeof r['id'] === 'string' && r['id'].trim()
-            ? `v3_${r['id'].trim()}`
-            : deterministicId('wf', `${rel}:${idx}:${name}`);
-          const res = insert.run(id, redactLocalText(name), redactLocalText(desc), JSON.stringify(normalizedSteps), Date.now());
-          if (res.changes > 0) workflowsImported += 1;
-        }
+        let txWorkflowsImported = 0;
+        const tx = options.sink.db.transaction(() => {
+          for (let idx = 0; idx < list.length; idx += 1) {
+            const item = list[idx];
+            if (!item || typeof item !== 'object') continue;
+            const r = item as Record<string, unknown>;
+            const name = typeof r['name'] === 'string' ? r['name'].trim() : '';
+            if (!name) continue;
+            const desc = typeof r['description'] === 'string' ? r['description'] : '';
+            const rawSteps = Array.isArray(r['steps'])
+              ? r['steps']
+              : typeof r['prompt'] === 'string'
+                ? [{ id: 'step_1', name: 'Step 1', prompt: r['prompt'] }]
+                : [];
+            const normalizedSteps = rawSteps
+              .map((st, sIdx) => {
+                if (!st || typeof st !== 'object') return null;
+                const sr = st as Record<string, unknown>;
+                const prompt = typeof sr['prompt'] === 'string' ? sr['prompt'].trim() : '';
+                if (!prompt) return null;
+                const sid = typeof sr['id'] === 'string' && sr['id'].trim() ? sr['id'].trim() : `step_${sIdx + 1}`;
+                const sname = typeof sr['name'] === 'string' && sr['name'].trim() ? sr['name'].trim() : `Step ${sIdx + 1}`;
+                const dependsOn = Array.isArray(sr['dependsOn'])
+                  ? sr['dependsOn'].filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+                  : undefined;
+                return {
+                  id: sid,
+                  name: redactLocalText(sname),
+                  prompt: redactLocalText(prompt),
+                  ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
+                };
+              })
+              .filter((s): s is NonNullable<typeof s> => s !== null);
+            if (normalizedSteps.length === 0) continue;
+            const id = typeof r['id'] === 'string' && r['id'].trim()
+              ? `v3_${r['id'].trim()}`
+              : deterministicId('wf', `${rel}:${idx}:${name}`);
+            const res = insert.run(id, redactLocalText(name), redactLocalText(desc), JSON.stringify(normalizedSteps), Date.now());
+            if (res.changes > 0) txWorkflowsImported += 1;
+          }
+        });
+        tx();
+        workflowsImported += txWorkflowsImported;
       }
     } catch (err) {
       addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
@@ -2523,7 +2734,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['occasions', 'items']);
+      const list = extractBoundedArrayFromJson(JSON.parse(readSafeText(full)), ['occasions', 'items'], rel, addWarning);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_occasions (
@@ -2539,25 +2750,30 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         const insert = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_occasions (id, title, kind, month, day, year, notes) VALUES (?, ?, ?, ?, ?, ?, ?)',
         );
-        for (let idx = 0; idx < list.length; idx += 1) {
-          const item = list[idx];
-          if (!item || typeof item !== 'object') continue;
-          const r = item as Record<string, unknown>;
-          const title = typeof r['title'] === 'string' ? r['title'].trim() : typeof r['name'] === 'string' ? r['name'].trim() : '';
-          const month = typeof r['month'] === 'number' && Number.isInteger(r['month']) ? r['month'] : 0;
-          const day = typeof r['day'] === 'number' && Number.isInteger(r['day']) ? r['day'] : 0;
-          const maxDay = MAX_DAYS_PER_MONTH[month] ?? 0;
-          if (!title || month < 1 || month > 12 || day < 1 || day > maxDay) continue;
-          const id = typeof r['id'] === 'string' && r['id'].trim()
-            ? `v3_${r['id'].trim()}`
-            : deterministicId('occ', `${rel}:${idx}:${title}:${month}:${day}`);
-          const rawKind = typeof r['kind'] === 'string' ? r['kind'].trim().toLowerCase() : 'other';
-          const kind = VALID_OCCASION_KINDS.has(rawKind) ? rawKind : 'other';
-          const year = typeof r['year'] === 'number' && Number.isInteger(r['year']) ? r['year'] : null;
-          const notes = typeof r['notes'] === 'string' ? redactLocalText(r['notes']) : null;
-          const res = insert.run(id, redactLocalText(title), kind, month, day, year, notes);
-          if (res.changes > 0) occasionsImported += 1;
-        }
+        let txOccasionsImported = 0;
+        const tx = options.sink.db.transaction(() => {
+          for (let idx = 0; idx < list.length; idx += 1) {
+            const item = list[idx];
+            if (!item || typeof item !== 'object') continue;
+            const r = item as Record<string, unknown>;
+            const title = typeof r['title'] === 'string' ? r['title'].trim() : typeof r['name'] === 'string' ? r['name'].trim() : '';
+            const month = typeof r['month'] === 'number' && Number.isInteger(r['month']) ? r['month'] : 0;
+            const day = typeof r['day'] === 'number' && Number.isInteger(r['day']) ? r['day'] : 0;
+            const maxDay = MAX_DAYS_PER_MONTH[month] ?? 0;
+            if (!title || month < 1 || month > 12 || day < 1 || day > maxDay) continue;
+            const id = typeof r['id'] === 'string' && r['id'].trim()
+              ? `v3_${r['id'].trim()}`
+              : deterministicId('occ', `${rel}:${idx}:${title}:${month}:${day}`);
+            const rawKind = typeof r['kind'] === 'string' ? r['kind'].trim().toLowerCase() : 'other';
+            const kind = VALID_OCCASION_KINDS.has(rawKind) ? rawKind : 'other';
+            const year = typeof r['year'] === 'number' && Number.isInteger(r['year']) ? r['year'] : null;
+            const notes = typeof r['notes'] === 'string' ? redactLocalText(r['notes']) : null;
+            const res = insert.run(id, redactLocalText(title), kind, month, day, year, notes);
+            if (res.changes > 0) txOccasionsImported += 1;
+          }
+        });
+        tx();
+        occasionsImported += txOccasionsImported;
       }
     } catch (err) {
       addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
@@ -2569,7 +2785,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['watchers', 'items']);
+      const list = extractBoundedArrayFromJson(JSON.parse(readSafeText(full)), ['watchers', 'items'], rel, addWarning);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_watchers (
@@ -2584,89 +2800,95 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         const insert = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_watchers (id, workspace_root, path, label, last_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
         );
-        for (let idx = 0; idx < list.length; idx += 1) {
-          const item = list[idx];
-          if (!item || typeof item !== 'object') continue;
-          const r = item as Record<string, unknown>;
-          const rawTarget = typeof r['path'] === 'string' ? r['path'].trim() : typeof r['targetPath'] === 'string' ? r['targetPath'].trim() : '';
-          if (!rawTarget || rawTarget.includes('\0')) continue;
-          const explicitWsRoot = typeof r['workspaceRoot'] === 'string' && r['workspaceRoot'].trim()
-            ? r['workspaceRoot'].trim()
-            : undefined;
-          let candidateWsRoot = explicitWsRoot;
-          if (!candidateWsRoot) {
-            if (isAbsolute(rawTarget)) {
-              // Prefer the longest matching registered project root containing `rawTarget`.
-              // NEVER fall back to `dirname(absTarget)` (prevents admitting `$HOME`, `~/.ssh`, `~/.aws`, or `tmpdir()`).
-              const absTarget = resolve(rawTarget);
-              let bestMatch = '';
-              for (const projPath of existingByPath.keys()) {
-                const absProj = resolve(projPath);
-                const relFromProj = relative(absProj, absTarget);
-                if (
-                  relFromProj
-                  && relFromProj !== '..'
-                  && !relFromProj.startsWith(`..${sep}`)
-                  && !relFromProj.startsWith('../')
-                  && !isAbsolute(relFromProj)
-                  && absProj.length > bestMatch.length
-                ) {
-                  bestMatch = absProj;
+        let txWatchersImported = 0;
+        const tx = options.sink.db.transaction(() => {
+          for (let idx = 0; idx < list.length; idx += 1) {
+            const item = list[idx];
+            if (!item || typeof item !== 'object') continue;
+            const r = item as Record<string, unknown>;
+            const rawTarget = typeof r['path'] === 'string' ? r['path'].trim() : typeof r['targetPath'] === 'string' ? r['targetPath'].trim() : '';
+            if (!rawTarget || rawTarget.includes('\0')) continue;
+            const explicitWsRoot = typeof r['workspaceRoot'] === 'string' && r['workspaceRoot'].trim()
+              ? r['workspaceRoot'].trim()
+              : undefined;
+            let candidateWsRoot = explicitWsRoot;
+            if (!candidateWsRoot) {
+              if (isAbsolute(rawTarget)) {
+                // Prefer the longest matching registered project root containing `rawTarget`.
+                // NEVER fall back to `dirname(absTarget)` (prevents admitting `$HOME`, `~/.ssh`, `~/.aws`, or `tmpdir()`).
+                const absTarget = resolve(rawTarget);
+                let bestMatch = '';
+                for (const projPath of existingByPath.keys()) {
+                  const absProj = resolve(projPath);
+                  const relFromProj = relative(absProj, absTarget);
+                  if (
+                    relFromProj
+                    && relFromProj !== '..'
+                    && !relFromProj.startsWith(`..${sep}`)
+                    && !relFromProj.startsWith('../')
+                    && !isAbsolute(relFromProj)
+                    && absProj.length > bestMatch.length
+                  ) {
+                    bestMatch = absProj;
+                  }
                 }
+                if (!bestMatch) {
+                  addWarning(`Skipped watcher "${rawTarget}" in ${rel}: missing workspaceRoot and outside registered projects`);
+                  continue;
+                }
+                candidateWsRoot = bestMatch;
+              } else {
+                // Relative watcher target without workspaceRoot: only bind to a project imported from this v3 source
+                // (never silently attach to an unrelated pre-existing v4 project).
+                const firstImportedProject = importedProjectIds.keys().next().value;
+                if (!firstImportedProject) {
+                  addWarning(`Skipped watcher "${rawTarget}" in ${rel}: missing workspaceRoot and no imported v3 project`);
+                  continue;
+                }
+                candidateWsRoot = firstImportedProject;
               }
-              if (!bestMatch) {
-                warnings.push(`Skipped watcher "${rawTarget}" in ${rel}: missing workspaceRoot and outside registered projects`);
-                continue;
-              }
-              candidateWsRoot = bestMatch;
-            } else {
-              // Relative watcher target without workspaceRoot: only bind to an imported/registered project
-              const firstKnownProject = existingByPath.keys().next().value;
-              if (!firstKnownProject) {
-                warnings.push(`Skipped watcher "${rawTarget}" in ${rel}: missing workspaceRoot`);
-                continue;
-              }
-              candidateWsRoot = firstKnownProject;
             }
+            let safeWsRoot: string;
+            let safeTarget: string;
+            try {
+              safeWsRoot = validateImportedWorkspaceRoot(
+                candidateWsRoot,
+                sourceDir,
+                sourceDirReal,
+                'watcher workspaceRoot',
+                activeV4Variants,
+              );
+              safeTarget = assertWithinWorkspace(safeWsRoot, rawTarget);
+            } catch (err) {
+              addWarning(`Rejected unsafe watcher path "${rawTarget}" in ${rel}: ${safeErrorSummary(err)}`);
+              continue;
+            }
+            const relTarget = relative(safeWsRoot, safeTarget);
+            if (
+              !relTarget
+              || relTarget === '.'
+              || relTarget === '..'
+              || relTarget.startsWith(`..${sep}`)
+              || relTarget.startsWith('../')
+              || isAbsolute(relTarget)
+            ) {
+              addWarning(`Rejected escaping watcher path "${rawTarget}" outside workspace "${safeWsRoot}" in ${rel}`);
+              continue;
+            }
+            const label = typeof r['label'] === 'string' && r['label'].trim()
+              ? r['label'].trim()
+              : typeof r['name'] === 'string' && r['name'].trim()
+                ? r['name'].trim()
+                : `Watch ${basename(relTarget)}`;
+            const id = typeof r['id'] === 'string' && r['id'].trim()
+              ? `v3_${r['id'].trim()}`
+              : deterministicId('watch', `${rel}:${idx}:${safeWsRoot}:${relTarget}`);
+            const res = insert.run(id, safeWsRoot, relTarget, redactLocalText(label), null, Date.now());
+            if (res.changes > 0) txWatchersImported += 1;
           }
-          let safeWsRoot: string;
-          let safeTarget: string;
-          try {
-            safeWsRoot = validateImportedWorkspaceRoot(
-              candidateWsRoot,
-              sourceDir,
-              sourceDirReal,
-              'watcher workspaceRoot',
-              activeV4Variants,
-            );
-            safeTarget = assertWithinWorkspace(safeWsRoot, rawTarget);
-          } catch (err) {
-            addWarning(`Rejected unsafe watcher path "${rawTarget}" in ${rel}: ${safeErrorSummary(err)}`);
-            continue;
-          }
-          const relTarget = relative(safeWsRoot, safeTarget);
-          if (
-            !relTarget
-            || relTarget === '.'
-            || relTarget === '..'
-            || relTarget.startsWith(`..${sep}`)
-            || relTarget.startsWith('../')
-            || isAbsolute(relTarget)
-          ) {
-            warnings.push(`Rejected escaping watcher path "${rawTarget}" outside workspace "${safeWsRoot}" in ${rel}`);
-            continue;
-          }
-          const label = typeof r['label'] === 'string' && r['label'].trim()
-            ? r['label'].trim()
-            : typeof r['name'] === 'string' && r['name'].trim()
-              ? r['name'].trim()
-              : `Watch ${basename(relTarget)}`;
-          const id = typeof r['id'] === 'string' && r['id'].trim()
-            ? `v3_${r['id'].trim()}`
-            : deterministicId('watch', `${rel}:${idx}:${safeWsRoot}:${relTarget}`);
-          const res = insert.run(id, safeWsRoot, relTarget, redactLocalText(label), null, Date.now());
-          if (res.changes > 0) watchersImported += 1;
-        }
+        });
+        tx();
+        watchersImported += txWatchersImported;
       }
     } catch (err) {
       addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
@@ -2678,25 +2900,30 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['notes', 'items']);
+      const list = extractBoundedArrayFromJson(JSON.parse(readSafeText(full)), ['notes', 'items'], rel, addWarning);
       if (list.length > 0) {
         ensureMemoryTable();
         const insert = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_memories (id, scope, scope_id, title, content, tags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
         );
-        for (let idx = 0; idx < list.length; idx += 1) {
-          const item = list[idx];
-          if (!item || typeof item !== 'object') continue;
-          const r = item as Record<string, unknown>;
-          const body = typeof r['body'] === 'string' ? r['body'] : typeof r['content'] === 'string' ? r['content'] : typeof r['text'] === 'string' ? r['text'] : '';
-          if (!body.trim()) continue;
-          const title = typeof r['title'] === 'string' && r['title'].trim() ? r['title'].trim() : body.trim().split('\n')[0]!.slice(0, 80);
-          const id = typeof r['id'] === 'string' && r['id'].trim()
-            ? `v3_note_${r['id'].trim()}`
-            : deterministicId('note', `${rel}:${idx}:${title}:${body}`);
-          const res = insert.run(id, 'global', null, redactLocalText(title), redactLocalText(body), '["v3-import","note"]', Date.now());
-          if (res.changes > 0) memoriesImported += 1;
-        }
+        let txNotesImported = 0;
+        const tx = options.sink.db.transaction(() => {
+          for (let idx = 0; idx < list.length; idx += 1) {
+            const item = list[idx];
+            if (!item || typeof item !== 'object') continue;
+            const r = item as Record<string, unknown>;
+            const body = typeof r['body'] === 'string' ? r['body'] : typeof r['content'] === 'string' ? r['content'] : typeof r['text'] === 'string' ? r['text'] : '';
+            if (!body.trim()) continue;
+            const title = typeof r['title'] === 'string' && r['title'].trim() ? r['title'].trim() : body.trim().split('\n')[0]!.slice(0, 80);
+            const id = typeof r['id'] === 'string' && r['id'].trim()
+              ? `v3_note_${r['id'].trim()}`
+              : deterministicId('note', `${rel}:${idx}:${title}:${body}`);
+            const res = insert.run(id, 'global', null, redactLocalText(title), redactLocalText(body), '["v3-import","note"]', Date.now());
+            if (res.changes > 0) txNotesImported += 1;
+          }
+        });
+        tx();
+        memoriesImported += txNotesImported;
       }
     } catch (err) {
       addWarning(`Could not import ${rel}: ${safeErrorSummary(err)}`);
@@ -2713,7 +2940,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     const full = resolveSrc(rel);
     if (!safeFile(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readSafeText(full)), ['bindings', 'channels', 'profiles', 'items']);
+      const list = extractBoundedArrayFromJson(JSON.parse(readSafeText(full)), ['bindings', 'channels', 'profiles', 'items'], rel, addWarning);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_channel_profiles (
@@ -2728,67 +2955,87 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         const insert = options.sink.db.query(
           'INSERT OR IGNORE INTO mod_channel_profiles (id, kind, label, target, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)',
         );
-        for (let idx = 0; idx < list.length; idx += 1) {
-          const item = list[idx];
-          if (!item || typeof item !== 'object') continue;
-          const r = item as Record<string, unknown>;
-          const rawKind = (
-            typeof r['kind'] === 'string'
-              ? r['kind']
-              : typeof r['surfaceKind'] === 'string'
-                ? r['surfaceKind']
-                : typeof r['type'] === 'string'
-                  ? r['type']
-                  : ''
-          ).trim().toLowerCase();
-          const label = typeof r['label'] === 'string'
-            ? r['label'].trim()
-            : typeof r['name'] === 'string'
-              ? r['name'].trim()
-              : typeof r['id'] === 'string'
-                ? r['id'].trim()
-                : '';
-          const rawTarget = typeof r['target'] === 'string'
-            ? r['target'].trim()
-            : typeof r['channel'] === 'string'
-              ? r['channel'].trim()
-              : typeof r['chatId'] === 'string'
-                ? r['chatId'].trim()
-                : typeof r['webhookUrl'] === 'string'
-                  ? r['webhookUrl'].trim()
+        let txChannelsImported = 0;
+        const txChannelWarnings: string[] = [];
+        const tx = options.sink.db.transaction(() => {
+          for (let idx = 0; idx < list.length; idx += 1) {
+            const item = list[idx];
+            if (!item || typeof item !== 'object') continue;
+            const r = item as Record<string, unknown>;
+            const rawKind = (
+              typeof r['kind'] === 'string'
+                ? r['kind']
+                : typeof r['surfaceKind'] === 'string'
+                  ? r['surfaceKind']
+                  : typeof r['type'] === 'string'
+                    ? r['type']
+                    : ''
+            ).trim().toLowerCase();
+            const label = typeof r['label'] === 'string'
+              ? r['label'].trim()
+              : typeof r['name'] === 'string'
+                ? r['name'].trim()
+                : typeof r['id'] === 'string'
+                  ? r['id'].trim()
                   : '';
-          if (!VALID_CHANNEL_KINDS.has(rawKind) || !label || !rawTarget) continue;
-          const safeLabel = redactLocalText(label);
-          const isUrlTarget = rawKind === 'webhook' || /^[a-z][a-z0-9+.-]*:\/\//i.test(rawTarget);
-          let safeTarget: string;
-          let requiresSecretReregistration = false;
-          if (isUrlTarget) {
-            const checked = sanitizeImportedChannelUrl(rawKind, rawTarget);
-            if (!checked.ok) {
-              addWarning(`Skipped v3 ${rawKind} channel "${safeLabel}" in ${rel}: ${checked.reason}`);
-              continue;
-            }
-            safeTarget = checked.maskedTarget;
-            requiresSecretReregistration = true;
-          } else {
-            safeTarget = redactLocalText(maskInlineBotTokens(rawTarget));
-            if (safeTarget !== rawTarget || /\[REDACTED(?:_[A-Z]+)*\]/.test(safeTarget)) {
+            const rawTarget = typeof r['target'] === 'string'
+              ? r['target'].trim()
+              : typeof r['channel'] === 'string'
+                ? r['channel'].trim()
+                : typeof r['chatId'] === 'string'
+                  ? r['chatId'].trim()
+                  : typeof r['webhookUrl'] === 'string'
+                    ? r['webhookUrl'].trim()
+                    : '';
+            if (!VALID_CHANNEL_KINDS.has(rawKind) || !label || !rawTarget) continue;
+            const safeLabel = redactLocalText(label);
+            const looksLikeSchemeLessUrl =
+              rawTarget.startsWith('//')
+              || /^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?\//i.test(rawTarget);
+            const isUrlTarget =
+              rawKind === 'webhook'
+              || /^[a-z][a-z0-9+.-]*:\/\//i.test(rawTarget)
+              || looksLikeSchemeLessUrl;
+            let safeTarget: string;
+            let requiresSecretReregistration = false;
+            if (isUrlTarget) {
+              const normalizedUrl = rawTarget.startsWith('//')
+                ? `https:${rawTarget}`
+                : (!/^[a-z][a-z0-9+.-]*:\/\//i.test(rawTarget) && looksLikeSchemeLessUrl)
+                  ? `https://${rawTarget}`
+                  : rawTarget;
+              const checked = sanitizeImportedChannelUrl(rawKind, normalizedUrl);
+              if (!checked.ok) {
+                addWarning(`Skipped v3 ${rawKind} channel "${safeLabel}" in ${rel}: ${checked.reason}`);
+                continue;
+              }
+              safeTarget = checked.maskedTarget;
               requiresSecretReregistration = true;
+            } else {
+              safeTarget = redactLocalText(scrubWebhookAndBotUrls(rawTarget));
+              if (safeTarget !== rawTarget || /\[REDACTED(?:_[A-Z]+)*\]/.test(safeTarget)) {
+                requiresSecretReregistration = true;
+              }
+            }
+            const id = typeof r['id'] === 'string' && r['id'].trim()
+              ? `v3_${r['id'].trim()}`
+              : deterministicId('ch', `${rel}:${idx}:${rawKind}:${safeLabel}:${safeTarget}`);
+            const enabled = requiresSecretReregistration || r['enabled'] === false ? 0 : 1;
+            const res = insert.run(id, rawKind, safeLabel, safeTarget, enabled, Date.now());
+            if (res.changes > 0) {
+              txChannelsImported += 1;
+              if (requiresSecretReregistration) {
+                txChannelWarnings.push(
+                  `Imported v3 ${rawKind} channel "${safeLabel}" disabled with a masked target; re-register its secret target via "channels.upsert".`,
+                );
+              }
             }
           }
-          const id = typeof r['id'] === 'string' && r['id'].trim()
-            ? `v3_${r['id'].trim()}`
-            : deterministicId('ch', `${rel}:${idx}:${rawKind}:${safeLabel}:${safeTarget}`);
-          const enabled = requiresSecretReregistration || r['enabled'] === false ? 0 : 1;
-          const res = insert.run(id, rawKind, safeLabel, safeTarget, enabled, Date.now());
-          if (res.changes > 0) {
-            channelsImported += 1;
-            if (requiresSecretReregistration) {
-              addWarning(
-                `Imported v3 ${rawKind} channel "${safeLabel}" disabled with a masked target; re-register its secret target via "channels.upsert".`,
-              );
-            }
-          }
+        });
+        tx();
+        channelsImported += txChannelsImported;
+        for (const w of txChannelWarnings) {
+          addWarning(w);
         }
       }
     } catch (err) {

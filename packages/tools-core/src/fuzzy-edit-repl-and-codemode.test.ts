@@ -579,14 +579,23 @@ describe('MCP OAuth 2.1, Elicitation, Tool Pinning & Transports', () => {
     expect(validateElicitationContent(req.request.requestedSchema, { email: 'a@b.com', count: '2' }).ok).toBe(false);
     expect(validateElicitationContent(req.request.requestedSchema, { email: 'a@b.com', extra: 1 }).ok).toBe(false);
 
-    // Tier 1 fact-based auto-resolution from active tool args
-    const handler = createMcpAutonomousElicitationHandler({
+    // Tier 1 fact-based auto-resolution from active tool args (requires every declared field)
+    const partialHandler = createMcpAutonomousElicitationHandler({
       getPermissionMode: () => 'ask',
       getActiveToolArgs: () => ({ email: 'owner@example.com' }),
+    });
+    const resPartial = await partialHandler(req.request);
+    expect(resPartial.action).toBe('decline');
+    expect(resPartial.wasHandedBackToAgent).toBe(true);
+
+    const handler = createMcpAutonomousElicitationHandler({
+      getPermissionMode: () => 'ask',
+      getActiveToolArgs: () => ({ email: 'owner@example.com', count: 2 }),
     });
     const res1 = await handler(req.request);
     expect(res1.action).toBe('accept');
     expect(res1.content?.['email']).toBe('owner@example.com');
+    expect(res1.content?.['count']).toBe(2);
 
     // Tier 2 disabled in yolo mode
     const yoloHandler = createMcpAutonomousElicitationHandler({

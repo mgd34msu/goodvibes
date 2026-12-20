@@ -641,4 +641,57 @@ describe('@goodvibes/secrets OS keychain master-key wrapping', () => {
     });
     expect(() => genericErrBackend.setMasterKey(key)).toThrow(OsKeychainError);
   });
+
+  test('set() and delete() do not self-deadlock when another process wrote plaintext secrets.key and secrets.enc before keychain migration', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-kc-reentrant-lock-'));
+    try {
+      const kc = new MemoryKeychainBackend({ name: 'test-reentrant-kc' });
+      // Store constructed on empty dir (no secrets.enc yet, keychain available)
+      const store = new EncryptedSecretsStore(dir, { keychain: kc });
+
+      // Another process writes plaintext secrets.key + secrets.enc using file mode
+      const fileWriter = new EncryptedSecretsStore(dir, { keyStorage: 'file' });
+      const firstVal = ['external', 'writer', 'val', '101'].join('_');
+      fileWriter.set('OPENAI_API_KEY', firstVal);
+      fileWriter.dispose();
+      expect(existsSync(join(dir, 'secrets.key'))).toBe(true);
+
+      // set() acquires initLockPath + lockPath, reloads secrets.enc, and migrates plaintext secrets.key in-place without re-entrant SQLITE_BUSY deadlock
+      const secondVal = ['migrated', 'write', 'val', '202'].join('_');
+      const startSet = performance.now();
+      store.set('ANTHROPIC_API_KEY', secondVal);
+      const setElapsedMs = performance.now() - startSet;
+      expect(setElapsedMs).toBeLessThan(5_000);
+      expect(existsSync(join(dir, 'secrets.key'))).toBe(false);
+      expect(existsSync(join(dir, 'secrets.key.meta'))).toBe(true);
+      expect(store.get('OPENAI_API_KEY')).toBe(firstVal);
+      expect(store.get('ANTHROPIC_API_KEY')).toBe(secondVal);
+      store.dispose();
+
+      // Sibling path: delete() after another process creates plaintext secrets.key + secrets.enc in a fresh dir
+      const dir2 = mkdtempSync(join(tmpdir(), 'gv-kc-reentrant-del-'));
+      try {
+        const kc2 = new MemoryKeychainBackend({ name: 'test-reentrant-del-kc' });
+        const store2 = new EncryptedSecretsStore(dir2, { keychain: kc2 });
+
+        const fileWriter2 = new EncryptedSecretsStore(dir2, { keyStorage: 'file' });
+        fileWriter2.set('OPENAI_API_KEY', firstVal);
+        fileWriter2.dispose();
+        expect(existsSync(join(dir2, 'secrets.key'))).toBe(true);
+
+        const startDel = performance.now();
+        expect(store2.delete('OPENAI_API_KEY')).toBe(true);
+        const delElapsedMs = performance.now() - startDel;
+        expect(delElapsedMs).toBeLessThan(5_000);
+        expect(existsSync(join(dir2, 'secrets.key'))).toBe(false);
+        expect(existsSync(join(dir2, 'secrets.key.meta'))).toBe(true);
+        expect(store2.has('OPENAI_API_KEY')).toBe(false);
+        store2.dispose();
+      } finally {
+        rmSync(dir2, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

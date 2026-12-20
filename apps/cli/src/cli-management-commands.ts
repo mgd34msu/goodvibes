@@ -406,7 +406,7 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError('Usage: goodvibes secrets delete <KEY> [--yes]', parsed.output, out, errOut);
       }
       const confirmed = await confirmDestructiveCliAction({
-        yes: Boolean(parsed.yes || parsed.subArgs.includes('--yes') || parsed.subArgs.includes('-y')),
+        yes: Boolean(parsed.yes),
         isTty: effectiveIsTty,
         output: parsed.output,
         stdin: options.stdin,

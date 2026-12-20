@@ -177,6 +177,13 @@ export function PhoneNodeView(props: {
   const [executedCount, setExecutedCount] = useState<number>(() => executor.getExecutedCount());
   const [runningCap, setRunningCap] = useState<DeviceCapabilityId | null>(null);
   const [confirmUnbindNode, setConfirmUnbindNode] = useState<PhoneNodeIdentity | null>(null);
+  const [confirmPushAction, setConfirmPushAction] = useState<{
+    readonly title: string;
+    readonly message: string;
+    readonly confirmLabel: string;
+    readonly danger?: boolean | undefined;
+    readonly run: () => Promise<void>;
+  } | null>(null);
 
   // Reset host-scoped secrets, QR codes, identity, and push state whenever active client or route scope changes
   useEffect(() => {
@@ -198,6 +205,7 @@ export function PhoneNodeView(props: {
       setRunningCap(null);
       setConfirmRevokeDevice(null);
       setConfirmUnbindNode(null);
+      setConfirmPushAction(null);
     }
     setPairingBaseOrigin(getDefaultPairingOrigin(client));
     setSelectedDeviceId(getSavedPushDeviceId(client));
@@ -279,21 +287,10 @@ export function PhoneNodeView(props: {
     };
   }, [client, initialDevices, loadDevices, refreshPushState, syncSelectedDevice]);
 
-  const handleEnablePush = async (): Promise<void> => {
+  const executeEnablePush = async (forceTakeover: boolean): Promise<void> => {
     const reqClient = client;
     if (!reqClient) return;
     const reqHostGen = hostGenRef.current;
-    let forceTakeover = false;
-    if (pushState.ownedByOtherHost) {
-      const confirmed =
-        typeof window !== 'undefined' && typeof window.confirm === 'function'
-          ? window.confirm(
-              `Web Push is currently bound to another daemon host (${pushState.ownerScope ?? 'another host'}). Switching this browser's push subscription to the current host will stop push notifications from the previous host. Continue?`,
-            )
-          : false;
-      if (!confirmed) return;
-      forceTakeover = true;
-    }
     setBusyPush(true);
     try {
       const res = await subscribeDevicePush(reqClient, selectedDeviceId, { forceTakeover });
@@ -317,7 +314,22 @@ export function PhoneNodeView(props: {
     }
   };
 
-  const handleDisablePush = async (): Promise<void> => {
+  const handleEnablePush = (): void => {
+    if (!client) return;
+    if (pushState.ownedByOtherHost) {
+      setConfirmPushAction({
+        title: 'Switch Web Push to This Host?',
+        message: `Web Push is currently bound to another daemon host (${pushState.ownerScope ?? 'another host'}). Switching this browser's push subscription to the current host will stop push notifications from the previous host.`,
+        confirmLabel: 'Switch Push Host',
+        danger: true,
+        run: () => executeEnablePush(true),
+      });
+      return;
+    }
+    void executeEnablePush(false);
+  };
+
+  const executeDisablePush = async (): Promise<void> => {
     const reqClient = client;
     const reqHostGen = hostGenRef.current;
     setBusyPush(true);
@@ -336,6 +348,16 @@ export function PhoneNodeView(props: {
         setBusyPush(false);
       }
     }
+  };
+
+  const handleDisablePush = (): void => {
+    setConfirmPushAction({
+      title: 'Unsubscribe from Web Push?',
+      message: 'Disable background Web Push approval and alert notifications for this browser?',
+      confirmLabel: 'Unsubscribe',
+      danger: true,
+      run: () => executeDisablePush(),
+    });
   };
 
   const handleTestPush = async (): Promise<void> => {
@@ -413,13 +435,15 @@ export function PhoneNodeView(props: {
 
   const unbindThisDeviceNode = (): void => {
     executorRef.current?.clearExecutedMarkers();
+    const reset = executorRef.current?.resetGrants({ allowLegacyDefault: isPrimaryHost });
     clearPhoneNodeIdentity(client, { allowLegacyDefault: isPrimaryHost });
+    if (reset) setGrants(reset);
     setNodeIdentity(null);
     setExecutedCount(0);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('goodvibes:phone-node-changed', { detail: null }));
     }
-    onNotify('Unbound local phone node identity for this host and cleared idempotency markers', 'info');
+    onNotify('Unbound local phone node identity for this host and reset capability grants', 'info');
   };
 
   const handleSetGrant = (cap: DeviceCapabilityId, decision: DeviceGrantDecision): void => {
@@ -742,7 +766,7 @@ export function PhoneNodeView(props: {
       <ConfirmDialog
         open={confirmUnbindNode !== null}
         title="Unbind Phone Node?"
-        message={`Unbind "${confirmUnbindNode?.label ?? ''}" as a phone node for this host and clear all locally persisted idempotency markers?`}
+        message={`Unbind "${confirmUnbindNode?.label ?? ''}" as a phone node for this host, clear all locally persisted idempotency markers, and reset capability grants to Ask?`}
         confirmLabel="Unbind Node"
         danger
         onCancel={() => setConfirmUnbindNode(null)}
@@ -776,6 +800,19 @@ export function PhoneNodeView(props: {
               onNotify(errMsg(err), 'error');
             }
           }
+        }}
+      />
+      <ConfirmDialog
+        open={confirmPushAction !== null}
+        title={confirmPushAction?.title ?? ''}
+        message={confirmPushAction?.message ?? ''}
+        confirmLabel={confirmPushAction?.confirmLabel ?? 'Confirm'}
+        danger={confirmPushAction?.danger}
+        onCancel={() => setConfirmPushAction(null)}
+        onConfirm={() => {
+          const pending = confirmPushAction;
+          setConfirmPushAction(null);
+          if (pending) void pending.run();
         }}
       />
       <StepUpVerificationModal

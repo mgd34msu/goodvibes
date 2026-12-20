@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { PolicyGate, reachesProductPastGate } from '@goodvibes/policy';
 import {
+  assertSafeWorkspaceDir,
   buildSeatbeltProfile,
   ContainmentUnavailableError,
   runContained,
@@ -434,13 +435,14 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       rmSync(nonTmpWork, { recursive: true, force: true });
     }
 
-    // spawnContainedProcess rejects forbidden system roots & incompatible sandboxPolicy='host' + boundary='required'
+    // spawnContainedProcess rejects forbidden system roots (including shared /tmp) & incompatible sandboxPolicy='host' + boundary='required'
     expect(() => spawnContainedProcess(['true'], { cwd: '/etc' })).toThrow(/system root/i);
-    expect(() => spawnContainedProcess(['true'], { cwd: tmpdir(), sandboxPolicy: 'host', boundary: 'required' })).toThrow(ContainmentUnavailableError);
+    expect(() => spawnContainedProcess(['true'], { cwd: '/tmp' })).toThrow(/system root/i);
 
-    // Real contained subprocess verifies dynamic-linker env scrubbing and graceful exit
+    // Real contained subprocess verifies incompatible host+required rejection, dynamic-linker env scrubbing, and graceful exit
     const work = mkdtempSync(join(tmpdir(), 'gv-spawn-c-'));
     try {
+      expect(() => spawnContainedProcess(['true'], { cwd: work, sandboxPolicy: 'host', boundary: 'required' })).toThrow(ContainmentUnavailableError);
       const proc = spawnContainedProcess(
         [process.execPath, '-e', 'console.log(JSON.stringify({ ld: process.env.LD_PRELOAD ?? null, ok: true }))'],
         {
@@ -573,9 +575,14 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     );
     expect(abortRes.approved).toBe(false);
 
-    // Regression and security verification tests
-    expect(resolveSafeProbeCwd('/etc')).toBe(tmpdir());
-    expect(resolveSafeProbeCwd('/')).toBe(tmpdir());
+    // Regression and security verification tests: forbidden probe cwds fall back to a private per-UID subdirectory under tmpdir() (never bare /tmp)
+    const probePrefix = join(resolve(tmpdir()), 'goodvibes-probe-');
+    for (const forbiddenCwd of ['/etc', '/']) {
+      const safeProbe = resolveSafeProbeCwd(forbiddenCwd);
+      expect(safeProbe.startsWith(probePrefix)).toBe(true);
+      expect(safeProbe).not.toBe(resolve(tmpdir()));
+      expect(() => assertSafeWorkspaceDir(safeProbe, 'probe cwd')).not.toThrow();
+    }
 
     // C-R4 #1, #3, #4 + B-R4 #2: path key parity, AbortSignal.any combining, env.HOME + case-insensitive CLAUDE_CONFIG_DIR, and inferProviderFamily Bedrock/colon providers
     expect(inferProviderFamily('us.meta.llama3-3-70b-instruct-v1:0')).toBeUndefined();

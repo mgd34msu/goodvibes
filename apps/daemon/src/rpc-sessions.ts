@@ -64,6 +64,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     sink,
     policy,
     engine,
+    fleet,
     nativeDriver,
     pluginHost,
     exposure,
@@ -119,6 +120,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     if (scopedSid && scopedSid !== sessionId) {
       throw new Error(`Forbidden: continuation token is scoped to session "${scopedSid}" and cannot access session "${sessionId}"`);
     }
+  };
+
+  const redactAttachments = (
+    attachments: readonly AttachmentRecord[] | undefined,
+  ): AttachmentRecord[] | undefined => {
+    if (!attachments || attachments.length === 0) return undefined;
+    const secretVals = secretValuesProvider();
+    return attachments.map((att) => ({
+      ...att,
+      name: redactLocalText(att.name, secretVals),
+      ...(att.path !== undefined ? { path: redactLocalText(att.path, secretVals) } : {}),
+    }));
   };
 
   const extractValidAttachments = (raw: readonly unknown[] | undefined): AttachmentRecord[] | undefined => {
@@ -260,21 +273,53 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         who: z.string().max(200).optional(),
       }).optional(),
     }),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
-      assertSessionScope(p.sessionId);
-      const existing = sink.getSession(p.sessionId);
-      if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
-      daemon.narrowSessionCeiling(p.sessionId, undefined, {
-        ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
-        ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
-      });
-      const active = activeDriverSessions.get(p.sessionId);
-      if (active) {
-        activeDriverSessions.delete(p.sessionId);
-        await active.session.stop().catch(() => {});
+    handler: async (p) => {
+      if (p.permissionMode === undefined && p.turnInputParty === undefined) {
+        throw new Error('session.tightenCeiling requires at least one of permissionMode or turnInputParty');
       }
-      return { ok: true, overrides: engine.getSessionOverrides(p.sessionId) ?? null };
-    }),
+      let evictedDriver: { readonly session: { stop: () => Promise<void> } } | undefined;
+      const result = await withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+        assertSessionScope(p.sessionId);
+        const existing = sink.getSession(p.sessionId);
+        if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+        if (existing.status === 'closed') {
+          throw new Error(`Session "${p.sessionId}" is closed and cannot tighten ceiling`);
+        }
+        const beforeOverrides = engine.getSessionOverrides(p.sessionId);
+        daemon.narrowSessionCeiling(p.sessionId, undefined, {
+          ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
+          ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
+        });
+        const afterOverrides = engine.getSessionOverrides(p.sessionId);
+        const overridesChanged =
+          JSON.stringify(beforeOverrides ?? null) !== JSON.stringify(afterOverrides ?? null);
+        if (overridesChanged) {
+          const active = activeDriverSessions.get(p.sessionId);
+          if (active) {
+            activeDriverSessions.delete(p.sessionId);
+            evictedDriver = active;
+          }
+        }
+        const safeOverrides = afterOverrides
+          ? {
+              ...(afterOverrides.permissionMode !== undefined ? { permissionMode: afterOverrides.permissionMode } : {}),
+              ...(afterOverrides.autonomyLevel !== undefined ? { autonomyLevel: afterOverrides.autonomyLevel } : {}),
+              ...(afterOverrides.turnInputParty !== undefined ? { turnInputParty: afterOverrides.turnInputParty } : {}),
+            }
+          : null;
+        const caller = requestPrincipalStorage.getStore();
+        const redactedOverrides = safeOverrides
+          ? (isRestrictedDevicePrincipal(caller)
+              ? redactValue(safeOverrides, 'export', buildExportRedactionContext())
+              : redactValue(safeOverrides, 'local', { secretValues: secretValuesProvider() }))
+          : null;
+        return { ok: true, overrides: redactedOverrides };
+      });
+      if (evictedDriver) {
+        await evictedDriver.session.stop().catch(() => {});
+      }
+      return result;
+    },
   });
 
   ctx.registerRpc({
@@ -310,12 +355,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           );
         }
         const previous = engine.getSessionOverrides(p.sessionId);
+        let deletedCeiling = false;
         if (p.clear) {
           engine.setSessionOverrides(p.sessionId, undefined);
           if (!daemon.isPeerExposed(p.sessionId)) {
             deleteSessionCeiling(sink, p.sessionId);
-          } else {
-            reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, true);
+            deletedCeiling = true;
           }
         } else {
           const base = p.replace ? {} : (previous ?? {});
@@ -343,7 +388,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             && !daemon.isPeerExposed(p.sessionId)
           ) {
             deleteSessionCeiling(sink, p.sessionId);
+            deletedCeiling = true;
           }
+        }
+        if (!deletedCeiling) {
+          reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
         }
         // Evict any cached DriverSession synchronously inside the lock, then await slow stop() outside
         // the lock so concurrent `turn.send` calls see the persisted overrides immediately without deadlocking.
@@ -569,7 +618,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const targetCp = sink.listCheckpoints(p.sessionId).find((c) => c.turnId === firstRemovedTurnId);
         if (sessCwd && targetCp) {
           // Restore git workspace BEFORE committing DB rewind so a failed git restore never diverges DB from disk
-          const restoreRes = await restoreHiddenCheckpoint({ cwd: sessCwd, checkpoint: targetCp, forceFilesystemOnly: true });
+          const restoreRes = await restoreHiddenCheckpoint({
+            cwd: sessCwd,
+            checkpoint: targetCp,
+            forceFilesystemOnly: true,
+            requireOsContainment: () => policy.requiresOsContainment(),
+          });
           workspaceRestored = true;
           safetyCheckpointToRecord = restoreRes.safetyCheckpoint;
         }
@@ -703,6 +757,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             deleteBranch: true,
             ...(existingBeforeDelete.branchName ? { branchName: existingBeforeDelete.branchName } : {}),
             force: true,
+            requireOsContainment: () => policy.requiresOsContainment(),
           }).catch(() => {});
         }
       }
@@ -820,6 +875,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
       const safeEffectiveContent = redactLocalText(effectiveContent, secretValuesProvider());
+      const safeAttachments = redactAttachments(p.attachments);
       if (pausedFleetSessions.has(p.sessionId)) {
         const now = Date.now();
         const existingQueue = sink.listQueued(p.sessionId);
@@ -828,14 +884,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           sessionId: p.sessionId,
           content: safeEffectiveContent,
           position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
-          ...(p.attachments && p.attachments.length > 0 ? { attachments: p.attachments } : {}),
+          ...(safeAttachments && safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
           createdAt: now,
         };
-        sink.enqueueQueuedMessage(item, p.attachments);
+        sink.enqueueQueuedMessage(item, safeAttachments);
         return { queued: true as const, paused: true as const, messageId: item.id, queuedItem: item };
       }
+      fleet.clearSessionTerminated(p.sessionId);
       return engine.sendMessage(p.sessionId, safeEffectiveContent, {
-        attachments: p.attachments,
+        attachments: safeAttachments,
         ...(isPeerCaller ? { explicitOwnerTurn: false } : {}),
       });
     }),
@@ -875,9 +932,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!p.content.trim()) throw new Error('Steer content cannot be empty');
       assertSessionTurnDriverAllowed(session);
       const caller = requestPrincipalStorage.getStore();
-      if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
+      const isPeerCaller = isPeerPrincipal(caller);
+      if (isPeerCaller) {
         daemon.narrowSessionCeiling(p.sessionId);
       }
+      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
       const ds = activeDriverSessions.get(p.sessionId);
       const sessionOv = engine.getSessionOverrides(p.sessionId);
       const effectivePermMode = policy.clampPermissionMode(
@@ -886,6 +945,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const nowNonOwner = sessionOv?.turnInputParty?.party === 'other' || daemon.isPeerExposed(p.sessionId);
       const nowExposed = exposure.isExposed(p.sessionId) || nowNonOwner;
       const safeContent = redactLocalText(p.content, secretValuesProvider());
+      const safeAttachments = redactAttachments(p.attachments);
+      const steerOpts = { explicitOwnerTurn: !isPeerCaller };
       if (
         ds
         && (
@@ -906,12 +967,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           if (pausedFleetSessions.has(p.sessionId)) {
             throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
           }
-          const res = engine.steerMessage(p.sessionId, safeContent, p.attachments);
+          fleet.clearSessionTerminated(p.sessionId);
+          const res = engine.steerMessage(p.sessionId, safeContent, safeAttachments, steerOpts);
           return { steeredInPlace: false, ...res };
         }
         let res: ReturnType<typeof engine.steerMessage>;
         try {
-          res = engine.steerMessage(p.sessionId, safeContent, p.attachments);
+          fleet.clearSessionTerminated(p.sessionId);
+          res = engine.steerMessage(p.sessionId, safeContent, safeAttachments, steerOpts);
         } catch (err) {
           await ds.session.stop().catch(() => {});
           throw err;
@@ -919,7 +982,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         await ds.session.stop().catch(() => {});
         return { steeredInPlace: false, ...res };
       }
-      if (session?.status === 'running' && ds?.session.steer && (!p.attachments || p.attachments.length === 0)) {
+      if (session?.status === 'running' && ds?.session.steer && (!safeAttachments || safeAttachments.length === 0)) {
         const preSteerHook = await runPreTurnHooksForSteer({
           sessionId: p.sessionId,
           cwd: resolveSessionCwd(p.sessionId),
@@ -998,15 +1061,27 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           ]);
           return { steeredInPlace: true, messageId: steerMessageId };
         }
-        if (!sink.getSession(p.sessionId)) {
+        if (live.daemonStopped || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+        const liveAfterFallback = sink.getSession(p.sessionId);
+        if (!liveAfterFallback) {
           throw new Error(`Session not found: ${p.sessionId}`);
+        }
+        if (liveAfterFallback.status === 'closed') {
+          throw new Error(`Session "${p.sessionId}" is closed`);
+        }
+        if (pausedFleetSessions.has(p.sessionId)) {
+          throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
         }
         // Pass unhooked `safeContent` on fallback because SessionEngine runs `onPreTurn` hooks
         // when dispatching the event-sourced turn (avoids double hook execution on `hookedContent`).
-        const res = engine.steerMessage(p.sessionId, safeContent, p.attachments);
+        fleet.clearSessionTerminated(p.sessionId);
+        const res = engine.steerMessage(p.sessionId, safeContent, safeAttachments, steerOpts);
         return { steeredInPlace: false, ...res };
       }
-      const res = engine.steerMessage(p.sessionId, safeContent, p.attachments);
+      fleet.clearSessionTerminated(p.sessionId);
+      const res = engine.steerMessage(p.sessionId, safeContent, safeAttachments, steerOpts);
       return { steeredInPlace: false, ...res };
     }),
   });
@@ -1202,6 +1277,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           ? () => ds.session.rollback!(turns)
           : undefined,
         forceFilesystemOnly: p.forceFilesystemOnly ?? !ds?.session.rollback,
+        requireOsContainment: () => policy.requiresOsContainment(),
       });
       if (live.daemonStopped || sink.isClosed()) {
         throw new Error('Daemon is shutting down');
@@ -1221,14 +1297,26 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (shouldEvictDriverSession && liveDs) {
         activeDriverSessions.delete(p.sessionId);
       }
-      pendingContextEdits.delete(p.sessionId);
-      nativeDriver?.clearContextEdits(p.sessionId);
-      (liveDs?.session as NativeDriverSession | undefined)?.clearContextEdits?.();
-      if (ds && ds !== liveDs) {
-        (ds.session as NativeDriverSession | undefined)?.clearContextEdits?.();
-      }
       if (p.forceFilesystemOnly !== true && rewindAnchorMessageId !== undefined) {
         sink.rewindSessionMessages(p.sessionId, rewindAnchorMessageId, secretValuesProvider());
+      }
+      pendingContextEdits.delete(p.sessionId);
+      try {
+        nativeDriver?.clearContextEdits(p.sessionId);
+      } catch {
+        // Best-effort in-memory cleanup; SQLite rewind already succeeded
+      }
+      try {
+        (liveDs?.session as NativeDriverSession | undefined)?.clearContextEdits?.();
+      } catch {
+        // Ignore concurrently stopped native driver session
+      }
+      if (ds && ds !== liveDs) {
+        try {
+          (ds.session as NativeDriverSession | undefined)?.clearContextEdits?.();
+        } catch {
+          // Ignore concurrently stopped native driver session
+        }
       }
       if (shouldEvictDriverSession) {
         if (liveDs) {
@@ -1727,6 +1815,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
         return redactValue(payload, 'local', { secretValues: secretValuesProvider() }) as typeof payload;
       }
+      if (sess.status === 'closed') {
+        throw new Error(`Session "${p.sessionId}" is closed and cannot accept context edits`);
+      }
       if (!p.operation) {
         throw new Error('session.contextEdit requires operation ("rewrite" | "omit") when action is "add"');
       }
@@ -1744,6 +1835,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const storedMessages = sink.listMessages(p.sessionId);
       if (resolvedTargetMessageId !== undefined) {
         const trimmedTargetId = resolvedTargetMessageId.trim();
+        if (!trimmedTargetId) {
+          throw new Error('session.contextEdit targetMessageId cannot be empty');
+        }
+        resolvedTargetMessageId = trimmedTargetId;
         const isSyntheticSystemId = /^sys_\d+$/i.test(trimmedTargetId);
         const matchesStoredSystem = storedMessages.some(
           (m) => m.id === trimmedTargetId && m.role === 'system',
@@ -1911,7 +2006,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.includeDiff !== false && proj && existsSync(join(proj.path, '.git'))) {
         const targetPath = detail.session.worktreePath ?? proj.path;
         try {
-          const d = await diffWorktree(proj.path, targetPath);
+          const d = await diffWorktree(proj.path, targetPath, {
+            requireOsContainment: () => policy.requiresOsContainment(),
+          });
           gitDiff = {
             diffStat: redactExportText(d.diffStat, handoffExportCtx),
             unifiedDiff: redactExportText(d.unifiedDiff.slice(0, 64 * 1024), handoffExportCtx),
@@ -2053,9 +2150,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const isPeerCaller = isPeerPrincipal(caller);
       const project = resolveTargetProject(p.targetProjectId, 'receive handed-off session');
       const requestedDriver = p.driverId && p.driverId !== 'antigravity' ? p.driverId : undefined;
-      if (requestedDriver) {
-        assertDriverAllowedByManagedPolicy(requestedDriver);
-      }
+      const effectiveDriver = requestedDriver ?? sink.getSetting<DriverId>('drivers.default', 'native');
+      assertDriverAllowedByManagedPolicy(effectiveDriver);
       const secretVals = secretValuesProvider();
       const safeHandoffTitle = redactLocalText(`${p.title} (handoff)`, secretVals);
       await runPreSessionHooks({
@@ -2143,10 +2239,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (batch.length > 0) {
         sink.commit(batch);
       }
-      if (isPeerCaller) {
-        const peerOriginId = caller?.kind === 'device' ? caller.deviceId : p.sourceSessionId;
-        daemon.markPeerExposed(created.id);
-        exposure.record(created.id, 'mcp', `peer-handoff:${peerOriginId}`);
+      const isUntrustedCaller = isPeerCaller || isRestrictedDevicePrincipal(caller);
+      if (isUntrustedCaller) {
+        const callerOriginId = caller?.kind === 'device' ? caller.deviceId : p.sourceSessionId;
+        const originPrefix = isPeerCaller ? 'peer-handoff' : 'device-handoff';
+        if (isPeerCaller) {
+          daemon.markPeerExposed(created.id);
+        }
+        exposure.record(created.id, 'mcp', `${originPrefix}:${callerOriginId}`);
         // Pass unsliced combined handoff text (including diffSummary) so UntrustedContentLedger
         // preserves `incomplete = true` when the payload exceeds 40 KB and tracks diff content too.
         const combinedHandoffText = [
@@ -2154,7 +2254,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           ...(diffSummaryForTaint ? [diffSummaryForTaint] : []),
         ].join('\n');
         if (combinedHandoffText) {
-          policy.taintLedger.recordRead(created.id, 'mcp', `peer-handoff:${peerOriginId}`, combinedHandoffText);
+          policy.taintLedger.recordRead(created.id, 'mcp', `${originPrefix}:${callerOriginId}`, combinedHandoffText);
         }
       }
       daemon.narrowSessionCeiling(created.id);

@@ -471,6 +471,10 @@ describe('mod-cloudflare', () => {
       accessAppId: '',
       accessServiceTokenId: 'st_orphan_only',
     });
+    stOnlyMgr.state.mergeProvisioned({
+      accountId: 'acc_stonly',
+      access: { appId: '', hostname: '', serviceTokenId: 'st_orphan_only' },
+    });
     const stOnlyRes = await stOnlyMgr.disable({ deleteAccess: true });
     expect(stOnlyRes.ok).toBe(true);
     expect(stOnlyDeletes).toEqual(['/client/v4/accounts/acc_stonly/access/service_tokens/st_orphan_only']);

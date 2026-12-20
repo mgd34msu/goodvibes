@@ -534,15 +534,27 @@ export class RelayTunnelSession {
   }
 
   async cancelRequest(id: string): Promise<void> {
-    const pending = this.pendingRequests.get(id);
-    if (pending) {
-      this.pendingRequests.delete(id);
-      const reason = `Tunnel request "${id}" cancelled`;
-      try { pending.stream?.onClose?.(reason); } catch { /* observer error */ }
-      pending.reject(new Error(reason));
+    if (!this.channel || this.closed) {
+      const pending = this.pendingRequests.get(id);
+      if (pending) {
+        this.pendingRequests.delete(id);
+        const reason = `Tunnel request "${id}" cancelled`;
+        try { pending.stream?.onClose?.(reason); } catch { /* observer error */ }
+        pending.reject(new Error(reason));
+      }
+      return;
     }
-    if (!this.channel || this.closed) return;
-    await this.sendTunnelMessage(id, { kind: 'request-cancel', id });
+    try {
+      await this.sendTunnelMessage(id, { kind: 'request-cancel', id });
+    } finally {
+      const pending = this.pendingRequests.get(id);
+      if (pending) {
+        this.pendingRequests.delete(id);
+        const reason = `Tunnel request "${id}" cancelled`;
+        try { pending.stream?.onClose?.(reason); } catch { /* observer error */ }
+        pending.reject(new Error(reason));
+      }
+    }
   }
 
   /**

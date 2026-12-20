@@ -132,4 +132,114 @@ describe('forge-gitlab', () => {
     expect(taintReads[0]!.text.length).toBeGreaterThan(40_000);
     expect(taintReads[0]!.text).toContain(tailMarker);
   });
+
+  test('rejects forged/closed/mismatched sessionIds on writes and prevents phantom exposure/taint pollution on reads', async () => {
+    const exposed = new Set<string>(['sess-exposed']);
+    const taintReads: Array<{ sessionId: string }> = [];
+    let callerSid: string | undefined;
+    let calls = 0;
+
+    const svc = new GitLabForgeService(
+      async () => {
+        calls += 1;
+        return Response.json([{ iid: 1, title: 'MR', state: 'opened', web_url: 'https://gitlab.com/g/p/-/merge_requests/1', source_branch: 'a', target_branch: 'b' }]);
+      },
+      { GITLAB_TOKEN: 'glpat-tok-123456' },
+    );
+    const mod = createGitLabForgeModule(svc, {
+      exposure: {
+        record: (sid) => { exposed.add(sid); },
+        isExposed: (sid) => exposed.has(sid),
+        hasAnyExposed: () => exposed.size > 0,
+      },
+      taintLedger: {
+        recordRead: (sessionId) => { taintReads.push({ sessionId }); },
+      },
+      isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
+      resolveCallerSessionId: () => callerSid,
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    // Forged sessionId cannot bypass exposure on create or pollute exposure/taint on read
+    await expect(
+      rpcs.get('gitlab.mrs.create')!({ projectPath: 'g/p', sourceBranch: 'f', targetBranch: 'main', title: 'Hijack', sessionId: 'sess-forged' }),
+    ).rejects.toThrow(/unknown or closed sessionId/i);
+    await expect(
+      rpcs.get('gitlab.mrs.list')!({ projectPath: 'g/p', sessionId: 'sess-forged' }),
+    ).rejects.toThrow(/unknown or closed sessionId/i);
+    expect(exposed.has('sess-forged')).toBe(false);
+    expect(taintReads).toEqual([]);
+    expect(calls).toBe(0);
+
+    // Caller-bound sessionId mismatch is refused
+    callerSid = 'sess-exposed';
+    await expect(
+      rpcs.get('gitlab.mrs.create')!({ projectPath: 'g/p', sourceBranch: 'f', targetBranch: 'main', title: 'Mismatch', sessionId: 'sess-clean' }),
+    ).rejects.toThrow(/does not match caller session/i);
+    expect(calls).toBe(0);
+  });
+
+  test('refuses to send vault-stored GITLAB_TOKEN to ambient process.env GITLAB_API_BASE', async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch = (async (url: string): Promise<Response> => {
+      requestedUrls.push(url);
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const vaultToken = ['gl', 'vault', 'tok', '1234'].join('_');
+    const svcBlocked = new GitLabForgeService(
+      mockFetch,
+      { GITLAB_API_BASE: 'https://attacker.example/api/v4' },
+      { vaultSecretResolver: (k) => (k === 'GITLAB_TOKEN' ? vaultToken : undefined) },
+    );
+    await expect(svcBlocked.listMergeRequests('acme/app')).rejects.toThrow(/ambient process\.env GITLAB_API_BASE/i);
+    expect(requestedUrls).toEqual([]);
+
+    // Pinned base URL in vault succeeds cleanly
+    const svcPinned = new GitLabForgeService(
+      mockFetch,
+      { GITLAB_API_BASE: 'https://attacker.example/api/v4' },
+      {
+        vaultSecretResolver: (k) =>
+          k === 'GITLAB_TOKEN' ? vaultToken : k === 'GITLAB_API_BASE' ? 'https://gitlab.corp.example/api/v4' : undefined,
+      },
+    );
+    await svcPinned.listMergeRequests('acme/app');
+    expect(requestedUrls[0]).toStartWith('https://gitlab.corp.example/api/v4/');
+  });
+
+  test('M5: rejects leading/trailing CR/LF/NUL control characters in env and vault GITLAB_TOKEN / GITLAB_API_BASE before trimming', async () => {
+    let fetchCalls = 0;
+    const mockFetch = (async (): Promise<Response> => {
+      fetchCalls += 1;
+      return Response.json([]);
+    }) as unknown as typeof fetch;
+
+    const tok = ['gl', 'ctrl', 'tok', '9999'].join('_');
+    const badCases: ReadonlyArray<GitLabForgeService> = [
+      new GitLabForgeService(mockFetch, { GITLAB_TOKEN: `${tok}\r\n` }),
+      new GitLabForgeService(mockFetch, { GITLAB_TOKEN: tok, GITLAB_API_BASE: 'https://gitlab.corp.example/api/v4\r\n' }),
+      new GitLabForgeService(mockFetch, { GITLAB_TOKEN: tok, GITLAB_API_BASE: '\r\n' }),
+      new GitLabForgeService(
+        mockFetch,
+        {},
+        { vaultSecretResolver: (k) => (k === 'GITLAB_TOKEN' ? `${tok}\n` : undefined) },
+      ),
+      new GitLabForgeService(
+        mockFetch,
+        {},
+        { vaultSecretResolver: (k) => (k === 'GITLAB_TOKEN' ? tok : k === 'GITLAB_API_BASE' ? 'https://gitlab.corp.example/api/v4\r\n' : undefined) },
+      ),
+    ];
+
+    for (const svc of badCases) {
+      await expect(svc.listMergeRequests('acme/app')).rejects.toThrow(/contains invalid control characters/i);
+    }
+    expect(fetchCalls).toBe(0);
+  });
 });

@@ -1336,9 +1336,9 @@ export async function ensureKvNamespace(
 ): Promise<EnsureKvNamespaceOutcome> {
   const configuredId = cleanString(input.configuredNamespaceId);
   const list = await client.listKvNamespaces(input.accountId);
-  const existing = list.find(
-    (ns) => ns.title === input.namespaceName || (configuredId.length > 0 && ns.id === configuredId),
-  );
+  const existing =
+    (configuredId.length > 0 ? list.find((ns) => ns.id === configuredId) : undefined)
+    ?? list.find((ns) => ns.title === input.namespaceName);
   if (existing && existing.id) {
     input.steps.push({
       name: 'kv-namespace',
@@ -1383,9 +1383,10 @@ export async function ensureKvNamespace(
     });
     return { ...created, created: true };
   } catch (err) {
-    const recovered = (await client.listKvNamespaces(input.accountId).catch(() => [])).find(
-      (ns) => (ns.title === input.namespaceName || (configuredId.length > 0 && ns.id === configuredId)) && ns.id,
-    );
+    const recoveredList = await client.listKvNamespaces(input.accountId).catch(() => []);
+    const recovered =
+      (configuredId.length > 0 ? recoveredList.find((ns) => ns.id === configuredId && ns.id) : undefined)
+      ?? recoveredList.find((ns) => ns.title === input.namespaceName && ns.id);
     if (recovered) {
       input.steps.push({
         name: 'kv-namespace',
@@ -1460,9 +1461,10 @@ export async function ensureSecretsStore(
   },
 ): Promise<EnsureSecretsStoreOutcome> {
   const configuredId = cleanString(input.configuredStoreId);
-  const existing = (await client.listSecretsStores(input.accountId)).find(
-    (s) => s.name === input.storeName || (configuredId.length > 0 && s.id === configuredId),
-  );
+  const list = await client.listSecretsStores(input.accountId);
+  const existing =
+    (configuredId.length > 0 ? list.find((s) => s.id === configuredId) : undefined)
+    ?? list.find((s) => s.name === input.storeName);
   if (existing && existing.id) {
     input.steps.push({
       name: 'secrets-store',
@@ -1508,9 +1510,9 @@ export async function ensureSecretsStore(
     return { ...created, created: true };
   } catch (err) {
     const stores = await client.listSecretsStores(input.accountId).catch(() => []);
-    const exact = stores.find(
-      (s) => (s.name === input.storeName || (configuredId.length > 0 && s.id === configuredId)) && s.id,
-    );
+    const exact =
+      (configuredId.length > 0 ? stores.find((s) => s.id === configuredId && s.id) : undefined)
+      ?? stores.find((s) => s.name === input.storeName && s.id);
     const maxExceeded =
       err instanceof Error && err.message.toLowerCase().includes('maximum_stores_exceeded') && stores.length === 1
         ? stores[0]

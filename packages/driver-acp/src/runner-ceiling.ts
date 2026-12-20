@@ -1,7 +1,11 @@
 import { homedir } from 'node:os';
 import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hasRawInputCommandPayload, resolvePathPreservingSymlinksBeforeDotDot } from '@goodvibes/driver-core';
+import {
+  hasRawInputCommandPayload,
+  parsePatchTargetPaths,
+  resolvePathPreservingSymlinksBeforeDotDot,
+} from '@goodvibes/driver-core';
 export { hasRawInputCommandPayload };
 
 /**
@@ -83,13 +87,10 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 const ACP_WRITE_PAYLOAD_KEYS = ['edits', 'file_ops', 'notebook_operations', 'file_changes', 'fileChanges'] as const;
-const ACP_PATCH_PAYLOAD_KEYS = ['patch', 'patches', 'patchText', 'patch_text', 'unifiedDiff', 'unified_diff'] as const;
+const ACP_GRANT_ROOT_KEYS = ['grantRoot', 'grant_root'] as const;
+const ACP_PATCH_PAYLOAD_KEYS = ['patch', 'patches', 'patchText', 'patch_text', 'unifiedDiff', 'unified_diff', 'diff'] as const;
 const ACP_PATCH_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(ACP_PATCH_PAYLOAD_KEYS);
 const ACP_FS_PERM_KEYS = ['fileSystem', 'filesystem', 'file_system'] as const;
-
-const isTripleStarHeader = (line: string): boolean => /^\*\*\*[ \t]/.test(line);
-const isTripleMinusHeader = (line: string): boolean => /^---[ \t]/.test(line);
-const isTriplePlusHeader = (line: string): boolean => /^\+\+\+[ \t]/.test(line);
 
 function hasAcpPatchPayload(val: unknown): boolean {
   if (val === null || val === undefined) return false;
@@ -98,11 +99,6 @@ function hasAcpPatchPayload(val: unknown): boolean {
   if (typeof val === 'string') return val.trim().length > 0;
   return true;
 }
-
-const STRICT_ISO_DIFF_TIMESTAMP_RE =
-  /\s+\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}|[A-Z]{2,5}))?)?$/;
-const STRICT_CTIME_DIFF_TIMESTAMP_RE =
-  /\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec))\s+(?:\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+\d{4}|\d{4}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?:\s+(?:[A-Z]{2,5}|[+-]\d{2}:?\d{2}))?$/i;
 
 const NESTED_PATCH_TEXT_KEYS = [
   'diff',
@@ -116,25 +112,10 @@ const NESTED_PATCH_TEXT_KEYS = [
   'value',
 ] as const;
 
-function stripStrictDiffTimestamp(candidate: string): string {
-  return candidate
-    .replace(STRICT_ISO_DIFF_TIMESTAMP_RE, '')
-    .replace(STRICT_CTIME_DIFF_TIMESTAMP_RE, '')
-    .trim();
-}
-
-function isSafeDiffHeaderTabMetadata(afterTab: string): boolean {
-  const trimmed = afterTab.trim();
-  if (!trimmed) return true;
-  if (/[\x00-\x1f\x7f]/.test(trimmed)) return false;
-  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) return false;
-  return true;
-}
-
 /**
  * Deterministically extract all target file paths referenced by a patch string
- * (`apply_patch` headers, `diff --git`, `rename`/`copy`, and unified diff `---`/`+++` headers).
- * Fails closed whenever a non-empty patch cannot be deterministically parsed to explicit paths.
+ * (`apply_patch` headers, `diff --git`, `rename`/`copy`, `Index:`, context diffs, and unified diffs)
+ * using the unified fail-closed parser from `@goodvibes/driver-core`.
  */
 function extractPatchTargetPaths(
   patchText: string,
@@ -142,209 +123,17 @@ function extractPatchTargetPaths(
   if (patchText.includes('\0')) {
     return { ok: false, reason: 'NUL byte in patch payload' };
   }
-  const normalized = patchText.replace(/\r\n/g, '\n');
-  const trimmed = normalized.trim();
-  if (!trimmed) {
+  if (!patchText.replace(/\r\n/g, '\n').trim()) {
     return { ok: true, paths: [] };
   }
-  const lines = normalized.split('\n');
-  const paths: string[] = [];
-  const addPath = (raw: string, allowStrictTimestamp = false): string | null => {
-    const cleaned = raw.trim();
-    if (!cleaned) return 'empty target path in patch header';
-    if (/[\x00-\x1f\x7f]/.test(cleaned)) {
-      return 'control character in patch header path';
-    }
-    if (cleaned.includes('"')) {
-      return `quoted/ambiguous path "${cleaned.slice(0, 80)}" in patch header`;
-    }
-    const strippedTs = allowStrictTimestamp ? stripStrictDiffTimestamp(cleaned) : cleaned;
-    if (!strippedTs) return 'empty target path in patch header';
-    if (/\s/.test(strippedTs) && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(strippedTs)) {
-      return `ambiguous whitespace traversal "${strippedTs.slice(0, 80)}" in patch header`;
-    }
-    if (!paths.includes(strippedTs)) paths.push(strippedTs);
-    return null;
-  };
-  const parseDiffTargets = (
-    rawField: string,
-    opts?: {
-      readonly stripPrefix?: 'a/' | 'b/' | 'ab/' | undefined;
-      readonly allowDiffMeta?: boolean | undefined;
-      readonly allowDevNull?: boolean | undefined;
-    },
-  ): readonly string[] | null | { readonly err: string } => {
-    const stripPrefix = opts?.stripPrefix;
-    const allowDiffMeta = opts?.allowDiffMeta === true;
-    const allowDevNull = opts?.allowDevNull === true;
-
-    let target = rawField.trim();
-    if (!target) return { err: 'empty diff file header' };
-
-    if (allowDiffMeta) {
-      const tabIdx = target.indexOf('\t');
-      if (tabIdx !== -1) {
-        const afterTab = target.slice(tabIdx + 1);
-        if (!isSafeDiffHeaderTabMetadata(afterTab)) {
-          return { err: `suspicious tab-delimited suffix in diff header "${target.slice(0, 80)}"` };
-        }
-        target = target.slice(0, tabIdx).trim();
-      }
-    }
-
-    if (!target) return { err: 'empty diff file header' };
-    if (/[\x00-\x1f\x7f]/.test(target)) {
-      return { err: 'control character in diff header path' };
-    }
-    if (target.includes('"')) {
-      return { err: `quoted/ambiguous diff path "${target.slice(0, 80)}"` };
-    }
-    const strippedTs = allowDiffMeta ? stripStrictDiffTimestamp(target) : target;
-    if (!strippedTs) return { err: 'empty diff file header' };
-    if (allowDevNull && strippedTs === '/dev/null') return null;
-
-    const matchesPrefix =
-      stripPrefix === 'ab/'
-        ? strippedTs.startsWith('a/') || strippedTs.startsWith('b/')
-        : Boolean(stripPrefix && strippedTs.startsWith(stripPrefix));
-    if (matchesPrefix) {
-      const stripped = strippedTs.slice(2).trim();
-      if (!stripped) return { err: `empty diff path after "${strippedTs.slice(0, 2)}" prefix` };
-      // If `..` appears after `a/`/`b/`, check BOTH `-p1` stripped AND `-p0` unstripped interpretations.
-      return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(strippedTs) ? [stripped, strippedTs] : [stripped];
-    }
-    return [strippedTs];
-  };
-  const addDiffTargets = (targets: readonly string[] | null): string | null => {
-    if (!targets) return null;
-    for (const t of targets) {
-      const err = addPath(t, false);
-      if (err) return err;
-    }
-    return null;
-  };
-
-  let sawApplyPatchHeader = false;
-  let inApplyPatchHunk = false;
-  const standalonePlusMinusLines: Array<{ readonly kind: 'minus' | 'plus'; readonly rest: string }> = [];
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    if (/^GIT binary patch\b/.test(line) || /^Binary files[ \t]/.test(line)) {
-      return { ok: false, reason: 'unverifiable binary patch payload under writeScope' };
-    }
-    if (/^\*\*\* (?:Begin Patch|End Patch|End of File)\s*$/.test(line)) {
-      inApplyPatchHunk = false;
-      continue;
-    }
-    const applyMatch = /^\*\*\* (?:Update File|Add File|Delete File|Move to):(.*)$/.exec(line);
-    if (applyMatch) {
-      sawApplyPatchHeader = true;
-      inApplyPatchHunk = false;
-      const err = addPath(applyMatch[1] ?? '', false);
-      if (err) return { ok: false, reason: err };
-      continue;
-    }
-    if (sawApplyPatchHeader && line.startsWith('@@')) {
-      inApplyPatchHunk = true;
-      continue;
-    }
-    if (/^\*\*\* \d+(?:,\d+)? \*{4}\s*$/.test(line)) {
-      continue;
-    }
-    if (isTripleStarHeader(line)) {
-      const oldTargets = parseDiffTargets(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
-      if (oldTargets && 'err' in oldTargets) return { ok: false, reason: oldTargets.err };
-      const errOld = addDiffTargets(oldTargets);
-      if (errOld) return { ok: false, reason: errOld };
-      const nextLine = lines[i + 1];
-      if (nextLine !== undefined && isTripleMinusHeader(nextLine)) {
-        const newTargets = parseDiffTargets(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
-        if (newTargets && 'err' in newTargets) return { ok: false, reason: newTargets.err };
-        if (oldTargets === null && newTargets === null) {
-          return { ok: false, reason: 'unverifiable context diff targeting only /dev/null' };
-        }
-        const errNew = addDiffTargets(newTargets);
-        if (errNew) return { ok: false, reason: errNew };
-        i += 1;
-      }
-      continue;
-    }
-    const indexMatch = /^Index:(.*)$/i.exec(line);
-    if (indexMatch) {
-      const idxTargets = parseDiffTargets(indexMatch[1] ?? '', { allowDiffMeta: false, allowDevNull: false });
-      if (idxTargets && 'err' in idxTargets) return { ok: false, reason: idxTargets.err };
-      if (idxTargets === null) {
-        return { ok: false, reason: 'unverifiable Index: /dev/null patch header' };
-      }
-      const err = addDiffTargets(idxTargets);
-      if (err) return { ok: false, reason: err };
-      continue;
-    }
-    if (/^diff --git[ \t]/.test(line)) {
-      const rest = line.slice('diff --git '.length);
-      const gitMatch = /^a\/(\S+)[ \t]+b\/(\S+)$/.exec(rest);
-      if (!gitMatch) {
-        return { ok: false, reason: `unverifiable "diff --git" header "${line.slice(0, 80)}"` };
-      }
-      const errA = addPath(gitMatch[1]!, false);
-      if (errA) return { ok: false, reason: errA };
-      const errB = addPath(gitMatch[2]!, false);
-      if (errB) return { ok: false, reason: errB };
-      continue;
-    }
-    const renameMatch = /^(?:rename|copy)[ \t]+(?:from|to)[ \t]+(.+)$/.exec(line);
-    if (renameMatch) {
-      const err = addPath(renameMatch[1]!, false);
-      if (err) return { ok: false, reason: err };
-      continue;
-    }
-    if (isTripleMinusHeader(line)) {
-      const nextLine = lines[i + 1];
-      if (nextLine !== undefined && isTriplePlusHeader(nextLine)) {
-        const oldTargets = parseDiffTargets(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
-        if (oldTargets && 'err' in oldTargets) return { ok: false, reason: oldTargets.err };
-        const newTargets = parseDiffTargets(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
-        if (newTargets && 'err' in newTargets) return { ok: false, reason: newTargets.err };
-        if (oldTargets === null && newTargets === null) {
-          return { ok: false, reason: 'unverifiable unified diff targeting only /dev/null' };
-        }
-        const errOld = addDiffTargets(oldTargets);
-        if (errOld) return { ok: false, reason: errOld };
-        const errNew = addDiffTargets(newTargets);
-        if (errNew) return { ok: false, reason: errNew };
-        i += 1;
-        continue;
-      }
-      if (nextLine !== undefined && /^\*{15}\s*$/.test(nextLine)) {
-        const ctxTargets = parseDiffTargets(line.slice(4), { stripPrefix: 'ab/', allowDiffMeta: true, allowDevNull: true });
-        if (ctxTargets && 'err' in ctxTargets) return { ok: false, reason: ctxTargets.err };
-        const err = addDiffTargets(ctxTargets);
-        if (err) return { ok: false, reason: err };
-        continue;
-      }
-      if (!sawApplyPatchHeader || !inApplyPatchHunk) {
-        standalonePlusMinusLines.push({ kind: 'minus', rest: line.slice(4) });
-      }
-      continue;
-    }
-    if (isTriplePlusHeader(line) && (!sawApplyPatchHeader || !inApplyPatchHunk)) {
-      standalonePlusMinusLines.push({ kind: 'plus', rest: line.slice(4) });
-    }
+  const parsed = parsePatchTargetPaths(patchText);
+  if (parsed.unverifiableReason) {
+    return { ok: false, reason: parsed.unverifiableReason };
   }
-
-  for (const entry of standalonePlusMinusLines) {
-    const stripPrefix = entry.kind === 'minus' ? 'a/' : 'b/';
-    const targets = parseDiffTargets(entry.rest, { stripPrefix, allowDiffMeta: true, allowDevNull: true });
-    if (targets && 'err' in targets) return { ok: false, reason: targets.err };
-    const err = addDiffTargets(targets);
-    if (err) return { ok: false, reason: err };
-  }
-
-  if (paths.length === 0) {
+  if (parsed.paths.length === 0) {
     return { ok: false, reason: 'unverifiable patch payload lacking recognizable target file headers' };
   }
-  return { ok: true, paths };
+  return { ok: true, paths: parsed.paths };
 }
 
 /**
@@ -386,6 +175,12 @@ export function hasRawInputWritePayload(rawInput: unknown): boolean {
       if (Object.hasOwn(node, wk) && node[wk] !== undefined && node[wk] !== null) {
         const v = node[wk];
         if (!Array.isArray(v) || v.length > 0) return true;
+      }
+    }
+    for (const gk of ACP_GRANT_ROOT_KEYS) {
+      if (Object.hasOwn(node, gk) && node[gk] !== undefined && node[gk] !== null) {
+        const v = node[gk];
+        if (typeof v !== 'string' || v.trim().length > 0) return true;
       }
     }
     for (const pk of ACP_PATCH_PAYLOAD_KEYS) {
@@ -775,16 +570,23 @@ export function runnerCeilingRefusal(
               if (!objBaseRes.ok) return { err: objBaseRes.err, count: 0 };
               for (const textKey of NESTED_PATCH_TEXT_KEYS) {
                 if (ACP_PATCH_PAYLOAD_KEY_SET.has(textKey)) continue;
+                if (!Object.hasOwn(pObj, textKey) || pObj[textKey] === undefined || pObj[textKey] === null) continue;
                 const tv = pObj[textKey];
-                if (typeof tv === 'string' && tv.trim().length > 0) {
-                  const parsedPatch = extractPatchTargetPaths(tv);
-                  if (!parsedPatch.ok) {
-                    return { err: `ACP runner ceiling failed closed: ${parsedPatch.reason} in "${key}.${textKey}"`, count: 0 };
+                if (typeof tv === 'string') {
+                  if (tv.trim().length > 0) {
+                    const parsedPatch = extractPatchTargetPaths(tv);
+                    if (!parsedPatch.ok) {
+                      return { err: `ACP runner ceiling failed closed: ${parsedPatch.reason} in "${key}.${textKey}"`, count: 0 };
+                    }
+                    for (const rawPath of parsedPatch.paths) {
+                      for (const b of objBaseRes.bases) extractedPaths.push({ raw: rawPath, baseDir: b });
+                      total += 1;
+                    }
                   }
-                  for (const rawPath of parsedPatch.paths) {
-                    for (const b of objBaseRes.bases) extractedPaths.push({ raw: rawPath, baseDir: b });
-                    total += 1;
-                  }
+                } else {
+                  const nested = inspectPatchValue(tv, pDepth + 1);
+                  if (nested.err) return nested;
+                  total += nested.count;
                 }
               }
               if (total === 0) {

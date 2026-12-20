@@ -18,6 +18,8 @@ export interface WalkedProgram {
   readonly rawProgram: string;
   /** True when the program word itself contains `$VAR` / `$(...)` / backticks. */
   readonly programBuilt: boolean;
+  /** True when the program word originated from an unquoted shell brace expansion (e.g. `/{bin,usr/bin}/echo`). */
+  readonly programBraceExpanded?: boolean | undefined;
   /** Unquoted arguments following the program. */
   readonly args: readonly string[];
   /** Raw `ShellWord` entries (including `built` flags) for the program + args. */
@@ -122,6 +124,8 @@ export interface WalkState {
   /** Monotonic per-function mutation counter (defeats net-zero create+unset on arbitrary functions `f`). */
   fnMutationSeq: Map<string, number>;
   functions: Map<string, StoredFunction>;
+  /** Alternative function definitions merged from conditional branches so conditional bodies are inspected on call. */
+  functionAlternatives: Map<string, StoredFunction[]>;
   /** Functions defined/modified inside conditional branches; calling any marks `cwd` & `cwdBuiltins` opaque. */
   opaqueFunctions: Set<string>;
   /** Functions mutated on the RHS of `&&` (possibly nested inside `{ ... }` / `g()` / `eval` / `source`); flushed into `opaqueFunctions` at `;`/`\n`/`||`. */
@@ -139,6 +143,10 @@ export interface WalkState {
   pathMutated: boolean;
   /** Startup script paths set via `BASH_ENV` or `ENV` (append-only so `ENV=` never clobbers `BASH_ENV`). */
   bashEnvWords: ShellWord[];
+  /** Startup directories set via `ZDOTDIR` for non-interactive `zsh` `.zshenv` inspection. */
+  zdotdirWords: ShellWord[];
+  /** True while `set -x` / `set -o xtrace` / `bash -x` is active so `PS4` expansions are evaluated. */
+  xtraceEnabled: boolean;
   /** Variables declared with the integer attribute (`declare -i` / `typeset -i` / `local -i`) whose assignment RHS is arithmetic-evaluated. */
   integers: Set<string>;
   /** Variables declared as namerefs (`declare -n` / `typeset -n` / `local -n`). */
@@ -224,13 +232,20 @@ export interface WalkContext {
     forcedLanguage?: string,
   ): void;
   inspectWordsForSubstitutions(words: readonly ShellWord[], state: WalkState, depth: number): void;
-  applyEnvAssignments(assignments: readonly ShellWord[], state: WalkState, depth?: number, exportAssigned?: boolean): void;
+  applyEnvAssignments(
+    assignments: readonly ShellWord[],
+    state: WalkState,
+    depth?: number,
+    exportAssigned?: boolean,
+    isNamerefDeclaration?: boolean,
+  ): void;
   applyDirectoryChange(state: WalkState, target: ShellWord, isInlineFlagValue?: boolean, honorCdpath?: boolean, physical?: boolean): void;
   recordWriteWord(word: ShellWord | undefined, state: WalkState): void;
   recordWriteRedirects(redirects: readonly ShellRedirect[], state: WalkState): void;
   recordFileWritingProgram(prog: string, rest: readonly ShellWord[], state: WalkState): void;
   recordArithmeticAssignments(expr: string, state: WalkState): void;
   inspectArithmeticExpr(expr: string, state: WalkState, depth: number, visitedVars?: Set<string>): void;
+  inspectPs4IfXtrace(state: WalkState, depth: number): void;
   scanArraySubscripts(lhs: string, rawLhs: string, state: WalkState, depth?: number): void;
   inspectSystemdProperty(propWord: ShellWord, targetState: WalkState): void;
   recordWrapperEnvWord(envWord: ShellWord, targetState: WalkState): void;
@@ -256,6 +271,7 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   cwdFnMutations: state.cwdFnMutations,
   fnMutationSeq: new Map(state.fnMutationSeq),
   functions: new Map(state.functions),
+  functionAlternatives: new Map(Array.from(state.functionAlternatives.entries(), ([k, v]) => [k, [...v]])),
   opaqueFunctions: new Set(state.opaqueFunctions),
   pendingConditionalFns: new Set(state.pendingConditionalFns),
   aliases: new Map(state.aliases),
@@ -265,6 +281,8 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   lastpipeEnabled: state.lastpipeEnabled,
   pathMutated: state.pathMutated,
   bashEnvWords: [...state.bashEnvWords],
+  zdotdirWords: [...state.zdotdirWords],
+  xtraceEnabled: state.xtraceEnabled,
   integers: new Set(state.integers),
   namerefs: new Set(state.namerefs),
   varValues: new Map(state.varValues),
@@ -306,6 +324,7 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     cwdFnMutations: state.cwdFnMutations,
     fnMutationSeq: new Map(),
     functions: new Map(),
+    functionAlternatives: new Map(),
     opaqueFunctions: new Set(),
     pendingConditionalFns: new Set(),
     aliases: new Map(),
@@ -315,6 +334,8 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     lastpipeEnabled: false,
     pathMutated: state.pathMutated,
     bashEnvWords: [...state.bashEnvWords],
+    zdotdirWords: [...state.zdotdirWords],
+    xtraceEnabled: false,
     integers: new Set(),
     namerefs: new Set(),
     varValues: inheritedVars,
@@ -417,9 +438,35 @@ export const mergeConservativeBranchFlags = (parent: WalkState, branch: WalkStat
       parent.bashEnvWords.push(bw);
     }
   }
+  for (const zw of branch.zdotdirWords) {
+    if (!parent.zdotdirWords.some((e) => e.raw === zw.raw && e.value === zw.value)) {
+      parent.zdotdirWords.push(zw);
+    }
+  }
+  if (branch.xtraceEnabled) parent.xtraceEnabled = true;
   for (const f of branch.opaqueFunctions) parent.opaqueFunctions.add(f);
   for (const f of branch.pendingConditionalFns) parent.pendingConditionalFns.add(f);
   taintChangedFunctions(parent, branch, parent);
+  const addFnAlt = (fnName: string, fnDef: StoredFunction): void => {
+    let alts = parent.functionAlternatives.get(fnName);
+    if (!alts) {
+      alts = [];
+      parent.functionAlternatives.set(fnName, alts);
+    }
+    if (alts.length < 8 && !alts.includes(fnDef)) {
+      alts.push(fnDef);
+    }
+  };
+  for (const [fnName, fnDef] of branch.functions) {
+    if (parent.functions.get(fnName) !== fnDef) {
+      addFnAlt(fnName, fnDef);
+    }
+  }
+  for (const [fnName, branchAlts] of branch.functionAlternatives) {
+    for (const fnDef of branchAlts) {
+      addFnAlt(fnName, fnDef);
+    }
+  }
   for (const [fnName, seq] of branch.fnMutationSeq) {
     const cur = parent.fnMutationSeq.get(fnName) ?? 0;
     if (seq > cur) parent.fnMutationSeq.set(fnName, seq);
@@ -431,10 +478,18 @@ export const mergeConservativeBranchFlags = (parent: WalkState, branch: WalkStat
   for (const ov of branch.opaqueVars) parent.opaqueVars.add(ov);
   if (branch.varTrackingOverflowed) parent.varTrackingOverflowed = true;
   for (const [k, v] of branch.varValues) {
-    if (parent.varValues.size < MAX_TRACKED_VARS && (v.includes('[') || v.includes('$') || v.includes('`') || !parent.varValues.has(k))) {
-      parent.varValues.set(k, v);
-    } else if (!parent.varValues.has(k)) {
-      parent.varTrackingOverflowed = true;
+    const existing = parent.varValues.get(k);
+    if (existing === undefined) {
+      parent.opaqueVars.add(k);
+      if (parent.varValues.size < MAX_TRACKED_VARS) {
+        parent.varValues.set(k, v);
+      } else {
+        parent.varTrackingOverflowed = true;
+      }
+    } else if (existing !== v) {
+      parent.opaqueVars.add(k);
+      const combined = existing.includes(v) ? existing : `${existing}\n${v}`;
+      parent.varValues.set(k, combined.slice(0, MAX_TRACKED_VAR_VALUE_CHARS));
     }
   }
   for (const [aliasName, aliasBody] of branch.aliases) {
@@ -535,6 +590,12 @@ export const SAFE_SHELL_BUILTINS_FOR_PATH = new Set([
   'echo', 'printf', 'test', '[', '[[', 'true', 'false',
 ]);
 
+/** POSIX special builtins whose prefix assignments persist in the current shell under POSIX mode (`set -o posix` / `/bin/sh`). */
+export const POSIX_SPECIAL_BUILTINS = new Set([
+  ':', '.', 'break', 'continue', 'eval', 'exec', 'exit', 'export',
+  'readonly', 'return', 'set', 'shift', 'times', 'trap', 'unset',
+]);
+
 /** POSIX/GNU `find` predicates & options that consume 1 following argument token. */
 export const FIND_ONE_ARG_PREDICATES: ReadonlySet<string> = new Set([
   '-name', '-iname', '-lname', '-ilname', '-path', '-ipath', '-wholename', '-iwholename',
@@ -586,6 +647,83 @@ export const splitSocatAddressParamAndOptions = (rawParam: string): { readonly p
     }
   }
   return { param: rawParam, options: '' };
+};
+
+/**
+ * Parse `socat` CLI arguments into address operands and file-writing CLI options (`-r`, `-R`, `-lf`, `-L`, `-W`),
+ * never mistaking `-`, `-!!...` dual addresses, or quoted/colon addresses for CLI options.
+ */
+export const parseSocatCliArgs = <T extends { readonly value: string }>(
+  args: readonly T[],
+): {
+  readonly addresses: readonly T[];
+  readonly writeFiles: readonly { readonly path: string; readonly source: T }[];
+} => {
+  const writeFiles: Array<{ readonly path: string; readonly source: T }> = [];
+  const SOCAT_NON_WRITE_VALUE_FLAGS = new Set(['-b', '-S', '-t', '-T', '-lp']);
+  const SOCAT_WRITE_VALUE_FLAGS = new Set(['-r', '-R', '-L', '-W', '-lf']);
+  let idx = 0;
+  while (idx < args.length) {
+    const a = args[idx]!;
+    const v = a.value;
+    if (v === '--') {
+      return { addresses: args.slice(idx + 1), writeFiles };
+    }
+    if (!v.startsWith('-') || v === '-' || v.includes('!!') || v.includes(':')) {
+      return { addresses: args.slice(idx), writeFiles };
+    }
+    if (SOCAT_WRITE_VALUE_FLAGS.has(v)) {
+      const next = args[idx + 1];
+      if (next) {
+        writeFiles.push({ path: next.value, source: next });
+        idx += 2;
+      } else {
+        idx += 1;
+      }
+      continue;
+    }
+    if (v.startsWith('-lf') && v.length > 3) {
+      writeFiles.push({ path: v.slice(3), source: a });
+      idx += 1;
+      continue;
+    }
+    if ((v.startsWith('-r') || v.startsWith('-R') || v.startsWith('-L') || v.startsWith('-W')) && v.length > 2) {
+      writeFiles.push({ path: v.slice(2), source: a });
+      idx += 1;
+      continue;
+    }
+    if (SOCAT_NON_WRITE_VALUE_FLAGS.has(v)) {
+      idx += idx + 1 < args.length ? 2 : 1;
+      continue;
+    }
+    idx += 1;
+  }
+  return { addresses: [], writeFiles };
+};
+
+/**
+ * Split a single `socat` address segment into its `nestlex()`-unquoted uppercase keyword
+ * and the remainder after the first unquoted `:`.
+ */
+export const splitSocatAddressKeywordAndRest = (
+  segment: string,
+): { readonly keyword: string; readonly rest: string } | null => {
+  const trimmed = segment.trim();
+  let inSingle = false;
+  let inDouble = false;
+  for (let ci = 0; ci < trimmed.length; ci += 1) {
+    const ch = trimmed[ci]!;
+    if (ch === '\\' && ci + 1 < trimmed.length) { ci += 1; continue; }
+    if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
+    if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (ch === ':' && !inSingle && !inDouble) {
+      const rawKeyword = trimmed.slice(0, ci);
+      const keyword = unquoteSocatArg(rawKeyword).trim().toUpperCase();
+      if (!keyword) return null;
+      return { keyword, rest: trimmed.slice(ci + 1) };
+    }
+  }
+  return null;
 };
 
 /**

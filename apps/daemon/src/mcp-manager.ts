@@ -89,7 +89,26 @@ function recordContainsSecretRef(
   return false;
 }
 
-function normalizeMcpUrlForComparison(rawUrl: string | undefined): string {
+function sameStringRecord(
+  a: Readonly<Record<string, string | undefined>> | undefined,
+  b: Readonly<Record<string, string | undefined>> | undefined,
+): boolean {
+  const entriesA = Object.entries(a ?? {}).filter(([, v]) => typeof v === 'string');
+  const entriesB = Object.entries(b ?? {}).filter(([, v]) => typeof v === 'string');
+  if (entriesA.length !== entriesB.length) return false;
+  const mapB = new Map<string, string>(entriesB as Array<[string, string]>);
+  for (const [k, v] of entriesA) {
+    if (!mapB.has(k) || mapB.get(k) !== v) return false;
+  }
+  return true;
+}
+
+const clientCredentialOrigin = new WeakMap<
+  McpHttpClient | McpStdioPluginClient,
+  { readonly headersHadSecretRef: boolean; readonly envHadSecretRef: boolean }
+>();
+
+export function normalizeMcpUrlForComparison(rawUrl: string | undefined): string {
   const trimmed = rawUrl?.trim() ?? '';
   if (!trimmed) return '';
   try {
@@ -376,9 +395,36 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       }
       const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, cfg.id, effectiveHeaders, 'header');
       const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, cfg.id, effectiveEnv, 'env');
-      const hasSecretRefCredentials =
+      const prevOrigin = prevEntry ? clientCredentialOrigin.get(prevEntry.client) : undefined;
+      const headersInheritedFromPrev = Boolean(
+        canInheritCredentials
+        && prevEntry
+        && (cfg.headers === undefined || sameStringRecord(cfg.headers, prevEntry.client.config.headers)),
+      );
+      const envInheritedFromPrev = Boolean(
+        canInheritCredentials
+        && prevEntry
+        && (cfg.env === undefined || sameStringRecord(cfg.env, prevEntry.client.config.env)),
+      );
+      const headersHadSecretRef =
         recordContainsSecretRef(effectiveHeaders, resolvedHeaders)
-        || recordContainsSecretRef(effectiveEnv, resolvedEnv);
+        || Boolean(prevOrigin?.headersHadSecretRef && headersInheritedFromPrev);
+      const envHadSecretRef =
+        recordContainsSecretRef(effectiveEnv, resolvedEnv)
+        || Boolean(prevOrigin?.envHadSecretRef && envInheritedFromPrev);
+      const inheritedUnattributedSecretRef = Boolean(
+        !prevOrigin
+        && prevEntry?.hasSecretRefCredentials
+        && canInheritCredentials
+        && (
+          (headersInheritedFromPrev && prevEntry.client.config.headers !== undefined)
+          || (envInheritedFromPrev && prevEntry.client.config.env !== undefined)
+        ),
+      );
+      const hasSecretRefCredentials =
+        headersHadSecretRef
+        || envHadSecretRef
+        || inheritedUnattributedSecretRef;
       const allowOAuthTokenPersistence = cfg.persist !== false || cfg.isPersistedServer === true;
       const oauthKeySuffix = mcpOAuthSecretKey(cfg.id).slice('GOODVIBES_MCP_OAUTH_'.length);
       const savedOAuthRaw = targetChangedOnReplace ? undefined : secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
@@ -603,6 +649,15 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           };
           tools.register(wrappedTool);
           toolNames.push(tool.name);
+        }
+        clientCredentialOrigin.set(client, {
+          headersHadSecretRef: headersHadSecretRef || inheritedUnattributedSecretRef,
+          envHadSecretRef: envHadSecretRef || inheritedUnattributedSecretRef,
+        });
+        if (targetChangedOnReplace) {
+          for (const [st, flow] of [...daemon.pendingMcpOAuthFlows.entries()]) {
+            if (flow.serverId === cfg.id) daemon.pendingMcpOAuthFlows.delete(st);
+          }
         }
         mcpClients.set(cfg.id, {
           client,

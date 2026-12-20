@@ -416,9 +416,14 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
 
       const svc = new CiWatchService(new GitHubForgeService(), db);
 
-      // Adding continuation #501 must evict firstId (oldest) in BOTH in-memory Map AND SQLite DB
+      // Adding active 'running' continuation #501 must NOT evict active rows; completing it to
+      // terminal #501 must evict firstId (oldest) in BOTH in-memory Map AND SQLite DB!
       const added = svc.beginContinuation({ watchId: watch.id, failingChecks: ['ci/test'] });
       expect(added.allowed).toBe(true);
+      expect(
+        db.query<{ id: string }, []>('SELECT id FROM mod_ci_continuations').all().length,
+      ).toBe(501);
+      expect(svc.completeContinuation(added.continuation!.id, 'completed')?.status).toBe('completed');
 
       const memIds = new Set(svc.listContinuations(watch.id, 500).map((c) => c.id));
       const dbIds = new Set(
@@ -1059,20 +1064,24 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     ]);
     expect(tokenizeShellSegment('git push --title "unclosed')).toEqual([]);
 
-    // Quoted --head / -H inside --title / --body MUST NOT spoof or invalidate branch
+    // Quoted --head / -H inside --title / --body MUST NOT spoof or invalidate branch, while --repo parses remoteUrl
     expect(
       detectCiPushInCommand('gh pr create --title "Fix --head evil" --body "see -H bogus" --base main --repo acme/app --head feat/clean'),
     ).toEqual({
       kind: 'pr',
       branch: 'feat/clean',
+      remoteUrl: 'https://github.com/acme/app',
     });
 
-    // Bare option values that look like --head / -H after -t/-b/-B/-R are skipped as flag values
+    // Bare option values that look like --head / -H after -t/-b/-B are skipped as flag values,
+    // and invalid -R/--repo slugs fail closed to null
     expect(detectCiPushInCommand('gh pr create -t --head')).toEqual({ kind: 'pr' });
-    expect(detectCiPushInCommand('gh pr create -b -H -B --head -R --head=bad --head "feat/quoted"')).toEqual({
+    expect(detectCiPushInCommand('gh pr create -b -H -B --head -t --head=bad -R acme/app --head "feat/quoted"')).toEqual({
       kind: 'pr',
       branch: 'feat/quoted',
+      remoteUrl: 'https://github.com/acme/app',
     });
+    expect(detectCiPushInCommand('gh pr create -b -H -B --head -R --head=bad --head "feat/quoted"')).toBeNull();
 
     // Empty quoted title preserves token boundary so --title "" does not consume --head
     expect(detectCiPushInCommand('gh pr create --title "" --head feat/after-empty')).toEqual({
@@ -1195,8 +1204,9 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
       expect(hookFail.matched[0]!.id).toBe(ghTarget.id);
       expect(hookFail.newlyFailing).toHaveLength(1);
       expect(hookFail.newlyFailing[0]!.lastJobLogExcerpt).toContain('TS2322');
-      expect(notifiedFailures).toHaveLength(1);
-      expect(notifiedFailures[0]!.projectId).toBe('proj_github');
+      // Both svc.check(glTarget) and ingestWebhookCheckEvent(ghTarget) dispatch onFailure asynchronously via microtask
+      await Promise.resolve();
+      expect(notifiedFailures.map((f) => f.projectId)).toEqual(['proj_gitlab', 'proj_github']);
 
       // Re-opening from SQLite preserves forge, projectId, and lastJobLogExcerpt
       const reopened = new CiWatchService(new GitHubForgeService(), db);

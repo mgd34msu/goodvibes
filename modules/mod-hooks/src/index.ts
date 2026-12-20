@@ -35,6 +35,32 @@ export type HookStage =
 export type HookAction = 'allow' | 'deny' | 'warn' | 'ask';
 export type HookRunnerKind = 'pattern' | 'command' | 'http' | 'prompt';
 
+const DEFAULT_HTTP_HOOK_TIMEOUT_MS = 10_000;
+
+async function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    throw (signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'Aborted')));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      promise.catch(() => {});
+      reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'Aborted')));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 const HOOK_STAGE_SCHEMA = z.enum([
   'pre-tool',
   'post-tool',
@@ -824,6 +850,7 @@ export class HookChainEngine {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly commandRunner?: HookCommandRunnerFn | undefined;
       readonly signal?: AbortSignal | undefined;
+      readonly httpTimeoutMs?: number | undefined;
     },
   ): Promise<HookDispatchResult> {
     const warnings: string[] = [];
@@ -992,25 +1019,35 @@ export class HookChainEngine {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
+        const isBackgroundHttp = Boolean(rule.asyncBackground && !stage.startsWith('pre-'));
+        if (this.disposeController.signal.aborted || context?.signal?.aborted) {
+          if (isBackgroundHttp) {
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: 'HTTP hook skipped (cancelled/disposed)' });
+            continue;
+          }
+          const reason = this.disposeController.signal.aborted
+            ? 'HTTP hook cancelled: HookChainEngine disposed (fail-closed)'
+            : 'HTTP hook cancelled (fail-closed)';
+          this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
+          return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
+        }
         const fetchImpl = context?.fetchImpl ?? fetch;
+        const httpTimeoutMs = Math.max(
+          1,
+          Math.min(
+            DEFAULT_HTTP_HOOK_TIMEOUT_MS,
+            Math.floor(Number.isFinite(context?.httpTimeoutMs) ? context!.httpTimeoutMs! : DEFAULT_HTTP_HOOK_TIMEOUT_MS),
+          ),
+        );
         const t0 = Date.now();
-        let safeDest: ResolvedDestination;
+        let normalizedUrl: string;
         try {
-          // Always enforce synchronous URL/SSRF validation even when fetchImpl is injected
+          // Always enforce synchronous URL/SSRF validation before any DNS resolution or background dispatch
           if (rule.allowInternal === true) {
-            const normalized = assertSafeServiceBaseUrl(url, `Hook "${rule.name}" URL`, { allowQuery: true });
-            safeDest = fetchImpl === fetch || context?.dnsLookupFn
-              ? await resolveSafeServiceDestination(normalized, `Hook "${rule.name}" URL`, {
-                  allowQuery: true,
-                  ...(context?.dnsLookupFn ? { dnsLookupFn: context.dnsLookupFn } : {}),
-                })
-              : { url: new URL(normalized), addresses: [] };
+            normalizedUrl = assertSafeServiceBaseUrl(url, `Hook "${rule.name}" URL`, { allowQuery: true });
           } else {
             const parsed = assertSafePublicHttpUrl(url);
-            const normalized = `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}${parsed.search}`;
-            safeDest = fetchImpl === fetch || context?.dnsLookupFn
-              ? await resolveSafePublicDestination(normalized, context?.dnsLookupFn)
-              : { url: new URL(normalized), addresses: [] };
+            normalizedUrl = `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}${parsed.search}`;
           }
         } catch (err) {
           const dur = Date.now() - t0;
@@ -1018,6 +1055,21 @@ export class HookChainEngine {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook URL blocked (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
         }
+        const resolveDestination = async (signal: AbortSignal): Promise<ResolvedDestination> => {
+          if (signal.aborted) {
+            throw (signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'HTTP hook cancelled')));
+          }
+          if (fetchImpl !== fetch && !context?.dnsLookupFn) {
+            return { url: new URL(normalizedUrl), addresses: [] };
+          }
+          const dnsPromise = rule.allowInternal === true
+            ? resolveSafeServiceDestination(normalizedUrl, `Hook "${rule.name}" URL`, {
+                allowQuery: true,
+                ...(context?.dnsLookupFn ? { dnsLookupFn: context.dnsLookupFn } : {}),
+              })
+            : resolveSafePublicDestination(normalizedUrl, context?.dnsLookupFn);
+          return raceWithAbortSignal(dnsPromise, signal);
+        };
         const httpBody = JSON.stringify({
           stage,
           toolName,
@@ -1027,7 +1079,10 @@ export class HookChainEngine {
           eventPath: context?.eventPath,
           ...(redactedInput !== undefined ? { input: redactedInput } : {}),
         });
-        const invokeHttp = async (signal: AbortSignal): Promise<Response> => {
+        const invokeHttp = async (safeDest: ResolvedDestination, signal: AbortSignal): Promise<Response> => {
+          if (signal.aborted) {
+            throw (signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'HTTP hook cancelled')));
+          }
           const headers = { 'content-type': 'application/json' };
           if (fetchImpl === fetch && safeDest.addresses.length > 0) {
             const pinnedResp = await pinnedHttpRequestAnyAddress(safeDest.url, safeDest.addresses, {
@@ -1050,14 +1105,17 @@ export class HookChainEngine {
             body: httpBody,
           });
         };
-        if (rule.asyncBackground && !stage.startsWith('pre-')) {
+        if (isBackgroundHttp) {
           const { signal: bgSignal, cleanup: bgCleanup } = this.createLinkedSignal(
             context?.signal,
-            10_000,
+            httpTimeoutMs,
             'HTTP hook request timed out',
           );
-          void invokeHttp(bgSignal)
-            .then((r) => r.body?.cancel().catch(() => {}))
+          void (async () => {
+            const safeDest = await resolveDestination(bgSignal);
+            const r = await invokeHttp(safeDest, bgSignal);
+            await r.body?.cancel().catch(() => {});
+          })()
             .catch(() => {})
             .finally(() => bgCleanup());
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'background', durationMs: 0 });
@@ -1065,13 +1123,22 @@ export class HookChainEngine {
         }
         const { signal: httpSignal, cleanup: httpCleanup } = this.createLinkedSignal(
           context?.signal,
-          10_000,
+          httpTimeoutMs,
           'HTTP hook request timed out',
         );
         try {
+          let safeDest: ResolvedDestination;
+          try {
+            safeDest = await resolveDestination(httpSignal);
+          } catch (err) {
+            const dur = Date.now() - t0;
+            const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url, extra).slice(0, 300);
+            this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
+            return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook URL blocked (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
+          }
           let resp: Response;
           try {
-            resp = await invokeHttp(httpSignal);
+            resp = await invokeHttp(safeDest, httpSignal);
           } catch (err) {
             const dur = Date.now() - t0;
             const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'HTTP hook request failed', url, extra).slice(0, 300);

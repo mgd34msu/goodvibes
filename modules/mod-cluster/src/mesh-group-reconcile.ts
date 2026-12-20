@@ -594,6 +594,8 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     for (const peerId of revokedOrRotatedPeers) {
       this.pendingPeerChallenges.delete(peerId);
       this.pendingOutboundClientChallenges.delete(peerId);
+      this.pendingConfigSnapshotPeers.delete(peerId);
+      this.fencingSyncEligiblePeers.delete(peerId);
       this.transport?.revokePeerAuth?.(peerId);
     }
     if (this.material && this.keyring.revokeAllGenerations()) {
@@ -696,9 +698,11 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
           : undefined;
         const prevRev = prevEntry?.revision ?? 0;
         if (mergedEntry.revision > prevRev) {
+          const allowTerminalMaxRev =
+            mergedEntry.revoked !== undefined && mergedEntry.revision === Number.MAX_SAFE_INTEGER;
           if (
             mergedEntry.revision - prevRev > MAX_REVISION_JUMP ||
-            mergedEntry.revision >= Number.MAX_SAFE_INTEGER
+            (mergedEntry.revision >= Number.MAX_SAFE_INTEGER && !allowTerminalMaxRev)
           ) {
             this.rejectedFrames += 1;
             this.lastRejectionReason = `Authority entry "${entryKey}" revision jump exceeds safe bound (${prevRev} -> ${mergedEntry.revision})`;
@@ -1173,6 +1177,10 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         (installedNewHigherEpoch || replacedCurrentEpoch || addedMemberIds.length > 0)
       ) {
         const currentEpochEntry = this.authority.entries[authorityEntryKey('key-epoch', String(finalActiveKey.gen))];
+        const isCompactEpoch =
+          !Array.isArray(currentEpochEntry?.state.recipientNodeIds) &&
+          typeof currentEpochEntry?.state.recipientAudienceDigest === 'string' &&
+          currentEpochEntry.state.recipientAudienceDigest.length > 0;
         const recordedRecipients = new Set<string>(
           Array.isArray(currentEpochEntry?.state.recipientNodeIds)
             ? (currentEpochEntry.state.recipientNodeIds as unknown[]).filter(
@@ -1185,21 +1193,29 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
             ? delta.sealedKeyEpochs
             : undefined;
         const addedSet = new Set(addedMemberIds);
-        const omittedActiveMembers = this.listActiveAgreementMembersFrom(this.authority).filter((m) => {
-          if (m.nodeId === this.nodeId) return false;
-          if (recordedRecipients.has(m.nodeId)) return false;
-          if (
-            deltaSealedForCurrentGen &&
-            Object.prototype.hasOwnProperty.call(deltaSealedForCurrentGen, m.nodeId)
-          ) {
-            return false;
-          }
-          if (installedNewHigherEpoch || replacedCurrentEpoch) {
-            return m.nodeId !== delta.senderNodeId;
-          }
-          return addedSet.has(m.nodeId);
-        });
+        const omittedActiveMembers = isCompactEpoch
+          ? []
+          : this.listActiveAgreementMembersFrom(this.authority).filter((m) => {
+              if (m.nodeId === this.nodeId) return false;
+              if (recordedRecipients.has(m.nodeId)) return false;
+              if (
+                deltaSealedForCurrentGen &&
+                Object.prototype.hasOwnProperty.call(deltaSealedForCurrentGen, m.nodeId)
+              ) {
+                return false;
+              }
+              if (installedNewHigherEpoch || replacedCurrentEpoch) {
+                return m.nodeId !== delta.senderNodeId;
+              }
+              return addedSet.has(m.nodeId);
+            });
         if (omittedActiveMembers.length > 0) {
+          const senderMember =
+            (installedNewHigherEpoch || replacedCurrentEpoch) &&
+            delta.senderNodeId !== this.nodeId &&
+            !omittedActiveMembers.some((m) => m.nodeId === delta.senderNodeId)
+              ? this.listActiveAgreementMembersFrom(this.authority).find((m) => m.nodeId === delta.senderNodeId)
+              : undefined;
           const catchUpDelta = buildSignedAuthorityDelta({
             groupId: this.material.groupId,
             senderNodeId: this.nodeId,
@@ -1218,6 +1234,20 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
           });
           for (const omitted of omittedActiveMembers) {
             this.broadcastSignedAuthorityDelta(catchUpDelta, omitted.nodeId);
+          }
+          if (senderMember) {
+            const senderSyncDelta = buildSignedAuthorityDelta({
+              groupId: this.material.groupId,
+              senderNodeId: this.nodeId,
+              senderIdentityPrivatePem: this.material.nodeKeys.identityPrivatePem,
+              entries: Object.values(this.authority.entries),
+              activeMembers: [senderMember],
+              issuedAt: this.clock.now(),
+              ...(this.authorityCompactionHorizonMs > 0
+                ? { compactionHorizonMs: this.authorityCompactionHorizonMs }
+                : {}),
+            });
+            this.broadcastSignedAuthorityDelta(senderSyncDelta, senderMember.nodeId);
           }
         }
       }
@@ -1362,9 +1392,11 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         : undefined;
       const localRev = existing?.revision ?? 0;
       if (entry.revision > localRev) {
+        const allowTerminalMaxRev =
+          entry.deleted === true && entry.revision === Number.MAX_SAFE_INTEGER;
         if (
           entry.revision - localRev > MAX_REVISION_JUMP ||
-          entry.revision >= Number.MAX_SAFE_INTEGER
+          (entry.revision >= Number.MAX_SAFE_INTEGER && !allowTerminalMaxRev)
         ) {
           throw new Error(
             `Config replica revision jump exceeds safe bound for "${path}" (${localRev} -> ${entry.revision})`,
@@ -1994,6 +2026,15 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         break;
     }
 
+    for (const listener of [...this.envelopeListeners]) {
+      if (this.disposed || this.groupSessionEpoch !== entryEpoch) break;
+      try {
+        listener(env);
+      } catch {
+        // isolate individual listeners
+      }
+    }
+
     let applyFailed = false;
     const shouldApply =
       !this.disposed &&
@@ -2004,116 +2045,117 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       !this.isMemberRevoked(this.nodeId) &&
       Boolean(this.findActiveMemberEntry(env.senderId));
 
-    if (!shouldApply && validatedSnapshotResult?.status === 'complete') {
-      validatedSnapshotResult.abort?.();
+    if (!shouldApply) {
+      if (validatedSnapshotResult?.status === 'complete') {
+        validatedSnapshotResult.abort?.();
+      }
+      return;
     }
 
-    if (shouldApply) {
-      switch (env.kind) {
-        case 'election': {
-          try {
-            this.election?.handleMessage(env.payload as ElectionMessage);
-          } catch (err) {
-            applyFailed = true;
-            this.rejectedFrames += 1;
-            this.lastRejectionReason = err instanceof Error ? err.message : 'Election message dispatch failed';
-          }
-          break;
+    switch (env.kind) {
+      case 'election': {
+        try {
+          this.election?.handleMessage(env.payload as ElectionMessage);
+        } catch (err) {
+          applyFailed = true;
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = err instanceof Error ? err.message : 'Election message dispatch failed';
         }
-        case 'election.fencing.sync': {
-          if (validatedFencingSync && this.fencingSyncEligiblePeers.delete(env.senderId)) {
-            for (const [surfaceId, token] of Object.entries(validatedFencingSync)) {
-              this.election?.syncFencingToken(surfaceId, token, { onlyWhenNotHolding: true });
-            }
+        break;
+      }
+      case 'election.fencing.sync': {
+        if (validatedFencingSync && this.fencingSyncEligiblePeers.delete(env.senderId)) {
+          for (const [surfaceId, token] of Object.entries(validatedFencingSync)) {
+            this.election?.syncFencingToken(surfaceId, token, { onlyWhenNotHolding: true });
           }
-          break;
         }
-        case 'config.delta': {
+        break;
+      }
+      case 'config.delta': {
+        try {
+          const res = mergeConfigReplica(this.configState, env.payload as ConfigReplicaState);
+          if (res.changedPaths.length > 0) {
+            this.persistStagedState({ configState: res.state });
+            this.configState = res.state;
+          }
+        } catch (err) {
+          applyFailed = true;
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = err instanceof Error ? err.message : String(err);
+        }
+        break;
+      }
+      case 'config.snapshot.chunk': {
+        if (validatedSnapshotResult?.status === 'complete') {
+          let snapshotApplied = false;
           try {
-            const res = mergeConfigReplica(this.configState, env.payload as ConfigReplicaState);
-            if (res.changedPaths.length > 0) {
-              this.persistStagedState({ configState: res.state });
-              this.configState = res.state;
-            }
+            const res = mergeConfigReplica(this.configState, validatedSnapshotResult.snapshot);
+            this.persistStagedState({ configState: res.state, synced: true });
+            validatedSnapshotResult.commit?.();
+            this.configState = res.state;
+            this.synced = true;
+            snapshotApplied = true;
           } catch (err) {
             applyFailed = true;
             this.rejectedFrames += 1;
             this.lastRejectionReason = err instanceof Error ? err.message : String(err);
           }
-          break;
-        }
-        case 'config.snapshot.chunk': {
-          if (validatedSnapshotResult?.status === 'complete') {
-            let snapshotApplied = false;
+          if (snapshotApplied) {
             try {
-              const res = mergeConfigReplica(this.configState, validatedSnapshotResult.snapshot);
-              this.persistStagedState({ configState: res.state, synced: true });
-              validatedSnapshotResult.commit?.();
-              this.configState = res.state;
-              this.synced = true;
-              snapshotApplied = true;
-            } catch (err) {
-              applyFailed = true;
-              this.rejectedFrames += 1;
-              this.lastRejectionReason = err instanceof Error ? err.message : String(err);
-            }
-            if (snapshotApplied) {
-              try {
-                this.flushHeldEdits();
-              } catch {
-                // Isolate non-fatal held-edit flush errors after snapshot commit.
-              }
+              this.flushHeldEdits();
+            } catch {
+              // Isolate non-fatal held-edit flush errors after snapshot commit.
             }
           }
-          break;
         }
-        case 'config.secret': {
-          if (validatedSecret) {
-            try {
-              const lastVersion = this.secretRevisions.get(validatedSecret.secretKey);
-              const isNewerSecret =
-                lastVersion === undefined ||
-                validatedSecret.revision > lastVersion.revision ||
-                (validatedSecret.revision === lastVersion.revision &&
-                  lastVersion.origin.length > 0 &&
-                  validatedSecret.origin > lastVersion.origin);
-              if (!isNewerSecret && lastVersion !== undefined) {
-                applyFailed = true;
-                this.rejectedFrames += 1;
-                this.lastRejectionReason = `Config secret revision downgrade rejected for "${validatedSecret.secretKey}" (${validatedSecret.revision}@${validatedSecret.origin} <= ${lastVersion.revision}@${lastVersion.origin})`;
-                break;
-              }
-              const previousSecret = this.secretStore.get(validatedSecret.secretKey);
-              this.secretStore.set(validatedSecret.secretKey, validatedSecret.value, 'daemon-needed');
-              try {
-                this.persistSecretRevision(
-                  validatedSecret.secretKey,
-                  validatedSecret.revision,
-                  validatedSecret.origin,
-                );
-              } catch (err) {
-                try {
-                  if (previousSecret !== null) {
-                    this.secretStore.set(validatedSecret.secretKey, previousSecret, 'daemon-needed');
-                  } else {
-                    this.secretStore.delete(validatedSecret.secretKey);
-                  }
-                } catch {
-                  // Best-effort rollback of vault secret if SQLite revision persistence fails.
-                }
-                throw err;
-              }
-            } catch (err) {
-              applyFailed = true;
-              this.rejectedFrames += 1;
-              this.lastRejectionReason = err instanceof Error ? err.message : 'Tampered or unaddressed sealed config secret';
-            }
-          }
-          break;
-        }
-        default:
-          break;
+        break;
       }
+      case 'config.secret': {
+        if (validatedSecret) {
+          try {
+            const lastVersion = this.secretRevisions.get(validatedSecret.secretKey);
+            const isNewerSecret =
+              lastVersion === undefined ||
+              validatedSecret.revision > lastVersion.revision ||
+              (validatedSecret.revision === lastVersion.revision &&
+                lastVersion.origin.length > 0 &&
+                validatedSecret.origin > lastVersion.origin);
+            if (!isNewerSecret && lastVersion !== undefined) {
+              applyFailed = true;
+              this.rejectedFrames += 1;
+              this.lastRejectionReason = `Config secret revision downgrade rejected for "${validatedSecret.secretKey}" (${validatedSecret.revision}@${validatedSecret.origin} <= ${lastVersion.revision}@${lastVersion.origin})`;
+              break;
+            }
+            const previousSecret = this.secretStore.get(validatedSecret.secretKey);
+            this.secretStore.set(validatedSecret.secretKey, validatedSecret.value, 'daemon-needed');
+            try {
+              this.persistSecretRevision(
+                validatedSecret.secretKey,
+                validatedSecret.revision,
+                validatedSecret.origin,
+              );
+            } catch (err) {
+              try {
+                if (previousSecret !== null) {
+                  this.secretStore.set(validatedSecret.secretKey, previousSecret, 'daemon-needed');
+                } else {
+                  this.secretStore.delete(validatedSecret.secretKey);
+                }
+              } catch {
+                // Best-effort rollback of vault secret if SQLite revision persistence fails.
+              }
+              throw err;
+            }
+          } catch (err) {
+            applyFailed = true;
+            this.rejectedFrames += 1;
+            this.lastRejectionReason = err instanceof Error ? err.message : 'Tampered or unaddressed sealed config secret';
+          }
+        }
+        break;
+      }
+      default:
+        break;
     }
 
     if (applyFailed) {
@@ -2121,13 +2163,5 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     }
 
     this.acceptedFrames += 1;
-    for (const listener of [...this.envelopeListeners]) {
-      if (this.disposed || this.groupSessionEpoch !== entryEpoch) break;
-      try {
-        listener(env);
-      } catch {
-        // isolate individual listeners
-      }
-    }
   }
 }

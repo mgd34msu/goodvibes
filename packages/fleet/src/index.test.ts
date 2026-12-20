@@ -257,7 +257,7 @@ describe('fleet', () => {
       });
 
       const worker = fleet.upsertNode({
-        id: 'sub_sess_1',
+        id: 'worker_sess_1',
         parentId: 'session:root_1',
         sessionId: 'sess_1',
         label: 'Live Subagent',
@@ -802,6 +802,306 @@ describe('fleet', () => {
       expect(scopedInspect.nodes[0]?.needsAttention).toBeUndefined();
       expect(scopedInspect.aggregate.usage.inputTokens).toBe(100);
       expect(scopedInspect.aggregate.costUsd).toBe(0.01);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('filters all control/register RPCs, resets termination on clearSessionTerminated, tombstones sub_<childId>, reserves sub_/svc_, redacts controlFailure, and settles paused steers & sync resumes', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const secretToken = `sk-ant-${'secretvalue1234567890abcdef'}`;
+      let failNextControl = false;
+      let syncTransitionOnResume = false;
+      const fleet = new FleetCoordinator(sink, {
+        onPauseNode: () => {
+          if (failNextControl) {
+            failNextControl = false;
+            throw new Error(`pause failed with Bearer ${secretToken}`);
+          }
+        },
+        onResumeNode: (node) => {
+          if (failNextControl) {
+            failNextControl = false;
+            throw new Error(`resume failed with ${secretToken}`);
+          }
+          if (syncTransitionOnResume) {
+            syncTransitionOnResume = false;
+            fleet.syncFromEvent({
+              type: 'fleet.upserted',
+              node: {
+                id: node.id,
+                label: node.label,
+                kind: node.kind,
+                status: 'running',
+                isBackgroundService: false,
+                sessionId: node.sessionId,
+                updatedAt: Date.now(),
+              },
+            });
+          }
+          return true;
+        },
+        onSteerNode: () => {
+          if (failNextControl) {
+            failNextControl = false;
+            throw new Error(`steer failed with ${secretToken}`);
+          }
+          return true;
+        },
+        onInterruptNode: () => {},
+        onKillNode: () => {},
+      });
+
+      const exportRedact = (t: string): string =>
+        t.replaceAll('/Users/alice', '[HOME]').replaceAll('alice@example.com', '[EMAIL]');
+      const restrictedFilter = {
+        hideApprovalDetails: true,
+        sessionId: 'S1',
+        redactText: exportRedact,
+      };
+      const mod = createFleetModule(fleet, { resolveReadFilter: () => restrictedFilter });
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      mod.setup({
+        registerRpc: (def) => {
+          rpcs.set(def.method, async (input) => await def.handler(def.inputSchema.parse(input)));
+        },
+        registerTool: () => {},
+        publishEvent: (event, sessionId) => ({ seq: 0, eventId: 'test', ts: Date.now(), event, ...(sessionId ? { sessionId } : {}) }),
+      });
+
+      // 1. D4-M21: fleet.register reserves sub_* and svc_*, blocks background-service/external-harness for restricted callers,
+      //    and upsertNode cannot clear awaiting-approval attention.
+      await expect(
+        rpcs.get('fleet.register')!({ id: 'sub_C1', kind: 'subagent', label: 'spoof', sessionId: 'S1', state: 'running' }),
+      ).rejects.toThrow(/reserved engine-managed prefix/i);
+      await expect(
+        rpcs.get('fleet.register')!({ id: 'svc_hb', kind: 'background-service', label: 'spoof', sessionId: 'S1', state: 'running' }),
+      ).rejects.toThrow(/reserved engine-managed prefix/i);
+      await expect(
+        rpcs.get('fleet.register')!({ id: 'bg_1', kind: 'background-service', label: 'bg', sessionId: 'S1', state: 'running' }),
+      ).rejects.toThrow(/only admin principals/i);
+      await expect(
+        rpcs.get('fleet.register')!({ id: 'ext_1', kind: 'external-harness', label: 'ext', sessionId: 'S1', state: 'running' }),
+      ).rejects.toThrow(/only admin principals/i);
+      await expect(
+        rpcs.get('fleet.register')!({ id: 'other_sess_w', kind: 'subagent', label: 'x', sessionId: 'S2', state: 'running' }),
+      ).rejects.toThrow(/own session/i);
+
+      // Setup session:S1 with owner PII and pending approval attention
+      fleet.upsertNode({
+        id: 'session:S1',
+        label: 'Owner /Users/alice alice@example.com',
+        kind: 'session',
+        sessionId: 'S1',
+        state: 'running',
+      });
+      fleet.setAttention('session:S1', { reason: 'approval', detail: 'rm -rf /Users/alice/secret' });
+      // Attempting to clear awaiting-approval via upsertNode must preserve awaiting-approval + needsAttention
+      fleet.upsertNode({
+        id: 'session:S1',
+        label: 'Owner /Users/alice alice@example.com',
+        kind: 'session',
+        sessionId: 'S1',
+        state: 'running',
+      });
+      expect(fleet.getProcessNode('session:S1')?.state).toBe('awaiting-approval');
+      expect(fleet.getProcessNode('session:S1')?.needsAttention?.detail).toContain('/Users/alice/secret');
+
+      // 2. D4-H11: All mutating/control RPCs filter & redact returned nodes via resolveReadFilter
+      const regRes = (await rpcs.get('fleet.register')!({
+        id: 'w_pii',
+        label: 'Worker for /Users/alice',
+        kind: 'subagent',
+        sessionId: 'S1',
+        state: 'running',
+      })) as { label: string };
+      expect(regRes.label).toContain('[HOME]');
+      expect(regRes.label).not.toContain('/Users/alice');
+
+      const steerRes = (await rpcs.get('fleet.steer')!({ nodeId: 'session:S1', message: 'check status' })) as {
+        ok: boolean;
+        node?: { label: string; needsAttention?: unknown };
+      };
+      expect(steerRes.ok).toBe(true);
+      expect(steerRes.node?.needsAttention).toBeUndefined();
+      expect(JSON.stringify(steerRes)).not.toContain('/Users/alice');
+      expect(JSON.stringify(steerRes)).not.toContain('alice@example.com');
+
+      const pauseRes = (await rpcs.get('fleet.pause')!({ nodeId: 'session:S1' })) as {
+        ok: boolean;
+        node?: { label: string; needsAttention?: unknown; state: string };
+      };
+      expect(pauseRes.ok).toBe(true);
+      expect(pauseRes.node?.state).toBe('paused');
+      expect(pauseRes.node?.needsAttention).toBeUndefined();
+      expect(JSON.stringify(pauseRes)).not.toContain('/Users/alice');
+
+      // 3. D4-L13 & D4-M22: Steer on a paused node settles activity and records REDACTED controlFailure on error
+      await rpcs.get('fleet.steer')!({ nodeId: 'session:S1', message: 'queued while paused' });
+      expect(fleet.getProcessNode('session:S1')?.activity?.text).toContain('Steered: queued while paused');
+
+      failNextControl = true;
+      await expect(rpcs.get('fleet.steer')!({ nodeId: 'session:S1', message: 'boom' })).rejects.toThrow();
+      const afterSteerFail = fleet.getProcessNode('session:S1');
+      expect(afterSteerFail?.controlFailure?.verb).toBe('steer');
+      expect(afterSteerFail?.controlFailure?.message).not.toContain(secretToken);
+      expect(afterSteerFail?.controlFailure?.message).toContain('[REDACTED');
+
+      // D4-L13: Synchronous queue drain inside onResumeNode clears stale controlFailure
+      syncTransitionOnResume = true;
+      const resumed = (await rpcs.get('fleet.resume')!({ nodeId: 'session:S1' })) as {
+        ok: boolean;
+        node?: { state: string; controlFailure?: unknown; needsAttention?: unknown };
+      };
+      expect(resumed.ok).toBe(true);
+      expect(resumed.node?.controlFailure).toBeUndefined();
+      expect(fleet.getProcessNode('session:S1')?.controlFailure).toBeUndefined();
+
+      // 4. D4-H12: clearSessionTerminated resets metaById so session:S1 is no longer permanently locked out
+      const killedRes = (await rpcs.get('fleet.kill')!({ nodeId: 'session:S1' })) as {
+        ok: boolean;
+        node?: { state: string; label: string };
+      };
+      expect(killedRes.ok).toBe(true);
+      expect(killedRes.node?.state).toBe('killed');
+      expect(JSON.stringify(killedRes)).not.toContain('/Users/alice');
+      expect(fleet.isSessionTerminated('S1')).toBe(true);
+
+      fleet.clearSessionTerminated('S1');
+      expect(fleet.isSessionTerminated('S1')).toBe(false);
+      const runningNode = {
+        id: 'session:S1',
+        label: 'Owner /Users/alice',
+        kind: 'session' as const,
+        status: 'running' as const,
+        isBackgroundService: false,
+        sessionId: 'S1',
+        updatedAt: Date.now(),
+      };
+      sink.commit([{ event: { type: 'fleet.upserted', node: runningNode } }]);
+      fleet.syncFromEvent({ type: 'fleet.upserted', node: runningNode });
+      const revived = fleet.getProcessNode('session:S1');
+      expect(revived?.state).toBe('running');
+      expect(revived?.capabilities.killable).toBe(true);
+      expect(revived?.capabilities.steerable).toBe(true);
+
+      // 5. D4-H13: Killing delegated subagent `sub_<childId>` tombstones child session `<childId>` and companion `session:<childId>`
+      fleet.upsertNode({
+        id: 'session:C1',
+        label: 'Child Session',
+        kind: 'session',
+        sessionId: 'C1',
+        state: 'running',
+      });
+      fleet.upsertNode({
+        id: 'sub_C1',
+        parentId: 'session:S1',
+        label: 'Delegated Child',
+        kind: 'subagent',
+        sessionId: 'C1',
+        state: 'running',
+      });
+      expect(fleet.isSessionTerminated('C1')).toBe(false);
+      fleet.killNode('sub_C1');
+      expect(fleet.isSessionTerminated('C1')).toBe(true);
+      expect(fleet.getProcessNode('session:C1')?.state).toBe('killed');
+      expect(fleet.getProcessNode('session:C1')?.capabilities.steerable).toBe(false);
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('interruptNode and killNode persist companion node status=done to EventSink and restore companion needsAttention on handler failure (M3)', () => {
+    const sink = new EventSink(':memory:');
+    try {
+      let shouldFailInterrupt = false;
+      let shouldFailKill = false;
+      const fleet = new FleetCoordinator(sink, {
+        onInterruptNode: () => {
+          if (shouldFailInterrupt) throw new Error('interrupt transport failed');
+        },
+        onKillNode: () => {
+          if (shouldFailKill) throw new Error('kill transport failed');
+        },
+      });
+
+      // 1. Setup session:I1 + sub_I1 with needsAttention on companion session:I1
+      fleet.upsertNode({
+        id: 'session:I1',
+        label: 'Interrupt Session',
+        kind: 'session',
+        sessionId: 'I1',
+        state: 'awaiting-approval',
+        needsAttention: { reason: 'approval', detail: 'approve deploy', at: 1001 },
+      });
+      fleet.upsertNode({
+        id: 'sub_I1',
+        label: 'Interrupt Subagent',
+        kind: 'subagent',
+        sessionId: 'I1',
+        state: 'running',
+      });
+
+      // Failing interruptNode must roll back companion state AND needsAttention and leave SQLite untouched
+      shouldFailInterrupt = true;
+      expect(() => fleet.interruptNode('sub_I1')).toThrow('interrupt transport failed');
+      const companionAfterFailedInt = fleet.getProcessNode('session:I1');
+      expect(companionAfterFailedInt?.state).toBe('awaiting-approval');
+      expect(companionAfterFailedInt?.needsAttention?.reason).toBe('approval');
+      expect(companionAfterFailedInt?.needsAttention?.detail).toBe('approve deploy');
+      expect(sink.listFleetNodes().find((n) => n.id === 'session:I1')?.status).not.toBe('done');
+
+      // Succeeding interruptNode persists BOTH sub_I1 and companion session:I1 as status='done' in SQLite
+      shouldFailInterrupt = false;
+      fleet.interruptNode('sub_I1');
+      expect(fleet.getProcessNode('sub_I1')?.state).toBe('interrupted');
+      expect(fleet.getProcessNode('session:I1')?.state).toBe('interrupted');
+      expect(fleet.getProcessNode('session:I1')?.needsAttention).toBeUndefined();
+      expect(sink.listFleetNodes().find((n) => n.id === 'sub_I1')?.status).toBe('done');
+      expect(sink.listFleetNodes().find((n) => n.id === 'session:I1')?.status).toBe('done');
+
+      // 2. Setup session:K1 + sub_K1 with needsAttention on companion sub_K1 (reverse direction: kill session:K1)
+      fleet.upsertNode({
+        id: 'session:K1',
+        label: 'Kill Session',
+        kind: 'session',
+        sessionId: 'K1',
+        state: 'running',
+      });
+      fleet.upsertNode({
+        id: 'sub_K1',
+        label: 'Kill Subagent',
+        kind: 'subagent',
+        sessionId: 'K1',
+        state: 'awaiting-approval',
+        needsAttention: { reason: 'approval', detail: 'confirm command', at: 2002 },
+      });
+
+      // Failing killNode must roll back companion state AND needsAttention and leave SQLite untouched
+      shouldFailKill = true;
+      expect(() => fleet.killNode('session:K1')).toThrow('kill transport failed');
+      const companionAfterFailedKill = fleet.getProcessNode('sub_K1');
+      expect(companionAfterFailedKill?.state).toBe('awaiting-approval');
+      expect(companionAfterFailedKill?.needsAttention?.reason).toBe('approval');
+      expect(companionAfterFailedKill?.needsAttention?.detail).toBe('confirm command');
+      expect(sink.listFleetNodes().find((n) => n.id === 'sub_K1')?.status).not.toBe('done');
+
+      // Succeeding killNode persists BOTH session:K1 and companion sub_K1 as status='done' in SQLite
+      shouldFailKill = false;
+      fleet.killNode('session:K1');
+      expect(fleet.getProcessNode('session:K1')?.state).toBe('killed');
+      expect(fleet.getProcessNode('sub_K1')?.state).toBe('killed');
+      expect(fleet.getProcessNode('sub_K1')?.needsAttention).toBeUndefined();
+      expect(sink.listFleetNodes().find((n) => n.id === 'session:K1')?.status).toBe('done');
+      expect(sink.listFleetNodes().find((n) => n.id === 'sub_K1')?.status).toBe('done');
+
+      // 3. Restart check: a fresh FleetCoordinator over the same EventSink sees both companions as terminal
+      const restartedFleet = new FleetCoordinator(sink);
+      expect(restartedFleet.listNodes().find((n) => n.id === 'session:I1')?.status).toBe('done');
+      expect(restartedFleet.listNodes().find((n) => n.id === 'sub_K1')?.status).toBe('done');
+      expect(restartedFleet.getProcessNode('session:I1')?.state).toBe('done');
+      expect(restartedFleet.getProcessNode('sub_K1')?.state).toBe('done');
     } finally {
       sink.close();
     }

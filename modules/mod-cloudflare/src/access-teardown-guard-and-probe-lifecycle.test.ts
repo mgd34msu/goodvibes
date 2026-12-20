@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, unwatchFile, watch, watchFile, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -35,27 +35,34 @@ function waitForMarkerFile(dir: string, filename: string, timeoutMs = 5_000): Pr
   }
   return new Promise<string>((resolveWait, rejectWait) => {
     let settled = false;
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      watcher.close();
+      unwatchFile(fullPath, onStatPoll);
+    };
+    const tryResolve = (): void => {
+      if (settled || !existsSync(fullPath)) return;
+      settled = true;
+      cleanup();
+      resolveWait(readFileSync(fullPath, 'utf8'));
+    };
+    const onStatPoll = (): void => {
+      tryResolve();
+    };
     const watcher = watch(dir, (_event, changed) => {
       if (settled) return;
-      if ((changed === filename || existsSync(fullPath)) && existsSync(fullPath)) {
-        settled = true;
-        clearTimeout(timer);
-        watcher.close();
-        resolveWait(readFileSync(fullPath, 'utf8'));
+      if (changed === filename || existsSync(fullPath)) {
+        tryResolve();
       }
     });
+    watchFile(fullPath, { interval: 25 }, onStatPoll);
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      watcher.close();
+      cleanup();
       rejectWait(new Error(`Timed out waiting for marker file ${fullPath}`));
     }, timeoutMs);
-    if (existsSync(fullPath) && !settled) {
-      settled = true;
-      clearTimeout(timer);
-      watcher.close();
-      resolveWait(readFileSync(fullPath, 'utf8'));
-    }
+    tryResolve();
   });
 }
 
@@ -671,12 +678,13 @@ describe('mod-cloudflare Access teardown order, fail-closed Access guard, probe 
           stopGraceMs: 500,
         });
 
+        const readyPromise = waitForMarkerFile(markerDir, 'probe.ready');
         const startPromise = connector.start({
           tunnelId: 'tun-f16-a',
           token: ['cf', 'f16a', 'tok', '1111'].join('_'),
         });
 
-        const readyRaw = await waitForMarkerFile(markerDir, 'probe.ready');
+        const readyRaw = await readyPromise;
         const [pidStr, probeCwd] = readyRaw.trim().split('\n');
         const probePid = Number(pidStr);
         expect(Number.isInteger(probePid) && probePid > 0).toBe(true);
@@ -709,12 +717,13 @@ describe('mod-cloudflare Access teardown order, fail-closed Access guard, probe 
           },
         });
 
+        const readyPromise = waitForMarkerFile(markerDir, 'probe.ready');
         const startPromise = mgr.startConnector({
           tunnelId: 'tun-f16-b',
           token: ['cf', 'f16b', 'tok', '2222'].join('_'),
         });
 
-        const readyRaw = await waitForMarkerFile(markerDir, 'probe.ready');
+        const readyRaw = await readyPromise;
         const [pidStr, probeCwd] = readyRaw.trim().split('\n');
         const probePid = Number(pidStr);
         expect(isPidAlive(probePid)).toBe(true);

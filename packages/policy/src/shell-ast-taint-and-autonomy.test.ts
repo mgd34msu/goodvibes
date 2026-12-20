@@ -790,7 +790,9 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
           model: string;
           messages: Array<{ role: string; content: string }>;
         };
+        const systemPrompt = body.messages.find((m) => m.role === 'system')?.content ?? '';
         const userPrompt = body.messages.find((m) => m.role === 'user')?.content ?? '';
+        const instructionPrompt = `${systemPrompt}\n${userPrompt}`;
         if (mode === 'no-logprobs') {
           return Response.json({
             model: body.model,
@@ -820,8 +822,9 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
           });
         }
 
-        // Valid real top_logprobs for noul, choice (A/B), and score (0..3)
-        if (userPrompt.includes('Respond with exactly one word: yes or no.')) {
+        // Valid real top_logprobs for noul, choice (A/B), and score (0..3).
+        // Trusted format instructions live in `role: 'system'` (strict instruction hierarchy).
+        if (instructionPrompt.includes('Respond with exactly one word: yes or no.')) {
           return Response.json({
             model: body.model,
             choices: [{
@@ -842,7 +845,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
             usage: { prompt_tokens: 20, completion_tokens: 1, total_tokens: 21 },
           });
         }
-        if (userPrompt.includes('Respond with exactly one option letter')) {
+        if (instructionPrompt.toLowerCase().includes('respond with exactly one option letter')) {
           return Response.json({
             model: body.model,
             choices: [{
@@ -2874,7 +2877,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
               type: 'choice',
               choice: 'proceed',
               confidence: 0.98,
-              probabilities: { proceed: 0.98, ask: 0.01, revise: 0.01 },
+              probabilities: { proceed: 0.98, ask_owner: 0.01, refuse: 0.01 },
             };
           } else if (q.type === 'choice') {
             const opts = Object.keys(q.criteria);
@@ -3973,6 +3976,8 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       for (const dynamicProgCmd of [
         `/{bin,usr/bin}/cat ${join(gvHome, 'next', 'state.sqlite')}`,
         '/{bin,usr/bin}/echo hi',
+        'env /{bin,usr/bin}/echo hi',
+        'sudo /{bin,usr/bin}/echo hi',
         '/bin/c?t /tmp/a',
         'c[a]t /tmp/a',
         '$CMD /tmp/a',
@@ -4867,6 +4872,8 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         'local -nx ref=LD_PRELOAD',
         'declare -n ref="$TARGET"',
         'declare -n ref; ref=LD_PRELOAD',
+        'declare -n ref=MY_LOCAL_VAR; ref=evil',
+        'declare -n ref=MY_LOCAL_VAR; declare ref=evil',
       ]) {
         expect(
           reachesProductPastGate({
@@ -5151,6 +5158,9 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
           '(( $V = 1 )) && /bin/true',
           '(( 0, $V = 1 )) && /bin/true',
           'let "$V=1" && /bin/true',
+          // Cycle 11 hardening: pre-expanded `$var` in arithmetic is a Bash RCE vector (`i='a[$(...)]'`) and must fail closed
+          'echo $(( $i + 1 ))',
+          'echo $(( $i == 1 ? 2 : 3 ))',
           // F5: `coproc NAME select` compound starter
           'coproc MYPROC select PATH in /tmp/evil; do echo hi; done',
           'coproc MYPROC select LD_PRELOAD in /tmp/pwn.so; do echo hi; done',
@@ -5188,8 +5198,8 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
           'printf -v a "%s" hello && echo "$a"',
           'printf "%s\n" "$greeting"',
           'printf -- "$fmt" "hello"',
-          'echo $(( $i + 1 ))',
-          'echo $(( $i == 1 ? 2 : 3 ))',
+          'echo $(( i + 1 ))',
+          'echo $(( i == 1 ? 2 : 3 ))',
           'for (( i=0; i<3; i++ )); do echo "$i"; done',
           '(( i < 10 )) && echo ok',
           'let "count=1" && echo "$count"',

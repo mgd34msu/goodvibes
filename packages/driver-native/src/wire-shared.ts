@@ -18,6 +18,7 @@ import {
   BARE_MODEL_TAG_SUFFIX_RE,
   computeUsageCostUsd,
   KNOWN_COLON_PROVIDER_PREFIXES,
+  type ResolvePricingOptions,
 } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
 import type { ContextEditEntry, ContextEditInput } from './compaction.ts';
@@ -70,6 +71,7 @@ export interface NativeProviderEndpoint {
   readonly vertexQuotaProjectId?: string | undefined;
   readonly vertexRegion?: string | undefined;
   readonly resolvedAddresses?: readonly string[] | undefined;
+  readonly localOnly?: boolean | undefined;
 }
 
 export interface ThinkingBlockRecord {
@@ -160,6 +162,10 @@ export function asRecord(v: unknown): Record<string, unknown> | null {
 
 export function finiteNumber(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+export function nonNegativeFiniteNumber(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
 }
 
 export function nonEmptyString(v: unknown): string | undefined {
@@ -799,6 +805,43 @@ export async function readSseLines(
       scanJsonLine(val, isContinuation);
     }
   };
+  const drainBufferLines = (isEof: boolean): void => {
+    let start = 0;
+    while (start < buf.length) {
+      let eolIdx = -1;
+      for (let i = start; i < buf.length; i += 1) {
+        const ch = buf.charCodeAt(i);
+        if (ch === 10 /* \n */ || ch === 13 /* \r */) {
+          eolIdx = i;
+          break;
+        }
+      }
+      if (eolIdx === -1) break;
+      // Hold a trailing CR at chunk boundary so `\r` + `\n` across chunks is parsed as a single CRLF.
+      if (!isEof && buf.charCodeAt(eolIdx) === 13 && eolIdx === buf.length - 1) {
+        break;
+      }
+      if (eolIdx - start > MAX_SSE_BUFFER_BYTES) {
+        throw new Error(`Provider SSE line exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
+      }
+      const line = buf.slice(start, eolIdx);
+      start = (buf.charCodeAt(eolIdx) === 13 && buf.charCodeAt(eolIdx + 1) === 10)
+        ? eolIdx + 2
+        : eolIdx + 1;
+      emitLine(line);
+    }
+    if (isEof) {
+      if (start < buf.length) {
+        if (buf.length - start > MAX_SSE_BUFFER_BYTES) {
+          throw new Error(`Provider SSE line exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
+        }
+        emitLine(buf.slice(start));
+      }
+      buf = '';
+    } else if (start > 0) {
+      buf = buf.slice(start);
+    }
+  };
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -806,12 +849,7 @@ export async function readSseLines(
         finished = true;
         buf += decoder.decode();
         if (buf.length > 0) {
-          for (const part of buf.split('\n')) {
-            if (part.length > MAX_SSE_BUFFER_BYTES) {
-              throw new Error(`Provider SSE line exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
-            }
-            emitLine(part);
-          }
+          drainBufferLines(true);
         }
         flushEvent();
         break;
@@ -822,16 +860,7 @@ export async function readSseLines(
         throw new Error(`Provider SSE stream exceeded ${maxTotalBytes} byte total cap`);
       }
       buf += decoder.decode(value, { stream: true });
-      while (true) {
-        const idx = buf.indexOf('\n');
-        if (idx === -1) break;
-        if (idx > MAX_SSE_BUFFER_BYTES) {
-          throw new Error(`Provider SSE line exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
-        }
-        const line = buf.slice(0, idx);
-        buf = buf.slice(idx + 1);
-        emitLine(line);
-      }
+      drainBufferLines(false);
       // Enforce buffer cap on the remaining incomplete line AFTER splitting completed lines
       if (buf.length > MAX_SSE_BUFFER_BYTES) {
         throw new Error(`Provider SSE stream exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
@@ -1168,8 +1197,9 @@ export async function fetchProviderOnce(
 export function providerCostOrFallback(
   model: string,
   usage: { readonly inputTokens: number; readonly outputTokens: number; readonly cacheReadTokens?: number | undefined; readonly cacheWriteTokens?: number | undefined; readonly cacheWriteLongTokens?: number | undefined },
+  options?: ResolvePricingOptions,
 ): number | undefined {
-  const resolved = computeUsageCostUsd(model, usage);
+  const resolved = computeUsageCostUsd(model, usage, options);
   if (resolved !== null) return resolved;
   return undefined;
 }

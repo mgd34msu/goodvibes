@@ -7676,7 +7676,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       return new Response(payload, { status: 200, headers: { 'content-type': 'text/event-stream' } });
     };
 
-    // Case 1: tool.describeActivity() throws on Turn 1 -> Turn 2 outbound messages have paired role:'tool' entries for call_1 and call_2
+    // Case 1: tool.describeActivity() throws on Turn 1 -> isolated into paired role:'tool' error entries for call_1 and call_2 without crashing or orphaning tool_calls
     {
       const tools = new ToolRegistry();
       tools.register({
@@ -7716,7 +7716,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
             ]);
           }
           return makeOpenAiSse([
-            { choices: [{ delta: { content: 'recovered-turn-2' } }] },
+            { choices: [{ delta: { content: reqCount === 2 ? 'recovered-round-2' : 'recovered-turn-2' } }] },
             { choices: [{ delta: {}, finish_reason: 'stop' }] },
           ]);
         },
@@ -7724,19 +7724,25 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
 
       const sess = await driver.startSession({ sessionId: 's-r17-desc-throw', cwd: '/tmp', model: 'openai/gpt-4.1' });
       const cb = { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true };
-      await expect(sess.sendTurn('turn 1', cb, new AbortController().signal)).rejects.toThrow('describeActivity boom');
+      const turn1 = await sess.sendTurn('turn 1', cb, new AbortController().signal);
+      expect(turn1.content).toBe('recovered-round-2');
+      expect(capturedBodies).toHaveLength(2);
+      const round2Messages = capturedBodies[1]!['messages'] as Array<Record<string, unknown>>;
+      const round2ToolResults = round2Messages.filter((m) => m['role'] === 'tool');
+      expect(round2ToolResults.map((m) => m['tool_call_id'])).toEqual(['call_1', 'call_2']);
+      expect(round2ToolResults.every((m) => String(m['content']).includes('describeActivity boom'))).toBe(true);
 
       const turn2 = await sess.sendTurn('turn 2', cb, new AbortController().signal);
       expect(turn2.content).toBe('recovered-turn-2');
-      expect(capturedBodies).toHaveLength(2);
-      const turn2Messages = capturedBodies[1]!['messages'] as Array<Record<string, unknown>>;
+      expect(capturedBodies).toHaveLength(3);
+      const turn2Messages = capturedBodies[2]!['messages'] as Array<Record<string, unknown>>;
       const toolResults = turn2Messages.filter((m) => m['role'] === 'tool');
       expect(toolResults.map((m) => m['tool_call_id'])).toEqual(['call_1', 'call_2']);
       await sess.stop();
       driver.dispose();
     }
 
-    // Case 2: callbacks.onToolCall() throws on the 2nd call -> both call_a and call_b receive paired role:'tool' results and call_a gets cancelled onToolResult
+    // Case 2: callbacks.onToolCall() throws on the 2nd call -> isolated by safeOnToolCall so both call_a and call_b complete with paired role:'tool' results and zero orphaned tool_calls
     {
       const tools = new ToolRegistry();
       tools.register({
@@ -7774,7 +7780,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
             ]);
           }
           return makeOpenAiSse([
-            { choices: [{ delta: { content: 'recovered-after-cb-throw' } }] },
+            { choices: [{ delta: { content: reqCount === 2 ? 'recovered-round-after-cb-throw' : 'recovered-after-cb-throw' } }] },
             { choices: [{ delta: {}, finish_reason: 'stop' }] },
           ]);
         },
@@ -7783,24 +7789,24 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       const sess = await driver.startSession({ sessionId: 's-r17-cb-throw', cwd: '/tmp', model: 'openai/gpt-4.1' });
       const toolResultStatuses: Array<{ callId: string; status: string }> = [];
       let onToolCallCount = 0;
-      await expect(
-        sess.sendTurn(
-          'turn 1',
-          {
-            onDelta: () => {},
-            onToolCall: () => {
-              onToolCallCount += 1;
-              if (onToolCallCount === 2) throw new Error('onToolCall ui crash');
-            },
-            onToolResult: (callId, status) => {
-              toolResultStatuses.push({ callId, status });
-            },
-            onApproval: async () => true,
+      const turn1 = await sess.sendTurn(
+        'turn 1',
+        {
+          onDelta: () => {},
+          onToolCall: () => {
+            onToolCallCount += 1;
+            if (onToolCallCount === 2) throw new Error('onToolCall ui crash');
           },
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow('onToolCall ui crash');
-      expect(toolResultStatuses).toEqual([{ callId: 'call_a', status: 'cancelled' }]);
+          onToolResult: (callId, status) => {
+            toolResultStatuses.push({ callId, status });
+          },
+          onApproval: async () => true,
+        },
+        new AbortController().signal,
+      );
+      expect(turn1.content).toBe('recovered-round-after-cb-throw');
+      expect(toolResultStatuses.map((s) => s.callId).sort()).toEqual(['call_a', 'call_b']);
+      expect(toolResultStatuses.every((s) => s.status === 'done')).toBe(true);
 
       const turn2 = await sess.sendTurn(
         'turn 2',
@@ -7808,7 +7814,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         new AbortController().signal,
       );
       expect(turn2.content).toBe('recovered-after-cb-throw');
-      const turn2Messages = capturedBodies[1]!['messages'] as Array<Record<string, unknown>>;
+      const turn2Messages = capturedBodies[2]!['messages'] as Array<Record<string, unknown>>;
       const toolResults = turn2Messages.filter((m) => m['role'] === 'tool');
       expect(toolResults.map((m) => m['tool_call_id'])).toEqual(['call_a', 'call_b']);
       await sess.stop();

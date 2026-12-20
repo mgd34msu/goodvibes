@@ -652,7 +652,12 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
       if (!binPath) return null;
 
       const mode: PowerInhibitMode = input.mode ?? 'block';
-      const children: Array<{ readonly cls: PowerInhibitClass; readonly child: PowerChildHandle; readonly untrack: () => void }> = [];
+      const children: Array<{
+        readonly cls: PowerInhibitClass;
+        readonly child: PowerChildHandle;
+        readonly untrack: () => void;
+        exited: boolean;
+      }> = [];
       const granted: PowerInhibitClass[] = [];
       const denied: PowerInhibitClass[] = [];
 
@@ -684,7 +689,7 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
           options.timers,
         );
         if (probed) {
-          children.push({ cls, child: probed.child, untrack: probed.untrack });
+          children.push({ cls, child: probed.child, untrack: probed.untrack, exited: false });
           granted.push(cls);
         } else {
           denied.push(cls);
@@ -700,7 +705,12 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
 
       const killAllSync = (): void => {
         for (const item of children) {
-          item.untrack();
+          if (item.exited) {
+            closePowerChildStdin(item.child);
+            untrackInhibitorChild(item.child);
+          } else {
+            item.untrack();
+          }
         }
       };
 
@@ -708,7 +718,9 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
         await Promise.all(
           children.map(async (item) => {
             try {
-              await stopPowerChildGracefully(item.child).catch(() => undefined);
+              if (!item.exited) {
+                await stopPowerChildGracefully(item.child).catch(() => undefined);
+              }
             } finally {
               closePowerChildStdin(item.child);
               untrackInhibitorChild(item.child);
@@ -727,7 +739,13 @@ export function createLinuxLogindSeam(options: LinuxLogindSeamOptions = {}): Pow
       };
 
       for (const item of children) {
-        void item.child.exited.then(markLost, markLost);
+        const onItemExited = (): void => {
+          item.exited = true;
+          closePowerChildStdin(item.child);
+          untrackInhibitorChild(item.child);
+          markLost();
+        };
+        void item.child.exited.then(onItemExited, onItemExited);
       }
 
       return {

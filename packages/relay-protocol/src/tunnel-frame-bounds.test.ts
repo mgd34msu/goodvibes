@@ -290,4 +290,124 @@ describe('RelayTunnelSession incoming frame, queue, and message bounds', () => {
     expect(DEFAULT_MAX_RELAY_MESSAGE_BYTES).toBeGreaterThan(0);
     responded.channel.close();
   });
+
+  test('cancelRequest settles pendingRequests even when sendTunnelMessage rejects without teardown, while preserving teardown error on sendBinary throw', async () => {
+    const setupConnectedSession = async (options?: { readonly failSendBinaryAfterFirst?: boolean }) => {
+      const daemonKeys = generateRawX25519KeyPair();
+      const rid = TEST_RID;
+      const sock = createFakeTunnelSocket();
+      let binaryCount = 0;
+      const wrappedPort: RelayTunnelSocketPort = {
+        ...sock.port,
+        sendBinary(data: Uint8Array): void {
+          binaryCount += 1;
+          if (options?.failSendBinaryAfterFirst && binaryCount >= 3) {
+            throw new Error('client-socket-write-boom');
+          }
+          sock.port.sendBinary(data);
+        },
+      };
+      const session = new RelayTunnelSession(wrappedPort, {
+        rendezvousId: rid,
+        daemonStaticPub: daemonKeys.rawPublicKey,
+        keyAgreement: 'x25519',
+        cipherSuite: 'chacha20-poly1305',
+      });
+      const connectP = session.connect();
+      sock.deliverText(JSON.stringify({
+        type: 'connected',
+        rid,
+        pipeId: 'aaaa1111bbbb2222cccc3333dddd4444',
+        keyAgreement: 'x25519',
+        cipherSuite: 'chacha20-poly1305',
+      }));
+      await Promise.resolve();
+      const responded = await respondRawX25519RelayHandshake(
+        {
+          rendezvousId: rid,
+          x25519RawPrivateKey: daemonKeys.rawPrivateKey,
+          x25519RawPublicKey: daemonKeys.rawPublicKey,
+        },
+        sock.sentBinaries[0]!,
+        'chacha20-poly1305',
+      );
+      sock.deliverBinary(responded.message2);
+      await connectP;
+      return { session, sock, responded };
+    };
+
+    // (a) Post-seal sendBinary throw triggers teardown(err), settling pending request with the transport error
+    {
+      const { session, responded } = await setupConnectedSession({ failSendBinaryAfterFirst: true });
+      try {
+        const reqP = session.request({ id: 'req-boom', method: 'GET', path: '/hang' });
+        const settledErr = reqP.then(
+          () => new Error('expected rejection'),
+          (err: unknown) => (err instanceof Error ? err : new Error(String(err))),
+        );
+        // Wait for the initial request frame (2nd binary: msg1 + request) to be sent
+        await Promise.resolve();
+        await Promise.resolve();
+
+        await expect(session.cancelRequest('req-boom')).rejects.toThrow('client-socket-write-boom');
+        expect((await settledErr).message).toContain('client-socket-write-boom');
+        expect(session.isConnected).toBe(false);
+      } finally {
+        session.close();
+        responded.channel.close();
+      }
+    }
+
+    // (b) sendTunnelMessage throwing WITHOUT teardown (e.g. seal() throws before sendBinary) still cleans up & rejects pending request and unblocks fetch() AbortSignal
+    {
+      const { session, responded } = await setupConnectedSession();
+      try {
+        const onCloseReasons: Array<string | undefined> = [];
+        const reqP = session.request({
+          id: 'req-seal-fail',
+          method: 'GET',
+          path: '/hang',
+          stream: {
+            onClose: (reason) => {
+              onCloseReasons.push(reason);
+            },
+          },
+        });
+        const settledErr = reqP.then(
+          () => new Error('expected rejection'),
+          (err: unknown) => (err instanceof Error ? err : new Error(String(err))),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const origSeal = session.secureChannel!.seal.bind(session.secureChannel!);
+        let failNextSeal = true;
+        session.secureChannel!.seal = async (pt: Uint8Array) => {
+          if (failNextSeal) {
+            failNextSeal = false;
+            throw new Error('seal-transient-failure');
+          }
+          return origSeal(pt);
+        };
+
+        await expect(session.cancelRequest('req-seal-fail')).rejects.toThrow('seal-transient-failure');
+        // Pending request MUST be settled & cleaned up rather than leaking or hanging!
+        expect((await settledErr).message).toContain('Tunnel request "req-seal-fail" cancelled');
+        expect(onCloseReasons).toEqual(['Tunnel request "req-seal-fail" cancelled']);
+        // Session stayed connected (teardown did NOT fire) and can still abort a fetch() cleanly
+        expect(session.isConnected).toBe(true);
+
+        const ac = new AbortController();
+        const fetchP = session.fetch('/hang-fetch', { signal: ac.signal });
+        await Promise.resolve();
+        await Promise.resolve();
+        failNextSeal = true;
+        ac.abort();
+        await expect(fetchP).rejects.toThrow(/cancelled/i);
+      } finally {
+        session.close();
+        responded.channel.close();
+      }
+    }
+  });
 });

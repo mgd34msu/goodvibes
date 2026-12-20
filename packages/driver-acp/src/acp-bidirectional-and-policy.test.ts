@@ -335,8 +335,9 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
 
     expect(thoughts).toEqual(['Planning edit...']);
     expect(toolEvents).toEqual(['start:tc_1', 'end:tc_1:done']);
-    expect(hostPermissionDecisions).toEqual([{ approved: true, scope: 'session' }]);
-    expect(res.content).toBe('Processed: Fix bug (approved=true, scope=session)');
+    // H7: Approved ACP permission wire replies are strictly clamped to `allow_once` (scope: 'once'), never `allow_always`
+    expect(hostPermissionDecisions).toEqual([{ approved: true, scope: 'once' }]);
+    expect(res.content).toBe('Processed: Fix bug (approved=true, scope=once)');
 
     // Reject HTTP MCP servers on session/new with JSON-RPC -32602 when unsupported
     const outLines: string[] = [];
@@ -519,6 +520,8 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
 
     // C-R4 #6: AcpHostService.stopAll() during in-flight startHostedSession stops the late session instead of leaking it
     let releaseStart!: () => void;
+    let notifyStart1Entered!: () => void;
+    const start1Entered = new Promise<void>((r) => { notifyStart1Entered = r; });
     let lateSessionStopped = false;
     const racingHost = new AcpHostService(() => ({
       id: 'acp',
@@ -528,6 +531,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
         return { id: 'acp', displayName: 'Slow ACP', installed: true, authenticated: true, models: [], capabilities: { streaming: true, tools: true, steer: false, rollback: false, usageProbe: false } };
       },
       async startSession(sOpts: { readonly sessionId: string }) {
+        notifyStart1Entered();
         await new Promise<void>((r) => { releaseStart = r; });
         return {
           driverId: 'acp' as const,
@@ -539,10 +543,11 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
       },
     }) as unknown as AcpAgentDriver);
     const startP = racingHost.startHostedSession({ sessionId: 'race_1', cwd: '/tmp' });
-    await Promise.resolve();
-    await racingHost.stopAll();
+    await start1Entered;
+    const stopAllP = racingHost.stopAll();
     releaseStart();
     await expect(startP).rejects.toThrow(/cancelled by stopAll/i);
+    await stopAllP;
     expect(lateSessionStopped).toBe(true);
     expect(racingHost.getState('race_1')).toBeUndefined();
     // C-R6 #11: plain-object `notebook_operations` accepted inside writeScope and refused outside writeScope / lacking path
@@ -552,6 +557,8 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
 
     // C-R6 #9: AcpHostService rejects concurrent startHostedSession and fences per-session stopSession during startup
     let releaseRace2!: () => void;
+    let notifyRace2Entered!: () => void;
+    const race2Entered = new Promise<void>((r) => { notifyRace2Entered = r; });
     let race2Stopped = false;
     const racingHost2 = new AcpHostService(() => ({
       id: 'acp',
@@ -561,6 +568,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
         return { id: 'acp', displayName: 'Slow ACP 2', installed: true, authenticated: true, models: [], capabilities: { streaming: true, tools: true, steer: false, rollback: false, usageProbe: false } };
       },
       async startSession(sOpts: { readonly sessionId: string }) {
+        notifyRace2Entered();
         await new Promise<void>((r) => { releaseRace2 = r; });
         return {
           driverId: 'acp' as const,
@@ -572,10 +580,12 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
       },
     }) as unknown as AcpAgentDriver);
     const start2A = racingHost2.startHostedSession({ sessionId: 'race_2', cwd: '/tmp' });
+    await race2Entered;
     await expect(racingHost2.startHostedSession({ sessionId: 'race_2', cwd: '/tmp' })).rejects.toThrow(/already starting/i);
-    await racingHost2.stopSession('race_2');
+    const stopRace2P = racingHost2.stopSession('race_2');
     releaseRace2();
     await expect(start2A).rejects.toThrow(/cancelled during startup/i);
+    await stopRace2P;
     expect(race2Stopped).toBe(true);
     expect(racingHost2.getState('race_2')).toBeUndefined();
 

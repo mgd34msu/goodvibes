@@ -385,6 +385,7 @@ export interface TuiSessionState {
   readonly decoder: TerminalInputDecoder;
   readonly deltaDedup: StreamingDeltaDeduplicator;
   readonly pasteGuard: ReturnType<typeof createPasteBurstGuard>;
+  readonly approvalPasteGuard: ReturnType<typeof createPasteBurstGuard>;
   readonly syntaxHighlighter: SyntaxHighlighter;
   readonly selection: SelectionManager;
   kbSelCursor: { row: number; col: number } | null;
@@ -444,6 +445,7 @@ export interface TuiSessionState {
   pendingApprovalScopeConfirm: {
     readonly approvalId: string;
     readonly scope: 'session' | 'workspace';
+    readonly armedAt: number;
     readonly expiresAt: number;
   } | null;
   readonly pendingPluginPrompts: ParsedPluginPromptEvent[];
@@ -611,6 +613,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
   const decoder = new TerminalInputDecoder();
   const deltaDedup = new StreamingDeltaDeduplicator();
   const pasteGuard = createPasteBurstGuard();
+  const approvalPasteGuard = createPasteBurstGuard();
   const syntaxHighlighter = new SyntaxHighlighter();
   const selection = new SelectionManager();
   const bookmarks = new BookmarkStore(join(dataDir, 'bookmarks.json'), join(dataDir, 'saved-blocks'));
@@ -671,6 +674,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     decoder,
     deltaDedup,
     pasteGuard,
+    approvalPasteGuard,
     syntaxHighlighter,
     selection,
     kbSelCursor: null,

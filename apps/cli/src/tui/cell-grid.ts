@@ -653,6 +653,9 @@ export function appendZeroWidthCluster(
   cluster: string,
   alreadyWide: boolean,
 ): { readonly char: string; readonly widened: boolean } {
+  if (/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(cluster)) {
+    return { char: prevChar, widened: false };
+  }
   if (prevChar.length >= MAX_CELL_CLUSTER_LENGTH || prevChar.length + cluster.length > MAX_CELL_CLUSTER_LENGTH) {
     return { char: prevChar, widened: false };
   }

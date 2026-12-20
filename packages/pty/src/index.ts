@@ -65,6 +65,15 @@ interface BunTerminalLike {
   close(): void;
 }
 
+interface VtScreenState {
+  rows: string[][];
+  row: number;
+  col: number;
+  savedRow?: number | undefined;
+  savedCol?: number | undefined;
+  lastChar: string;
+}
+
 interface EscapeStripState {
   pendingEsc?: boolean | undefined;
   inDangerousEscape?: boolean | undefined;
@@ -89,6 +98,9 @@ interface EscapeStripState {
   vtCommittedTail?: string | undefined;
   vtOpenQuoteChar?: '"' | "'" | undefined;
   vtOpenQuoteEscaped?: boolean | undefined;
+  vtPartialPending?: string | undefined;
+  vtScreen?: VtScreenState | undefined;
+  vtScreenUsedVerticalEdit?: boolean | undefined;
 }
 
 interface ActivePty {
@@ -124,12 +136,19 @@ interface ActivePty {
   vtCommittedTail?: string | undefined;
   vtOpenQuoteChar?: '"' | "'" | undefined;
   vtOpenQuoteEscaped?: boolean | undefined;
+  vtPartialPending?: string | undefined;
+  vtScreen?: VtScreenState | undefined;
+  vtScreenUsedVerticalEdit?: boolean | undefined;
+  /** True once any VT-edited line or vertical screen edit triggered redaction (prevents raw pre-`\r` leaks in `vtBuffer`). */
+  hasRedactedVtEdit?: boolean | undefined;
   /** Active pipe reader cancellation callbacks so kill/exit can never hang drainPromise. */
   cancelReaders?: Array<() => void> | undefined;
   /** Active pipe drain promise so kill() can await cancellation before resolving. */
   drainPromise?: Promise<unknown> | undefined;
   /** Linux `/proc/<rootPid>/stat` starttime captured at spawn to prevent PID-reuse signaling. */
   rootStartTime?: string | undefined;
+  /** POSIX session token captured at spawn on macOS/BSD (`ps -o sess=`) for session orphan reaping. */
+  leaderSessionId?: string | undefined;
   /** True only when `proc.pid` is verified to own its own process group (`setsid` / `pgrp === pid`). */
   isProcessGroupLeader: boolean;
   /** Session orphans snapshotted as soon as `proc.exited` fires (before pipe drain completes). */
@@ -167,12 +186,17 @@ export interface PtyStreamingRedactionState {
   vtCommittedTail?: string | undefined;
   vtOpenQuoteChar?: '"' | "'" | undefined;
   vtOpenQuoteEscaped?: boolean | undefined;
+  vtPartialPending?: string | undefined;
+  vtScreen?: VtScreenState | undefined;
+  vtScreenUsedVerticalEdit?: boolean | undefined;
+  hasRedactedVtEdit?: boolean | undefined;
 }
 
 interface ExitedPtySnapshot {
   readonly info: PtySessionInfo;
   readonly buffer: string;
   readonly totalChars: number;
+  readonly hasRedactedVtEdit?: boolean | undefined;
 }
 
 const ALLOWED_SHELL_BASENAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'nu', 'pwsh']);
@@ -225,7 +249,11 @@ const ANSI_TWO_BYTE_RE = /\x1b(?:[()][A-Za-z0-9]|[@-Z\\-_])/g;
 const UNSAFE_CTRL_RE = /[\x00-\x07\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
 const MAX_VT_LINE_TRACK_CHARS = 8 * 1024;
 const MIN_VT_COMMITTED_TAIL_CHARS = 8 * 1024;
-const VT_LINE_EDIT_CSI_RE = /\x1b\[[0-?]*[ -/]*[CDGHIJKPXZ@`af]/;
+const MAX_STREAM_VT_SCREEN_ROWS = 200;
+const MAX_SANITIZE_VT_SCREEN_ROWS = 16_384;
+const VT_LINE_EDIT_CSI_RE = /\x1b\[[0-?]*[ -/]*[ABCDEFGHIJKLMPSTXZ@`abdfsu]/;
+const VT_LINE_EDIT_TWO_BYTE_RE = /\x1b[78DEM]/;
+const VT_VERTICAL_SCREEN_RE = /\x1b\[[0-?]*[ -/]*[ABEFHJLMSTdfsu]|\x1b[78DEM]/;
 const PEM_BEGIN_LINE_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 const PEM_END_LINE_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 const ASSIGN_KEY_PREFIX_SRC =
@@ -383,65 +411,382 @@ function stripDangerousTerminalEscapesStreaming(
   return out;
 }
 
+function createVtScreenState(): VtScreenState {
+  return {
+    rows: [[]],
+    row: 0,
+    col: 0,
+    lastChar: '',
+  };
+}
+
+function ensureVtScreenRow(screen: VtScreenState, targetRow: number, maxRows: number): void {
+  if (targetRow < 0) {
+    screen.row = 0;
+    return;
+  }
+  while (screen.rows.length <= targetRow) {
+    screen.rows.push([]);
+    if (screen.rows.length > maxRows) {
+      const overflow = screen.rows.length - maxRows;
+      screen.rows.splice(0, overflow);
+      targetRow = Math.max(0, targetRow - overflow);
+      if (screen.savedRow !== undefined) {
+        screen.savedRow = Math.max(0, screen.savedRow - overflow);
+      }
+      break;
+    }
+  }
+  screen.row = Math.min(targetRow, screen.rows.length - 1);
+}
+
+function writeCharToVtScreen(screen: VtScreenState, ch: string): void {
+  const rowArr = screen.rows[screen.row]!;
+  if (screen.col >= MAX_VT_LINE_TRACK_CHARS) {
+    return;
+  }
+  while (rowArr.length < screen.col) {
+    rowArr.push(' ');
+  }
+  if (screen.col < rowArr.length) {
+    rowArr[screen.col] = ch;
+  } else {
+    rowArr.push(ch);
+  }
+  screen.col += 1;
+  screen.lastChar = ch;
+}
+
+function applyToVtScreen(
+  screen: VtScreenState,
+  raw: string,
+  maxRows: number,
+): { readonly touchedRows: ReadonlySet<number>; readonly movedVertically: boolean } {
+  let clean = raw;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = clean
+      .replace(/\x1b+(?=\x1b)/g, '')
+      .replace(DANGEROUS_ESCAPE_RE, '');
+    if (next === clean) break;
+    clean = next;
+  }
+
+  const touchedRows = new Set<number>();
+  let movedVertically = false;
+  ensureVtScreenRow(screen, screen.row, maxRows);
+
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i]!;
+    if (ch === '\x1b') {
+      const next = clean[i + 1];
+      if (next === '[') {
+        let j = i + 2;
+        let params = '';
+        while (j < clean.length) {
+          const code = clean.charCodeAt(j);
+          if (code >= 0x40 && code <= 0x7e) break;
+          params += clean[j]!;
+          j += 1;
+        }
+        if (j < clean.length) {
+          const finalCh = clean[j]!;
+          const paramParts = params.split(';');
+          const firstParamRaw = paramParts[0] ?? '';
+          const parsedParam = /^\d+$/.test(firstParamRaw) ? Number.parseInt(firstParamRaw, 10) : 0;
+          const rowArr = screen.rows[screen.row]!;
+          if (finalCh === 'A') {
+            const steps = Math.max(1, parsedParam || 1);
+            const nextRow = Math.max(0, screen.row - steps);
+            if (nextRow !== screen.row) movedVertically = true;
+            screen.row = nextRow;
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'B') {
+            const steps = Math.min(Math.max(1, parsedParam || 1), maxRows);
+            const prevRow = screen.row;
+            ensureVtScreenRow(screen, screen.row + steps, maxRows);
+            if (screen.row !== prevRow) movedVertically = true;
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'E') {
+            const steps = Math.min(Math.max(1, parsedParam || 1), maxRows);
+            const prevRow = screen.row;
+            ensureVtScreenRow(screen, screen.row + steps, maxRows);
+            screen.col = 0;
+            if (screen.row !== prevRow) movedVertically = true;
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'F') {
+            const steps = Math.max(1, parsedParam || 1);
+            const nextRow = Math.max(0, screen.row - steps);
+            if (nextRow !== screen.row) movedVertically = true;
+            screen.row = nextRow;
+            screen.col = 0;
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'C' || finalCh === 'a') {
+            const steps = Math.min(Math.max(1, parsedParam || 1), MAX_VT_LINE_TRACK_CHARS);
+            screen.col = Math.min(MAX_VT_LINE_TRACK_CHARS, screen.col + steps);
+          } else if (finalCh === 'D') {
+            const steps = Math.max(1, parsedParam || 1);
+            screen.col = Math.max(0, screen.col - steps);
+          } else if (finalCh === 'G' || finalCh === '`') {
+            screen.col = Math.min(Math.max(0, (parsedParam || 1) - 1), MAX_VT_LINE_TRACK_CHARS);
+          } else if (finalCh === 'd') {
+            const targetRow = Math.min(Math.max(0, (parsedParam || 1) - 1), maxRows - 1);
+            if (targetRow !== screen.row) movedVertically = true;
+            ensureVtScreenRow(screen, targetRow, maxRows);
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'H' || finalCh === 'f') {
+            const rowRaw = paramParts[0] ?? '';
+            const colRaw = paramParts[1] ?? '';
+            const parsedRow = /^\d+$/.test(rowRaw) ? Number.parseInt(rowRaw, 10) : 1;
+            const parsedCol = /^\d+$/.test(colRaw) ? Number.parseInt(colRaw, 10) : 1;
+            const targetRow = Math.min(Math.max(0, (parsedRow || 1) - 1), maxRows - 1);
+            if (targetRow !== screen.row) movedVertically = true;
+            ensureVtScreenRow(screen, targetRow, maxRows);
+            screen.col = Math.min(Math.max(0, (parsedCol || 1) - 1), MAX_VT_LINE_TRACK_CHARS);
+            touchedRows.add(screen.row);
+          } else if (finalCh === 's') {
+            screen.savedRow = screen.row;
+            screen.savedCol = screen.col;
+          } else if (finalCh === 'u') {
+            if (screen.savedRow !== undefined) {
+              const targetRow = Math.min(Math.max(0, screen.savedRow), screen.rows.length - 1);
+              if (targetRow !== screen.row) movedVertically = true;
+              screen.row = targetRow;
+              touchedRows.add(screen.row);
+            }
+            if (screen.savedCol !== undefined) {
+              screen.col = Math.min(Math.max(0, screen.savedCol), MAX_VT_LINE_TRACK_CHARS);
+            }
+          } else if (finalCh === 'Z') {
+            const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(screen.col / 8) + 1);
+            let targetCol = screen.col;
+            for (let k = 0; k < steps && targetCol > 0; k += 1) {
+              targetCol = Math.floor((targetCol - 1) / 8) * 8;
+            }
+            screen.col = targetCol;
+          } else if (finalCh === 'I') {
+            const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(MAX_VT_LINE_TRACK_CHARS / 8));
+            let targetCol = screen.col;
+            for (let k = 0; k < steps && targetCol < MAX_VT_LINE_TRACK_CHARS; k += 1) {
+              targetCol = Math.min((Math.floor(targetCol / 8) + 1) * 8, MAX_VT_LINE_TRACK_CHARS);
+            }
+            screen.col = targetCol;
+          } else if (finalCh === 'K') {
+            if (parsedParam === 0) {
+              if (screen.col < rowArr.length) rowArr.length = screen.col;
+            } else if (parsedParam === 1) {
+              const end = Math.min(screen.col, rowArr.length);
+              rowArr.splice(0, end);
+              screen.col = 0;
+            } else if (parsedParam === 2) {
+              rowArr.length = 0;
+            }
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'J') {
+            if (parsedParam === 0) {
+              if (screen.col < rowArr.length) rowArr.length = screen.col;
+              for (let r = screen.row + 1; r < screen.rows.length; r += 1) {
+                screen.rows[r] = [];
+                touchedRows.add(r);
+              }
+            } else if (parsedParam === 1) {
+              for (let r = 0; r < screen.row; r += 1) {
+                screen.rows[r] = [];
+                touchedRows.add(r);
+              }
+              const end = Math.min(screen.col, rowArr.length);
+              rowArr.splice(0, end);
+              screen.col = 0;
+            } else if (parsedParam === 2 || parsedParam === 3) {
+              for (let r = 0; r < screen.rows.length; r += 1) {
+                screen.rows[r] = [];
+                touchedRows.add(r);
+              }
+            }
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'P') {
+            const delCount = Math.max(1, parsedParam || 1);
+            if (screen.col < rowArr.length) {
+              rowArr.splice(screen.col, delCount);
+            }
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'X') {
+            const eraseCount = Math.min(Math.max(1, parsedParam || 1), Math.max(0, rowArr.length - screen.col));
+            for (let k = 0; k < eraseCount; k += 1) {
+              rowArr[screen.col + k] = ' ';
+            }
+            touchedRows.add(screen.row);
+          } else if (finalCh === '@') {
+            const insertCount = Math.min(
+              Math.max(1, parsedParam || 1),
+              Math.max(0, MAX_VT_LINE_TRACK_CHARS - rowArr.length),
+            );
+            while (rowArr.length < screen.col) rowArr.push(' ');
+            if (insertCount > 0) {
+              rowArr.splice(screen.col, 0, ...new Array<string>(insertCount).fill(' '));
+            }
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'b') {
+            if (screen.lastChar) {
+              const repCount = Math.min(
+                Math.max(1, parsedParam || 1),
+                Math.max(0, MAX_VT_LINE_TRACK_CHARS - screen.col),
+              );
+              for (let k = 0; k < repCount; k += 1) {
+                writeCharToVtScreen(screen, screen.lastChar);
+              }
+              touchedRows.add(screen.row);
+            }
+          } else if (finalCh === 'L') {
+            const count = Math.min(Math.max(1, parsedParam || 1), maxRows);
+            for (let k = 0; k < count; k += 1) {
+              screen.rows.splice(screen.row, 0, []);
+            }
+            if (screen.rows.length > maxRows) screen.rows.length = maxRows;
+            movedVertically = true;
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'M') {
+            const count = Math.min(Math.max(1, parsedParam || 1), Math.max(1, screen.rows.length - screen.row));
+            screen.rows.splice(screen.row, count);
+            if (screen.rows.length === 0) screen.rows.push([]);
+            if (screen.row >= screen.rows.length) screen.row = screen.rows.length - 1;
+            movedVertically = true;
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'S') {
+            const count = Math.min(Math.max(1, parsedParam || 1), screen.rows.length);
+            screen.rows.splice(0, count);
+            if (screen.rows.length === 0) screen.rows.push([]);
+            screen.row = Math.max(0, screen.row - count);
+            movedVertically = true;
+            touchedRows.add(screen.row);
+          } else if (finalCh === 'T') {
+            const count = Math.min(Math.max(1, parsedParam || 1), maxRows);
+            for (let k = 0; k < count; k += 1) {
+              screen.rows.unshift([]);
+            }
+            if (screen.rows.length > maxRows) screen.rows.length = maxRows;
+            screen.row = Math.min(screen.rows.length - 1, screen.row + count);
+            movedVertically = true;
+            touchedRows.add(screen.row);
+          }
+          i = j;
+          continue;
+        }
+      } else if (next !== undefined) {
+        if (next === '7') {
+          screen.savedRow = screen.row;
+          screen.savedCol = screen.col;
+          i += 1;
+          continue;
+        }
+        if (next === '8') {
+          if (screen.savedRow !== undefined) {
+            const targetRow = Math.min(Math.max(0, screen.savedRow), screen.rows.length - 1);
+            if (targetRow !== screen.row) movedVertically = true;
+            screen.row = targetRow;
+            touchedRows.add(screen.row);
+          }
+          if (screen.savedCol !== undefined) {
+            screen.col = Math.min(Math.max(0, screen.savedCol), MAX_VT_LINE_TRACK_CHARS);
+          }
+          i += 1;
+          continue;
+        }
+        if (next === 'M') {
+          const nextRow = Math.max(0, screen.row - 1);
+          if (nextRow !== screen.row) movedVertically = true;
+          screen.row = nextRow;
+          touchedRows.add(screen.row);
+          i += 1;
+          continue;
+        }
+        if (next === 'D') {
+          const prevRow = screen.row;
+          ensureVtScreenRow(screen, screen.row + 1, maxRows);
+          if (screen.row !== prevRow) movedVertically = true;
+          touchedRows.add(screen.row);
+          i += 1;
+          continue;
+        }
+        if (next === 'E') {
+          const prevRow = screen.row;
+          ensureVtScreenRow(screen, screen.row + 1, maxRows);
+          screen.col = 0;
+          if (screen.row !== prevRow) movedVertically = true;
+          touchedRows.add(screen.row);
+          i += 1;
+          continue;
+        }
+        if ((next === '(' || next === ')') && i + 2 < clean.length) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      continue;
+    }
+
+    if (ch === '\n') {
+      ensureVtScreenRow(screen, screen.row + 1, maxRows);
+      screen.col = 0;
+      touchedRows.add(screen.row);
+    } else if (ch === '\r') {
+      screen.col = 0;
+    } else if (ch === '\b') {
+      if (screen.col > 0) {
+        const rowArr = screen.rows[screen.row]!;
+        if (screen.col <= rowArr.length) {
+          rowArr.splice(screen.col - 1, 1);
+        }
+        screen.col -= 1;
+        touchedRows.add(screen.row);
+      }
+    } else if (ch === '\t') {
+      for (let k = 0; k < 4; k += 1) {
+        writeCharToVtScreen(screen, ' ');
+      }
+      touchedRows.add(screen.row);
+    } else {
+      const code = ch.charCodeAt(0);
+      if (
+        code <= 0x07
+        || code === 0x0b
+        || code === 0x0c
+        || (code >= 0x0e && code <= 0x1f)
+        || (code >= 0x7f && code <= 0x9f)
+      ) {
+        continue;
+      }
+      writeCharToVtScreen(screen, ch);
+      touchedRows.add(screen.row);
+    }
+  }
+
+  return { touchedRows, movedVertically };
+}
+
 /**
  * Fixed-point VT/ANSI escape parser & sanitizer for buffered terminal output
  * (parity with `main`'s `gv-pty` `vte::Parser` + `sanitize_ansi_fixed_point`).
- * Eliminates raw escape injection (OSC, DCS, CSI, C0/C1 controls) and applies
- * carriage-return / backspace line editing cleanly.
+ * Simulates 2D VT cursor positioning, saved cursor (`\x1b[s`/`\x1b[u`, `\x1b7`/`\x1b8`),
+ * line editing, and carriage-return/backspace semantics while eliminating all raw
+ * escape injection (OSC, DCS, CSI, C0/C1 controls).
  */
 export function sanitizeTerminalOutput(raw: string): string {
-  let clean = raw;
+  const screen = createVtScreenState();
+  applyToVtScreen(screen, raw, MAX_SANITIZE_VT_SCREEN_ROWS);
+  let out = screen.rows.map((r) => r.join('')).join('\n');
   for (let i = 0; i < 4; i += 1) {
-    const next = clean
+    const next = out
       .replace(/\x1b+(?=\x1b)/g, '')
       .replace(DANGEROUS_ESCAPE_RE, '')
       .replace(ANSI_CSI_RE, '')
       .replace(ANSI_TWO_BYTE_RE, '')
       .replace(UNSAFE_CTRL_RE, '');
-    if (next === clean) break;
-    clean = next;
+    if (next === out) break;
+    out = next;
   }
-  // Apply basic VT line semantics (\r resets line column, \b deletes previous char on line)
-  // using a two-stack cursor (`left` before cursor, `right` reversed at/after cursor) for strict O(N) time/memory.
-  const lines: string[] = [];
-  const left: string[] = [];
-  const right: string[] = [];
-  const flushLine = (): string => {
-    let line = left.join('');
-    if (right.length > 0) {
-      right.reverse();
-      line += right.join('');
-    }
-    left.length = 0;
-    right.length = 0;
-    return line;
-  };
-  for (let i = 0; i < clean.length; i += 1) {
-    const ch = clean[i]!;
-    if (ch === '\n') {
-      lines.push(flushLine());
-    } else if (ch === '\r') {
-      while (left.length > 0) {
-        right.push(left.pop()!);
-      }
-    } else if (ch === '\b') {
-      if (left.length > 0) {
-        left.pop();
-      }
-    } else if (ch === '\t') {
-      for (let k = 0; k < 4; k += 1) {
-        if (right.length > 0) right.pop();
-        left.push(' ');
-      }
-    } else {
-      if (right.length > 0) right.pop();
-      left.push(ch);
-    }
-  }
-  if (left.length > 0 || right.length > 0 || lines.length === 0) {
-    lines.push(flushLine());
-  }
-  return lines.join('\n');
+  return out;
 }
 
 function validatePtyCwd(rawCwd: string): string {
@@ -788,6 +1133,18 @@ function simulateVtSingleLine(raw: string): string {
   }
   const left: string[] = [];
   const right: string[] = [];
+  let savedCol: number | undefined;
+  let lastPrintedChar = '';
+  const moveCursorToCol = (targetCol: number): void => {
+    const clamped = Math.min(Math.max(0, targetCol), MAX_VT_LINE_TRACK_CHARS);
+    while (left.length > clamped) {
+      right.push(left.pop()!);
+    }
+    while (left.length < clamped) {
+      if (right.length > 0) left.push(right.pop()!);
+      else left.push(' ');
+    }
+  };
   for (let i = 0; i < clean.length; i += 1) {
     const ch = clean[i]!;
     if (ch === '\x1b') {
@@ -817,25 +1174,19 @@ function simulateVtSingleLine(raw: string): string {
               else if (left.length < MAX_VT_LINE_TRACK_CHARS) left.push(' ');
             }
           } else if (finalCh === 'G' || finalCh === '`') {
-            const targetCol = Math.min(Math.max(0, (parsedParam || 1) - 1), MAX_VT_LINE_TRACK_CHARS);
-            while (left.length > targetCol) {
-              right.push(left.pop()!);
-            }
-            while (left.length < targetCol) {
-              if (right.length > 0) left.push(right.pop()!);
-              else left.push(' ');
-            }
+            moveCursorToCol((parsedParam || 1) - 1);
           } else if (finalCh === 'H' || finalCh === 'f') {
             const paramParts = params.split(';');
             const colRaw = paramParts[1] ?? '';
             const parsedCol = /^\d+$/.test(colRaw) ? Number.parseInt(colRaw, 10) : 1;
-            const targetCol = Math.min(Math.max(0, (parsedCol || 1) - 1), MAX_VT_LINE_TRACK_CHARS);
-            while (left.length > targetCol) {
-              right.push(left.pop()!);
-            }
-            while (left.length < targetCol) {
-              if (right.length > 0) left.push(right.pop()!);
-              else left.push(' ');
+            moveCursorToCol((parsedCol || 1) - 1);
+          } else if (finalCh === 'E' || finalCh === 'F') {
+            moveCursorToCol(0);
+          } else if (finalCh === 's') {
+            savedCol = left.length;
+          } else if (finalCh === 'u') {
+            if (savedCol !== undefined) {
+              moveCursorToCol(savedCol);
             }
           } else if (finalCh === 'Z') {
             // CBT: Cursor Backward Tabulation to previous 8-column tab stops.
@@ -854,10 +1205,7 @@ function simulateVtSingleLine(raw: string): string {
             for (let k = 0; k < steps && targetCol < MAX_VT_LINE_TRACK_CHARS; k += 1) {
               targetCol = Math.min((Math.floor(targetCol / 8) + 1) * 8, MAX_VT_LINE_TRACK_CHARS);
             }
-            while (left.length < targetCol) {
-              if (right.length > 0) left.push(right.pop()!);
-              else left.push(' ');
-            }
+            moveCursorToCol(targetCol);
           } else if (finalCh === 'K' || finalCh === 'J') {
             if (parsedParam === 0) {
               right.length = 0;
@@ -885,11 +1233,39 @@ function simulateVtSingleLine(raw: string): string {
             for (let k = 0; k < insertCount; k += 1) {
               right.push(' ');
             }
+          } else if (finalCh === 'b') {
+            if (lastPrintedChar) {
+              const repCount = Math.min(
+                Math.max(1, parsedParam || 1),
+                Math.max(0, MAX_VT_LINE_TRACK_CHARS - left.length),
+              );
+              for (let k = 0; k < repCount; k += 1) {
+                if (right.length > 0) right.pop();
+                left.push(lastPrintedChar);
+              }
+            }
           }
           i = j;
           continue;
         }
       } else if (next !== undefined) {
+        if (next === '7') {
+          savedCol = left.length;
+          i += 1;
+          continue;
+        }
+        if (next === '8') {
+          if (savedCol !== undefined) {
+            moveCursorToCol(savedCol);
+          }
+          i += 1;
+          continue;
+        }
+        if (next === 'E') {
+          moveCursorToCol(0);
+          i += 1;
+          continue;
+        }
         if ((next === '(' || next === ')') && i + 2 < clean.length) {
           i += 2;
           continue;
@@ -912,6 +1288,7 @@ function simulateVtSingleLine(raw: string): string {
         if (right.length > 0) right.pop();
         if (left.length < MAX_VT_LINE_TRACK_CHARS) left.push(' ');
       }
+      lastPrintedChar = ' ';
     } else {
       const code = ch.charCodeAt(0);
       if (
@@ -925,6 +1302,7 @@ function simulateVtSingleLine(raw: string): string {
       }
       if (right.length > 0) right.pop();
       left.push(ch);
+      lastPrintedChar = ch;
     }
   }
   let out = left.join('');
@@ -945,6 +1323,100 @@ function resetVtLineState(streamState: EscapeStripState): void {
   streamState.vtLineEvictedInPem = false;
   streamState.vtLineEvictedQuoteChar = undefined;
   streamState.vtLineEvictedQuoteEscaped = false;
+  streamState.vtPartialPending = '';
+}
+
+const SHELL_PROMPT_PATH_AFTER_COLON_RE = /^\s*(?:~\/|\/)[^\r\n]*[$#%>]\s+$/;
+
+/**
+ * Find the earliest index in an unterminated line segment (`segBody`, no `\n` yet) where a
+ * secret-like assignment value or obfuscated token begins so a subsequent chunk's `\b` /
+ * `\x1b[D` / `\x1b[P` edit cannot retroactively turn an already-emitted decoy string
+ * (e.g. `passXword=SuperSecretValue123456` or `ghXp_...`) into a leaked secret.
+ * Preserves immediate emission of interactive prompts (`$ `, `prompt> `, `prefix:`) and short text.
+ */
+function findPartialLineHoldbackStart(segBody: string, priorLineRaw: string): number {
+  const priorPlain = priorLineRaw.replace(ANSI_CSI_RE, '').replace(ANSI_TWO_BYTE_RE, '');
+  const priorAssignIdx = Math.max(priorPlain.lastIndexOf('='), priorPlain.lastIndexOf(':'));
+  if (priorAssignIdx !== -1) {
+    const afterPrior = `${priorPlain.slice(priorAssignIdx + 1)}${segBody.replace(ANSI_CSI_RE, '').replace(ANSI_TWO_BYTE_RE, '')}`;
+    if (afterPrior.trim().length > 0 && !SHELL_PROMPT_PATH_AFTER_COLON_RE.test(afterPrior)) {
+      return 0;
+    }
+  }
+
+  let earliestHold = segBody.length;
+  let tokenStartRaw = -1;
+  let tokenVisible = '';
+
+  const flushToken = (): void => {
+    if (tokenStartRaw !== -1 && tokenVisible.length >= 10) {
+      const hasDigit = /\d/.test(tokenVisible);
+      const hasPunct = /[_+/\-.]/.test(tokenVisible);
+      const hasMixedCase = /[a-z]/.test(tokenVisible) && /[A-Z]/.test(tokenVisible);
+      if (hasDigit || hasPunct || hasMixedCase) {
+        if (tokenStartRaw < earliestHold) {
+          earliestHold = tokenStartRaw;
+        }
+      }
+    }
+    tokenStartRaw = -1;
+    tokenVisible = '';
+  };
+
+  for (let i = 0; i < segBody.length; i += 1) {
+    const ch = segBody[i]!;
+    if (ch === '\x1b') {
+      const next = segBody[i + 1];
+      if (next === '[') {
+        let j = i + 2;
+        while (j < segBody.length) {
+          const code = segBody.charCodeAt(j);
+          if (code >= 0x40 && code <= 0x7e) break;
+          j += 1;
+        }
+        i = j < segBody.length ? j : segBody.length - 1;
+        continue;
+      }
+      if (next !== undefined) {
+        i += (next === '(' || next === ')') ? 2 : 1;
+        continue;
+      }
+      continue;
+    }
+
+    if (ch === '=' || ch === ':') {
+      // Hold back non-empty values right after `=` or `:` (preserving the `key=` / `prefix:` prefix),
+      // while allowing classic shell prompts like `user@host:~/proj$ ` to emit immediately.
+      let valStart = i + 1;
+      while (valStart < segBody.length && (segBody[valStart] === ' ' || segBody[valStart] === '\t')) {
+        valStart += 1;
+      }
+      if (valStart < segBody.length) {
+        const restPlain = segBody.slice(i + 1).replace(ANSI_CSI_RE, '').replace(ANSI_TWO_BYTE_RE, '');
+        if (!(ch === ':' && SHELL_PROMPT_PATH_AFTER_COLON_RE.test(restPlain))) {
+          if (valStart < earliestHold) {
+            earliestHold = valStart;
+          }
+        }
+      }
+      flushToken();
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t') {
+      flushToken();
+      continue;
+    }
+
+    if (tokenStartRaw === -1) {
+      tokenStartRaw = i;
+    }
+    tokenVisible += ch;
+  }
+  flushToken();
+
+  return earliestHold;
 }
 
 function emitSingleLineOverwrite(prevVisibleLen: number, targetWithEnding: string): string {
@@ -984,6 +1456,16 @@ function emitEditedScrubberOutput(
   return emitSingleLineOverwrite(prevVisibleLen, redacted);
 }
 
+function isVtScreenAtFreshBottomLine(screen: VtScreenState): boolean {
+  const lastRowIdx = screen.rows.length - 1;
+  return (
+    lastRowIdx >= 0
+    && screen.row === lastRowIdx
+    && screen.col === 0
+    && (screen.rows[lastRowIdx]?.length ?? 0) === 0
+  );
+}
+
 /**
  * Pure incremental cross-chunk secret redactor for streaming PTY output.
  * Uses `StreamingSecretScrubber` holdback plus stateful cross-chunk VT line-editing
@@ -1018,6 +1500,64 @@ export function applyStreamingChunkRedaction(
   }
   if (!safeDecoded) return '';
 
+  // Maintain a bounded 2D VT screen buffer so vertical cursor movements (`\x1b[1A`, `\x1b[1B`,
+  // `\x1b[1E`, `\x1b[1F`, `\x1b[r;cH`, `\x1b[d`, `\x1b[L`/`M`/`S`/`T`, `\x1bM`, or cross-line
+  // `\x1b[s`/`\x1b[u` and `\x1b7`/`\x1b8`) cannot assemble or reveal secrets across rows,
+  // including when the vertical move and the secret completion arrive in separate chunks.
+  if (!streamState.vtScreen) {
+    streamState.vtScreen = createVtScreenState();
+  }
+  const screenUpdate = applyToVtScreen(streamState.vtScreen, safeDecoded, MAX_STREAM_VT_SCREEN_ROWS);
+  if (screenUpdate.movedVertically || VT_VERTICAL_SCREEN_RE.test(safeDecoded)) {
+    streamState.vtScreenUsedVerticalEdit = true;
+  }
+  const vtScreenNeedsCheck = screenUpdate.movedVertically || streamState.vtScreenUsedVerticalEdit === true;
+  const returnedToFreshBottom =
+    safeDecoded.endsWith('\n') && isVtScreenAtFreshBottomLine(streamState.vtScreen);
+  if (vtScreenNeedsCheck) {
+    const screenText = streamState.vtScreen.rows.map((r) => r.join('')).join('\n');
+    const redactedScreenText = redactLocalText(screenText, extraSecrets);
+    let anyTouchedRowRedacted = redactedScreenText !== screenText;
+    const redactedRowsOut: string[] = [];
+    const sortedTouched = [...screenUpdate.touchedRows].sort((a, b) => a - b);
+    for (const rIdx of sortedTouched) {
+      const rowText = (streamState.vtScreen.rows[rIdx] ?? []).join('');
+      const redactedRow = redactLocalText(rowText, extraSecrets);
+      if (redactedRow !== rowText) {
+        anyTouchedRowRedacted = true;
+      }
+    }
+    if (anyTouchedRowRedacted) {
+      state.hasRedactedVtEdit = true;
+      const redactedAllRows = redactedScreenText.split('\n');
+      for (let r = 0; r < streamState.vtScreen.rows.length; r += 1) {
+        const replacement = redactLocalText(redactedAllRows[r] ?? '', extraSecrets);
+        streamState.vtScreen.rows[r] = [...replacement];
+      }
+      for (const rIdx of sortedTouched) {
+        const redactedRow = (streamState.vtScreen.rows[rIdx] ?? []).join('');
+        if (redactedRow.length > 0) {
+          redactedRowsOut.push(redactedRow);
+        }
+      }
+      const trailingNl = safeDecoded.endsWith('\n') ? '\n' : '';
+      const replacementOut = redactedRowsOut.length > 0
+        ? `\r${redactedRowsOut.join('\n')}${trailingNl}`
+        : `\r[REDACTED]${trailingNl}`;
+      recordCommittedLine(streamState, replacementOut, extraSecrets);
+      resetVtLineState(streamState);
+      if (returnedToFreshBottom) {
+        streamState.vtScreenUsedVerticalEdit = false;
+      }
+      if (!scrubberOverride) {
+        streamState.scrubber = rebuildBackupLineStartScrubber(streamState);
+        streamState.lineStartScrubber = rebuildBackupLineStartScrubber(streamState);
+      }
+      state.rawTail = '';
+      return appendRedactedToState(state, replacementOut, maxBufferChars);
+    }
+  }
+
   let totalEmitted = '';
   let segStart = 0;
   while (segStart <= safeDecoded.length) {
@@ -1044,21 +1584,25 @@ export function applyStreamingChunkRedaction(
       break;
     }
 
-    streamState.vtLineRaw = `${streamState.vtLineRaw ?? ''}${segBody}`;
+    const priorLineRaw = streamState.vtLineRaw ?? '';
+    streamState.vtLineRaw = `${priorLineRaw}${segBody}`;
     const hasEditInSeg =
       segBody.includes('\b')
       || segBody.includes('\r')
-      || VT_LINE_EDIT_CSI_RE.test(streamState.vtLineRaw);
+      || streamState.vtScreenUsedVerticalEdit === true
+      || VT_LINE_EDIT_CSI_RE.test(streamState.vtLineRaw)
+      || VT_LINE_EDIT_TWO_BYTE_RE.test(streamState.vtLineRaw);
     if (!lineEnding && streamState.vtLineRaw.length > MAX_VT_LINE_TRACK_CHARS * 2) {
       compactVtLineRawIfNeeded(streamState);
     }
 
     if (!streamState.vtLineHasEdit && !hasEditInSeg) {
-      const piece = `${segBody}${lineEnding}`;
       const scrubbers = scrubberOverride ? null : ensureStreamScrubbers(streamState, extraSecrets);
       const activeScrubber = scrubberOverride ?? scrubbers!.scrubber;
-      const emitted = activeScrubber.push(piece);
       if (lineEnding) {
+        const piece = `${streamState.vtPartialPending ?? ''}${segBody}${lineEnding}`;
+        streamState.vtPartialPending = '';
+        const emitted = activeScrubber.push(piece);
         const committedLine = `${streamState.vtLineRaw}${lineEnding}`;
         const wasTruncated = streamState.vtLineTruncated === true;
         recordCommittedLine(streamState, committedLine, extraSecrets);
@@ -1070,8 +1614,29 @@ export function applyStreamingChunkRedaction(
           }
         }
         resetVtLineState(streamState);
+        totalEmitted += emitted;
       } else {
-        streamState.vtLinePushedToScrubber = true;
+        let toPushNow = '';
+        if (streamState.vtPartialPending && streamState.vtPartialPending.length > 0) {
+          streamState.vtPartialPending += segBody;
+          if (streamState.vtPartialPending.length > MAX_VT_LINE_TRACK_CHARS) {
+            const overflowLen = streamState.vtPartialPending.length - MAX_VT_LINE_TRACK_CHARS;
+            toPushNow = streamState.vtPartialPending.slice(0, overflowLen);
+            streamState.vtPartialPending = streamState.vtPartialPending.slice(overflowLen);
+          }
+        } else {
+          const holdStart = findPartialLineHoldbackStart(segBody, priorLineRaw);
+          if (holdStart < segBody.length) {
+            toPushNow = segBody.slice(0, holdStart);
+            streamState.vtPartialPending = segBody.slice(holdStart);
+          } else {
+            toPushNow = segBody;
+          }
+        }
+        const emitted = toPushNow ? activeScrubber.push(toPushNow) : '';
+        if (toPushNow) {
+          streamState.vtLinePushedToScrubber = true;
+        }
         if (streamState.vtLineRaw.includes('-----') || streamState.vtLineStartInPemBlock || streamState.vtLineEvictedInPem) {
           const baseInPem = streamState.vtLineTruncated
             ? (streamState.vtLineEvictedInPem ?? false)
@@ -1089,10 +1654,11 @@ export function applyStreamingChunkRedaction(
             simulateVtSingleLine(nextEmitted).length,
           );
         }
+        totalEmitted += emitted;
       }
-      totalEmitted += emitted;
     } else {
       streamState.vtLineHasEdit = true;
+      streamState.vtPartialPending = '';
       const plainLine = simulateVtSingleLine(streamState.vtLineRaw);
       if (plainLine.includes('-----') || streamState.vtLineStartInPemBlock || streamState.vtLineEvictedInPem) {
         const baseInPem = streamState.vtLineTruncated
@@ -1147,6 +1713,9 @@ export function applyStreamingChunkRedaction(
             streamState.lineStartScrubber = rebuildBackupLineStartScrubber(streamState);
           }
         }
+        if (redacted !== finalInput) {
+          state.hasRedactedVtEdit = true;
+        }
         totalEmitted += emitEditedScrubberOutput(streamState, redacted);
         resetVtLineState(streamState);
       }
@@ -1155,6 +1724,9 @@ export function applyStreamingChunkRedaction(
     if (!hasNewline) break;
   }
 
+  if (returnedToFreshBottom) {
+    streamState.vtScreenUsedVerticalEdit = false;
+  }
   state.rawTail = '';
   return appendRedactedToState(state, totalEmitted, maxBufferChars);
 }
@@ -1175,12 +1747,40 @@ export function flushStreamingChunkRedaction(
   streamState.latestSecrets = extraSecrets;
   let totalFlushed = '';
 
+  if (streamState.vtScreenUsedVerticalEdit && streamState.vtScreen) {
+    const screenText = streamState.vtScreen.rows.map((r) => r.join('')).join('\n');
+    const redactedScreenText = redactLocalText(screenText, extraSecrets);
+    if (redactedScreenText !== screenText) {
+      state.hasRedactedVtEdit = true;
+      const activeRowText = (streamState.vtScreen.rows[streamState.vtScreen.row] ?? []).join('');
+      const redactedActiveRow = redactLocalText(activeRowText, extraSecrets);
+      const redactedAllRows = redactedScreenText.split('\n');
+      const replacementRow = redactLocalText(redactedAllRows[streamState.vtScreen.row] ?? redactedActiveRow, extraSecrets);
+      totalFlushed += replacementRow.length > 0 ? `\r${replacementRow}` : '\r[REDACTED]';
+      resetVtLineState(streamState);
+      streamState.vtPendingCr = false;
+      streamState.vtCommittedTail = '';
+      streamState.vtLineStartInPemBlock = false;
+      streamState.vtInPemBlock = false;
+      streamState.vtOpenQuoteChar = undefined;
+      streamState.vtOpenQuoteEscaped = false;
+      streamState.vtScreen = undefined;
+      streamState.vtScreenUsedVerticalEdit = false;
+      state.rawTail = '';
+      return appendRedactedToState(state, totalFlushed, maxBufferChars);
+    }
+  }
+
   if (streamState.vtLineHasEdit) {
     const pendingCr = streamState.vtPendingCr ? '\r' : '';
     streamState.vtPendingCr = false;
+    streamState.vtPartialPending = '';
     const plainLine = simulateVtSingleLine(`${streamState.vtLineRaw ?? ''}${pendingCr}`);
     if (scrubberOverride) {
       const redacted = scrubberOverride.push(plainLine) + scrubberOverride.flush();
+      if (redacted !== plainLine) {
+        state.hasRedactedVtEdit = true;
+      }
       totalFlushed += emitEditedScrubberOutput(streamState, redacted);
     } else {
       const { scrubber, lineStartScrubber } = ensureStreamScrubbers(streamState, extraSecrets);
@@ -1193,6 +1793,9 @@ export function flushStreamingChunkRedaction(
         }
       }
       const redacted = cleanScrubber.push(plainLine) + cleanScrubber.flush();
+      if (redacted !== plainLine) {
+        state.hasRedactedVtEdit = true;
+      }
       totalFlushed += emitEditedScrubberOutput(streamState, redacted);
       streamState.scrubber = cleanScrubber;
       streamState.lineStartScrubber = undefined;
@@ -1200,16 +1803,23 @@ export function flushStreamingChunkRedaction(
     resetVtLineState(streamState);
   } else {
     const scrubber = scrubberOverride ?? streamState.scrubber;
+    const partialPending = streamState.vtPartialPending ?? '';
+    streamState.vtPartialPending = '';
+    if (partialPending) {
+      const activeScrubber = scrubber ?? ensureStreamScrubbers(streamState, extraSecrets).scrubber;
+      totalFlushed += activeScrubber.push(partialPending);
+    }
+    const effectiveScrubber = scrubberOverride ?? streamState.scrubber;
     if (streamState.vtPendingCr) {
       streamState.vtPendingCr = false;
-      if (scrubber) {
-        totalFlushed += scrubber.push('\r');
+      if (effectiveScrubber) {
+        totalFlushed += effectiveScrubber.push('\r');
       } else {
         totalFlushed += '\r';
       }
     }
-    if (scrubber) {
-      totalFlushed += scrubber.flush();
+    if (effectiveScrubber) {
+      totalFlushed += effectiveScrubber.flush();
     }
     if (!scrubberOverride) {
       streamState.lineStartScrubber = undefined;
@@ -1222,6 +1832,8 @@ export function flushStreamingChunkRedaction(
   streamState.vtInPemBlock = false;
   streamState.vtOpenQuoteChar = undefined;
   streamState.vtOpenQuoteEscaped = false;
+  streamState.vtScreen = undefined;
+  streamState.vtScreenUsedVerticalEdit = false;
   state.rawTail = '';
   return appendRedactedToState(state, totalFlushed, maxBufferChars);
 }
@@ -1293,14 +1905,42 @@ function readLinuxProcStartTime(pid: number): string | undefined {
   return readLinuxProcStat(pid)?.startTime;
 }
 
-interface TrackedProcess {
+export interface TrackedProcess {
   readonly pid: number;
   readonly startTime?: string | undefined;
 }
 
-function collectPosixPsRows(): Array<{ readonly pid: number; readonly ppid: number; readonly pgid: number }> {
+export interface PosixPsRow {
+  readonly pid: number;
+  readonly ppid: number;
+  readonly pgid: number;
+  readonly sess?: string | undefined;
+}
+
+function collectPosixPsRows(): PosixPsRow[] {
   if (process.platform === 'win32' || process.platform === 'linux') return [];
   try {
+    const withSess = Bun.spawnSync(['ps', '-axo', 'pid=,ppid=,pgid=,sess='], {
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'ignore',
+    });
+    if (withSess.exitCode === 0) {
+      const text = new TextDecoder().decode(withSess.stdout);
+      const rows: PosixPsRow[] = [];
+      for (const rawLine of text.split(/\r?\n/)) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(rawLine);
+        if (!m) continue;
+        const pid = Number.parseInt(m[1]!, 10);
+        const ppid = Number.parseInt(m[2]!, 10);
+        const pgid = Number.parseInt(m[3]!, 10);
+        const sess = m[4]!;
+        if (Number.isInteger(pid) && pid > 1) {
+          rows.push({ pid, ppid, pgid, ...(sess && sess !== '0' ? { sess } : {}) });
+        }
+      }
+      if (rows.length > 0) return rows;
+    }
     const res = Bun.spawnSync(['ps', '-axo', 'pid=,ppid=,pgid='], {
       stdin: 'ignore',
       stdout: 'pipe',
@@ -1308,7 +1948,7 @@ function collectPosixPsRows(): Array<{ readonly pid: number; readonly ppid: numb
     });
     if (res.exitCode !== 0) return [];
     const text = new TextDecoder().decode(res.stdout);
-    const rows: Array<{ readonly pid: number; readonly ppid: number; readonly pgid: number }> = [];
+    const rows: PosixPsRow[] = [];
     for (const rawLine of text.split(/\r?\n/)) {
       const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(rawLine);
       if (!m) continue;
@@ -1323,6 +1963,82 @@ function collectPosixPsRows(): Array<{ readonly pid: number; readonly ppid: numb
   } catch {
     return [];
   }
+}
+
+function readPosixSessionIdForPid(pid: number): string | undefined {
+  if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(pid) || pid <= 1) {
+    return undefined;
+  }
+  try {
+    const res = Bun.spawnSync(['ps', '-o', 'sess=', '-p', String(pid)], {
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'ignore',
+    });
+    if (res.exitCode !== 0) return undefined;
+    const token = new TextDecoder().decode(res.stdout).trim();
+    return token && token !== '0' ? token : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Accept an initial POSIX session token captured at spawn ONLY when verified distinct from
+ * GoodVibes's own session ID (`ownSess`). Immediately after `Bun.spawn`, a `setsid`/`perl`
+ * wrapper may not have called `setsid()` yet and still reports `ownSess`; returning `undefined`
+ * defers session lookup to live `ps` rows once `setsid()` has executed.
+ */
+export function resolveIsolatedPosixLeaderSessionId(
+  candidateSess: string | undefined,
+  ownSess: string | undefined,
+): string | undefined {
+  if (!candidateSess || candidateSess === '0') return undefined;
+  if (!ownSess || ownSess === '0') return undefined;
+  return candidateSess !== ownSess ? candidateSess : undefined;
+}
+
+function readIsolatedPosixSessionIdForPid(pid: number): string | undefined {
+  if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(pid) || pid <= 1) {
+    return undefined;
+  }
+  const ownSess = readPosixSessionIdForPid(process.pid);
+  if (!ownSess) return undefined;
+  const candidateSess = readPosixSessionIdForPid(pid);
+  return resolveIsolatedPosixLeaderSessionId(candidateSess, ownSess);
+}
+
+function wrapPipeFallbackWithSetsid(
+  spawnArgv: readonly string[],
+  sandboxedWithBwrap: boolean,
+): { readonly argv: readonly string[]; readonly isolatedSession: boolean } {
+  if (sandboxedWithBwrap || process.platform === 'win32') {
+    return { argv: spawnArgv, isolatedSession: false };
+  }
+  const setsidBin = Bun.which('setsid');
+  if (setsidBin) {
+    return {
+      argv: process.platform === 'linux' ? [setsidBin, '--', ...spawnArgv] : [setsidBin, ...spawnArgv],
+      isolatedSession: true,
+    };
+  }
+  const perlBin = Bun.which('perl');
+  if (perlBin) {
+    return {
+      argv: [perlBin, '-MPOSIX', '-e', 'POSIX::setsid(); exec { $ARGV[0] } @ARGV or exit 127', '--', ...spawnArgv],
+      isolatedSession: true,
+    };
+  }
+  if (process.platform === 'linux') {
+    const python3Bin = Bun.which('python3');
+    if (python3Bin) {
+      return {
+        argv: [python3Bin, '-c', 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])', ...spawnArgv],
+        isolatedSession: true,
+      };
+    }
+  }
+  return { argv: spawnArgv, isolatedSession: false };
 }
 
 function collectBsdDescendantPids(rootPid: number): number[] {
@@ -1356,12 +2072,27 @@ function collectBsdDescendantPids(rootPid: number): number[] {
   return order;
 }
 
-function collectBsdSessionOrphans(sessionLeaderPid: number): TrackedProcess[] {
-  if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(sessionLeaderPid) || sessionLeaderPid <= 1) {
+export function selectBsdSessionOrphansFromRows(
+  rows: readonly PosixPsRow[],
+  sessionLeaderPid: number,
+  ownPid: number,
+  leaderSessionId?: string,
+): TrackedProcess[] {
+  if (rows.length === 0 || !Number.isInteger(sessionLeaderPid) || sessionLeaderPid <= 1) {
     return [];
   }
-  const rows = collectPosixPsRows();
-  if (rows.length === 0) return [];
+  const ownSess = rows.find((r) => r.pid === ownPid)?.sess;
+  const validInitialLeaderSess =
+    leaderSessionId && leaderSessionId !== '0' && leaderSessionId !== ownSess
+      ? leaderSessionId
+      : undefined;
+  const resolvedLeaderSess =
+    validInitialLeaderSess
+    ?? rows.find((r) => r.pid === sessionLeaderPid)?.sess;
+  const safeLeaderSess =
+    resolvedLeaderSess && resolvedLeaderSess !== '0' && resolvedLeaderSess !== ownSess
+      ? resolvedLeaderSess
+      : undefined;
   const childrenByParent = new Map<number, number[]>();
   const seeds: number[] = [];
   for (const row of rows) {
@@ -1371,11 +2102,13 @@ function collectBsdSessionOrphans(sessionLeaderPid: number): TrackedProcess[] {
       childrenByParent.set(row.ppid, list);
     }
     list.push(row.pid);
-    if (row.pgid === sessionLeaderPid && row.pid !== process.pid && row.pid !== sessionLeaderPid) {
+    const matchesPgid = row.pgid === sessionLeaderPid;
+    const matchesSess = safeLeaderSess !== undefined && row.sess === safeLeaderSess;
+    if ((matchesPgid || matchesSess) && row.pid !== ownPid && row.pid !== sessionLeaderPid) {
       seeds.push(row.pid);
     }
   }
-  const visited = new Set<number>([sessionLeaderPid, process.pid]);
+  const visited = new Set<number>([sessionLeaderPid, ownPid]);
   const order: TrackedProcess[] = [];
   const walk = (pid: number): void => {
     const children = childrenByParent.get(pid);
@@ -1397,6 +2130,14 @@ function collectBsdSessionOrphans(sessionLeaderPid: number): TrackedProcess[] {
   return order;
 }
 
+function collectBsdSessionOrphans(sessionLeaderPid: number, leaderSessionId?: string): TrackedProcess[] {
+  if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(sessionLeaderPid) || sessionLeaderPid <= 1) {
+    return [];
+  }
+  const rows = collectPosixPsRows();
+  return selectBsdSessionOrphansFromRows(rows, sessionLeaderPid, process.pid, leaderSessionId);
+}
+
 function snapshotProcessSubtree(rootPid: number, expectedRootStartTime?: string): TrackedProcess[] {
   if (process.platform === 'linux') {
     if (expectedRootStartTime !== undefined && readLinuxProcStartTime(rootPid) !== expectedRootStartTime) {
@@ -1414,12 +2155,16 @@ function snapshotProcessSubtree(rootPid: number, expectedRootStartTime?: string)
   return [];
 }
 
-function collectSessionOrphans(sessionLeaderPid: number, leaderStartTime?: string): TrackedProcess[] {
+function collectSessionOrphans(
+  sessionLeaderPid: number,
+  leaderStartTime?: string,
+  leaderSessionId?: string,
+): TrackedProcess[] {
   if (process.platform === 'linux') {
     return collectLinuxSessionOrphans(sessionLeaderPid, leaderStartTime);
   }
   if (process.platform !== 'win32') {
-    return collectBsdSessionOrphans(sessionLeaderPid);
+    return collectBsdSessionOrphans(sessionLeaderPid, leaderSessionId);
   }
   return [];
 }
@@ -1662,6 +2407,7 @@ export class PtyManager {
       info: entry.info,
       buffer: entry.buffer,
       totalChars: entry.totalChars,
+      ...(entry.hasRedactedVtEdit ? { hasRedactedVtEdit: true } : {}),
     });
     while (this.exitedSessions.size > MAX_EXITED_PTY_SNAPSHOTS) {
       const oldestKey = this.exitedSessions.keys().next().value;
@@ -1868,12 +2614,11 @@ export class PtyManager {
     };
 
     const spawnPipeFallback = (): void => {
-      // Wrap non-bwrap Linux pipe-fallback shells with `setsid` so they own a dedicated
-      // session/process group (`sid === pid`, `pgrp === pid`) and background children can be
-      // safely reaped with PID-reuse starttime checks on both normal exit and kill().
-      const pipeSetsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
-      const pipeSpawnArgv = pipeSetsidBin ? [pipeSetsidBin, '--', ...spawnArgv] : spawnArgv;
-      const proc = Bun.spawn(pipeSpawnArgv, {
+      // Wrap non-bwrap POSIX pipe-fallback shells in a new session (`setsid`, or `perl`/`python3`
+      // `POSIX::setsid()` / `os.setsid()` fallback on macOS/BSD and minimal Linux hosts) so they own
+      // a dedicated session/process group and background children can be safely reaped on exit/kill.
+      const wrappedPipe = wrapPipeFallbackWithSetsid(spawnArgv, wrapped.sandboxedWithBwrap);
+      const proc = Bun.spawn([...wrappedPipe.argv], {
         cwd,
         env,
         stdin: 'pipe',
@@ -1881,11 +2626,12 @@ export class PtyManager {
         stderr: 'pipe',
       });
       const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
+      const leaderSessionId = typeof proc.pid === 'number' && proc.pid > 1 ? readIsolatedPosixSessionIdForPid(proc.pid) : undefined;
       const isProcessGroupLeader =
         typeof proc.pid === 'number'
         && proc.pid > 1
         && proc.pid !== process.pid
-        && (pipeSetsidBin !== null || rootStat?.pgrp === proc.pid);
+        && (wrappedPipe.isolatedSession || rootStat?.pgrp === proc.pid);
       const cancelReaders: Array<() => void> = [];
       entry = {
         info: {
@@ -1908,6 +2654,7 @@ export class PtyManager {
         totalChars: 0,
         cancelReaders,
         ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
+        ...(leaderSessionId !== undefined ? { leaderSessionId } : {}),
         isProcessGroupLeader,
         exited: false,
         killed: false,
@@ -1992,6 +2739,7 @@ export class PtyManager {
         } else {
           isNativePty = true;
           const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
+          const leaderSessionId = typeof proc.pid === 'number' && proc.pid > 1 ? readIsolatedPosixSessionIdForPid(proc.pid) : undefined;
           entry = {
             info: {
               ptyId,
@@ -2012,6 +2760,7 @@ export class PtyManager {
             rawTail: '',
             totalChars: 0,
             ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
+            ...(leaderSessionId !== undefined ? { leaderSessionId } : {}),
             isProcessGroupLeader: true,
             exited: false,
             killed: false,
@@ -2052,7 +2801,7 @@ export class PtyManager {
         && typeof rootPid === 'number'
         && rootPid > 1
       ) {
-        const earlyOrphans = collectSessionOrphans(rootPid, entry.rootStartTime);
+        const earlyOrphans = collectSessionOrphans(rootPid, entry.rootStartTime, entry.leaderSessionId);
         if (earlyOrphans.length > 0) {
           entry.exitOrphans = earlyOrphans;
         }
@@ -2112,7 +2861,7 @@ export class PtyManager {
             && typeof rootPid === 'number'
             && rootPid > 1
           ) {
-            for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
+            for (const item of collectSessionOrphans(rootPid, entry.rootStartTime, entry.leaderSessionId)) {
               if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
             }
           }
@@ -2142,7 +2891,7 @@ export class PtyManager {
                 && typeof rootPid === 'number'
                 && rootPid > 1
               ) {
-                for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
+                for (const item of collectSessionOrphans(rootPid, entry.rootStartTime, entry.leaderSessionId)) {
                   if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
                 }
               }
@@ -2253,7 +3002,7 @@ export class PtyManager {
     const redactedRaw = redactLocalText(entry?.buffer ?? '', secrets);
     const plainBefore = sanitizeTerminalOutput(redactedRaw);
     const plainBuffer = redactLocalText(plainBefore, secrets);
-    const vtBuffer = plainBefore !== plainBuffer
+    const vtBuffer = entry?.hasRedactedVtEdit || plainBefore !== plainBuffer
       ? plainBuffer
       : redactLocalText(stripDangerousTerminalEscapesStreaming({}, redactedRaw), secrets);
     return {
@@ -2320,12 +3069,18 @@ export class PtyManager {
         }
       }
       if (rootAliveBefore && typeof rootPid === 'number' && rootPid > 1) {
+        if (entry.leaderSessionId === undefined) {
+          const liveLeaderSess = readIsolatedPosixSessionIdForPid(rootPid);
+          if (liveLeaderSess !== undefined) {
+            entry.leaderSessionId = liveLeaderSess;
+          }
+        }
         for (const item of snapshotProcessSubtree(rootPid, entry.rootStartTime)) {
           trackedMap.set(item.pid, item);
         }
       }
       if (!rootPidRecycledBefore && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
-        for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
+        for (const item of collectSessionOrphans(rootPid, entry.rootStartTime, entry.leaderSessionId)) {
           if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
         }
       }
@@ -2353,7 +3108,7 @@ export class PtyManager {
         }
       }
       if (!rootPidRecycledAfter && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
-        for (const item of collectSessionOrphans(rootPid, entry.rootStartTime)) {
+        for (const item of collectSessionOrphans(rootPid, entry.rootStartTime, entry.leaderSessionId)) {
           if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
         }
       }
@@ -2385,7 +3140,7 @@ export class PtyManager {
           && typeof rootPid === 'number'
           && rootPid > 1
         ) {
-          const stragglers = collectSessionOrphans(rootPid, entry.rootStartTime).filter((p) => isSameProcessAlive(p));
+          const stragglers = collectSessionOrphans(rootPid, entry.rootStartTime, entry.leaderSessionId).filter((p) => isSameProcessAlive(p));
           if (stragglers.length > 0) {
             signalTrackedProcesses(stragglers, 'SIGKILL');
           }

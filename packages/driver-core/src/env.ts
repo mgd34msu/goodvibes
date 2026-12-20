@@ -82,7 +82,7 @@ export const AMBIENT_API_KEY_STRIP_KEYS: readonly string[] = [
   'AWS_SESSION_TOKEN',
 ];
 
-const AMBIENT_SECRET_KEY_RE = /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|AUTH)(?:$|_)/i;
+const AMBIENT_SECRET_KEY_RE = /^(?:PGPASSWORD|MYSQL_PWD)$|(?:^|_)(?:API_?KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_?KEYS?|ACCESS_?KEYS?|CREDENTIALS?|AUTH)(?:$|_)/i;
 
 function mergeCallerOverridesSafely(
   baseEnv: Readonly<Record<string, string | undefined>>,
@@ -370,12 +370,20 @@ export function resolveSafeProbeCwd(cwd?: string): string {
  * Critical macOS Keychain rule: omits `CLAUDE_CONFIG_DIR` when targeting default `~/.claude`,
  * while preserving non-default explicit or inherited `CLAUDE_CONFIG_DIR`.
  */
+function canonicalizeDirForCompare(p: string): string {
+  try {
+    return resolvePathPreservingSymlinksBeforeDotDot(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
 export function buildClaudeHarnessEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   options?: { readonly claudeConfigDir?: string | undefined; readonly extraOverrides?: Readonly<Record<string, string | undefined>> | undefined },
 ): Record<string, string> {
   const home = getEnvValueCaseInsensitive(baseEnv, 'HOME') || homedir();
-  const defaultClaudeDir = home ? resolve(join(home, '.claude')) : '';
+  const defaultClaudeDir = home ? canonicalizeDirForCompare(join(home, '.claude')) : '';
   const overrideConfigKeyPresent = options?.extraOverrides
     ? Object.keys(options.extraOverrides).some((k) => k.toUpperCase() === 'CLAUDE_CONFIG_DIR')
     : false;
@@ -387,11 +395,11 @@ export function buildClaudeHarnessEnv(
     options?.claudeConfigDir?.trim()
     || (overrideConfigKeyPresent ? overrideConfigDir : inheritedConfigDir);
   const expanded = rawDir ? expandTilde(rawDir, home) : '';
+  const canonicalExpanded = expanded && isAbsolute(expanded) ? canonicalizeDirForCompare(expanded) : '';
   const isDefaultClaudeDir = Boolean(
-    expanded
-    && isAbsolute(expanded)
+    canonicalExpanded
     && defaultClaudeDir
-    && sameDirPath(expanded, defaultClaudeDir),
+    && sameDirPath(canonicalExpanded, defaultClaudeDir),
   );
   const isNonDefaultProfile = Boolean(expanded && !isDefaultClaudeDir);
   const resolvedConfigDir = expanded
@@ -517,6 +525,14 @@ export const FORBIDDEN_MCP_ENV_KEYS_UPPER: ReadonlySet<string> = new Set([
   'OPENCODE_CONFIG_DIR',
   'OPENCODE_CONFIG_CONTENT',
   'OPENCODE_PERMISSION',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'CURL_CA_BUNDLE',
+  'REQUESTS_CA_BUNDLE',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
 ]);
 
 export function isForbiddenMcpEnvName(rawName: string): boolean {
@@ -842,7 +858,7 @@ export function resolveHarnessSandboxBinds(
   const rwCandidates: string[] = [];
   const roCandidates: string[] = [];
   if (home) {
-    const defaultClaudeDir = join(home, '.claude');
+    const defaultClaudeDir = expandHomePath(join(home, '.claude'));
     switch (driverId) {
       case 'claude-code': {
         const configDir = options?.claudeConfigDir?.trim() || getEnvValueCaseInsensitive(effectiveEnv, 'CLAUDE_CONFIG_DIR');

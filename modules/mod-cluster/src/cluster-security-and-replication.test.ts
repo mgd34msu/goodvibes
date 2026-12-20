@@ -102,7 +102,7 @@ function waitForPeerAuthenticated(
   transport: WsMeshTransport,
   peerId: string,
 ): Promise<void> {
-  if (transport.authenticatedPeerIds().includes(peerId)) return Promise.resolve();
+  if (transport.connectedPeerIds().includes(peerId)) return Promise.resolve();
   return new Promise<void>((resolve) => {
     const off = transport.onPeerAuthenticated((authedPeerId) => {
       if (authedPeerId === peerId) {
@@ -168,8 +168,12 @@ describe('mod-cluster — full v3 parity & security proofs', () => {
       await meshC.connectPeer({ peerId: 'node-a', url: listenA.url }, { localNodeId: 'node-c' });
       await meshC.connectPeer({ peerId: 'node-b', url: listenB.url }, { localNodeId: 'node-c' });
 
-      expect(meshB.connectedPeerIds()).toContain('node-a');
-      expect(meshC.connectedPeerIds()).toEqual(['node-a', 'node-b']);
+      expect(meshB.isOutboundPeer('node-a')).toBe(true);
+      expect(meshC.isOutboundPeer('node-a')).toBe(true);
+      expect(meshC.isOutboundPeer('node-b')).toBe(true);
+      // Pre-group outbound sockets are open at transport level but NOT mutually authenticated yet
+      expect(meshB.connectedPeerIds()).toEqual([]);
+      expect(meshC.connectedPeerIds()).toEqual([]);
 
       // 2. Bootstrap encrypted group on Node A and prove ZERO raw symmetric keys live in plaintext SQLite
       const created = await nodeA.createGroup({ name: 'Prod Cluster' });
@@ -181,7 +185,13 @@ describe('mod-cluster — full v3 parity & security proofs', () => {
       expect(allSqliteText).not.toContain('PRIVATE KEY');
       expect(allSqliteText).not.toContain('keyBase64Url');
       expect(allSqliteText).not.toContain('joinVerifier');
-      expect(metaRows.map((r) => r.key).sort()).toEqual(['group_id', 'group_name', 'join_key_fingerprint', 'synced']);
+      expect(metaRows.map((r) => r.key).sort()).toEqual([
+        'envelope_seq_floor',
+        'group_id',
+        'group_name',
+        'join_key_fingerprint',
+        'synced',
+      ]);
 
       // 3. Admit Node B (with Crockford typo aliases in gvj1 join key!) and Node C; reject wrong key + rate limit
       const keysB = generateNodeKeyBundle();
@@ -229,9 +239,11 @@ describe('mod-cluster — full v3 parity & security proofs', () => {
       expect(admitB.ok).toBe(true);
       if (!admitB.ok) throw new Error('expected admitB ok');
       const bAuthedAtA = waitForPeerAuthenticated(meshA, 'node-b');
+      const aAuthedAtB = waitForPeerAuthenticated(meshB, 'node-a');
       const joinB = nodeB.joinFromAdmissionBundle({ nodeKeys: keysB, bundle: admitB.bundle });
       expect(joinB.ok).toBe(true);
-      await bAuthedAtA;
+      await Promise.all([bAuthedAtA, aAuthedAtB]);
+      expect(meshB.connectedPeerIds()).toContain('node-a');
 
       const bSeesCAdmit = waitForCondition(meshB, () => nodeB.listMembers().some((m) => m.nodeId === 'node-c'));
       const admitC = await nodeA.admitMember({
@@ -244,9 +256,13 @@ describe('mod-cluster — full v3 parity & security proofs', () => {
       expect(admitC.ok).toBe(true);
       if (!admitC.ok) throw new Error('expected admitC ok');
       const cAuthedAtA = waitForPeerAuthenticated(meshA, 'node-c');
+      const aAuthedAtC = waitForPeerAuthenticated(meshC, 'node-a');
+      const bAuthedAtC = waitForPeerAuthenticated(meshC, 'node-b');
       const joinC = nodeC.joinFromAdmissionBundle({ nodeKeys: keysC, bundle: admitC.bundle });
       expect(joinC.ok).toBe(true);
-      await Promise.all([bSeesCAdmit, cAuthedAtA]);
+      await Promise.all([bSeesCAdmit, cAuthedAtA, aAuthedAtC, bAuthedAtC]);
+
+      expect(meshC.connectedPeerIds()).toEqual(['node-a', 'node-b']);
 
       expect(nodeB.listMembers().map((m) => m.nodeId)).toEqual(['node-a', 'node-b', 'node-c']);
 

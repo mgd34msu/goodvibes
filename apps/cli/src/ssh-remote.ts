@@ -1766,5 +1766,24 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
     }
   }
 
+  // Lock the ToolRegistry fail-closed so mid-session module activation, MCP server
+  // registration, or plugin reloads can NEVER register local tools or overwrite remote
+  // SSH tool wrappers after startup.
+  const lockedRemoteTools = new Set<string>(overridden);
+  const originalRegister = registry.register.bind(registry);
+  registry.register = (tool: CoreToolDefinition): void => {
+    if (!SSH_SAFE_TOOL_ALLOWLIST.has(tool.name) || lockedRemoteTools.has(tool.name)) {
+      throw new Error(
+        `Refused registering local tool "${tool.name}" while --ssh remote-only isolation is active`,
+      );
+    }
+    originalRegister(tool);
+  };
+  registry.registerModuleTool = (reg): void => {
+    throw new Error(
+      `Refused registering module tool "${reg.name}" while --ssh remote-only isolation is active`,
+    );
+  };
+
   return overridden;
 }

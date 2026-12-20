@@ -551,6 +551,8 @@ export function createPaymentsModule(
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly hasAnyExposedSession?: (() => boolean) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+    readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+    readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly cardSecrets?: CardSecretPort | undefined;
@@ -725,17 +727,57 @@ export function createPaymentsModule(
         .refine((s) => ISO_4217_CURRENCY_RE.test(s), {
           message: 'Invalid currency code: expected a 3-letter ISO-4217 code (e.g. USD, EUR, JPY).',
         });
+      const hasSessionsTable = (): boolean => {
+        try {
+          const row = db.query<{ name: string }, []>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'",
+          ).get();
+          return row !== null;
+        } catch {
+          return false;
+        }
+      };
+      const isVerifiedSession = (sessionId: string): boolean => {
+        if (options?.isKnownSession) {
+          return Boolean(options.isKnownSession(sessionId));
+        }
+        if (hasSessionsTable()) {
+          try {
+            const row = db.query<{ status: string }, [string]>(
+              'SELECT status FROM sessions WHERE id = ?',
+            ).get(sessionId);
+            return row !== null && row.status !== 'closed';
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      };
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
         if (sessionId !== undefined && sessionId.trim().length === 0) {
           throw new Error(`Refused ${method}: sessionId cannot be empty or whitespace-only.`);
         }
         const normalized = sessionId?.trim();
-        if (options?.isNonOwnerSession?.(normalized ?? '')) {
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
+          throw new Error(`Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
+        }
+        const effectiveSessionId = normalized ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session${normalized ? ` "${normalized}"` : ''} cannot execute payment operations.`,
+            `Refused ${method}: non-owner / peer-exposed session${effectiveSessionId ? ` "${effectiveSessionId}"` : ''} cannot execute payment operations.`,
           );
         }
-        return normalized;
+        return effectiveSessionId;
+      };
+      const assertVerifiedSession = (method: string, sessionId: string, checkActiveExposure: boolean): void => {
+        const hasSessionVerifier = options?.isKnownSession !== undefined || hasSessionsTable();
+        if (checkActiveExposure && options?.hasAnyExposedSession?.() && !isVerifiedSession(sessionId)) {
+          throw new Error(`Refused ${method}: unverified sessionId "${sessionId}" cannot bypass active untrusted exposure.`);
+        }
+        if (hasSessionVerifier && !isVerifiedSession(sessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${sessionId}".`);
+        }
       };
       const s = getStore();
       const w = getWindows();
@@ -809,7 +851,9 @@ export function createPaymentsModule(
           if (sessionId && sessionExposed) {
             throw new Error(`Refused autonomous purchase for exposed session "${sessionId}" — clear untrusted exposure or confirm directly outside the exposed turn.`);
           }
-          if (!sessionId && options?.hasAnyExposedSession?.()) {
+          if (sessionId) {
+            assertVerifiedSession('payments.recordPurchase', sessionId, true);
+          } else if (options?.hasAnyExposedSession?.()) {
             throw new Error('Refused purchase without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
           }
           return getStore().recordPurchase({
@@ -891,6 +935,7 @@ export function createPaymentsModule(
         }),
         handler: async (p) => {
           const sessionId = assertOwnerSession('payments.verifyCheckout', p.sessionId)!;
+          assertVerifiedSession('payments.verifyCheckout', sessionId, false);
           assertNoRawCardOrCvv(p.requestedStore, 'requestedStore');
           assertNoRawCardOrCvv(p.domain, 'domain');
           assertNoRawCardOrCvv(p.merchantName, 'merchantName');
@@ -1049,9 +1094,10 @@ export function createPaymentsModule(
           ttlMs: z.number().int().positive().optional(),
         }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('payments.card.setSecurityCode', p.sessionId)!;
           const transport = options?.resolveEntryTransport?.('payments.card.setSecurityCode') ?? 'remote-unpaired';
           assertAllowedCardEntryTransport(transport);
+          const sessionId = assertOwnerSession('payments.card.setSecurityCode', p.sessionId)!;
+          assertVerifiedSession('payments.card.setSecurityCode', sessionId, false);
           const profile = getStore().listProfiles().find((pr) => pr.id === p.profileId);
           if (!profile) throw new Error(`Unknown payment profile: ${p.profileId}`);
           cardStore.setEphemeralSecurityCode(sessionId, p.profileId, p.securityCode, p.ttlMs);
@@ -1099,6 +1145,9 @@ export function createPaymentsModule(
         }),
         handler: async (p) => {
           const sessionId = assertOwnerSession('payments.checkout.reprice', p.sessionId);
+          if (sessionId) {
+            assertVerifiedSession('payments.checkout.reprice', sessionId, false);
+          }
           assertNoRawCardOrCvv(p.approvedItemsSummary, 'approvedItemsSummary');
           assertNoRawCardOrCvv(p.reason, 'reason');
           if (redactor.containsLiveMaterial(JSON.stringify({ approvedItemsSummary: p.approvedItemsSummary, reason: p.reason }), sessionId)) {
@@ -1181,6 +1230,7 @@ export function createPaymentsModule(
           }
 
           const sessionId = assertOwnerSession('payments.windows.open', p.sessionId)!;
+          assertVerifiedSession('payments.windows.open', sessionId, true);
           const sessionExposed = Boolean(
             options?.isSessionExposed?.(sessionId)
             || options?.taintLedger?.hasSources(sessionId)
@@ -1457,7 +1507,8 @@ export function createPaymentsModule(
           }),
         }),
         handler: async (p) => {
-          assertOwnerSession('payments.checkout.fillCard', p.sessionId);
+          const sessionId = assertOwnerSession('payments.checkout.fillCard', p.sessionId)!;
+          assertVerifiedSession('payments.checkout.fillCard', sessionId, false);
           // Owner-approved window already gates authorization; browsing the merchant checkout page
           // exposes sessionId by definition, so we verify active owner-approved decision rather than deadlocking on exposure.
           const engine = options?.browserEngine?.();
@@ -1570,7 +1621,8 @@ export function createPaymentsModule(
           requireLiveCardFilled: z.boolean().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('payments.checkout.submit', p.sessionId);
+          const sessionId = assertOwnerSession('payments.checkout.submit', p.sessionId)!;
+          assertVerifiedSession('payments.checkout.submit', sessionId, false);
           // Owner-approved window gates final submit; never deadlock on merchant-page exposure.
           const engine = options?.browserEngine?.();
           if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to submit browser checkouts.');

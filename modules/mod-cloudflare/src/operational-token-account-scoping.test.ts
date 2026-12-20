@@ -222,8 +222,9 @@ describe('mod-cloudflare', () => {
     await accessMgrB.listApps('acc_B');
     expect(observedAuthHeaders.every((c) => c.token === vaultApiSecret)).toBe(true);
 
-    // 6. Explicit apiTokenRef override still works when caller explicitly requests it
-    const explicitResolved = await resolveApiToken(
+    // 6. Explicit apiTokenRef pointing at GOODVIBES_CLOUDFLARE_OPERATIONAL_TOKEN MUST enforce
+    //    account scoping (fail closed for foreign acc_B, succeed for owning acc_A)
+    const explicitForeignResolved = await resolveApiToken(
       {
         secretStore: vault,
         env: envStore,
@@ -233,7 +234,22 @@ describe('mod-cloudflare', () => {
       },
       { accountId: 'acc_B', apiTokenRef: formatVaultSecretRef(CLOUDFLARE_OPERATIONAL_TOKEN_KEY) },
     );
-    expect(explicitResolved).toEqual({
+    expect(explicitForeignResolved).toEqual({
+      value: null,
+      tier: 'missing',
+      key: CLOUDFLARE_OPERATIONAL_TOKEN_KEY,
+    });
+    const explicitOwningResolved = await resolveApiToken(
+      {
+        secretStore: vault,
+        env: envStore,
+        allowEnvFallback: true,
+        readConfig: () => mgr.state.readConfig(),
+        readOperationalTokenRecord: () => mgr.operationalTokens.readRecord(),
+      },
+      { accountId: 'acc_A', apiTokenRef: formatVaultSecretRef(CLOUDFLARE_OPERATIONAL_TOKEN_KEY) },
+    );
+    expect(explicitOwningResolved).toEqual({
       value: opSecretA,
       tier: 'vault',
       key: CLOUDFLARE_OPERATIONAL_TOKEN_KEY,

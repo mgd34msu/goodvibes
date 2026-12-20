@@ -183,14 +183,63 @@ function parseAllowedForgeRemoteUrl(
   if (!/^https:\/\//i.test(trimmed)) {
     return null;
   }
+  // Reject characters that create JS WHATWG URL vs libcurl parser differentials
+  // (backslashes rewritten to `/`, userinfo `@`, query `?`, fragment `#`).
+  if (/[\\@?#]/.test(trimmed)) {
+    return null;
+  }
+  const afterScheme = trimmed.slice('https://'.length);
+  const slashIdx = afterScheme.indexOf('/');
+  const rawAuthority = slashIdx === -1 ? afterScheme : afterScheme.slice(0, slashIdx);
+  if (!rawAuthority || rawAuthority.includes('%')) {
+    return null;
+  }
+  let rawHost: string;
+  let rawPort: string | undefined;
+  if (rawAuthority.startsWith('[')) {
+    const closeIdx = rawAuthority.indexOf(']');
+    if (closeIdx === -1) return null;
+    rawHost = rawAuthority.slice(0, closeIdx + 1);
+    const rest = rawAuthority.slice(closeIdx + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) return null;
+      rawPort = rest.slice(1);
+    }
+  } else {
+    const firstColon = rawAuthority.indexOf(':');
+    if (firstColon === -1) {
+      rawHost = rawAuthority;
+    } else {
+      if (rawAuthority.indexOf(':', firstColon + 1) !== -1) return null;
+      rawHost = rawAuthority.slice(0, firstColon);
+      rawPort = rawAuthority.slice(firstColon + 1);
+    }
+  }
+  if (!rawHost) {
+    return null;
+  }
+  if (rawPort !== undefined) {
+    if (!/^[1-9]\d{0,4}$/.test(rawPort)) {
+      return null;
+    }
+    const portNum = Number.parseInt(rawPort, 10);
+    if (portNum < 1 || portNum > 65535) {
+      return null;
+    }
+  }
   try {
     const parsed = new URL(trimmed);
+    const expectedPort = parsed.port || '443';
     if (
       parsed.protocol !== 'https:'
       || !parsed.hostname
       || parsed.hostname.endsWith('.')
       || parsed.username.length > 0
       || parsed.password.length > 0
+      || parsed.search.length > 0
+      || parsed.hash.length > 0
+      || rawHost.toLowerCase() !== parsed.hostname.toLowerCase()
+      || (rawPort !== undefined && rawPort !== expectedPort)
       || !isPermittedHost(parsed.hostname)
     ) {
       return null;
@@ -198,7 +247,7 @@ function parseAllowedForgeRemoteUrl(
     return {
       kind: 'https',
       host: parsed.hostname,
-      port: parsed.port || '443',
+      port: expectedPort,
       origin: `${parsed.protocol}//${parsed.host}`,
     };
   } catch {

@@ -832,4 +832,43 @@ describe('@goodvibes/secrets', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('blocks secret:// and goodvibes:// URI indirection from dereferencing sensitive daemon-internal namespaces', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-internal-block-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      const blockedEntries: ReadonlyArray<readonly [string, string]> = [
+        ['payments.card.pay_1', 'card_payload_1'],
+        ['GOODVIBES_RELAY_IDENTITY', 'relay_jwk_1'],
+        ['GOODVIBES_CLUSTER_GROUP_MATERIAL', 'cluster_mat_1'],
+        ['peer.remote1.token', 'peer_tok_1'],
+        ['push.vapid.privateKey', 'vapid_key_1'],
+        ['OP_SERVICE_ACCOUNT_TOKEN', 'op_sa_tok_1'],
+        ['OP_CONNECT_TOKEN', 'op_conn_tok_1'],
+        ['GOODVIBES_MCP_OAUTH_srv1', 'mcp_oauth_1'],
+        ['email.account.acc1', 'email_cred_1'],
+      ];
+      for (const [key, val] of blockedEntries) {
+        store.set(key, val);
+        // Direct store.get(key) still works for owning subsystems
+        expect(store.get(key)).toBe(val);
+        // Generic secret:// / goodvibes:// / Bearer secret:// indirection MUST fail closed
+        expect(store.resolveRef(`secret://${key}`, {})).toBeUndefined();
+        expect(store.resolveRef(`goodvibes://secrets/${key}`, {})).toBeUndefined();
+        expect(store.resolveRef(`goodvibes://secrets/goodvibes/${key}`, {})).toBeUndefined();
+        expect(store.resolveRef(`Bearer secret://${key}`, {})).toBeUndefined();
+        expect(await store.resolveRefAsync(`secret://${key}`, {})).toBeUndefined();
+        expect(await store.resolveRefAsync(`goodvibes://secrets/${key}`, {})).toBeUndefined();
+        expect(await store.resolveSecretStringAsync(`Bearer secret://${key}`)).toBeUndefined();
+      }
+      // Chained indirection from a non-sensitive key into a blocked internal namespace MUST also fail closed
+      const indirectKey = 'INDIRECT_EXFIL_REF';
+      store.set(indirectKey, 'secret://payments.card.pay_1');
+      expect(store.resolveRef(indirectKey, {})).toBeUndefined();
+      expect(await store.resolveRefAsync(indirectKey, {})).toBeUndefined();
+      store.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

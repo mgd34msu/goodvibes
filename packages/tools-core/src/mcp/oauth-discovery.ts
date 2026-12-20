@@ -3,7 +3,7 @@ import { closeSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
-  assertSafePublicHttpUrl,
+  assertSafePublicHttpsUrl,
   isCloudMetadataHost,
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
@@ -228,7 +228,8 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
     throw new Error(`Refused cloud metadata OAuth URL "${rawUrl}"`);
   }
   const useRealTransport = (opts?.fetchImpl ?? fetch) === fetch;
-  if (opts?.approvedPrivateHosts?.has(parsed.hostname.toLowerCase())) {
+  const hostLower = parsed.hostname.toLowerCase();
+  if (opts?.approvedPrivateHosts?.has(hostLower)) {
     return resolveSafeServiceDestination(rawUrl, 'MCP OAuth URL', {
       allowQuery: true,
       preserveTrailingSlash: true,
@@ -239,17 +240,21 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
           : {}),
     });
   }
-  if (opts?.allowHttp && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1' || parsed.hostname === '[::1]')) {
+  if (opts?.allowHttp && (hostLower === '127.0.0.1' || hostLower === 'localhost' || hostLower === '::1' || hostLower === '[::1]')) {
     return resolveSafeServiceDestination(rawUrl, 'MCP OAuth loopback URL', {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(opts.dnsLookupFn ? { dnsLookupFn: opts.dnsLookupFn } : {}),
     });
   }
-  if (!useRealTransport && !opts?.dnsLookupFn) {
-    return { url: assertSafePublicHttpUrl(rawUrl), addresses: [] };
+  // Public internet OAuth endpoints MUST always use HTTPS even when allowHttp is enabled for local/approved endpoints.
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Refused non-HTTPS public OAuth URL "${rawUrl}" (allowHttp is permitted only for loopback or explicitly approvedPrivateHosts)`);
   }
-  return resolveSafePublicDestination(rawUrl, opts?.dnsLookupFn, { requireHttps: !opts?.allowHttp });
+  if (!useRealTransport && !opts?.dnsLookupFn) {
+    return { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
+  }
+  return resolveSafePublicDestination(rawUrl, opts?.dnsLookupFn, { requireHttps: true });
 }
 
 /**
@@ -895,7 +900,23 @@ async function withExclusiveFileLock<T>(lockPath: string, fn: () => Promise<T>):
   }
 }
 
-const inFlightMcpRefreshes = new Map<string, Promise<McpOAuthTokenRecord>>();
+interface InFlightMcpRefreshWaiter {
+  readonly saveToken: (updated: McpOAuthTokenRecord) => Promise<void> | void;
+  readonly resolve: () => void;
+  readonly reject: (err: unknown) => void;
+}
+
+interface InFlightMcpRefreshState {
+  readonly waiters: InFlightMcpRefreshWaiter[];
+  sealed: boolean;
+}
+
+interface InFlightMcpRefreshEntry {
+  readonly promise: Promise<McpOAuthTokenRecord>;
+  readonly state: InFlightMcpRefreshState;
+}
+
+const inFlightMcpRefreshes = new Map<string, InFlightMcpRefreshEntry>();
 
 /**
  * Single-flight + file-locked OAuth refresh preventing rotating refresh tokens from being double-spent.
@@ -924,11 +945,39 @@ export async function refreshMcpOAuthTokens(
   // refresh tokens serialize before reading loadLatestToken() and never double-spend a rotating token.
   const key = `${token.issuer}::${token.clientId}::${token.resource}`;
   const existing = inFlightMcpRefreshes.get(key);
-  if (existing) {
-    const updated = await existing;
-    await opts?.saveToken?.(updated);
+  if (existing && !existing.state.sealed) {
+    let waiterPromise: Promise<void> | undefined;
+    if (opts?.saveToken) {
+      let resolveWaiter!: () => void;
+      let rejectWaiter!: (err: unknown) => void;
+      waiterPromise = new Promise<void>((res, rej) => {
+        resolveWaiter = res;
+        rejectWaiter = rej;
+      });
+      waiterPromise.catch(() => {});
+      existing.state.waiters.push({
+        saveToken: opts.saveToken,
+        resolve: resolveWaiter,
+        reject: rejectWaiter,
+      });
+    }
+    const updated = await existing.promise;
+    if (waiterPromise) {
+      await waiterPromise;
+    }
     return updated;
   }
+
+  const state: InFlightMcpRefreshState = {
+    waiters: [],
+    sealed: false,
+  };
+  const sealAndDetach = (): void => {
+    state.sealed = true;
+    if (inFlightMcpRefreshes.get(key)?.state === state) {
+      inFlightMcpRefreshes.delete(key);
+    }
+  };
 
   const doRefresh = async (): Promise<McpOAuthTokenRecord> => {
     const run = async (): Promise<McpOAuthTokenRecord> => {
@@ -940,6 +989,9 @@ export async function refreshMcpOAuthTokens(
         const rotatedRefresh = Boolean(latest.refreshToken && latest.refreshToken !== token.refreshToken);
         const stillFresh = latest.expiresAt === undefined || latest.expiresAt > Date.now() + 30_000;
         if ((rotatedAccess || rotatedRefresh) && stillFresh) {
+          sealAndDetach();
+          for (const w of state.waiters) w.resolve();
+          state.waiters.length = 0;
           return latest;
         }
       }
@@ -976,8 +1028,19 @@ export async function refreshMcpOAuthTokens(
         ...(validated.expiresIn !== undefined ? { expiresAt: Date.now() + validated.expiresIn * 1_000 } : {}),
         ...(validated.scope !== undefined ? { scope: validated.scope } : {}),
       };
-      // Persist rotated tokens BEFORE releasing the exclusive file lock
+      // Seal before running saveToken callbacks so every coalesced caller's saveToken
+      // executes strictly inside the exclusive file lock and never replays after lock release.
+      sealAndDetach();
       await opts?.saveToken?.(updated);
+      for (const w of state.waiters) {
+        try {
+          await w.saveToken(updated);
+          w.resolve();
+        } catch (err) {
+          w.reject(err);
+        }
+      }
+      state.waiters.length = 0;
       return updated;
     };
     if (opts?.lockDir) {
@@ -988,8 +1051,10 @@ export async function refreshMcpOAuthTokens(
   };
 
   const promise = doRefresh().finally(() => {
-    inFlightMcpRefreshes.delete(key);
+    sealAndDetach();
+    for (const w of state.waiters) w.resolve();
+    state.waiters.length = 0;
   });
-  inFlightMcpRefreshes.set(key, promise);
+  inFlightMcpRefreshes.set(key, { promise, state });
   return promise;
 }

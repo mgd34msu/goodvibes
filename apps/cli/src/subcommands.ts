@@ -140,10 +140,16 @@ export async function readHiddenSecretFromTty(
         if (done) return;
         done = true;
         inputStream.off('data', onData);
+        inputStream.off('end', onTerminate);
+        inputStream.off('close', onTerminate);
+        inputStream.off('error', onTerminate);
         try { inputStream.setRawMode?.(false); } catch { /* ignore */ }
         try { inputStream.pause?.(); } catch { /* ignore */ }
         out('\n');
         resolveSecret(val);
+      };
+      const onTerminate = (): void => {
+        cleanup(null);
       };
       const onData = (chunk: Buffer | string): void => {
         const s = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
@@ -166,6 +172,9 @@ export async function readHiddenSecretFromTty(
       try { inputStream.setRawMode?.(true); } catch { /* ignore */ }
       inputStream.resume?.();
       inputStream.on('data', onData);
+      inputStream.once('end', onTerminate);
+      inputStream.once('close', onTerminate);
+      inputStream.once('error', onTerminate);
     });
   }
   return new Promise<string | null>((resolveSecret) => {
@@ -174,11 +183,14 @@ export async function readHiddenSecretFromTty(
     const finish = (val: string | null): void => {
       if (done) return;
       done = true;
+      inputStream.off('error', onError);
       try { rl.close(); } catch { /* ignore */ }
       resolveSecret(val);
     };
+    const onError = (): void => finish(null);
     rl.once('line', (line) => finish(line.trim()));
     rl.once('close', () => finish(null));
+    inputStream.once('error', onError);
   });
 }
 
@@ -243,7 +255,7 @@ export async function handleServiceSubcommand(
   }
   if (action === 'uninstall') {
     const confirmed = await confirmDestructiveCliAction({
-      yes: Boolean(opts?.yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+      yes: Boolean(opts?.yes),
       isTty: opts?.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
       output: opts?.output ?? 'text',
       stdin: opts?.stdin,
@@ -582,7 +594,7 @@ export async function handleExtendedSubcommand(input: {
         return emitUsageError('Usage: goodvibes auth delete <KEY> [--yes]', output, out, errOut);
       }
       const confirmed = await confirmDestructiveCliAction({
-        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        yes: Boolean(yes),
         isTty,
         output,
         stdin,
@@ -650,7 +662,7 @@ export async function handleExtendedSubcommand(input: {
       if (!found) { errOut(`Fleet node not found: ${sanitizeDisplayText(subArgs[1])}\n`); return 2; }
       if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${sanitizeDisplayText(subArgs[1])}": ${found.ambiguous.map(sanitizeDisplayText).join(', ')}\n`); return 2; }
       const confirmed = await confirmDestructiveCliAction({
-        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        yes: Boolean(yes),
         isTty,
         output,
         stdin,
@@ -882,7 +894,7 @@ export async function handleExtendedSubcommand(input: {
         return emitUsageError('Usage: goodvibes memory delete <id> [--yes]', output, out, errOut);
       }
       const confirmed = await confirmDestructiveCliAction({
-        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        yes: Boolean(yes),
         isTty,
         output,
         stdin,
@@ -922,7 +934,7 @@ export async function handleExtendedSubcommand(input: {
         return emitUsageError('Usage: goodvibes knowledge delete <id> [--yes]', output, out, errOut);
       }
       const confirmed = await confirmDestructiveCliAction({
-        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        yes: Boolean(yes),
         isTty,
         output,
         stdin,
@@ -969,7 +981,7 @@ export async function handleExtendedSubcommand(input: {
         return emitUsageError('Usage: goodvibes hooks remove <id> [--yes]', output, out, errOut);
       }
       const confirmed = await confirmDestructiveCliAction({
-        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        yes: Boolean(yes),
         isTty,
         output,
         stdin,
@@ -995,7 +1007,7 @@ export async function handleExtendedSubcommand(input: {
         return emitUsageError('Usage: goodvibes schedules delete <id> [--yes]', output, out, errOut);
       }
       const confirmed = await confirmDestructiveCliAction({
-        yes: Boolean(yes || subArgs.includes('--yes') || subArgs.includes('-y')),
+        yes: Boolean(yes),
         isTty,
         output,
         stdin,

@@ -2268,8 +2268,9 @@ describe('origin and transport security', () => {
     };
 
     let seedDaemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
+    let portBlocker: ReturnType<typeof Bun.serve> | undefined;
     try {
-      // Seed enabled modules list: mod-remote-access -> mod-probe-after -> mod-startup-boom
+      // Seed enabled modules list: mod-remote-access -> mod-probe-after
       seedDaemon = await startDaemon({
         port: 0,
         host: '127.0.0.1',
@@ -2278,19 +2279,22 @@ describe('origin and transport security', () => {
         writeDiscoveryFile: false,
         customDrivers: [],
       });
-      const setRes = await callRpc(seedDaemon.url, seedDaemon.token, 'settings.set', {
-        key: 'modules.enabled',
-        value: ['mod-remote-access', 'mod-probe-after', 'mod-startup-boom'],
-      });
-      expect(setRes.ok).toBe(true);
+      seedDaemon.sink.setSetting('modules.enabled', ['mod-remote-access', 'mod-probe-after']);
       await seedDaemon.stop();
       seedDaemon = undefined;
 
-      // Second startup enables mod-remote-access, then mod-probe-after, then throws in mod-startup-boom
+      // Occupy the target port so startup fails on httpRouter.createBunServer() AFTER mod-remote-access and mod-probe-after have registered
+      portBlocker = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch: () => new Response('occupied'),
+      });
+
+      // Second startup enables mod-remote-access, then mod-probe-after, then throws EADDRINUSE on Bun.serve()
       let startupErr: unknown;
       try {
         await startDaemon({
-          port: 0,
+          port: portBlocker.port,
           host: '127.0.0.1',
           dataDir: dir,
           dbPath,
@@ -2303,10 +2307,10 @@ describe('origin and transport security', () => {
       }
 
       expect(startupErr).toBeInstanceOf(Error);
-      expect((startupErr as Error).message).toContain('simulated module startup failure after mod-remote-access');
       // If revokeBrowserSessions hit TDZ inside mod-remote-access dispose, disposeAll would abort before mod-probe-after!
       expect(probeDisposed).toBe(1);
     } finally {
+      portBlocker?.stop(true);
       await seedDaemon?.stop().catch(() => {});
       rmSync(dir, { recursive: true, force: true });
     }
@@ -2779,11 +2783,13 @@ describe('origin and transport security', () => {
       },
     };
 
+    const dataDir = join(dir, 'data');
+    mkdirSync(dataDir, { recursive: true });
     const daemon = await startDaemon({
       port: 0,
       host: '127.0.0.1',
-      dataDir: dir,
-      dbPath: join(dir, 'goodvibes.db'),
+      dataDir,
+      dbPath: join(dataDir, 'goodvibes.db'),
       writeDiscoveryFile: false,
       customDrivers: [stubDriver],
     });

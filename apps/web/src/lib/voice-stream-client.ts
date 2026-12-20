@@ -190,6 +190,9 @@ export class VoiceStreamClient {
     if (this.activeCaptureId) {
       await this.cancelCapture();
     }
+    if (this.disposed) {
+      return { mode: 'fallback', reason: 'Voice client disposed' };
+    }
     const gen = ++this.captureGeneration;
     try {
       const payload: Record<string, unknown> = {
@@ -257,6 +260,9 @@ export class VoiceStreamClient {
   async stopCaptureAndTranscribe(options?: {
     readonly provider?: 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
   }): Promise<{ readonly text: string; readonly capture: VoiceCaptureStopResult | null }> {
+    if (this.disposed) {
+      return { text: '', capture: null };
+    }
     const expectedGen = this.captureGeneration + 1;
     const capture = await this.stopCapture();
     if (!capture || capture.isSilent || !capture.wavBase64 || this.disposed) {
@@ -376,7 +382,7 @@ export class VoiceStreamClient {
     if (!sessionId || !delta) return 0;
     let totalQueued = 0;
     for (let offset = 0; offset < delta.length; offset += MAX_SPOKEN_PUSH_CHARS) {
-      if (this.activeSpokenSessionId !== sessionId) break;
+      if (this.disposed || this.activeSpokenSessionId !== sessionId) break;
       const slice = delta.slice(offset, offset + MAX_SPOKEN_PUSH_CHARS);
       const res = await this.client.call<{ queuedChunks?: number }>('voice.spoken.push', {
         sessionId,

@@ -649,6 +649,8 @@ describe('driver-acp', () => {
           const closeStdout = (): void => {
             try { controller?.close(); } catch { /* closed */ }
           };
+          let resolveExited!: (code: number) => void;
+          const exited = new Promise<number>((r) => { resolveExited = r; });
           return {
             stdin: {
               write(data: string | Uint8Array): number {
@@ -688,10 +690,11 @@ describe('driver-acp', () => {
               },
             },
             stdout,
-            exited: Promise.resolve(1),
+            exited,
             kill() {
               killed += 1;
               closeStdout();
+              resolveExited(1);
             },
           };
         },
@@ -909,9 +912,15 @@ describe('driver-acp', () => {
       (svc as unknown as { readonly sessionStopGenerations: Map<string, number> }).sessionStopGenerations;
 
     let releaseStart!: () => void;
+    let notifyStartEntered!: () => void;
+    let startEnteredPromise = new Promise<void>((resolve) => { notifyStartEntered = resolve; });
+    const resetStartBarrier = (): void => {
+      startEnteredPromise = new Promise<void>((resolve) => { notifyStartEntered = resolve; });
+    };
     let stopCalledCount = 0;
     const host = new AcpHostService(() => ({
       startSession: async (opts: { readonly sessionId: string }) => {
+        notifyStartEntered();
         await new Promise<void>((resolve) => { releaseStart = resolve; });
         return {
           driverId: 'acp',
@@ -930,22 +939,26 @@ describe('driver-acp', () => {
 
     // 2. Concurrent stopSession during in-flight startHostedSession cancels startup cleanly and deletes entry in finally
     const startPromise = host.startHostedSession({ sessionId: 's-inflight-1', cwd: '/tmp' });
-    await host.stopSession('s-inflight-1');
+    await startEnteredPromise;
+    const stopPromise = host.stopSession('s-inflight-1');
     expect(getStopGenMap(host).get('s-inflight-1')).toBe(1);
     releaseStart();
     await expect(startPromise).rejects.toThrow(/cancelled during startup/i);
+    await stopPromise;
     expect(stopCalledCount).toBe(1);
     expect(getStopGenMap(host).size).toBe(0);
     expect(host.getState('s-inflight-1')).toBeUndefined();
 
     // 3. Concurrent stopAll() during in-flight startHostedSession clears map and cancels startup cleanly
+    resetStartBarrier();
     const startPromise2 = host.startHostedSession({ sessionId: 's-inflight-2', cwd: '/tmp' });
-    await host.stopSession('s-inflight-2');
+    await startEnteredPromise;
+    const stopPromise2 = host.stopSession('s-inflight-2');
     expect(getStopGenMap(host).size).toBe(1);
-    await host.stopAll();
-    expect(getStopGenMap(host).size).toBe(0);
+    const stopAllPromise = host.stopAll();
     releaseStart();
     await expect(startPromise2).rejects.toThrow(/cancelled by stopAll\(\) during startup/i);
+    await Promise.all([stopPromise2, stopAllPromise]);
     expect(stopCalledCount).toBe(2);
     expect(getStopGenMap(host).size).toBe(0);
   });

@@ -49,6 +49,8 @@ interface PendingPermissionAsk {
   readonly overCapacity: boolean;
   emitCancelledOnWrite?: boolean | undefined;
   invalidReason?: string | undefined;
+  poisonTrackedId?: string | undefined;
+  poisonTrackedToolCallId?: string | undefined;
   finished: boolean;
   boundResponse?: AcpPermissionResponseResult | undefined;
   boundResponseText?: string | undefined;
@@ -67,6 +69,8 @@ function rpcIdKey(id: string | number): string {
 export class AcpPermissionWire {
   private readonly byId = new Map<string, PendingPermissionAsk>();
   private readonly byToolCallId = new Map<string, PendingPermissionAsk>();
+  private readonly poisonedIds = new Map<string, { count: number; reason: string }>();
+  private readonly poisonedToolCallIds = new Map<string, { count: number; reason: string }>();
   private readonly maxPending: number;
   private readonly onRefused?: ((reason: string, rpcId: string | number) => void) | undefined;
   private disposed = false;
@@ -78,6 +82,57 @@ export class AcpPermissionWire {
 
   get pendingCount(): number {
     return this.byId.size;
+  }
+
+  private trackPoison(
+    ask: PendingPermissionAsk,
+    reason: string,
+    trackId: boolean,
+    trackToolCallId: boolean,
+  ): void {
+    if (ask.finished) return;
+    if (trackId && !ask.poisonTrackedId) {
+      ask.poisonTrackedId = ask.idKey;
+      const existing = this.poisonedIds.get(ask.idKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        this.poisonedIds.set(ask.idKey, { count: 1, reason });
+      }
+    }
+    if (trackToolCallId && ask.toolCallId && !ask.poisonTrackedToolCallId) {
+      ask.poisonTrackedToolCallId = ask.toolCallId;
+      const existing = this.poisonedToolCallIds.get(ask.toolCallId);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        this.poisonedToolCallIds.set(ask.toolCallId, { count: 1, reason });
+      }
+    }
+  }
+
+  private releasePoison(ask: PendingPermissionAsk): void {
+    if (ask.poisonTrackedId) {
+      const entry = this.poisonedIds.get(ask.poisonTrackedId);
+      if (entry) {
+        entry.count -= 1;
+        if (entry.count <= 0) this.poisonedIds.delete(ask.poisonTrackedId);
+      }
+      ask.poisonTrackedId = undefined;
+    }
+    if (ask.poisonTrackedToolCallId) {
+      const entry = this.poisonedToolCallIds.get(ask.poisonTrackedToolCallId);
+      if (entry) {
+        entry.count -= 1;
+        if (entry.count <= 0) this.poisonedToolCallIds.delete(ask.poisonTrackedToolCallId);
+      }
+      ask.poisonTrackedToolCallId = undefined;
+    }
+  }
+
+  private finishAsk(ask: PendingPermissionAsk): void {
+    ask.finished = true;
+    this.releasePoison(ask);
   }
 
   private invalidateAsk(ask: PendingPermissionAsk, reason: string, emitCancelledOnWrite = false): void {
@@ -123,7 +178,7 @@ export class AcpPermissionWire {
     }
 
     if (this.disposed) {
-      ask.finished = true;
+      this.finishAsk(ask);
       const reason = ask.invalidReason ?? 'ACP permission wire disposed';
       this.onRefused?.(reason, ask.rpcId);
       return { sent: false, cancelledByFence: true, reason };
@@ -135,12 +190,12 @@ export class AcpPermissionWire {
     if (ask.overCapacity || ask.emitCancelledOnWrite) {
       const currentOwner = this.byId.get(ask.idKey);
       if (currentOwner && currentOwner !== ask) {
-        ask.finished = true;
+        this.finishAsk(ask);
         const reason = ask.invalidReason ?? 'ACP permission ask superseded';
         this.onRefused?.(reason, ask.rpcId);
         return { sent: false, cancelledByFence: true, reason };
       }
-      ask.finished = true;
+      this.finishAsk(ask);
       const reason = ask.invalidReason ?? `ACP pending permission ask capacity (${this.maxPending}) exceeded`;
       this.onRefused?.(reason, ask.rpcId);
       send({
@@ -154,14 +209,14 @@ export class AcpPermissionWire {
     // If a newer incarnation superseded this ask on the same rpcId, NEVER write a conflicting
     // frame for the shared rpcId and NEVER remove the newer incarnation from `byId`.
     if (this.byId.get(ask.idKey) !== ask) {
-      ask.finished = true;
+      this.finishAsk(ask);
       const reason = ask.invalidReason ?? 'ACP permission ask superseded';
       this.onRefused?.(reason, ask.rpcId);
       return { sent: false, cancelledByFence: true, reason };
     }
 
     const failAndCancel = (reason: string): AcpPermissionWriteResult => {
-      ask.finished = true;
+      this.finishAsk(ask);
       if (this.byId.get(ask.idKey) === ask) {
         this.byId.delete(ask.idKey);
       }
@@ -202,7 +257,7 @@ export class AcpPermissionWire {
       }
     }
 
-    ask.finished = true;
+    this.finishAsk(ask);
     this.byId.delete(ask.idKey);
     if (ask.toolCallId && this.byToolCallId.get(ask.toolCallId) === ask) {
       this.byToolCallId.delete(ask.toolCallId);
@@ -224,18 +279,33 @@ export class AcpPermissionWire {
     const ac = new AbortController();
 
     let collisionReason: string | undefined;
+    let collidedId = false;
+    let collidedToolCallId = false;
     const priorById = this.byId.get(idKey);
+    const poisonedById = this.poisonedIds.get(idKey);
     if (priorById) {
       collisionReason = `Duplicate ACP permission JSON-RPC id ${String(rpcId)}`;
+      collidedId = true;
+      this.trackPoison(priorById, collisionReason, true, Boolean(priorById.toolCallId));
       this.invalidateAsk(priorById, collisionReason);
+    } else if (poisonedById) {
+      collisionReason = poisonedById.reason;
+      collidedId = true;
     }
     if (toolCallId) {
       const priorByTool = this.byToolCallId.get(toolCallId);
+      const poisonedByTool = this.poisonedToolCallIds.get(toolCallId);
       if (priorByTool) {
-        collisionReason ??= `Duplicate ACP permission toolCallId ${toolCallId}`;
+        const toolReason = `Duplicate ACP permission toolCallId ${toolCallId}`;
+        collisionReason ??= toolReason;
+        collidedToolCallId = true;
         // If `priorByTool` has a distinct rpcId, keep it in `byId` so its write emits a single `cancelled` reply instead of hanging the peer
         const distinctRpcId = priorByTool.idKey !== idKey;
-        this.invalidateAsk(priorByTool, `Duplicate ACP permission toolCallId ${toolCallId}`, distinctRpcId);
+        this.trackPoison(priorByTool, toolReason, !distinctRpcId, true);
+        this.invalidateAsk(priorByTool, toolReason, distinctRpcId);
+      } else if (poisonedByTool) {
+        collisionReason ??= poisonedByTool.reason;
+        collidedToolCallId = true;
       }
     }
 
@@ -278,6 +348,7 @@ export class AcpPermissionWire {
 
     if (collisionReason) {
       ask.invalidReason = collisionReason;
+      this.trackPoison(ask, collisionReason, collidedId || true, Boolean(toolCallId && (collidedToolCallId || true)));
       ac.abort(new Error(collisionReason));
       return handle;
     }
@@ -339,5 +410,7 @@ export class AcpPermissionWire {
     }
     this.byId.clear();
     this.byToolCallId.clear();
+    this.poisonedIds.clear();
+    this.poisonedToolCallIds.clear();
   }
 }

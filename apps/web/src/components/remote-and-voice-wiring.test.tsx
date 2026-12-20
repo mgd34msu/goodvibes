@@ -105,7 +105,7 @@ describe('PreviewTunnel client helper & InspectorPanels wiring', () => {
     expect(() => buildPreviewTunnelWsUrl('http://127.0.0.1:4878', 70000)).toThrow(/Invalid preview tunnel port/i);
     expect(() => buildPreviewTunnelWsUrl('javascript:alert(1)', 3000)).toThrow(/Invalid daemon base URL/i);
 
-    expect(extractPreviewTargetPort('http://localhost:5173/app')).toEqual({ port: 5173, host: '127.0.0.1' });
+    expect(extractPreviewTargetPort('http://localhost:5173/app')).toEqual({ port: 5173, host: '127.0.0.1', path: '/app' });
     expect(extractPreviewTargetPort('http://[::1]:4173/')).toEqual({ port: 4173, host: '::1' });
   });
 
@@ -151,7 +151,7 @@ describe('PreviewTunnel client helper & InspectorPanels wiring', () => {
     expect(closedEvents).toEqual([{ code: 1000, reason: 'done' }]);
   });
 
-  test('InspectorPanels renders Tunnel Preview trigger when preview servers are discovered', () => {
+  test('InspectorPanels renders Tunnel Probe trigger when preview servers are discovered', () => {
     const fakeClient = {
       call: async () => ({}),
       getActiveRoute: () => ({ id: 'local', kind: 'loopback', url: 'ws://127.0.0.1:4878/ws' }),
@@ -183,7 +183,7 @@ describe('PreviewTunnel client helper & InspectorPanels wiring', () => {
         onNotify={noop}
       />,
     );
-    expect(html).toContain('Tunnel Preview');
+    expect(html).toContain('Tunnel Probe');
     expect(html).toContain('Vite Dev');
   });
 });

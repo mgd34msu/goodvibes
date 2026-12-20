@@ -568,13 +568,15 @@ export function extractCalibratedBandsFromRecord(
     const known = knownDecisions.get(name);
     const effectiveFloor = known ? Math.max(dec.accuracyFloor, known.accuracyFloor) : dec.accuracyFloor;
     if (dec.automaticAccuracy !== null && dec.automaticAccuracy < effectiveFloor) {
-      byDecision[name] = tightenYesNoBand(
-        Object.hasOwn(byDecision, name) ? byDecision[name] : undefined,
-        TIGHTENED_FALLBACK_BAND,
+      const tightenedFloor = tightenYesNoBand(normalized.default, TIGHTENED_FALLBACK_BAND);
+      const tightenedDecisionBand = tightenYesNoBand(
+        Object.hasOwn(byDecision, name) ? byDecision[name] : normalized.default,
+        tightenedFloor,
       );
+      byDecision[name] = tightenedDecisionBand;
       for (const key of Object.keys(byDecision)) {
         if (key.startsWith(`${name}.`)) {
-          byDecision[key] = tightenYesNoBand(byDecision[key], TIGHTENED_FALLBACK_BAND);
+          byDecision[key] = tightenYesNoBand(byDecision[key], tightenedDecisionBand);
         }
       }
       hasByDecision = true;

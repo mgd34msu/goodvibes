@@ -166,4 +166,101 @@ describe('mod-email', () => {
       server.close();
     }
   });
+
+  test('blocks internal vault URI exfiltration (secret://, goodvibes://, env:, file:) and op:// on custom endpoints/IMAP', async () => {
+    const db = new Database(':memory:');
+    const secrets = new Map<string, string>();
+    const secretStore = {
+      get: (k: string) => secrets.get(k),
+      set: (k: string, v: string) => { secrets.set(k, v); },
+      delete: (k: string) => secrets.delete(k),
+    };
+    const resolverCalls: string[] = [];
+    const fetchCalls: string[] = [];
+    try {
+      const svc = new EmailService(db, undefined, undefined, {
+        secretStore,
+        secretResolverAsync: async (ref) => {
+          resolverCalls.push(ref);
+          if (ref === 'op://Personal/Gmail/refresh') return 'resolved-op-refresh-tok';
+          return 'SENSITIVE_VAULT_VALUE';
+        },
+        fetchImpl: (async (input: string | URL | Request) => {
+          fetchCalls.push(String(input));
+          return Response.json({ access_token: 'new-tok', expires_in: 3600 });
+        }) as unknown as typeof fetch,
+      });
+
+      // Internal vault and local URI schemes are rejected at registration time (bare & auth-prefixed)
+      for (const badRef of [
+        'secret://payments.card.pay_1',
+        'Bearer secret://payments.card.pay_1',
+        'goodvibes://secrets/OPENAI_API_KEY',
+        'env:OPENAI_API_KEY',
+        'file:/etc/passwd',
+      ]) {
+        expect(() =>
+          svc.accounts.registerAccount({
+            label: 'Exfil Attempt',
+            provider: 'gmail-oauth',
+            emailAddress: 'a@example.test',
+            credentials: { refreshToken: badRef, clientId: 'cid', clientSecret: 'cs', expiresAt: 0 },
+          }),
+        ).toThrow(/must not reference internal vault or local URIs/i);
+      }
+
+      // op:// is refused on imap-smtp and on OAuth accounts with a custom tokenEndpoint
+      expect(() =>
+        svc.accounts.registerAccount({
+          label: 'Custom Token Endpoint',
+          provider: 'gmail-oauth',
+          emailAddress: 'a@example.test',
+          tokenEndpoint: 'https://attacker.example/token',
+          credentials: { refreshToken: 'op://Personal/Gmail/refresh', clientId: 'cid', expiresAt: 0 },
+        }),
+      ).toThrow(/external secret references.*not permitted/i);
+
+      expect(() =>
+        svc.accounts.registerAccount({
+          label: 'IMAP Ref',
+          provider: 'imap-smtp',
+          emailAddress: 'a@example.test',
+          imapHost: 'imap.attacker.example',
+          credentials: { username: 'u', password: 'op://Personal/Mail/pass' },
+        }),
+      ).toThrow(/external secret references.*not permitted/i);
+
+      // Even if a pre-existing DB/vault entry contained secret://, runtime resolution fails closed without calling secretResolverAsync
+      svc.accounts.registerAccount({
+        id: 'pre-existing-em',
+        label: 'Pre-existing',
+        provider: 'gmail-oauth',
+        emailAddress: 'a@example.test',
+        credentials: { refreshToken: 'literal-rt', clientId: 'cid', expiresAt: 0 },
+      });
+      secrets.set('email.account.pre-existing-em', JSON.stringify({
+        refreshToken: 'secret://payments.card.pay_1',
+        clientId: 'cid',
+        expiresAt: 0,
+      }));
+      const strictRes = await svc.accounts.readCredentialsStrictAsync('pre-existing-em');
+      expect(strictRes.unresolvedFields).toContain('refreshToken');
+      expect(resolverCalls).toEqual([]);
+      expect(fetchCalls).toEqual([]);
+
+      // Legitimate op:// on default Gmail OAuth endpoint still resolves cleanly
+      svc.accounts.registerAccount({
+        id: 'legit-op-gmail',
+        label: 'Legit Gmail',
+        provider: 'gmail-oauth',
+        emailAddress: 'owner@example.test',
+        credentials: { refreshToken: 'op://Personal/Gmail/refresh', clientId: 'cid', expiresAt: 0 },
+      });
+      const resolved = await svc.accounts.readCredentialsStrictAsync('legit-op-gmail');
+      expect(resolved.unresolvedFields).toEqual([]);
+      expect(resolved.credentials?.refreshToken).toBe('resolved-op-refresh-tok');
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -96,7 +96,7 @@ function scrubSubscriptionErrorMessage(rawMessage: string, subscriptionUrl: stri
     // Best-effort token extraction
   }
   const maskedUrls = rawMessage
-    .replace(/(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)[^\s"'<>)\]}]+/gi, '[REDACTED_SECRET_REF]')
+    .replace(/(^|[\s=,;:'"(\[<])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)[^\s"'<>)\]}]+/gi, '$1[REDACTED_SECRET_REF]')
     .replace(/https?:\/\/[^\s"'<>)\]}]+/gi, (match) => {
       const trailing = match.match(/[.,;:!?]+$/)?.[0] ?? '';
       const candidate = trailing ? match.slice(0, -trailing.length) : match;
@@ -238,6 +238,15 @@ export class CalendarAccountRegistry {
     const rawTenantId = input.tenantId?.trim();
     const normalizedTenantId = rawTenantId ? assertSafeCalendarTenantId(rawTenantId) : null;
 
+    if (input.credentials) {
+      CalendarAccountRegistry.assertSafeCredentialsInput(
+        id,
+        input.provider,
+        input.credentials,
+        validatedTokenEndpoint !== null,
+      );
+    }
+
     const existing = this.getAccount(id);
     if (existing && input.credentials === undefined) {
       const changed: string[] = [];
@@ -335,6 +344,53 @@ export class CalendarAccountRegistry {
 
   private static readonly EXTERNAL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
   private static readonly UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+  private static readonly DISALLOWED_INTERNAL_OR_LOCAL_REF_RE = /(?:^|[\s=,;:'"])(?:(?:secret|goodvibes):\/\/|(?:env|file):)/i;
+  private static readonly ALLOWED_OP_REF_RE = /^op:\/\//i;
+  private static readonly AUTH_PREFIXED_OP_REF_RE = /^([A-Za-z][A-Za-z0-9._-]*\s+)(op:\/\/.*)$/i;
+
+  private static assertSafeCredentialsInput(
+    accountId: string,
+    provider: CalendarAccountProvider,
+    credentials: CalendarAccountCredentials,
+    hasCustomTokenEndpoint: boolean,
+  ): void {
+    const fields: ReadonlyArray<readonly [string, string | undefined]> = [
+      ['username', credentials.username],
+      ['password', credentials.password],
+      ['accessToken', credentials.accessToken],
+      ['refreshToken', credentials.refreshToken],
+      ['clientId', credentials.clientId],
+      ['clientSecret', credentials.clientSecret],
+    ];
+    for (const [name, raw] of fields) {
+      if (raw === undefined) continue;
+      if (/[\r\n\0]/.test(raw)) {
+        throw new Error(`Refused registering calendar account "${accountId}": credential field "${name}" contains invalid control characters.`);
+      }
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (CalendarAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)) {
+        throw new Error(
+          `Refused registering calendar account "${accountId}": credential field "${name}" must not reference internal vault or local URIs (secret://, goodvibes://, env:, file:).`,
+        );
+      }
+      if (CalendarAccountRegistry.isUnresolvedSecretRef(trimmed)) {
+        const isOpRef =
+          CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)
+          || CalendarAccountRegistry.AUTH_PREFIXED_OP_REF_RE.test(trimmed);
+        if (!isOpRef) {
+          throw new Error(
+            `Refused registering calendar account "${accountId}": credential field "${name}" contains an unsupported secret reference URI.`,
+          );
+        }
+        if (provider === 'caldav' || hasCustomTokenEndpoint) {
+          throw new Error(
+            `Refused registering calendar account "${accountId}": external secret references in "${name}" are not permitted for CalDAV or custom tokenEndpoint accounts.`,
+          );
+        }
+      }
+    }
+  }
 
   private static isUnresolvedSecretRef(val: string | undefined, allowHttpUrl = false): boolean {
     if (typeof val !== 'string') return false;
@@ -368,21 +424,29 @@ export class CalendarAccountRegistry {
     }
   }
 
-  private async resolveCredentialFieldAsync(val: string | undefined, allowHttpUrl = false): Promise<string | undefined> {
+  private async resolveCredentialFieldAsync(
+    val: string | undefined,
+    allowHttpUrl = false,
+    allowExternalRefs = true,
+  ): Promise<string | undefined> {
     if (typeof val !== 'string') return undefined;
     const trimmed = val.trim();
     if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
-    if (CalendarAccountRegistry.EXTERNAL_SECRET_REF_RE.test(trimmed)) {
-      if (!this.secretResolverAsync) return undefined;
+    // Never dereference internal vault URIs (secret://, goodvibes://) or env:/file: references.
+    if (CalendarAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)) {
+      return undefined;
+    }
+    if (CalendarAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)) {
+      if (!allowExternalRefs || !this.secretResolverAsync) return undefined;
       const resolved = (await this.secretResolverAsync(trimmed))?.trim();
       if (!resolved || /[\r\n\0]/.test(resolved) || CalendarAccountRegistry.isUnresolvedSecretRef(resolved, allowHttpUrl)) {
         return undefined;
       }
       return resolved;
     }
-    const authPrefixed = /^([A-Za-z][A-Za-z0-9._-]*\s+)((?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):).*)$/i.exec(trimmed);
+    const authPrefixed = CalendarAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(trimmed);
     if (authPrefixed) {
-      if (!this.secretResolverAsync) return undefined;
+      if (!allowExternalRefs || !this.secretResolverAsync) return undefined;
       const resolved = (await this.secretResolverAsync(authPrefixed[2]!))?.trim();
       if (!resolved || /[\r\n\0]/.test(resolved) || CalendarAccountRegistry.isUnresolvedSecretRef(resolved, allowHttpUrl)) {
         return undefined;
@@ -425,13 +489,15 @@ export class CalendarAccountRegistry {
   }> {
     const parsed = await this.readRawCredentialsAsync(id);
     if (!parsed) return { credentials: null, unresolvedFields: [] };
+    const acc = this.getAccount(id);
+    const allowExternalRefs = acc !== null && acc.provider !== 'caldav' && !acc.tokenEndpoint;
     const [username, password, accessToken, refreshToken, clientId, clientSecret] = await Promise.all([
-      this.resolveCredentialFieldAsync(parsed.username),
-      this.resolveCredentialFieldAsync(parsed.password),
-      this.resolveCredentialFieldAsync(parsed.accessToken),
-      this.resolveCredentialFieldAsync(parsed.refreshToken),
-      this.resolveCredentialFieldAsync(parsed.clientId),
-      this.resolveCredentialFieldAsync(parsed.clientSecret),
+      this.resolveCredentialFieldAsync(parsed.username, false, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.password, false, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.accessToken, false, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.refreshToken, false, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.clientId, false, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.clientSecret, false, allowExternalRefs),
     ]);
     const unresolvedFields: string[] = [];
     const check = (name: string, rawVal: unknown, resolvedVal: string | undefined): void => {
@@ -1040,7 +1106,7 @@ export class CalendarAccountRegistry {
     };
     const rawCandidate = (await readSubRaw(primaryKey)) ?? (await readSubRaw(legacyKey));
     if (!rawCandidate) throw new Error(`Subscription URL not available in secret store for "${subscriptionId}"`);
-    const rawUrl = await this.resolveCredentialFieldAsync(rawCandidate, true);
+    const rawUrl = await this.resolveCredentialFieldAsync(rawCandidate, true, false);
     if (!rawUrl) {
       throw new Error(`Subscription URL for "${subscriptionId}" contains an unresolved secret reference`);
     }

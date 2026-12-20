@@ -269,6 +269,7 @@ describe('mod-cloudflare access rotation, SSRF, custody, and teardown guards', (
   test('updateTunnelConfiguration blocks DNS-resolved IMDS SSRF (HTTP & non-HTTP), rejects intermediate catch-all and empty path, and redacts credentials in errors', async () => {
     const putCalls: string[] = [];
     const dnsLookupFn = async (host: string): Promise<Array<{ address: string; family: number }>> => {
+      if (host === 'api.cloudflare.com') return [{ address: '104.16.132.229', family: 4 }];
       if (host === 'imds.nip.io') return [{ address: '169.254.169.254', family: 4 }];
       if (host === 'imds6.nip.io') return [{ address: 'fd00:ec2::254', family: 6 }];
       if (host === 'safe.internal.test') return [{ address: '10.0.0.42', family: 4 }];

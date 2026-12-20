@@ -419,4 +419,60 @@ describe('CLI `goodvibes plugin` & `goodvibes plugin bundles`', () => {
     expect(customFetchCode).toBe(0);
     expect(JSON.parse(out4).index.bundles[0].id).toBe('pinned-bundle');
   });
+
+  test('bundle uninstall revokes matching trust-store record so re-install starts untrusted', async () => {
+    const work = makeTmp('gv-cli-uninstall-trust-');
+    const dataDir = makeTmp('gv-cli-uninstall-trust-home-');
+
+    const tarBytes = buildUstarTar([
+      {
+        path: 'goodvibes-bundle.json',
+        content: JSON.stringify({
+          schemaVersion: 1,
+          id: 'revoke-me',
+          name: 'Revoke Me',
+          version: '1.0.0',
+          description: 'Bundle for uninstall trust revocation test',
+          kind: 'skill',
+          author: 'tester',
+          capabilities: { runtime: [], tools: [], hooks: [], configDomains: [], channels: [] },
+        }),
+      },
+      {
+        path: 'SKILL.md',
+        content: '# Revoke Me\n',
+      },
+    ]);
+    const sha = createHash('sha256').update(tarBytes).digest('hex');
+    const tarFile = join(work, 'revoke-me.tar');
+    writeFileSync(tarFile, tarBytes);
+
+    const installed = await execPluginCli(
+      ['plugin', 'bundles', 'install', tarFile, '--sha256', sha, '--yes', '--json'],
+      work,
+      dataDir,
+    );
+    expect(installed.code).toBe(0);
+
+    const bundleDir = join(dataDir, 'ecosystem', 'bundles', 'skill-revoke-me');
+    const trusted = await execPluginCli(
+      ['plugin', 'trust', 'revoke-me', 'limited', '--dir', bundleDir, '--json'],
+      work,
+      dataDir,
+    );
+    expect(trusted.code).toBe(0);
+
+    const listBefore = await execPluginCli(['plugin', 'trust', 'list', '--json'], work, dataDir);
+    expect(JSON.parse(listBefore.stdout).records).toHaveLength(1);
+
+    const uninstalled = await execPluginCli(
+      ['plugin', 'bundles', 'uninstall', 'revoke-me', '--json'],
+      work,
+      dataDir,
+    );
+    expect(uninstalled.code).toBe(0);
+
+    const listAfter = await execPluginCli(['plugin', 'trust', 'list', '--json'], work, dataDir);
+    expect(JSON.parse(listAfter.stdout).records).toEqual([]);
+  });
 });

@@ -45,6 +45,8 @@ import {
   isValidX25519KeyPair,
   isValidX25519PublicPem,
   keyCommitment,
+  sameEd25519PublicKey,
+  sameX25519PublicKey,
   secretsMatch,
   type NodeKeyBundle,
   type NodePublicKeys,
@@ -503,8 +505,8 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     );
     const keypairChanged = priorActiveEntries.some(
       (entry) =>
-        entry.state.identityPublicPem !== input.candidatePublicKeys.identityPublicPem ||
-        entry.state.agreementPublicPem !== input.candidatePublicKeys.agreementPublicPem,
+        !sameEd25519PublicKey(entry.state.identityPublicPem, input.candidatePublicKeys.identityPublicPem) ||
+        !sameX25519PublicKey(entry.state.agreementPublicPem, input.candidatePublicKeys.agreementPublicPem),
     );
 
     let nextAuthority: AuthorityDocument = this.authority;
@@ -637,6 +639,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       this.persistAuthorityDocument(nextAuthority);
       this.authority = nextAuthority;
       this.broadcastSignedAuthorityDelta(delta);
+      this.election?.refreshPeerVersions();
     }
 
     this.sendPendingPeerAuths();
@@ -678,6 +681,9 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
   }): { readonly ok: true; readonly keyGeneration: number } | { readonly ok: false; readonly reason: string } {
     if (this.disposed) {
       return { ok: false, reason: 'Cluster group runtime is disposed' };
+    }
+    if (this.isGroupTransitionInFlight() && this.pendingLeavePromise === null) {
+      return { ok: false, reason: 'Cluster group transition is in flight' };
     }
     if (
       !input.nodeKeys ||
@@ -804,7 +810,9 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       };
     }
     for (const [entryKey, entry] of Object.entries(applied.doc.entries)) {
-      if (entry.revision >= Number.MAX_SAFE_INTEGER) {
+      const allowTerminalMaxRev =
+        entry.revoked !== undefined && entry.revision === Number.MAX_SAFE_INTEGER;
+      if (entry.revision >= Number.MAX_SAFE_INTEGER && !allowTerminalMaxRev) {
         return {
           ok: false,
           reason: `Admission bundle contains authority entry "${entryKey}" with exhausted revision`,
@@ -818,7 +826,9 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       return { ok: false, reason: err instanceof Error ? err.message : 'Invalid config snapshot in admission bundle' };
     }
     for (const [path, entry] of Object.entries(mergedConfigState.entries)) {
-      if (entry.revision >= Number.MAX_SAFE_INTEGER) {
+      const allowTerminalMaxRev =
+        entry.deleted === true && entry.revision === Number.MAX_SAFE_INTEGER;
+      if (entry.revision >= Number.MAX_SAFE_INTEGER && !allowTerminalMaxRev) {
         return {
           ok: false,
           reason: `Admission bundle contains config entry "${path}" with exhausted revision`,
@@ -1063,6 +1073,8 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     for (const id of peerIdsToRevoke) {
       this.pendingPeerChallenges.delete(id);
       this.pendingOutboundClientChallenges.delete(id);
+      this.pendingConfigSnapshotPeers.delete(id);
+      this.fencingSyncEligiblePeers.delete(id);
       this.transport?.revokePeerAuth?.(id);
     }
     return { ok: true, keyGeneration: rotated.gen, authorityDelta: rotated.delta };
@@ -1181,6 +1193,8 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       !this.isMemberRevoked(this.nodeId)
     ) {
       this.initElection();
+    } else if (!this.disposed && !this.isGroupTransitionInFlight() && this.election) {
+      this.election.refreshPeerVersions();
     }
     return { gen: staged.nextGen, delta: staged.delta };
   }

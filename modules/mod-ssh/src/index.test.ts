@@ -62,6 +62,8 @@ describe('mod-ssh', () => {
               recordedTaint.push({ sessionId, source, origin, text });
             },
           },
+          isKnownSession: (sid) =>
+            sid === 'sess-clean' || sid === 'sess-clean-2' || sid === 'sess-clean-3' || sid === 'sess-exposed',
         },
       );
 
@@ -93,7 +95,17 @@ describe('mod-ssh', () => {
           }),
         ).rejects.toThrow(/unattributed call/i);
 
-        // 3. Clean session can upsert a host
+        // 3. Fabricated/unknown sessionId cannot bypass active untrusted exposure
+        await expect(
+          rpcs.get('ssh.hosts.upsert')!({
+            label: 'prod',
+            host: 'prod.internal.example',
+            username: 'ops',
+            sessionId: 'sess-forged-clean',
+          }),
+        ).rejects.toThrow(/unknown or closed sessionId/i);
+
+        // 4. Clean verified session can upsert a host
         const host = (await rpcs.get('ssh.hosts.upsert')!({
           label: 'prod',
           host: 'prod.internal.example',
@@ -101,7 +113,19 @@ describe('mod-ssh', () => {
           sessionId: 'sess-clean',
         })) as { id: string };
 
-        // 4. Exposed and unattributed sessions cannot exec or delete
+        // 5. Fabricated sessionId cannot exec, delete, list, or pollute exposure/taint ledgers
+        await expect(
+          rpcs.get('ssh.exec')!({ hostId: host.id, command: 'whoami', sessionId: 'sess-forged-clean' }),
+        ).rejects.toThrow(/unknown or closed sessionId/i);
+        await expect(
+          rpcs.get('ssh.hosts.delete')!({ id: host.id, sessionId: 'sess-forged-clean' }),
+        ).rejects.toThrow(/unknown or closed sessionId/i);
+        await expect(
+          rpcs.get('ssh.hosts.list')!({ sessionId: 'sess-forged-clean' }),
+        ).rejects.toThrow(/unknown or closed sessionId/i);
+        expect(exposedSessions.has('sess-forged-clean')).toBe(false);
+
+        // 6. Exposed and unattributed sessions cannot exec or delete
         await expect(
           rpcs.get('ssh.exec')!({ hostId: host.id, command: 'whoami', sessionId: 'sess-exposed' }),
         ).rejects.toThrow(/exposed to untrusted external content/i);

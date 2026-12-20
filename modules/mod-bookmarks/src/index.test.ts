@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { BookmarkStore, sanitizeBookmarkUrl } from './index.ts';
+import { BookmarkStore, createBookmarksModule, sanitizeBookmarkUrl } from './index.ts';
 
 describe('mod-bookmarks', () => {
   test('strips embedded URL credentials, blocks javascript: URLs, and searches bookmarks', () => {
@@ -153,6 +153,213 @@ describe('mod-bookmarks', () => {
       expect(b8.notes?.length).toBeGreaterThan(16_000);
     } finally {
       db.close();
+    }
+  });
+
+  test('verifies sessionId against active exposure, scrubs vault getExtraSecrets across store & tool labels, and closes encoded-#, double-encoded matrix, path-embedded URL, space-query, and IPv6 scrubber bypasses', async () => {
+    const db = new Database(':memory:');
+    db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT NOT NULL)');
+    db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-clean', 'active');
+    db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-exposed', 'active');
+    db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-closed', 'closed');
+
+    const opaqueSecret = 'corp_opaque_vault_9876543210';
+    let exposedActive = true;
+    let callerSessionId: string | undefined;
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    const tools = new Map<string, { activityLabel?: (i: unknown) => string; execute: (i: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }> }>();
+
+    const mod = createBookmarksModule(db, {
+      exposure: {
+        isExposed: (sid) => sid === 'sess-exposed',
+        hasAnyExposed: () => exposedActive,
+      },
+      isSessionExposed: (sid) => sid === 'sess-exposed',
+      isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
+      resolveCallerSessionId: () => callerSessionId,
+      getExtraSecrets: () => [opaqueSecret],
+    });
+
+    try {
+      await mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
+        },
+        registerTool: (spec) => {
+          tools.set(spec.name, spec as unknown as { activityLabel?: (i: unknown) => string; execute: (i: unknown, ctx?: { sessionId?: string }) => Promise<{ output: string; isError?: boolean }> });
+        },
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+
+      // Fabricated and closed sessionIds MUST be refused while active exposure is present
+      await expect(
+        rpcs.get('bookmarks.save')!({
+          url: 'https://example.test/doc',
+          title: 'Ref',
+          sessionId: 'fabricated-clean',
+        }),
+      ).rejects.toThrow(/unverified sessionId/i);
+
+      await expect(
+        rpcs.get('bookmarks.save')!({
+          url: 'https://example.test/doc',
+          title: 'Ref',
+          sessionId: 'sess-closed',
+        }),
+      ).rejects.toThrow(/unverified sessionId|unknown or closed/i);
+
+      // Caller session mismatch MUST be refused
+      callerSessionId = 'sess-exposed';
+      await expect(
+        rpcs.get('bookmarks.save')!({
+          url: 'https://example.test/doc',
+          title: 'Ref',
+          sessionId: 'sess-clean',
+        }),
+      ).rejects.toThrow(/does not match caller session/i);
+
+      // Verified clean session succeeds
+      callerSessionId = undefined;
+      const saved = (await rpcs.get('bookmarks.save')!({
+        url: `https://example.test/hook/${opaqueSecret}?ref=ok`,
+        title: `Internal hook ${opaqueSecret}`,
+        notes: `Use ${opaqueSecret} in staging`,
+        tags: [`tag-${opaqueSecret}`],
+        sessionId: 'sess-clean',
+      })) as { id: string; url: string; title: string; notes?: string; tags: string[] };
+
+      // Opaque vault secret MUST be redacted across url, title, notes, tags, SQLite, and tool activity labels
+      expect(JSON.stringify(saved)).not.toContain(opaqueSecret);
+      const rawRow = db.query<{ url: string; title: string; notes: string; tags_json: string }, [string]>(
+        'SELECT url, title, notes, tags_json FROM mod_bookmarks WHERE id = ?',
+      ).get(saved.id);
+      expect(JSON.stringify(rawRow)).not.toContain(opaqueSecret);
+
+      const searchTool = tools.get('bookmarks_search')!;
+      const searchLabel = searchTool.activityLabel?.({ query: `?code=SYNTH_QUERY_CODE&session=SYNTH_SESS ${opaqueSecret}` }) ?? '';
+      expect(searchLabel).not.toContain('SYNTH_QUERY_CODE');
+      expect(searchLabel).not.toContain('SYNTH_SESS');
+      expect(searchLabel).not.toContain(opaqueSecret);
+
+      const saveTool = tools.get('bookmarks_save')!;
+      const saveLabel = saveTool.activityLabel?.({ title: `Save ${opaqueSecret} ?code=SYNTH_SAVE_CODE` }) ?? '';
+      expect(saveLabel).not.toContain(opaqueSecret);
+      expect(saveLabel).not.toContain('SYNTH_SAVE_CODE');
+
+      // Delete with fabricated sessionId MUST be refused
+      await expect(
+        rpcs.get('bookmarks.delete')!({ id: saved.id, sessionId: 'fabricated-clean' }),
+      ).rejects.toThrow(/unverified sessionId/i);
+
+      // H6: bookmarks.list, bookmarks.search, and bookmarks_search tool MUST refuse unknown/closed sessionIds
+      for (const badSid of ['fabricated-clean', 'sess-closed']) {
+        await expect(rpcs.get('bookmarks.list')!({ sessionId: badSid })).rejects.toThrow(/unverified sessionId|unknown or closed/i);
+        await expect(rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: badSid })).rejects.toThrow(/unverified sessionId|unknown or closed/i);
+        const toolRes = await searchTool.execute({ query: 'hook' }, { sessionId: badSid });
+        expect(toolRes.isError).toBe(true);
+        expect(toolRes.output).toMatch(/unknown or closed/i);
+      }
+
+      // Verified clean session reads succeed
+      const listed = (await rpcs.get('bookmarks.list')!({ sessionId: 'sess-clean' })) as { bookmarks: unknown[] };
+      expect(listed.bookmarks.length).toBe(1);
+      const searched = (await rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: 'sess-clean' })) as { bookmarks: unknown[] };
+      expect(searched.bookmarks.length).toBe(1);
+
+      // Even after exposure clears, unknown/closed sessionIds are still refused on list/search
+      exposedActive = false;
+      await expect(rpcs.get('bookmarks.list')!({ sessionId: 'fabricated-clean' })).rejects.toThrow(/unknown or closed sessionId/i);
+      await expect(rpcs.get('bookmarks.list')!({ sessionId: 'sess-closed' })).rejects.toThrow(/unknown or closed sessionId/i);
+      await expect(rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: 'fabricated-clean' })).rejects.toThrow(/unknown or closed sessionId/i);
+      await expect(rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: 'sess-closed' })).rejects.toThrow(/unknown or closed sessionId/i);
+
+      // URL & text scrubber parity vectors
+      const cardSpaced = ['4111', '1111', '1111', '1111'].join('%20');
+      const vectors: ReadonlyArray<readonly [string, readonly string[]]> = [
+        ['https://example.test/auth/api_key%3Dsupersecret12345%23section', ['supersecret12345', 'section']],
+        ['https://example.test/auth/Bearer%20secret_bearer_token_9999%23top', ['secret_bearer_token_9999', 'top']],
+        [`https://example.test/pay/${cardSpaced}%23receipt`, ['4111', 'receipt']],
+        ['https://example.test/app/items%253bjsessionid%253DSECRET_SESSION_999', ['SECRET_SESSION_999']],
+        ['https://example.test/app/items%253bcode%253DOAUTH_CODE_12345', ['OAUTH_CODE_12345']],
+        [['https://proxy.example.test/fetch/custom://', 'admin', ':', 'synth_bm_p1', '@internal.corp/cb'].join(''), ['synth_bm_p1']],
+        [['https://proxy.example.test/fetch/https://', 'admin', ':', 'synth_bm_p2', '%40internal.corp/cb'].join(''), ['synth_bm_p2']],
+        [['https://proxy.example.test/fetch/custom://', 'admin', '%3A', 'synth_bm_p3', '%40internal.corp/cb'].join(''), ['synth_bm_p3']],
+        [['https://proxy.example.test/connect/', 'admin', ':', 'synth_bm_p4', '@internal.corp'].join(''), ['synth_bm_p4']],
+        [['https://proxy.example.test/connect/', 'admin', ':', 'synth_bm_p5', '@[::1]:8080'].join(''), ['synth_bm_p5']],
+        ['https://example.test/search?next=my+page%3Fcode%3DOAUTH_SECRET', ['OAUTH_SECRET']],
+        ['https://example.test/search?q=hello+world%26sig%3Ddeadbeef1234', ['deadbeef1234']],
+        ['https://example.test/search?q=my+page%23access_token%3DSECRET_FRAG', ['SECRET_FRAG']],
+      ];
+      for (const [rawUrl, forbidden] of vectors) {
+        const clean = sanitizeBookmarkUrl(rawUrl, [opaqueSecret]);
+        for (const f of forbidden) {
+          expect(clean).not.toContain(f);
+        }
+      }
+
+      // Benign email path segment & plain query stay intact, and redacted query markers stay literal
+      expect(sanitizeBookmarkUrl('https://example.test/users/alice@example.test')).toBe('https://example.test/users/alice@example.test');
+      expect(sanitizeBookmarkUrl('https://example.test/search?q=issue+%2342')).toBe('https://example.test/search?q=issue+%2342');
+      const synthApiKey = ['sk', 'proj', 'AbCdEf1234567890GhIjKlMnOp'].join('-');
+      expect(sanitizeBookmarkUrl(`https://docs.example.test/search?q=${synthApiKey}&page=2`)).toBe(
+        'https://docs.example.test/search?q=[REDACTED_API_KEY]&page=2',
+      );
+
+      // Schemeless IPv6 authority in bookmark title is scrubbed
+      const ipv6Bm = (await rpcs.get('bookmarks.save')!({
+        url: 'https://example.test/ipv6',
+        title: ['admin', ':', 'synth_ipv6_pw', '@[::1]:8080/cb?code=SYNTH_IPV6_CODE#access_token=xyz'].join(''),
+        sessionId: 'sess-clean',
+      })) as { title: string };
+      expect(ipv6Bm.title).toBe('[::1]:8080/cb');
+      expect(ipv6Bm.title).not.toContain('synth_ipv6_pw');
+      expect(ipv6Bm.title).not.toContain('SYNTH_IPV6_CODE');
+
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('H4 & H5: fails closed on depth-3 custom-scheme encoded-@ hosts and depth-4 space-prefixed / tolerant query payloads', () => {
+    const wrapNested = (leaf: string, hops: number): string => {
+      let cur = leaf;
+      for (let i = hops; i >= 1; i -= 1) {
+        cur = `https://hop${i}.example.test/?next=${encodeURIComponent(cur)}`;
+      }
+      return cur;
+    };
+
+    // H4: outer URL (depth 0) + 3 nested URLs (depth 1, 2, 3) => leaf evaluated at depth === MAX_NESTED_URL_DEPTH - 1 (3)
+    const h4Direct = ['myapp://', 'alice', '%3A', 'SuperSecretPass99', '%40example.com/ok'].join('');
+    const h4Double = ['myapp://', 'alice', '%253A', 'SuperSecretPass99', '%2540example.com/ok'].join('');
+    for (const payload of [h4Direct, `open ${h4Direct}`, h4Double]) {
+      const clean = sanitizeBookmarkUrl(wrapNested(payload, 4));
+      expect(clean).not.toContain('SuperSecretPass99');
+      expect(clean).not.toContain('alice');
+      expect(clean).toContain('REDACTED_NESTED_URL');
+    }
+    // Shallower custom-scheme encoded-@ (depth 2) still strips credentials while preserving host/path
+    const shallow = sanitizeBookmarkUrl(wrapNested(h4Direct, 3));
+    expect(shallow).not.toContain('SuperSecretPass99');
+    expect(shallow).not.toContain('alice');
+    expect(shallow).toContain('example.com');
+
+    // H5: outer URL (depth 0) + 4 nested URLs (depth 1..4) => leaf evaluated at depth === MAX_NESTED_URL_DEPTH (4)
+    const credsTarget = ['user', ':', 'supersecretpass', '@internal.example/p'].join('');
+    const h5Vectors: ReadonlyArray<readonly [string, readonly string[]]> = [
+      [`note ?safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
+      [`note ;safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
+      [`note &safe=${credsTarget}`, ['supersecretpass', 'internal.example']],
+      ['note ?safe=host.example/cb?code=oauth_code_12345', ['oauth_code_12345']],
+      [`safe=${credsTarget} trailing`, ['supersecretpass', 'internal.example']],
+    ];
+    for (const [leaf, forbidden] of h5Vectors) {
+      const clean = sanitizeBookmarkUrl(wrapNested(leaf, 5));
+      for (const secret of forbidden) {
+        expect(clean).not.toContain(secret);
+      }
+      expect(clean).toContain('REDACTED_NESTED_URL');
     }
   });
 });

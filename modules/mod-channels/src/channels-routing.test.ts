@@ -614,6 +614,8 @@ describe('mod-channels', () => {
       let resolveSlackFetch!: (r: Response) => void;
       let resolveDiscordFetch!: (r: Response) => void;
       let resolveNtfyFetch!: (r: Response) => void;
+      let slackWsCreated = 0;
+      let discordWsCreated = 0;
       let slackWsClosed = 0;
       let discordWsClosed = 0;
       let ntfyStreamCancelled = false;
@@ -646,7 +648,11 @@ describe('mod-channels', () => {
           return Promise.resolve(new Response('not found', { status: 404 }));
         }) as unknown as typeof fetch,
         webSocketFactory: (url) => {
-          if (url.includes('slack')) return makeMockWs(() => { slackWsClosed += 1; });
+          if (url.includes('slack')) {
+            slackWsCreated += 1;
+            return makeMockWs(() => { slackWsClosed += 1; });
+          }
+          discordWsCreated += 1;
           return makeMockWs(() => { discordWsClosed += 1; });
         },
       });
@@ -678,9 +684,12 @@ describe('mod-channels', () => {
 
       await Promise.all([pSlack, pDiscord, pNtfy]);
 
-      // Every late-resolving client MUST have been stopped immediately and NOT inserted into manager maps!
-      expect(slackWsClosed).toBe(1);
-      expect(discordWsClosed).toBe(1);
+      // Every late-resolving client MUST abort before opening a socket (or close any opened socket immediately)
+      // and MUST NOT remain in manager maps!
+      expect(slackWsCreated).toBe(0);
+      expect(discordWsCreated).toBe(0);
+      expect(slackWsClosed).toBe(slackWsCreated);
+      expect(discordWsClosed).toBe(discordWsCreated);
       expect(ntfyStreamCancelled).toBe(true);
       expect(mgr.stopSlackSocketMode(slackCh.id)).toBe(false);
       expect(mgr.stopDiscordGateway(discordCh.id)).toBe(false);
@@ -707,19 +716,20 @@ describe('mod-channels', () => {
       });
       const tgCh = tgMgr.upsertProfile({ kind: 'telegram', label: 'Owner TG', target: '77777' });
 
-      const origSetInterval = globalThis.setInterval;
-      const origClearInterval = globalThis.clearInterval;
+      const origSetTimeout = globalThis.setTimeout;
+      const origClearTimeout = globalThis.clearTimeout;
       let capturedTick: (() => void) | null = null;
-      globalThis.setInterval = ((fn: () => void) => {
-        capturedTick = fn;
-        return 1 as unknown as ReturnType<typeof setInterval>;
-      }) as typeof setInterval;
-      globalThis.clearInterval = (() => {}) as typeof clearInterval;
+      let nextTimerId = 1;
+      globalThis.setTimeout = ((fn: () => void) => {
+        if (!capturedTick) capturedTick = fn;
+        return (nextTimerId++) as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout;
+      globalThis.clearTimeout = (() => {}) as typeof clearTimeout;
 
       try {
         tgMgr.startTelegramPolling(tgCh.id, { intervalMs: 1_000 });
         expect(capturedTick).not.toBeNull();
-        // Fire two overlapping interval ticks + a direct concurrent pollTelegramUpdates call
+        // Fire two overlapping timer ticks + a direct concurrent pollTelegramUpdates call
         capturedTick!();
         capturedTick!();
         const concurrentRes = await tgMgr.pollTelegramUpdates(tgCh.id);
@@ -735,8 +745,8 @@ describe('mod-channels', () => {
         await Promise.resolve();
         await Promise.resolve();
       } finally {
-        globalThis.setInterval = origSetInterval;
-        globalThis.clearInterval = origClearInterval;
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
         tgMgr.stopTelegramPolling(tgCh.id);
       }
 
@@ -984,8 +994,7 @@ describe('mod-channels', () => {
       db.close();
     }
 
-    // --- Finding 12 [P3]: parseWhatsAppWebhookMessages never emits NaN timestampMs ---
-    const before = Date.now();
+    // --- Finding 12 [P3] + Replay-protection hardening: parseWhatsAppWebhookMessages fails closed on invalid timestamps ---
     const msgs = parseWhatsAppWebhookMessages({
       entry: [
         {
@@ -1004,13 +1013,12 @@ describe('mod-channels', () => {
         },
       ],
     });
-    const after = Date.now();
     expect(msgs.length).toBe(4);
     for (const m of msgs.slice(0, 3)) {
-      expect(Number.isFinite(m.timestampMs)).toBe(true);
-      expect(m.timestampMs).toBeGreaterThanOrEqual(before);
-      expect(m.timestampMs).toBeLessThanOrEqual(after);
+      expect(m.timestampValid).toBe(false);
+      expect(Number.isNaN(m.timestampMs)).toBe(true);
     }
+    expect(msgs[3]?.timestampValid).toBe(true);
     expect(msgs[3]?.timestampMs).toBe(1_700_000_000_000);
   });
 
@@ -1148,18 +1156,20 @@ describe('mod-channels', () => {
     try {
       await gw.start();
       expect(sockets.length).toBe(1);
-      // Simulate disconnect -> schedules reconnect timer
+      // Simulate disconnect -> clears hello timeout and schedules reconnect timer (the only active timer)
       sockets[0]!.emitClose(1006);
-      expect(scheduled.length).toBe(1);
-      expect(scheduled[0]!.cleared).toBe(false);
+      const activeAfterClose = scheduled.filter((e) => !e.cleared);
+      expect(activeAfterClose.length).toBe(1);
+      const reconnect1 = activeAfterClose[0]!;
+      expect(reconnect1.cleared).toBe(false);
 
       // Manual start() MUST clear the pending reconnectTimer
       await gw.start();
       expect(sockets.length).toBe(2);
-      expect(scheduled[0]!.cleared).toBe(true);
+      expect(reconnect1.cleared).toBe(true);
 
       // Even if the stale callback fires anyway, generation check prevents spawning a duplicate socket
-      scheduled[0]!.fn();
+      reconnect1.fn();
       await Promise.resolve();
       expect(sockets.length).toBe(2);
     } finally {
@@ -1230,7 +1240,7 @@ describe('mod-channels', () => {
       emitClose(): void { this.dispatchEvent(new Event('close')); }
     }
     const sockets: FakeSlackWs[] = [];
-    const scheduled: Array<{ id: number; fn: () => void; cleared: boolean }> = [];
+    const scheduled: Array<{ id: number; fn: () => void; cleared: boolean; fired: boolean }> = [];
     const origSetTimeout = globalThis.setTimeout;
     const origClearTimeout = globalThis.clearTimeout;
     let nextTimerId = 20_000;
@@ -1238,7 +1248,15 @@ describe('mod-channels', () => {
     let rejectDeferredFetch: ((err: Error) => void) | null = null;
 
     globalThis.setTimeout = ((fn: () => void) => {
-      const entry = { id: ++nextTimerId, fn, cleared: false };
+      const entry = {
+        id: ++nextTimerId,
+        fn: () => {
+          entry.fired = true;
+          fn();
+        },
+        cleared: false,
+        fired: false,
+      };
       scheduled.push(entry);
       return entry.id as unknown as ReturnType<typeof setTimeout>;
     }) as typeof setTimeout;
@@ -1265,25 +1283,29 @@ describe('mod-channels', () => {
     });
 
     try {
+      const activeTimers = () => scheduled.filter((e) => !e.cleared && !e.fired);
+
       await client.start();
       expect(sockets.length).toBe(1);
 
-      // 1. Disconnect schedules reconnect timer #1; manual start() clears it and stale callback is ignored
+      // 1. Disconnect clears connect timeout and schedules reconnect timer #1; manual start() clears it and stale callback is ignored
       sockets[0]!.emitClose();
-      expect(scheduled.length).toBe(1);
-      expect(scheduled[0]!.cleared).toBe(false);
+      expect(activeTimers().length).toBe(1);
+      const reconnect1 = activeTimers()[0]!;
+      expect(reconnect1.cleared).toBe(false);
       await client.start();
       expect(sockets.length).toBe(2);
-      expect(scheduled[0]!.cleared).toBe(true);
-      scheduled[0]!.fn();
+      expect(reconnect1.cleared).toBe(true);
+      reconnect1.fn();
       await Promise.resolve();
       expect(sockets.length).toBe(2);
 
       // 2. Reconnect fires, openSocketUrl is in-flight, user calls manual start() -> old rejected reconnect MUST NOT schedule a duplicate timer
       sockets[1]!.emitClose();
-      expect(scheduled.length).toBe(2);
+      expect(activeTimers().length).toBe(1);
+      const reconnect2 = activeTimers()[0]!;
       fetchMode = 'defer-reject';
-      scheduled[1]!.fn();
+      reconnect2.fn();
       await Promise.resolve();
       expect(rejectDeferredFetch).not.toBeNull();
 
@@ -1298,13 +1320,16 @@ describe('mod-channels', () => {
 
       // 3. Authentic reconnect failure (still same generation) DOES schedule a retry timer
       sockets[2]!.emitClose();
-      expect(scheduled.length).toBe(countBeforeStaleReject + 1);
+      expect(activeTimers().length).toBe(1);
+      const reconnect3 = activeTimers()[0]!;
       fetchMode = 'reject';
-      scheduled[scheduled.length - 1]!.fn();
+      reconnect3.fn();
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
-      expect(scheduled.length).toBe(countBeforeStaleReject + 2);
+      const activeAfterReject = activeTimers();
+      expect(activeAfterReject.length).toBe(1);
+      expect(activeAfterReject[0]).not.toBe(reconnect3);
     } finally {
       client.stop();
       globalThis.setTimeout = origSetTimeout;
@@ -1553,10 +1578,11 @@ describe('mod-channels', () => {
       expect(persistedMsgs.map((r) => r.content).join('\n')).not.toContain('742');
 
       // Verify SQLite mod_channel_delegated_reviews contains ZERO plaintext PAN or CVV rows from non-owner messages
+      // and records immutable Telegram tg:<from.id> sender identity instead of spoofable username
       const persistedReviews = db.query<{ sender: string; content: string }, []>(
         'SELECT sender, content FROM mod_channel_delegated_reviews',
       ).all();
-      expect(persistedReviews).toEqual([{ sender: 'colleague', content: 'Can we move the meeting to 3pm?' }]);
+      expect(persistedReviews).toEqual([{ sender: 'tg:999', content: 'Can we move the meeting to 3pm?' }]);
       expect(persistedReviews.map((r) => r.content).join('\n')).not.toContain('123456789012');
       expect(persistedReviews.map((r) => r.content).join('\n')).not.toContain('742');
 

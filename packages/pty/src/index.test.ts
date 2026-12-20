@@ -2,7 +2,14 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { applyStreamingChunkRedaction, flushStreamingChunkRedaction, PtyManager, sanitizeTerminalOutput } from './index.ts';
+import {
+  applyStreamingChunkRedaction,
+  flushStreamingChunkRedaction,
+  PtyManager,
+  resolveIsolatedPosixLeaderSessionId,
+  sanitizeTerminalOutput,
+  selectBsdSessionOrphansFromRows,
+} from './index.ts';
 
 describe('pty', () => {
   test('spawns interactive shell, captures output events, resizes, and terminates cleanly', async () => {
@@ -656,5 +663,222 @@ describe('pty', () => {
     const ed2 = flushStreamingChunkRedaction(edState, 64 * 1024);
     expect(ed1 + ed2).not.toContain(ghTail36);
     expect(edState.buffer).not.toContain(ghTail36);
+  });
+
+  test('redacts secrets assembled via SCP/RCP, DECSC/DECRC, vertical cursor movement, and multi-chunk decoy deletion without vtBuffer leaks', async () => {
+    const ghPrefix = `${'ghp'}_`;
+    const ghHalf1 = '123456789012345678';
+    const ghHalf2 = '901234567890123456';
+    const fullGh = `${ghPrefix}${ghHalf1}${ghHalf2}`;
+
+    // 1. ANSI SCP/RCP (\x1b[s / \x1b[u) single-chunk secret assembly
+    const scpState = { buffer: '', rawTail: '', totalChars: 0 };
+    const scpOut =
+      applyStreamingChunkRedaction(scpState, `${ghPrefix}${ghHalf1}\x1b[s \x1b[u${ghHalf2}\n`, 64 * 1024)
+      + flushStreamingChunkRedaction(scpState, 64 * 1024);
+    expect(scpOut).toContain('[REDACTED');
+    expect(scpOut).not.toContain(ghHalf2);
+    expect(scpState.buffer).not.toContain(fullGh);
+    expect(sanitizeTerminalOutput(`${ghPrefix}${ghHalf1}\x1b[s \x1b[u${ghHalf2}\n`)).toContain(fullGh);
+
+    // 2. DEC DECSC/DECRC (\x1b7 / \x1b8) single-line and cross-line secret assembly
+    const decState = { buffer: '', rawTail: '', totalChars: 0 };
+    const decOut =
+      applyStreamingChunkRedaction(decState, `${ghPrefix}${ghHalf1}\x1b7 \x1b8${ghHalf2}\n`, 64 * 1024)
+      + flushStreamingChunkRedaction(decState, 64 * 1024);
+    expect(decOut).toContain('[REDACTED');
+    expect(decOut).not.toContain(ghHalf2);
+
+    const decCrossState = { buffer: '', rawTail: '', totalChars: 0 };
+    const decCross1 = applyStreamingChunkRedaction(decCrossState, `${ghPrefix}${ghHalf1}\x1b7\nfiller\n`, 64 * 1024);
+    const decCross2 = applyStreamingChunkRedaction(decCrossState, `\x1b8${ghHalf2}\n`, 64 * 1024);
+    const decCross3 = flushStreamingChunkRedaction(decCrossState, 64 * 1024);
+    expect(decCross1 + decCross2 + decCross3).toContain('[REDACTED');
+    expect(decCross2).not.toContain(ghHalf2);
+    expect(decCrossState.buffer).not.toContain(ghHalf2);
+
+    // 3. Vertical cursor movement (\n\x1b[1A\x1b[23G...) single-chunk and cross-chunk
+    const vertSingle = { buffer: '', rawTail: '', totalChars: 0 };
+    const vsOut =
+      applyStreamingChunkRedaction(vertSingle, `${ghPrefix}${ghHalf1}\n\x1b[1A\x1b[23G${ghHalf2}\n`, 64 * 1024)
+      + flushStreamingChunkRedaction(vertSingle, 64 * 1024);
+    expect(vsOut).toContain('[REDACTED');
+    expect(vsOut).not.toContain(ghHalf1);
+    expect(vsOut).not.toContain(ghHalf2);
+
+    const vertMulti = { buffer: '', rawTail: '', totalChars: 0 };
+    const vm1 = applyStreamingChunkRedaction(vertMulti, `${ghPrefix}${ghHalf1}\n`, 64 * 1024);
+    const vm2 = applyStreamingChunkRedaction(vertMulti, `\x1b[1A\x1b[23G${ghHalf2}\n`, 64 * 1024);
+    const vm3 = flushStreamingChunkRedaction(vertMulti, 64 * 1024);
+    expect(vm1 + vm2 + vm3).toContain('[REDACTED');
+    expect(vm2).not.toContain(ghHalf2);
+    expect(vertMulti.buffer).not.toContain(ghHalf2);
+
+    // 4. Multi-chunk decoy deletion (passXword=SuperSecretValue123456 + \x1b[28D\x1b[1P\n) must NEVER leak in Chunk 1 or vtBuffer
+    const decoySecret = 'SuperSecretValue123456';
+    const decoyState = { buffer: '', rawTail: '', totalChars: 0 };
+    const d1 = applyStreamingChunkRedaction(decoyState, `passXword=${decoySecret}`, 64 * 1024);
+    const d2 = applyStreamingChunkRedaction(decoyState, '\x1b[28D\x1b[1P\n', 64 * 1024);
+    const d3 = flushStreamingChunkRedaction(decoyState, 64 * 1024);
+    expect(d1).not.toContain(decoySecret);
+    expect(d2).not.toContain(decoySecret);
+    expect(d1 + d2 + d3).toContain('[REDACTED');
+    expect(decoyState.buffer).not.toContain(decoySecret);
+
+    // 5. End-to-end PtyManager check: vtBuffer never returns unredacted pre-\r or VT-edited secret
+    let resolveExited!: () => void;
+    const exited = new Promise<void>((r) => { resolveExited = r; });
+    const liveChunks: string[] = [];
+    const mgr = new PtyManager((ev) => {
+      if (ev.type === 'pty.output') liveChunks.push(ev.chunk);
+      if (ev.type === 'pty.exited') resolveExited();
+    });
+    const cwd = mkdtempSync(join(tmpdir(), 'gv-pty-vt-redact-'));
+    try {
+      const info = mgr.create({ cwd, shell: '/bin/sh', forcePipe: true });
+      mgr.write(
+        info.ptyId,
+        `printf 'passXword=${decoySecret}'; printf '\\033[28D\\033[1P\\n'; printf '${ghPrefix}${ghHalf1}\\033[s \\033[u${ghHalf2}\\n'\nexit 0\n`,
+      );
+      await exited;
+      const allLive = liveChunks.join('');
+      const snap = mgr.readBufferSnapshot(info.ptyId);
+      expect(allLive).not.toContain(decoySecret);
+      expect(allLive).not.toContain(ghHalf2);
+      expect(snap.buffer).not.toContain(decoySecret);
+      expect(snap.buffer).not.toContain(ghHalf2);
+      expect(snap.vtBuffer).not.toContain(decoySecret);
+      expect(snap.vtBuffer).not.toContain(ghHalf2);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('redacts secrets split across 3+ chunks when vertical cursor move and secret completion arrive in separate chunks (H3)', async () => {
+    const ghPrefix = `${'ghp'}_`;
+    const tailPartA = '1234567890abcdef';
+    const tailPartB = '1234567890abcdef1234';
+    const fullTail = `${tailPartA}${tailPartB}`;
+
+    // 1. Exact 3-chunk split: prefix+newline, then vertical move alone, then secret completion alone
+    const state3: { buffer: string; rawTail: string; totalChars: number; hasRedactedVtEdit?: boolean | undefined } = {
+      buffer: '',
+      rawTail: '',
+      totalChars: 0,
+    };
+    const c1 = applyStreamingChunkRedaction(state3, `${ghPrefix}\n`, 64 * 1024);
+    const c2 = applyStreamingChunkRedaction(state3, '\x1b[1A\x1b[5G', 64 * 1024);
+    const c3 = applyStreamingChunkRedaction(state3, `${fullTail}\n`, 64 * 1024);
+    const c4 = flushStreamingChunkRedaction(state3, 64 * 1024);
+    expect(c2).toBe('');
+    expect(c3).toContain('[REDACTED');
+    expect(c3 + c4).not.toContain(fullTail);
+    expect(state3.buffer).not.toContain(fullTail);
+    expect(state3.hasRedactedVtEdit).toBe(true);
+    expect(c1 + c2 + c3 + c4).not.toContain(`${ghPrefix}${fullTail}`);
+
+    // 2. 4-chunk split: secret completion itself split across two chunks after vertical move
+    const state4 = { buffer: '', rawTail: '', totalChars: 0 };
+    applyStreamingChunkRedaction(state4, `${ghPrefix}\n`, 64 * 1024);
+    applyStreamingChunkRedaction(state4, '\x1b[1A\x1b[5G', 64 * 1024);
+    const p3 = applyStreamingChunkRedaction(state4, tailPartA, 64 * 1024);
+    const p4 = applyStreamingChunkRedaction(state4, `${tailPartB}\n`, 64 * 1024);
+    const p5 = flushStreamingChunkRedaction(state4, 64 * 1024);
+    expect(p3).not.toContain(tailPartA);
+    expect(p4).toContain('[REDACTED');
+    expect(p3 + p4 + p5).not.toContain(tailPartA);
+    expect(p3 + p4 + p5).not.toContain(tailPartB);
+    expect(state4.buffer).not.toContain(tailPartB);
+
+    // 3. Custom extraSecrets vault value assembled via 3-chunk vertical cursor move
+    const vaultPart1 = 'vault-prefix-';
+    const vaultPart2 = 'secret-suffix-9876';
+    const vaultSecret = `${vaultPart1}${vaultPart2}`;
+    const vaultState = { buffer: '', rawTail: '', totalChars: 0 };
+    applyStreamingChunkRedaction(vaultState, `${vaultPart1}\n`, 64 * 1024, [vaultSecret]);
+    applyStreamingChunkRedaction(vaultState, '\x1b[1A\x1b[14G', 64 * 1024, [vaultSecret]);
+    const v3 = applyStreamingChunkRedaction(vaultState, `${vaultPart2}\n`, 64 * 1024, [vaultSecret]);
+    const v4 = flushStreamingChunkRedaction(vaultState, 64 * 1024, [vaultSecret]);
+    expect(v3).toContain('[REDACTED');
+    expect(v3 + v4).not.toContain(vaultPart2);
+    expect(vaultState.buffer).not.toContain(vaultPart2);
+
+    // 4. Benign vertical edit returns to fresh bottom line and streams subsequent normal lines cleanly
+    const benignState = { buffer: '', rawTail: '', totalChars: 0 };
+    applyStreamingChunkRedaction(benignState, 'hello\n', 64 * 1024);
+    applyStreamingChunkRedaction(benignState, '\x1b[1A\x1b[6G', 64 * 1024);
+    applyStreamingChunkRedaction(benignState, ' world\n', 64 * 1024);
+    const afterBenign = applyStreamingChunkRedaction(benignState, 'normal-next-line\n', 64 * 1024);
+    expect(afterBenign).toContain('normal-next-line');
+
+    // 5. Live PtyManager check: readBufferSnapshot (buffer + vtBuffer) never leaks 3-chunk vertical secret
+    let resolveExited!: () => void;
+    const exited = new Promise<void>((r) => { resolveExited = r; });
+    const liveChunks: string[] = [];
+    const mgr = new PtyManager(
+      (ev) => {
+        if (ev.type === 'pty.output') liveChunks.push(ev.chunk);
+        if (ev.type === 'pty.exited') resolveExited();
+      },
+      () => [vaultSecret],
+    );
+    const cwd = mkdtempSync(join(tmpdir(), 'gv-pty-h3-'));
+    try {
+      const info = mgr.create({ cwd, shell: '/bin/sh', forcePipe: true });
+      mgr.write(
+        info.ptyId,
+        `printf '${ghPrefix}\\n'; printf '\\033[1A\\033[5G'; printf '${fullTail}\\n'; printf '${vaultPart1}\\n'; printf '\\033[1A\\033[14G'; printf '${vaultPart2}\\n'\nexit 0\n`,
+      );
+      await exited;
+      const allLive = liveChunks.join('');
+      const snap = mgr.readBufferSnapshot(info.ptyId);
+      expect(allLive).not.toContain(fullTail);
+      expect(allLive).not.toContain(vaultPart2);
+      expect(snap.buffer).not.toContain(fullTail);
+      expect(snap.buffer).not.toContain(vaultPart2);
+      expect(snap.vtBuffer).not.toContain(fullTail);
+      expect(snap.vtBuffer).not.toContain(vaultPart2);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('POSIX/BSD session orphan resolution ignores ownSess initial capture and falls back to live ps row (M2)', () => {
+    // 1. Initial spawn capture rejects ownSess, '0', and missing ownSess
+    expect(resolveIsolatedPosixLeaderSessionId('S_OWN', 'S_OWN')).toBeUndefined();
+    expect(resolveIsolatedPosixLeaderSessionId('0', 'S_OWN')).toBeUndefined();
+    expect(resolveIsolatedPosixLeaderSessionId('S_CHILD', undefined)).toBeUndefined();
+    expect(resolveIsolatedPosixLeaderSessionId('S_CHILD', 'S_OWN')).toBe('S_CHILD');
+
+    const rows = [
+      { pid: 100, ppid: 1, pgid: 100, sess: 'S_OWN' }, // GoodVibes host process
+      { pid: 101, ppid: 100, pgid: 101, sess: 'S_OWN' }, // Unrelated sibling in host session
+      { pid: 200, ppid: 100, pgid: 200, sess: 'S_CHILD' }, // PTY root after setsid() executed
+      { pid: 201, ppid: 1, pgid: 250, sess: 'S_CHILD' }, // Reparented background orphan in child session
+      { pid: 202, ppid: 201, pgid: 250, sess: 'S_CHILD' }, // Grandchild of orphan
+    ];
+
+    // 2. When initial leaderSessionId mistakenly captured ownSess, fall back to live ps row (S_CHILD)
+    const fromOwnSess = selectBsdSessionOrphansFromRows(rows, 200, 100, 'S_OWN').map((p) => p.pid);
+    expect(fromOwnSess).toContain(201);
+    expect(fromOwnSess).toContain(202);
+    expect(fromOwnSess).not.toContain(100);
+    expect(fromOwnSess).not.toContain(101);
+    expect(fromOwnSess).not.toContain(200);
+
+    // 3. When initial leaderSessionId is undefined (deferred), resolve from live ps row (S_CHILD)
+    const fromUndefined = selectBsdSessionOrphansFromRows(rows, 200, 100, undefined).map((p) => p.pid);
+    expect(fromUndefined).toContain(201);
+    expect(fromUndefined).toContain(202);
+    expect(fromUndefined).not.toContain(101);
+
+    // 4. When child never isolated its session (live ps row also reports S_OWN), never touch host siblings
+    const unisolatedRows = [
+      { pid: 100, ppid: 1, pgid: 100, sess: 'S_OWN' },
+      { pid: 101, ppid: 100, pgid: 101, sess: 'S_OWN' },
+      { pid: 200, ppid: 100, pgid: 200, sess: 'S_OWN' },
+    ];
+    const unisolated = selectBsdSessionOrphansFromRows(unisolatedRows, 200, 100, 'S_OWN').map((p) => p.pid);
+    expect(unisolated).toEqual([]);
   });
 });

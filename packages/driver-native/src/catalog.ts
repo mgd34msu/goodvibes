@@ -211,6 +211,7 @@ function splitModelKey(rawModel: string): { readonly provider?: string | undefin
 export interface ResolvePricingOptions {
   readonly userOverrides?: Readonly<Record<string, DetailedModelPricing>> | undefined;
   readonly providerServedPricing?: Readonly<Record<string, DetailedModelPricing>> | undefined;
+  readonly localProviderIds?: ReadonlySet<string> | undefined;
 }
 
 function addProviderSeparatorKeys(keys: Set<string>, provider: string | undefined, model: string): void {
@@ -262,7 +263,12 @@ export function resolveModelPricing(rawModel: string, options?: ResolvePricingOp
   // 3. Own-provider catalog match (local/custom, subscription plans, and `:free` aggregator tiers
   //    MUST resolve before falling through to paid cross-provider pricing).
   if (provider) {
-    if (LOCAL_UNPRICED_PROVIDERS.has(provider) || provider.startsWith('custom:') || provider.startsWith('local-endpoint-')) {
+    if (
+      LOCAL_UNPRICED_PROVIDERS.has(provider)
+      || options?.localProviderIds?.has(provider)
+      || provider.startsWith('custom:')
+      || provider.startsWith('local-endpoint-')
+    ) {
       return { status: 'unknown' };
     }
     if (SUBSCRIPTION_CATALOG_PROVIDERS.has(provider)) {

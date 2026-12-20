@@ -83,11 +83,16 @@ export function digestAgreementPublicPem(agreementPublicPem: string): string {
   return createHash('sha256').update(agreementPublicPem, 'utf8').digest('base64url');
 }
 
+/** Deterministic, locale-independent UTF-16 code-unit string comparator. */
+export function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function buildRecipientAgreementKeyDigests(
   members: ReadonlyArray<{ readonly nodeId: string; readonly agreementPublicPem: string }>,
 ): Record<string, string> {
   const digests: Record<string, string> = {};
-  const sorted = [...members].sort((a, b) => a.nodeId.localeCompare(b.nodeId));
+  const sorted = [...members].sort((a, b) => compareCodeUnits(a.nodeId, b.nodeId));
   for (const member of sorted) {
     if (isPrototypeAuthorityKey(member.nodeId)) continue;
     Object.defineProperty(digests, member.nodeId, {
@@ -113,7 +118,7 @@ export function computeRevokedMembersDigest(revokedSlotIds: readonly string[]): 
 export function computeAudienceDigestFromMap(digests: Readonly<Record<string, string>>): string {
   const pairs: Array<readonly [string, string]> = Object.entries(digests)
     .filter(([nodeId]) => !isPrototypeAuthorityKey(nodeId))
-    .sort(([a], [b]) => a.localeCompare(b));
+    .sort(([a], [b]) => compareCodeUnits(a, b));
   return createHash('sha256')
     .update('goodvibes-cluster-recipient-audience-v1\0')
     .update(canonicalJson(pairs))

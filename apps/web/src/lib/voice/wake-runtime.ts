@@ -424,10 +424,13 @@ export class WakeWordController {
       rec.lang = 'en-US';
       this.recognition = rec;
       this.options.onStateChange('armed');
+      const sessionStartedAt = Date.now();
+      let sessionError: string | null = null;
 
       rec.onresult = (ev) => {
         if (!this.running || this.capturing || this.runGen !== gen) return;
         this.consecutiveRestarts = 0;
+        sessionError = null;
         for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
           const res = ev.results[i];
           const text = res?.[0]?.transcript ?? '';
@@ -448,6 +451,7 @@ export class WakeWordController {
 
       rec.onerror = (ev) => {
         if (!this.running || this.runGen !== gen) return;
+        sessionError = ev.error ?? 'unknown';
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
           this.failFatally('Microphone permission denied');
           return;
@@ -456,10 +460,7 @@ export class WakeWordController {
           this.failFatally('No microphone available for wake word');
           return;
         }
-        // Transient errors ('network', 'no-speech', 'aborted') increment restart count so onend backs off
-        if (ev.error && ev.error !== 'no-speech') {
-          this.consecutiveRestarts += 1;
-        }
+        // Transient errors are accounted for once in `onend` (never double-counted here).
       };
 
       rec.onend = () => {
@@ -468,17 +469,28 @@ export class WakeWordController {
           this.beginRecognition(Ctor, gen);
           return;
         }
-        const maxRestarts = this.options.maxConsecutiveRestarts ?? DEFAULT_MAX_CONSECUTIVE_RESTARTS;
-        this.consecutiveRestarts += 1;
-        if (this.consecutiveRestarts > maxRestarts) {
-          this.failFatally('Wake recognition stopped after repeated restarts');
-          return;
-        }
         const baseDelay = this.options.baseRestartDelayMs ?? DEFAULT_BASE_RESTART_DELAY_MS;
-        const delayMs = Math.min(
-          MAX_RESTART_DELAY_MS,
-          baseDelay * 2 ** Math.min(this.consecutiveRestarts - 1, 5),
-        );
+        const ranHealthyDuration = sessionError === null && Date.now() - sessionStartedAt >= 3_000;
+        const isQuietNoSpeechTimeout = sessionError === 'no-speech';
+
+        let delayMs: number;
+        if (isQuietNoSpeechTimeout || ranHealthyDuration) {
+          // Quiet-room `no-speech` cycles and long healthy sessions should re-arm indefinitely
+          // without counting toward fatal restart exhaustion.
+          this.consecutiveRestarts = 0;
+          delayMs = baseDelay;
+        } else {
+          const maxRestarts = this.options.maxConsecutiveRestarts ?? DEFAULT_MAX_CONSECUTIVE_RESTARTS;
+          this.consecutiveRestarts += 1;
+          if (this.consecutiveRestarts > maxRestarts) {
+            this.failFatally('Wake recognition stopped after repeated restarts');
+            return;
+          }
+          delayMs = Math.min(
+            MAX_RESTART_DELAY_MS,
+            baseDelay * 2 ** Math.min(this.consecutiveRestarts - 1, 5),
+          );
+        }
         if (this.restartTimer) clearTimeout(this.restartTimer);
         this.restartTimer = setTimeout(() => {
           this.restartTimer = null;
@@ -550,6 +562,9 @@ export class WakeWordController {
       if (AudioCtx) {
         const ctx = new AudioCtx();
         this.activeAudioCtx = ctx;
+        if (typeof ctx.resume === 'function' && ctx.state !== 'running') {
+          void ctx.resume().catch(() => {});
+        }
         const source = ctx.createMediaStreamSource(stream);
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 512;
@@ -557,6 +572,18 @@ export class WakeWordController {
         const samples = new Uint8Array(analyser.fftSize);
         this.vadTimer = setInterval(() => {
           elapsedMs += 150;
+          const ctxRunning = ctx.state === undefined || ctx.state === 'running';
+          if (!ctxRunning) {
+            // Do not treat suspended AudioContext flatline samples (128 -> rms 0) as silence.
+            silenceMs = 0;
+            if (typeof ctx.resume === 'function') {
+              void ctx.resume().catch(() => {});
+            }
+            if (elapsedMs >= 8000 && recorder.state !== 'inactive') {
+              recorder.stop();
+            }
+            return;
+          }
           analyser.getByteTimeDomainData(samples);
           let sumSq = 0;
           for (let i = 0; i < samples.length; i += 1) {

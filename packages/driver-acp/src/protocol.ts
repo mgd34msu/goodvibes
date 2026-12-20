@@ -183,24 +183,15 @@ export function extractAcpPlainText(value: unknown, maxChars = 8_192): string {
 export function mapAcpUsage(raw: unknown): DriverTurnUsage | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const u = raw as Record<string, unknown>;
-  const inputTokens = typeof u['inputTokens'] === 'number'
-    ? u['inputTokens']
-    : typeof u['input_tokens'] === 'number'
-      ? u['input_tokens']
-      : 0;
-  const outputTokens = typeof u['outputTokens'] === 'number'
-    ? u['outputTokens']
-    : typeof u['output_tokens'] === 'number'
-      ? u['output_tokens']
-      : 0;
-  const cacheReadTokens = typeof u['cachedReadTokens'] === 'number'
-    ? u['cachedReadTokens']
-    : typeof u['cacheReadTokens'] === 'number'
-      ? u['cacheReadTokens']
-      : typeof u['cache_read_input_tokens'] === 'number'
-        ? u['cache_read_input_tokens']
-        : undefined;
-  const costUsd = typeof u['costUsd'] === 'number' ? u['costUsd'] : undefined;
+  const nonNegFinite = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+  const inputTokens = nonNegFinite(u['inputTokens']) ?? nonNegFinite(u['input_tokens']) ?? 0;
+  const outputTokens = nonNegFinite(u['outputTokens']) ?? nonNegFinite(u['output_tokens']) ?? 0;
+  const cacheReadTokens =
+    nonNegFinite(u['cachedReadTokens'])
+    ?? nonNegFinite(u['cacheReadTokens'])
+    ?? nonNegFinite(u['cache_read_input_tokens']);
+  const costUsd = nonNegFinite(u['costUsd']);
   if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === undefined && costUsd === undefined) {
     return undefined;
   }
@@ -214,7 +205,7 @@ export function mapAcpUsage(raw: unknown): DriverTurnUsage | undefined {
 
 /** Map ACP `toolCall.kind` onto GoodVibes `RiskClass`. */
 export function mapAcpKindToRiskClass(acpKind?: string): RiskClass {
-  switch ((acpKind ?? '').toLowerCase()) {
+  switch ((acpKind ?? '').trim().toLowerCase()) {
     case 'read':
     case 'search':
     case 'think':
@@ -226,7 +217,9 @@ export function mapAcpKindToRiskClass(acpKind?: string): RiskClass {
     case 'move':
       return 'write';
     case 'execute':
-    default:
       return 'exec';
+    default:
+      // Unrecognized/missing ACP tool kinds MUST NOT fast-path as read-only `'exec'`.
+      return 'write';
   }
 }

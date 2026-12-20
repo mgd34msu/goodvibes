@@ -30,6 +30,7 @@ import {
   buildDefaultExportRedactionContext,
   buildFleetReadFilterForPrincipal,
   isPeerPrincipal,
+  isRestrictedDevicePrincipal,
   isValidWildcardOriginPattern,
   LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
   LOCAL_EMBEDDINGS_REPLICATED_SETTING,
@@ -69,6 +70,8 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'calendar.',
   'payments.',
   'push.',
+  'plugins.',
+  'permissions.neverrun',
 ] as const;
 
 function isAdminOnlySettingKey(key: string): boolean {
@@ -338,10 +341,20 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
 
   ctx.registerRpc({
     method: 'permissions.rules.list',
-    riskClass: 'read',
+    riskClass: 'admin',
     description: 'List durable permission allow/deny rules',
     inputSchema: z.object({}).optional(),
-    handler: async () => ({ rules: policy.listRules() }),
+    handler: async () => {
+      const caller = requestPrincipalStorage.getStore();
+      const raw = { rules: policy.listRules() };
+      if (isRestrictedDevicePrincipal(caller)) {
+        return redactValue(raw, 'export', buildDefaultExportRedactionContext({
+          secretValues: secretValuesProvider(),
+          profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+        })) as typeof raw;
+      }
+      return redactValue(raw, 'local', { secretValues: secretValuesProvider() }) as typeof raw;
+    },
   });
 
   ctx.registerRpc({
@@ -387,10 +400,20 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
 
   ctx.registerRpc({
     method: 'permissions.neverRun.list',
-    riskClass: 'read',
+    riskClass: 'admin',
     description: 'List owner never-run hard-deny shell patterns (enforced even in YOLO mode)',
     inputSchema: z.object({}).optional(),
-    handler: async () => ({ patterns: policy.listNeverRunPatterns() }),
+    handler: async () => {
+      const caller = requestPrincipalStorage.getStore();
+      const raw = { patterns: policy.listNeverRunPatterns() };
+      if (isRestrictedDevicePrincipal(caller)) {
+        return redactValue(raw, 'export', buildDefaultExportRedactionContext({
+          secretValues: secretValuesProvider(),
+          profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+        })) as typeof raw;
+      }
+      return redactValue(raw, 'local', { secretValues: secretValuesProvider() }) as typeof raw;
+    },
   });
 
   ctx.registerRpc({
@@ -426,7 +449,20 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     riskClass: 'read',
     description: 'List untrusted external-content exposures recorded for a session',
     inputSchema: z.object({ sessionId: z.string().min(1) }),
-    handler: async (p) => ({ sessionId: p.sessionId, exposures: exposure.get(p.sessionId) }),
+    handler: async (p) => {
+      const caller = requestPrincipalStorage.getStore();
+      if (caller?.sessionId && caller.sessionId !== p.sessionId) {
+        throw new Error(`Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot access session "${p.sessionId}"`);
+      }
+      const raw = { sessionId: p.sessionId, exposures: exposure.get(p.sessionId) };
+      if (isRestrictedDevicePrincipal(caller)) {
+        return redactValue(raw, 'export', buildDefaultExportRedactionContext({
+          secretValues: secretValuesProvider(),
+          profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+        })) as typeof raw;
+      }
+      return redactValue(raw, 'local', { secretValues: secretValuesProvider() }) as typeof raw;
+    },
   });
 
   ctx.registerRpc({
@@ -444,7 +480,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
 
   ctx.registerRpc({
     method: 'decision.calibration',
-    riskClass: 'read',
+    riskClass: 'admin',
     description: 'Inspect configured System One / Jev decision model target and local calibration status',
     inputSchema: z.object({}).optional(),
     handler: async () => {
@@ -852,16 +888,23 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     description: 'Read a daemon setting',
     inputSchema: z.object({ key: z.string().min(1) }),
     handler: async (p) => {
-      if (isAdminOnlySettingKey(p.key)) {
-        const caller = requestPrincipalStorage.getStore();
-        if (caller?.kind === 'device' && (caller.peerCeiling !== undefined || !caller.scopes.includes('admin'))) {
-          throw new Error(`Forbidden: paired device "${caller.deviceId}" cannot read restricted setting "${p.key}"`);
-        }
+      const caller = requestPrincipalStorage.getStore();
+      const restricted = isRestrictedDevicePrincipal(caller);
+      if (isAdminOnlySettingKey(p.key) && restricted) {
+        const deviceId = caller?.kind === 'device' ? caller.deviceId : 'unknown';
+        throw new Error(`Forbidden: paired device "${deviceId}" cannot read restricted setting "${p.key}"`);
       }
+      const rawValue = sink.getSetting<unknown>(p.key, null);
+      const safeValue = restricted
+        ? redactValue(rawValue, 'export', buildDefaultExportRedactionContext({
+            secretValues: secretValuesProvider(),
+            profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+          }))
+        : redactValue(rawValue, 'local', { secretValues: secretValuesProvider() });
       return {
         key: p.key,
         exists: sink.hasSetting(p.key),
-        value: sink.getSetting<unknown>(p.key, null),
+        value: safeValue,
       };
     },
   });

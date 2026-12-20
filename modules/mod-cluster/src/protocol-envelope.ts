@@ -245,8 +245,8 @@ export class ClusterKeyring {
         : MAX_REPLAY_SENDERS;
     const rawMinSeq = options?.initialMinSeq;
     this.persistedSeqFloor =
-      typeof rawMinSeq === 'number' && Number.isSafeInteger(rawMinSeq) && rawMinSeq > 0
-        ? rawMinSeq
+      typeof rawMinSeq === 'number' && Number.isFinite(rawMinSeq) && rawMinSeq > 0
+        ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(rawMinSeq))
         : 0;
     this.onSeqFloorAdvance = options?.onSeqFloorAdvance;
     if (initial && initial.length > 0) {
@@ -509,14 +509,14 @@ export class ClusterKeyring {
 
   private allocateSeq(nowMs: number): number {
     if (this.nextSeq === null) {
+      if (this.persistedSeqFloor >= Number.MAX_SAFE_INTEGER) {
+        throw new Error('Exhausted safe cluster envelope sequence space');
+      }
       const clockSeed =
         Number.isFinite(nowMs) && nowMs > 0
           ? Math.max(1, Math.min(Math.floor(nowMs) * 1000, Number.MAX_SAFE_INTEGER - 1_000_000))
           : 1;
-      const persistedStart =
-        this.persistedSeqFloor > 0 && this.persistedSeqFloor < Number.MAX_SAFE_INTEGER
-          ? this.persistedSeqFloor + 1
-          : 1;
+      const persistedStart = this.persistedSeqFloor > 0 ? this.persistedSeqFloor + 1 : 1;
       this.nextSeq = Math.max(clockSeed, persistedStart);
     }
     if (!Number.isSafeInteger(this.nextSeq) || this.nextSeq > Number.MAX_SAFE_INTEGER) {

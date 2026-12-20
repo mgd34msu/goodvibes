@@ -89,6 +89,7 @@ function validateGitLabBaseUrl(raw: string): string {
 
 export interface GitLabForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
 }
 
 export class GitLabForgeService {
@@ -109,8 +110,31 @@ export class GitLabForgeService {
   }
 
   private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
-    const token = assertResolvedToken(this.env['GITLAB_TOKEN'], 'GITLAB_TOKEN');
-    const rawBase = this.env['GITLAB_API_BASE']?.trim() || 'https://gitlab.com/api/v4';
+    const rawVaultToken = this.options?.vaultSecretResolver?.('GITLAB_TOKEN');
+    const rawEnvToken = this.env['GITLAB_TOKEN'];
+    if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
+      throw new Error('GITLAB_TOKEN contains invalid control characters');
+    }
+    const vaultToken = rawVaultToken?.trim();
+    const tokenFromVault = Boolean(vaultToken);
+    const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'GITLAB_TOKEN');
+    const rawVaultBase = this.options?.vaultSecretResolver?.('GITLAB_API_BASE');
+    const rawEnvBase = this.env['GITLAB_API_BASE'];
+    if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
+      throw new Error('GITLAB_API_BASE contains invalid control characters');
+    }
+    const vaultBase = rawVaultBase?.trim();
+    const envBase = rawEnvBase?.trim();
+    if (tokenFromVault && !vaultBase && envBase) {
+      throw new Error(
+        'Refusing to send vault-stored GITLAB_TOKEN to ambient process.env GITLAB_API_BASE; store GITLAB_API_BASE in the encrypted vault or unset ambient GITLAB_API_BASE.',
+      );
+    }
+    if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
+      throw new Error('GITLAB_API_BASE contains invalid control characters');
+    }
+    const selectedRawBase = tokenFromVault ? rawVaultBase : (vaultBase ? rawVaultBase : rawEnvBase);
+    const rawBase = selectedRawBase?.trim() ? selectedRawBase : 'https://gitlab.com/api/v4';
     try {
       const dest = await this.resolveDestination(rawBase);
       if (dest.url.protocol === 'http:') {
@@ -241,6 +265,8 @@ export interface GitLabModuleOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly hasAnyExposedSession?: (() => boolean) | undefined;
+  readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+  readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
 }
 
 export function createGitLabForgeModule(
@@ -257,16 +283,32 @@ export function createGitLabForgeModule(
       capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],
     },
     setup(ctx) {
-      const assertOwnerSession = (method: string, sessionId?: string): void => {
-        const normalized = sessionId?.trim() ?? '';
-        if (options?.isNonOwnerSession?.(normalized)) {
+      const isVerifiedSession = (sid: string): boolean =>
+        Boolean(options?.isKnownSession?.(sid));
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
+        if (sessionId !== undefined && !normalized) {
+          throw new Error('sessionId cannot be empty or whitespace-only.');
+        }
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access owner GitLab credentials.`,
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
           );
         }
+        const effectiveSessionId = normalized ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner GitLab credentials.`,
+          );
+        }
+        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
-      const assertNotExposed = (method: string, sessionId?: string): void => {
-        const normalized = sessionId?.trim() ?? '';
+      const assertNotExposed = (method: string, effectiveSessionId?: string): void => {
+        const normalized = effectiveSessionId?.trim() ?? '';
         const checkSessionExposed =
           options?.isSessionExposed
           ?? (options?.exposure?.isExposed ? (sid: string) => options.exposure!.isExposed!(sid) : undefined);
@@ -279,7 +321,15 @@ export function createGitLabForgeModule(
               `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing external GitLab mutation.`,
             );
           }
-        } else if (checkAnyExposed?.()) {
+          if (checkAnyExposed?.() && !isVerifiedSession(normalized)) {
+            throw new Error(
+              `Refused ${method}: unverified sessionId "${normalized}" cannot bypass active untrusted exposure.`,
+            );
+          }
+          if (options?.isKnownSession && !isVerifiedSession(normalized)) {
+            throw new Error(`Refused ${method}: unknown or closed sessionId "${normalized}".`);
+          }
+        } else if (checkSessionExposed?.('') || checkAnyExposed?.()) {
           throw new Error(
             `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
           );
@@ -288,6 +338,7 @@ export function createGitLabForgeModule(
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
+        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
         options?.exposure?.record(sid, 'gitlab', origin);
         options?.taintLedger?.recordRead(sid, 'gitlab', origin, text);
       };
@@ -301,13 +352,13 @@ export function createGitLabForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('gitlab.mrs.list', p.sessionId);
+          const sid = assertOwnerSession('gitlab.mrs.list', p.sessionId);
           const mergeRequests = await service.listMergeRequests(p.projectPath, p.state ?? 'opened');
           if (mergeRequests.length > 0) {
             const summary = mergeRequests
               .map((m) => `!${m.iid} [${m.state}] ${m.title} (${m.sourceBranch}->${m.targetBranch}) ${m.webUrl}`)
               .join('\n');
-            recordRead(p.sessionId, `gitlab:${p.projectPath.trim()}`, summary);
+            recordRead(sid, `gitlab:${p.projectPath.trim()}`, summary);
           }
           return { mergeRequests };
         },
@@ -325,8 +376,8 @@ export function createGitLabForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('gitlab.mrs.create', p.sessionId);
-          assertNotExposed('gitlab.mrs.create', p.sessionId);
+          const sid = assertOwnerSession('gitlab.mrs.create', p.sessionId);
+          assertNotExposed('gitlab.mrs.create', sid);
           return service.createMergeRequest(p);
         },
       });
@@ -340,13 +391,13 @@ export function createGitLabForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('gitlab.pipelines.list', p.sessionId);
+          const sid = assertOwnerSession('gitlab.pipelines.list', p.sessionId);
           const pipelines = await service.listPipelineChecks(p.projectPath, p.ref);
           if (pipelines.length > 0) {
             const summary = pipelines
               .map((pl) => `#${pl.id} [${pl.status}] ${pl.ref} ${pl.webUrl}`)
               .join('\n');
-            recordRead(p.sessionId, `gitlab:pipelines:${p.projectPath.trim()}`, summary);
+            recordRead(sid, `gitlab:pipelines:${p.projectPath.trim()}`, summary);
           }
           return { pipelines };
         },
@@ -361,13 +412,13 @@ export function createGitLabForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('gitlab.issues.list', p.sessionId);
+          const sid = assertOwnerSession('gitlab.issues.list', p.sessionId);
           const issues = await service.listIssues(p.projectPath, p.state ?? 'opened');
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `#${iss.iid} [${iss.state}] ${iss.title} ${iss.webUrl}`)
               .join('\n');
-            recordRead(p.sessionId, `gitlab:issues:${p.projectPath.trim()}`, summary);
+            recordRead(sid, `gitlab:issues:${p.projectPath.trim()}`, summary);
           }
           return { issues };
         },

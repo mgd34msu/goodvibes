@@ -17,6 +17,7 @@ import {
   type ClusterSecretStore,
   type ClusterTransport,
 } from './index.ts';
+import { computeRevokedMembersDigest } from './mesh-framing.ts';
 
 function openMemDb(): Database {
   return new Database(':memory:');
@@ -334,23 +335,34 @@ describe('readmit slot reuse and tombstone restore', () => {
       expect(admitC_fp3.ok).toBe(true);
       if (!admitC_fp3.ok) throw new Error('admitC_fp3 failed');
 
-      // Heal partition: node-a merges node-c's delta so node-a now has TWO active same-keypair slots
-      // (`member:node-b@fp2` and `member:node-b@fp3`)!
+      // Heal partition: node-a merges node-c's delta containing the second active same-keypair slot
+      // (`member:node-b@fp3` alongside `member:node-b@fp2`). Hardened partition-heal immediately detects
+      // the duplicate active member slots, tombstones the losing slot, rotates key-epoch, and records
+      // knownRevokedMembersDigest covering both 'node-b' and the superseded slot!
+      const genBeforeHeal = nodeA.getStatus().keyGeneration;
       expect(nodeA.applySignedAuthorityDelta(admitC_fp3.bundle.authorityDelta).ok).toBe(true);
       const docHealed = nodeA.getAuthorityDocument()!;
       const slotFp2 = `node-b@${fp2}`;
       const slotFp3 = `node-b@${fp3}`;
       expect(docHealed.entries[authorityEntryKey('member', slotFp2)]).toBeDefined();
       expect(docHealed.entries[authorityEntryKey('member', slotFp3)]).toBeDefined();
-      expect(isEffectivelyRevoked(docHealed, 'member', slotFp2)).toBe(false);
-      expect(isEffectivelyRevoked(docHealed, 'member', slotFp3)).toBe(false);
 
       const expectedWinner = selectAuthoritativeMemberSlot(docHealed, 'node-b')!.id;
+      expect([slotFp2, slotFp3]).toContain(expectedWinner);
       const expectedLoser = expectedWinner === slotFp2 ? slotFp3 : slotFp2;
-      const genBeforeReAdmit = nodeA.getStatus().keyGeneration;
+      expect(isEffectivelyRevoked(docHealed, 'member', expectedWinner)).toBe(false);
+      expect(isEffectivelyRevoked(docHealed, 'member', expectedLoser)).toBe(true);
+
+      const genAfterHeal = nodeA.getStatus().keyGeneration;
+      expect(genAfterHeal).toBeGreaterThan(genBeforeHeal);
+      const healedEpochEntry = docHealed.entries[authorityEntryKey('key-epoch', String(genAfterHeal))]!;
+      expect(healedEpochEntry.state.knownRevokedMembersDigest).toBe(
+        computeRevokedMembersDigest(['node-b', expectedLoser]),
+      );
+
       revokedAuthPeers.length = 0;
 
-      // Re-admit node-b with the SAME keypair (`keypairChanged === false`) on node-a
+      // Re-admit node-b with the SAME keypair (`keypairChanged === false`) on node-a: reuses winning slot cleanly
       clock.advance(100);
       const admitDedup = await nodeA.admitMember({
         candidateNodeId: 'node-b',
@@ -365,19 +377,18 @@ describe('readmit slot reuse and tombstone restore', () => {
       expect(admitDedup.ok).toBe(true);
       if (!admitDedup.ok) throw new Error('admitDedup failed');
 
-      // Redundant slot MUST be tombstoned, winner reused, key-epoch rotated, and knownRevokedMemberIds covers loser!
+      // Winning slot stays active, loser remains tombstoned, and knownRevokedMembersDigest covers both!
       const docAfter = nodeA.getAuthorityDocument()!;
       expect(selectAuthoritativeMemberSlot(docAfter, 'node-b')?.id).toBe(expectedWinner);
       expect(isEffectivelyRevoked(docAfter, 'member', expectedWinner)).toBe(false);
       expect(isEffectivelyRevoked(docAfter, 'member', expectedLoser)).toBe(true);
 
       const genAfterReAdmit = nodeA.getStatus().keyGeneration;
-      expect(genAfterReAdmit).toBe(genBeforeReAdmit + 1);
+      expect(genAfterReAdmit).toBe(genAfterHeal);
       const newEpochEntry = docAfter.entries[authorityEntryKey('key-epoch', String(genAfterReAdmit))]!;
-      const knownRevoked = newEpochEntry.state.knownRevokedMemberIds as string[];
-      expect(Array.isArray(knownRevoked)).toBe(true);
-      expect(knownRevoked).toContain('node-b');
-      expect(knownRevoked).toContain(expectedLoser);
+      expect(newEpochEntry.state.knownRevokedMembersDigest).toBe(
+        computeRevokedMembersDigest(['node-b', expectedLoser]),
+      );
 
       // Healthy same-keypair peer connections MUST NOT be dropped when keypairChanged === false
       expect(revokedAuthPeers).not.toContain('node-b');

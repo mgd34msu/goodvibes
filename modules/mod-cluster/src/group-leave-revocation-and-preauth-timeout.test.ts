@@ -309,8 +309,16 @@ describe('mod-cluster regression suite', () => {
       expect(nodeB.joinFromAdmissionBundle({ nodeKeys: keysB1, bundle: admitB1.bundle }).ok).toBe(true);
 
       const bAuthedG1 = waitForPeerAuthenticated(meshA, 'node-b');
+      const bGotG1AuthSync = new Promise<void>((resolve) => {
+        const off = meshB.onMessage((_from, raw) => {
+          if (raw.includes('authority.signed') && raw.includes(g1.groupId)) {
+            off();
+            resolve();
+          }
+        });
+      });
       await meshB.connectPeer({ peerId: 'node-a', url: infoA.url }, { localNodeId: 'node-b' });
-      await bAuthedG1;
+      await Promise.all([bAuthedG1, bGotG1AuthSync]);
       expect(meshA.authenticatedPeerIds()).toEqual(['node-b']);
 
       const bLeakedDirectCreate: string[] = [];
@@ -717,6 +725,133 @@ describe('mod-cluster regression suite', () => {
       await runtime.dispose();
       rpcDb.close();
       db.close();
+    }
+  });
+
+  test('pruneStaleUnauthenticatedSockets preserves CONNECTING (readyState 0) outbound sockets until timeout while evicting CLOSING/CLOSED (2/3) and expired sockets', async () => {
+    let nowMs = 1_764_400_000_000;
+    const preAuthTimeoutMs = 5_000;
+
+    class ControlledOutboundSocket {
+      readyState: number;
+      closedCount = 0;
+      private readonly listeners = new Map<string, Set<(ev: { readonly data?: unknown }) => void>>();
+
+      constructor(initialReadyState: number) {
+        this.readyState = initialReadyState;
+      }
+
+      addEventListener(type: string, listener: (ev: { readonly data?: unknown }) => void): void {
+        let set = this.listeners.get(type);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(type, set);
+        }
+        set.add(listener);
+      }
+
+      send(_data: string): void {
+        // no-op
+      }
+
+      close(): void {
+        this.closedCount += 1;
+        this.readyState = 3;
+      }
+
+      emit(type: string, data?: unknown): void {
+        if (type === 'open') this.readyState = 1;
+        if (type === 'close') this.readyState = 3;
+        for (const fn of [...(this.listeners.get(type) ?? [])]) {
+          fn(data !== undefined ? { data } : {});
+        }
+      }
+    }
+
+    const createdSockets: ControlledOutboundSocket[] = [];
+    const transport = new WsMeshTransport(
+      () => {
+        const ws = new ControlledOutboundSocket(0);
+        createdSockets.push(ws);
+        return ws;
+      },
+      undefined,
+      {
+        preAuthTimeoutMs,
+        nowFn: () => nowMs,
+      },
+    );
+    transport.setOutboundAuthenticator(({ expectedPeerId, raw }) => {
+      if (raw === JSON.stringify({ kind: 'mesh.auth.ok', peerId: expectedPeerId })) {
+        return { authenticated: true, peerId: expectedPeerId, consumed: true };
+      }
+      return { authenticated: false, consumed: true };
+    });
+    transport.setCanAuthenticateOutboundPeer(() => true);
+
+    try {
+      // 1. Healthy CONNECTING (readyState === 0) socket MUST NOT be evicted when prune ticks mid-handshake
+      const connect1 = transport.connectPeer(
+        { peerId: 'peer-connecting', url: 'ws://127.0.0.1:19999/mesh' },
+        { localNodeId: 'node-local', waitForOpenMs: 30_000 },
+      );
+      await Promise.resolve();
+      expect(createdSockets).toHaveLength(1);
+      const ws1 = createdSockets[0]!;
+      expect(ws1.readyState).toBe(0);
+      expect(transport.outboundConnectionCount()).toBe(1);
+
+      // Prune tick mid-handshake (before preAuthTimeoutMs elapses): socket stays alive!
+      nowMs += preAuthTimeoutMs - 1;
+      expect(transport.pruneStaleUnauthenticatedSockets()).toBe(0);
+      expect(transport.outboundConnectionCount()).toBe(1);
+      expect(ws1.closedCount).toBe(0);
+
+      // Handshake completes and mutual auth succeeds cleanly
+      ws1.emit('open');
+      await Promise.resolve();
+      ws1.emit('message', JSON.stringify({ kind: 'mesh.auth.ok', peerId: 'peer-connecting' }));
+      await connect1;
+      expect(transport.isOutboundPeerAuthenticated('peer-connecting')).toBe(true);
+
+      // 2. Stalled CONNECTING (readyState === 0) socket IS evicted once preAuthTimeoutMs elapses
+      const connect2 = transport.connectPeer(
+        { peerId: 'peer-stalled', url: 'ws://127.0.0.1:19998/mesh' },
+        { localNodeId: 'node-local', waitForOpenMs: 30_000 },
+      );
+      await Promise.resolve();
+      expect(createdSockets).toHaveLength(2);
+      const ws2 = createdSockets[1]!;
+      expect(ws2.readyState).toBe(0);
+
+      nowMs += preAuthTimeoutMs;
+      expect(transport.pruneStaleUnauthenticatedSockets()).toBe(1);
+      expect(ws2.closedCount).toBeGreaterThanOrEqual(1);
+      // Emitting close lets connectPeer settle after eviction
+      ws2.emit('close');
+      await expect(connect2).rejects.toThrow();
+
+      // 3. CLOSING (readyState === 2) and CLOSED (readyState === 3) unauthenticated sockets ARE evicted immediately
+      for (const [peerId, deadState] of [
+        ['peer-closing', 2],
+        ['peer-closed', 3],
+      ] as const) {
+        const connectDead = transport.connectPeer(
+          { peerId, url: 'ws://127.0.0.1:19997/mesh' },
+          { localNodeId: 'node-local', waitForOpenMs: 30_000 },
+        );
+        await Promise.resolve();
+        const wsDead = createdSockets[createdSockets.length - 1]!;
+        expect(wsDead.readyState).toBe(0);
+        // Transition to CLOSING (2) or CLOSED (3) without advancing time past preAuthTimeoutMs
+        wsDead.readyState = deadState;
+        expect(transport.pruneStaleUnauthenticatedSockets()).toBe(1);
+        expect(wsDead.closedCount).toBeGreaterThanOrEqual(1);
+        wsDead.emit('close');
+        await expect(connectDead).rejects.toThrow();
+      }
+    } finally {
+      transport.dispose();
     }
   });
 });

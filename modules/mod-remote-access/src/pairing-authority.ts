@@ -779,6 +779,66 @@ export class CompanionTokenManager {
 }
 
 /**
+ * Scopes implied by the session-level `'*'` wildcard, aligned strictly with `authorizePrincipalRpc`
+ * (`apps/daemon/src/auth-principals.ts`). `'*'` ONLY grants session read/write — NEVER `admin`,
+ * `exec`, `network`, `terminal:operate`, or arbitrary elevated scopes.
+ */
+const WILDCARD_IMPLIED_SCOPES: readonly string[] = ['session:read', 'session:write'];
+
+/**
+ * Expand a scope list to the exact set of scopes it authorizes for delegation/narrowing checks.
+ * `'*'` expands strictly to `{ 'session:read', 'session:write', '*' }`.
+ */
+export function expandEffectiveScopeSet(scopes: readonly string[]): Set<string> {
+  const expanded = new Set<string>();
+  for (const raw of scopes) {
+    const scope = raw.trim();
+    if (!scope) continue;
+    expanded.add(scope);
+    if (scope === '*') {
+      for (const implied of WILDCARD_IMPLIED_SCOPES) {
+        expanded.add(implied);
+      }
+    }
+  }
+  return expanded;
+}
+
+/**
+ * Narrow an existing scope list against a caller's effective scope set without ever widening
+ * `'*'` beyond `{ 'session:read', 'session:write', '*' }`.
+ */
+function intersectScopesWithEffectiveSet(
+  candidateScopes: readonly string[],
+  effectiveAllowed: ReadonlySet<string>,
+): readonly string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const add = (scope: string): void => {
+    if (!seen.has(scope)) {
+      seen.add(scope);
+      result.push(scope);
+    }
+  };
+  for (const raw of candidateScopes) {
+    const scope = raw.trim();
+    if (!scope) continue;
+    if (effectiveAllowed.has(scope)) {
+      add(scope);
+    } else if (scope === '*') {
+      // If parent held '*' and caller narrowed to concrete session scopes (e.g. ['session:read']),
+      // preserve only the caller-permitted concrete subset rather than dropping to empty.
+      for (const implied of WILDCARD_IMPLIED_SCOPES) {
+        if (effectiveAllowed.has(implied)) {
+          add(implied);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+/**
  * Native Continuation Handoff store lifted from v3 `platform/pairing/pairing-native-continuations.ts`.
  * Mints short-lived, single-use, scope-narrowed continuation tokens (`gvcont_...`) bound to a
  * paired device or local owner, automatically invalidated when the parent device is revoked.
@@ -830,17 +890,19 @@ export class NativeContinuationStore {
         throw new Error(`Active paired device not found for continuation: ${deviceId}`);
       }
       principalId = dev.principal_id;
-      const parentScopes = new Set(JSON.parse(dev.scopes_json) as string[]);
+      const parentScopes = [...new Set((JSON.parse(dev.scopes_json) as string[]).map((s) => s.trim()).filter(Boolean))];
+      const effectiveParentScopes = expandEffectiveScopeSet(parentScopes);
       if (input.scopes && input.scopes.length > 0) {
-        // Strict scope narrowing: continuation can NEVER exceed parent device's scopes
+        // Strict scope narrowing: continuation can NEVER exceed parent device's effective scopes.
+        // Wildcard '*' only permits 'session:read', 'session:write', and '*' — never elevated scopes.
         const requested = [...new Set(input.scopes.map((s) => s.trim()).filter(Boolean))];
-        const disallowed = requested.filter((s) => !parentScopes.has(s) && !parentScopes.has('*'));
+        const disallowed = requested.filter((s) => !effectiveParentScopes.has(s));
         if (disallowed.length > 0) {
           throw new Error(`Continuation scopes exceed parent device scopes: ${disallowed.join(', ')}`);
         }
         allowedScopes = requested;
       } else {
-        allowedScopes = [...parentScopes];
+        allowedScopes = parentScopes;
       }
     } else {
       if (input.isOwnerCaller === false) {
@@ -851,17 +913,14 @@ export class NativeContinuationStore {
         : ['session:read', 'session:write'];
     }
     if (input.callerScopes !== undefined) {
-      const callerScopeSet = new Set(input.callerScopes.map((s) => s.trim()).filter(Boolean));
-      const callerHasWildcard = callerScopeSet.has('*');
-      if (!callerHasWildcard) {
-        if (input.scopes && input.scopes.length > 0) {
-          const disallowed = allowedScopes.filter((s) => !callerScopeSet.has(s));
-          if (disallowed.length > 0) {
-            throw new Error(`Continuation scopes exceed caller scopes: ${disallowed.join(', ')}`);
-          }
-        } else {
-          allowedScopes = allowedScopes.filter((s) => callerScopeSet.has(s));
+      const effectiveCallerScopes = expandEffectiveScopeSet(input.callerScopes);
+      if (input.scopes && input.scopes.length > 0) {
+        const disallowed = allowedScopes.filter((s) => !effectiveCallerScopes.has(s));
+        if (disallowed.length > 0) {
+          throw new Error(`Continuation scopes exceed caller scopes: ${disallowed.join(', ')}`);
         }
+      } else {
+        allowedScopes = intersectScopesWithEffectiveSet(allowedScopes, effectiveCallerScopes);
       }
     }
     if (!principalId) throw new Error('principalId cannot be empty');

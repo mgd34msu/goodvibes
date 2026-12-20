@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 
 /** Consecutive failed starts within the crash-loop window that arm automatic rollback. */
@@ -221,6 +221,54 @@ function isRegularNonSymlinkFile(filePath: string): boolean {
   }
 }
 
+function resolveCanonicalTargetPath(rawPath: string): string {
+  const abs = resolve(rawPath);
+  const parent = dirname(abs);
+  try {
+    return join(realpathSync(parent), basename(abs));
+  } catch {
+    return abs;
+  }
+}
+
+function assertParentDirCustody(targetPath: string): void {
+  const parentDir = dirname(targetPath);
+  const st = lstatSync(parentDir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Refused rollback: parent directory ${parentDir} is a symlink or not a directory`);
+  }
+  if (process.platform !== 'win32') {
+    const isWorldWritableNonSticky = (st.mode & 0o002) !== 0 && (st.mode & 0o1000) === 0;
+    if (isWorldWritableNonSticky) {
+      throw new Error(`Refused rollback: parent directory ${parentDir} is world-writable without sticky bit`);
+    }
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+    if (uid !== undefined && st.uid !== uid && st.uid !== 0) {
+      throw new Error(`Refused rollback: parent directory ${parentDir} is owned by untrusted uid ${st.uid}`);
+    }
+  }
+}
+
+function deduplicateRollbackTargets(targets: readonly RollbackTargetFile[]): readonly RollbackTargetFile[] {
+  const seen = new Map<string, RollbackTargetFile>();
+  for (const target of targets) {
+    const canonical = resolveCanonicalTargetPath(target.path);
+    const existing = seen.get(canonical);
+    if (!existing) {
+      seen.set(canonical, { ...target, path: canonical });
+    } else if (
+      existing.previousVersion !== undefined
+      && target.previousVersion !== undefined
+      && normalizeVersion(existing.previousVersion) !== normalizeVersion(target.previousVersion)
+    ) {
+      throw new Error(
+        `Refused rollback: duplicate canonical target ${canonical} with conflicting previousVersion`,
+      );
+    }
+  }
+  return [...seen.values()];
+}
+
 function lstatPathState(filePath: string): 'missing' | 'regular-file' | 'invalid' {
   try {
     const st = lstatSync(filePath);
@@ -345,16 +393,33 @@ export class BootRollbackCoordinator {
     const ts = this.now();
     const prev = this.readMarker();
     const sameVersion = normalizeVersion(prev.version) === normalizeVersion(this.currentVersion);
+    const isRejectedCurrent =
+      prev.rejectedVersion !== undefined
+      && normalizeVersion(prev.rejectedVersion) === normalizeVersion(this.currentVersion);
+    // Clear stale autoRollbackAt when a distinct (non-rejected) version starts (e.g. external upgrade after an unrecovered rollback)
+    const effectiveAutoRollbackAt = !sameVersion && !isRejectedCurrent ? undefined : prev.autoRollbackAt;
     // Reject future timestamps (e.g. backwards NTP clock step) so stale failures don't stay pinned forever
     const recentFailures = sameVersion
       ? prev.failedStartTimestamps.filter((t) => t <= ts && ts - t <= this.windowMs)
       : [];
 
+    // Canonicalize and deduplicate targets so duplicate paths can never swap `.previous` back into live on pass 2.
+    let deduplicatedTargets: readonly RollbackTargetFile[];
+    let duplicateTargetConflict = false;
+    try {
+      deduplicatedTargets = deduplicateRollbackTargets(this.targets);
+    } catch {
+      deduplicatedTargets = [];
+      duplicateTargetConflict = true;
+    }
+
     // Multi-target rollback must be all-or-nothing: never leave a mixed-version install
     // by rolling back only a subset of configured targets, and require regular non-symlink `.previous` files.
     const allTargetsRestorable =
-      this.targets.length > 0 && this.targets.every((t) => isRegularNonSymlinkFile(`${t.path}.previous`));
-    const restorable = allTargetsRestorable ? this.targets : [];
+      !duplicateTargetConflict
+      && deduplicatedTargets.length > 0
+      && deduplicatedTargets.every((t) => isRegularNonSymlinkFile(`${t.path}.previous`));
+    const restorable = allTargetsRestorable ? deduplicatedTargets : [];
 
     // Validate previousVersion/sidecar across ALL restorable targets (not only target 0)
     // so multi-target installs refuse mixed-version, rejected-version, or non-older targets.
@@ -390,7 +455,7 @@ export class BootRollbackCoordinator {
       currentVersion: this.currentVersion,
       lastStartedVersion: prev.lastStartedVersion,
       failedStarts: recentFailures.length,
-      autoRollbackAt: prev.autoRollbackAt,
+      autoRollbackAt: effectiveAutoRollbackAt,
       hasKeptPrevious: restorable.length > 0,
       previousVersion,
       rejectedVersion: prev.rejectedVersion,
@@ -446,7 +511,7 @@ export class BootRollbackCoordinator {
             ...(prev.previousVersion !== undefined ? { previousVersion: prev.previousVersion } : {}),
             // Reset failed-start timestamps so an unwritable binary directory cannot deny boot for 10 minutes
             failedStartTimestamps: [],
-            ...(prev.autoRollbackAt !== undefined ? { autoRollbackAt: prev.autoRollbackAt } : {}),
+            ...(effectiveAutoRollbackAt !== undefined ? { autoRollbackAt: effectiveAutoRollbackAt } : {}),
             ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
             receipts: [...prev.receipts.slice(-19), receipt],
           });
@@ -460,10 +525,11 @@ export class BootRollbackCoordinator {
         };
       };
 
-      // Pre-flight writability and regular-file integrity checks across ALL targets so
-      // non-writable directories, symlinks, or directories at `.previous`/live paths never perform partial swaps.
+      // Pre-flight writability, parent-directory custody, and regular-file integrity checks across ALL targets so
+      // non-writable/untrusted directories, symlinks, or directories at `.previous`/live paths never perform partial swaps.
       for (const target of restorable) {
         try {
+          assertParentDirCustody(target.path);
           accessSync(dirname(target.path), constants.W_OK);
           if (!isRegularNonSymlinkFile(`${target.path}.previous`)) {
             throw new Error(`Refused rollback: ${target.path}.previous is not a regular file`);
@@ -574,7 +640,7 @@ export class BootRollbackCoordinator {
       ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
       ...(prev.previousVersion !== undefined ? { previousVersion: prev.previousVersion } : {}),
       failedStartTimestamps: updatedFailures,
-      ...(prev.autoRollbackAt !== undefined ? { autoRollbackAt: prev.autoRollbackAt } : {}),
+      ...(effectiveAutoRollbackAt !== undefined ? { autoRollbackAt: effectiveAutoRollbackAt } : {}),
       ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
       receipts: prev.receipts,
     });

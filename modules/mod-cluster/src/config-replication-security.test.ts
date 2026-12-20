@@ -303,15 +303,15 @@ describe('mod-cluster core P1/P2/P3 regression suite', () => {
 
   test('strict single-block canonical PEM validators and canonical 64-byte base64url verifyWithIdentity', () => {
     const keys = generateNodeKeyBundle();
-    // Standard single trailing newline from generateNodeKeyBundle() and trimmed variant both pass
+    // Standard single trailing LF from generateNodeKeyBundle() passes; missing trailing LF / CRLF / wrapped rejected
     expect(isValidEd25519PublicPem(keys.identityPublicPem)).toBe(true);
-    expect(isValidEd25519PublicPem(keys.identityPublicPem.trim())).toBe(true);
+    expect(isValidEd25519PublicPem(keys.identityPublicPem.trim())).toBe(false);
     expect(isValidX25519PublicPem(keys.agreementPublicPem)).toBe(true);
-    expect(isValidX25519PublicPem(keys.agreementPublicPem.trim())).toBe(true);
+    expect(isValidX25519PublicPem(keys.agreementPublicPem.trim())).toBe(false);
     expect(isValidEd25519KeyPair(keys.identityPublicPem, keys.identityPrivatePem)).toBe(true);
-    expect(isValidEd25519KeyPair(keys.identityPublicPem.trim(), keys.identityPrivatePem.trim())).toBe(true);
+    expect(isValidEd25519KeyPair(keys.identityPublicPem.trim(), keys.identityPrivatePem.trim())).toBe(false);
     expect(isValidX25519KeyPair(keys.agreementPublicPem, keys.agreementPrivatePem)).toBe(true);
-    expect(isValidX25519KeyPair(keys.agreementPublicPem.trim(), keys.agreementPrivatePem.trim())).toBe(true);
+    expect(isValidX25519KeyPair(keys.agreementPublicPem.trim(), keys.agreementPrivatePem.trim())).toBe(false);
 
     // Reject untrimmed whitespace, extra trailing newlines, multi-block PEMs, and trailing garbage
     expect(isValidEd25519PublicPem(` ${keys.identityPublicPem}`)).toBe(false);

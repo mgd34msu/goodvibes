@@ -733,6 +733,7 @@ const HARNESS_PATCH_PAYLOAD_KEYS = [
   'patch_text',
   'unifiedDiff',
   'unified_diff',
+  'diff',
 ] as const;
 
 const HARNESS_PATCH_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(HARNESS_PATCH_PAYLOAD_KEYS);
@@ -768,7 +769,18 @@ function isSafeDiffHeaderTabMetadata(afterTab: string): boolean {
   return true;
 }
 
-function extractPatchTargetsForApproval(
+/**
+ * Unified, fail-closed patch header target path extractor shared across `driver-core`
+ * (`approval-router.ts`) and `driver-acp` (`runner-ceiling.ts`).
+ *
+ * Extracts target paths from `apply_patch` headers, `diff --git`, `rename`/`copy`,
+ * `Index:`, context diffs (`*** `/`--- `), and unified diffs (`--- `/`+++ `).
+ * - Never drops `+++ ` targets following `*** ` + `--- ` inside `apply_patch` hunks.
+ * - For unified/context diff headers without `a/`/`b/`, returns BOTH `-p0` (raw)
+ *   and `-p1` (first-component-stripped) interpretations.
+ * - Flags quoted/escaped/control-char/tab-smuggled/binary/all-`/dev/null` headers via `unverifiableReason`.
+ */
+export function parsePatchTargetPaths(
   patchText: string,
 ): { readonly paths: readonly string[]; readonly unverifiableReason?: string | undefined } {
   if (patchText.includes('\0')) {
@@ -790,6 +802,10 @@ function extractPatchTargetsForApproval(
     if (t && !paths.includes(t)) paths.push(t);
   };
 
+  /**
+   * Returns `'devnull'` if the field explicitly resolved to `/dev/null` (when `allowDevNull`),
+   * `'target'` if at least one path target was recorded, or `'error'` if invalid/empty.
+   */
   const recordTarget = (
     rawField: string,
     opts?: {
@@ -797,7 +813,7 @@ function extractPatchTargetsForApproval(
       readonly allowDiffMeta?: boolean | undefined;
       readonly allowDevNull?: boolean | undefined;
     },
-  ): void => {
+  ): 'devnull' | 'target' | 'error' => {
     const stripPrefix = opts?.stripPrefix;
     const allowDiffMeta = opts?.allowDiffMeta === true;
     const allowDevNull = opts?.allowDevNull === true;
@@ -805,7 +821,7 @@ function extractPatchTargetsForApproval(
     let candidateField = rawField.trim();
     if (!candidateField) {
       unverifiableReason ??= 'Empty target path in patch header';
-      return;
+      return 'error';
     }
 
     if (allowDiffMeta) {
@@ -824,7 +840,7 @@ function extractPatchTargetsForApproval(
 
     if (!candidateField) {
       unverifiableReason ??= 'Empty target path in patch header';
-      return;
+      return 'error';
     }
     if (/[\x00-\x1f\x7f]/.test(candidateField)) {
       unverifiableReason ??= `Control character in patch header path "${candidateField.slice(0, 80)}"`;
@@ -832,10 +848,10 @@ function extractPatchTargetsForApproval(
         const st = seg.trim();
         if (st && st !== '/dev/null') pushPath(st);
       }
-      return;
+      return 'error';
     }
 
-    if (allowDevNull && candidateField === '/dev/null') return;
+    if (allowDevNull && candidateField === '/dev/null') return 'devnull';
 
     const { decoded, wasQuotedOrEscaped } = decodePatchHeaderPath(candidateField);
     if (wasQuotedOrEscaped) {
@@ -848,9 +864,9 @@ function extractPatchTargetsForApproval(
     const strippedTs = allowDiffMeta ? stripStrictDiffTimestamp(decoded) : decoded.trim();
     if (!strippedTs) {
       unverifiableReason ??= 'Empty target path in patch header';
-      return;
+      return 'error';
     }
-    if (allowDevNull && strippedTs === '/dev/null') return;
+    if (allowDevNull && strippedTs === '/dev/null') return 'devnull';
 
     const matchesStripPrefix = (candidate: string): boolean =>
       stripPrefix === 'ab/'
@@ -871,15 +887,37 @@ function extractPatchTargetsForApproval(
       const stripped = strippedTs.slice(2).trim();
       if (!stripped) {
         unverifiableReason ??= `Empty patch path after "${strippedTs.slice(0, 2)}" prefix`;
-        return;
+        return 'error';
       }
       pushPath(stripped);
+      const strippedNoLead = stripped.replace(/^[\\/]+/, '').trim();
+      if (strippedNoLead && strippedNoLead !== stripped) {
+        pushPath(strippedNoLead);
+      }
       if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(strippedTs)) {
         pushPath(strippedTs);
       }
-      return;
+      return 'target';
     }
     pushPath(strippedTs);
+    // For unified/context diff headers without `a/`/`b/`, `git apply` (default `-p1`) and `patch -p1`
+    // strip ANY single leading path component. Record `-p0` (raw), raw post-first-separator (for POSIX
+    // `patch -p1` on `dir//abs`), and leading-slash-trimmed `-p1` interpretations so neither `writeScope`
+    // nor `ProductReachProbe` can be bypassed via prefix stripping.
+    if (stripPrefix && !strippedTs.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(strippedTs)) {
+      const sepIdx = strippedTs.search(/[\\/]/);
+      if (sepIdx > 0) {
+        const afterSep = strippedTs.slice(sepIdx + 1).trim();
+        if (afterSep) {
+          pushPath(afterSep);
+        }
+        const p1Stripped = afterSep.replace(/^[\\/]+/, '').trim();
+        if (p1Stripped) {
+          pushPath(p1Stripped);
+        }
+      }
+    }
+    return 'target';
   };
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -909,11 +947,24 @@ function extractPatchTargetsForApproval(
       continue;
     }
     if (isTripleStarHeader(line)) {
+      // A non-directive `*** ` line is never a valid `apply_patch` hunk line; exit hunk suppression
+      // so subsequent `--- `/`+++ ` unified diff headers can never be silently discarded.
+      inApplyPatchHunk = false;
       sawHeader = true;
-      recordTarget(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
+      const oldRes = recordTarget(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
       const nextLine = lines[i + 1];
-      if (nextLine !== undefined && isTripleMinusHeader(nextLine)) {
-        recordTarget(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
+      const nextNextLine = lines[i + 2];
+      // Do NOT consume `nextLine` (`--- `) as a context-diff pair when `lines[i + 2]` is `+++ `
+      // (a unified diff header pair); leave `nextLine` for the unified-diff branch on the next iteration.
+      if (
+        nextLine !== undefined
+        && isTripleMinusHeader(nextLine)
+        && !(nextNextLine !== undefined && isTriplePlusHeader(nextNextLine))
+      ) {
+        const newRes = recordTarget(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
+        if (oldRes === 'devnull' && newRes === 'devnull') {
+          unverifiableReason ??= 'Unverifiable context diff targeting only /dev/null';
+        }
         i += 1;
       }
       continue;
@@ -921,7 +972,12 @@ function extractPatchTargetsForApproval(
     const indexMatch = /^Index:(.*)$/i.exec(line);
     if (indexMatch) {
       sawHeader = true;
-      recordTarget(indexMatch[1] ?? '', { allowDiffMeta: false, allowDevNull: false });
+      const idxRaw = (indexMatch[1] ?? '').trim();
+      if (idxRaw === '/dev/null') {
+        unverifiableReason ??= 'Unverifiable Index: /dev/null patch header';
+      } else {
+        recordTarget(idxRaw, { allowDiffMeta: false, allowDevNull: false });
+      }
       continue;
     }
     if (/^diff --git[ \t]/.test(line)) {
@@ -949,8 +1005,11 @@ function extractPatchTargetsForApproval(
       const nextLine = lines[i + 1];
       if (nextLine !== undefined && isTriplePlusHeader(nextLine)) {
         sawHeader = true;
-        recordTarget(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
-        recordTarget(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
+        const oldRes = recordTarget(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
+        const newRes = recordTarget(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
+        if (oldRes === 'devnull' && newRes === 'devnull') {
+          unverifiableReason ??= 'Unverifiable unified diff targeting only /dev/null';
+        }
         i += 1;
         continue;
       }
@@ -978,6 +1037,12 @@ function extractPatchTargetsForApproval(
     paths,
     ...(unverifiableReason !== undefined ? { unverifiableReason } : {}),
   };
+}
+
+function extractPatchTargetsForApproval(
+  patchText: string,
+): { readonly paths: readonly string[]; readonly unverifiableReason?: string | undefined } {
+  return parsePatchTargetPaths(patchText);
 }
 
 export function extractHarnessApprovalTargets(input: {
@@ -1147,16 +1212,21 @@ export function extractHarnessApprovalTargets(input: {
         let subCount = visitPaths(rec, depth + 1);
         for (const textKey of NESTED_PATCH_TEXT_KEYS) {
           if (HARNESS_PATCH_PAYLOAD_KEY_SET.has(textKey)) continue;
+          if (!Object.hasOwn(rec, textKey) || rec[textKey] === undefined || rec[textKey] === null) continue;
           const tv = rec[textKey];
-          if (typeof tv === 'string' && tv.trim().length > 0) {
-            const parsedPatch = extractPatchTargetsForApproval(tv);
-            for (const p of parsedPatch.paths) {
-              addPath(p);
-              subCount += 1;
+          if (typeof tv === 'string') {
+            if (tv.trim().length > 0) {
+              const parsedPatch = extractPatchTargetsForApproval(tv);
+              for (const p of parsedPatch.paths) {
+                addPath(p);
+                subCount += 1;
+              }
+              if (parsedPatch.unverifiableReason) {
+                unverifiableReason ??= parsedPatch.unverifiableReason;
+              }
             }
-            if (parsedPatch.unverifiableReason) {
-              unverifiableReason ??= parsedPatch.unverifiableReason;
-            }
+          } else {
+            subCount += extractPatchStrings(tv, pDepth + 1, false);
           }
         }
         if (subCount === 0) {
@@ -1291,6 +1361,7 @@ const HARNESS_WRITE_PAYLOAD_KEYS = [
   'file_changes',
   'fileChanges',
 ] as const;
+const HARNESS_GRANT_ROOT_KEYS = ['grantRoot', 'grant_root'] as const;
 const HARNESS_FS_PERM_KEYS = ['fileSystem', 'filesystem', 'file_system'] as const;
 
 function hasPatchPayload(val: unknown): boolean {
@@ -1341,6 +1412,12 @@ export function hasHarnessWritePayload(rawInput: unknown): boolean {
         if (!Array.isArray(v) || v.length > 0) return true;
       }
     }
+    for (const gk of HARNESS_GRANT_ROOT_KEYS) {
+      if (Object.hasOwn(node, gk) && node[gk] !== undefined && node[gk] !== null) {
+        const v = node[gk];
+        if (typeof v !== 'string' || v.trim().length > 0) return true;
+      }
+    }
     for (const pk of HARNESS_PATCH_PAYLOAD_KEYS) {
       if (Object.hasOwn(node, pk) && hasPatchPayload(node[pk])) return true;
     }
@@ -1357,19 +1434,58 @@ export function hasHarnessWritePayload(rawInput: unknown): boolean {
 /**
  * Monotonically compute the effective `RiskClass` for a harness permission request:
  * - Never downgrades `'admin'`, `'write'`, or `'network'` to `'exec'`
+ * - Monotonically promotes `meta.kind` (`'permissions'`/`'file-change'` -> `'write'`, `'command'` -> `'exec'`)
+ *   and trimmed `meta.acpKind` (`'edit'`/`'delete'`/`'move'`/unknown -> `'write'`, `'fetch'` -> `'network'`, `'execute'` -> `'exec'`)
  * - Always promotes write-bearing payloads (`hasHarnessWritePayload`) to `'write'`
- * - Promotes `'network'` carrying commands to `'write'`, and `'read'` carrying commands to `'exec'`.
+ * - Promotes `'network'` carrying commands (or combined with `'exec'`) to `'write'`, and `'read'` carrying commands to `'exec'`.
  */
 export function resolveEffectiveHarnessRiskClass(
   baseRiskClass: RiskClass,
   hasCommands: boolean,
   carriesWritePayload: boolean,
+  meta?: {
+    readonly kind?: HarnessApprovalKind | undefined;
+    readonly acpKind?: string | undefined;
+  },
 ): RiskClass {
-  if (baseRiskClass === 'admin') return 'admin';
-  if (carriesWritePayload || baseRiskClass === 'write') return 'write';
-  if (baseRiskClass === 'network') return hasCommands ? 'write' : 'network';
-  if (hasCommands && baseRiskClass === 'read') return 'exec';
-  return baseRiskClass;
+  let hasAdmin = baseRiskClass === 'admin';
+  let hasWrite = baseRiskClass === 'write' || carriesWritePayload;
+  let hasNetwork = baseRiskClass === 'network';
+  let hasExec = baseRiskClass === 'exec' || hasCommands;
+
+  const normKind = typeof meta?.kind === 'string' ? meta.kind.trim().toLowerCase() : '';
+  if (normKind === 'permissions' || normKind === 'file-change') {
+    hasWrite = true;
+  } else if (normKind === 'command') {
+    hasExec = true;
+  }
+
+  if (typeof meta?.acpKind === 'string' && meta.acpKind.trim().length > 0) {
+    switch (meta.acpKind.trim().toLowerCase()) {
+      case 'read':
+      case 'search':
+      case 'think':
+        break;
+      case 'fetch':
+        hasNetwork = true;
+        break;
+      case 'execute':
+        hasExec = true;
+        break;
+      case 'edit':
+      case 'delete':
+      case 'move':
+      default:
+        hasWrite = true;
+        break;
+    }
+  }
+
+  if (hasAdmin) return 'admin';
+  if (hasWrite) return 'write';
+  if (hasNetwork) return hasExec ? 'write' : 'network';
+  if (hasExec) return 'exec';
+  return 'read';
 }
 
 /**
@@ -1410,6 +1526,7 @@ export function evaluateHostedHarnessPolicyDeny(input: {
     input.req.riskClass,
     carriesCommandPayload,
     carriesWritePayload,
+    { kind: input.req.kind, acpKind: input.req.acpKind },
   );
   const effectiveParty = resolveEffectiveTurnInputParty(input.turnInputParty);
   if (effectiveParty?.party === 'other' && effectiveRisk !== 'read') {
@@ -1557,6 +1674,7 @@ export function createHarnessApprovalRouter(options: CreateHarnessApprovalRouter
         req.riskClass,
         carriesCommandPayload,
         carriesWritePayload,
+        { kind: req.kind, acpKind: req.acpKind },
       );
 
       const policyReq: PolicyRequest = {

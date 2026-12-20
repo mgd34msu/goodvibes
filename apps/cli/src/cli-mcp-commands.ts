@@ -1,12 +1,15 @@
+import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  fstatSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -19,6 +22,7 @@ import {
   type PermissionMode,
   type RiskClass,
 } from '@goodvibes/contracts';
+import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import {
   ExposureTracker,
   PolicyGate,
@@ -36,6 +40,7 @@ import {
   loadPersistedPolicyState,
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
+import { confirmDestructiveCliAction } from './subcommands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 export interface OfflineMcpRepinResult {
@@ -44,6 +49,7 @@ export interface OfflineMcpRepinResult {
   readonly serverName: string;
   readonly pinFilePath: string;
   readonly clearedKeys: readonly string[];
+  readonly clearedDbDigest: boolean;
   readonly remainingServers: number;
 }
 
@@ -60,16 +66,90 @@ const PIN_SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 /**
  * Matches `McpToolPinStore`'s exclusive lockfile protocol (`${pinFilePath}.lock`, `wx` 0o600)
- * so offline pin updates never race with a live daemon's `McpToolPinStore`.
+ * with inode-verified stale-lock reclamation and release so concurrent lock holders can never
+ * unlink each other's freshly acquired lock.
  */
 function withExclusiveMcpPinLockSync<T>(lockPath: string, fn: () => T): T {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const reclaimPath = `${lockPath}.reclaim`;
   const deadline = Date.now() + PIN_LOCK_TIMEOUT_MS;
+  let ownedDev = -1;
+  let ownedIno = -1;
   let acquired = false;
+
+  const tryReclaimStaleLock = (): void => {
+    let initialSt: ReturnType<typeof lstatSync>;
+    try {
+      initialSt = lstatSync(lockPath);
+    } catch {
+      return;
+    }
+    if (Date.now() - initialSt.mtimeMs <= PIN_LOCK_STALE_MS) return;
+
+    let reclaimFd: number | undefined;
+    try {
+      reclaimFd = openSync(reclaimPath, 'wx', 0o600);
+    } catch (rErr) {
+      if ((rErr as NodeJS.ErrnoException).code !== 'EEXIST') return;
+      try {
+        const rst = lstatSync(reclaimPath);
+        if (Date.now() - rst.mtimeMs > PIN_LOCK_STALE_MS) {
+          const gateTombstone = `${reclaimPath}.stale.${process.pid}.${randomUUID()}`;
+          renameSync(reclaimPath, gateTombstone);
+          try {
+            const movedGate = lstatSync(gateTombstone);
+            if (movedGate.dev === rst.dev && movedGate.ino === rst.ino) {
+              unlinkSync(gateTombstone);
+            } else {
+              try { linkSync(gateTombstone, reclaimPath); } catch { /* ignore */ }
+              try { unlinkSync(gateTombstone); } catch { /* ignore */ }
+            }
+          } catch { /* ignore */ }
+        }
+      } catch { /* ignore */ }
+      return;
+    }
+
+    const reclaimSt = fstatSync(reclaimFd);
+    try {
+      const currentSt = lstatSync(lockPath);
+      if (
+        currentSt.dev === initialSt.dev
+        && currentSt.ino === initialSt.ino
+        && Date.now() - currentSt.mtimeMs > PIN_LOCK_STALE_MS
+      ) {
+        const tombstone = `${lockPath}.stale.${process.pid}.${randomUUID()}`;
+        renameSync(lockPath, tombstone);
+        try {
+          const moved = lstatSync(tombstone);
+          if (moved.dev === currentSt.dev && moved.ino === currentSt.ino) {
+            unlinkSync(tombstone);
+          } else {
+            try { linkSync(tombstone, lockPath); } catch { /* ignore */ }
+            try { unlinkSync(tombstone); } catch { /* ignore */ }
+          }
+        } catch { /* ignore */ }
+      }
+    } catch {
+      // Lock disappeared or changed concurrently
+    } finally {
+      try {
+        const curReclaim = lstatSync(reclaimPath);
+        if (curReclaim.dev === reclaimSt.dev && curReclaim.ino === reclaimSt.ino) {
+          unlinkSync(reclaimPath);
+        }
+      } catch { /* ignore */ }
+      try { closeSync(reclaimFd); } catch { /* ignore */ }
+    }
+  };
+
   while (true) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600);
       try {
+        const st = fstatSync(fd);
+        ownedDev = st.dev;
+        ownedIno = st.ino;
         writeSync(fd, `${process.pid}\n`);
       } finally {
         closeSync(fd);
@@ -79,15 +159,7 @@ function withExclusiveMcpPinLockSync<T>(lockPath: string, fn: () => T): T {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== 'EEXIST') throw err;
-      try {
-        const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > PIN_LOCK_STALE_MS) {
-          try { unlinkSync(lockPath); } catch { /* raced with another cleaner */ }
-          continue;
-        }
-      } catch {
-        continue;
-      }
+      tryReclaimStaleLock();
       if (Date.now() >= deadline) {
         throw new Error(`Timed out acquiring MCP tool pin lock "${lockPath}".`);
       }
@@ -98,80 +170,112 @@ function withExclusiveMcpPinLockSync<T>(lockPath: string, fn: () => T): T {
     return fn();
   } finally {
     if (acquired) {
-      try { unlinkSync(lockPath); } catch { /* ignore */ }
+      try {
+        const curSt = lstatSync(lockPath);
+        if (curSt.dev === ownedDev && curSt.ino === ownedIno) {
+          unlinkSync(lockPath);
+        }
+      } catch { /* ignore */ }
     }
   }
 }
 
 /**
  * Offline update of `mcp-tool-pins.json` (`0o600`, atomic temp write + rename under the shared
- * `mcp-tool-pins.json.lock` lock used by `McpToolPinStore`).
+ * `mcp-tool-pins.json.lock` lock used by `McpToolPinStore`) and `mcp_servers.expected_digest`
+ * in `goodvibes.db` under `acquireHomeSingleWriterLock(dataDir)`.
  * Fails closed on corrupt/invalid JSON (never silently wipes a corrupt pin file).
  * Clears pinned entries for `<serverName>` (keys matching `<serverName>` or `<serverName>::*`)
- * so the next daemon connection re-pins fresh schemas cleanly.
+ * and clears non-explicit persisted SQLite digests so the next daemon connection re-pins fresh schemas cleanly.
  */
 export function repinMcpServerOffline(dataDir: string, serverName: string): OfflineMcpRepinResult {
   const pinFilePath = join(dataDir, 'mcp-tool-pins.json');
-  if (!existsSync(pinFilePath)) {
-    return {
-      ok: true,
-      mode: 'offline',
-      serverName,
-      pinFilePath,
-      clearedKeys: [],
-      remainingServers: 0,
-    };
-  }
-  return withExclusiveMcpPinLockSync(`${pinFilePath}.lock`, () => {
-    if (!existsSync(pinFilePath)) {
-      return {
-        ok: true,
-        mode: 'offline',
-        serverName,
-        pinFilePath,
-        clearedKeys: [],
-        remainingServers: 0,
-      };
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(readFileSync(pinFilePath, 'utf8'));
-    } catch (err) {
-      throw new Error(
-        `Corrupt MCP tool pin file at "${pinFilePath}": ${err instanceof Error ? err.message : String(err)}. Refusing to fail open.`,
-      );
-    }
-    if (
-      !parsed
-      || typeof parsed !== 'object'
-      || Array.isArray(parsed)
-      || (parsed as { version?: unknown }).version !== 1
-      || typeof (parsed as { servers?: unknown }).servers !== 'object'
-      || (parsed as { servers?: unknown }).servers === null
-      || Array.isArray((parsed as { servers?: unknown }).servers)
-    ) {
-      throw new Error(`Invalid MCP tool pin file structure at "${pinFilePath}". Refusing to fail open.`);
+  const dbPath = join(dataDir, 'goodvibes.db');
+  const homeLock = acquireHomeSingleWriterLock(dataDir);
+  try {
+    let clearedKeys: string[] = [];
+    let remainingServers = 0;
+
+    if (existsSync(pinFilePath)) {
+      const pinRes = withExclusiveMcpPinLockSync(`${pinFilePath}.lock`, () => {
+        if (!existsSync(pinFilePath)) {
+          return { cleared: [] as string[], remaining: 0 };
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(readFileSync(pinFilePath, 'utf8'));
+        } catch (err) {
+          throw new Error(
+            `Corrupt MCP tool pin file at "${pinFilePath}": ${err instanceof Error ? err.message : String(err)}. Refusing to fail open.`,
+          );
+        }
+        if (
+          !parsed
+          || typeof parsed !== 'object'
+          || Array.isArray(parsed)
+          || (parsed as { version?: unknown }).version !== 1
+          || typeof (parsed as { servers?: unknown }).servers !== 'object'
+          || (parsed as { servers?: unknown }).servers === null
+          || Array.isArray((parsed as { servers?: unknown }).servers)
+        ) {
+          throw new Error(`Invalid MCP tool pin file structure at "${pinFilePath}". Refusing to fail open.`);
+        }
+
+        const rawServers = (parsed as { servers: Record<string, unknown> }).servers;
+        const nextServers = Object.create(null) as Record<string, unknown>;
+        const cleared: string[] = [];
+        const prefix = `${serverName}::`;
+
+        for (const [k, v] of Object.entries(rawServers)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          if (k === serverName || k.startsWith(prefix)) {
+            cleared.push(k);
+          } else {
+            nextServers[k] = v;
+          }
+        }
+
+        if (cleared.length > 0) {
+          mkdirSync(dirname(pinFilePath), { recursive: true, mode: 0o700 });
+          const tmp = `${pinFilePath}.tmp.${process.pid}.${randomUUID()}`;
+          try {
+            writeFileSync(
+              tmp,
+              `${JSON.stringify({ version: 1, servers: nextServers }, null, 2)}\n`,
+              { mode: 0o600, flag: 'wx' },
+            );
+            renameSync(tmp, pinFilePath);
+          } catch (writeErr) {
+            try { unlinkSync(tmp); } catch { /* ignore cleanup error */ }
+            throw writeErr;
+          }
+        }
+
+        return { cleared, remaining: Object.keys(nextServers).length };
+      });
+      clearedKeys = pinRes.cleared;
+      remainingServers = pinRes.remaining;
     }
 
-    const rawServers = (parsed as { servers: Record<string, unknown> }).servers;
-    const nextServers = Object.create(null) as Record<string, unknown>;
-    const clearedKeys: string[] = [];
-    const prefix = `${serverName}::`;
-
-    for (const [k, v] of Object.entries(rawServers)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      if (k === serverName || k.startsWith(prefix)) {
-        clearedKeys.push(k);
-      } else {
-        nextServers[k] = v;
+    let clearedDbDigest = false;
+    if (existsSync(dbPath)) {
+      const db = new Database(dbPath);
+      try {
+        const tbl = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mcp_servers'").get();
+        if (tbl) {
+          const cols = db.query('PRAGMA table_info(mcp_servers)').all() as Array<{ name?: string }>;
+          const colNames = new Set(cols.map((c) => c.name));
+          if (colNames.has('expected_digest')) {
+            const sql = colNames.has('explicit_tools_pin')
+              ? 'UPDATE mcp_servers SET expected_digest = NULL WHERE id = ? AND COALESCE(explicit_tools_pin, 0) = 0 AND expected_digest IS NOT NULL'
+              : 'UPDATE mcp_servers SET expected_digest = NULL WHERE id = ? AND expected_digest IS NOT NULL';
+            const res = db.query(sql).run(serverName);
+            clearedDbDigest = res.changes > 0;
+          }
+        }
+      } finally {
+        db.close();
       }
-    }
-
-    if (clearedKeys.length > 0) {
-      mkdirSync(dirname(pinFilePath), { recursive: true, mode: 0o700 });
-      const tmp = `${pinFilePath}.tmp.${process.pid}.${randomUUID()}`;
-      writeFileSync(tmp, `${JSON.stringify({ version: 1, servers: nextServers }, null, 2)}\n`, { mode: 0o600 });
-      renameSync(tmp, pinFilePath);
     }
 
     return {
@@ -180,9 +284,12 @@ export function repinMcpServerOffline(dataDir: string, serverName: string): Offl
       serverName,
       pinFilePath,
       clearedKeys,
-      remainingServers: Object.keys(nextServers).length,
+      clearedDbDigest,
+      remainingServers,
     };
-  });
+  } finally {
+    homeLock.release();
+  }
 }
 
 export const DEFAULT_MAX_STDIO_LINE_CHARS = 2 * 1024 * 1024;
@@ -559,9 +666,10 @@ export async function handleMcpRepinCommand(input: {
   const res = repinMcpServerOffline(dataDir, trimmed);
   if (output === 'json' || output === 'stream-json') {
     out(`${JSON.stringify(res, null, 2)}\n`);
-  } else if (res.clearedKeys.length > 0) {
+  } else if (res.clearedKeys.length > 0 || res.clearedDbDigest) {
+    const dbSuffix = res.clearedDbDigest ? ' and persisted SQLite digest' : '';
     out(
-      `Cleared ${res.clearedKeys.length} pinned entry(ies) for MCP server "${sanitizeDisplayText(trimmed)}" in ${sanitizeDisplayText(res.pinFilePath)}; schemas will re-pin on next connect.\n`,
+      `Cleared ${res.clearedKeys.length} pinned entry(ies)${dbSuffix} for MCP server "${sanitizeDisplayText(trimmed)}" in ${sanitizeDisplayText(res.pinFilePath)}; schemas will re-pin on next connect.\n`,
     );
   } else {
     out(
@@ -600,6 +708,9 @@ export async function handleMcpSubcommand(input: {
   readonly dataDir: string;
   readonly client: GoodVibesClient;
   readonly wsUrl?: string | undefined;
+  readonly yes?: boolean | undefined;
+  readonly isTty?: boolean | undefined;
+  readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<number> {
@@ -615,12 +726,22 @@ export async function handleMcpSubcommand(input: {
     const serverId = parsed.subArgs[1]?.trim();
     if (!serverId) {
       return emitUsageError(
-        'Usage: goodvibes mcp remove <serverId>',
+        'Usage: goodvibes mcp remove <serverId> [--yes]',
         parsed.output,
         out,
         errOut,
       );
     }
+    const confirmed = await confirmDestructiveCliAction({
+      yes: Boolean(input.yes ?? parsed.yes),
+      isTty: input.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+      output: parsed.output,
+      stdin: input.stdin,
+      out,
+      errOut,
+      prompt: `Remove persisted MCP server "${sanitizeDisplayText(serverId)}" and delete its stored credentials?`,
+    });
+    if (!confirmed) return 2;
     const res = await client.call('mcp.servers.remove', { id: serverId });
     out(`${JSON.stringify(res, null, 2)}\n`);
     return 0;

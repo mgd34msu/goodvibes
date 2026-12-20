@@ -1353,10 +1353,9 @@ export class GoodVibesClient {
     return this.relayTunnel;
   }
 
-  /** Return the active in-memory bearer token configured on this client, if any. */
+  /** Return the active in-memory bearer token configured on this client, if allowed for the active route. */
   getAuthToken(): string | undefined {
-    if (this.disposed) return undefined;
-    const token = this.authToken?.trim();
+    const token = this.getTokenForRoute(this.activeRoute)?.trim();
     return token ? token : undefined;
   }
 

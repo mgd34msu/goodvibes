@@ -163,22 +163,37 @@ describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI
       expect(safety.containsInjection).toBe(false);
       expect(safety.pageState).toBe('ready');
 
-      // Live System One domain RPCs (proving domain batteries are wired into live runtime paths!)
-      const checkout = await client.call<{ evaluatedBy: string; approved: boolean }>('payments.verifyCheckout', {
-        sessionId: 's_browser_test',
-        requestedStore: 'Amazon',
-        domain: 'www.amazon.com',
-        merchantName: 'Amazon.com',
-        requestedItem: 'USB-C cable',
-        requestedQuantity: 1,
-        item: 'Anker USB-C Cable',
-        quantity: 1,
-        unitPrice: '$12.99',
-        total: '$12.99',
-        terms: 'One-time purchase. 30-day return.',
-      });
-      expect(checkout.evaluatedBy).toBe('system-one');
-      expect(checkout.approved).toBe(true);
+      // Create a real daemon session so payments.verifyCheckout satisfies verified-session admission
+      const checkoutWsDir = mkdtempSync(join(tmpdir(), 'gv-md-checkout-ws-'));
+      try {
+        const checkoutProj = await client.call<{ id: string }>('project.upsert', {
+          name: 'Checkout Test Project',
+          path: checkoutWsDir,
+        });
+        const checkoutSess = await client.call<{ id: string }>('session.create', {
+          projectId: checkoutProj.id,
+          title: 'Checkout Verification Session',
+        });
+
+        // Live System One domain RPCs (proving domain batteries are wired into live runtime paths!)
+        const checkout = await client.call<{ evaluatedBy: string; approved: boolean }>('payments.verifyCheckout', {
+          sessionId: checkoutSess.id,
+          requestedStore: 'Amazon',
+          domain: 'www.amazon.com',
+          merchantName: 'Amazon.com',
+          requestedItem: 'USB-C cable',
+          requestedQuantity: 1,
+          item: 'Anker USB-C Cable',
+          quantity: 1,
+          unitPrice: '$12.99',
+          total: '$12.99',
+          terms: 'One-time purchase. 30-day return.',
+        });
+        expect(checkout.evaluatedBy).toBe('system-one');
+        expect(checkout.approved).toBe(true);
+      } finally {
+        rmSync(checkoutWsDir, { recursive: true, force: true });
+      }
 
       const judged = await client.call<{ evaluatedBy: string; satisfied: boolean }>('contracts.judgeDeliverable', {
         acceptanceCriteria: ['All tests pass'],

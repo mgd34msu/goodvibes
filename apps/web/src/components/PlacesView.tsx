@@ -828,38 +828,56 @@ export function PlacesView(props: {
                       const reqClient = client;
                       if (!reqClient || pushBusyRef.current) return;
                       const reqHostGen = hostGenRef.current;
+                      const targetDeviceId = pushDeviceId.trim();
+                      const runSubscribe = async (forceTakeover: boolean): Promise<void> => {
+                        if (pushBusyRef.current) return;
+                        pushBusyRef.current = true;
+                        setPushBusy(true);
+                        try {
+                          const res = await subscribeDevicePush(reqClient, targetDeviceId, { forceTakeover });
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
+                          onNotify(
+                            res.rotated
+                              ? 'Rotated VAPID key and subscribed this browser to Web Push'
+                              : 'Subscribed this browser to encrypted VAPID Web Push',
+                            'success',
+                          );
+                        } catch (err) {
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        } finally {
+                          if (isCurrentHost(reqClient, reqHostGen)) {
+                            pushBusyRef.current = false;
+                            setPushBusy(false);
+                          }
+                        }
+                      };
                       pushBusyRef.current = true;
                       setPushBusy(true);
+                      let inspected;
                       try {
-                        const inspected = await inspectBrowserPushState(reqClient);
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        let forceTakeover = false;
-                        if (inspected.ownedByOtherHost) {
-                          const confirmed =
-                            typeof window !== 'undefined' && typeof window.confirm === 'function'
-                              ? window.confirm(
-                                  `Web Push is currently bound to another daemon host (${inspected.ownerScope ?? 'another host'}). Switching this browser's push subscription to the current host will stop push notifications from the previous host. Continue?`,
-                                )
-                              : false;
-                          if (!confirmed) return;
-                          forceTakeover = true;
-                        }
-                        const res = await subscribeDevicePush(reqClient, pushDeviceId.trim(), { forceTakeover });
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        onNotify(
-                          res.rotated
-                            ? 'Rotated VAPID key and subscribed this browser to Web Push'
-                            : 'Subscribed this browser to encrypted VAPID Web Push',
-                          'success',
-                        );
+                        inspected = await inspectBrowserPushState(reqClient);
                       } catch (err) {
-                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                      } finally {
                         if (isCurrentHost(reqClient, reqHostGen)) {
                           pushBusyRef.current = false;
                           setPushBusy(false);
+                          notifyRpcErr(err);
                         }
+                        return;
                       }
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      pushBusyRef.current = false;
+                      setPushBusy(false);
+                      if (inspected.ownedByOtherHost) {
+                        setConfirmAction({
+                          title: 'Switch Web Push to This Host?',
+                          message: `Web Push is currently bound to another daemon host (${inspected.ownerScope ?? 'another host'}). Switching this browser's push subscription to the current host will stop push notifications from the previous host.`,
+                          confirmLabel: 'Switch Push Host',
+                          danger: true,
+                          run: () => runSubscribe(true),
+                        });
+                        return;
+                      }
+                      await runSubscribe(false);
                     }}
                   >
                     {pushBusy ? 'Working…' : 'Subscribe This Browser (VAPID)'}
@@ -893,23 +911,33 @@ export function PlacesView(props: {
                     type="button"
                     className="gv-btn gv-btn-danger"
                     disabled={pushBusy}
-                    onClick={async () => {
+                    onClick={() => {
                       const reqClient = client;
                       if (pushBusyRef.current) return;
                       const reqHostGen = hostGenRef.current;
-                      pushBusyRef.current = true;
-                      setPushBusy(true);
-                      try {
-                        await unsubscribeDevicePush(reqClient, pushDeviceId.trim() || undefined);
-                        if (isCurrentHost(reqClient, reqHostGen)) onNotify('Unsubscribed browser from Web Push', 'info');
-                      } catch (err) {
-                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                      } finally {
-                        if (isCurrentHost(reqClient, reqHostGen)) {
-                          pushBusyRef.current = false;
-                          setPushBusy(false);
-                        }
-                      }
+                      const targetDeviceId = pushDeviceId.trim() || undefined;
+                      setConfirmAction({
+                        title: 'Unsubscribe from Web Push?',
+                        message: 'Disable background Web Push approval and alert notifications for this browser?',
+                        confirmLabel: 'Unsubscribe',
+                        danger: true,
+                        run: async () => {
+                          if (pushBusyRef.current) return;
+                          pushBusyRef.current = true;
+                          setPushBusy(true);
+                          try {
+                            await unsubscribeDevicePush(reqClient, targetDeviceId);
+                            if (isCurrentHost(reqClient, reqHostGen)) onNotify('Unsubscribed browser from Web Push', 'info');
+                          } catch (err) {
+                            if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          } finally {
+                            if (isCurrentHost(reqClient, reqHostGen)) {
+                              pushBusyRef.current = false;
+                              setPushBusy(false);
+                            }
+                          }
+                        },
+                      });
                     }}
                   >
                     Unsubscribe
@@ -1155,26 +1183,39 @@ export function PlacesView(props: {
                     type="button"
                     className={`gv-btn ${hasActiveLeases ? 'gv-btn-danger' : 'gv-btn-accent'}`}
                     disabled={powerBusy || disconnected}
-                    onClick={async () => {
+                    onClick={() => {
                       const reqClient = client;
                       if (!reqClient || powerBusy || state.connection !== 'connected') return;
                       const reqHostGen = hostGenRef.current;
-                      const opGen = ++loadGenRef.current;
-                      setPowerBusy(true);
-                      try {
-                        const res = hasActiveLeases
-                          ? await callWithStepUp<{ released: number; status: PowerStatusView }>('power.keepAwake.release', { all: true })
-                          : await callWithStepUp<{ status: PowerStatusView }>('power.keepAwake.acquire', { reason: 'GoodVibes WebUI keep-awake', source: 'webui' });
-                        if (opGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'power') return;
-                        setPowerStatus(res.status);
-                      } catch (err) {
-                        if (opGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'power') return;
-                        notifyRpcErr(err);
-                      } finally {
-                        if (opGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'power') {
-                          setPowerBusy(false);
+                      const runPowerAction = async (releaseAll: boolean): Promise<void> => {
+                        const opGen = ++loadGenRef.current;
+                        setPowerBusy(true);
+                        try {
+                          const res = releaseAll
+                            ? await callWithStepUp<{ released: number; status: PowerStatusView }>('power.keepAwake.release', { all: true })
+                            : await callWithStepUp<{ status: PowerStatusView }>('power.keepAwake.acquire', { reason: 'GoodVibes WebUI keep-awake', source: 'webui' });
+                          if (opGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'power') return;
+                          setPowerStatus(res.status);
+                        } catch (err) {
+                          if (opGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'power') return;
+                          notifyRpcErr(err);
+                        } finally {
+                          if (opGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'power') {
+                            setPowerBusy(false);
+                          }
                         }
+                      };
+                      if (hasActiveLeases) {
+                        setConfirmAction({
+                          title: 'Release All Keep-Awake Leases?',
+                          message: `Release all ${activeLeases.length} active daemon-wide keep-awake lease(s), including leases held by CLI jobs or scheduled runs? The machine may sleep once released.`,
+                          confirmLabel: `Release All (${activeLeases.length})`,
+                          danger: true,
+                          run: () => runPowerAction(true),
+                        });
+                        return;
                       }
+                      void runPowerAction(false);
                     }}
                   >
                     {hasActiveLeases ? `Release Lease (${activeLeases.length})` : 'Keep Machine Awake'}

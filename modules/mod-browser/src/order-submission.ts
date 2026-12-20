@@ -15,7 +15,13 @@
  */
 
 /** Labels a control uses to take an order and charge for it. */
-const ORDER_LABEL = /\b(?:place|submit|complete|confirm|finish)\s+(?:my\s+|your\s+|the\s+)?(?:order|purchase|payment)\b|\b(?:buy|order|pay|checkout|check\s+out)\s+now\b|\bpay\s+(?:with|by|using|securely)\b|^\s*(?:pay|buy|purchase)\s*(?:[$€£¥₹]|[A-Z]{3}\b|\d|$)|\bconfirm\s+and\s+pay\b|\bsubscribe\s+and\s+pay\b/iu;
+const ORDER_LABEL = /\b(?:place|submit|complete|confirm|finish)\s+(?:my\s+|your\s+|the\s+)?(?:order|purchase|payment)\b|\b(?:buy|order|pay|checkout|check\s+out)\s+now\b|\bpay\s+(?:with|by|using|securely)\b|^\s*(?:pay|buy|purchase)\s*(?:[$€£¥₹]|\d|$)|\bconfirm\s+and\s+pay\b|\bsubscribe\s+and\s+pay\b/iu;
+
+/** Case-sensitive uppercase ISO-4217 currency code + amount (e.g. "Pay USD 49.00", "Buy EUR 19,99") without matching lowercase words or "Pay FAQ". */
+const ORDER_LABEL_CURRENCY_AMOUNT = /^\s*(?:[Pp][Aa][Yy]|[Bb][Uu][Yy]|[Pp][Uu][Rr][Cc][Hh][Aa][Ss][Ee])\s+[A-Z]{3}\s*[$€£¥₹]?\s*\d/u;
+
+/** Well-known ISO-4217 currency codes (case-insensitive) paired with a numeric amount (e.g. "pay usd 49.00"). */
+const ORDER_LABEL_KNOWN_CURRENCY_AMOUNT = /^\s*(?:pay|buy|purchase)\s+(?:usd|eur|gbp|jpy|cad|aud|chf|cny|inr|brl|mxn|krw|sgd|hkd|nzd|sek|nok|dkk|pln|zar|aed|sar|thb|idr|php|myr|vnd|twd|ils|czk|huf|ron)\s*[$€£¥₹]?\s*\d/iu;
 
 /**
  * The same labels in the other languages merchants commonly check out in
@@ -46,6 +52,13 @@ export function stripInvisibleFormatChars(text: string): string {
   return text.replace(INVISIBLE_FORMAT_RE, '');
 }
 
+function matchesOrderLabel(label: string): boolean {
+  return ORDER_LABEL.test(label)
+    || ORDER_LABEL_CURRENCY_AMOUNT.test(label)
+    || ORDER_LABEL_KNOWN_CURRENCY_AMOUNT.test(label)
+    || ORDER_LABEL_OTHER.test(label);
+}
+
 /**
  * Whether a control's label says that activating it places an order. Code
  * only; no page reading. A link labelled only "Checkout now" goes to the
@@ -53,9 +66,9 @@ export function stripInvisibleFormatChars(text: string): string {
  */
 export function placesOrder(element: { readonly name: string; readonly role?: string | undefined }): boolean {
   const label = stripInvisibleFormatChars(element.name.normalize('NFKC'));
-  if (!ORDER_LABEL.test(label) && !ORDER_LABEL_OTHER.test(label)) return false;
+  if (!matchesOrderLabel(label)) return false;
   if (element.role === 'link' && CHECKOUT_ENTRY.test(label)) {
-    return ORDER_LABEL.test(label.replace(CHECKOUT_ENTRY, ' ')) || ORDER_LABEL_OTHER.test(label);
+    return matchesOrderLabel(label.replace(CHECKOUT_ENTRY, ' '));
   }
   return true;
 }

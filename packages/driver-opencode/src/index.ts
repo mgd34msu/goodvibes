@@ -218,6 +218,9 @@ export function assertLoopbackBaseUrl(rawUrl: string): string {
   if (parsed.username !== '' || parsed.password !== '') {
     throw new Error('OpenCode baseUrl must not embed credentials');
   }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new Error('OpenCode baseUrl must not include query string or fragment');
+  }
   return parsed.toString().replace(/\/$/, '');
 }
 
@@ -547,6 +550,23 @@ export class OpenCodeAgentDriver implements AgentDriver {
         for (let i = 0; i < 30; i += 1) {
           assertChildAlive();
           try {
+            // Probe unauthenticated first so we never send our Basic auth password to an
+            // unauthenticated loopback port-squatter if the ephemeral port was raced after bind/close.
+            const unauthResp = await fetchImpl(`${baseClean}/global/health`, {
+              method: 'GET',
+              redirect: 'error',
+              headers: { accept: 'application/json', 'x-opencode-directory': encodedDirectoryHeader, 'user-agent': 'GoodVibes/4.0.0' },
+              signal: AbortSignal.timeout(1_500),
+            });
+            await unauthResp.body?.cancel().catch(() => {});
+            if (unauthResp.status !== 401) {
+              if (unauthResp.ok) {
+                throw new Error(
+                  'OpenCode server /global/health did not require authentication (possible loopback port conflict)',
+                );
+              }
+              throw new Error(`OpenCode server /global/health probe returned HTTP ${unauthResp.status} before auth challenge`);
+            }
             const hResp = await fetchImpl(`${baseClean}/global/health`, {
               method: 'GET',
               redirect: 'error',
@@ -559,6 +579,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
             }
           } catch (err) {
             lastHealthErr = err;
+            if (
+              err instanceof Error
+              && err.message.includes('possible loopback port conflict')
+            ) {
+              throw err;
+            }
           }
           await new Promise<void>((r) => {
             const t = setTimeout(r, 150);

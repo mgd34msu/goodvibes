@@ -6,6 +6,7 @@ import {
   clearPhoneNodeIdentity,
   createBrowserCapabilityBindings,
   drainPendingPhoneCommands,
+  loadDeviceGrants,
   loadPhoneNodeIdentity,
   parseDispatchEnvelope,
   savePhoneNodeIdentity,
@@ -931,5 +932,103 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     const reRun = await executor.executeWork({ workId: 'cam_0', capability: 'camera' });
     expect(reRun.deduplicated).toBe(false);
     expect(executor.getExecutedCount()).toBe(200);
+  });
+
+  test('resetGrants and clearPhoneNodeIdentity clear persisted allow grants on unbind', () => {
+    const storage = new MemoryStorage();
+    (globalThis as { window?: unknown }).window = { localStorage: storage };
+    const scope = 'https://host-unbind.example';
+    savePhoneNodeIdentity({ nodeId: 'dev_unbind_1', label: 'Pixel' }, scope);
+    const executor = new PhoneNodeExecutor(undefined, {}, () => {}, [], scope);
+    executor.setGrant('camera', 'allow');
+    executor.setGrant('clipboard', 'allow');
+    expect(executor.getGrants().camera).toBe('allow');
+    expect(loadDeviceGrants(scope).camera).toBe('allow');
+
+    // Unbinding resets both in-memory grants and scoped localStorage grants back to 'ask'
+    executor.resetGrants();
+    clearPhoneNodeIdentity(scope);
+    expect(executor.getGrants()).toEqual({
+      camera: 'ask',
+      screen: 'ask',
+      location: 'ask',
+      clipboard: 'ask',
+      notify: 'ask',
+    });
+    expect(loadDeviceGrants(scope)).toEqual({
+      camera: 'ask',
+      screen: 'ask',
+      location: 'ask',
+      clipboard: 'ask',
+      notify: 'ask',
+    });
+  });
+
+  test('dispatchRawCommand aborts without invoking hardware bindings or recording workId if detached while confirmAsk is pending', async () => {
+    const scope = 'https://host-detach.example';
+    savePhoneNodeIdentity({ nodeId: 'dev_detach_1', label: 'Phone' }, scope);
+
+    let cameraInvocations = 0;
+    let resolveConfirm!: (approved: boolean) => void;
+    const reported: Array<{ method: string; params: unknown }> = [];
+    const handlers = new Set<(ev: Record<string, unknown>) => void>();
+
+    const executor = new PhoneNodeExecutor(
+      { camera: 'ask', screen: 'ask', location: 'ask', clipboard: 'ask', notify: 'ask' },
+      {
+        async captureCamera() {
+          cameraInvocations += 1;
+          return { width: 640, height: 480, mimeType: 'image/jpeg', byteLength: 10 };
+        },
+      },
+      () => {},
+      [],
+      scope,
+    );
+
+    const fakeClient: PhoneNodeDispatchClient = {
+      subscribeEvents(handler: (ev: unknown) => void) {
+        handlers.add(handler);
+        return () => { handlers.delete(handler); };
+      },
+      async call<T>(method: string, params?: unknown): Promise<T> {
+        reported.push({ method, params });
+        return {} as T;
+      },
+    };
+
+    const detach = attachDaemonDispatch(fakeClient, {
+      executor,
+      hostScope: scope,
+      nodeId: 'dev_detach_1',
+      confirmAsk: () => new Promise<boolean>((resolve) => {
+        resolveConfirm = resolve;
+      }),
+    });
+
+    // Dispatch a camera command -> blocks awaiting confirmAsk
+    for (const h of handlers) {
+      h({
+        event: 'phone.command',
+        commandId: 'cmd_detached_1',
+        deviceId: 'dev_detach_1',
+        command: 'camera',
+      });
+    }
+    await Promise.resolve();
+
+    // User signs out / switches host -> detaches executor BEFORE approving the stale dialog
+    detach();
+    resolveConfirm(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Hardware binding MUST NOT execute, workId MUST NOT be recorded, and no commandResult reported to daemon
+    expect(cameraInvocations).toBe(0);
+    expect(executor.getExecutedCount()).toBe(0);
+    expect(
+      reported.filter((r) => r.method === 'phone.commandResult' || r.method === 'device.commandResult'),
+    ).toHaveLength(0);
   });
 });

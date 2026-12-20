@@ -6,6 +6,15 @@ export interface ParsedPairingPayload {
   readonly crossOriginWarning?: boolean | undefined;
 }
 
+export type ParsedPairingPayloadResult =
+  | { readonly ok: true; readonly payload: ParsedPairingPayload }
+  | {
+      readonly ok: false;
+      readonly reason: 'invalid' | 'rejected-daemon-url';
+      readonly error: string;
+      readonly rejectedDaemonUrl?: string | undefined;
+    };
+
 const BARE_CODE_RE = /^(?:GVP-)?[A-Za-z0-9_-]{6,128}$/;
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -13,18 +22,26 @@ function isLoopbackHostname(hostname: string): boolean {
   return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1';
 }
 
+type SanitizedQrDaemonUrl =
+  | { readonly ok: true; readonly daemonUrl?: string | undefined; readonly crossOriginWarning?: boolean | undefined }
+  | { readonly ok: false; readonly error: string; readonly rejectedDaemonUrl: string };
+
 /**
  * Validates a QR-supplied daemon URL using the same fail-closed trust rules as `consumePairingFragment`:
  * - Only allows same-origin, strict loopback (`127.0.0.1` / `localhost` / `::1`), or TLS (`https:` / `wss:`).
- * - Rejects plaintext remote `http://` / `ws://` URLs.
+ * - Rejects plaintext remote `http://` / `ws://` URLs and unsafe schemes / embedded credentials.
  * - Flags `crossOriginWarning: true` when the target host differs from the current browser origin.
  */
-function sanitizeQrDaemonUrl(
-  rawUrl: string | undefined,
-): { readonly daemonUrl?: string; readonly crossOriginWarning?: boolean } {
-  if (!rawUrl) return {};
+function sanitizeQrDaemonUrl(rawUrl: string | undefined): SanitizedQrDaemonUrl {
+  if (!rawUrl) return { ok: true };
   const parsed = parseSafeDaemonUrl(rawUrl);
-  if (!parsed) return {};
+  if (!parsed) {
+    return {
+      ok: false,
+      rejectedDaemonUrl: rawUrl,
+      error: `Refusing unsafe daemon URL "${rawUrl}" in pairing QR code.`,
+    };
+  }
 
   const isTls = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
   const isLoopback = isLoopbackHostname(parsed.hostname);
@@ -35,40 +52,58 @@ function sanitizeQrDaemonUrl(
   const isSameOrigin = currentOrigin !== undefined && normalizedHttpOrigin === currentOrigin;
 
   if (!isTls && !isLoopback && !isSameOrigin) {
-    return {};
+    return {
+      ok: false,
+      rejectedDaemonUrl: rawUrl,
+      error: `Refusing plaintext remote daemon URL "${rawUrl}" in pairing QR code. Use HTTPS/Tailscale or Relay.`,
+    };
   }
   const basePath = parsed.pathname.replace(/\/index\.html?$/i, '').replace(/\/+$/, '').replace(/\/ws$/, '');
   return {
+    ok: true,
     daemonUrl: `${normalizedHttpOrigin}${basePath}`,
     ...(currentOrigin && !isSameOrigin ? { crossOriginWarning: true } : {}),
   };
 }
 
 /**
- * Parses a GoodVibes pairing QR payload:
- * - Full URL with `#pair=<code>&daemon=<url>` (or `url=<url>`) or `?pair=<code>`
- * - `goodvibes://pair?code=<code>&daemon=<url>`
- * - Bare `pair=<code>` or `GVP-XXXX-XXXX` code
+ * Parses a GoodVibes pairing QR payload and explicitly reports rejected daemon URLs
+ * instead of silently stripping them (which would risk submitting Host B's code to Host A).
  */
-export function parsePairingPayload(raw: string): ParsedPairingPayload | null {
+export function parsePairingPayloadDetailed(raw: string): ParsedPairingPayloadResult {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed) {
+    return { ok: false, reason: 'invalid', error: 'QR code is empty.' };
+  }
 
   if (BARE_CODE_RE.test(trimmed)) {
-    return { code: trimmed };
+    return { ok: true, payload: { code: trimmed } };
   }
 
   // Handle `#pair=...` or `pair=...` fragment directly
   if (trimmed.startsWith('#') || trimmed.startsWith('pair=') || trimmed.startsWith('code=')) {
     const params = new URLSearchParams(trimmed.replace(/^#/, ''));
     const code = (params.get('pair') ?? params.get('code') ?? '').trim();
-    if (!code || !BARE_CODE_RE.test(code)) return null;
+    if (!code || !BARE_CODE_RE.test(code)) {
+      return { ok: false, reason: 'invalid', error: 'QR detected, but it is not a GoodVibes pairing code.' };
+    }
     const rawDaemon = (params.get('daemon') ?? params.get('url') ?? '').trim() || undefined;
     const safe = sanitizeQrDaemonUrl(rawDaemon);
+    if (!safe.ok) {
+      return {
+        ok: false,
+        reason: 'rejected-daemon-url',
+        error: safe.error,
+        rejectedDaemonUrl: safe.rejectedDaemonUrl,
+      };
+    }
     return {
-      code,
-      ...(safe.daemonUrl ? { daemonUrl: safe.daemonUrl } : {}),
-      ...(safe.crossOriginWarning ? { crossOriginWarning: true } : {}),
+      ok: true,
+      payload: {
+        code,
+        ...(safe.daemonUrl ? { daemonUrl: safe.daemonUrl } : {}),
+        ...(safe.crossOriginWarning ? { crossOriginWarning: true } : {}),
+      },
     };
   }
 
@@ -83,7 +118,9 @@ export function parsePairingPayload(raw: string): ParsedPairingPayload | null {
       ?? queryParams.get('code')
       ?? ''
     ).trim();
-    if (!code || !BARE_CODE_RE.test(code)) return null;
+    if (!code || !BARE_CODE_RE.test(code)) {
+      return { ok: false, reason: 'invalid', error: 'QR detected, but it is not a GoodVibes pairing code.' };
+    }
 
     const explicitDaemon = (
       hashParams.get('daemon')
@@ -96,14 +133,38 @@ export function parsePairingPayload(raw: string): ParsedPairingPayload | null {
     const urlBasePath = url.pathname.replace(/\/+$/, '').replace(/\/index\.html$/i, '');
     const candidateUrl = explicitDaemon ?? ((url.protocol === 'http:' || url.protocol === 'https:') ? `${url.origin}${urlBasePath}` : undefined);
     const safe = sanitizeQrDaemonUrl(candidateUrl);
+    if (!safe.ok) {
+      return {
+        ok: false,
+        reason: 'rejected-daemon-url',
+        error: safe.error,
+        rejectedDaemonUrl: safe.rejectedDaemonUrl,
+      };
+    }
     return {
-      code,
-      ...(safe.daemonUrl ? { daemonUrl: safe.daemonUrl } : {}),
-      ...(safe.crossOriginWarning ? { crossOriginWarning: true } : {}),
+      ok: true,
+      payload: {
+        code,
+        ...(safe.daemonUrl ? { daemonUrl: safe.daemonUrl } : {}),
+        ...(safe.crossOriginWarning ? { crossOriginWarning: true } : {}),
+      },
     };
   } catch {
-    return null;
+    return { ok: false, reason: 'invalid', error: 'QR detected, but it is not a GoodVibes pairing code.' };
   }
+}
+
+/**
+ * Parses a GoodVibes pairing QR payload:
+ * - Full URL with `#pair=<code>&daemon=<url>` (or `url=<url>`) or `?pair=<code>`
+ * - `goodvibes://pair?code=<code>&daemon=<url>`
+ * - Bare `pair=<code>` or `GVP-XXXX-XXXX` code
+ *
+ * Returns `null` when an explicitly supplied daemon URL fails fail-closed validation.
+ */
+export function parsePairingPayload(raw: string): ParsedPairingPayload | null {
+  const result = parsePairingPayloadDetailed(raw);
+  return result.ok ? result.payload : null;
 }
 
 interface NativeBarcodeDetector {

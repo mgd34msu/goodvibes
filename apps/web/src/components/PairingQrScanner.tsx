@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { Camera, X } from 'lucide-react';
-import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import {
   detectQrFromVideoFrame,
-  parsePairingPayload,
+  parsePairingPayloadDetailed,
   type ParsedPairingPayload,
 } from '../lib/pairing-qr.ts';
 
@@ -88,13 +88,13 @@ export function startPairingQrSession(opts: PairingQrSessionOptions): {
         try {
           const raw = await detectFrame(currentVideo, currentCanvas);
           if (raw && active) {
-            const parsed = parsePairingPayload(raw);
-            if (parsed) {
+            const parsed = parsePairingPayloadDetailed(raw);
+            if (parsed.ok) {
               cleanup();
-              opts.onDetected(parsed);
+              opts.onDetected(parsed.payload);
               return;
             }
-            opts.onStatus('QR detected, but it is not a GoodVibes pairing code.');
+            opts.onStatus(parsed.error);
           }
         } catch {
           // Keep scanning on transient frame errors
@@ -128,14 +128,19 @@ export function PairingQrScanner(props: {
   onDetectedRef.current = onDetected;
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState('Starting camera…');
+  const portalTarget = useModalPortalTarget();
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default' });
 
   // Escape key dismissal (capture phase so keypress does not bubble to App.tsx)
   useEffect(() => {
     if (!open) return undefined;
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
         e.preventDefault();
-        e.stopPropagation();
+        e.stopImmediatePropagation();
         onClose();
       }
     };
@@ -165,12 +170,11 @@ export function PairingQrScanner(props: {
     return session.cleanup;
   }, [open]);
 
-  const portalTarget = useModalPortalTarget();
   if (!open) return null;
 
   const modal = (
-    <div className="gv-modal-backdrop" onClick={onClose}>
-      <div className="gv-modal" role="dialog" aria-modal="true" aria-label="Scan Pairing QR Code" onClick={(e) => e.stopPropagation()}>
+    <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
+      <div ref={dialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label="Scan Pairing QR Code" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between">
           <h3><Camera size={16} /> Scan Pairing QR</h3>
           <button type="button" className="gv-icon-btn" aria-label="Close scanner" onClick={onClose}>

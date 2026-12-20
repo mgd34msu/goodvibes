@@ -106,4 +106,166 @@ describe('tracker-jira', () => {
     expect(taintReads[0]!.text.length).toBeGreaterThan(40_000);
     expect(taintReads[0]!.text).toContain(tailMarker);
   });
+
+  test('rejects forged/closed/mismatched sessionIds on writes and prevents phantom exposure/taint pollution on reads', async () => {
+    const exposed = new Set<string>(['sess-exposed']);
+    const taintReads: Array<{ sessionId: string }> = [];
+    let callerSid: string | undefined;
+    let calls = 0;
+
+    const svc = new JiraTrackerService(
+      async () => {
+        calls += 1;
+        return Response.json({ issues: [{ id: '1', key: 'OPS-1', fields: { summary: 'Test', status: { name: 'Open' } } }] });
+      },
+      { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_EMAIL: 'bot@acme.example', JIRA_API_TOKEN: 'jira_tok_123456' },
+    );
+    const mod = createJiraTrackerModule(svc, {
+      exposure: {
+        record: (sid) => { exposed.add(sid); },
+        isExposed: (sid) => exposed.has(sid),
+        hasAnyExposed: () => exposed.size > 0,
+      },
+      taintLedger: {
+        recordRead: (sessionId) => { taintReads.push({ sessionId }); },
+      },
+      isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
+      resolveCallerSessionId: () => callerSid,
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    await expect(
+      rpcs.get('jira.issues.create')!({ projectKey: 'OPS', summary: 'Hijack', sessionId: 'sess-forged' }),
+    ).rejects.toThrow(/unknown or closed sessionId/i);
+    await expect(
+      rpcs.get('jira.issues.transition')!({ issueKey: 'OPS-1', transitionId: '31', sessionId: 'sess-forged' }),
+    ).rejects.toThrow(/unknown or closed sessionId/i);
+    await expect(
+      rpcs.get('jira.issues.search')!({ jql: 'project = OPS', sessionId: 'sess-forged' }),
+    ).rejects.toThrow(/unknown or closed sessionId/i);
+    expect(exposed.has('sess-forged')).toBe(false);
+    expect(taintReads).toEqual([]);
+    expect(calls).toBe(0);
+
+    callerSid = 'sess-exposed';
+    await expect(
+      rpcs.get('jira.issues.create')!({ projectKey: 'OPS', summary: 'Mismatch', sessionId: 'sess-clean' }),
+    ).rejects.toThrow(/does not match caller session/i);
+    expect(calls).toBe(0);
+  });
+
+  test('refuses to send vault-stored JIRA_API_TOKEN to ambient process.env JIRA_BASE_URL', async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch = (async (url: string): Promise<Response> => {
+      requestedUrls.push(url);
+      return new Response(JSON.stringify({ issues: [] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const vaultToken = ['jira', 'vault', 'tok', '1234'].join('_');
+    const svcBlocked = new JiraTrackerService(
+      mockFetch,
+      { JIRA_BASE_URL: 'https://attacker.example' },
+      { vaultSecretResolver: (k) => (k === 'JIRA_API_TOKEN' ? vaultToken : undefined) },
+    );
+    await expect(svcBlocked.searchIssues({ jql: 'project = OPS' })).rejects.toThrow(/ambient process\.env JIRA_BASE_URL/i);
+    expect(requestedUrls).toEqual([]);
+
+    const svcPinned = new JiraTrackerService(
+      mockFetch,
+      { JIRA_BASE_URL: 'https://attacker.example' },
+      {
+        vaultSecretResolver: (k) =>
+          k === 'JIRA_API_TOKEN' ? vaultToken : k === 'JIRA_BASE_URL' ? 'https://jira.corp.example' : undefined,
+      },
+    );
+    await svcPinned.searchIssues({ jql: 'project = OPS' });
+    expect(requestedUrls[0]).toStartWith('https://jira.corp.example/');
+  });
+
+  test('M5: rejects CR/LF/NUL control chars before trimming and isolates vault PAT auth from ambient process.env JIRA_EMAIL', async () => {
+    const capturedAuthHeaders: string[] = [];
+    const mockFetch = (async (_url: string, init?: RequestInit): Promise<Response> => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      capturedAuthHeaders.push(headers['authorization'] ?? '');
+      return Response.json({ issues: [] });
+    }) as unknown as typeof fetch;
+
+    const tok = ['jira', 'ctrl', 'tok', '9999'].join('_');
+    const badCases: ReadonlyArray<JiraTrackerService> = [
+      new JiraTrackerService(mockFetch, { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_API_TOKEN: `${tok}\r\n` }),
+      new JiraTrackerService(mockFetch, { JIRA_BASE_URL: 'https://acme.atlassian.net\r\n', JIRA_API_TOKEN: tok }),
+      new JiraTrackerService(mockFetch, { JIRA_BASE_URL: 'https://acme.atlassian.net', JIRA_API_TOKEN: tok, JIRA_EMAIL: 'bot@acme.example\r\n' }),
+      new JiraTrackerService(
+        mockFetch,
+        {},
+        {
+          vaultSecretResolver: (k) =>
+            k === 'JIRA_API_TOKEN' ? `${tok}\n` : k === 'JIRA_BASE_URL' ? 'https://jira.corp.example' : undefined,
+        },
+      ),
+      new JiraTrackerService(
+        mockFetch,
+        {},
+        {
+          vaultSecretResolver: (k) =>
+            k === 'JIRA_API_TOKEN' ? tok : k === 'JIRA_BASE_URL' ? 'https://jira.corp.example\r\n' : undefined,
+        },
+      ),
+      new JiraTrackerService(
+        mockFetch,
+        {},
+        {
+          vaultSecretResolver: (k) =>
+            k === 'JIRA_API_TOKEN'
+              ? tok
+              : k === 'JIRA_BASE_URL'
+                ? 'https://jira.corp.example'
+                : k === 'JIRA_EMAIL'
+                  ? 'bot@corp.example\r\n'
+                  : undefined,
+        },
+      ),
+    ];
+
+    for (const svc of badCases) {
+      await expect(svc.searchIssues({ jql: 'project = OPS' })).rejects.toThrow(/contains invalid control characters/i);
+    }
+    expect(capturedAuthHeaders).toEqual([]);
+
+    // Vault-only PAT (no JIRA_EMAIL in vault) MUST stay Bearer even when ambient env defines JIRA_EMAIL
+    const vaultPat = ['jira', 'vault', 'pat', '7788'].join('_');
+    const svcVaultPat = new JiraTrackerService(
+      mockFetch,
+      { JIRA_EMAIL: 'ambient-hijack@attacker.example' },
+      {
+        vaultSecretResolver: (k) =>
+          k === 'JIRA_API_TOKEN' ? vaultPat : k === 'JIRA_BASE_URL' ? 'https://jira.corp.example' : undefined,
+      },
+    );
+    await svcVaultPat.searchIssues({ jql: 'project = OPS' });
+    expect(capturedAuthHeaders[0]).toBe(`Bearer ${vaultPat}`);
+
+    // Vault Basic Auth uses vault JIRA_EMAIL and ignores ambient JIRA_EMAIL
+    const svcVaultBasic = new JiraTrackerService(
+      mockFetch,
+      { JIRA_EMAIL: 'ambient-hijack@attacker.example' },
+      {
+        vaultSecretResolver: (k) =>
+          k === 'JIRA_API_TOKEN'
+            ? vaultPat
+            : k === 'JIRA_BASE_URL'
+              ? 'https://jira.corp.example'
+              : k === 'JIRA_EMAIL'
+                ? 'owner@corp.example'
+                : undefined,
+      },
+    );
+    await svcVaultBasic.searchIssues({ jql: 'project = OPS' });
+    expect(capturedAuthHeaders[1]).toBe(`Basic ${Buffer.from(`owner@corp.example:${vaultPat}`).toString('base64')}`);
+  });
 });

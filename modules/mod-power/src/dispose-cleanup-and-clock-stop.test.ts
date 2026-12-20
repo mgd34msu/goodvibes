@@ -357,7 +357,7 @@ describe('mod-power', () => {
     await mgr.setWorkSignal({ signal: 'activeTurns', action: 'set', count: 1, reason: 'long run' });
     await mgr.acquireKeepAwake({ leaseId: 'lease-1', reason: 'stay awake', ttlMs: 120_000 });
 
-    // Non-vacuous proof that all resources and all 3 timers (clockDetector, workCapTimer, leaseStore) are active:
+    // Non-vacuous proof that all resources and all 4 timers (clockDetector, workCapTimer, leaseStore, powerSourcePollTimer) are active:
     const before = mgr.status();
     expect(before.active).toBe(true);
     expect(before.work.held).toBe(true);
@@ -366,7 +366,7 @@ describe('mod-power', () => {
     expect(before.sleepEdge.osWatcherActive).toBe(true);
     expect(before.sleepEdge.clockJumpActive).toBe(true);
     expect(mgr.listKeepAwakeLeases()).toHaveLength(1);
-    expect(timerHarness.activeIds.size).toBe(3);
+    expect(timerHarness.activeIds.size).toBe(4);
 
     stateChangesDuringStop = true;
 

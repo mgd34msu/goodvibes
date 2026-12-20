@@ -12,6 +12,7 @@ import {
   isPausedAntigravityArgv,
   NdjsonLineBuffer,
   redactLocalText,
+  resolveEffectiveHarnessRiskClass,
   resolveHarnessBinary,
   resolveHarnessSandboxBinds,
   sanitizeMcpServers,
@@ -128,6 +129,8 @@ export interface AcpDriverOptions {
   readonly extraEnv?: Record<string, string> | undefined;
   readonly extraStripEnv?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
+  /** Optional explicit dangerous-env allowlist forwarded to `spawnContainedProcess` (e.g. verified Linux system CA `SSL_CERT_FILE`). */
+  readonly allowDangerousEnvKeys?: readonly string[] | undefined;
   readonly buildEnv?: ((baseEnv: NodeJS.ProcessEnv, partyEnv: Record<string, string>) => Record<string, string>) | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
@@ -292,11 +295,26 @@ export class AcpAgentDriver implements AgentDriver {
           ? [...new Set([...binds.extraRwBinds, ...this.options.extraRwBinds])]
           : binds.extraRwBinds;
         const allowedSecretEnvKeys = collectPreservedSecretEnvKeys(baseEnv);
+        const VERIFIED_LINUX_CA_BUNDLES = new Set([
+          '/etc/ssl/certs/ca-certificates.crt',
+          '/etc/pki/tls/certs/ca-bundle.crt',
+          '/etc/ssl/ca-bundle.pem',
+        ]);
+        const allowedDangerousEnvKeys = (this.options.allowDangerousEnvKeys ?? []).filter((k) => {
+          const upper = k.trim().toUpperCase();
+          if (!upper) return false;
+          if (upper === 'SSL_CERT_FILE') {
+            const val = baseEnv['SSL_CERT_FILE']?.trim();
+            return Boolean(val && VERIFIED_LINUX_CA_BUNDLES.has(val));
+          }
+          return true;
+        });
         const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
         const handle = spawnContained(cmd, {
           cwd: sessionOpts.cwd,
           env: baseEnv,
           ...(allowedSecretEnvKeys.length > 0 ? { allowSecretEnvKeys: allowedSecretEnvKeys } : {}),
+          ...(allowedDangerousEnvKeys.length > 0 ? { allowDangerousEnvKeys: allowedDangerousEnvKeys } : {}),
           sandboxPolicy: effectiveSandboxPolicy,
           boundary: requireOsContainment ? 'required' : 'host-allowed',
           isolateNetwork: false,
@@ -424,13 +442,15 @@ export class AcpAgentDriver implements AgentDriver {
         const toolCallId = typeof toolCall?.['toolCallId'] === 'string' && toolCall['toolCallId'].trim()
           ? toolCall['toolCallId'].trim()
           : undefined;
-        // Observe synchronously BEFORE any sessionId check or await so duplicate rpcIds with mismatched
-        // sessionId still trip AcpPermissionWire's single-incarnation fence and invalidate any prior ask!
-        const permHandle = permissionWire.observeIncoming(id, toolCallId);
         const reqSessionId = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
           ? params['sessionId'].trim()
           : undefined;
-        if (reqSessionId && acpSessionId && reqSessionId !== acpSessionId) {
+        const isForeignSession = Boolean(reqSessionId && acpSessionId && reqSessionId !== acpSessionId);
+        // Observe synchronously BEFORE any sessionId return or await so duplicate rpcIds with mismatched
+        // sessionId still trip AcpPermissionWire's single-incarnation fence and invalidate any prior ask,
+        // while foreign-session toolCallIds cannot cancel our own session's live permission ask.
+        const permHandle = permissionWire.observeIncoming(id, isForeignSession ? undefined : toolCallId);
+        if (isForeignSession) {
           const cancelledResp: AcpPermissionResponseResult = { outcome: { outcome: 'cancelled' } };
           permHandle.bindDecision(cancelledResp, () => !closed && !stopping);
           permHandle.write(writeMsg, cancelledResp);
@@ -470,16 +490,12 @@ export class AcpAgentDriver implements AgentDriver {
             // Never clobber write/network/admin or write-carrying payloads down to 'exec':
             // PolicyGate fast-paths read-only 'exec' commands in Plan mode, Jev-decides, and
             // skips direct-path inspection in `detectRunByItselfMutation` when effectiveRiskClass === 'exec'.
-            const effectiveRiskClass: RiskClass =
-              baseRiskClass === 'admin'
-                ? 'admin'
-                : carriesWritePayload || baseRiskClass === 'write'
-                  ? 'write'
-                  : baseRiskClass === 'network'
-                    ? (hasCommands ? 'write' : 'network')
-                    : hasCommands && baseRiskClass === 'read'
-                      ? 'exec'
-                      : baseRiskClass;
+            const effectiveRiskClass: RiskClass = resolveEffectiveHarnessRiskClass(
+              baseRiskClass,
+              hasCommands,
+              carriesWritePayload,
+              { acpKind },
+            );
 
             // 1. Deterministic runner ceiling check (tools + canonicalized writeScope) BEFORE asking owner/Jev.
             //    Pass the original `acpKind` so `runnerCeilingRefusal` enforces the CAPABILITY UNION of
@@ -682,7 +698,11 @@ export class AcpAgentDriver implements AgentDriver {
         if (method && (typeof id === 'number' || typeof id === 'string')) {
           void handleServerRequest(id, method, asRecord(msg['params']) ?? {});
         } else if (method) {
-          handleNotification(method, asRecord(msg['params']) ?? {});
+          try {
+            handleNotification(method, asRecord(msg['params']) ?? {});
+          } catch {
+            // Isolate UI/observer callback errors so they cannot tear down the ACP transport readLoop
+          }
         } else if (typeof id === 'number') {
           const p = pending.get(id);
           if (p) {

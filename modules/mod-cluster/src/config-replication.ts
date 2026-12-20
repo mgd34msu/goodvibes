@@ -113,7 +113,7 @@ export const MACHINE_LOCAL_CONFIG_KEYS: readonly string[] = Object.freeze([
 ]);
 
 const MACHINE_LOCAL_KEY_PATTERN =
-  /(?:^|\.)(?:listenPort|bindPort|port|bindHost|listenHost|socketPath|pidFile|dataDir|homeDir|binaryPath|executablePath|cliPath|modelPath|certFile|keyFile|caFile|deviceId|nodeId|machineId|hostId|instanceId)$/i;
+  /(?:^|\.)(?:listenPort|bindPort|port|bindHost|listenHost|socketPath|pidFile|dataDir|homeDir|binaryPath|executablePath|cliPath|modelPath|certFile|keyFile|caFile|deviceId|nodeId|machineId|hostId|instanceId)(?:\.|$)/i;
 
 export type ConfigPathClassification =
   | { readonly replicate: true; readonly domain: string }

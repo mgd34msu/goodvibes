@@ -142,6 +142,26 @@ export function defaultWhich(binary: string): string | null {
   }
 }
 
+/** Child handles whose `exited` promise has already settled (prevents signaling reaped PIDs). */
+const exitedPowerChildren = new WeakSet<PowerChildHandle>();
+/** Child handles for which we have already attached an exit observer. */
+const observedPowerChildren = new WeakSet<PowerChildHandle>();
+
+/** Idempotently observe `child.exited` so exited handles are recorded in `exitedPowerChildren`. */
+export function observePowerChildExit(child: PowerChildHandle): void {
+  if (observedPowerChildren.has(child)) return;
+  observedPowerChildren.add(child);
+  void child.exited.then(
+    () => { exitedPowerChildren.add(child); },
+    () => { exitedPowerChildren.add(child); },
+  );
+}
+
+/** True when `child.exited` has already been observed as settled. */
+export function isPowerChildExited(child: PowerChildHandle): boolean {
+  return exitedPowerChildren.has(child);
+}
+
 /**
  * Default contained spawner for OS power utilities (`systemd-inhibit`,
  * `dbus-monitor`, `gdbus`, `busctl`, `caffeinate`, `log`).
@@ -155,7 +175,7 @@ export function defaultPowerChildSpawner(
   options?: PowerChildSpawnOptions,
 ): PowerChildHandle {
   const cleanEnv = buildPowerChildEnv(options?.env ?? process.env);
-  return spawnContainedProcess([command, ...args], {
+  const child = spawnContainedProcess([command, ...args], {
     cwd: resolveSafePowerCwd(options?.cwd),
     env: cleanEnv,
     stdin: options?.stdin ?? 'ignore',
@@ -163,6 +183,8 @@ export function defaultPowerChildSpawner(
     stderr: options?.stderr ?? 'ignore',
     sandboxPolicy: 'host',
   });
+  observePowerChildExit(child);
+  return child;
 }
 
 /**
@@ -202,6 +224,25 @@ export async function stopPowerChildGracefully(
   child: PowerChildHandle,
   options?: StopChildOptions,
 ): Promise<void> {
+  if (exitedPowerChildren.has(child)) {
+    return;
+  }
+  const alreadyObserved = observedPowerChildren.has(child);
+  observePowerChildExit(child);
+  if (!alreadyObserved) {
+    // For untracked children whose `child.exited` may ALREADY be resolved before this call,
+    // probe via a two-microtask race before invoking `stopChildGracefully()` so an already-reaped
+    // PID is NEVER signaled via synchronous `process.kill(-pid, 'SIGTERM')`.
+    const ALREADY_EXITED = Symbol('already-exited');
+    const probe = await Promise.race([
+      child.exited.then(() => ALREADY_EXITED, () => ALREADY_EXITED),
+      Promise.resolve().then(() => Promise.resolve(undefined)),
+    ]);
+    if (probe === ALREADY_EXITED || exitedPowerChildren.has(child)) {
+      exitedPowerChildren.add(child);
+      return;
+    }
+  }
   const graceMs =
     options?.graceMs !== undefined && Number.isFinite(options.graceMs) && options.graceMs >= 0
       ? Math.floor(options.graceMs)
@@ -355,6 +396,7 @@ const liveInhibitors = new Set<PowerChildHandle>();
 /** Synchronously signal every live sleep-edge watcher child (safe inside `'exit'`). */
 export function stopAllSleepWatchers(): void {
   for (const child of liveSleepWatchers) {
+    if (exitedPowerChildren.has(child)) continue;
     try {
       child.kill('SIGTERM');
     } catch {
@@ -368,6 +410,7 @@ export function stopAllSleepWatchers(): void {
 export function stopAllPowerChildren(): void {
   for (const child of liveInhibitors) {
     closePowerChildStdin(child);
+    if (exitedPowerChildren.has(child)) continue;
     try {
       child.kill('SIGTERM');
     } catch {
@@ -390,13 +433,16 @@ export function untrackSleepWatcher(child: PowerChildHandle): void {
 
 /** Register an inhibitor child for process-death cleanup and auto-deregister on exit. */
 export function trackInhibitorChild(child: PowerChildHandle): () => void {
+  observePowerChildExit(child);
   liveInhibitors.add(child);
   void child.exited.then(
     () => {
+      exitedPowerChildren.add(child);
       closePowerChildStdin(child);
       liveInhibitors.delete(child);
     },
     () => {
+      exitedPowerChildren.add(child);
       closePowerChildStdin(child);
       liveInhibitors.delete(child);
     },
@@ -404,6 +450,7 @@ export function trackInhibitorChild(child: PowerChildHandle): () => void {
   return () => {
     liveInhibitors.delete(child);
     closePowerChildStdin(child);
+    if (exitedPowerChildren.has(child)) return;
     try {
       child.kill('SIGTERM');
     } catch {
@@ -414,13 +461,21 @@ export function trackInhibitorChild(child: PowerChildHandle): () => void {
 
 /** Register a sleep-edge watcher child for process-death cleanup and return stop function. */
 export function trackSleepWatcher(child: PowerChildHandle): () => void {
+  observePowerChildExit(child);
   liveSleepWatchers.add(child);
   void child.exited.then(
-    () => { liveSleepWatchers.delete(child); },
-    () => { liveSleepWatchers.delete(child); },
+    () => {
+      exitedPowerChildren.add(child);
+      liveSleepWatchers.delete(child);
+    },
+    () => {
+      exitedPowerChildren.add(child);
+      liveSleepWatchers.delete(child);
+    },
   );
   return () => {
     liveSleepWatchers.delete(child);
+    if (exitedPowerChildren.has(child)) return;
     try {
       child.kill('SIGTERM');
     } catch {

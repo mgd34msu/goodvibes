@@ -169,10 +169,45 @@ export function darwinSleepEdgeFromLogLine(line: string): boolean | null {
   return typeof eventMessage === 'string' ? darwinSleepEdgeFromMessage(eventMessage) : null;
 }
 
+/**
+ * Derive a process's wall-clock start epoch (in whole seconds) using macOS `ps -p <pid> -o etime=`.
+ * Using `ps etime=` (wall-clock elapsed time including host sleep) instead of `process.uptime()`
+ * (which pauses during macOS sleep) ensures stamped sleep-watcher owner timestamps stay aligned
+ * with `listDarwinProcesses()` even when `mod-power` is enabled after prior host sleep.
+ */
+export async function readDarwinProcessStartEpochSec(
+  pid: number,
+  runCommand: PowerCommandRunner = defaultPowerCommandRunner,
+  options?: {
+    readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+    readonly cwd?: string | undefined;
+    readonly nowFn?: (() => number) | undefined;
+  },
+): Promise<number | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const res = await runCommand([PS_PATH, '-p', String(pid), '-o', 'etime='], {
+      timeoutMs: 5_000,
+      maxOutputBytes: 4096,
+      env: options?.env,
+      cwd: options?.cwd,
+    });
+    if (res.exitCode !== 0) return null;
+    const elapsed = parsePsElapsedSeconds(res.stdout);
+    if (elapsed === null) return null;
+    const nowSec = Math.floor((options?.nowFn ? options.nowFn() : Date.now()) / 1000);
+    return Math.max(0, nowSec - elapsed);
+  } catch {
+    return null;
+  }
+}
+
 async function listDarwinProcesses(
   runCommand: PowerCommandRunner,
   env?: Readonly<Record<string, string | undefined>>,
   cwd?: string,
+  nowFn?: () => number,
+  onTruncated?: () => void,
 ): Promise<ReadonlyArray<ProcessListEntry>> {
   try {
     const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
@@ -191,8 +226,9 @@ async function listDarwinProcesses(
     // a truncated prefix can never be mistaken for a dead owner PID.
     if (res.truncated) {
       lines.pop();
+      onTruncated?.();
     }
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowSec = Math.floor((nowFn ? nowFn() : Date.now()) / 1000);
     const rows: ProcessListEntry[] = [];
     for (const line of lines) {
       const threeCol = /^\s*(\d+)\s+([0-9:-]+)\s+(.+)$/.exec(line);
@@ -224,9 +260,14 @@ export async function reapOrphanedDarwinSleepWatchers(
   options?: {
     readonly env?: Readonly<Record<string, string | undefined>> | undefined;
     readonly cwd?: string | undefined;
+    readonly nowFn?: (() => number) | undefined;
+    readonly onSelfStartTime?: ((startSec: number) => void) | undefined;
+    readonly onTruncated?: (() => void) | undefined;
   },
 ): Promise<number> {
-  const listProcesses = deps.listProcesses ?? (() => listDarwinProcesses(runCommand, options?.env, options?.cwd));
+  const listProcesses =
+    deps.listProcesses
+    ?? (() => listDarwinProcesses(runCommand, options?.env, options?.cwd, options?.nowFn, options?.onTruncated));
   const isAlive = deps.isAlive ?? pidIsOwnedAndAlive;
   const kill = deps.kill ?? ((pid: number) => { process.kill(pid, 'SIGTERM'); });
   const selfPid = deps.selfPid ?? process.pid;
@@ -241,6 +282,13 @@ export async function reapOrphanedDarwinSleepWatchers(
   const startTimeByPid = new Map<number, string>();
   for (const row of rows) {
     if (row.startTime !== undefined) startTimeByPid.set(row.pid, row.startTime);
+  }
+  const selfStartRaw = startTimeByPid.get(selfPid);
+  if (selfStartRaw !== undefined && /^\d+$/.test(selfStartRaw)) {
+    const parsedSelfStart = Number(selfStartRaw);
+    if (Number.isFinite(parsedSelfStart) && parsedSelfStart >= 0) {
+      options?.onSelfStartTime?.(parsedSelfStart);
+    }
   }
   const getStartTime = deps.getProcessStartTime ?? ((pid: number) => startTimeByPid.get(pid) ?? null);
 
@@ -348,6 +396,8 @@ export interface DarwinCaffeinateSeamOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly cwd?: string | undefined;
   readonly reaper?: OrphanReaperDeps | undefined;
+  readonly readOwnerStartSec?: (() => number | null) | undefined;
+  readonly nowFn?: (() => number) | undefined;
   readonly startProbeMs?: number | undefined;
   readonly maxMonitorRestarts?: number | undefined;
   readonly monitorRestartBackoffMs?: number | undefined;
@@ -365,6 +415,8 @@ export function createDarwinCaffeinateSeam(
   const spawnInhibitor = options.spawnInhibitor ?? defaultPowerChildSpawner;
   const spawnMonitor = options.spawnMonitor ?? defaultPowerChildSpawner;
   const runCommand = options.runCommand ?? defaultPowerCommandRunner;
+  const nowFn = options.nowFn ?? Date.now;
+  let cachedOwnerStartSec: number | null = null;
   const probeMs =
     options.startProbeMs !== undefined && Number.isFinite(options.startProbeMs) && options.startProbeMs >= 0
       ? Math.floor(options.startProbeMs)
@@ -398,10 +450,32 @@ export function createDarwinCaffeinateSeam(
     },
 
     async reapOrphans(): Promise<number> {
-      return reapOrphanedDarwinSleepWatchers(options.reaper, runCommand, {
+      let observedSelfStart = false;
+      let wasTruncated = false;
+      const reaped = await reapOrphanedDarwinSleepWatchers(options.reaper, runCommand, {
         env: options.env,
         cwd: options.cwd,
+        nowFn,
+        onSelfStartTime: (startSec) => {
+          cachedOwnerStartSec = startSec;
+          observedSelfStart = true;
+        },
+        onTruncated: () => {
+          wasTruncated = true;
+        },
       });
+      if (!observedSelfStart && wasTruncated && !options.reaper?.listProcesses) {
+        const selfPid = options.reaper?.selfPid ?? process.pid;
+        const directStart = await readDarwinProcessStartEpochSec(selfPid, runCommand, {
+          env: options.env,
+          cwd: options.cwd,
+          nowFn,
+        });
+        if (directStart !== null) {
+          cachedOwnerStartSec = directStart;
+        }
+      }
+      return reaped;
     },
 
     async readPowerSource(): Promise<PowerSourceKind> {
@@ -488,6 +562,11 @@ export function createDarwinCaffeinateSeam(
           if (released) return Promise.resolve();
           released = true;
           lostCallbacks.length = 0;
+          if (lost) {
+            untrackInhibitorChild(child);
+            releasePromise = Promise.resolve();
+            return releasePromise;
+          }
           releasePromise = stopPowerChildGracefully(child)
             .catch(() => undefined)
             .finally(() => {
@@ -499,6 +578,10 @@ export function createDarwinCaffeinateSeam(
           if (released) return;
           released = true;
           lostCallbacks.length = 0;
+          if (lost) {
+            untrackInhibitorChild(child);
+            return;
+          }
           untrack();
         },
         onLost: (callback) => {
@@ -529,9 +612,16 @@ export function createDarwinCaffeinateSeam(
         return () => undefined;
       }
 
-      // Anchor wall-clock owner start epoch once when watching begins so host sleep/wake
-      // pauses on process.uptime() do not cause restart stamps to drift from ps etime=.
-      const ownerStartSec = Math.max(0, Math.floor(Date.now() / 1000 - process.uptime()));
+      // Prefer the ps(1) etime=-derived owner start epoch (cached from reapOrphans() or
+      // injected via readOwnerStartSec) so host sleep pauses in process.uptime() never drift
+      // the stamped owner start epoch relative to listDarwinProcesses().
+      const injectedStartSec = options.readOwnerStartSec?.();
+      const ownerStartSec =
+        injectedStartSec !== undefined && injectedStartSec !== null && Number.isFinite(injectedStartSec) && injectedStartSec >= 0
+          ? Math.floor(injectedStartSec)
+          : cachedOwnerStartSec !== null
+            ? cachedOwnerStartSec
+            : Math.max(0, Math.floor(nowFn() / 1000 - process.uptime()));
 
       return watchSleepEdge({
         label: 'log stream',

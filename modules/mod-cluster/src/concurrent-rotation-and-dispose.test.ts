@@ -187,8 +187,9 @@ describe('mod-cluster regression suite', () => {
         agreementPublicPem: keysCand.agreementPublicPem,
       };
 
-      // 1. 10 concurrent admitMember calls with wrong join key -> rate limit triggers INSIDE the batch
-      //    AND all 5 failures are accounted so subsequent call is also RATE_LIMITED (not reset to 1 failure)
+      // 1. 10 concurrent admitMember calls with wrong join key -> global in-flight cap (4) triggers INSIDE
+      //    the batch, AND all 4 concurrent failures are accounted (not overwritten to 1) so one more
+      //    bad-key attempt reaches ADMISSION_MAX_FAILURES (5) and locks out subsequent valid attempts.
       const batch = await Promise.all(
         Array.from({ length: 10 }, () =>
           nodeA.admitMember({
@@ -202,8 +203,20 @@ describe('mod-cluster regression suite', () => {
       );
       const badKeyCount = batch.filter((r) => !r.ok && r.code === 'BAD_JOIN_KEY').length;
       const rateLimitedCount = batch.filter((r) => !r.ok && r.code === 'RATE_LIMITED').length;
-      expect(badKeyCount).toBe(5);
-      expect(rateLimitedCount).toBe(5);
+      expect(badKeyCount).toBe(4);
+      expect(rateLimitedCount).toBe(6);
+
+      const fifthBad = await nodeA.admitMember({
+        candidateNodeId: 'node-brute',
+        candidateLabel: 'Brute',
+        candidateVersion: '4.0.0',
+        candidatePublicKeys,
+        joinKey: 'wrong-join-key-for-rate-limit-test',
+      });
+      expect(fifthBad.ok).toBe(false);
+      if (!fifthBad.ok) {
+        expect(fifthBad.code).toBe('BAD_JOIN_KEY');
+      }
 
       const followUp = await nodeA.admitMember({
         candidateNodeId: 'node-brute',

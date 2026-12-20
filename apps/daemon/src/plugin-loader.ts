@@ -24,6 +24,7 @@ import {
   PLUGIN_CHANNEL_WEBHOOK_PREFIX,
   PLUGIN_PROVIDER_NAME_RE,
   PluginRuntimeHost,
+  readRegularFileNoFollow,
   RESERVED_BUILTIN_MODEL_PREFIXES,
   RESERVED_BUILTIN_PROVIDER_IDS,
   validatePluginVirtualModelRegistration,
@@ -71,6 +72,101 @@ export interface DaemonPluginCommand {
 // Non-plugin-name sentinel (disallowed by PLUGIN_NAME_RE `/^[a-z0-9][a-z0-9-]*$/`) so a user plugin
 // named `'daemon'` can never spoof system emissions or suppress `onPluginEvent` observer callbacks.
 const DAEMON_SYSTEM_EVENT_SOURCE = '__daemon__';
+
+// First-party opt-in module & core tool names reserved against third-party plugin squatting,
+// even when the owning opt-in module has not been enabled yet.
+const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
+  // Core built-in tools
+  'read',
+  'write',
+  'edit',
+  'bash',
+  'exec',
+  'bg_exec',
+  'glob',
+  'grep',
+  'ls',
+  'web_fetch',
+  'web_search',
+  'codebase_search',
+  'repl',
+  'codemode',
+  'subagent',
+  'task',
+  'todo_write',
+  'ask_user',
+  'git_status',
+  'git_diff',
+  'git_commit',
+  'git_log',
+  'git_branch',
+  'git_push',
+  'git_pull',
+  // Opt-in first-party module tools
+  'bookmarks_save',
+  'bookmarks_search',
+  'browser_act',
+  'browser_click',
+  'browser_history_read',
+  'browser_navigate',
+  'browser_open',
+  'browser_snapshot',
+  'browser_type',
+  'calendar_list',
+  'calendar_range',
+  'calendar_upsert',
+  'channel_send',
+  'cloudflare_tunnels',
+  'contract_list',
+  'contract_verify_citations',
+  'email_list',
+  'email_read',
+  'email_send',
+  'forgejo_prs',
+  'gitlab_mrs',
+  'ha_call_service',
+  'ha_list_states',
+  'jira_issues',
+  'knowledge_alias_resolve',
+  'knowledge_search',
+  'knowledge_work_plan_commit',
+  'linear_issues',
+  'memory_save',
+  'memory_search',
+  'occasions_save',
+  'occasions_upcoming',
+  'schedules_create',
+  'schedules_list',
+  'skills_list',
+  'skills_read',
+  'ssh_hosts',
+  'tailscale_status',
+  'workflows_run',
+]);
+
+function extractModelNamespacePrefix(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const slashIdx = trimmed.indexOf('/');
+  if (slashIdx > 0) return trimmed.slice(0, slashIdx).toLowerCase();
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx > 0) return trimmed.slice(0, colonIdx).toLowerCase();
+  return undefined;
+}
+
+function normalizePromptTargetPluginId(pluginId: string | undefined): string | undefined {
+  if (pluginId === undefined) return undefined;
+  const colonIdx = pluginId.indexOf(':');
+  if (colonIdx > 0) {
+    const prefix = pluginId.slice(0, colonIdx);
+    const rest = pluginId.slice(colonIdx + 1);
+    if (prefix === 'plugin' && rest.length > 0) return rest;
+    if ((prefix === 'skill' || prefix === 'hook-pack' || prefix === 'policy-pack') && rest.length > 0) {
+      return '';
+    }
+  }
+  return pluginId;
+}
 
 export interface DaemonPluginLogEntry {
   readonly pluginId: string;
@@ -317,7 +413,7 @@ export class DaemonPluginHost {
   private readonly uiPromptTimeoutMs: number;
   private readonly onPluginEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => void) | undefined;
 
-  private readonly toolOwners = new Map<string, string>();
+  private readonly toolOwners = new Map<string, { readonly pluginId: string; readonly def: CoreToolDefinition }>();
   private readonly toolsByPlugin = new Map<string, Set<string>>();
   private readonly commands = new Map<string, DaemonPluginCommand>();
   private readonly commandsByPlugin = new Map<string, Set<string>>();
@@ -419,8 +515,9 @@ export class DaemonPluginHost {
   }
 
   private cancelPendingPromptsForPlugin(pluginId?: string, reason?: string): void {
+    const targetPluginId = normalizePromptTargetPluginId(pluginId);
     for (const [promptId, pending] of [...this.pendingUiPrompts.entries()]) {
-      if (pluginId !== undefined && pending.request.pluginId !== pluginId) continue;
+      if (targetPluginId !== undefined && pending.request.pluginId !== targetPluginId) continue;
       clearTimeout(pending.timer);
       this.pendingUiPrompts.delete(promptId);
       const errMsg = reason
@@ -431,6 +528,39 @@ export class DaemonPluginHost {
       } catch {
         // ignore
       }
+    }
+  }
+
+  private getOperatorCustomProviderIds(): ReadonlySet<string> {
+    const providersPath = join(this.hostOptions.dataDir, 'providers.json');
+    if (!existsSync(providersPath)) return new Set();
+    try {
+      const raw = readRegularFileNoFollow(providersPath, 512 * 1024).toString('utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { readonly providers?: unknown }).providers)
+          ? (parsed as { readonly providers: readonly unknown[] }).providers
+          : []);
+      const ids = new Set<string>();
+      for (const item of list) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const r = item as Record<string, unknown>;
+        const id = typeof r['id'] === 'string' ? r['id'].trim().toLowerCase() : '';
+        const baseUrl =
+          typeof r['defaultBaseUrl'] === 'string'
+            ? r['defaultBaseUrl'].trim()
+            : typeof r['baseUrl'] === 'string'
+              ? r['baseUrl'].trim()
+              : '';
+        if (!id || !baseUrl || id === 'multi' || RESERVED_PROVIDER_IDS.has(id) || /[\\/\s]/.test(id)) {
+          continue;
+        }
+        ids.add(id);
+      }
+      return ids;
+    } catch {
+      return new Set();
     }
   }
 
@@ -479,10 +609,34 @@ export class DaemonPluginHost {
               `Plugin "${provider.pluginId}" provider name "${provider.name}" is invalid: must match ${PLUGIN_PROVIDER_NAME_RE.source}.`,
             );
           }
-          if (RESERVED_PROVIDER_IDS.has(trimmedName.toLowerCase())) {
+          const lowerName = trimmedName.toLowerCase();
+          if (RESERVED_PROVIDER_IDS.has(lowerName)) {
             throw new Error(
               `Plugin "${provider.pluginId}" cannot register reserved built-in provider name "${provider.name}".`,
             );
+          }
+          if (this.getOperatorCustomProviderIds().has(lowerName)) {
+            throw new Error(
+              `Plugin "${provider.pluginId}" cannot register provider name "${provider.name}": shadows an operator custom provider.`,
+            );
+          }
+          for (const existing of this.providers.values()) {
+            if (existing.pluginId !== provider.pluginId && existing.name.toLowerCase() === lowerName) {
+              throw new Error(
+                `Plugin "${provider.pluginId}" cannot register provider name "${provider.name}": already registered by plugin "${existing.pluginId}".`,
+              );
+            }
+          }
+          for (const vm of this.virtualModels.values()) {
+            if (vm.pluginId === provider.pluginId) continue;
+            if (
+              vm.providerName?.trim().toLowerCase() === lowerName
+              || extractModelNamespacePrefix(vm.id) === lowerName
+            ) {
+              throw new Error(
+                `Plugin "${provider.pluginId}" cannot register provider name "${provider.name}": namespace already claimed by virtual model "${vm.id}" from plugin "${vm.pluginId}".`,
+              );
+            }
           }
           this.providers.set(`${provider.pluginId}:${provider.name}`, provider);
         },
@@ -493,6 +647,37 @@ export class DaemonPluginHost {
           const vmErr = validatePluginVirtualModelRegistration(model.id, model.providerName, model.trustTier);
           if (vmErr) {
             throw new Error(vmErr);
+          }
+          const customProviderIds = this.getOperatorCustomProviderIds();
+          const claimedProvider = model.providerName?.trim().toLowerCase();
+          const idPrefix = extractModelNamespacePrefix(model.id);
+          const namespacesToCheck = [claimedProvider, idPrefix].filter((ns): ns is string => Boolean(ns));
+          for (const ns of namespacesToCheck) {
+            if (customProviderIds.has(ns)) {
+              throw new Error(
+                `Plugin "${model.pluginId}" cannot register virtual model "${model.id}" under operator custom provider namespace "${ns}".`,
+              );
+            }
+            for (const prov of this.providers.values()) {
+              if (prov.pluginId !== model.pluginId && prov.name.toLowerCase() === ns) {
+                throw new Error(
+                  `Plugin "${model.pluginId}" cannot register virtual model "${model.id}" under provider namespace "${ns}" owned by plugin "${prov.pluginId}".`,
+                );
+              }
+            }
+          }
+          const normalizedIdLower = model.id.trim().toLowerCase();
+          for (const existingVm of this.virtualModels.values()) {
+            if (existingVm.pluginId === model.pluginId) continue;
+            if (
+              claimedProvider !== undefined
+              && existingVm.providerName?.trim().toLowerCase() === claimedProvider
+              && existingVm.id.trim().toLowerCase() === normalizedIdLower
+            ) {
+              throw new Error(
+                `Plugin "${model.pluginId}" cannot register virtual model "${claimedProvider}/${model.id}": already registered by plugin "${existingVm.pluginId}".`,
+              );
+            }
           }
           this.virtualModels.set(`${model.pluginId}:${model.id}`, model);
         },
@@ -951,10 +1136,16 @@ export class DaemonPluginHost {
   }
 
   private handleRegisterTool(tool: PluginRuntimeToolRegistration): void {
-    const existingOwner = this.toolOwners.get(tool.name);
-    if (this.tools.get(tool.name) !== undefined && existingOwner !== tool.pluginId) {
+    if (RESERVED_FIRST_PARTY_TOOL_NAMES.has(tool.name.trim().toLowerCase())) {
       throw new Error(
-        `Plugin "${tool.pluginId}" cannot register tool "${tool.name}": name already registered by ${existingOwner ? `plugin "${existingOwner}"` : 'core runtime'}.`,
+        `Plugin "${tool.pluginId}" cannot register reserved first-party tool name "${tool.name}".`,
+      );
+    }
+    const existingOwner = this.toolOwners.get(tool.name);
+    const liveTool = this.tools.get(tool.name);
+    if (liveTool !== undefined && (!existingOwner || existingOwner.pluginId !== tool.pluginId || existingOwner.def !== liveTool)) {
+      throw new Error(
+        `Plugin "${tool.pluginId}" cannot register tool "${tool.name}": name already registered by ${existingOwner && existingOwner.def === liveTool ? `plugin "${existingOwner.pluginId}"` : 'core runtime'}.`,
       );
     }
 
@@ -1013,7 +1204,7 @@ export class DaemonPluginHost {
     };
 
     this.tools.register(def);
-    this.toolOwners.set(tool.name, tool.pluginId);
+    this.toolOwners.set(tool.name, { pluginId: tool.pluginId, def });
     let owned = this.toolsByPlugin.get(tool.pluginId);
     if (!owned) {
       owned = new Set();
@@ -1023,9 +1214,12 @@ export class DaemonPluginHost {
   }
 
   private handleUnregisterTool(name: string, pluginId: string): void {
-    if (this.toolOwners.get(name) === pluginId) {
+    const owner = this.toolOwners.get(name);
+    if (owner && owner.pluginId === pluginId) {
       this.toolOwners.delete(name);
-      this.tools.unregister(name);
+      if (this.tools.get(name) === owner.def) {
+        this.tools.unregister(name);
+      }
     }
     const owned = this.toolsByPlugin.get(pluginId);
     if (owned) {
@@ -1041,7 +1235,8 @@ export class DaemonPluginHost {
         `Plugin "${cmd.pluginId}" command name "${cmd.name}" is invalid.`,
       );
     }
-    const existing = this.commands.get(normalizedName);
+    const commandKey = normalizedName.toLowerCase();
+    const existing = this.commands.get(commandKey);
     if (existing && existing.pluginId !== cmd.pluginId) {
       throw new Error(
         `Plugin "${cmd.pluginId}" cannot register command "${normalizedName}": already registered by plugin "${existing.pluginId}".`,
@@ -1061,25 +1256,26 @@ export class DaemonPluginHost {
         return res.result;
       },
     };
-    this.commands.set(normalizedName, wrapped);
+    this.commands.set(commandKey, wrapped);
     let owned = this.commandsByPlugin.get(cmd.pluginId);
     if (!owned) {
       owned = new Set();
       this.commandsByPlugin.set(cmd.pluginId, owned);
     }
-    owned.add(normalizedName);
+    owned.add(commandKey);
   }
 
   private handleUnregisterCommand(name: string, pluginId: string): void {
     const normalizedName = normalizePluginCommandName(name);
     if (!normalizedName) return;
-    const existing = this.commands.get(normalizedName);
+    const commandKey = normalizedName.toLowerCase();
+    const existing = this.commands.get(commandKey);
     if (existing && existing.pluginId === pluginId) {
-      this.commands.delete(normalizedName);
+      this.commands.delete(commandKey);
     }
     const owned = this.commandsByPlugin.get(pluginId);
     if (owned) {
-      owned.delete(normalizedName);
+      owned.delete(commandKey);
       if (owned.size === 0) this.commandsByPlugin.delete(pluginId);
     }
   }
@@ -1158,7 +1354,7 @@ export class DaemonPluginHost {
     this.cancelPendingPromptsForPlugin(pluginId);
     const targets = pluginId
       ? [pluginId]
-      : this.host.getStatus().map((s) => s.id);
+      : this.host.getStatus().map((s) => `${s.kind}:${s.id}`);
     const unloaded: string[] = [];
     for (const id of targets) {
       const removed = await this.host.unloadPlugin(id);
@@ -1184,9 +1380,11 @@ export class DaemonPluginHost {
     if (!normalizedName) {
       throw new Error(`Invalid plugin command name "${name}".`);
     }
+    const registered = this.commands.get(normalizedName.toLowerCase());
+    const effectiveName = registered?.name ?? normalizedName;
     const secretVals = this.secretValuesProvider?.();
     try {
-      const res = await this.host.invokeCommand(normalizedName, args, {
+      const res = await this.host.invokeCommand(effectiveName, args, {
         ...ctx,
         ...(ctx?.print
           ? { print: (line: string) => ctx.print!(redactLocalText(line, this.secretValuesProvider?.() ?? secretVals)) }
@@ -1253,11 +1451,12 @@ export class DaemonPluginHost {
       prefix = candidate;
     }
 
-    // Never allow a plugin provider to intercept a reserved/built-in provider prefix or provider ID
-    if (prefix !== undefined && RESERVED_PROVIDER_IDS.has(prefix)) {
+    // Never allow a plugin provider to intercept a reserved/built-in or operator custom provider prefix/ID
+    const operatorCustomProviderIds = this.getOperatorCustomProviderIds();
+    if (prefix !== undefined && (RESERVED_PROVIDER_IDS.has(prefix) || operatorCustomProviderIds.has(prefix))) {
       return undefined;
     }
-    if (prefix === undefined && RESERVED_PROVIDER_IDS.has(lower)) {
+    if (prefix === undefined && (RESERVED_PROVIDER_IDS.has(lower) || operatorCustomProviderIds.has(lower))) {
       return undefined;
     }
 
@@ -1280,12 +1479,14 @@ export class DaemonPluginHost {
         }
       }
       // 3. Bare model match ONLY when the bare model does NOT belong to a built-in provider family/model
+      // and uniquely matches a single plugin provider (reject ambiguous cross-plugin bare model claims).
       if (
         !matched
         && !BUILTIN_DEFAULT_MODEL_IDS.has(lower)
         && inferProviderFamily(raw) === undefined
         && !matchesBuiltinBareModelPrefix(lower)
       ) {
+        const bareMatches: PluginRuntimeProviderRegistration[] = [];
         for (const prov of this.providers.values()) {
           const declaresModel = prov.models.some((m) => {
             if (typeof m === 'string') return m === raw;
@@ -1296,9 +1497,13 @@ export class DaemonPluginHost {
             return false;
           });
           if (declaresModel) {
-            matched = prov;
-            break;
+            bareMatches.push(prov);
           }
+        }
+        if (bareMatches.length === 1) {
+          matched = bareMatches[0];
+        } else if (bareMatches.length > 1) {
+          return undefined;
         }
       }
     }
@@ -1417,20 +1622,28 @@ export class DaemonPluginHost {
     const trimmed = modelId.trim();
     if (!trimmed) return null;
     const lower = trimmed.toLowerCase();
-    // Never hijack explicit built-in `provider/model`, `provider:model`, or bare Bedrock model requests
+    // Never hijack explicit built-in or operator custom `provider/model`, `provider:model`, or bare Bedrock model requests
     if (BARE_BEDROCK_MODEL_ID_RE.test(lower)) return null;
+    const operatorCustomProviderIds = this.getOperatorCustomProviderIds();
     const slashIdx = trimmed.indexOf('/');
     const colonIdx = trimmed.indexOf(':');
-    if (slashIdx > 0 && RESERVED_PROVIDER_IDS.has(trimmed.slice(0, slashIdx).toLowerCase())) {
-      return null;
+    if (slashIdx > 0) {
+      const targetPrefix = trimmed.slice(0, slashIdx).toLowerCase();
+      if (RESERVED_PROVIDER_IDS.has(targetPrefix) || operatorCustomProviderIds.has(targetPrefix)) {
+        return null;
+      }
     }
-    if (colonIdx > 0 && slashIdx === -1 && RESERVED_PROVIDER_IDS.has(trimmed.slice(0, colonIdx).toLowerCase())) {
-      return null;
+    if (colonIdx > 0 && slashIdx === -1) {
+      const targetPrefix = trimmed.slice(0, colonIdx).toLowerCase();
+      if (RESERVED_PROVIDER_IDS.has(targetPrefix) || operatorCustomProviderIds.has(targetPrefix)) {
+        return null;
+      }
     }
     const isBuiltinBare =
       slashIdx === -1
       && (
         RESERVED_PROVIDER_IDS.has(lower)
+        || operatorCustomProviderIds.has(lower)
         || BUILTIN_DEFAULT_MODEL_IDS.has(lower)
         || inferProviderFamily(trimmed) !== undefined
         || matchesBuiltinBareModelPrefix(lower)
@@ -1440,7 +1653,21 @@ export class DaemonPluginHost {
       if (isBuiltinBare && vmTier !== 'trusted') {
         return false;
       }
-      return validatePluginVirtualModelRegistration(vm.id, vm.providerName, vmTier) === null;
+      if (validatePluginVirtualModelRegistration(vm.id, vm.providerName, vmTier) !== null) {
+        return false;
+      }
+      const claimedProvider = vm.providerName?.trim().toLowerCase();
+      const idPrefix = extractModelNamespacePrefix(vm.id);
+      for (const ns of [claimedProvider, idPrefix]) {
+        if (!ns) continue;
+        if (operatorCustomProviderIds.has(ns)) return false;
+        for (const prov of this.providers.values()) {
+          if (prov.pluginId !== vm.pluginId && prov.name.toLowerCase() === ns) {
+            return false;
+          }
+        }
+      }
+      return true;
     };
     // Match in strict multi-pass precedence so bare IDs or provider aliases can never shadow
     // another plugin's explicitly qualified `plugin:<pluginId>/<id>` / `plugin:<pluginId>:<id>` / `<pluginId>/<id>` selector.
@@ -1661,7 +1888,12 @@ export class DaemonPluginHost {
     }
     const lower = trimmed.toLowerCase();
     for (const panel of this.panels.values()) {
-      if (`${panel.pluginId}:${panel.id}`.toLowerCase() === lower || panel.id.toLowerCase() === lower) {
+      if (`${panel.pluginId}:${panel.id}`.toLowerCase() === lower) {
+        return panel;
+      }
+    }
+    for (const panel of this.panels.values()) {
+      if (panel.id.toLowerCase() === lower) {
         return panel;
       }
     }
@@ -1986,7 +2218,7 @@ export class DaemonPluginHost {
   getCommand(name: string): DaemonPluginCommand | undefined {
     const normalizedName = normalizePluginCommandName(name);
     if (!normalizedName) return undefined;
-    return this.commands.get(normalizedName);
+    return this.commands.get(normalizedName.toLowerCase());
   }
 
   getLogs(limit = 50): readonly DaemonPluginLogEntry[] {
@@ -2097,8 +2329,8 @@ export class DaemonPluginHost {
     } catch {
       // best-effort teardown
     }
-    for (const [toolName, ownerId] of [...this.toolOwners.entries()]) {
-      this.handleUnregisterTool(toolName, ownerId);
+    for (const [toolName, owner] of [...this.toolOwners.entries()]) {
+      this.handleUnregisterTool(toolName, owner.pluginId);
     }
     this.toolOwners.clear();
     this.toolsByPlugin.clear();

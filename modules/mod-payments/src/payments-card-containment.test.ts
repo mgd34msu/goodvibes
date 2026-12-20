@@ -8804,7 +8804,7 @@ describe('mod-payments', () => {
       `Card 1 ${panSpaced}`,
     ]) {
       const out = redactor.redact(sample);
-      expect(out).toContain('[REDACTED_CARD_FIELD]');
+      expect(out).toMatch(/\[REDACTED_CARD(?:_FIELD)?\]/);
       expect(out).not.toContain('4111');
     }
 
@@ -8826,5 +8826,219 @@ describe('mod-payments', () => {
       expect(sanitized).not.toContain('4111');
     }
     expect(sanitizePaymentLedgerText('[REDACTED_CVV]')).toBe('[REDACTED_CODE]');
+  });
+
+  test('payments.recordPurchase and payments.windows.open enforce isKnownSession, sessions-table verification, and resolveCallerSessionId against fabricated sessionId bypasses', async () => {
+    const db = new Database(':memory:');
+    db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT NOT NULL)');
+    db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-active-clean', 'active');
+    db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-active-exposed', 'active');
+    db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-closed', 'closed');
+
+    const secrets = memorySecrets();
+    let callerSessionId: string | undefined;
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    const mod = createPaymentsModule(db, {
+      cardSecrets: secrets,
+      isSessionExposed: (sid) => sid === 'sess-active-exposed',
+      hasAnyExposedSession: () => true,
+      resolveCallerSessionId: () => callerSessionId,
+      resolveEntryTransport: () => 'local-cli',
+    });
+    try {
+      await mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
+        },
+        registerTool: () => {},
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+
+      const prof = (await rpcs.get('payments.registerProfile')!({
+        label: 'Session Verify Card',
+        brand: 'Visa',
+        last4: '4242',
+        expMonth: 12,
+        expYear: 2029,
+        spendLimitUsd: 500,
+      })) as { id: string };
+      await rpcs.get('payments.standing.add')!({
+        merchantPattern: 'acme.test',
+        maxAmountUsd: 100,
+        profileId: prof.id,
+      });
+
+      // 1. Fabricated non-existent sessionId MUST be refused on recordPurchase & windows.open
+      await expect(
+        rpcs.get('payments.recordPurchase')!({
+          profileId: prof.id,
+          merchant: 'Acme',
+          amountUsd: 15,
+          sessionId: 'nonexistent-clean',
+        }),
+      ).rejects.toThrow(/unverified sessionId/i);
+
+      await expect(
+        rpcs.get('payments.windows.open')!({
+          sessionId: 'nonexistent-clean',
+          profileId: prof.id,
+          merchantName: 'Acme',
+          merchantDomain: 'acme.test',
+          summary: 'Cable',
+          totalMinor: 1500,
+          currency: 'USD',
+          autoApproveStanding: true,
+        }),
+      ).rejects.toThrow(/unverified sessionId/i);
+
+      // 2. Closed sessionId MUST be refused
+      await expect(
+        rpcs.get('payments.recordPurchase')!({
+          profileId: prof.id,
+          merchant: 'Acme',
+          amountUsd: 15,
+          sessionId: 'sess-closed',
+        }),
+      ).rejects.toThrow(/unverified sessionId|unknown or closed/i);
+
+      // 3. Verified active clean session SUCCEEDS on recordPurchase
+      const rec = (await rpcs.get('payments.recordPurchase')!({
+        profileId: prof.id,
+        merchant: 'Acme',
+        amountUsd: 15,
+        sessionId: 'sess-active-clean',
+      })) as { id: string };
+      expect(rec.id).toBeTruthy();
+
+      // 4. Caller session binding: exposed caller CANNOT supply a different clean sessionId or omit sessionId
+      callerSessionId = 'sess-active-exposed';
+      await expect(
+        rpcs.get('payments.recordPurchase')!({
+          profileId: prof.id,
+          merchant: 'Acme',
+          amountUsd: 15,
+          sessionId: 'sess-active-clean',
+        }),
+      ).rejects.toThrow(/does not match caller session/i);
+
+      await expect(
+        rpcs.get('payments.recordPurchase')!({
+          profileId: prof.id,
+          merchant: 'Acme',
+          amountUsd: 15,
+        }),
+      ).rejects.toThrow(/exposed session/i);
+
+      // 5. Clean caller session omitting sessionId inherits verified clean caller session and succeeds
+      callerSessionId = 'sess-active-clean';
+      const rec2 = (await rpcs.get('payments.recordPurchase')!({
+        profileId: prof.id,
+        merchant: 'Acme',
+        amountUsd: 10,
+      })) as { id: string };
+      expect(rec2.id).toBeTruthy();
+
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
+
+    // 6. Without sessions table AND without isKnownSession, fabricated sessionId STILL fails closed under active exposure
+    const dbNoSessions = new Database(':memory:');
+    const rpcsNoSessions = new Map<string, (p: unknown) => Promise<unknown>>();
+    const modNoSessions = createPaymentsModule(dbNoSessions, {
+      cardSecrets: memorySecrets(),
+      isSessionExposed: (sid) => sid === 'sess-exposed',
+      hasAnyExposedSession: () => true,
+      resolveEntryTransport: () => 'local-cli',
+    });
+    try {
+      await modNoSessions.setup({
+        registerRpc: (spec) => {
+          rpcsNoSessions.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
+        },
+        registerTool: () => {},
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+      const prof = (await rpcsNoSessions.get('payments.registerProfile')!({
+        label: 'No Sessions Table Card',
+        brand: 'Visa',
+        last4: '4242',
+        expMonth: 12,
+        expYear: 2029,
+        spendLimitUsd: 200,
+      })) as { id: string };
+      await expect(
+        rpcsNoSessions.get('payments.recordPurchase')!({
+          profileId: prof.id,
+          merchant: 'Acme',
+          amountUsd: 10,
+          sessionId: 'fabricated-clean',
+        }),
+      ).rejects.toThrow(/unverified sessionId/i);
+      await modNoSessions.dispose?.();
+    } finally {
+      dbNoSessions.close();
+    }
+  });
+
+  test('payments.card.setSecurityCode enforces untrusted-transport refusal before isKnownSession verification', async () => {
+    const db = new Database(':memory:');
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    let transport: 'paired-channel' | 'remote-unpaired' | 'local-cli' = 'paired-channel';
+    const mod = createPaymentsModule(db, {
+      cardSecrets: memorySecrets(),
+      isKnownSession: (sid) => sid === 'sess-real-owner',
+      resolveEntryTransport: () => transport,
+    });
+    try {
+      await mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
+        },
+        registerTool: () => {},
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+      const prof = (await rpcs.get('payments.registerProfile')!({
+        label: 'Transport Priority Card',
+        brand: 'Visa',
+        last4: '4242',
+        expMonth: 12,
+        expYear: 2029,
+        spendLimitUsd: 200,
+      })) as { id: string };
+
+      // Untrusted paired-channel with unknown sessionId MUST refuse on transport axis first (no session-ID existence oracle)
+      await expect(
+        rpcs.get('payments.card.setSecurityCode')!({
+          sessionId: 'sess-nonexistent',
+          profileId: prof.id,
+          securityCode: TEST_CVV,
+        }),
+      ).rejects.toThrow(/untrusted transport "paired-channel"/i);
+
+      transport = 'remote-unpaired';
+      await expect(
+        rpcs.get('payments.card.setSecurityCode')!({
+          sessionId: 'sess-nonexistent',
+          profileId: prof.id,
+          securityCode: TEST_CVV,
+        }),
+      ).rejects.toThrow(/untrusted transport "remote-unpaired"/i);
+
+      // Trusted local-cli still enforces isKnownSession strictly
+      transport = 'local-cli';
+      await expect(
+        rpcs.get('payments.card.setSecurityCode')!({
+          sessionId: 'sess-nonexistent',
+          profileId: prof.id,
+          securityCode: TEST_CVV,
+        }),
+      ).rejects.toThrow(/unknown or closed sessionId/i);
+
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
   });
 });

@@ -65,6 +65,7 @@ function validateLinearUrl(raw: string): string {
 
 export interface LinearTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
 }
 
 export class LinearTrackerService {
@@ -86,8 +87,31 @@ export class LinearTrackerService {
   }
 
   private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
-    const apiKey = assertResolvedToken(this.env['LINEAR_API_KEY'], 'LINEAR_API_KEY');
-    const rawUrl = this.env['LINEAR_API_URL']?.trim() || 'https://api.linear.app/graphql';
+    const rawVaultKey = this.options?.vaultSecretResolver?.('LINEAR_API_KEY');
+    const rawEnvKey = this.env['LINEAR_API_KEY'];
+    if (rawVaultKey !== undefined && /[\r\n\0]/.test(rawVaultKey)) {
+      throw new Error('LINEAR_API_KEY contains invalid control characters');
+    }
+    const vaultKey = rawVaultKey?.trim();
+    const keyFromVault = Boolean(vaultKey);
+    const apiKey = assertResolvedToken(keyFromVault ? rawVaultKey : rawEnvKey, 'LINEAR_API_KEY');
+    const rawVaultUrl = this.options?.vaultSecretResolver?.('LINEAR_API_URL');
+    const rawEnvUrl = this.env['LINEAR_API_URL'];
+    if (rawVaultUrl !== undefined && /[\r\n\0]/.test(rawVaultUrl)) {
+      throw new Error('LINEAR_API_URL contains invalid control characters');
+    }
+    const vaultUrl = rawVaultUrl?.trim();
+    const envUrl = rawEnvUrl?.trim();
+    if (keyFromVault && !vaultUrl && envUrl) {
+      throw new Error(
+        'Refusing to send vault-stored LINEAR_API_KEY to ambient process.env LINEAR_API_URL; store LINEAR_API_URL in the encrypted vault or unset ambient LINEAR_API_URL.',
+      );
+    }
+    if (!keyFromVault && !vaultUrl && rawEnvUrl !== undefined && /[\r\n\0]/.test(rawEnvUrl)) {
+      throw new Error('LINEAR_API_URL contains invalid control characters');
+    }
+    const selectedRawUrl = keyFromVault ? rawVaultUrl : (vaultUrl ? rawVaultUrl : rawEnvUrl);
+    const rawUrl = selectedRawUrl?.trim() ? selectedRawUrl : 'https://api.linear.app/graphql';
     try {
       const dest = await this.resolveDestination(rawUrl);
       if (dest.url.protocol === 'http:') {
@@ -145,9 +169,10 @@ export class LinearTrackerService {
               .filter(Boolean)
               .join('; ') || `HTTP ${resp.status}`
           : `HTTP ${resp.status}`;
-        const msg = rawMsg.length > MAX_LINEAR_ERROR_CHARS
-          ? `${rawMsg.slice(0, MAX_LINEAR_ERROR_CHARS)}…`
-          : rawMsg;
+        const safeRawMsg = redactLocalText(rawMsg, [apiKey]);
+        const msg = safeRawMsg.length > MAX_LINEAR_ERROR_CHARS
+          ? `${safeRawMsg.slice(0, MAX_LINEAR_ERROR_CHARS)}…`
+          : safeRawMsg;
         throw new Error(`Linear API error: ${msg}`);
       }
       return redactValue(parsed.data ?? {}, 'local', { secretValues: [apiKey] }) as T;
@@ -265,6 +290,8 @@ export interface LinearTrackerModuleOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly hasAnyExposedSession?: (() => boolean) | undefined;
+  readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
+  readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
 }
 
 export function createLinearTrackerModule(
@@ -281,16 +308,32 @@ export function createLinearTrackerModule(
       capabilities: ['linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
     },
     setup(ctx) {
-      const assertOwnerSession = (method: string, sessionId?: string): void => {
-        const normalized = sessionId?.trim() ?? '';
-        if (options?.isNonOwnerSession?.(normalized)) {
+      const isVerifiedSession = (sid: string): boolean =>
+        Boolean(options?.isKnownSession?.(sid));
+      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
+        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
+        if (sessionId !== undefined && !normalized) {
+          throw new Error('sessionId cannot be empty or whitespace-only.');
+        }
+        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
+        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
           throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${normalized || '(unattributed)'}" cannot access owner Linear credentials.`,
+            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
           );
         }
+        const effectiveSessionId = normalized ?? callerSessionId;
+        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
+          throw new Error(
+            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner Linear credentials.`,
+          );
+        }
+        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
+          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
+        }
+        return effectiveSessionId;
       };
-      const assertNotExposed = (method: string, sessionId?: string): void => {
-        const normalized = sessionId?.trim() ?? '';
+      const assertNotExposed = (method: string, effectiveSessionId?: string): void => {
+        const normalized = effectiveSessionId?.trim() ?? '';
         const checkSessionExposed =
           options?.isSessionExposed
           ?? (options?.exposure?.isExposed ? (sid: string) => options.exposure!.isExposed!(sid) : undefined);
@@ -303,7 +346,15 @@ export function createLinearTrackerModule(
               `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing external Linear mutation.`,
             );
           }
-        } else if (checkAnyExposed?.()) {
+          if (checkAnyExposed?.() && !isVerifiedSession(normalized)) {
+            throw new Error(
+              `Refused ${method}: unverified sessionId "${normalized}" cannot bypass active untrusted exposure.`,
+            );
+          }
+          if (options?.isKnownSession && !isVerifiedSession(normalized)) {
+            throw new Error(`Refused ${method}: unknown or closed sessionId "${normalized}".`);
+          }
+        } else if (checkSessionExposed?.('') || checkAnyExposed?.()) {
           throw new Error(
             `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
           );
@@ -312,6 +363,7 @@ export function createLinearTrackerModule(
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
+        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
         options?.exposure?.record(sid, 'linear', origin);
         options?.taintLedger?.recordRead(sid, 'linear', origin, text);
       };
@@ -325,13 +377,13 @@ export function createLinearTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
-          assertOwnerSession('linear.issues.list', p?.sessionId);
+          const sid = assertOwnerSession('linear.issues.list', p?.sessionId);
           const issues = await service.listIssues(p ?? {});
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `${iss.identifier} [${iss.state}] ${iss.title} ${iss.url}`)
               .join('\n');
-            recordRead(p?.sessionId, `linear:${p?.teamKey?.trim() || 'all'}`, summary);
+            recordRead(sid, `linear:${p?.teamKey?.trim() || 'all'}`, summary);
           }
           return { issues };
         },
@@ -348,8 +400,8 @@ export function createLinearTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('linear.issues.create', p.sessionId);
-          assertNotExposed('linear.issues.create', p.sessionId);
+          const sid = assertOwnerSession('linear.issues.create', p.sessionId);
+          assertNotExposed('linear.issues.create', sid);
           return service.createIssue(p);
         },
       });
@@ -365,11 +417,11 @@ export function createLinearTrackerModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('linear.issues.update', p.sessionId);
-          assertNotExposed('linear.issues.update', p.sessionId);
+          const sid = assertOwnerSession('linear.issues.update', p.sessionId);
+          assertNotExposed('linear.issues.update', sid);
           const updated = await service.updateIssue(p);
           const summary = `${updated.identifier} [${updated.state}] ${updated.title} ${updated.url}`.trim();
-          recordRead(p.sessionId, `linear:issue:${updated.id || p.id}`, summary);
+          recordRead(sid, `linear:issue:${updated.id || p.id}`, summary);
           return updated;
         },
       });

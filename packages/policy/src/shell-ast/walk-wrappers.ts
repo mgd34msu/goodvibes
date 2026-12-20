@@ -387,7 +387,7 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
     chdirFlags: flags('-w', '--pwd', '--cwd'),
   },
   gdb: {
-    commandFlags: flags('-ex', '-eval-command', '--eval-command', '-iex', '-init-eval-command', '--init-eval-command'),
+    commandFlags: flags('-ex', '--ex', '-eval-command', '--eval-command', '-iex', '--iex', '-init-eval-command', '--init-eval-command'),
     valueFlags: flags(
       '-x', '-command', '--command', '-ix', '-init-command', '--init-command',
       '-d', '--directory', '-e', '--exec', '-s', '--symbols', '-se', '-c', '--core',
@@ -406,7 +406,7 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
     runsRest: false,
   },
   'gdb-multiarch': {
-    commandFlags: flags('-ex', '-eval-command', '--eval-command', '-iex', '-init-eval-command', '--init-eval-command'),
+    commandFlags: flags('-ex', '--ex', '-eval-command', '--eval-command', '-iex', '--iex', '-init-eval-command', '--init-eval-command'),
     valueFlags: flags(
       '-x', '-command', '--command', '-ix', '-init-command', '--init-command',
       '-d', '--directory', '-e', '--exec', '-s', '--symbols', '-se', '-c', '--core',
@@ -425,7 +425,7 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
     runsRest: false,
   },
   'rust-gdb': {
-    commandFlags: flags('-ex', '-eval-command', '--eval-command', '-iex', '-init-eval-command', '--init-eval-command'),
+    commandFlags: flags('-ex', '--ex', '-eval-command', '--eval-command', '-iex', '--iex', '-init-eval-command', '--init-eval-command'),
     valueFlags: flags(
       '-x', '-command', '--command', '-ix', '-init-command', '--init-command',
       '-d', '--directory', '-e', '--exec', '-s', '--symbols', '-se', '-c', '--core',
@@ -444,7 +444,7 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
     runsRest: false,
   },
   cgdb: {
-    commandFlags: flags('-ex', '-eval-command', '--eval-command', '-iex', '-init-eval-command', '--init-eval-command'),
+    commandFlags: flags('-ex', '--ex', '-eval-command', '--eval-command', '-iex', '--iex', '-init-eval-command', '--init-eval-command'),
     valueFlags: flags(
       '-x', '-command', '--command', '-ix', '-init-command', '--init-command',
       '-d', '--directory', '-e', '--exec', '-s', '--symbols', '-se', '-c', '--core',
@@ -542,7 +542,8 @@ export const BUN_VALUE_FLAGS = flags(
   '--dns-result-order', '--max-http-header-size', '--cpu-prof-interval',
   '--cpu-prof-name', '--cpu-prof-dir', '--heap-prof-name', '--heap-prof-dir',
   '--cron-title', '--cron-period', '--v8-flags', '--node-modules-dir',
-  '--ca-file', '--tls-cipher-list',
+  '--ca-file', '--tls-cipher-list', '--user-agent', '--registry', '--backend',
+  '--network-concurrency', '--ca', '--cafile',
 );
 export const BUNX_BOOL_FLAGS = flags(
   '--bun', '-b', '--yes', '-y', '--no-install', '--silent',
@@ -555,7 +556,11 @@ export const NPX_BOOL_FLAGS = flags(
   '-h', '--help', '-v', '-V', '--version',
 );
 export const NPX_SHORT_BOOL_CHARS = new Set(['y', 'q', 'h', 'v', 'V']);
-export const NPX_VALUE_FLAGS = flags('--cache', '--userconfig', '--prefix', '--workspace', '-w', '--shell', '--node-arg', '-n');
+export const NPX_VALUE_FLAGS = flags(
+  '--cache', '--userconfig', '--prefix', '--workspace', '-w', '--shell', '--node-arg', '-n',
+  '--color', '--scope', '--tag', '--registry', '--proxy', '--https-proxy', '--fetch-retries',
+  '--store-dir', '--loglevel',
+);
 export const BUSYBOX_QUERY_FLAGS = flags('--help', '-h', '--version', '-v', '-V', '--list', '--list-full', '--list-modules');
 
 const PARALLEL_SHORT_VALUE_FLAGS = ['-a', '-C', '-d', '-E', '-I', '-j', '-J', '-P', '-s', '-S'] as const;
@@ -993,10 +998,21 @@ export function createWrapperHelpers(ctx: WalkContext) {
         let restCmd = rawCmd.trim();
         while (restCmd.startsWith('-')) {
           if (restCmd === '--') return '';
-          if (restCmd.startsWith('-- ')) return restCmd.slice(3).trim();
-          const optMatch = /^(-[A-Za-z]|--[A-Za-z-]+)(?:=\S+|\s+\S+)?\s+([\s\S]*)$/.exec(restCmd);
+          const ddMatch = /^--(?:\s+([\s\S]*))$/.exec(restCmd);
+          if (ddMatch) return ddMatch[1]!.trim();
+          const timeoutMatch = /^(?:--timeout(?:=\S+|\s+\S+)|-t\S+|-t\s+\S+)\s+([\s\S]*)$/.exec(restCmd);
+          if (timeoutMatch) {
+            restCmd = timeoutMatch[1]!.trim();
+            continue;
+          }
+          const hostMatch = /^(?:-h|--host)\s+([\s\S]*)$/.exec(restCmd);
+          if (hostMatch) {
+            restCmd = hostMatch[1]!.trim();
+            continue;
+          }
+          const optMatch = /^(?:-[A-Za-z]\S*|--[A-Za-z-]+(?:=\S+)?)\s+([\s\S]*)$/.exec(restCmd);
           if (!optMatch) break;
-          restCmd = optMatch[2]!.trim();
+          restCmd = optMatch[1]!.trim();
         }
         return restCmd;
       };
@@ -1287,9 +1303,12 @@ export function handleWrapperSpec(
   let systemdPreservesOrSetsCwd = false;
   let wrapperQueryOnly = false;
   let runuserDirectUser = false;
+  let suShellWord: ShellWord | undefined;
+  const suCommandWords: Array<{ readonly flag: string; readonly word: ShellWord }> = [];
   let ranCommandFlag = false;
   let sawDoubleDash = false;
   let sawPositionalBeforeDash = false;
+  let sawUnrecognizedBareLongOpt = false;
   let debuggerBatchMode = false;
   let debuggerQueryOnly = false;
   let gdbArgsMode = false;
@@ -1390,6 +1409,10 @@ export function handleWrapperSpec(
         }
       }
       break;
+    }
+    if (prog === 'nice' && !w.built && /^-[+-]?\d+$/.test(w.value)) {
+      i += 1;
+      continue;
     }
     if (prog === 'firejail' && !w.built && w.value === '-c') {
       sawDoubleDash = true;
@@ -1599,6 +1622,8 @@ export function handleWrapperSpec(
         }
         if (prog === 'env' && (w.value === '-S' || w.value === '--split-string')) {
           spliceEnvSplit(w.value, cmdWord, i);
+        } else if (prog === 'su' || prog === 'runuser') {
+          suCommandWords.push({ flag: w.value, word: cmdWord });
         } else {
           runWrapperCommandFlag(prog, w.value, cmdWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
         }
@@ -1707,6 +1732,13 @@ export function handleWrapperSpec(
       }
       if (prog === 'runuser' && (w.value === '-u' || w.value === '--user')) {
         runuserDirectUser = true;
+      }
+      if ((prog === 'su' || prog === 'runuser') && (w.value === '-s' || w.value === '--shell')) {
+        if (valWord) {
+          suShellWord = valWord;
+        } else {
+          noteUnread(`${prog} ${w.value} missing shell argument`);
+        }
       }
       if (isChrootOrRootFlag(w.value)) {
         childState.cwdOpaque = true;
@@ -1850,6 +1882,8 @@ export function handleWrapperSpec(
               }
               if (prog === 'env' && shortFlag === '-S') {
                 pendingEnvSplit = { flag: shortFlag, word: cmdWord };
+              } else if (prog === 'su' || prog === 'runuser') {
+                suCommandWords.push({ flag: shortFlag, word: cmdWord });
               } else {
                 runWrapperCommandFlag(prog, shortFlag, cmdWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
               }
@@ -1865,6 +1899,25 @@ export function handleWrapperSpec(
             }
             if (prog === 'runuser' && shortFlag === '-u') {
               runuserDirectUser = true;
+            }
+            if ((prog === 'su' || prog === 'runuser') && shortFlag === '-s') {
+              if (remVal.length > 0) {
+                suShellWord = {
+                  raw: w.raw.slice(cIdx + 1),
+                  value: remVal,
+                  built: w.built,
+                  substitutions: w.substitutions,
+                };
+              } else {
+                const shellVal = workRest[i + 1];
+                if (shellVal) {
+                  suShellWord = shellVal;
+                  consumedNext = true;
+                } else {
+                  noteUnread(`${prog} -s missing shell argument`);
+                }
+              }
+              break;
             }
             if ((isGdbProg && shortFlag === '-e') || (prog === 'lldb' && shortFlag === '-f')) {
               const targetWord: ShellWord | undefined = remVal.length > 0
@@ -1995,6 +2048,11 @@ export function handleWrapperSpec(
             i += 1;
             continue;
           }
+          if ((prog === 'su' || prog === 'runuser') && flagName === '--shell') {
+            suShellWord = valWord;
+            i += 1;
+            continue;
+          }
           if (spec.chdirFlags?.has(flagName)) {
             if (prog === 'systemd-run') {
               systemdPreservesOrSetsCwd = true;
@@ -2037,6 +2095,8 @@ export function handleWrapperSpec(
             }
             if (prog === 'env' && flagName === '--split-string') {
               spliceEnvSplit(flagName, valWord, i);
+            } else if (prog === 'su' || prog === 'runuser') {
+              suCommandWords.push({ flag: flagName, word: valWord });
             } else {
               runWrapperCommandFlag(prog, flagName, valWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
             }
@@ -2135,7 +2195,10 @@ export function handleWrapperSpec(
             continue;
           }
           noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
-          return;
+          childState.cwdOpaque = true;
+          childState.mutations += 1;
+          i += 1;
+          continue;
         }
         if (spec.boolLongFlags?.has(w.value) || spec.optionalLongFlags?.has(w.value)) {
           if (prog === 'pkexec' && w.value === '--keep-cwd') {
@@ -2173,7 +2236,11 @@ export function handleWrapperSpec(
           continue;
         }
         noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
-        return;
+        childState.cwdOpaque = true;
+        childState.mutations += 1;
+        sawUnrecognizedBareLongOpt = true;
+        i += 1;
+        continue;
       }
       // Single-char short option (`-x`): enforce `boolShortFlags` / `attachedOptionalFlags` allowlist (fail closed on unknown short flags).
       if (
@@ -2302,29 +2369,94 @@ export function handleWrapperSpec(
     }
     return;
   }
-  // `su root -- -c '...'` / `su -- root -c '...'` passes post-`--` arguments to the user's shell
-  if ((prog === 'su' || (prog === 'runuser' && !runuserDirectUser)) && sawDoubleDash && i < workRest.length) {
-    let shellArgs = workRest.slice(i);
-    if (!sawPositionalBeforeDash && shellArgs.length > 0 && shellArgs[0]!.value === '-') {
-      shellArgs = shellArgs.slice(1);
+  if (prog === 'su' || prog === 'runuser') {
+    const suPiped = optionsWalk?.pipedStdin === true || hasInputRedirect(redirects);
+    if (suCommandWords.length > 0) {
+      for (const entry of suCommandWords) {
+        if (suShellWord) {
+          const suExecState = cloneWalkState(childState);
+          walkProgramWords(
+            [suShellWord, { raw: '-c', value: '-c', built: false, substitutions: [] }, entry.word],
+            redirects,
+            suExecState,
+            depth + 1,
+            { externalExec: true, ...(suPiped ? { pipedStdin: true } : {}) },
+          );
+          mergeFilesystemWrites(childState, suExecState);
+        } else {
+          runWrapperCommandFlag(prog, entry.flag, entry.word, childState, depth, suPiped);
+        }
+      }
+      // If `runuser -u <user>` also carries trailing command words (e.g. `runuser -u bob -c '...' -- rm -rf /`),
+      // conservatively fall through so `effectiveRunsRest` inspects the trailing command as well.
+      if (!(prog === 'runuser' && runuserDirectUser && i < workRest.length)) {
+        return;
+      }
     }
-    if (!sawPositionalBeforeDash && shellArgs.length > 0 && !shellArgs[0]!.value.startsWith('-')) {
-      shellArgs = shellArgs.slice(1);
-    }
-    if (shellArgs.length > 0) {
-      walkProgramWords(
-        [{ raw: 'sh', value: 'sh', built: false, substitutions: [] }, ...shellArgs],
-        redirects,
-        childState,
-        depth + 1,
-        { externalExec: true, ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}) },
-      );
+    if (prog === 'su' || !runuserDirectUser) {
+      // `su root -- -c '...'` / `su -- root -c '...'` passes post-`--` arguments to the user's shell (or `-s <shell>`).
+      if (sawDoubleDash && i < workRest.length) {
+        let shellArgs = workRest.slice(i);
+        if (!sawPositionalBeforeDash && shellArgs.length > 0 && shellArgs[0]!.value === '-') {
+          shellArgs = shellArgs.slice(1);
+        }
+        if (!sawPositionalBeforeDash && shellArgs.length > 0 && !shellArgs[0]!.value.startsWith('-')) {
+          shellArgs = shellArgs.slice(1);
+        }
+        if (shellArgs.length > 0) {
+          const effectiveShell = suShellWord ?? { raw: 'sh', value: 'sh', built: false, substitutions: [] };
+          walkProgramWords(
+            [effectiveShell, ...shellArgs],
+            redirects,
+            childState,
+            depth + 1,
+            { externalExec: true, ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}) },
+          );
+          return;
+        }
+      }
+      if (suShellWord) {
+        const suExecState = cloneWalkState(childState);
+        walkProgramWords(
+          [suShellWord],
+          redirects,
+          suExecState,
+          depth + 1,
+          { externalExec: true, ...(suPiped ? { pipedStdin: true } : {}) },
+        );
+        mergeFilesystemWrites(childState, suExecState);
+      }
+      inspectWrapperStdinShell(prog);
       return;
     }
-  }
-  if ((prog === 'su' || (prog === 'runuser' && !runuserDirectUser)) && !ranCommandFlag) {
-    inspectWrapperStdinShell(prog);
-    return;
+    // `runuser -u <user>` with no `-c` and no trailing command words: inspect `-s <shell>` (if any) and stdin.
+    if (i >= workRest.length && suCommandWords.length === 0) {
+      if (suShellWord) {
+        const suExecState = cloneWalkState(childState);
+        walkProgramWords(
+          [suShellWord],
+          redirects,
+          suExecState,
+          depth + 1,
+          { externalExec: true, ...(suPiped ? { pipedStdin: true } : {}) },
+        );
+        mergeFilesystemWrites(childState, suExecState);
+      }
+      inspectWrapperStdinShell(prog);
+      return;
+    }
+    // `runuser -u <user> -s <shell> [--] <args...>`: conservatively walk `[suShellWord, ...tail]` too before falling through.
+    if (suShellWord && i < workRest.length) {
+      const suExecState = cloneWalkState(childState);
+      walkProgramWords(
+        [suShellWord, ...workRest.slice(i)],
+        redirects,
+        suExecState,
+        depth + 1,
+        { externalExec: true, ...(suPiped ? { pipedStdin: true } : {}) },
+      );
+      mergeFilesystemWrites(childState, suExecState);
+    }
   }
   if (prog === 'script' && !ranCommandFlag && sawDoubleDash && i < workRest.length) {
     walkProgramWords(
@@ -2440,14 +2572,14 @@ export function handleWrapperSpec(
             for (let ci = 1; ci < xw.value.length; ci += 1) {
               const sf = `-${xw.value[ci]!}`;
               const rem = xw.value.slice(ci + 1);
-              if (sf === '-I') {
+              if (sf === '-I' || sf === '-J') {
                 if (rem.length > 0) {
                   replaceToken = rem;
                 } else if (xi + 1 < i) {
                   const tokWord = workRest[xi + 1]!;
                   if (tokWord.built) {
                     dynamicReplace = true;
-                    noteUnread('xargs -I uses dynamic replace token');
+                    noteUnread(`xargs ${sf} uses dynamic replace token`);
                   }
                   replaceToken = tokWord.value;
                   xi += 1;
@@ -2523,6 +2655,27 @@ export function handleWrapperSpec(
         depth + 1,
         Object.keys(nextOpts).length > 0 ? nextOpts : undefined,
       );
+      // If an unrecognized bare `--long` option preceded the command, it may have taken a separate value
+      // argument (`nice --adj 5 sh -c ...`, `env --un HOME sh -c ...`): also walk the next candidate
+      // command tail on an opaque clone so the real trailing command is still inspected for hard-deny rails.
+      if (sawUnrecognizedBareLongOpt && forwardedWords.length >= 2) {
+        let altStart = 1;
+        while (altStart < forwardedWords.length && forwardedWords[altStart]!.value.startsWith('-')) {
+          altStart += 1;
+        }
+        if (altStart < forwardedWords.length) {
+          const altState = cloneWalkState(childState);
+          altState.cwdOpaque = true;
+          walkProgramWords(
+            forwardedWords.slice(altStart),
+            redirects,
+            altState,
+            depth + 1,
+            Object.keys(nextOpts).length > 0 ? nextOpts : undefined,
+          );
+          mergeFilesystemWrites(childState, altState);
+        }
+      }
     }
   } else if (effectiveRunsRest && i >= workRest.length && DEFAULT_SHELL_STDIN_WRAPPERS.has(prog) && !wrapperQueryOnly) {
     inspectWrapperStdinShell(prog);

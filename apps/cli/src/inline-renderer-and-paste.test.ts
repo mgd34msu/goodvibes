@@ -481,7 +481,7 @@ describe('inline renderer and paste', () => {
     expect(btLines.findIndex((l) => l.includes('   ▲'))).toBeLessThan(btLines.findIndex((l) => l.includes('   ┆ dash')));
   });
 
-  test('Onboarding Wizard resets model to auto (null) and coerces numeric context.autoCompactThreshold to string', async () => {
+  test('Onboarding Wizard resets model to auto (null), edits numeric context.autoCompactThreshold, and persists it as a number', async () => {
     const dataDir = makeTmp('gv-r4-8-');
     const sess = makeFakeSession('s-r4-8', 'gpt-5.4');
     const { client, calls } = createFakeClient(sess, async (method, params) => {
@@ -544,7 +544,7 @@ describe('inline renderer and paste', () => {
     const modelUpdate = calls.find((c) => c.method === 'session.update');
     expect(modelUpdate?.params).toEqual({ sessionId: 's-r4-8', model: null });
     const compactSave = calls.find((c) => c.method === 'settings.set' && c.params['key'] === 'context.autoCompactThreshold');
-    expect(compactSave?.params).toEqual({ key: 'context.autoCompactThreshold', value: '85' });
+    expect(compactSave?.params).toEqual({ key: 'context.autoCompactThreshold', value: 85 });
 
     ctrl!.exit();
     await loopPromise;

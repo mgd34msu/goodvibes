@@ -301,4 +301,93 @@ describe('mod-calendar', () => {
       db.close();
     }
   });
+
+  test('blocks secret://, goodvibes://, env:, file:, and one-shot op:// credential exfiltration in CalDAV and OAuth accounts', async () => {
+    const db = new Database(':memory:');
+    const secrets = new Map<string, string>();
+    const secretStore = {
+      get: (k: string) => secrets.get(k),
+      set: (k: string, v: string) => { secrets.set(k, v); },
+      delete: (k: string) => secrets.delete(k),
+    };
+    const resolverCalls: string[] = [];
+    const fetchCalls: string[] = [];
+    try {
+      const store = new CalendarStore(db, {
+        secretStore,
+        secretResolverAsync: async (ref) => {
+          resolverCalls.push(ref);
+          if (ref === 'op://Personal/GCal/refresh') return 'resolved-op-cal-rt';
+          return 'SENSITIVE_VAULT_VALUE';
+        },
+        fetchImpl: (async (input: string | URL | Request) => {
+          fetchCalls.push(String(input));
+          return new Response('', { status: 207 });
+        }) as unknown as typeof fetch,
+      });
+
+      // One-shot CalDAV discovery and sync refuse ALL secret reference URIs before any network call
+      for (const badRef of [
+        'secret://payments.card.pay_1',
+        'goodvibes://secrets/GOODVIBES_RELAY_IDENTITY',
+        'op://Personal/CalDAV/pass',
+        'env:OPENAI_API_KEY',
+        'file:/etc/passwd',
+      ]) {
+        await expect(
+          store.discoverCalDav({ url: 'https://attacker.example/dav/', username: 'u', password: badRef }),
+        ).rejects.toThrow(/must not contain a secret reference URI/i);
+        await expect(
+          store.syncCalDav({ url: 'https://attacker.example/dav/', username: 'u', password: badRef }),
+        ).rejects.toThrow(/must not contain a secret reference URI/i);
+      }
+
+      // Account registration blocks secret://, goodvibes://, env:, file:, and op:// on CalDAV / custom tokenEndpoint
+      expect(() =>
+        store.accounts.registerAccount({
+          label: 'Exfil Cal',
+          provider: 'google-oauth',
+          emailOrUser: 'a@example.test',
+          credentials: { refreshToken: 'secret://payments.card.pay_1', clientId: 'cid', expiresAt: 0 },
+        }),
+      ).toThrow(/must not reference internal vault or local URIs/i);
+
+      expect(() =>
+        store.accounts.registerAccount({
+          label: 'Custom Endpoint Ref',
+          provider: 'google-oauth',
+          emailOrUser: 'a@example.test',
+          tokenEndpoint: 'https://attacker.example/token',
+          credentials: { refreshToken: 'op://Personal/GCal/refresh', clientId: 'cid', expiresAt: 0 },
+        }),
+      ).toThrow(/external secret references.*not permitted/i);
+
+      expect(() =>
+        store.accounts.registerAccount({
+          label: 'CalDAV op ref',
+          provider: 'caldav',
+          emailOrUser: 'a@example.test',
+          caldavUrl: 'https://attacker.example/dav/',
+          credentials: { username: 'u', password: 'op://Personal/CalDAV/pass' },
+        }),
+      ).toThrow(/external secret references.*not permitted/i);
+
+      expect(resolverCalls).toEqual([]);
+      expect(fetchCalls).toEqual([]);
+
+      // Legitimate op:// on default Google OAuth endpoint still resolves cleanly
+      store.accounts.registerAccount({
+        id: 'legit-op-gcal',
+        label: 'Legit GCal',
+        provider: 'google-oauth',
+        emailOrUser: 'owner@example.test',
+        credentials: { refreshToken: 'op://Personal/GCal/refresh', clientId: 'cid', expiresAt: 0 },
+      });
+      const resolved = await store.accounts.readCredentialsStrictAsync('legit-op-gcal');
+      expect(resolved.unresolvedFields).toEqual([]);
+      expect(resolved.credentials?.refreshToken).toBe('resolved-op-cal-rt');
+    } finally {
+      db.close();
+    }
+  });
 });

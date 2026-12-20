@@ -269,7 +269,7 @@ describe('cluster mesh security and reconciliation invariants', () => {
           id: 'dt-1',
           revision: 1,
           origin: 'node-b',
-          parentKey: 'job:revoked-job',
+          parentKey: 'user:revoked-user',
           state: { v: 1 },
         },
       ],

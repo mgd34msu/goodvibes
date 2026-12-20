@@ -2957,15 +2957,16 @@ export class BrowserController {
         throw new Error('CDP session closed while opening page');
       }
       const pageId = `page_${randomUUID().slice(0, 10)}`;
+      const safeUrlStr = this.scrubForPage(safeFinal.toString(), pageId, sessionId);
       const safeTitle = this.scrubForPage(parsedVal.title || 'Untitled page', pageId, sessionId).slice(0, 200);
       const safeText = this.scrubForPage(parsedVal.text || '', pageId, sessionId).slice(0, 32 * 1024);
       if (sessionId) {
-        this.recordBrowserExposure(sessionId, safeFinal.origin, `${safeTitle}\n${safeText}`);
+        this.recordBrowserExposure(sessionId, safeFinal.origin, [safeUrlStr, safeTitle, safeText].filter(Boolean).join('\n'));
       }
       const page: BrowserPageSession = {
         pageId,
         ...(sessionId !== undefined ? { sessionId } : {}),
-        url: this.scrubForPage(safeFinal.toString(), pageId, sessionId),
+        url: safeUrlStr,
         title: safeTitle,
         textExcerpt: safeText,
         backend: 'cdp',
@@ -3129,8 +3130,8 @@ export class BrowserController {
       throw new Error('Browser controller cleared while opening page');
     }
     if (normalizedSessionId) {
-      const bodyText = `${page.title}\n${page.textExcerpt}`.trim();
-      this.recordBrowserExposure(normalizedSessionId, currentUrl.origin, bodyText || page.url || currentUrl.origin);
+      const bodyText = [page.url, page.title, page.textExcerpt].filter(Boolean).join('\n').trim();
+      this.recordBrowserExposure(normalizedSessionId, currentUrl.origin, bodyText || currentUrl.origin);
     }
     this.storePage(page);
     return page;
@@ -3221,7 +3222,9 @@ export class BrowserController {
         page,
         readerSessionId,
         page.url,
-        secretContained ? undefined : `${rawSnap.title}\n${rawSnap.textExcerpt}`,
+        secretContained
+          ? [redactedSnap.url, redactedSnap.title].filter(Boolean).join('\n')
+          : [rawSnap.url, rawSnap.title, rawSnap.textExcerpt].filter(Boolean).join('\n'),
       );
       this.controlSnapshots.set(pageId, redactedSnap);
       return secretContained && !allowInternalContainedText ? redactedSnap : rawSnap;
@@ -3343,15 +3346,27 @@ export class BrowserController {
         textExcerpt: rawSnap.textExcerpt,
         updatedAt: Date.now(),
       });
-      const controlNames = rawSnap.controls.map((c) => c.name).filter(Boolean).join('\n');
+      const controlTaintText = rawSnap.controls
+        .flatMap((c) => [c.name, c.selector, !c.sensitive ? (c.value ?? '') : ''])
+        .filter(Boolean)
+        .join('\n');
       this.recordUntrustedRead(
         livePage,
         readerSessionId,
         rawLiveUrl,
-        `${rawSnap.title}\n${rawSnap.textExcerpt}\n${controlNames}`,
+        [rawSnap.url, rawSnap.title, rawSnap.textExcerpt, controlTaintText].filter(Boolean).join('\n'),
       );
     } else {
-      this.recordUntrustedRead(livePage, readerSessionId, rawLiveUrl);
+      const containedControlMeta = redactedSnap.controls
+        .flatMap((c) => [c.name, c.selector])
+        .filter(Boolean)
+        .join('\n');
+      this.recordUntrustedRead(
+        livePage,
+        readerSessionId,
+        rawLiveUrl,
+        [redactedSnap.url, redactedSnap.title, containedControlMeta].filter(Boolean).join('\n'),
+      );
       if (storedPageUrl !== livePage.url) {
         this.pages.set(pageId, { ...livePage, url: storedPageUrl, updatedAt: Date.now() });
       }
@@ -4287,8 +4302,9 @@ export class BrowserController {
         const type = (el.getAttribute('type') || '').trim().toLowerCase();
         if (tag === 'input' && type === 'hidden') return false;
         const role = (el.getAttribute('role') || '').trim().toLowerCase();
-        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
-        const meta = (el.id + ' ' + (el.getAttribute('name') || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '')).toLowerCase();
+        const splitCamel = (s) => String(s || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').toLowerCase();
+        const ac = splitCamel(el.getAttribute('autocomplete') || '');
+        const meta = splitCamel(el.id + ' ' + (el.getAttribute('name') || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || ''));
         const allowedBaseTypes = ['', 'text', 'password', 'tel', 'number'];
         const unsafeMetaRe = /(?:^|[^a-z0-9])(search|query|comment|message|notes?|feedback|review|chat|memo|bio|subject|body)(?:$|[^a-z0-9])/i;
         if (${JSON.stringify(verifyPaymentFields)}) {
@@ -4312,7 +4328,7 @@ export class BrowserController {
           if (role === 'searchbox') return false;
           if (!allowedBaseTypes.includes(type)) return false;
           if (unsafeMetaRe.test(meta)) return false;
-          const isCred = type === 'password' || /password|one-time-code|otp|token|secret|passcode/.test(ac + ' ' + meta);
+          const isCred = type === 'password' || /(?:^|[^a-z0-9])(?:password|one[-_\\s]?time[-_\\s]?code|otp|token|secret|passcode)(?:$|[^a-z0-9])/i.test(ac + ' ' + meta);
           if (!isCred) return false;
         }
       `;
@@ -4546,8 +4562,9 @@ export class BrowserController {
         return currentPage.url;
       }
     })();
+    const safeUrl = this.scrubForPage(currentPage.url, pageId, currentPage.sessionId);
     const safeTitle = this.scrubForPage(currentPage.title, pageId, currentPage.sessionId);
-    this.recordUntrustedRead(currentPage, readerSessionId, currentPage.url, `${origin}\n${safeTitle}`);
+    this.recordUntrustedRead(currentPage, readerSessionId, currentPage.url, [origin, safeUrl, safeTitle].filter(Boolean).join('\n'));
     return { mimeType: 'image/png', dataBase64: data };
   }
 
@@ -4611,7 +4628,7 @@ export class BrowserController {
     const safeUrl = this.scrubForPage(page.url, pageId, page.sessionId);
     const safeTitle = this.scrubForPage(page.title, pageId, page.sessionId);
     if (this.hasActiveSecretContainment(pageId)) {
-      this.recordUntrustedRead(page, readerSessionId, page.url);
+      this.recordUntrustedRead(page, readerSessionId, page.url, [safeUrl, safeTitle].filter(Boolean).join('\n'));
       return {
         ...page,
         url: safeUrl,
@@ -4620,7 +4637,7 @@ export class BrowserController {
       };
     }
     const safeText = this.scrubForPage(page.textExcerpt, pageId, page.sessionId);
-    this.recordUntrustedRead(page, readerSessionId, page.url, `${safeTitle}\n${safeText}`);
+    this.recordUntrustedRead(page, readerSessionId, page.url, [safeUrl, safeTitle, safeText].filter(Boolean).join('\n'));
     return {
       ...page,
       url: safeUrl,

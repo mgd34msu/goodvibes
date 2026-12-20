@@ -275,6 +275,7 @@ export function checkAwkArgs(
 ): ProductReachResult | null {
   const programFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
   const sourceSnippets: Array<{ readonly text: string; readonly built: boolean }> = [];
+  let hasMainProgram = false;
   const awkLongValueFlags = new Set(['--field-separator', '--assign']);
   let positionalAt = args.length;
   for (let at = 0; at < args.length; at += 1) {
@@ -307,22 +308,26 @@ export function checkAwkArgs(
         const val = args[at + 1];
         if (val === undefined) return { reachesProduct: true, reason: `awk ${word} missing program file.` };
         programFiles.push({ path: val, built: argBuiltFlags?.[at + 1] === true });
+        if (word !== '--include') hasMainProgram = true;
         at += 1;
         continue;
       }
       if (word.startsWith('--file=') || word.startsWith('--exec=') || word.startsWith('--include=')) {
         programFiles.push({ path: word.slice(word.indexOf('=') + 1), built });
+        if (!word.startsWith('--include=')) hasMainProgram = true;
         continue;
       }
       if (word === '--source') {
         const val = args[at + 1];
         if (val === undefined) return { reachesProduct: true, reason: `awk ${word} missing source text.` };
         sourceSnippets.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
+        hasMainProgram = true;
         at += 1;
         continue;
       }
       if (word.startsWith('--source=')) {
         sourceSnippets.push({ text: word.slice('--source='.length), built });
+        hasMainProgram = true;
         continue;
       }
       const eq = word.indexOf('=');
@@ -358,6 +363,7 @@ export function checkAwkArgs(
           programFiles.push({ path: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
+        if (ch !== 'i') hasMainProgram = true;
         break;
       }
       if (ch === 'e') {
@@ -370,6 +376,7 @@ export function checkAwkArgs(
           sourceSnippets.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
+        hasMainProgram = true;
         break;
       }
       if (ch === 'F' || ch === 'v') {
@@ -418,7 +425,7 @@ export function checkAwkArgs(
       return { reachesProduct: true, reason: 'awk program executes commands or accesses environment/files.' };
     }
   }
-  if (programFiles.length === 0 && sourceSnippets.length === 0 && positionalAt < args.length) {
+  if (!hasMainProgram && positionalAt < args.length) {
     if (argBuiltFlags?.[positionalAt] === true) {
       return { reachesProduct: true, reason: 'awk executes dynamic inline program.' };
     }
@@ -1296,11 +1303,27 @@ const PKG_RESTRICTED_LONG_OPTS: ReadonlySet<string> = new Set([
   '--shell',
   '--script-shell',
   '--onload-script',
+  '--node-options',
 ]);
-const PKG_RESTRICTED_CONFIG_KEY_RE = /^--config\.(?:script-shell|shell|userconfig|globalconfig|onload-script)$/i;
+const PKG_RESTRICTED_CONFIG_KEY_RE = /^--config\.(?:script-shell|shell|userconfig|globalconfig|onload-script|node-options)$/i;
 const PKG_CHDIR_LONG_OPTS: ReadonlySet<string> = new Set(['--prefix', '--dir', '--cwd']);
 const PKG_GLOBAL_SAFE_VAL_FLAGS: ReadonlySet<string> = new Set([
   '--workspace', '-w', '--filter', '-F', '--cache', '--registry', '--loglevel', '--location',
+  '--tag', '--scope', '--proxy', '--https-proxy', '--store-dir', '--fetch-retries',
+  '--otp', '--access', '--omit', '--include', '--depth', '--os', '--cpu', '--libc', '--before',
+]);
+const PKG_SAFE_BOOL_LONG_FLAGS: ReadonlySet<string> = new Set([
+  '--silent', '--quiet', '--verbose', '--json', '--long', '--parseable', '--global',
+  '--workspaces', '--no-workspaces', '--if-present', '--ignore-scripts', '--include-workspace-root',
+  '--yes', '--no', '--dry-run', '--force', '--help', '--version', '--offline', '--prefer-offline',
+  '--prefer-online', '--recursive', '--parallel', '--stream', '--workspace-root', '--prod',
+  '--production', '--dev', '--no-optional', '--frozen-lockfile', '--no-save', '--save',
+  '--save-dev', '--save-exact', '--save-optional', '--save-peer', '--save-prod', '--save-bundle',
+  '--audit', '--no-audit', '--fund', '--no-fund', '--progress', '--no-progress', '--timing',
+  '--unicode', '--no-unicode',
+]);
+const PKG_SAFE_BOOL_SHORT_CHARS: ReadonlySet<string> = new Set([
+  's', 'q', 'v', 'g', 'y', 'f', 'h', 'V', 'r', 'D', 'E', 'O', 'P', 'S', 'B', 'l', 'p',
 ]);
 
 function scanPkgRunnerOptions(
@@ -1312,9 +1335,17 @@ function scanPkgRunnerOptions(
   argBuiltFlags: readonly boolean[] | undefined,
   postCommandOnly: boolean,
 ): ProductReachResult | null {
+  let prevFlagCouldTakeValue = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
-    if (arg === '--') break;
+    if (arg === '--') {
+      if (prevFlagCouldTakeValue) {
+        prevFlagCouldTakeValue = false;
+        continue;
+      }
+      break;
+    }
+    prevFlagCouldTakeValue = false;
     if (argBuiltFlags?.[i] && !postCommandOnly) {
       return { reachesProduct: true, reason: `Command "${label}" uses dynamic option or argument "${arg}".` };
     }
@@ -1345,8 +1376,26 @@ function scanPkgRunnerOptions(
       if (attached === undefined && i + 1 < args.length) i += 1;
       continue;
     }
-    if (!postCommandOnly && eq < 0 && PKG_GLOBAL_SAFE_VAL_FLAGS.has(arg)) {
+    if (eq < 0 && PKG_GLOBAL_SAFE_VAL_FLAGS.has(arg)) {
       if (i + 1 < args.length) i += 1;
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      if (eq < 0 && !PKG_SAFE_BOOL_LONG_FLAGS.has(arg)) {
+        prevFlagCouldTakeValue = true;
+      }
+    } else if (arg.length >= 2) {
+      for (let pos = 1; pos < arg.length; pos += 1) {
+        const ch = arg[pos]!;
+        if (ch === 'w' || ch === 'F') {
+          if (pos === arg.length - 1 && i + 1 < args.length) i += 1;
+          break;
+        }
+        if (!PKG_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+          prevFlagCouldTakeValue = true;
+          break;
+        }
+      }
     }
   }
   return null;
@@ -1372,9 +1421,27 @@ export function checkPackageRunnerArgs(
 
   // Locate the first positional subcommand (skipping leading flags and their values).
   let pi = 0;
+  let prevGlobalCouldTakeValue = false;
   while (pi < args.length) {
     const arg = args[pi]!;
-    if (argBuiltFlags?.[pi] || arg === '--' || !arg.startsWith('-') || arg === '-') break;
+    if (argBuiltFlags?.[pi]) break;
+    if (arg === '--') {
+      if (prevGlobalCouldTakeValue) {
+        prevGlobalCouldTakeValue = false;
+        pi += 1;
+        continue;
+      }
+      break;
+    }
+    if (!arg.startsWith('-') || arg === '-') {
+      if (prevGlobalCouldTakeValue) {
+        prevGlobalCouldTakeValue = false;
+        pi += 1;
+        continue;
+      }
+      break;
+    }
+    prevGlobalCouldTakeValue = false;
     const eq = arg.indexOf('=');
     const flagName = eq > 0 ? arg.slice(0, eq) : arg;
     if (
@@ -1383,6 +1450,21 @@ export function checkPackageRunnerArgs(
     ) {
       pi += pi + 1 < args.length ? 2 : 1;
       continue;
+    }
+    if (eq < 0 && arg.startsWith('--') && !PKG_SAFE_BOOL_LONG_FLAGS.has(arg)) {
+      prevGlobalCouldTakeValue = true;
+    } else if (!arg.startsWith('--') && arg.length >= 2) {
+      for (let pos = 1; pos < arg.length; pos += 1) {
+        const ch = arg[pos]!;
+        if (ch === 'w' || ch === 'F') {
+          if (pos === arg.length - 1 && pi + 1 < args.length) pi += 1;
+          break;
+        }
+        if (!PKG_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+          prevGlobalCouldTakeValue = true;
+          break;
+        }
+      }
     }
     pi += 1;
   }
@@ -1818,13 +1900,28 @@ export function checkInlineInterpreterArgs(
     }
     if (benign.has(firstPos)) {
       // Inspect post-subcommand flags (`bun test --config=./evil.toml`, `bun test --shell=...`, `--preload`, `--cwd`, `deno check -c ...`)
+      const BENIGN_SUB_BOOL_FLAGS = new Set([
+        '--watch', '--only', '--todo', '--coverage', '--silent', '--quiet', '--all', '--no-check',
+        '--check', '--doc', '--allow-all', '-A', '--allow-read', '--allow-write', '--allow-net',
+        '--allow-env', '--allow-run', '--help', '-h', '--version', '-V', '--dots', '--smol',
+      ]);
+      const BENIGN_SUB_VALUE_FLAGS = new Set([
+        '-t', '--test-name-pattern', '--timeout', '--filter', '--reporter', '--import-map',
+        '--lock', '--seed', '--max-concurrency', '--concurrency', '--rerun-each',
+      ]);
       let afterDoubleDash = false;
+      let prevSubFlagCouldTakeValue = false;
       for (let j = firstPositionalIdx + 1; j < args.length; j += 1) {
         const w = args[j]!;
         if (!afterDoubleDash && w === '--') {
+          if (prevSubFlagCouldTakeValue) {
+            prevSubFlagCouldTakeValue = false;
+            continue;
+          }
           afterDoubleDash = true;
           continue;
         }
+        prevSubFlagCouldTakeValue = false;
         if (!afterDoubleDash && argBuiltFlags?.[j]) {
           return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses dynamic option or argument "${w}".` };
         }
@@ -1841,6 +1938,14 @@ export function checkInlineInterpreterArgs(
             const chdirHit = checkInterpreterChdirTarget(`${name} ${firstPos}`, targetDir, cmdBase, homeDir, gvHomes, isDyn);
             if (chdirHit) return chdirHit;
             if (w === '--cwd') j += 1;
+            continue;
+          }
+          if (!w.includes('=')) {
+            if (BENIGN_SUB_VALUE_FLAGS.has(w)) {
+              if (j + 1 < args.length) j += 1;
+            } else if (!BENIGN_SUB_BOOL_FLAGS.has(w)) {
+              prevSubFlagCouldTakeValue = true;
+            }
           }
           continue;
         }
@@ -1884,9 +1989,27 @@ export function checkUnsandboxedBuildRun(
 ): ProductReachResult | null {
   if (!unsandboxed) return null;
   if (name === 'make' || name === 'gmake' || name === 'bmake') {
+    const MAKE_SAFE_BOOL_LONG_FLAGS = new Set([
+      '--always-make', '--check-symlink-times', '--environment-overrides', '--ignore-errors',
+      '--keep-going', '--no-builtin-rules', '--no-builtin-variables', '--just-print', '--dry-run',
+      '--recon', '--print-data-base', '--question', '--no-keep-going', '--stop', '--silent',
+      '--quiet', '--touch', '--trace', '--version', '--print-directory', '--no-print-directory',
+      '--warn-undefined-variables', '--help',
+    ]);
+    const MAKE_SAFE_BOOL_SHORT_CHARS = new Set([
+      'B', 'b', 'd', 'e', 'h', 'i', 'k', 'L', 'm', 'n', 'p', 'q', 'r', 'R', 'S', 's', 't', 'v', 'w',
+    ]);
+    let prevMakeFlagCouldTakeValue = false;
     for (let i = 0; i < args.length; i += 1) {
       const w = args[i]!;
-      if (w === '--') break;
+      if (w === '--') {
+        if (prevMakeFlagCouldTakeValue) {
+          prevMakeFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      prevMakeFlagCouldTakeValue = false;
       if (argBuiltFlags?.[i]) {
         return {
           reachesProduct: true,
@@ -1927,21 +2050,54 @@ export function checkUnsandboxedBuildRun(
         i += 1;
         continue;
       }
-      if (
-        w.startsWith('-')
-        && !w.startsWith('--')
-        && w.length >= 2
-        && MAKE_SHORT_VALUE_FLAGS_SAFE.has(w[w.length - 1]!)
-        && ![...w.slice(1, -1)].some((ch) => MAKE_SHORT_VALUE_FLAGS_SAFE.has(ch) || ch === 'O')
-      ) {
-        i += 1;
+      if (w.startsWith('--')) {
+        if (eq < 0 && !MAKE_SAFE_BOOL_LONG_FLAGS.has(w)) {
+          prevMakeFlagCouldTakeValue = true;
+        }
+        continue;
+      }
+      if (w.startsWith('-') && w.length >= 2) {
+        for (let pos = 1; pos < w.length; pos += 1) {
+          const ch = w[pos]!;
+          if (MAKE_SHORT_VALUE_FLAGS_SAFE.has(ch)) {
+            if (pos === w.length - 1 && i + 1 < args.length) i += 1;
+            break;
+          }
+          if (!MAKE_SAFE_BOOL_SHORT_CHARS.has(ch)) {
+            prevMakeFlagCouldTakeValue = true;
+            break;
+          }
+        }
       }
     }
   }
   if (name === 'go') {
+    const GO_SAFE_BOOL_FLAGS = new Set([
+      'a', 'n', 'v', 'x', 'work', 'race', 'msan', 'asan', 'linkshared', 'trimpath',
+      'short', 'failfast', 'json', 'c', 'i', 'benchmem', 'fullpath', 'cover', 'u',
+      'd', 't', 'insecure', 'e', 'm', 'deps', 'export', 'find', 'compiled', 'test',
+      'all', 'h', 'help',
+    ]);
+    const GO_SAFE_VALUE_FLAGS = new Set([
+      'o', 'p', 'tags', 'ldflags', 'gcflags', 'asmflags', 'gccgoflags', 'buildmode',
+      'buildvcs', 'compiler', 'installsuffix', 'mod', 'modfile', 'pgo', 'pkgdir',
+      'vet', 'run', 'skip', 'bench', 'benchtime', 'blockprofile', 'blockprofilerate',
+      'count', 'covermode', 'coverpkg', 'coverprofile', 'cpu', 'cpuprofile', 'fuzz',
+      'fuzztime', 'fuzzminimizetime', 'list', 'memprofile', 'memprofilerate',
+      'mutexprofile', 'mutexprofilefraction', 'outputdir', 'parallel', 'shuffle',
+      'timeout', 'trace', 'C', 'f',
+    ]);
+    let prevGoFlagCouldTakeValue = false;
     for (let gi = 0; gi < args.length; gi += 1) {
       const a = args[gi]!;
-      if (a === '--') break;
+      if (a === '--') {
+        if (prevGoFlagCouldTakeValue) {
+          prevGoFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      prevGoFlagCouldTakeValue = false;
       if (argBuiltFlags?.[gi]) {
         return {
           reachesProduct: true,
@@ -1973,14 +2129,43 @@ export function checkUnsandboxedBuildRun(
           reason: `Go command uses ${a} to execute or redirect code outside the gate.`,
         };
       }
+      if (a.startsWith('-') && a !== '-' && !a.includes('=')) {
+        const bare = a.startsWith('--') ? a.slice(2) : a.slice(1);
+        if (GO_SAFE_VALUE_FLAGS.has(bare)) {
+          if (gi + 1 < args.length) gi += 1;
+        } else if (!GO_SAFE_BOOL_FLAGS.has(bare)) {
+          prevGoFlagCouldTakeValue = true;
+        }
+      }
     }
   }
   if (name === 'cargo') {
-    const CARGO_GLOBAL_VALUE_FLAGS = new Set(['-C', '--color', '-Z']);
+    const CARGO_VALUE_FLAGS = new Set([
+      '-C', '--color', '-Z', '-F', '--features', '-p', '--package', '--exclude',
+      '--bin', '--example', '--test', '--bench', '--target', '--target-dir',
+      '--profile', '-j', '--jobs', '--message-format', '--out-dir', '--artifact-dir',
+      '--lockfile-path',
+    ]);
+    const CARGO_BOOL_LONG_FLAGS = new Set([
+      '--verbose', '--quiet', '--offline', '--frozen', '--locked', '--release',
+      '--all-targets', '--all-features', '--no-default-features', '--workspace',
+      '--all', '--lib', '--bins', '--examples', '--tests', '--benches', '--doc',
+      '--no-run', '--no-fail-fast', '--future-incompat-report', '--keep-going',
+      '--ignore-rust-version', '--unit-graph', '--help', '--version', '--list',
+    ]);
+    const CARGO_BOOL_SHORT_CHARS = new Set(['v', 'q', 'r', 'h', 'V']);
     let cargoSub: string | undefined;
+    let prevCargoFlagCouldTakeValue = false;
     for (let ci = 0; ci < args.length; ci += 1) {
       const a = args[ci]!;
-      if (a === '--') break;
+      if (a === '--') {
+        if (prevCargoFlagCouldTakeValue) {
+          prevCargoFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      prevCargoFlagCouldTakeValue = false;
       if (argBuiltFlags?.[ci]) {
         return {
           reachesProduct: true,
@@ -2007,11 +2192,33 @@ export function checkUnsandboxedBuildRun(
           };
         }
         if (a.startsWith('+')) continue;
-        if (a.startsWith('-')) {
-          if (!a.includes('=') && CARGO_GLOBAL_VALUE_FLAGS.has(a) && ci + 1 < args.length) ci += 1;
+        if (!a.startsWith('-') || a === '-') {
+          cargoSub = a;
           continue;
         }
-        cargoSub = a;
+      }
+      if (a.startsWith('-') && a !== '-') {
+        if (!a.includes('=')) {
+          if (CARGO_VALUE_FLAGS.has(a)) {
+            if (ci + 1 < args.length) ci += 1;
+          } else if (a.startsWith('--')) {
+            if (!CARGO_BOOL_LONG_FLAGS.has(a)) {
+              prevCargoFlagCouldTakeValue = true;
+            }
+          } else if (a.length >= 2) {
+            for (let pos = 1; pos < a.length; pos += 1) {
+              const ch = a[pos]!;
+              if (ch === 'F' || ch === 'p' || ch === 'j' || ch === 'Z') {
+                if (pos === a.length - 1 && ci + 1 < args.length) ci += 1;
+                break;
+              }
+              if (!CARGO_BOOL_SHORT_CHARS.has(ch)) {
+                prevCargoFlagCouldTakeValue = true;
+                break;
+              }
+            }
+          }
+        }
       }
     }
     if (cargoSub === 'run' || cargoSub === 'r') {
@@ -2022,9 +2229,23 @@ export function checkUnsandboxedBuildRun(
     }
   }
   if (name === 'swift') {
+    const SWIFT_VALUE_FLAGS = new Set([
+      '--package-path', '--scratch-path', '--build-path', '--configuration', '-c',
+      '--triple', '--sdk', '--toolchain', '--swift-version', '-Xcc', '-Xswiftc',
+      '-Xlinker', '-Xcxx', '--jobs', '-j',
+    ]);
+    const SWIFT_BOOL_FLAGS = new Set(['-v', '--verbose', '--very-verbose', '-q', '--quiet', '--help', '-h', '--version']);
+    let prevSwiftFlagCouldTakeValue = false;
     for (let si = 0; si < args.length; si += 1) {
       const a = args[si]!;
-      if (a === '--') break;
+      if (a === '--') {
+        if (prevSwiftFlagCouldTakeValue) {
+          prevSwiftFlagCouldTakeValue = false;
+          continue;
+        }
+        break;
+      }
+      prevSwiftFlagCouldTakeValue = false;
       if (argBuiltFlags?.[si]) {
         return {
           reachesProduct: true,
@@ -2036,6 +2257,13 @@ export function checkUnsandboxedBuildRun(
           reachesProduct: true,
           reason: 'Unsandboxed "swift run" executes arbitrary built code that cannot be verified clear of GoodVibes state.',
         };
+      }
+      if (a.startsWith('-') && a !== '-' && !a.includes('=')) {
+        if (SWIFT_VALUE_FLAGS.has(a)) {
+          if (si + 1 < args.length) si += 1;
+        } else if (!SWIFT_BOOL_FLAGS.has(a)) {
+          prevSwiftFlagCouldTakeValue = true;
+        }
       }
     }
   }

@@ -451,7 +451,7 @@ describe('mod-cloudflare', () => {
     const rawAccessSecret = ['cf', 'r9', 'raw', 'unparseable', '4001'].join('_');
     const rawCustomAccessSecret = ['cf', 'r9', 'raw', 'custom', '4002'].join('_');
     vault.set(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY, rawAccessSecret);
-    vault.set('CUSTOM_ACCESS', rawCustomAccessSecret);
+    vault.set('CLOUDFLARE_CUSTOM_ACCESS', rawCustomAccessSecret);
     const withRawAccess = await collectExtraCloudflareSecrets({
       secretStore: vault,
       env: { CF_ACCESS_CLIENT_SECRET: envAccessSecret },

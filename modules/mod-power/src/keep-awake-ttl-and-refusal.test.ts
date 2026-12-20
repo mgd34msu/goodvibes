@@ -130,16 +130,18 @@ describe('mod-power', () => {
 
     // Advance clock to exact expiry of lease-long and poll status() BEFORE timer fires:
     // status() must NOT cancel the expiry timer or swallow onExpired!
+    // Pending timers: lease-long expiry timer + powerSourcePollTimer (2 total).
     fakeTimers.setNow(1_700_000_005_000);
     expect(pm.status().leases).toHaveLength(0);
-    expect(fakeTimers.pendingCount()).toBe(1);
+    expect(fakeTimers.pendingCount()).toBe(2);
 
-    // Fire due timer -> OS handle MUST be released and active MUST become false
+    // Fire due timer -> OS handle MUST be released, active MUST become false, and powerSourcePollTimer cleared
     fakeTimers.advanceBy(0);
     await pm.flush();
     expect(releaseCount).toBe(1);
     expect(pm.status().active).toBe(false);
     expect(pm.listKeepAwakeLeases()).toHaveLength(0);
+    expect(fakeTimers.pendingCount()).toBe(0);
     expect(emitted.at(-1)?.active).toBe(false);
 
     await pm.dispose();

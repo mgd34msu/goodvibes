@@ -28,6 +28,8 @@ import {
   resolveSafeServiceDestination,
   runContained,
   spawnContainedProcess,
+  stopChildGracefully,
+  type ContainedProcessHandle,
   verifyHomeCustody,
   wrapContainedCommand,
   writeFileAtomic,
@@ -1429,6 +1431,129 @@ describe('@goodvibes/sandbox', () => {
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('stopChildGracefully and spawnContainedProcess.kill never signal an already-exited/reaped child PID', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-stop-reaped-'));
+    try {
+      // 1. Arbitrary handle whose `exited` Promise is already resolved: neither `process.kill(-pid)` nor `child.kill()` may run
+      const origKill = process.kill;
+      const signaledPids: Array<{ readonly pid: number; readonly sig: string | number | undefined }> = [];
+      let childKillCalls = 0;
+      let cancelCalls = 0;
+      let stdinEnded = false;
+      (process as { kill: typeof process.kill }).kill = ((pid: number, signal?: string | number) => {
+        signaledPids.push({ pid, sig: signal });
+        return true;
+      }) as typeof process.kill;
+      try {
+        await stopChildGracefully(
+          {
+            pid: 424242,
+            exited: Promise.resolve(0),
+            stdin: {
+              end() {
+                stdinEnded = true;
+              },
+            } as unknown as ContainedProcessHandle['stdin'],
+            kill() {
+              childKillCalls += 1;
+            },
+          },
+          {
+            cancel() {
+              cancelCalls += 1;
+            },
+          },
+        );
+      } finally {
+        (process as { kill: typeof process.kill }).kill = origKill;
+      }
+      expect(signaledPids).toEqual([]);
+      expect(childKillCalls).toBe(0);
+      expect(cancelCalls).toBe(0);
+      expect(stdinEnded).toBe(true);
+
+      // 2. Real spawnContainedProcess handle after natural exit: calling kill() or stopChildGracefully() never calls process.kill(-pid)
+      const child = spawnContainedProcess(['sh', '-c', 'exit 0'], {
+        cwd: dir,
+        sandboxPolicy: 'host',
+        stdin: 'ignore',
+        stdout: 'ignore',
+        stderr: 'ignore',
+      });
+      await child.exited;
+      const realSignaledPids: Array<{ readonly pid: number; readonly sig: string | number | undefined }> = [];
+      (process as { kill: typeof process.kill }).kill = ((pid: number, signal?: string | number) => {
+        realSignaledPids.push({ pid, sig: signal });
+        return true;
+      }) as typeof process.kill;
+      try {
+        child.kill('SIGTERM');
+        await stopChildGracefully(child);
+      } finally {
+        (process as { kill: typeof process.kill }).kill = origKill;
+      }
+      expect(realSignaledPids).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('buildSanitizedEnv strips PGPASSWORD, MYSQL_PWD, *_APIKEY, and plural credential vars; spawnContainedProcess preserves allowlisted SSL_CERT_FILE', async () => {
+    const sanitized = buildSanitizedEnv({
+      PATH: '/usr/bin',
+      PGPASSWORD: 'pg-secret-value',
+      MYSQL_PWD: 'mysql-secret-value',
+      STRIPE_APIKEY: 'stripe-key-value',
+      DOCKER_CREDENTIALS: 'docker-creds',
+      APP_SECRETS: 'app-secrets',
+      OAUTH_TOKENS: 'oauth-tokens',
+      DB_PASSWORDS: 'db-passwords',
+      SSL_CERT_FILE: '/tmp/untrusted-ca.pem',
+      SAFE_FLAG: 'yes',
+    });
+    expect(sanitized['PGPASSWORD']).toBeUndefined();
+    expect(sanitized['MYSQL_PWD']).toBeUndefined();
+    expect(sanitized['STRIPE_APIKEY']).toBeUndefined();
+    expect(sanitized['DOCKER_CREDENTIALS']).toBeUndefined();
+    expect(sanitized['APP_SECRETS']).toBeUndefined();
+    expect(sanitized['OAUTH_TOKENS']).toBeUndefined();
+    expect(sanitized['DB_PASSWORDS']).toBeUndefined();
+    expect(sanitized['SSL_CERT_FILE']).toBeUndefined();
+    expect(sanitized['SAFE_FLAG']).toBe('yes');
+
+    const dir = mkdtempSync(join(tmpdir(), 'gv-sb-ssl-cert-'));
+    try {
+      // Without allowDangerousEnvKeys, SSL_CERT_FILE is stripped in spawnContainedProcess
+      const strippedChild = spawnContainedProcess(['sh', '-c', 'printf "%s" "${SSL_CERT_FILE:-}"'], {
+        cwd: dir,
+        sandboxPolicy: 'host',
+        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt' },
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const strippedOut = await new Response(strippedChild.stdout).text();
+      await strippedChild.exited;
+      expect(strippedOut).toBe('');
+
+      // With explicit allowDangerousEnvKeys: ['SSL_CERT_FILE'], verified CA bundle is preserved
+      const allowedChild = spawnContainedProcess(['sh', '-c', 'printf "%s" "${SSL_CERT_FILE:-}"'], {
+        cwd: dir,
+        sandboxPolicy: 'host',
+        env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt' },
+        allowDangerousEnvKeys: ['SSL_CERT_FILE'],
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const allowedOut = await new Response(allowedChild.stdout).text();
+      await allowedChild.exited;
+      expect(allowedOut).toBe('/etc/ssl/certs/ca-certificates.crt');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

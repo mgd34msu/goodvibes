@@ -144,14 +144,19 @@ export function getLastDiscoveredLocalDaemonWsUrl(): string | null {
 
 /**
  * Derive the reverse-proxy subpath base (e.g. `'/goodvibes'` for `https://proxy.example/goodvibes/`
- * or `''` for origin-root `/`) from `pathname` (defaulting to `window.location.pathname`).
+ * or `https://proxy.example/goodvibes/index.html` or `https://proxy.example/goodvibes/chat`,
+ * and `''` for origin-root `/` or `/chat`) from `pathname` (defaulting to `window.location.pathname`).
+ * Matches `public/sw.js`'s `getScopeBasePath()` RFC 3986 directory-prefix rule.
  */
 export function getAppBasePath(pathname?: string): string {
   const raw = pathname ?? (typeof window !== 'undefined' ? window.location?.pathname : undefined);
   if (!raw || raw === '/') return '';
-  const cleaned = raw
-    .replace(/\/index\.html?$/i, '')
-    .replace(/\/+$/, '');
+  let path = raw;
+  if (!path.endsWith('/')) {
+    const lastSlash = path.lastIndexOf('/');
+    path = lastSlash >= 0 ? path.slice(0, lastSlash + 1) : '/';
+  }
+  const cleaned = path.replace(/\/+$/, '');
   return cleaned === '/' ? '' : cleaned;
 }
 
@@ -180,7 +185,9 @@ export function matchesCurrentSwScope(swScope: unknown): boolean {
       return false;
     }
   }
-  return getAppBasePath(pathname) === getAppBasePath();
+  const normalizedScope = pathname.replace(/\/index\.html?$/i, '').replace(/\/+$/, '');
+  const scopeBase = normalizedScope === '/' ? '' : normalizedScope;
+  return scopeBase === getAppBasePath();
 }
 
 export function defaultSameOriginWsUrl(): string {
@@ -614,11 +621,14 @@ export function consumePairingFragment(): { readonly code: string; readonly daem
   if (!code) return null;
   let daemonUrl: string | undefined;
   let crossOriginWarning = false;
+  let rejectedDaemonUrl = false;
   if (rawUrl) {
     const validated = validateDaemonWsUrl(rawUrl);
     if (validated.ok) {
       daemonUrl = validated.httpBaseUrl;
       crossOriginWarning = validated.crossOriginWarning;
+    } else {
+      rejectedDaemonUrl = true;
     }
   }
   // Scrub pairing code from browser URL bar immediately
@@ -626,6 +636,11 @@ export function consumePairingFragment(): { readonly code: string; readonly daem
     window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/chat`);
   } catch {
     // Restricted history API
+  }
+  // Fail closed when an explicitly supplied daemon URL was rejected so we never
+  // populate Host B's live pairing code against Host A.
+  if (rejectedDaemonUrl) {
+    return null;
   }
   return {
     code,

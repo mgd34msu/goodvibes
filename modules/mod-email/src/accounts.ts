@@ -356,6 +356,15 @@ export class EmailAccountRegistry {
     const rawTenantId = input.tenantId?.trim();
     const normalizedTenantId = rawTenantId ? assertSafeTenantId(rawTenantId) : null;
 
+    if (input.credentials) {
+      EmailAccountRegistry.assertSafeCredentialsInput(
+        id,
+        input.provider,
+        input.credentials,
+        validatedTokenEndpoint !== null,
+      );
+    }
+
     const existing = this.getAccount(id);
     if (existing && input.credentials === undefined) {
       const changed: string[] = [];
@@ -495,8 +504,54 @@ export class EmailAccountRegistry {
     return this.db.query('DELETE FROM mod_email_accounts WHERE id = ?').run(id).changes > 0;
   }
 
-  private static readonly EXTERNAL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
   private static readonly UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
+  private static readonly DISALLOWED_INTERNAL_OR_LOCAL_REF_RE = /(?:^|[\s=,;:'"])(?:(?:secret|goodvibes):\/\/|(?:env|file):)/i;
+  private static readonly ALLOWED_OP_REF_RE = /^op:\/\//i;
+  private static readonly AUTH_PREFIXED_OP_REF_RE = /^([A-Za-z][A-Za-z0-9._-]*\s+)(op:\/\/.*)$/i;
+
+  private static assertSafeCredentialsInput(
+    accountId: string,
+    provider: EmailAccountProvider,
+    credentials: EmailAccountCredentials,
+    hasCustomTokenEndpoint: boolean,
+  ): void {
+    const fields: ReadonlyArray<readonly [string, string | undefined]> = [
+      ['username', credentials.username],
+      ['password', credentials.password],
+      ['accessToken', credentials.accessToken],
+      ['refreshToken', credentials.refreshToken],
+      ['clientId', credentials.clientId],
+      ['clientSecret', credentials.clientSecret],
+    ];
+    for (const [name, raw] of fields) {
+      if (raw === undefined) continue;
+      if (/[\r\n\0]/.test(raw)) {
+        throw new Error(`Refused registering email account "${accountId}": credential field "${name}" contains invalid control characters.`);
+      }
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (EmailAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)) {
+        throw new Error(
+          `Refused registering email account "${accountId}": credential field "${name}" must not reference internal vault or local URIs (secret://, goodvibes://, env:, file:).`,
+        );
+      }
+      if (EmailAccountRegistry.isUnresolvedSecretRef(trimmed)) {
+        const isOpRef =
+          EmailAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)
+          || EmailAccountRegistry.AUTH_PREFIXED_OP_REF_RE.test(trimmed);
+        if (!isOpRef) {
+          throw new Error(
+            `Refused registering email account "${accountId}": credential field "${name}" contains an unsupported secret reference URI.`,
+          );
+        }
+        if (provider === 'imap-smtp' || hasCustomTokenEndpoint) {
+          throw new Error(
+            `Refused registering email account "${accountId}": external secret references in "${name}" are not permitted for IMAP/SMTP or custom tokenEndpoint accounts.`,
+          );
+        }
+      }
+    }
+  }
 
   private static isUnresolvedSecretRef(value: string | undefined): boolean {
     if (value === undefined) return false;
@@ -542,19 +597,26 @@ export class EmailAccountRegistry {
     };
   }
 
-  private async resolveCredentialFieldAsync(value: string | undefined): Promise<string | undefined> {
+  private async resolveCredentialFieldAsync(
+    value: string | undefined,
+    allowExternalRefs = true,
+  ): Promise<string | undefined> {
     if (value === undefined) return undefined;
     const trimmed = value.trim();
     if (!trimmed || /[\r\n\0]/.test(trimmed)) return undefined;
-    if (EmailAccountRegistry.EXTERNAL_SECRET_REF_RE.test(trimmed)) {
-      if (!this.secretResolverAsync) return undefined;
+    // Never dereference internal vault URIs (secret://, goodvibes://) or env:/file: references.
+    if (EmailAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)) {
+      return undefined;
+    }
+    if (EmailAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)) {
+      if (!allowExternalRefs || !this.secretResolverAsync) return undefined;
       const resolved = (await this.secretResolverAsync(trimmed))?.trim();
       if (!resolved || /[\r\n\0]/.test(resolved) || EmailAccountRegistry.isUnresolvedSecretRef(resolved)) return undefined;
       return resolved;
     }
-    const authPrefixed = /^([A-Za-z][A-Za-z0-9._-]*\s+)((?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):).*)$/i.exec(trimmed);
+    const authPrefixed = EmailAccountRegistry.AUTH_PREFIXED_OP_REF_RE.exec(trimmed);
     if (authPrefixed) {
-      if (!this.secretResolverAsync) return undefined;
+      if (!allowExternalRefs || !this.secretResolverAsync) return undefined;
       const resolved = (await this.secretResolverAsync(authPrefixed[2]!))?.trim();
       if (!resolved || /[\r\n\0]/.test(resolved) || EmailAccountRegistry.isUnresolvedSecretRef(resolved)) return undefined;
       return `${authPrefixed[1]!}${resolved}`;
@@ -610,13 +672,15 @@ export class EmailAccountRegistry {
   }> {
     const parsed = await this.readRawCredentialsAsync(id);
     if (!parsed) return { credentials: null, unresolvedFields: [] };
+    const account = this.getAccount(id);
+    const allowExternalRefs = account !== null && account.provider !== 'imap-smtp' && !account.tokenEndpoint;
     const [username, password, accessToken, refreshToken, clientId, clientSecret] = await Promise.all([
-      this.resolveCredentialFieldAsync(parsed.username),
-      this.resolveCredentialFieldAsync(parsed.password),
-      this.resolveCredentialFieldAsync(parsed.accessToken),
-      this.resolveCredentialFieldAsync(parsed.refreshToken),
-      this.resolveCredentialFieldAsync(parsed.clientId),
-      this.resolveCredentialFieldAsync(parsed.clientSecret),
+      this.resolveCredentialFieldAsync(parsed.username, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.password, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.accessToken, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.refreshToken, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.clientId, allowExternalRefs),
+      this.resolveCredentialFieldAsync(parsed.clientSecret, allowExternalRefs),
     ]);
     const unresolvedFields: string[] = [];
     const check = (name: string, rawVal: unknown, resolvedVal: string | undefined): void => {

@@ -239,6 +239,21 @@ function validatePolicyRule(rule: CloudflareAccessPolicyRule, contextLabel: stri
   );
 }
 
+function pickPreservedAccessAppType(
+  type: string | undefined,
+): 'self_hosted' | 'saas' | 'ssh' | 'vnc' | 'app_launcher' | undefined {
+  if (
+    type === 'self_hosted'
+    || type === 'saas'
+    || type === 'ssh'
+    || type === 'vnc'
+    || type === 'app_launcher'
+  ) {
+    return type;
+  }
+  return undefined;
+}
+
 export function validateAccessPolicyInput(input: CloudflareAccessPolicyInput): CloudflareAccessPolicyInput {
   const name = cleanString(input.name);
   if (!name || name.length > 128) {
@@ -246,6 +261,15 @@ export function validateAccessPolicyInput(input: CloudflareAccessPolicyInput): C
   }
   if (!['allow', 'deny', 'non_identity', 'bypass'].includes(input.decision)) {
     throw new CloudflareControlPlaneError(`Unsupported Access policy decision "${String(input.decision)}"`, 'CLOUDFLARE_ACCESS_POLICY_INVALID', 400);
+  }
+  if (input.precedence !== undefined) {
+    if (typeof input.precedence !== 'number' || !Number.isInteger(input.precedence) || input.precedence < 1) {
+      throw new CloudflareControlPlaneError(
+        'Access policy precedence must be a positive integer (>= 1)',
+        'CLOUDFLARE_ACCESS_POLICY_INVALID',
+        400,
+      );
+    }
   }
   if (!Array.isArray(input.include) || input.include.length === 0) {
     throw new CloudflareControlPlaneError('Access policy must contain at least one include rule', 'CLOUDFLARE_ACCESS_POLICY_INVALID', 400);
@@ -255,10 +279,17 @@ export function validateAccessPolicyInput(input: CloudflareAccessPolicyInput): C
   const require = input.require?.map((r, i) => validatePolicyRule(r, `require[${i}]`));
 
   if (input.decision === 'non_identity') {
-    const hasNonServiceRule = include.some((r) => !r.service_token && !r.any_valid_service_token);
-    if (hasNonServiceRule) {
+    const isNonIdentityRuleAllowed = (r: CloudflareAccessPolicyRule): boolean =>
+      Boolean(r.service_token || r.any_valid_service_token);
+    const taggedRules = [
+      ...include.map((rule, i) => ({ rule, label: `include[${i}]` })),
+      ...(exclude ?? []).map((rule, i) => ({ rule, label: `exclude[${i}]` })),
+      ...(require ?? []).map((rule, i) => ({ rule, label: `require[${i}]` })),
+    ];
+    const invalid = taggedRules.find(({ rule }) => !isNonIdentityRuleAllowed(rule));
+    if (invalid) {
       throw new CloudflareControlPlaneError(
-        'Access policy with decision "non_identity" must only include service_token or any_valid_service_token rules',
+        `Access policy with decision "non_identity" must only use service_token or any_valid_service_token rules (invalid rule at ${invalid.label})`,
         'CLOUDFLARE_ACCESS_POLICY_INVALID',
         400,
       );
@@ -401,7 +432,19 @@ export class CloudflareAccessManager {
       }
       previousApp = existingApp;
       previousPolicies = await this.client.listAccessPolicies(accountId, existingApp.id);
-      app = await this.client.updateAccessApplication(accountId, existingApp.id, { name: appName, domain });
+      if (existingApp.name === appName && existingApp.domain === domain) {
+        // Skip redundant PUT when name and domain already match so custom Access app
+        // attributes (session_duration, type, allowed_idps, etc.) are never silently reset.
+        app = existingApp;
+      } else {
+        const preservedType = pickPreservedAccessAppType(existingApp.type);
+        app = await this.client.updateAccessApplication(accountId, existingApp.id, {
+          name: appName,
+          domain,
+          ...(preservedType ? { type: preservedType } : {}),
+          ...(existingApp.sessionDuration ? { sessionDuration: existingApp.sessionDuration } : {}),
+        });
+      }
     } else {
       const match =
         input.prefetchedApp !== undefined
@@ -413,9 +456,27 @@ export class CloudflareAccessManager {
         return { policies: [], skippedForeignApp: match, created: false };
       }
       if (match) {
+        const matchDomain = normalizeHostname(match.domain);
+        if (!matchDomain || matchDomain !== domain) {
+          throw new CloudflareControlPlaneError(
+            `Refusing to mutate Cloudflare Access application "${match.id}" in place because its current domain "${match.domain || 'unknown'}" does not match target domain "${domain}".`,
+            'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
+            409,
+          );
+        }
         previousApp = match;
         previousPolicies = await this.client.listAccessPolicies(accountId, match.id);
-        app = await this.client.updateAccessApplication(accountId, match.id, { name: appName, domain });
+        if (match.name === appName && match.domain === domain) {
+          app = match;
+        } else {
+          const preservedType = pickPreservedAccessAppType(match.type);
+          app = await this.client.updateAccessApplication(accountId, match.id, {
+            name: appName,
+            domain,
+            ...(preservedType ? { type: preservedType } : {}),
+            ...(match.sessionDuration ? { sessionDuration: match.sessionDuration } : {}),
+          });
+        }
       } else {
         app = await this.client.createAccessApplication(accountId, { name: appName, domain });
         created = true;
@@ -480,20 +541,18 @@ export async function restoreAccessApplicationState(
   previousApp: CloudflareAccessAppRecord,
   previousPolicies: readonly CloudflareAccessPolicyRecord[],
 ): Promise<void> {
-  const previousType =
-    previousApp.type === 'self_hosted'
-    || previousApp.type === 'saas'
-    || previousApp.type === 'ssh'
-    || previousApp.type === 'vnc'
-    || previousApp.type === 'app_launcher'
-      ? previousApp.type
-      : undefined;
-  await client.updateAccessApplication(accountId, previousApp.id, {
-    name: previousApp.name,
-    domain: previousApp.domain,
-    ...(previousType ? { type: previousType } : {}),
-    ...(previousApp.sessionDuration ? { sessionDuration: previousApp.sessionDuration } : {}),
-  });
+  const errors: string[] = [];
+  const previousType = pickPreservedAccessAppType(previousApp.type);
+  try {
+    await client.updateAccessApplication(accountId, previousApp.id, {
+      name: previousApp.name,
+      domain: previousApp.domain,
+      ...(previousType ? { type: previousType } : {}),
+      ...(previousApp.sessionDuration ? { sessionDuration: previousApp.sessionDuration } : {}),
+    });
+  } catch (err) {
+    errors.push(`restore app "${previousApp.id}": ${err instanceof Error ? err.message : String(err)}`);
+  }
 
   const currentPolicies = await client.listAccessPolicies(accountId, previousApp.id);
   const keptPolicyIds = new Set<string>();
@@ -510,12 +569,22 @@ export async function restoreAccessApplicationState(
     };
     const existing = currentPolicies.find((p) => p.id === prev.id && !keptPolicyIds.has(p.id));
     if (existing) {
-      const updated = await client.updateAccessPolicy(accountId, previousApp.id, existing.id, policyInput);
+      // Reserve prior policy ID before updating so a transient PUT failure never causes
+      // the cleanup pass below to delete a legitimate pre-existing policy.
       keptPolicyIds.add(existing.id);
-      if (updated.id) keptPolicyIds.add(updated.id);
+      try {
+        const updated = await client.updateAccessPolicy(accountId, previousApp.id, existing.id, policyInput);
+        if (updated.id) keptPolicyIds.add(updated.id);
+      } catch (err) {
+        errors.push(`restore policy "${prev.name}" (${existing.id}): ${err instanceof Error ? err.message : String(err)}`);
+      }
     } else {
-      const recreated = await client.createAccessPolicy(accountId, previousApp.id, policyInput);
-      if (recreated.id) keptPolicyIds.add(recreated.id);
+      try {
+        const recreated = await client.createAccessPolicy(accountId, previousApp.id, policyInput);
+        if (recreated.id) keptPolicyIds.add(recreated.id);
+      } catch (err) {
+        errors.push(`recreate policy "${prev.name}": ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   }
 
@@ -525,10 +594,20 @@ export async function restoreAccessApplicationState(
         await client.deleteAccessPolicy(accountId, previousApp.id, current.id);
       } catch (delErr) {
         if (!(delErr instanceof CloudflareControlPlaneError && delErr.status === 404)) {
-          throw delErr;
+          errors.push(
+            `delete unwanted policy "${current.name || current.id}" (${current.id}): ${delErr instanceof Error ? delErr.message : String(delErr)}`,
+          );
         }
       }
     }
+  }
+
+  if (errors.length > 0) {
+    throw new CloudflareControlPlaneError(
+      `Failed to fully restore Cloudflare Access application "${previousApp.id}": ${errors.join('; ')}`,
+      'CLOUDFLARE_ACCESS_RESTORE_FAILED',
+      502,
+    );
   }
 }
 

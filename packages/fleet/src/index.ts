@@ -136,7 +136,10 @@ const PROTECTED_UPSERT_TRANSITION_STATES = new Set<ProcessState>([
   ...TERMINAL_STATES,
 ]);
 const RESERVED_OBSERVED_ID_RE = /^obs_/i;
-const RESERVED_ENGINE_MANAGED_ID_RE = /^(?:session:|turn_)/i;
+const RESERVED_ENGINE_MANAGED_ID_RE = /^(?:session:|turn_|sub_|svc_)/i;
+const MAX_LIVE_FLEET_NODES = 256;
+const MAX_FLEET_LABEL_CHARS = 200;
+const MAX_CONTROL_FAILURE_CHARS = 300;
 
 function toCoarseStatus(state: ProcessState): FleetNodeRecord['status'] {
   switch (state) {
@@ -632,35 +635,63 @@ export class FleetCoordinator {
     this.maxArchivedNodes = Math.max(1, this.handlers.maxArchivedNodes ?? 100);
   }
 
+  private sanitizeControlFailureMessage(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err);
+    return scrubInlineCredentials(raw, this.handlers.redactText).slice(0, MAX_CONTROL_FAILURE_CHARS);
+  }
+
   private resolveSessionNodeSessionId(node: {
     readonly id: string;
     readonly kind?: FleetNodeRecord['kind'] | undefined;
     readonly sessionId?: string | undefined;
   }): string | undefined {
-    // Only canonical engine-managed `session:<sessionId>` nodes represent authoritative session tombstones.
-    if (!node.id.startsWith('session:') || node.id.length <= 'session:'.length) {
-      return undefined;
+    // Canonical engine-managed `session:<sessionId>` nodes represent authoritative session tombstones.
+    if (node.id.startsWith('session:') && node.id.length > 'session:'.length) {
+      const sidFromId = node.id.slice('session:'.length);
+      if (node.sessionId !== undefined && node.sessionId.length > 0 && node.sessionId !== sidFromId) {
+        return undefined;
+      }
+      return sidFromId;
     }
-    const sidFromId = node.id.slice('session:'.length);
-    if (node.sessionId !== undefined && node.sessionId.length > 0 && node.sessionId !== sidFromId) {
-      return undefined;
+    // Canonical delegated subagent child-session nodes (`kind: 'subagent'`, `id: 'sub_' + childSessionId`)
+    // also own their child session lifecycle and MUST tombstone that child session on kill/interrupt.
+    if (
+      node.kind === 'subagent'
+      && node.id.startsWith('sub_')
+      && node.id.length > 'sub_'.length
+      && node.sessionId !== undefined
+      && node.id === `sub_${node.sessionId}`
+    ) {
+      return node.sessionId;
     }
-    return sidFromId;
+    return undefined;
   }
 
   /**
    * Returns true if `sessionId` was explicitly terminated by an operator (`killed` or `interrupted`),
-   * even after `cleanFinishedNodes()` has archived and removed its `session:<id>` node.
+   * even after `cleanFinishedNodes()` has archived and removed its `session:<id>` or `sub_<id>` node.
    */
   isSessionTerminated(sessionId: string): boolean {
     if (this.terminatedSessionStates.has(sessionId)) return true;
     const liveMetaState = this.metaById.get(`session:${sessionId}`)?.state;
-    return liveMetaState === 'killed' || liveMetaState === 'interrupted';
+    if (liveMetaState === 'killed' || liveMetaState === 'interrupted') return true;
+    const liveSubState = this.metaById.get(`sub_${sessionId}`)?.state;
+    return liveSubState === 'killed' || liveSubState === 'interrupted';
   }
 
   /** Clear an operator termination tombstone for `sessionId` (e.g. when the owner explicitly starts a new turn). */
   clearSessionTerminated(sessionId: string): void {
     this.terminatedSessionStates.delete(sessionId);
+    for (const nodeId of [`session:${sessionId}`, `sub_${sessionId}`]) {
+      const meta = this.metaById.get(nodeId);
+      if (meta && (meta.state === 'killed' || meta.state === 'interrupted')) {
+        meta.state = 'idle';
+        meta.generation += 1;
+        meta.controlGen += 1;
+        meta.needsAttention = undefined;
+        meta.controlFailure = undefined;
+      }
+    }
   }
 
   private computeCapabilities(record: FleetNodeRecord, meta: NodeMeta): ProcessCapabilities {
@@ -991,6 +1022,7 @@ export class FleetCoordinator {
     // - Never overwrite state/generation while pause/interrupt/kill critical section is in flight.
     // - Never revive one-way terminal (`killed` / `interrupted`) nodes.
     // - Never revive `paused` nodes via upsertNode (except synchronously inside `resumeNode`).
+    // - Never allow non-internal `upsertNode` (e.g. `fleet.register`) to clear `awaiting-approval`.
     let effectiveState: ProcessState = requestedState;
     if (prevMeta) {
       if (inControlCriticalSection) {
@@ -999,6 +1031,8 @@ export class FleetCoordinator {
         effectiveState = prevMeta.state;
       } else if (prevMeta.state === 'paused' && !inResumeCriticalSection) {
         effectiveState = 'paused';
+      } else if (prevMeta.state === 'awaiting-approval') {
+        effectiveState = 'awaiting-approval';
       }
     }
 
@@ -1037,17 +1071,21 @@ export class FleetCoordinator {
           text: scrubInlineCredentials(input.activity.text, this.handlers.redactText),
         }
       : undefined;
-    const safeLabel = scrubInlineCredentials(input.label, this.handlers.redactText);
+    const safeLabel = scrubInlineCredentials(input.label, this.handlers.redactText).slice(0, MAX_FLEET_LABEL_CHARS);
 
+    const preserveApprovalAttention =
+      prevMeta?.state === 'awaiting-approval' && effectiveState === 'awaiting-approval';
     const nextAttention: ProcessAttention | undefined = TERMINAL_STATES.has(effectiveState)
       ? undefined
-      : sanitizedInputAttention !== undefined
-        ? sanitizedInputAttention
-        : effectiveState === 'awaiting-approval'
-          ? (prevMeta?.needsAttention ?? { reason: 'approval', at: Date.now() })
-          : stateChanged && (effectiveState === 'running' || effectiveState === 'idle')
-            ? undefined
-            : prevMeta?.needsAttention;
+      : preserveApprovalAttention
+        ? (prevMeta?.needsAttention ?? sanitizedInputAttention ?? { reason: 'approval', at: Date.now() })
+        : sanitizedInputAttention !== undefined
+          ? sanitizedInputAttention
+          : effectiveState === 'awaiting-approval'
+            ? (prevMeta?.needsAttention ?? { reason: 'approval', at: Date.now() })
+            : stateChanged && (effectiveState === 'running' || effectiveState === 'idle')
+              ? undefined
+              : prevMeta?.needsAttention;
 
     const resolvedParentId = input.parentId !== undefined ? input.parentId : existingRecord?.parentId;
     const resolvedSessionId = input.sessionId !== undefined ? input.sessionId : (existingRecord?.sessionId ?? prevMeta?.sessionId);
@@ -1389,6 +1427,25 @@ export class FleetCoordinator {
     const prevState = meta.state;
     const sessionSid = this.resolveSessionNodeSessionId(existing);
     const prevTerminated = sessionSid !== undefined ? this.terminatedSessionStates.get(sessionSid) : undefined;
+    const companionNodeId =
+      sessionSid !== undefined
+        ? (nodeId === `sub_${sessionSid}` ? `session:${sessionSid}` : `sub_${sessionSid}`)
+        : undefined;
+    const companionRecord =
+      companionNodeId !== undefined
+        ? this.sink.listFleetNodes().find((n) => n.id === companionNodeId)
+        : undefined;
+    const companionMeta =
+      companionRecord !== undefined
+        ? this.ensureMeta(companionRecord)
+        : companionNodeId !== undefined
+          ? this.metaById.get(companionNodeId)
+          : undefined;
+    const prevCompanionState = companionMeta?.state;
+    const prevCompanionAttention = companionMeta?.needsAttention;
+    let companionMutated = false;
+    let companionOpGen: number | undefined;
+    let addedCompanionTerminating = false;
     meta.generation += 1;
     meta.controlGen += 1;
     const opGen = meta.generation;
@@ -1396,6 +1453,18 @@ export class FleetCoordinator {
     meta.state = 'interrupted';
     if (sessionSid !== undefined) {
       this.terminatedSessionStates.set(sessionSid, 'interrupted');
+      if (companionMeta && !TERMINAL_STATES.has(companionMeta.state)) {
+        companionMeta.state = 'interrupted';
+        companionMeta.generation += 1;
+        companionMeta.controlGen += 1;
+        companionOpGen = companionMeta.generation;
+        companionMeta.needsAttention = undefined;
+        companionMutated = true;
+        if (companionNodeId !== undefined && !this.terminatingNodeIds.has(companionNodeId)) {
+          this.terminatingNodeIds.add(companionNodeId);
+          addedCompanionTerminating = true;
+        }
+      }
     }
     try {
       try {
@@ -1408,6 +1477,19 @@ export class FleetCoordinator {
         if (sessionSid !== undefined) {
           if (prevTerminated === undefined) this.terminatedSessionStates.delete(sessionSid);
           else this.terminatedSessionStates.set(sessionSid, prevTerminated);
+          if (
+            companionMutated
+            && companionMeta
+            && prevCompanionState !== undefined
+            && companionMeta.state === 'interrupted'
+            && (companionNodeId === undefined || this.metaById.get(companionNodeId) === companionMeta)
+            && companionMeta.generation === companionOpGen
+          ) {
+            companionMeta.state = prevCompanionState;
+            companionMeta.needsAttention = prevCompanionAttention;
+            companionMeta.generation += 1;
+            companionMeta.controlGen += 1;
+          }
         }
         const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
         if (!latestRecord) {
@@ -1418,29 +1500,60 @@ export class FleetCoordinator {
           meta.controlGen += 1;
           meta.controlFailure = {
             verb: 'interrupt',
-            message: err instanceof Error ? err.message : String(err),
+            message: this.sanitizeControlFailureMessage(err),
             at: Date.now(),
           };
         }
         throw err;
       }
+      const now = Date.now();
+      const eventsToCommit: Array<{ event: { type: 'fleet.upserted'; node: FleetNodeRecord } }> = [];
+      if (companionMutated && companionNodeId !== undefined && companionMeta !== undefined) {
+        const latestCompanionRecord = this.sink.listFleetNodes().find((n) => n.id === companionNodeId);
+        if (!latestCompanionRecord) {
+          this.metaById.delete(companionNodeId);
+        } else if (
+          this.metaById.get(companionNodeId) === companionMeta
+          && companionMeta.generation === companionOpGen
+        ) {
+          companionMeta.controlFailure = undefined;
+          companionMeta.needsAttention = undefined;
+          companionMeta.generation += 1;
+          const stoppedCompanion: FleetNodeRecord = {
+            ...latestCompanionRecord,
+            status: 'done',
+            updatedAt: now,
+          };
+          eventsToCommit.push({ event: { type: 'fleet.upserted', node: stoppedCompanion } });
+        }
+      }
       const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
       if (!latestRecord) {
         this.metaById.delete(nodeId);
+        if (eventsToCommit.length > 0) {
+          this.sink.commit(eventsToCommit);
+        }
         return undefined;
       }
       const latestMeta = this.metaById.get(nodeId);
       if (!latestMeta || latestMeta !== meta || latestMeta.generation !== opGen) {
+        if (eventsToCommit.length > 0) {
+          this.sink.commit(eventsToCommit);
+        }
         return this.project(latestRecord);
       }
       meta.controlFailure = undefined;
       meta.needsAttention = undefined;
       meta.generation += 1;
-      const stopped: FleetNodeRecord = { ...latestRecord, status: 'done', updatedAt: Date.now() };
-      this.sink.commit([{ event: { type: 'fleet.upserted', node: stopped } }]);
+      const stopped: FleetNodeRecord = { ...latestRecord, status: 'done', updatedAt: now };
+      eventsToCommit.unshift({ event: { type: 'fleet.upserted', node: stopped } });
+      this.sink.commit(eventsToCommit);
       return this.project(stopped);
     } finally {
       this.terminatingNodeIds.delete(nodeId);
+      if (addedCompanionTerminating && companionNodeId !== undefined) {
+        this.terminatingNodeIds.delete(companionNodeId);
+      }
     }
   }
 
@@ -1456,6 +1569,25 @@ export class FleetCoordinator {
     const prevState = meta.state;
     const sessionSid = this.resolveSessionNodeSessionId(existing);
     const prevTerminated = sessionSid !== undefined ? this.terminatedSessionStates.get(sessionSid) : undefined;
+    const companionNodeId =
+      sessionSid !== undefined
+        ? (nodeId === `sub_${sessionSid}` ? `session:${sessionSid}` : `sub_${sessionSid}`)
+        : undefined;
+    const companionRecord =
+      companionNodeId !== undefined
+        ? this.sink.listFleetNodes().find((n) => n.id === companionNodeId)
+        : undefined;
+    const companionMeta =
+      companionRecord !== undefined
+        ? this.ensureMeta(companionRecord)
+        : companionNodeId !== undefined
+          ? this.metaById.get(companionNodeId)
+          : undefined;
+    const prevCompanionState = companionMeta?.state;
+    const prevCompanionAttention = companionMeta?.needsAttention;
+    let companionMutated = false;
+    let companionOpGen: number | undefined;
+    let addedCompanionTerminating = false;
     meta.generation += 1;
     meta.controlGen += 1;
     const opGen = meta.generation;
@@ -1463,6 +1595,18 @@ export class FleetCoordinator {
     meta.state = 'killed';
     if (sessionSid !== undefined) {
       this.terminatedSessionStates.set(sessionSid, 'killed');
+      if (companionMeta && !TERMINAL_STATES.has(companionMeta.state)) {
+        companionMeta.state = 'killed';
+        companionMeta.generation += 1;
+        companionMeta.controlGen += 1;
+        companionOpGen = companionMeta.generation;
+        companionMeta.needsAttention = undefined;
+        companionMutated = true;
+        if (companionNodeId !== undefined && !this.terminatingNodeIds.has(companionNodeId)) {
+          this.terminatingNodeIds.add(companionNodeId);
+          addedCompanionTerminating = true;
+        }
+      }
     }
     try {
       try {
@@ -1475,6 +1619,19 @@ export class FleetCoordinator {
         if (sessionSid !== undefined) {
           if (prevTerminated === undefined) this.terminatedSessionStates.delete(sessionSid);
           else this.terminatedSessionStates.set(sessionSid, prevTerminated);
+          if (
+            companionMutated
+            && companionMeta
+            && prevCompanionState !== undefined
+            && companionMeta.state === 'killed'
+            && (companionNodeId === undefined || this.metaById.get(companionNodeId) === companionMeta)
+            && companionMeta.generation === companionOpGen
+          ) {
+            companionMeta.state = prevCompanionState;
+            companionMeta.needsAttention = prevCompanionAttention;
+            companionMeta.generation += 1;
+            companionMeta.controlGen += 1;
+          }
         }
         const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
         if (!latestRecord) {
@@ -1485,29 +1642,60 @@ export class FleetCoordinator {
           meta.controlGen += 1;
           meta.controlFailure = {
             verb: 'kill',
-            message: err instanceof Error ? err.message : String(err),
+            message: this.sanitizeControlFailureMessage(err),
             at: Date.now(),
           };
         }
         throw err;
       }
+      const now = Date.now();
+      const eventsToCommit: Array<{ event: { type: 'fleet.upserted'; node: FleetNodeRecord } }> = [];
+      if (companionMutated && companionNodeId !== undefined && companionMeta !== undefined) {
+        const latestCompanionRecord = this.sink.listFleetNodes().find((n) => n.id === companionNodeId);
+        if (!latestCompanionRecord) {
+          this.metaById.delete(companionNodeId);
+        } else if (
+          this.metaById.get(companionNodeId) === companionMeta
+          && companionMeta.generation === companionOpGen
+        ) {
+          companionMeta.controlFailure = undefined;
+          companionMeta.needsAttention = undefined;
+          companionMeta.generation += 1;
+          const stoppedCompanion: FleetNodeRecord = {
+            ...latestCompanionRecord,
+            status: 'done',
+            updatedAt: now,
+          };
+          eventsToCommit.push({ event: { type: 'fleet.upserted', node: stoppedCompanion } });
+        }
+      }
       const latestRecord = this.sink.listFleetNodes().find((n) => n.id === nodeId);
       if (!latestRecord) {
         this.metaById.delete(nodeId);
+        if (eventsToCommit.length > 0) {
+          this.sink.commit(eventsToCommit);
+        }
         return undefined;
       }
       const latestMeta = this.metaById.get(nodeId);
       if (!latestMeta || latestMeta !== meta || latestMeta.generation !== opGen) {
+        if (eventsToCommit.length > 0) {
+          this.sink.commit(eventsToCommit);
+        }
         return this.project(latestRecord);
       }
       meta.controlFailure = undefined;
       meta.needsAttention = undefined;
       meta.generation += 1;
-      const stopped: FleetNodeRecord = { ...latestRecord, status: 'done', updatedAt: Date.now() };
-      this.sink.commit([{ event: { type: 'fleet.upserted', node: stopped } }]);
+      const stopped: FleetNodeRecord = { ...latestRecord, status: 'done', updatedAt: now };
+      eventsToCommit.unshift({ event: { type: 'fleet.upserted', node: stopped } });
+      this.sink.commit(eventsToCommit);
       return this.project(stopped);
     } finally {
       this.terminatingNodeIds.delete(nodeId);
+      if (addedCompanionTerminating && companionNodeId !== undefined) {
+        this.terminatingNodeIds.delete(companionNodeId);
+      }
     }
   }
 
@@ -1542,7 +1730,7 @@ export class FleetCoordinator {
           meta.controlGen += 1;
           meta.controlFailure = {
             verb: 'pause',
-            message: err instanceof Error ? err.message : String(err),
+            message: this.sanitizeControlFailureMessage(err),
             at: Date.now(),
           };
         }
@@ -1593,6 +1781,7 @@ export class FleetCoordinator {
     meta.generation += 1;
     meta.controlGen += 1;
     const resumeGen = meta.generation;
+    const resumeControlGen = meta.controlGen;
     let resumeResult: Promise<boolean | void> | boolean | void;
     this.resumingNodeIds.add(nodeId);
     try {
@@ -1606,7 +1795,7 @@ export class FleetCoordinator {
         meta.generation += 1;
         meta.controlFailure = {
           verb: 'resume',
-          message: err instanceof Error ? err.message : String(err),
+          message: this.sanitizeControlFailureMessage(err),
           at: Date.now(),
         };
       }
@@ -1656,10 +1845,14 @@ export class FleetCoordinator {
       if (!unchangedSync) {
         // Node was deleted or transitioned synchronously inside `onResumeNode`: never overwrite it
         // and never allow later Promise settlement to mutate or stamp `controlFailure` onto it.
+        // Still clear stale `controlFailure` if no newer control verb superseded this resume.
         void Promise.resolve(resumeResult).then(() => {}, () => {});
         if (!currentAfterCall) {
           this.metaById.delete(nodeId);
           return undefined;
+        }
+        if (this.metaById.get(nodeId) === meta && meta.controlGen === resumeControlGen) {
+          meta.controlFailure = undefined;
         }
         return this.project(currentAfterCall);
       }
@@ -1711,7 +1904,7 @@ export class FleetCoordinator {
           }
           latestMeta.controlFailure = {
             verb: 'resume',
-            message: err instanceof Error ? err.message : String(err),
+            message: this.sanitizeControlFailureMessage(err),
             at: Date.now(),
           };
           latestMeta.state = prevState;
@@ -1758,6 +1951,7 @@ export class FleetCoordinator {
     meta.generation += 1;
     meta.controlGen += 1;
     const resumeGen = meta.generation;
+    const resumeControlGen = meta.controlGen;
     this.resumingNodeIds.add(nodeId);
     let resumeResult: boolean | void;
     try {
@@ -1778,7 +1972,7 @@ export class FleetCoordinator {
           meta.generation += 1;
           meta.controlFailure = {
             verb: 'resume',
-            message: err instanceof Error ? err.message : String(err),
+            message: this.sanitizeControlFailureMessage(err),
             at: Date.now(),
           };
           if (latestRecord.status !== prevStatus) {
@@ -1803,7 +1997,15 @@ export class FleetCoordinator {
         return undefined;
       }
       const currentMeta = this.metaById.get(nodeId);
-      if (!currentMeta || currentMeta !== meta || currentMeta.generation !== resumeGen) {
+      if (!currentMeta || currentMeta !== meta) {
+        return this.project(currentRecord);
+      }
+      if (currentMeta.generation !== resumeGen) {
+        // Synchronous queue drain inside `onResumeNode` incremented `generation`; clear stale
+        // `controlFailure` as long as no newer control verb superseded this resume.
+        if (currentMeta.controlGen === resumeControlGen) {
+          currentMeta.controlFailure = undefined;
+        }
         return this.project(currentRecord);
       }
       currentMeta.controlFailure = undefined;
@@ -1855,7 +2057,6 @@ export class FleetCoordinator {
       || latestMeta.controlGen !== opControlGen
       || latestMeta.steerSeq !== opSteerSeq
       || TERMINAL_STATES.has(latestMeta.state)
-      || latestMeta.state === 'paused'
     ) {
       return outcome === false ? undefined : this.project(latestRecord);
     }
@@ -1893,11 +2094,10 @@ export class FleetCoordinator {
       && meta.controlGen === opControlGen
       && meta.steerSeq === opSteerSeq
       && !TERMINAL_STATES.has(meta.state)
-      && meta.state !== 'paused'
     ) {
       meta.controlFailure = {
         verb: 'steer',
-        message: err instanceof Error ? err.message : String(err),
+        message: this.sanitizeControlFailureMessage(err),
         at: Date.now(),
       };
     }
@@ -2099,20 +2299,33 @@ export function createFleetModule(
           };
         },
       });
+      const filterProcessNode = (node: FleetProcessNode | undefined): FleetProcessNode | undefined => {
+        if (!node) return undefined;
+        const readFilter = options?.resolveReadFilter?.();
+        if (!readFilter) return node;
+        return filterFleetProcessNodesForPrincipal([node], readFilter)[0];
+      };
+      const filterNodeRecord = (node: FleetNodeRecord | undefined): FleetNodeRecord | undefined => {
+        if (!node) return undefined;
+        const readFilter = options?.resolveReadFilter?.();
+        if (!readFilter) return node;
+        return filterFleetNodesForPrincipal([node], readFilter)[0];
+      };
+
       ctx.registerRpc({
         method: 'fleet.register',
         riskClass: 'write',
         description: 'Register or update a fleet node',
         inputSchema: z.object({
-          id: z.string().trim().min(1).optional(),
-          parentId: z.string().trim().min(1).optional(),
-          label: z.string().min(1),
+          id: z.string().trim().min(1).max(128).optional(),
+          parentId: z.string().trim().min(1).max(128).optional(),
+          label: z.string().trim().min(1).max(MAX_FLEET_LABEL_CHARS),
           kind: z.enum(['session', 'subagent', 'external-harness', 'background-service']),
           driverId: DriverIdSchema.optional(),
           status: z.enum(['running', 'idle', 'waiting', 'done', 'error']).optional(),
           state: z.enum(['running', 'idle', 'queued', 'awaiting-approval', 'done', 'error']).optional(),
           isBackgroundService: z.boolean().optional(),
-          sessionId: z.string().trim().min(1).optional(),
+          sessionId: z.string().trim().min(1).max(128).optional(),
         }),
         handler: async (p) => {
           if (p.id !== undefined && RESERVED_OBSERVED_ID_RE.test(p.id)) {
@@ -2124,13 +2337,33 @@ export function createFleetModule(
           if (p.isBackgroundService === true && p.kind !== 'background-service') {
             throw new Error('Only background-service fleet nodes may set isBackgroundService=true');
           }
-          if (p.kind === 'session') {
-            const existing = p.id !== undefined ? fleet.getProcessNode(p.id) : undefined;
-            if (!existing) {
-              throw new Error('Session fleet nodes are engine-managed and cannot be created via fleet.register');
+          const readFilter = options?.resolveReadFilter?.();
+          const isRestrictedCaller = Boolean(
+            readFilter && (readFilter.isPeer === true || readFilter.hideApprovalDetails === true || readFilter.sessionId !== undefined),
+          );
+          if (isRestrictedCaller && (p.kind === 'background-service' || p.kind === 'external-harness')) {
+            throw new Error(`Forbidden: only admin principals may register ${p.kind} fleet nodes`);
+          }
+          const existing = p.id !== undefined ? fleet.getProcessNode(p.id) : undefined;
+          if (readFilter?.sessionId !== undefined) {
+            if (p.sessionId !== readFilter.sessionId) {
+              throw new Error('Forbidden: session-scoped principal may only register fleet nodes bound to its own session');
+            }
+            if (existing && existing.sessionId !== readFilter.sessionId) {
+              throw new Error('Forbidden: cannot update fleet node outside caller session scope');
             }
           }
-          return fleet.upsertNode(p);
+          if (readFilter?.isPeer === true && !p.sessionId) {
+            throw new Error('Forbidden: peer principals must bind registered fleet nodes to a sessionId');
+          }
+          if (p.kind === 'session' && !existing) {
+            throw new Error('Session fleet nodes are engine-managed and cannot be created via fleet.register');
+          }
+          if (!existing && fleet.listNodes(true).length >= MAX_LIVE_FLEET_NODES) {
+            throw new Error(`Maximum live fleet nodes (${MAX_LIVE_FLEET_NODES}) reached; clean finished nodes first`);
+          }
+          const created = fleet.upsertNode(p);
+          return filterNodeRecord(created) ?? created;
         },
       });
       ctx.registerRpc({
@@ -2140,7 +2373,7 @@ export function createFleetModule(
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
           const stopped = fleet.stopNode(p.nodeId);
-          return { ok: Boolean(stopped), node: stopped };
+          return { ok: Boolean(stopped), node: filterNodeRecord(stopped) };
         },
       });
       ctx.registerRpc({
@@ -2150,7 +2383,7 @@ export function createFleetModule(
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
           const node = fleet.interruptNode(p.nodeId);
-          return { ok: Boolean(node), node };
+          return { ok: Boolean(node), node: filterProcessNode(node) };
         },
       });
       ctx.registerRpc({
@@ -2160,7 +2393,7 @@ export function createFleetModule(
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
           const node = fleet.killNode(p.nodeId);
-          return { ok: Boolean(node), node };
+          return { ok: Boolean(node), node: filterProcessNode(node) };
         },
       });
       ctx.registerRpc({
@@ -2170,7 +2403,7 @@ export function createFleetModule(
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
           const node = fleet.pauseNode(p.nodeId);
-          return { ok: Boolean(node), node };
+          return { ok: Boolean(node), node: filterProcessNode(node) };
         },
       });
       ctx.registerRpc({
@@ -2180,7 +2413,7 @@ export function createFleetModule(
         inputSchema: z.object({ nodeId: z.string().min(1) }),
         handler: async (p) => {
           const node = await fleet.resumeNodeAsync(p.nodeId);
-          return { ok: Boolean(node), node };
+          return { ok: Boolean(node), node: filterProcessNode(node) };
         },
       });
       ctx.registerRpc({
@@ -2190,7 +2423,7 @@ export function createFleetModule(
         inputSchema: z.object({ nodeId: z.string().min(1), message: z.string().min(1) }),
         handler: async (p) => {
           const node = await fleet.steerNodeAsync(p.nodeId, p.message);
-          return { ok: Boolean(node), node };
+          return { ok: Boolean(node), node: filterProcessNode(node) };
         },
       });
       ctx.registerRpc({

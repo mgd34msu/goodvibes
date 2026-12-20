@@ -936,7 +936,6 @@ export class CodexAgentDriver implements AgentDriver {
           }
         }
       };
-      let readLoopErrored = false;
       try {
         while (!closed && !streamAbort.signal.aborted) {
           const { value, done } = await reader.read();
@@ -955,7 +954,6 @@ export class CodexAgentDriver implements AgentDriver {
         }
       } catch (err) {
         if (!streamAbort.signal.aborted && !closed && !stopping) {
-          readLoopErrored = true;
           stderrRing.append(err instanceof Error ? err.message : String(err));
         }
       } finally {
@@ -966,7 +964,7 @@ export class CodexAgentDriver implements AgentDriver {
         reader.releaseLock();
         sessionAbort.abort();
         streamAbort.abort();
-        if (readLoopErrored && !closed && !stopping) {
+        if (!closed && !stopping) {
           void stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
         }
         const suffix = disconnectSuffix();
@@ -1355,12 +1353,16 @@ export class CodexAgentDriver implements AgentDriver {
         if (activeTurn !== null) {
           throw new Error(`Codex session "${sessionOpts.sessionId}" cannot roll back while a turn is in flight`);
         }
+        if (pendingAbortedTurnStarts > 0 || activeAbortedTurnIds.size > 0 || pendingUntrackedAborts > 0) {
+          throw new Error(`Codex session "${sessionOpts.sessionId}" cannot roll back while an aborted turn is draining`);
+        }
         if (!Number.isFinite(turns)) {
           throw new Error(`Invalid rollback turn count: ${turns}`);
         }
         const count = Math.floor(turns);
         if (count <= 0) return true;
         await request('thread/rollback', { threadId, numTurns: count }, CODEX_RPC_TIMEOUT_MS);
+        completedTurns = Math.max(0, completedTurns - count);
         return true;
       },
       stop: async () => {

@@ -1218,12 +1218,14 @@ describe('StreamBudgetTracker, lossless wire ID compaction, and GoodVibesClient 
     let daemonChannel: RelaySecureChannel | null = null;
 
     pair.server.onText((raw) => {
-      const parsed = JSON.parse(raw) as { type: string; rid?: string };
+      const parsed = JSON.parse(raw) as { type: string; rid?: string; keyAgreement?: string; cipherSuite?: string };
       if (parsed.type === 'connect') {
         pair.server.sendText(JSON.stringify({
           type: 'connected',
           rid: parsed.rid ?? rid,
           pipeId: 'fedcba9876543210fedcba9876543210',
+          ...(parsed.keyAgreement ? { keyAgreement: parsed.keyAgreement } : {}),
+          ...(parsed.cipherSuite ? { cipherSuite: parsed.cipherSuite } : {}),
         }));
       }
     });

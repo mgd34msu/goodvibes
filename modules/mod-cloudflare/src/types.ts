@@ -358,6 +358,7 @@ export interface CloudflareProvisionedResources {
     readonly serviceTokenId?: string | undefined;
     readonly policyIds?: readonly string[] | undefined;
     readonly retiredAppIds?: readonly string[] | undefined;
+    readonly retiredServiceTokenIds?: readonly string[] | undefined;
     readonly appAdopted?: boolean | undefined;
     readonly serviceTokenAdopted?: boolean | undefined;
   } | undefined;

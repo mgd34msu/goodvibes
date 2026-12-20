@@ -423,6 +423,7 @@ export class MuseAgentDriver implements AgentDriver {
       reject: (err: Error) => void;
     }
     let activeTurn: ActiveTurn | null = null;
+    let activeTurnInterruptFn: (() => void) | null = null;
     const stderrRing = createStderrRingBuffer();
     let handoffPrefix = formatHandoffPrefix(sessionOpts);
 
@@ -1113,7 +1114,6 @@ export class MuseAgentDriver implements AgentDriver {
           }
         }
       };
-      let readLoopErrored = false;
       try {
         while (!closed && !streamAbort.signal.aborted) {
           const { value, done } = await reader.read();
@@ -1132,7 +1132,6 @@ export class MuseAgentDriver implements AgentDriver {
         }
       } catch (err) {
         if (!streamAbort.signal.aborted && !closed && !stopping) {
-          readLoopErrored = true;
           stderrRing.append(err instanceof Error ? err.message : String(err));
         }
       } finally {
@@ -1145,7 +1144,7 @@ export class MuseAgentDriver implements AgentDriver {
         streamAbort.abort();
         for (const ac of inflightApprovals.values()) ac.abort('disconnected');
         inflightApprovals.clear();
-        if (readLoopErrored && !closed && !stopping) {
+        if (!closed && !stopping) {
           void stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 5_000 }).catch(() => {});
         }
         const suffix = disconnectSuffix();
@@ -1298,6 +1297,9 @@ export class MuseAgentDriver implements AgentDriver {
           let cancelFallbackTimer: ReturnType<typeof setTimeout> | null = null;
           const cleanup = (): void => {
             signal.removeEventListener('abort', onAbort);
+            if (activeTurnInterruptFn === onAbort) {
+              activeTurnInterruptFn = null;
+            }
             if (cancelFallbackTimer) {
               clearTimeout(cancelFallbackTimer);
               cancelFallbackTimer = null;
@@ -1350,10 +1352,19 @@ export class MuseAgentDriver implements AgentDriver {
             reject: (e) => { activeTurnId = undefined; cleanup(); reject(e); },
           };
           const onAbort = (): void => {
+            if (abortRequested) return;
             abortRequested = true;
+            if (activeTurnInterruptFn === onAbort) {
+              activeTurnInterruptFn = null;
+            }
             for (const ac of inflightApprovals.values()) ac.abort('turn-aborted');
             inflightApprovals.clear();
-            void request('turn/interrupt', { sessionId: museSessionId }, 2_000).catch(() => {});
+            const targetTurnId = activeTurnId;
+            void request(
+              'turn/interrupt',
+              { sessionId: museSessionId, ...(targetTurnId ? { turnId: targetTurnId } : {}) },
+              2_000,
+            ).catch(() => {});
             if (!cancelFallbackTimer) {
               cancelFallbackTimer = setTimeout(() => {
                 if (activeTurn === myTurn) {
@@ -1383,6 +1394,7 @@ export class MuseAgentDriver implements AgentDriver {
           };
           clearTurnTracking();
           activeTurn = myTurn;
+          activeTurnInterruptFn = onAbort;
           signal.addEventListener('abort', onAbort, { once: true });
           const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
           handoffPrefix = '';
@@ -1535,13 +1547,21 @@ export class MuseAgentDriver implements AgentDriver {
         });
       },
       interrupt: async () => {
-        await request('turn/interrupt', { sessionId: museSessionId }, 2_000);
+        if (closed || stopping || disconnected) {
+          throw new Error(
+            disconnected && !closed && !stopping
+              ? `Muse CLI disconnected${disconnectSuffix()}`
+              : `Muse session "${sessionOpts.sessionId}" is closed`,
+          );
+        }
+        activeTurnInterruptFn?.();
       },
       stop: async () => {
         if (stopPromise) return stopPromise;
         stopPromise = (async () => {
           if (closed) return;
           stopping = true;
+          activeTurnInterruptFn = null;
           clearAllHardCancelTimers();
           sessionAbort.abort();
           for (const ac of inflightApprovals.values()) {

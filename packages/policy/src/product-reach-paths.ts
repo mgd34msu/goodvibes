@@ -202,20 +202,72 @@ export function lineHasOrderedMatch(text: string, headRe: RegExp, tailRe: RegExp
   return false;
 }
 
+const RECURSIVE_CMD_VALUE_SHORT_CHARS = new Set(['I', 'T', 'w']);
+const RECURSIVE_CMD_VALUE_LONG_FLAGS = new Set([
+  '--ignore', '--hide', '--tabsize', '--width', '--block-size', '--format',
+  '--indicator-style', '--quoting-style', '--sort', '--time', '--time-style',
+  '--reference', '--from',
+]);
+const RECURSIVE_CMD_BOOL_SHORT_CHARS = new Set([
+  'a', 'A', 'b', 'B', 'c', 'C', 'd', 'D', 'f', 'F', 'g', 'G', 'h', 'H', 'i',
+  'k', 'l', 'L', 'm', 'n', 'N', 'o', 'p', 'q', 'Q', 'r', 's', 'S', 't', 'u',
+  'U', 'v', 'x', 'X', 'Z', '1', '@', 'P',
+]);
+const RECURSIVE_CMD_BOOL_LONG_FLAGS = new Set([
+  '--all', '--almost-all', '--author', '--escape', '--directory', '--dired',
+  '--classify', '--file-type', '--full-time', '--group-directories-first',
+  '--no-group', '--human-readable', '--si', '--dereference-command-line',
+  '--dereference-command-line-symlink-to-dir', '--inode', '--kibibytes',
+  '--dereference', '--numeric-uid-gid', '--literal', '--quote-name', '--reverse',
+  '--size', '--zero', '--changes', '--silent', '--quiet', '--verbose',
+  '--no-preserve-root', '--preserve-root', '--no-dereference', '--context',
+  '--help', '--version',
+]);
+
 export function hasRecursiveFlag(args: readonly string[], argBuiltFlags?: readonly boolean[]): boolean {
+  let prevFlagCouldTakeValue = false;
   for (let i = 0; i < args.length; i += 1) {
     const clean = args[i]!.replace(/^["']|["']$/g, '');
-    if (clean === '--') break;
+    if (clean === '--') {
+      if (prevFlagCouldTakeValue) {
+        prevFlagCouldTakeValue = false;
+        continue;
+      }
+      break;
+    }
+    prevFlagCouldTakeValue = false;
     // Dynamic pre-`--` token (e.g. `F=-R; ls "$F" ~`) may expand to `-R` / `--recursive`: fail closed.
     if (argBuiltFlags?.[i]) return true;
+    if (!clean.startsWith('-') || clean === '-') continue;
     // In GNU ls/dir/vdir/chmod/chown/chgrp, `--rec` is the shortest unambiguous prefix of `--recursive`
     // (avoiding `--reverse` in ls and `--reference` in chmod/chown/chgrp).
-    // Short clusters may include digits or symbols (e.g. `ls -1R`, `ls -R1`, macOS `ls -@R`).
-    if (
-      matchesBoolLongOpt(clean, '--recursive', 5)
-      || (!clean.startsWith('--') && /^-[^\s-]*R/.test(clean))
-    ) {
+    if (matchesBoolLongOpt(clean, '--recursive', 5)) {
       return true;
+    }
+    if (clean.startsWith('--')) {
+      if (!clean.includes('=')) {
+        if (RECURSIVE_CMD_VALUE_LONG_FLAGS.has(clean)) {
+          if (i + 1 < args.length) i += 1;
+          continue;
+        }
+        if (!RECURSIVE_CMD_BOOL_LONG_FLAGS.has(clean)) {
+          prevFlagCouldTakeValue = true;
+        }
+      }
+      continue;
+    }
+    // Short clusters may include digits or symbols (e.g. `ls -1R`, `ls -R1`, macOS `ls -@R`).
+    for (let pos = 1; pos < clean.length; pos += 1) {
+      const ch = clean[pos]!;
+      if (ch === 'R') return true;
+      if (RECURSIVE_CMD_VALUE_SHORT_CHARS.has(ch)) {
+        if (pos === clean.length - 1 && i + 1 < args.length) i += 1;
+        break;
+      }
+      if (!RECURSIVE_CMD_BOOL_SHORT_CHARS.has(ch)) {
+        prevFlagCouldTakeValue = true;
+        break;
+      }
     }
   }
   return false;
@@ -598,6 +650,7 @@ export const NESTED_COMMAND_CONTAINER_KEYS: ReadonlySet<string> = new Set([
   'working_dir',
   'workingDirectory',
   'env',
+  'environment',
   'metadata',
   'subject',
 ]);
@@ -1869,11 +1922,34 @@ export function recordProgramWritesForScriptCheck(
   }
 
   if (p === 'sort') {
+    const SORT_VALUE_SHORTS = new Set(['k', 't', 'S', 'T']);
+    const SORT_BOOL_SHORTS = new Set(['b', 'c', 'C', 'd', 'f', 'g', 'h', 'i', 'm', 'M', 'n', 'r', 'R', 's', 'u', 'V', 'z']);
+    const SORT_VALUE_LONGS = new Set([
+      '--key', '--field-separator', '--buffer-size', '--temporary-directory',
+      '--compress-program', '--random-source', '--batch-size', '--files0-from',
+      '--sort', '--parallel',
+    ]);
+    const SORT_BOOL_LONGS = new Set([
+      '--ignore-leading-blanks', '--dictionary-order', '--ignore-case',
+      '--general-numeric-sort', '--ignore-nonprinting', '--month-sort',
+      '--human-numeric-sort', '--numeric-sort', '--random-sort', '--reverse',
+      '--version-sort', '--check', '--merge', '--stable', '--unique',
+      '--zero-terminated', '--debug', '--help', '--version',
+    ]);
     let afterDash = false;
+    let prevFlagCouldTakeValue = false;
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i]!;
       const built = Boolean(prog.words[i + 1]?.built);
-      if (!afterDash && a === '--') { afterDash = true; continue; }
+      if (!afterDash && a === '--') {
+        if (prevFlagCouldTakeValue) {
+          prevFlagCouldTakeValue = false;
+          continue;
+        }
+        afterDash = true;
+        continue;
+      }
+      prevFlagCouldTakeValue = false;
       if (afterDash || !a.startsWith('-') || a.length <= 1) continue;
       if (built) { state.opaqueWrite = true; continue; }
       const sortOutOpt = matchLongOpt(a, '--output', 3);
@@ -1884,15 +1960,34 @@ export function recordProgramWritesForScriptCheck(
         }
       } else if (sortOutOpt !== null && sortOutOpt.hasEq) {
         recordSameCommandWriteTarget(sortOutOpt.eqValue ?? '', built, cwd, cwdOpaque, state, homeDir);
-      } else if (!a.startsWith('--')) {
-        const oIdx = a.indexOf('o', 1);
-        if (oIdx > 0) {
-          const attached = a.slice(oIdx + 1);
-          if (attached.length > 0) {
-            recordSameCommandWriteTarget(attached, built, cwd, cwdOpaque, state, homeDir);
-          } else if (i + 1 < args.length) {
-            recordSameCommandWriteTarget(args[i + 1], Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
-            i += 1;
+      } else if (a.startsWith('--')) {
+        if (!a.includes('=')) {
+          if (SORT_VALUE_LONGS.has(a)) {
+            if (i + 1 < args.length) i += 1;
+          } else if (!SORT_BOOL_LONGS.has(a)) {
+            prevFlagCouldTakeValue = true;
+          }
+        }
+      } else {
+        for (let j = 1; j < a.length; j += 1) {
+          const ch = a[j]!;
+          if (ch === 'o') {
+            const attached = a.slice(j + 1);
+            if (attached.length > 0) {
+              recordSameCommandWriteTarget(attached, built, cwd, cwdOpaque, state, homeDir);
+            } else if (i + 1 < args.length) {
+              recordSameCommandWriteTarget(args[i + 1], Boolean(prog.words[i + 2]?.built), cwd, cwdOpaque, state, homeDir);
+              i += 1;
+            }
+            break;
+          }
+          if (SORT_VALUE_SHORTS.has(ch)) {
+            if (j === a.length - 1 && i + 1 < args.length) i += 1;
+            break;
+          }
+          if (!SORT_BOOL_SHORTS.has(ch)) {
+            prevFlagCouldTakeValue = true;
+            break;
           }
         }
       }

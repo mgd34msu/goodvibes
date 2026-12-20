@@ -191,7 +191,7 @@ describe('Daemon integration wiring regressions', () => {
           api.registerChannelPlugin({
             id: 'ext-chan',
             surface: 'ext-chat',
-            webhookPath: '/api/ext/chat-hook',
+            webhookPath: '/api/plugins/channels/chat-hook',
             handleWebhook: (body, headers) => ({
               received: body,
               action: headers['x-goodvibes-channel-action'] || 'webhook',
@@ -293,7 +293,7 @@ describe('Daemon integration wiring regressions', () => {
       expect(gw.result?.result).toEqual({ pong: true, echo: 'hi-gw' });
 
       // 2. Channel plugin HTTP webhook route + outbound RPC
-      const hookRes = await fetch(`${daemon.url}/api/ext/chat-hook`, {
+      const hookRes = await fetch(`${daemon.url}/api/plugins/channels/chat-hook`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ hello: 'channel' }),
@@ -329,14 +329,16 @@ describe('Daemon integration wiring regressions', () => {
       const routed = await daemon.pluginHost.routeVirtualModel('smart-router', { sessionId: 'sess-1' });
       expect(routed?.targetModel).toBe('acme-llm/acme-fast');
 
-      // 4. Policy-pack top-level neverRunPatterns enforced
+      // 4. Policy-pack top-level neverRunPatterns enforced via volatile policy-pack overlay (never leaking into owner permissions.neverRun.list)
+      expect(daemon.engine.policy.listPolicyPackNeverRunPatterns().some((p) => p.pattern === 'forbidden-pack-cmd')).toBe(true);
+      expect(daemon.engine.policy.checkNeverRun('forbidden-pack-cmd --run')).toMatch(/Blocked by policy pack/i);
       const neverRunList = await rpc<{ readonly patterns: readonly { pattern: string }[] }>(
         daemon.url,
         daemon.token,
         'permissions.neverRun.list',
       );
       expect(neverRunList.ok).toBe(true);
-      expect(neverRunList.result?.patterns.some((p) => p.pattern === 'forbidden-pack-cmd')).toBe(true);
+      expect(neverRunList.result?.patterns.some((p) => p.pattern === 'forbidden-pack-cmd')).toBe(false);
 
       // 5. Late-enabling mod-skills replays already-activated skill bundle, and unloading deletes its skills
       expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-skills', enabled: true })).ok).toBe(true);
@@ -528,35 +530,53 @@ describe('Daemon integration wiring regressions', () => {
       expect(dispatchRes.result?.output).toEqual({ text: 'copied-live' });
       ws.close();
 
-      // Mint a second single-use gvcont_ continuation token -> POST /api/browser-session -> GET /api/events?compact=1
-      const cont2 = await rpc<{ readonly continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {
-        deviceId,
-        principalId: 'phone-1',
-        targetSurface: 'web',
-        scopes: ['session:read'],
-      });
-      expect(cont2.ok).toBe(true);
-      const sessRes = await fetch(`${daemon.url}/api/browser-session`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${cont2.result!.continuationToken}` },
-      });
-      expect(sessRes.status).toBe(200);
-      const setCookie = sessRes.headers.get('set-cookie') ?? '';
-      const cookiePair = setCookie.split(';')[0]!;
-      expect(cookiePair.startsWith('gv_session=')).toBe(true);
+      // Create a project + session so the restricted `session:read` snapshot contains repeated IDs
+      // (projectId / driverId) for `?compact=1` wire interning even with host fleet nodes stripped.
+      const sseWsDir = makeTempDir('gv-cont-sse-ws-');
+      try {
+        const sseProj = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'project.upsert', {
+          name: 'SseCompactProj',
+          path: sseWsDir,
+        });
+        expect(sseProj.ok).toBe(true);
+        const sseSess = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'session.create', {
+          projectId: sseProj.result!.id,
+          title: 'SseCompactSess',
+        });
+        expect(sseSess.ok).toBe(true);
 
-      const sseAbort = new AbortController();
-      const sseRes = await fetch(`${daemon.url}/api/events?compact=1`, {
-        headers: { cookie: cookiePair, origin: daemon.url },
-        signal: sseAbort.signal,
-      });
-      expect(sseRes.status).toBe(200);
-      const reader = sseRes.body!.getReader();
-      const firstChunk = await reader.read();
-      const sseText = new TextDecoder().decode(firstChunk.value);
-      sseAbort.abort();
-      expect(sseText).toContain('event: snapshot');
-      expect(sseText).toContain('"$ids"');
+        // Mint a second single-use gvcont_ continuation token -> POST /api/browser-session -> GET /api/events?compact=1
+        const cont2 = await rpc<{ readonly continuationToken: string }>(daemon.url, daemon.token, 'pairing.continuation.mint', {
+          deviceId,
+          principalId: 'phone-1',
+          targetSurface: 'web',
+          scopes: ['session:read'],
+        });
+        expect(cont2.ok).toBe(true);
+        const sessRes = await fetch(`${daemon.url}/api/browser-session`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${cont2.result!.continuationToken}` },
+        });
+        expect(sessRes.status).toBe(200);
+        const setCookie = sessRes.headers.get('set-cookie') ?? '';
+        const cookiePair = setCookie.split(';')[0]!;
+        expect(cookiePair.startsWith('gv_session=')).toBe(true);
+
+        const sseAbort = new AbortController();
+        const sseRes = await fetch(`${daemon.url}/api/events?compact=1`, {
+          headers: { cookie: cookiePair, origin: daemon.url },
+          signal: sseAbort.signal,
+        });
+        expect(sseRes.status).toBe(200);
+        const reader = sseRes.body!.getReader();
+        const firstChunk = await reader.read();
+        const sseText = new TextDecoder().decode(firstChunk.value);
+        sseAbort.abort();
+        expect(sseText).toContain('event: snapshot');
+        expect(sseText).toContain('"$ids"');
+      } finally {
+        rmSync(sseWsDir, { recursive: true, force: true });
+      }
     } finally {
       await daemon.stop();
       rmSync(dataDir, { recursive: true, force: true });
@@ -687,7 +707,8 @@ describe('Daemon integration wiring regressions', () => {
       expect(resumeRes.ok).toBe(true);
       await allDrained;
       expect(daemon.sink.listQueued(sessionId).length).toBe(0);
-      expect(receivedPrompts).toEqual(['first-turn', 'queued-while-running', 'steered-while-paused']);
+      // fleet.steer while paused priority-enqueues at position 0 so steer runs ahead of previously queued turns on resume
+      expect(receivedPrompts).toEqual(['first-turn', 'steered-while-paused', 'queued-while-running']);
 
       // Manual session.compact with assistant tool metadata + pendingContextEdits
       const sess2 = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'session.create', {
@@ -957,7 +978,7 @@ describe('Daemon integration wiring regressions', () => {
       const waProf = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'channels.upsertProfile', {
         label: 'WA Test',
         kind: 'whatsapp',
-        target: 'phone123:*',
+        target: '100200300400:*',
         enabled: true,
       });
       expect(waProf.ok).toBe(true);
@@ -966,9 +987,15 @@ describe('Daemon integration wiring regressions', () => {
         entry: [{
           changes: [{
             value: {
-              metadata: { phone_number_id: 'phone123' },
+              metadata: { phone_number_id: '100200300400' },
               contacts: [{ wa_id: '15551234567', profile: { name: 'Alice' } }],
-              messages: [{ id: 'wamid_1', from: '15551234567', type: 'text', text: { body: 'hello via op ref' } }],
+              messages: [{
+                id: 'wamid_1',
+                from: '15551234567',
+                timestamp: String(Math.floor(Date.now() / 1000)),
+                type: 'text',
+                text: { body: 'hello via op ref' },
+              }],
             },
           }],
         }],

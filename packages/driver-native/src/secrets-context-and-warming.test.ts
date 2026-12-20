@@ -162,6 +162,8 @@ describe('NativeAgentDriver async op:// secrets, message IDs, empty tierModels g
         cwd: '/tmp',
         model: 'openai/gpt-4.1',
         history: [
+          { id: 'msg_prior_u0', role: 'user', content: 'anchor user prompt' },
+          { id: 'msg_prior_a0', role: 'assistant', content: 'anchor assistant answer' },
           { id: 'msg_prior_u1', role: 'user', content: 'old noisy prompt' },
           { id: 'msg_prior_a1', role: 'assistant', content: 'old noisy answer' },
         ],

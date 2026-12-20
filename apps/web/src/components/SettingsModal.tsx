@@ -15,7 +15,7 @@ import {
   openExternalUrl,
   type DesktopInfo,
 } from '../lib/desktop-bridge.ts';
-import { renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -277,6 +277,23 @@ export function SettingsModal(props: {
     readonly run: () => Promise<void>;
   } | null>(null);
   const portalTarget = useModalPortalTarget();
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default' });
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open, onClose]);
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
     mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
 
@@ -483,8 +500,8 @@ export function SettingsModal(props: {
   const activeMeta = SETTINGS_SECTION_META[section];
 
   const settingsBackdrop = (
-    <div className="gv-modal-backdrop" onClick={onClose}>
-      <div className="gv-modal gv-settings-modal" role="dialog" aria-modal="true" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
+    <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
+      <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-settings-modal" role="dialog" aria-modal="true" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
         <div className="gv-settings-body">
           <nav className="gv-settings-nav" aria-label="Settings sections">
             <div className="gv-settings-search">

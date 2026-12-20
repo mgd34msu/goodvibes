@@ -215,9 +215,14 @@ const LOCAL_PROVIDERS: ReadonlySet<string> = new Set([
   'local',
 ]);
 
-function isLocalProviderId(providerId: string): boolean {
+function isLocalProviderId(providerId: string, extraLocalProviderIds?: ReadonlySet<string>): boolean {
   const lower = providerId.toLowerCase();
-  return LOCAL_PROVIDERS.has(lower) || lower.startsWith('custom:') || lower.startsWith('local-endpoint-');
+  return (
+    LOCAL_PROVIDERS.has(lower)
+    || Boolean(extraLocalProviderIds?.has(lower))
+    || lower.startsWith('custom:')
+    || lower.startsWith('local-endpoint-')
+  );
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -252,10 +257,11 @@ function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null
   const family = typeof rec['family'] === 'string' && rec['family'].trim() ? rec['family'].trim() : undefined;
   const contextWindow = asFiniteNumber(rec['contextWindow']);
   const maxOutputTokens = asFiniteNumber(rec['maxOutputTokens']);
-  const inputPerMTok = asFiniteNumber(rec['inputPerMTok']);
-  const outputPerMTok = asFiniteNumber(rec['outputPerMTok']);
-  const cacheReadPerMTok = asFiniteNumber(rec['cacheReadPerMTok']);
-  const cacheWritePerMTok = asFiniteNumber(rec['cacheWritePerMTok']);
+  const stripStoredPaidRates = pricingTier === 'subscription' || isLocalProviderId(provider);
+  const inputPerMTok = stripStoredPaidRates ? undefined : asFiniteNumber(rec['inputPerMTok']);
+  const outputPerMTok = stripStoredPaidRates ? undefined : asFiniteNumber(rec['outputPerMTok']);
+  const cacheReadPerMTok = stripStoredPaidRates ? undefined : asFiniteNumber(rec['cacheReadPerMTok']);
+  const cacheWritePerMTok = stripStoredPaidRates ? undefined : asFiniteNumber(rec['cacheWritePerMTok']);
   const releaseDate = typeof rec['releaseDate'] === 'string' && rec['releaseDate'].trim() ? rec['releaseDate'].trim() : undefined;
   const capsRec = asRecord(rec['capabilities']);
   const capabilities: ModelCatalogCapabilities | undefined = capsRec
@@ -361,12 +367,13 @@ export function canonicalModelSlug(bareModelName: string): string {
  */
 export function buildSyntheticMultiProviderModels(
   directModels: readonly ModelCatalogRecord[],
+  extraLocalProviderIds?: ReadonlySet<string>,
 ): ModelCatalogRecord[] {
   const groups = new Map<string, ModelCatalogRecord[]>();
   for (const m of directModels) {
     if (m.provider === SYNTHETIC_MULTI_PROVIDER_ID) continue;
     if (m.pricingTier !== 'free' && m.pricingTier !== 'paid' && m.pricingTier !== 'subscription') continue;
-    if (isLocalProviderId(m.provider)) continue;
+    if (isLocalProviderId(m.provider, extraLocalProviderIds)) continue;
     const slug = canonicalModelSlug(m.bareModelName);
     if (!slug || slug === 'auto' || slug === 'default' || slug === 'local-model') continue;
     const key = `${slug}\0${m.pricingTier}`;
@@ -493,9 +500,10 @@ function inferPricingTier(
   modelId: string,
   inputPerMTok?: number,
   outputPerMTok?: number,
+  extraLocalProviderIds?: ReadonlySet<string>,
 ): ModelCatalogPricingTier {
   if (SUBSCRIPTION_PROVIDERS.has(providerId)) return 'subscription';
-  if (isLocalProviderId(providerId)) return 'free';
+  if (isLocalProviderId(providerId, extraLocalProviderIds)) return 'free';
   if (modelId.toLowerCase().endsWith(':free')) return 'free';
   if (inputPerMTok === 0 && outputPerMTok === 0) return 'free';
   if ((inputPerMTok !== undefined && inputPerMTok > 0) || (outputPerMTok !== undefined && outputPerMTok > 0)) return 'paid';
@@ -584,20 +592,22 @@ export function parseModelsDevApiJson(
       const family = typeof m['family'] === 'string' && m['family'].trim() ? m['family'].trim() : undefined;
       const releaseDate = typeof m['release_date'] === 'string' && m['release_date'].trim() ? m['release_date'].trim() : undefined;
 
+      const entryPricingTier = inferPricingTier(providerId, rawId, inputPerMTok, outputPerMTok);
+      const omitPaidRates = entryPricingTier === 'subscription' || isLocalProviderId(providerId);
       entries.push({
         id: qualified,
         rawId,
         provider: providerId,
         displayName,
         ...(family ? { family } : {}),
-        pricingTier: inferPricingTier(providerId, rawId, inputPerMTok, outputPerMTok),
+        pricingTier: entryPricingTier,
         qualityTier: inferQualityTier(rawId, inputPerMTok, reasoning),
         ...(contextWindow && contextWindow > 0 ? { contextWindow: Math.floor(contextWindow) } : {}),
         ...(maxOutputTokens && maxOutputTokens > 0 ? { maxOutputTokens: Math.floor(maxOutputTokens) } : {}),
-        ...(inputPerMTok !== undefined ? { inputPerMTok } : {}),
-        ...(outputPerMTok !== undefined ? { outputPerMTok } : {}),
-        ...(cacheReadPerMTok !== undefined ? { cacheReadPerMTok } : {}),
-        ...(cacheWritePerMTok !== undefined ? { cacheWritePerMTok } : {}),
+        ...(!omitPaidRates && inputPerMTok !== undefined ? { inputPerMTok } : {}),
+        ...(!omitPaidRates && outputPerMTok !== undefined ? { outputPerMTok } : {}),
+        ...(!omitPaidRates && cacheReadPerMTok !== undefined ? { cacheReadPerMTok } : {}),
+        ...(!omitPaidRates && cacheWritePerMTok !== undefined ? { cacheWritePerMTok } : {}),
         capabilities: {
           ...(toolCalling ? { toolCalling: true } : {}),
           ...(reasoning ? { reasoning: true } : {}),
@@ -799,7 +809,17 @@ export class ModelCatalogService {
     opts: { readonly providerId?: string | undefined; readonly includeUnconfigured?: boolean | undefined } = {},
   ): ModelCatalogSnapshot {
     const providerById = new Map<string, BuiltinProviderSpec & { readonly configured: boolean }>();
-    for (const p of providers) providerById.set(p.id.toLowerCase(), p);
+    const localProviderIds = new Set<string>(LOCAL_PROVIDERS);
+    for (const p of providers) {
+      const pid = p.id.toLowerCase();
+      // Never let a duplicate/colliding entry overwrite an earlier built-in provider specification.
+      if (!providerById.has(pid)) {
+        providerById.set(pid, p);
+      }
+      if (p.localOnly || isLocalProviderId(pid)) {
+        localProviderIds.add(pid);
+      }
+    }
 
     const filterProvider = opts.providerId?.trim().toLowerCase();
     const filterIsMulti = filterProvider === SYNTHETIC_MULTI_PROVIDER_ID;
@@ -829,30 +849,42 @@ export class ModelCatalogService {
       const md = mdById.get(key) ?? (providerId === 'openai-codex' ? mdById.get(`openai/${rawId.toLowerCase()}`) : undefined);
       const bareModelName = extractBareModelName(providerId, qualifiedId);
       if (md) {
+        const effectiveTier: ModelCatalogPricingTier = SUBSCRIPTION_PROVIDERS.has(providerId)
+          ? 'subscription'
+          : isLocalProviderId(providerId, localProviderIds)
+            ? 'free'
+            : md.pricingTier;
+        const stripRates =
+          effectiveTier === 'subscription'
+          || isLocalProviderId(providerId, localProviderIds)
+          || (effectiveTier === 'free' && ((md.inputPerMTok ?? 0) > 0 || (md.outputPerMTok ?? 0) > 0));
+        const {
+          inputPerMTok: _inRate,
+          outputPerMTok: _outRate,
+          cacheReadPerMTok: _crRate,
+          cacheWritePerMTok: _cwRate,
+          ...mdBase
+        } = md;
         return {
-          ...md,
+          ...(stripRates ? mdBase : md),
           id: qualifiedId,
           rawId,
           bareModelName,
           provider: providerId,
-          pricingTier: SUBSCRIPTION_PROVIDERS.has(providerId)
-            ? 'subscription'
-            : isLocalProviderId(providerId)
-              ? 'free'
-              : md.pricingTier,
+          pricingTier: effectiveTier,
           source,
           available,
           ...(listedAt !== undefined ? { listedAt } : {}),
         };
       }
-      const pricing = resolveModelPricing(qualifiedId);
+      const pricing = resolveModelPricing(qualifiedId, { localProviderIds });
       const rawRates = pricing.status === 'priced' ? pricing.rates : undefined;
       const pricingTier: ModelCatalogPricingTier =
         pricing.status === 'subscription' || SUBSCRIPTION_PROVIDERS.has(providerId)
           ? 'subscription'
           : rawRates
-            ? inferPricingTier(providerId, rawId, rawRates.inputPerMTok, rawRates.outputPerMTok)
-            : inferPricingTier(providerId, rawId);
+            ? inferPricingTier(providerId, rawId, rawRates.inputPerMTok, rawRates.outputPerMTok, localProviderIds)
+            : inferPricingTier(providerId, rawId, undefined, undefined, localProviderIds);
       // Never attach paid cross-provider rates to subscription or free-tier catalog entries.
       const attachRates =
         rawRates && pricingTier !== 'subscription'
@@ -963,7 +995,7 @@ export class ModelCatalogService {
     const directModels = [...merged.values()];
     const syntheticModels =
       !filterProvider || filterIsMulti
-        ? buildSyntheticMultiProviderModels(directModels).filter((m) => includeUnconfigured || m.available)
+        ? buildSyntheticMultiProviderModels(directModels, localProviderIds).filter((m) => includeUnconfigured || m.available)
         : [];
 
     const models = (filterIsMulti ? [...syntheticModels] : [...syntheticModels, ...directModels]).sort((a, b) => {
@@ -1333,11 +1365,31 @@ export class ModelCatalogService {
                 ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
                 ...(this.options.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
               });
-              if (models.length === 0) return;
               if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
                 return;
               }
               const latestPrev = this.loadProviderCacheFromDisk(pid) ?? prev;
+              if (models.length === 0) {
+                // Local server stopped or unloaded all models: evict stale memory & disk cache!
+                const removed = latestPrev?.models.length ?? 0;
+                totalRemoved += removed;
+                this.providerLastCommittedSeq.set(pid, mySeq);
+                this.providerCaches.delete(pid);
+                const cachePath = this.getProviderCachePath(pid);
+                if (cachePath) {
+                  try { rmSync(cachePath, { force: true }); } catch { /* non-fatal */ }
+                }
+                updatedLocalIds.add(pid);
+                this.lastReports.set(pid, {
+                  providerId: pid,
+                  count: 0,
+                  source: 'live',
+                  added: 0,
+                  removed,
+                  listedAt: this.now(),
+                });
+                return;
+              }
               const unique = [...new Set(models.map((m) => qualifyModel(pid, m)).filter(Boolean))];
               const prevSet = new Set((latestPrev?.models ?? []).map((m) => m.toLowerCase()));
               const nextSet = new Set(unique.map((m) => m.toLowerCase()));

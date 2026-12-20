@@ -751,6 +751,10 @@ export async function serveOperatorMcp(
     }
     if (!discardUntilNewline && buf.trim()) dispatch(buf);
     await Promise.allSettled([...pending]);
+  } catch (err) {
+    server.core.abortAll();
+    await Promise.allSettled([...pending]);
+    throw err;
   } finally {
     reader.releaseLock();
   }
@@ -1128,6 +1132,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         session.streams.delete(handle);
         allStreams.delete(handle);
         if (session.isLegacy) {
+          core.abortSession(session.id);
           sessions.delete(session.id);
         }
         try { controllerRef?.close(); } catch { /* already closed */ }

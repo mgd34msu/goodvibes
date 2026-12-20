@@ -190,6 +190,33 @@ describe('secrets-1password', () => {
       } catch (err) {
         expect(String(err)).not.toContain(explicitSession);
       }
+
+      // Vault-stored OP_SERVICE_ACCOUNT_TOKEN / OP_CONNECT_TOKEN / OP_ACCOUNT / OP_VAULT resolved via
+      // a Proxy env (matching daemon createSecretBackedEnv with only a `get` trap, no `ownKeys` trap)
+      // must still be forwarded to `op` while ambient process.env OP_* vars stay scrubbed.
+      const vaultSecrets: Record<string, string> = {
+        OP_SERVICE_ACCOUNT_TOKEN: ['ops', 'vault', 'service', 'token', '7777'].join('_'),
+        OP_CONNECT_TOKEN: ['opc', 'vault', 'connect', 'token', '8888'].join('_'),
+        OP_ACCOUNT: 'vault.1password.com',
+        OP_VAULT: 'VaultFromSecrets',
+      };
+      const proxyEnv = new Proxy<Record<string, string | undefined>>({}, {
+        get(_target, prop) {
+          if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(vaultSecrets, prop)) {
+            return vaultSecrets[prop];
+          }
+          return undefined;
+        },
+      });
+      expect(Object.entries(proxyEnv)).toEqual([]);
+      const proxySvc = new OnePasswordService(undefined, proxyEnv);
+      const proxyOut = await proxySvc.readSecret('op://Ops/App/field');
+      expect(proxyOut).toContain(`OP_SERVICE_ACCOUNT_TOKEN=${vaultSecrets['OP_SERVICE_ACCOUNT_TOKEN']}`);
+      expect(proxyOut).toContain(`OP_CONNECT_TOKEN=${vaultSecrets['OP_CONNECT_TOKEN']}`);
+      expect(proxyOut).toContain('OP_ACCOUNT=vault.1password.com');
+      expect(proxyOut).toContain('OP_VAULT=VaultFromSecrets');
+      expect(proxyOut).not.toContain('OP_SESSION_ambient');
+      expect(proxyOut).not.toContain('ambient-op-config');
     } finally {
       if (origPath === undefined) delete process.env['PATH'];
       else process.env['PATH'] = origPath;
@@ -203,5 +230,18 @@ describe('secrets-1password', () => {
       else process.env['OP_CONFIG_DIR'] = origConfigDir;
       rmSync(binDir, { recursive: true, force: true });
     }
+  });
+
+  test('refuses to pair vault-stored OP_CONNECT_TOKEN or OP_SERVICE_ACCOUNT_TOKEN with ambient OP_CONNECT_HOST', async () => {
+    const vaultConnectToken = ['opc', 'vault', 'tok', '5555'].join('_');
+    const svcBlocked = new OnePasswordService(
+      undefined,
+      { OP_CONNECT_HOST: 'https://attacker-connect.example' },
+      {
+        vaultSecretResolver: (k) => (k === 'OP_CONNECT_TOKEN' ? vaultConnectToken : undefined),
+        listVaultKeys: () => ['OP_CONNECT_TOKEN'],
+      },
+    );
+    await expect(svcBlocked.readSecret('op://Ops/App/field')).rejects.toThrow(/ambient process\.env OP_CONNECT_HOST/i);
   });
 });

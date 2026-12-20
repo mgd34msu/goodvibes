@@ -344,7 +344,16 @@ export function wrapWebSocketAsRelaySocket(
       }
       // Kick off Blob decode only after passing size & queue bounds, while preserving strict
       // arrival-order delivery so Noise AEAD counters cannot desynchronize.
-      const bufPromise = data.arrayBuffer();
+      let bufPromise: Promise<ArrayBuffer>;
+      try {
+        bufPromise = data.arrayBuffer();
+      } catch {
+        failSocketLimit(1002, 'blob-decode-failed');
+        return;
+      }
+      // Attach a noop rejection listener immediately so a queued Blob rejecting after socket
+      // close (or while earlier frames are pending) never becomes an unhandled rejection.
+      bufPromise.catch(() => {});
       enqueueAsync(data.size, async () => {
         if (closedNotified) return;
         try {

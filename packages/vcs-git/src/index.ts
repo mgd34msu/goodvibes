@@ -1,13 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type CheckpointRecord, type GoodVibesModule } from '@goodvibes/contracts';
-import { assertSafeWorkspaceDir, buildSanitizedEnv, runContained } from '@goodvibes/sandbox';
+import {
+  assertSafeWorkspaceDir,
+  buildSanitizedEnv,
+  FORBIDDEN_SYSTEM_PREFIXES,
+  FORBIDDEN_SYSTEM_ROOTS,
+  isV4GoodVibesWorktreePath,
+  listGoodVibesProductHomes,
+  runContained,
+  spawnContainedProcess,
+} from '@goodvibes/sandbox';
 import {
   buildHardenedGitArgs,
   buildHardenedGitEnv,
+  discoverRepoLayout,
   GitHardeningError,
   parseStrictGitPointerPath,
 } from './hardening.ts';
@@ -50,7 +60,14 @@ export interface RollbackSyncResult {
   readonly removedFiles?: readonly string[] | undefined;
 }
 
-export interface WorktreeDiffOptions {
+export interface VcsContainmentOptions {
+  /** Require OS-level containment (`boundary: 'required'`, `useBubblewrap: true`) for spawned `git` processes. */
+  readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  /** Prefer OS sandbox containment (`useBubblewrap: true`) even when not strictly required by policy. */
+  readonly useBubblewrap?: boolean | undefined;
+}
+
+export interface WorktreeDiffOptions extends VcsContainmentOptions {
   readonly maxDiffBytes?: number | undefined;
 }
 
@@ -61,7 +78,7 @@ export interface WorktreeDiffResult {
   readonly truncated: boolean;
 }
 
-export interface MergeWorktreeBranchOptions {
+export interface MergeWorktreeBranchOptions extends VcsContainmentOptions {
   readonly strategy?: 'ff-only' | 'merge' | 'squash' | undefined;
   readonly commitMessage?: string | undefined;
 }
@@ -70,7 +87,7 @@ export type MergeWorktreeBranchResult =
   | { readonly ok: true; readonly mergedCommit: string }
   | { readonly ok: false; readonly conflictFiles: readonly string[]; readonly error: string };
 
-export interface RemoveManagedWorktreeOptions {
+export interface RemoveManagedWorktreeOptions extends VcsContainmentOptions {
   readonly deleteBranch?: boolean | undefined;
   readonly branchName?: string | undefined;
   readonly force?: boolean | undefined;
@@ -81,7 +98,7 @@ export interface RemoveManagedWorktreeResult {
   readonly deletedBranch?: string | undefined;
 }
 
-export interface PruneOrphanManagedWorktreesOptions {
+export interface PruneOrphanManagedWorktreesOptions extends VcsContainmentOptions {
   readonly minAgeMs?: number | undefined;
   readonly nowMs?: number | undefined;
   readonly deleteBranches?: boolean | undefined;
@@ -96,7 +113,7 @@ export interface PruneOrphanManagedWorktreesResult {
   readonly errors: readonly { readonly worktreePath: string; readonly error: string }[];
 }
 
-export interface PruneHiddenCheckpointsOptions {
+export interface PruneHiddenCheckpointsOptions extends VcsContainmentOptions {
   readonly maxRefsPerSession?: number | undefined;
   readonly maxTotalRefs?: number | undefined;
   readonly maxAgeMs?: number | undefined;
@@ -224,10 +241,154 @@ export function isMarkedProductWorktree(worktreePath: string): boolean {
   }
 }
 
-interface GitExecOptions {
+interface GitExecOptions extends VcsContainmentOptions {
   readonly env?: Record<string, string | undefined> | undefined;
   readonly maxOutputBytes?: number | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly extraRwBinds?: readonly string[] | undefined;
+  readonly extraRoBinds?: readonly string[] | undefined;
+  /** Optional sandbox working directory override (used when binding `~/.goodvibes/v4/worktrees/<id>` as primary `cwd` while targeting another repo with `git -C`). */
+  readonly sandboxCwd?: string | undefined;
+}
+
+function pickContainment(opts?: VcsContainmentOptions): VcsContainmentOptions {
+  if (!opts) return {};
+  return {
+    ...(opts.requireOsContainment !== undefined ? { requireOsContainment: opts.requireOsContainment } : {}),
+    ...(opts.useBubblewrap !== undefined ? { useBubblewrap: opts.useBubblewrap } : {}),
+  };
+}
+
+function isContainmentRequested(opts?: VcsContainmentOptions): boolean {
+  const req = typeof opts?.requireOsContainment === 'function'
+    ? Boolean(opts.requireOsContainment())
+    : Boolean(opts?.requireOsContainment);
+  return req || Boolean(opts?.useBubblewrap);
+}
+
+function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
+  const candNorm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+  const ancNorm = ancestor.length > 1 ? ancestor.replace(/\/+$/, '') : ancestor;
+  if (candNorm === ancNorm) return true;
+  const rel = relative(ancNorm, candNorm);
+  return rel !== '' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
+}
+
+function canBindExtraRwDir(dirPath: string): boolean {
+  let realDir: string;
+  try {
+    realDir = realpathSync(dirPath);
+  } catch {
+    realDir = resolve(dirPath);
+  }
+  const candidates = [resolve(dirPath), realDir].map((p) => (p.length > 1 ? p.replace(/\/+$/, '') : p));
+  const rawHome = process.env['HOME']?.trim() || homedir();
+  let realHome = '';
+  if (rawHome) {
+    try { realHome = realpathSync(rawHome); } catch { realHome = resolve(rawHome); }
+  }
+  const productHomes = listGoodVibesProductHomes(realHome || undefined);
+  for (const norm of candidates) {
+    if (
+      norm === '/'
+      || norm === '/tmp'
+      || norm === '/private/tmp'
+      || norm === '/var/tmp'
+      || norm.startsWith('/var/tmp/')
+      || norm === '/private/var/tmp'
+      || norm.startsWith('/private/var/tmp/')
+      || norm === '/dev/shm'
+      || norm.startsWith('/dev/shm/')
+      || norm === '/opt'
+      || norm.startsWith('/opt/')
+      || norm === '/nix'
+      || norm.startsWith('/nix/')
+      || FORBIDDEN_SYSTEM_ROOTS.has(norm)
+      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
+    ) {
+      return false;
+    }
+    if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
+      if (!realHome || !isPathEqualOrInside(norm, realHome)) return false;
+    }
+    if (realHome && isPathEqualOrInside(realHome, norm)) {
+      return false;
+    }
+    if (productHomes.some((ph) => isPathEqualOrInside(norm, ph) || isPathEqualOrInside(ph, norm))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function pruneMinimalBinds(sandboxCwd: string, rawCandidates: readonly (string | undefined)[]): string[] {
+  let realSandboxCwd = resolve(sandboxCwd);
+  try { realSandboxCwd = realpathSync(realSandboxCwd); } catch { /* ignore */ }
+  const resolved = new Set<string>();
+  for (const candidate of rawCandidates) {
+    if (!candidate) continue;
+    try {
+      if (!existsSync(candidate)) continue;
+      const realCand = realpathSync(candidate);
+      if (isPathEqualOrInside(realCand, realSandboxCwd)) continue;
+      resolved.add(realCand);
+    } catch {
+      // Skip missing or unreadable candidate
+    }
+  }
+  const sorted = [...resolved].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+  const kept: string[] = [];
+  for (const cand of sorted) {
+    if (kept.some((existing) => isPathEqualOrInside(cand, existing))) continue;
+    kept.push(cand);
+  }
+  return kept;
+}
+
+async function readStreamBoundedGit(
+  stream: ReadableStream<Uint8Array> | null | undefined,
+  maxBytes: number,
+  killSignal: AbortSignal,
+): Promise<{ readonly text: string; readonly truncated: boolean }> {
+  if (!stream) return { text: '', truncated: false };
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  const onKill = (): void => {
+    void reader.cancel().catch(() => {});
+  };
+  killSignal.addEventListener('abort', onKill, { once: true });
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength <= maxBytes) {
+        chunks.push(value);
+        total += value.byteLength;
+      } else {
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+        }
+        truncated = true;
+      }
+    }
+  } catch {
+    // Stream cancelled during forced termination
+  } finally {
+    killSignal.removeEventListener('abort', onKill);
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { text: new TextDecoder().decode(combined), truncated };
 }
 
 async function git(
@@ -237,6 +398,11 @@ async function git(
 ): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number; truncated: boolean }> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const hardenedArgs = buildHardenedGitArgs(safeCwd, args);
+  const requireContainment =
+    typeof options?.requireOsContainment === 'function'
+      ? Boolean(options.requireOsContainment())
+      : Boolean(options?.requireOsContainment);
+  const effectiveUseBubblewrap = requireContainment || Boolean(options?.useBubblewrap);
   // Strip ambient GIT_INDEX_FILE from host process.env while allowing explicit per-call options.env overrides
   // (used by isolated temporary-index checkpoints), and harden the full merged environment with replaceEnv: true
   // so host GIT_DIR / GIT_CONFIG / GIT_SSH_COMMAND / SSH_ASKPASS can never leak back into the child.
@@ -250,12 +416,90 @@ async function git(
     sanitizedEnv,
     allowGitIndex !== undefined ? { allowGitIndexFile: true } : undefined,
   );
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+  const maxBytes = options?.maxOutputBytes ?? 256 * 1024;
+
+  if (effectiveUseBubblewrap) {
+    const layout = discoverRepoLayout(safeCwd);
+    let effectiveSandboxCwd = options?.sandboxCwd
+      ? assertSafeWorkspaceDir(options.sandboxCwd, 'git sandbox working directory')
+      : safeCwd;
+    // When running inside a subdirectory of a `~/.goodvibes/v4/worktrees/<id>` managed worktree,
+    // bind the worktree root as the primary sandbox cwd (permitted by `isV4GoodVibesWorktreePath`)
+    // and execute `git -C safeCwd` so git can access `<worktreeRoot>/.git` and relative repo paths.
+    if (
+      !options?.sandboxCwd
+      && layout.worktreeRoot
+      && isV4GoodVibesWorktreePath(layout.worktreeRoot)
+      && !isPathEqualOrInside(layout.worktreeRoot, effectiveSandboxCwd)
+    ) {
+      effectiveSandboxCwd = assertSafeWorkspaceDir(layout.worktreeRoot, 'git worktree root');
+    }
+    const effectiveGitArgs = effectiveSandboxCwd !== safeCwd
+      ? ['-C', safeCwd, ...hardenedArgs]
+      : hardenedArgs;
+    const extraRwBinds = pruneMinimalBinds(effectiveSandboxCwd, [
+      safeCwd,
+      layout.worktreeRoot,
+      layout.commonDir,
+      layout.gitDir,
+      ...(options?.extraRwBinds ?? []),
+    ]);
+    const extraRoBinds = pruneMinimalBinds(effectiveSandboxCwd, options?.extraRoBinds ?? []);
+    const handle = spawnContainedProcess(['git', ...effectiveGitArgs], {
+      cwd: effectiveSandboxCwd,
+      env: hardenedEnv,
+      ...(allowGitIndex ? { allowDangerousEnvKeys: allowGitIndex } : {}),
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      sandboxPolicy: 'contain',
+      boundary: requireContainment ? 'required' : 'host-allowed',
+      ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
+      ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
+    });
+
+    const readerKillController = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          handle.kill('SIGTERM');
+          killTimer = setTimeout(() => {
+            handle.kill('SIGKILL');
+            readerKillController.abort();
+          }, 1_500);
+          (killTimer as unknown as { unref?: () => void }).unref?.();
+        }, timeoutMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      }
+      const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+        readStreamBoundedGit(handle.stdout, maxBytes, readerKillController.signal),
+        readStreamBoundedGit(handle.stderr, maxBytes, readerKillController.signal),
+        handle.exited,
+      ]);
+      return {
+        ok: exitCode === 0,
+        stdout: stdoutRes.text,
+        stderr: stderrRes.text,
+        exitCode,
+        truncated: stdoutRes.truncated || stderrRes.truncated,
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+    }
+  }
+
   const res = await runContained(['git', ...hardenedArgs], {
     cwd: safeCwd,
     workspaceRoot: safeCwd,
-    timeoutMs: options?.timeoutMs ?? 30_000,
+    timeoutMs,
     env: hardenedEnv,
     replaceEnv: true,
+    boundary: 'host-allowed',
+    useBubblewrap: false,
     ...(allowGitIndex ? { allowDangerousEnvKeys: allowGitIndex } : {}),
     ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
   });
@@ -266,6 +510,31 @@ async function git(
     exitCode: res.exitCode,
     truncated: res.truncated,
   };
+}
+
+async function createTempCheckpointIndexDir(safeCwd: string, containment?: VcsContainmentOptions): Promise<string> {
+  // Prefer placing the temporary index directory inside the repo's `.git` / worktree admin dir
+  // (which `git()` automatically binds RW under OS containment for normal repos, subdirectories,
+  // and linked worktrees), so `GIT_INDEX_FILE` stays inside a mounted gitdir instead of host `/tmp`.
+  const gitDirRes = await git(safeCwd, ['rev-parse', '--git-dir'], containment);
+  if (gitDirRes.ok && !gitDirRes.truncated && gitDirRes.stdout.trim()) {
+    try {
+      const realCwd = realpathSync(safeCwd);
+      const rawGitDir = resolve(realCwd, gitDirRes.stdout.trim());
+      const realGitDir = realpathSync(rawGitDir);
+      const st = lstatSync(realGitDir);
+      if (!st.isSymbolicLink() && st.isDirectory()) {
+        const dir = mkdtempSync(join(realGitDir, 'gv-git-idx-'));
+        chmodSync(dir, 0o700);
+        return dir;
+      }
+    } catch {
+      // Fall back to system tmpdir below (explicitly bound via `extraRwBinds` by callers).
+    }
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'gv-git-idx-'));
+  chmodSync(dir, 0o700);
+  return dir;
 }
 
 function parseNumstatZ(stdout: string, statMap: Map<string, { add: number; del: number }>): void {
@@ -294,13 +563,14 @@ function parseNumstatZ(stdout: string, statMap: Map<string, { add: number; del: 
   }
 }
 
-export async function getGitStatus(cwd: string): Promise<GitStatusSummary> {
+export async function getGitStatus(cwd: string, containment?: VcsContainmentOptions): Promise<GitStatusSummary> {
+  const c = pickContainment(containment);
   const [branchRes, headRes, porcelainRes, unstagedNumstatRes, stagedNumstatRes] = await Promise.all([
-    git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']),
-    git(cwd, ['rev-parse', 'HEAD']),
-    git(cwd, ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'], { maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
-    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--numstat', '-z'], { maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
-    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--numstat', '-z'], { maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+    git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], c),
+    git(cwd, ['rev-parse', 'HEAD'], c),
+    git(cwd, ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--numstat', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--numstat', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
   ]);
   if (porcelainRes.truncated) {
     throw new Error('git status output exceeded maximum buffer limit and was truncated.');
@@ -349,10 +619,11 @@ export async function getGitStatus(cwd: string): Promise<GitStatusSummary> {
   };
 }
 
-export async function listGitBranches(cwd: string): Promise<{ readonly current: string; readonly branches: readonly string[] }> {
+export async function listGitBranches(cwd: string, containment?: VcsContainmentOptions): Promise<{ readonly current: string; readonly branches: readonly string[] }> {
+  const c = pickContainment(containment);
   const [curRes, listRes] = await Promise.all([
-    git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']),
-    git(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes']),
+    git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], c),
+    git(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'], c),
   ]);
   const current = curRes.ok ? curRes.stdout.trim() : '';
   const branches = listRes.ok
@@ -375,7 +646,7 @@ export async function getGitDiff(
   cwd: string,
   filePath?: string,
   mode: 'head' | 'unstaged' | 'staged' = 'head',
-  refs?: { readonly baseRef?: string | undefined; readonly targetRef?: string | undefined },
+  refs?: { readonly baseRef?: string | undefined; readonly targetRef?: string | undefined } & VcsContainmentOptions,
 ): Promise<string> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const args = ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/'];
@@ -394,15 +665,16 @@ export async function getGitDiff(
     const safePath = assertSafeGitPathspec(resolve(safeCwd), filePath, 'filePath', true);
     args.push('--', safePath);
   }
-  const res = await git(safeCwd, args, { maxOutputBytes: DIFF_MAX_OUTPUT_BYTES });
+  const res = await git(safeCwd, args, { ...pickContainment(refs), maxOutputBytes: DIFF_MAX_OUTPUT_BYTES });
   if (!res.ok) {
     throw new Error(`git diff failed (exit ${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`);
   }
   return res.truncated ? `${res.stdout}\n... [git diff truncated at ${DIFF_MAX_OUTPUT_BYTES} bytes]\n` : res.stdout;
 }
 
-export async function listWorktrees(cwd: string): Promise<GitWorktreeInfo[]> {
+export async function listWorktrees(cwd: string, containment?: VcsContainmentOptions): Promise<GitWorktreeInfo[]> {
   const res = await git(cwd, ['worktree', 'list', '--porcelain', '-z'], {
+    ...pickContainment(containment),
     maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES,
   });
   if (res.truncated) {
@@ -450,7 +722,8 @@ export async function createWorktree(input: {
   readonly branchName: string;
   readonly worktreePath: string;
   readonly baseRef?: string | undefined;
-}): Promise<GitWorktreeInfo> {
+} & VcsContainmentOptions): Promise<GitWorktreeInfo> {
+  const c = pickContainment(input);
   const safeRepoRoot = assertSafeWorkspaceDir(input.repoRoot, 'repoRoot');
   const branchName = assertSafeGitRef(input.branchName, 'branchName');
   const target = assertSafeWorkspaceDir(input.worktreePath, 'worktreePath');
@@ -461,12 +734,43 @@ export async function createWorktree(input: {
   mkdirSync(dirname(target), { recursive: true });
   const args = ['worktree', 'add', '-b', branchName, '--', target];
   if (input.baseRef) args.push(assertSafeGitRef(input.baseRef, 'baseRef'));
-  const res = await git(safeRepoRoot, args);
+  let createdEmptyTarget = false;
+  let addOpts: GitExecOptions = c;
+  if (isContainmentRequested(c)) {
+    const parentDir = dirname(target);
+    if (isV4GoodVibesWorktreePath(target)) {
+      if (!existsSync(target)) {
+        mkdirSync(target, { recursive: true });
+        createdEmptyTarget = true;
+      }
+      addOpts = { ...c, sandboxCwd: target };
+    } else if (canBindExtraRwDir(parentDir)) {
+      addOpts = { ...c, extraRwBinds: [parentDir] };
+    } else {
+      if (!existsSync(target)) {
+        mkdirSync(target, { recursive: true });
+        createdEmptyTarget = true;
+      }
+      addOpts = { ...c, extraRwBinds: [target] };
+    }
+  }
+  let res: Awaited<ReturnType<typeof git>>;
+  try {
+    res = await git(safeRepoRoot, args, addOpts);
+  } catch (err) {
+    if (createdEmptyTarget) {
+      try { rmSync(target, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    throw err;
+  }
   if (!res.ok) {
+    if (createdEmptyTarget) {
+      try { rmSync(target, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
     throw new Error(`git worktree add failed: ${res.stderr || res.stdout}`);
   }
   const markedByProduct = markProductWorktree(target);
-  const head = await git(target, ['rev-parse', 'HEAD']);
+  const head = await git(target, ['rev-parse', 'HEAD'], c);
   return {
     path: target,
     branch: branchName,
@@ -476,16 +780,63 @@ export async function createWorktree(input: {
   };
 }
 
-export async function removeWorktree(repoRoot: string, worktreePath: string, force = false): Promise<void> {
+export async function removeWorktree(
+  repoRoot: string,
+  worktreePath: string,
+  force = false,
+  containment?: VcsContainmentOptions,
+): Promise<void> {
+  const c = pickContainment(containment);
   const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
   const target = assertSafeWorkspaceDir(worktreePath, 'worktreePath');
   if (target === safeRepoRoot) {
     throw new Error('Refused to remove main repository root as a worktree');
   }
+  const parentDir = dirname(target);
+  if (isContainmentRequested(c) && !canBindExtraRwDir(parentDir)) {
+    const worktrees = await listWorktrees(safeRepoRoot, c);
+    const registered = worktrees.some((wt) => {
+      try {
+        return !wt.isMain && assertSafeWorkspaceDir(wt.path, 'worktreePath') === target;
+      } catch {
+        return false;
+      }
+    });
+    if (!registered) {
+      throw new Error(`git worktree remove failed: '${target}' is not a working tree`);
+    }
+    const adminDir = worktreeAdminDir(target);
+    if (adminDir && existsSync(join(adminDir, 'locked'))) {
+      throw new Error(`git worktree remove failed: '${target}' is locked`);
+    }
+    if (!force && existsSync(target)) {
+      const statusRes = await git(
+        target,
+        ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z'],
+        { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
+      );
+      if (!statusRes.ok || statusRes.truncated) {
+        throw new Error(`git worktree remove failed: unable to verify clean worktree '${target}'`);
+      }
+      if (statusRes.stdout.length > 0) {
+        throw new Error(`git worktree remove failed: '${target}' contains modified or untracked files, use --force to delete it`);
+      }
+    }
+    rmSync(target, { recursive: true, force: true });
+    const pruneRes = await git(safeRepoRoot, ['worktree', 'prune'], c);
+    if (!pruneRes.ok) {
+      throw new Error(`git worktree remove prune failed: ${pruneRes.stderr || pruneRes.stdout}`);
+    }
+    return;
+  }
   const args = ['worktree', 'remove'];
   if (force) args.push('--force');
   args.push('--', target);
-  const res = await git(safeRepoRoot, args);
+  const res = await git(
+    safeRepoRoot,
+    args,
+    isContainmentRequested(c) ? { ...c, extraRwBinds: [parentDir] } : c,
+  );
   if (!res.ok) {
     throw new Error(`git worktree remove failed: ${res.stderr || res.stdout}`);
   }
@@ -524,6 +875,7 @@ export async function diffWorktree(
   worktreePath: string,
   opts?: WorktreeDiffOptions,
 ): Promise<WorktreeDiffResult> {
+  const c = pickContainment(opts);
   const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
   const safeWorktreePath = assertSafeWorkspaceDir(worktreePath, 'worktreePath');
   const maxDiffBytes = opts?.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
@@ -532,29 +884,29 @@ export async function diffWorktree(
   }
 
   const [repoHeadRes, wtHeadRes] = await Promise.all([
-    git(safeRepoRoot, ['rev-parse', '--verify', 'HEAD']),
-    git(safeWorktreePath, ['rev-parse', '--verify', 'HEAD']),
+    git(safeRepoRoot, ['rev-parse', '--verify', 'HEAD'], c),
+    git(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], c),
   ]);
 
   let baseRef = EMPTY_TREE_SHA;
   if (repoHeadRes.ok && wtHeadRes.ok) {
     const repoHead = repoHeadRes.stdout.trim();
     const wtHead = wtHeadRes.stdout.trim();
-    const mbRes = await git(safeWorktreePath, ['merge-base', repoHead, wtHead]);
+    const mbRes = await git(safeWorktreePath, ['merge-base', repoHead, wtHead], c);
     baseRef = mbRes.ok && mbRes.stdout.trim() ? mbRes.stdout.trim() : wtHead;
   } else if (wtHeadRes.ok) {
     baseRef = wtHeadRes.stdout.trim();
   }
 
   const [statRes, diffRes, namesRes, untrackedRes] = await Promise.all([
-    git(safeWorktreePath, ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--stat', baseRef]),
+    git(safeWorktreePath, ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--stat', baseRef], c),
     git(
       safeWorktreePath,
       ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/', baseRef],
-      { maxOutputBytes: maxDiffBytes + 1 },
+      { ...c, maxOutputBytes: maxDiffBytes + 1 },
     ),
-    git(safeWorktreePath, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--name-only', '-z', baseRef], { maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
-    git(safeWorktreePath, ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'], { maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+    git(safeWorktreePath, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--name-only', '-z', baseRef], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+    git(safeWorktreePath, ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
   ]);
 
   if (!statRes.ok) {
@@ -599,10 +951,11 @@ export async function diffWorktree(
   };
 }
 
-async function resolveFallbackCommitIdentityEnv(cwd: string): Promise<Record<string, string> | undefined> {
+async function resolveFallbackCommitIdentityEnv(cwd: string, containment?: VcsContainmentOptions): Promise<Record<string, string> | undefined> {
+  const c = pickContainment(containment);
   const [nameRes, emailRes] = await Promise.all([
-    git(cwd, ['config', '--get', 'user.name']),
-    git(cwd, ['config', '--get', 'user.email']),
+    git(cwd, ['config', '--get', 'user.name'], c),
+    git(cwd, ['config', '--get', 'user.email'], c),
   ]);
   const env: Record<string, string> = {};
   if (!nameRes.ok || !nameRes.stdout.trim()) {
@@ -616,26 +969,27 @@ async function resolveFallbackCommitIdentityEnv(cwd: string): Promise<Record<str
   return Object.keys(env).length > 0 ? env : undefined;
 }
 
-async function collectUnmergedConflictFiles(cwd: string): Promise<readonly string[]> {
-  const res = await git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--name-only', '--diff-filter=U', '-z']);
+async function collectUnmergedConflictFiles(cwd: string, containment?: VcsContainmentOptions): Promise<readonly string[]> {
+  const res = await git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--name-only', '--diff-filter=U', '-z'], pickContainment(containment));
   if (!res.ok) return [];
   return [...new Set(res.stdout.split('\0').filter(Boolean))];
 }
 
-async function removeSquashMsgIfPresent(cwd: string): Promise<void> {
-  const squashMsgPathRes = await git(cwd, ['rev-parse', '--git-path', 'SQUASH_MSG']);
+async function removeSquashMsgIfPresent(cwd: string, containment?: VcsContainmentOptions): Promise<void> {
+  const squashMsgPathRes = await git(cwd, ['rev-parse', '--git-path', 'SQUASH_MSG'], pickContainment(containment));
   if (squashMsgPathRes.ok && squashMsgPathRes.stdout.trim()) {
     try { rmSync(resolve(cwd, squashMsgPathRes.stdout.trim()), { force: true }); } catch { /* ignore */ }
   }
 }
 
-async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasVerifiedClean: boolean): Promise<void> {
-  await removeSquashMsgIfPresent(cwd);
-  const mergeHeadRes = await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD']);
+async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasVerifiedClean: boolean, containment?: VcsContainmentOptions): Promise<void> {
+  const c = pickContainment(containment);
+  await removeSquashMsgIfPresent(cwd, c);
+  const mergeHeadRes = await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
   if (mergeHeadRes.ok) {
-    const abortRes = await git(cwd, ['merge', '--abort']);
+    const abortRes = await git(cwd, ['merge', '--abort'], c);
     if (abortRes.ok) {
-      const remaining = await collectUnmergedConflictFiles(cwd);
+      const remaining = await collectUnmergedConflictFiles(cwd, c);
       if (remaining.length === 0) return;
     }
   }
@@ -644,12 +998,12 @@ async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasV
     return;
   }
   const [headNowRes, unstagedClean, stagedClean, remainingBeforeReset] = await Promise.all([
-    git(cwd, ['rev-parse', '--verify', '-q', 'HEAD']),
-    git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--quiet']),
-    git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--quiet']),
-    collectUnmergedConflictFiles(cwd),
+    git(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], c),
+    git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--quiet'], c),
+    git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--quiet'], c),
+    collectUnmergedConflictFiles(cwd, c),
   ]);
-  const stillHasMergeHeadBefore = (await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'])).ok;
+  const stillHasMergeHeadBefore = (await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c)).ok;
   if (
     !stillHasMergeHeadBefore
     && remainingBeforeReset.length === 0
@@ -660,13 +1014,13 @@ async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasV
   ) {
     return;
   }
-  const resetMergeRes = await git(cwd, ['reset', '--merge', headBefore]);
-  const stillHasMergeHead = (await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'])).ok;
-  const remaining = await collectUnmergedConflictFiles(cwd);
+  const resetMergeRes = await git(cwd, ['reset', '--merge', headBefore], c);
+  const stillHasMergeHead = (await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c)).ok;
+  const remaining = await collectUnmergedConflictFiles(cwd, c);
   if (!resetMergeRes.ok || stillHasMergeHead || remaining.length > 0) {
-    await git(cwd, ['reset', '--hard', headBefore]);
+    await git(cwd, ['reset', '--hard', headBefore], c);
   }
-  await removeSquashMsgIfPresent(cwd);
+  await removeSquashMsgIfPresent(cwd, c);
 }
 
 /**
@@ -679,6 +1033,7 @@ export async function mergeWorktreeBranch(
   branchName: string,
   opts?: MergeWorktreeBranchOptions,
 ): Promise<MergeWorktreeBranchResult> {
+  const c = pickContainment(opts);
   const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
   const safeBranch = assertSafeGitRef(branchName, 'branchName');
   const strategy = opts?.strategy ?? 'merge';
@@ -686,7 +1041,7 @@ export async function mergeWorktreeBranch(
     throw new Error(`Invalid merge strategy: "${String(strategy)}"`);
   }
 
-  const headBeforeRes = await git(safeRepoRoot, ['rev-parse', '--verify', 'HEAD']);
+  const headBeforeRes = await git(safeRepoRoot, ['rev-parse', '--verify', 'HEAD'], c);
   if (!headBeforeRes.ok || !headBeforeRes.stdout.trim()) {
     return {
       ok: false,
@@ -697,18 +1052,18 @@ export async function mergeWorktreeBranch(
   const headBefore = headBeforeRes.stdout.trim();
 
   // Fail closed if repoRoot already has an in-progress merge or uncommitted/staged tracked changes.
-  const existingMergeHead = await git(safeRepoRoot, ['rev-parse', '--verify', '-q', 'MERGE_HEAD']);
+  const existingMergeHead = await git(safeRepoRoot, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
   if (existingMergeHead.ok) {
     return {
       ok: false,
-      conflictFiles: await collectUnmergedConflictFiles(safeRepoRoot),
+      conflictFiles: await collectUnmergedConflictFiles(safeRepoRoot, c),
       error: 'Refused to merge into repository with an in-progress merge (MERGE_HEAD present).',
     };
   }
   const dirtyStatusRes = await git(
     safeRepoRoot,
     ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no', '-z'],
-    { maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
+    { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
   );
   if (!dirtyStatusRes.ok || dirtyStatusRes.truncated) {
     return {
@@ -725,7 +1080,7 @@ export async function mergeWorktreeBranch(
     };
   }
 
-  const branchCheckRes = await git(safeRepoRoot, ['rev-parse', '--verify', `${safeBranch}^{commit}`]);
+  const branchCheckRes = await git(safeRepoRoot, ['rev-parse', '--verify', `${safeBranch}^{commit}`], c);
   if (!branchCheckRes.ok) {
     return {
       ok: false,
@@ -734,24 +1089,24 @@ export async function mergeWorktreeBranch(
     };
   }
 
-  const currentBranchRes = await git(safeRepoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const currentBranchRes = await git(safeRepoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c);
   const currentBranch = currentBranchRes.ok ? currentBranchRes.stdout.trim() : '';
   const branchMergeOptOverride: string[] =
     currentBranch.length > 0 && !/[=\0\r\n]/.test(currentBranch)
       ? ['-c', `branch.${currentBranch}.mergeOptions=`]
       : [];
 
-  const identityEnv = await resolveFallbackCommitIdentityEnv(safeRepoRoot);
-  const execOpts = identityEnv ? { env: identityEnv } : undefined;
+  const identityEnv = await resolveFallbackCommitIdentityEnv(safeRepoRoot, c);
+  const execOpts: GitExecOptions = { ...c, ...(identityEnv ? { env: identityEnv } : {}) };
 
   if (strategy === 'ff-only') {
     const res = await git(safeRepoRoot, [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--ff-only', safeBranch], execOpts);
     if (res.ok) {
-      const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD']);
+      const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD'], c);
       return { ok: true, mergedCommit: headAfter.stdout.trim() };
     }
-    const conflictFiles = await collectUnmergedConflictFiles(safeRepoRoot);
-    await cleanupFailedMergeState(safeRepoRoot, headBefore, true);
+    const conflictFiles = await collectUnmergedConflictFiles(safeRepoRoot, c);
+    await cleanupFailedMergeState(safeRepoRoot, headBefore, true, c);
     return {
       ok: false,
       conflictFiles,
@@ -766,20 +1121,20 @@ export async function mergeWorktreeBranch(
       : [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--commit', '--no-squash', '--no-edit', safeBranch];
     const res = await git(safeRepoRoot, mergeArgs, execOpts);
     if (res.ok) {
-      const lingeringMergeHead = await git(safeRepoRoot, ['rev-parse', '--verify', '-q', 'MERGE_HEAD']);
+      const lingeringMergeHead = await git(safeRepoRoot, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
       if (lingeringMergeHead.ok) {
-        await cleanupFailedMergeState(safeRepoRoot, headBefore, true);
+        await cleanupFailedMergeState(safeRepoRoot, headBefore, true, c);
         return {
           ok: false,
           conflictFiles: [],
           error: `Merge of "${safeBranch}" did not finalize cleanly (MERGE_HEAD still present)`,
         };
       }
-      const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD']);
+      const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD'], c);
       return { ok: true, mergedCommit: headAfter.stdout.trim() };
     }
-    const conflictFiles = await collectUnmergedConflictFiles(safeRepoRoot);
-    await cleanupFailedMergeState(safeRepoRoot, headBefore, true);
+    const conflictFiles = await collectUnmergedConflictFiles(safeRepoRoot, c);
+    await cleanupFailedMergeState(safeRepoRoot, headBefore, true, c);
     return {
       ok: false,
       conflictFiles,
@@ -790,8 +1145,8 @@ export async function mergeWorktreeBranch(
   // strategy === 'squash'
   const squashRes = await git(safeRepoRoot, [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--squash', safeBranch], execOpts);
   if (!squashRes.ok) {
-    const conflictFiles = await collectUnmergedConflictFiles(safeRepoRoot);
-    await cleanupFailedMergeState(safeRepoRoot, headBefore, true);
+    const conflictFiles = await collectUnmergedConflictFiles(safeRepoRoot, c);
+    await cleanupFailedMergeState(safeRepoRoot, headBefore, true, c);
     return {
       ok: false,
       conflictFiles,
@@ -799,23 +1154,23 @@ export async function mergeWorktreeBranch(
     };
   }
 
-  const stagedQuiet = await git(safeRepoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--quiet']);
+  const stagedQuiet = await git(safeRepoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--quiet'], c);
   if (stagedQuiet.ok) {
-    await removeSquashMsgIfPresent(safeRepoRoot);
+    await removeSquashMsgIfPresent(safeRepoRoot, c);
     return { ok: true, mergedCommit: headBefore };
   }
 
   const commitMsg = opts?.commitMessage?.trim() || `Squash merge branch '${safeBranch}'`;
   const commitRes = await git(safeRepoRoot, ['commit', '--no-gpg-sign', '-m', commitMsg], execOpts);
   if (!commitRes.ok) {
-    await cleanupFailedMergeState(safeRepoRoot, headBefore, true);
+    await cleanupFailedMergeState(safeRepoRoot, headBefore, true, c);
     return {
       ok: false,
       conflictFiles: [],
       error: (commitRes.stderr || commitRes.stdout).trim() || `Squash commit for "${safeBranch}" failed`,
     };
   }
-  const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD']);
+  const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD'], c);
   return { ok: true, mergedCommit: headAfter.stdout.trim() };
 }
 
@@ -829,6 +1184,7 @@ export async function removeManagedWorktree(
   worktreePath: string,
   opts?: RemoveManagedWorktreeOptions,
 ): Promise<RemoveManagedWorktreeResult> {
+  const c = pickContainment(opts);
   const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
   const safeWorktreePath = assertSafeWorkspaceDir(worktreePath, 'worktreePath');
   if (safeWorktreePath === safeRepoRoot) {
@@ -840,7 +1196,7 @@ export async function removeManagedWorktree(
     );
   }
 
-  const worktrees = await listWorktrees(safeRepoRoot);
+  const worktrees = await listWorktrees(safeRepoRoot, c);
   const matched = worktrees.find((wt) => {
     try {
       return !wt.isMain && assertSafeWorkspaceDir(wt.path, 'worktreePath') === safeWorktreePath;
@@ -867,10 +1223,10 @@ export async function removeManagedWorktree(
     }
   }
 
-  await removeWorktree(safeRepoRoot, safeWorktreePath, opts?.force ?? false);
+  await removeWorktree(safeRepoRoot, safeWorktreePath, opts?.force ?? false, c);
 
   if (opts?.deleteBranch && branchToDelete) {
-    const delRes = await git(safeRepoRoot, ['branch', opts.force ? '-D' : '-d', branchToDelete]);
+    const delRes = await git(safeRepoRoot, ['branch', opts.force ? '-D' : '-d', branchToDelete], c);
     if (!delRes.ok) {
       throw new Error(
         `Removed worktree "${safeWorktreePath}", but failed to delete branch "${branchToDelete}": ${delRes.stderr.trim() || delRes.stdout.trim()}`,
@@ -959,6 +1315,7 @@ export async function pruneOrphanManagedWorktrees(
   activeWorktreePaths: ReadonlySet<string>,
   opts?: PruneOrphanManagedWorktreesOptions,
 ): Promise<PruneOrphanManagedWorktreesResult> {
+  const c = pickContainment(opts);
   const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
   const minAgeMs = opts?.minAgeMs ?? DEFAULT_ORPHAN_WORKTREE_MIN_AGE_MS;
   const nowMs = opts?.nowMs ?? Date.now();
@@ -978,7 +1335,7 @@ export async function pruneOrphanManagedWorktrees(
     }
   }
 
-  const worktrees = await listWorktrees(safeRepoRoot);
+  const worktrees = await listWorktrees(safeRepoRoot, c);
   const removedWorktreePaths: string[] = [];
   const deletedBranches: string[] = [];
   const skippedActivePaths: string[] = [];
@@ -1016,6 +1373,7 @@ export async function pruneOrphanManagedWorktrees(
 
     try {
       const res = await removeManagedWorktree(safeRepoRoot, wtPath, {
+        ...c,
         force: true,
         ...(canDeleteBranch ? { deleteBranch: true, branchName: wt.branch } : {}),
       });
@@ -1050,6 +1408,7 @@ export async function pruneHiddenCheckpoints(
   repoRoot: string,
   opts?: PruneHiddenCheckpointsOptions,
 ): Promise<PruneHiddenCheckpointsResult> {
+  const c = pickContainment(opts);
   const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
   const maxRefsPerSession = opts?.maxRefsPerSession ?? DEFAULT_CHECKPOINT_MAX_REFS_PER_SESSION;
   const maxTotalRefs = opts?.maxTotalRefs ?? DEFAULT_CHECKPOINT_MAX_TOTAL_REFS;
@@ -1075,7 +1434,7 @@ export async function pruneHiddenCheckpoints(
     '--sort=-committerdate',
     '--format=%(refname)%09%(committerdate:unix)%09%(objectname)',
     'refs/goodvibes/checkpoints',
-  ], { maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES });
+  ], { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES });
   if (!listRes.ok) {
     throw new Error(`Failed to list hidden checkpoints: ${listRes.stderr.trim() || listRes.stdout.trim()}`);
   }
@@ -1130,7 +1489,7 @@ export async function pruneHiddenCheckpoints(
     const args = entry.objectSha
       ? ['update-ref', '-d', entry.refName, entry.objectSha]
       : ['update-ref', '-d', entry.refName];
-    const delRes = await git(safeRepoRoot, args);
+    const delRes = await git(safeRepoRoot, args, c);
     if (!delRes.ok) {
       throw new Error(`Failed to delete checkpoint ref "${entry.refName}": ${delRes.stderr.trim() || delRes.stdout.trim()}`);
     }
@@ -1258,18 +1617,19 @@ export async function createHiddenCheckpoint(input: {
   readonly turnNumber: number;
   readonly turnId?: string | undefined;
   readonly label?: string | undefined;
-}): Promise<CheckpointRecord> {
+} & VcsContainmentOptions): Promise<CheckpointRecord> {
+  const c = pickContainment(input);
   const safeCwd = assertSafeWorkspaceDir(input.cwd, 'git working directory');
   const id = `cp_${randomUUID().slice(0, 12)}`;
   const safeSession = sanitizeCheckpointSessionSegment(input.sessionId);
   const refName = `refs/goodvibes/checkpoints/${safeSession}/${id}`;
-  const headRes = await git(safeCwd, ['rev-parse', 'HEAD']);
+  const headRes = await git(safeCwd, ['rev-parse', 'HEAD'], c);
   const parentSha = headRes.ok ? headRes.stdout.trim() : '';
 
-  const tmpDir = mkdtempSync(join(tmpdir(), 'gv-git-idx-'));
-  chmodSync(tmpDir, 0o700);
+  const tmpDir = await createTempCheckpointIndexDir(safeCwd, c);
   const tmpIndex = join(tmpDir, 'index');
   const indexEnv = { GIT_INDEX_FILE: tmpIndex };
+  const indexExecOpts: GitExecOptions = { ...c, env: indexEnv, extraRwBinds: [tmpDir] };
   const commitIdentityEnv: Record<string, string> = {
     GIT_AUTHOR_NAME: process.env['GIT_AUTHOR_NAME'] || 'GoodVibes Checkpoint',
     GIT_AUTHOR_EMAIL: process.env['GIT_AUTHOR_EMAIL'] || 'checkpoint@goodvibes.local',
@@ -1278,33 +1638,33 @@ export async function createHiddenCheckpoint(input: {
   };
   try {
     if (parentSha) {
-      const readTreeRes = await git(safeCwd, ['read-tree', parentSha], { env: indexEnv });
+      const readTreeRes = await git(safeCwd, ['read-tree', parentSha], indexExecOpts);
       if (!readTreeRes.ok) {
         throw new Error(`Checkpoint read-tree failed: ${readTreeRes.stderr || readTreeRes.stdout}`);
       }
     }
-    const addRes = await git(safeCwd, ['add', '-A'], { env: indexEnv });
+    const addRes = await git(safeCwd, ['add', '-A'], indexExecOpts);
     if (!addRes.ok) {
       throw new Error(`Checkpoint add failed: ${addRes.stderr || addRes.stdout}`);
     }
-    const treeRes = await git(safeCwd, ['write-tree'], { env: indexEnv });
+    const treeRes = await git(safeCwd, ['write-tree'], indexExecOpts);
     if (!treeRes.ok) {
       throw new Error(`Checkpoint write-tree failed: ${treeRes.stderr || treeRes.stdout}`);
     }
     const treeSha = treeRes.stdout.trim();
     const commitArgs = ['commit-tree', treeSha, '-m', input.label ?? `GoodVibes checkpoint turn ${input.turnNumber}`];
     if (parentSha) commitArgs.push('-p', parentSha);
-    const commitRes = await git(safeCwd, commitArgs, { env: commitIdentityEnv });
+    const commitRes = await git(safeCwd, commitArgs, { ...c, env: commitIdentityEnv });
     if (!commitRes.ok) {
       throw new Error(`Checkpoint commit-tree failed: ${commitRes.stderr || commitRes.stdout}`);
     }
     const commitSha = commitRes.stdout.trim();
-    const upd = await git(safeCwd, ['update-ref', refName, commitSha]);
+    const upd = await git(safeCwd, ['update-ref', refName, commitSha], c);
     if (!upd.ok) {
       throw new Error(`Checkpoint update-ref failed: ${upd.stderr || upd.stdout}`);
     }
     const statRes = parentSha
-      ? await git(safeCwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--stat', parentSha, commitSha])
+      ? await git(safeCwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--stat', parentSha, commitSha], c)
       : { stdout: '' };
     const filesChanged = statRes.stdout.split('\n').filter((l) => l.includes('|')).length;
     return {
@@ -1336,7 +1696,8 @@ export async function restoreHiddenCheckpoint(input: {
   readonly forceFilesystemOnly?: boolean | undefined;
   readonly cleanUntracked?: boolean | undefined;
   readonly skipSafetyCheckpoint?: boolean | undefined;
-}): Promise<RollbackSyncResult> {
+} & VcsContainmentOptions): Promise<RollbackSyncResult> {
+  const c = pickContainment(input);
   const safeCwd = assertSafeWorkspaceDir(input.cwd, 'git working directory');
   if (!COMMIT_SHA_RE.test(input.checkpoint.commitSha)) {
     throw new Error(`Invalid checkpoint commitSha: "${input.checkpoint.commitSha}"`);
@@ -1345,8 +1706,8 @@ export async function restoreHiddenCheckpoint(input: {
   // 1. Validate repository, checkpoint commit, subdirectory prefix, and untruncated file listings
   //    BEFORE invoking irreversible driver rollback or mutating the working tree.
   const [commitVerifyRes, prefixRes] = await Promise.all([
-    git(safeCwd, ['rev-parse', '--verify', `${input.checkpoint.commitSha}^{commit}`]),
-    git(safeCwd, ['rev-parse', '--show-prefix']),
+    git(safeCwd, ['rev-parse', '--verify', `${input.checkpoint.commitSha}^{commit}`], c),
+    git(safeCwd, ['rev-parse', '--show-prefix'], c),
   ]);
   if (!commitVerifyRes.ok) {
     throw new Error(`Checkpoint commit "${input.checkpoint.commitSha}" not found: ${commitVerifyRes.stderr || commitVerifyRes.stdout}`);
@@ -1360,7 +1721,7 @@ export async function restoreHiddenCheckpoint(input: {
   const targetTreeRes = await git(
     safeCwd,
     ['-c', 'core.quotepath=false', 'ls-tree', '-r', '-z', input.checkpoint.commitSha],
-    { maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
+    { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
   );
   if (!targetTreeRes.ok) {
     throw new Error(`Checkpoint restore failed: ${targetTreeRes.stderr || targetTreeRes.stdout}`);
@@ -1393,7 +1754,7 @@ export async function restoreHiddenCheckpoint(input: {
   const trackedRes = await git(
     safeCwd,
     ['-c', 'core.quotepath=false', 'ls-files', '--stage', '-z'],
-    { maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
+    { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
   );
   if (!trackedRes.ok) {
     throw new Error(`Checkpoint restore ls-files failed: ${trackedRes.stderr || trackedRes.stdout}`);
@@ -1422,7 +1783,7 @@ export async function restoreHiddenCheckpoint(input: {
     const untrackedRes = await git(
       safeCwd,
       ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'],
-      { maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
+      { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
     );
     if (!untrackedRes.ok) {
       throw new Error(`Checkpoint restore untracked scan failed: ${untrackedRes.stderr || untrackedRes.stdout}`);
@@ -1438,20 +1799,20 @@ export async function restoreHiddenCheckpoint(input: {
 
   // Prepare and validate the isolated temporary index BEFORE driver rollback so any git object error
   // aborts cleanly without desynchronizing conversation history.
-  const tmpDir = mkdtempSync(join(tmpdir(), 'gv-git-idx-'));
-  chmodSync(tmpDir, 0o700);
+  const tmpDir = await createTempCheckpointIndexDir(safeCwd, c);
   const tmpIndex = join(tmpDir, 'index');
   const indexEnv = { GIT_INDEX_FILE: tmpIndex };
+  const indexExecOpts: GitExecOptions = { ...c, env: indexEnv, extraRwBinds: [tmpDir] };
   let hasTargetSubtree = true;
   try {
     if (repoPrefix) {
       const prefixNoSlash = repoPrefix.replace(/\/+$/, '');
-      const subTreeCheck = await git(safeCwd, ['rev-parse', '--verify', '-q', `${input.checkpoint.commitSha}:${prefixNoSlash}^{tree}`]);
-      if (subTreeCheck.ok) {
+      const subTreeCheck = await git(safeCwd, ['cat-file', '-t', `${input.checkpoint.commitSha}:${prefixNoSlash}`], c);
+      if (subTreeCheck.ok && subTreeCheck.stdout.trim() === 'tree') {
         const readTreeRes = await git(
           safeCwd,
           ['read-tree', `--prefix=${repoPrefix}`, `${input.checkpoint.commitSha}:${prefixNoSlash}`],
-          { env: indexEnv },
+          indexExecOpts,
         );
         if (!readTreeRes.ok) {
           throw new Error(`Checkpoint restore read-tree failed: ${readTreeRes.stderr || readTreeRes.stdout}`);
@@ -1460,7 +1821,7 @@ export async function restoreHiddenCheckpoint(input: {
         hasTargetSubtree = false;
       }
     } else {
-      const readTreeRes = await git(safeCwd, ['read-tree', input.checkpoint.commitSha], { env: indexEnv });
+      const readTreeRes = await git(safeCwd, ['read-tree', input.checkpoint.commitSha], indexExecOpts);
       if (!readTreeRes.ok) {
         throw new Error(`Checkpoint restore read-tree failed: ${readTreeRes.stderr || readTreeRes.stdout}`);
       }
@@ -1479,6 +1840,7 @@ export async function restoreHiddenCheckpoint(input: {
     const safetyCheckpoint = input.skipSafetyCheckpoint
       ? undefined
       : await createHiddenCheckpoint({
+          ...c,
           cwd: safeCwd,
           sessionId: input.checkpoint.sessionId,
           turnNumber: 0,
@@ -1552,7 +1914,7 @@ export async function restoreHiddenCheckpoint(input: {
     //    so the user's real `.git/index` (staged hunks/files) is NEVER clobbered and subdirectory
     //    restores NEVER touch files outside `safeCwd`.
     if (hasTargetSubtree && targetFiles.length > 0) {
-      const checkoutIdxRes = await git(safeCwd, ['checkout-index', '-a', '-f'], { env: indexEnv });
+      const checkoutIdxRes = await git(safeCwd, ['checkout-index', '-a', '-f'], indexExecOpts);
       if (!checkoutIdxRes.ok) {
         throw new Error(`Checkpoint restore checkout-index failed: ${checkoutIdxRes.stderr || checkoutIdxRes.stdout}`);
       }
@@ -1571,37 +1933,38 @@ export async function restoreHiddenCheckpoint(input: {
   }
 }
 
-export async function stageFiles(cwd: string, paths: readonly string[]): Promise<void> {
+export async function stageFiles(cwd: string, paths: readonly string[], containment?: VcsContainmentOptions): Promise<void> {
   if (paths.length === 0) throw new Error('stageFiles requires at least one path');
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const absRoot = resolve(safeCwd);
   const safePaths = paths.map((p) => assertSafeGitPathspec(absRoot, p, 'git path', true));
-  const res = await git(safeCwd, ['--literal-pathspecs', 'add', '--', ...safePaths]);
+  const res = await git(safeCwd, ['--literal-pathspecs', 'add', '--', ...safePaths], pickContainment(containment));
   if (!res.ok) throw new Error(`git add failed: ${res.stderr}`);
 }
 
-export async function unstageFiles(cwd: string, paths: readonly string[]): Promise<void> {
+export async function unstageFiles(cwd: string, paths: readonly string[], containment?: VcsContainmentOptions): Promise<void> {
   if (paths.length === 0) throw new Error('unstageFiles requires at least one path');
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const absRoot = resolve(safeCwd);
   const safePaths = paths.map((p) => assertSafeGitPathspec(absRoot, p, 'git path', true));
-  const res = await git(safeCwd, ['--literal-pathspecs', 'reset', 'HEAD', '--', ...safePaths]);
+  const res = await git(safeCwd, ['--literal-pathspecs', 'reset', 'HEAD', '--', ...safePaths], pickContainment(containment));
   if (!res.ok) throw new Error(`git reset failed: ${res.stderr}`);
 }
 
-export async function commitStaged(cwd: string, message: string): Promise<{ readonly sha: string; readonly summary: string }> {
+export async function commitStaged(cwd: string, message: string, containment?: VcsContainmentOptions): Promise<{ readonly sha: string; readonly summary: string }> {
+  const c = pickContainment(containment);
   const cleanMsg = message.trim();
   if (!cleanMsg) throw new Error('Commit message cannot be empty');
-  const res = await git(cwd, ['commit', '--no-gpg-sign', '-m', cleanMsg]);
+  const res = await git(cwd, ['commit', '--no-gpg-sign', '-m', cleanMsg], c);
   if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
-  const head = await git(cwd, ['rev-parse', 'HEAD']);
+  const head = await git(cwd, ['rev-parse', 'HEAD'], c);
   return { sha: head.stdout.trim(), summary: res.stdout.trim().split('\n')[0] ?? 'Committed' };
 }
 
-export async function revertFileChanges(cwd: string, filePath: string): Promise<void> {
+export async function revertFileChanges(cwd: string, filePath: string, containment?: VcsContainmentOptions): Promise<void> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const safePath = assertSafeGitPathspec(resolve(safeCwd), filePath, 'filePath', false);
-  const res = await git(safeCwd, ['--literal-pathspecs', 'checkout', 'HEAD', '--', safePath]);
+  const res = await git(safeCwd, ['--literal-pathspecs', 'checkout', 'HEAD', '--', safePath], pickContainment(containment));
   if (!res.ok) throw new Error(`Revert failed: ${res.stderr}`);
 }
 
@@ -1630,7 +1993,14 @@ function assertSafeRelativePatchPath(rawPath: string): string {
   return clean;
 }
 
-async function applyValidatedSingleHunk(cwd: string, patch: string, applyArgs: readonly string[], actionLabel: string): Promise<void> {
+async function applyValidatedSingleHunk(
+  cwd: string,
+  patch: string,
+  applyArgs: readonly string[],
+  actionLabel: string,
+  containment?: VcsContainmentOptions,
+): Promise<void> {
+  const c = pickContainment(containment);
   const normalized = patch.replace(/\r\n/g, '\n');
   if (!normalized.trim() || normalized.length > 512 * 1024) {
     throw new Error('Invalid hunk patch size');
@@ -1676,7 +2046,7 @@ async function applyValidatedSingleHunk(cwd: string, patch: string, applyArgs: r
   const canonicalNewLine = newPath !== null ? `+++ b/${newPath}` : '+++ /dev/null';
   const canonicalPatch = `${[canonicalOldLine, canonicalNewLine, hunkLine, ...bodyLines].join('\n')}\n`;
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-  const gitDirRes = await git(safeCwd, ['rev-parse', '--git-dir']);
+  const gitDirRes = await git(safeCwd, ['rev-parse', '--git-dir'], c);
   if (!gitDirRes.ok || gitDirRes.truncated) {
     throw new Error(`Not a git repository: ${gitDirRes.stderr}`);
   }
@@ -1689,23 +2059,23 @@ async function applyValidatedSingleHunk(cwd: string, patch: string, applyArgs: r
   const patchPath = join(gitDir, `gv-hunk-${randomUUID()}.patch`);
   writeFileSync(patchPath, canonicalPatch, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   try {
-    const res = await git(safeCwd, ['apply', ...applyArgs, '--whitespace=nowarn', '--', patchPath]);
+    const res = await git(safeCwd, ['apply', ...applyArgs, '--whitespace=nowarn', '--', patchPath], { ...c, extraRwBinds: [gitDir] });
     if (!res.ok) throw new Error(`${actionLabel} failed: ${res.stderr || res.stdout}`);
   } finally {
     try { rmSync(patchPath, { force: true }); } catch { /* ignore */ }
   }
 }
 
-export async function revertHunkChanges(cwd: string, patch: string): Promise<void> {
-  await applyValidatedSingleHunk(cwd, patch, ['--reverse'], 'Hunk revert');
+export async function revertHunkChanges(cwd: string, patch: string, containment?: VcsContainmentOptions): Promise<void> {
+  await applyValidatedSingleHunk(cwd, patch, ['--reverse'], 'Hunk revert', containment);
 }
 
-export async function stageHunkChanges(cwd: string, patch: string): Promise<void> {
-  await applyValidatedSingleHunk(cwd, patch, ['--cached'], 'Hunk stage');
+export async function stageHunkChanges(cwd: string, patch: string, containment?: VcsContainmentOptions): Promise<void> {
+  await applyValidatedSingleHunk(cwd, patch, ['--cached'], 'Hunk stage', containment);
 }
 
-export async function unstageHunkChanges(cwd: string, patch: string): Promise<void> {
-  await applyValidatedSingleHunk(cwd, patch, ['--cached', '--reverse'], 'Hunk unstage');
+export async function unstageHunkChanges(cwd: string, patch: string, containment?: VcsContainmentOptions): Promise<void> {
+  await applyValidatedSingleHunk(cwd, patch, ['--cached', '--reverse'], 'Hunk unstage', containment);
 }
 
 /**
@@ -1729,7 +2099,8 @@ export const DEFAULT_CHECKPOINT_ROLLBACK_TURNS = 1;
  */
 export function createVcsGitModule(options?: {
   readonly rollbackDriverForSession?: ((sessionId: string, turns: number) => Promise<boolean>) | undefined;
-}): GoodVibesModule {
+} & VcsContainmentOptions): GoodVibesModule {
+  const containment = pickContainment(options);
   return defineModule({
     manifest: {
       id: 'vcs-git',
@@ -1761,14 +2132,14 @@ export function createVcsGitModule(options?: {
         riskClass: 'read',
         description: 'Inspect git branch and working tree status',
         inputSchema: z.object({ cwd: z.string().min(1) }),
-        handler: async (input) => getGitStatus(input.cwd),
+        handler: async (input) => getGitStatus(input.cwd, containment),
       });
       ctx.registerRpc({
         method: 'git.branches',
         riskClass: 'read',
         description: 'List local and remote git branches and current HEAD ref',
         inputSchema: z.object({ cwd: z.string().min(1) }),
-        handler: async (input) => listGitBranches(input.cwd),
+        handler: async (input) => listGitBranches(input.cwd, containment),
       });
       ctx.registerRpc({
         method: 'git.diff',
@@ -1783,6 +2154,7 @@ export function createVcsGitModule(options?: {
         }),
         handler: async (input) => ({
           diff: await getGitDiff(input.cwd, input.filePath, input.mode, {
+            ...containment,
             baseRef: input.baseRef,
             targetRef: input.targetRef,
           }),
@@ -1793,7 +2165,7 @@ export function createVcsGitModule(options?: {
         riskClass: 'read',
         description: 'List active git worktrees',
         inputSchema: z.object({ cwd: z.string().min(1) }),
-        handler: async (input) => ({ worktrees: await listWorktrees(input.cwd) }),
+        handler: async (input) => ({ worktrees: await listWorktrees(input.cwd, containment) }),
       });
       ctx.registerRpc({
         method: 'git.worktree.create',
@@ -1805,7 +2177,7 @@ export function createVcsGitModule(options?: {
           worktreePath: z.string().min(1),
           baseRef: z.string().optional(),
         }),
-        handler: async (input) => createWorktree(input),
+        handler: async (input) => createWorktree({ ...containment, ...input }),
       });
       ctx.registerRpc({
         method: 'git.worktree.remove',
@@ -1813,7 +2185,7 @@ export function createVcsGitModule(options?: {
         description: 'Remove a GoodVibes-managed git worktree',
         inputSchema: z.object({ repoRoot: z.string().min(1), worktreePath: z.string().min(1), force: z.boolean().optional() }),
         handler: async (input) => {
-          await removeManagedWorktree(input.repoRoot, input.worktreePath, { force: input.force ?? false });
+          await removeManagedWorktree(input.repoRoot, input.worktreePath, { ...containment, force: input.force ?? false });
           return { ok: true };
         },
       });
@@ -1823,7 +2195,7 @@ export function createVcsGitModule(options?: {
         description: 'Create a hidden-ref checkpoint without polluting branch history',
         inputSchema: z.object({ cwd: z.string().min(1), sessionId: z.string().min(1), turnNumber: z.number().int().nonnegative(), label: z.string().optional() }),
         handler: async (input) => {
-          const cp = await createHiddenCheckpoint(input);
+          const cp = await createHiddenCheckpoint({ ...containment, ...input });
           // Single canonical `checkpoint.created` commit via module context (`EventSink`).
           ctx.publishEvent({ type: 'checkpoint.created', checkpoint: cp }, input.sessionId);
           return cp;
@@ -1850,6 +2222,7 @@ export function createVcsGitModule(options?: {
           const effectiveRollbackTurns = input.rollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS;
           const forceFsOnly = input.forceFilesystemOnly ?? !options?.rollbackDriverForSession;
           const result = await restoreHiddenCheckpoint({
+            ...containment,
             cwd: input.cwd,
             checkpoint: input.checkpoint,
             ...(!forceFsOnly && options?.rollbackDriverForSession
@@ -1871,49 +2244,49 @@ export function createVcsGitModule(options?: {
         riskClass: 'write',
         description: 'Stage workspace files for commit',
         inputSchema: z.object({ cwd: z.string().min(1), paths: z.array(z.string().min(1)).min(1) }),
-        handler: async (input) => { await stageFiles(input.cwd, input.paths); return { ok: true }; },
+        handler: async (input) => { await stageFiles(input.cwd, input.paths, containment); return { ok: true }; },
       });
       ctx.registerRpc({
         method: 'git.unstage',
         riskClass: 'write',
         description: 'Unstage workspace files',
         inputSchema: z.object({ cwd: z.string().min(1), paths: z.array(z.string().min(1)).min(1) }),
-        handler: async (input) => { await unstageFiles(input.cwd, input.paths); return { ok: true }; },
+        handler: async (input) => { await unstageFiles(input.cwd, input.paths, containment); return { ok: true }; },
       });
       ctx.registerRpc({
         method: 'git.commit',
         riskClass: 'write',
         description: 'Create a git commit from staged changes',
         inputSchema: z.object({ cwd: z.string().min(1), message: z.string().trim().min(1) }),
-        handler: async (input) => commitStaged(input.cwd, input.message),
+        handler: async (input) => commitStaged(input.cwd, input.message, containment),
       });
       ctx.registerRpc({
         method: 'git.revertFile',
         riskClass: 'write',
         description: 'Revert unstaged changes to a tracked file back to HEAD',
         inputSchema: z.object({ cwd: z.string().min(1), filePath: z.string().min(1) }),
-        handler: async (input) => { await revertFileChanges(input.cwd, input.filePath); return { ok: true }; },
+        handler: async (input) => { await revertFileChanges(input.cwd, input.filePath, containment); return { ok: true }; },
       });
       ctx.registerRpc({
         method: 'git.revertHunk',
         riskClass: 'write',
         description: 'Revert a single unified diff hunk in the working tree via git apply --reverse',
         inputSchema: z.object({ cwd: z.string().min(1), patch: z.string().min(1) }),
-        handler: async (input) => { await revertHunkChanges(input.cwd, input.patch); return { ok: true }; },
+        handler: async (input) => { await revertHunkChanges(input.cwd, input.patch, containment); return { ok: true }; },
       });
       ctx.registerRpc({
         method: 'git.stageHunk',
         riskClass: 'write',
         description: 'Stage a single unified diff hunk into the git index via git apply --cached',
         inputSchema: z.object({ cwd: z.string().min(1), patch: z.string().min(1) }),
-        handler: async (input) => { await stageHunkChanges(input.cwd, input.patch); return { ok: true }; },
+        handler: async (input) => { await stageHunkChanges(input.cwd, input.patch, containment); return { ok: true }; },
       });
       ctx.registerRpc({
         method: 'git.unstageHunk',
         riskClass: 'write',
         description: 'Unstage a single unified diff hunk from the git index via git apply --cached --reverse',
         inputSchema: z.object({ cwd: z.string().min(1), patch: z.string().min(1) }),
-        handler: async (input) => { await unstageHunkChanges(input.cwd, input.patch); return { ok: true }; },
+        handler: async (input) => { await unstageHunkChanges(input.cwd, input.patch, containment); return { ok: true }; },
       });
     },
   });

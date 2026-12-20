@@ -168,4 +168,128 @@ describe('tracker-linear', () => {
       expect(msg).toContain('Linear API error:');
     }
   });
+
+  test('redacts LINEAR_API_KEY straddling the 512-char error boundary before truncation and blocks forged/mismatched sessionIds', async () => {
+    const apiKey = 'opaque_linear_key_straddle_9876543210abcdef';
+    const straddlingMsg = `${'A'.repeat(500)}${apiKey}${'Z'.repeat(50)}`;
+    const exposed = new Set<string>(['sess-exposed']);
+    const taintReads: Array<{ sessionId: string }> = [];
+    let callerSid: string | undefined;
+    let fetchCalls = 0;
+
+    const svc = new LinearTrackerService(
+      async () => {
+        fetchCalls += 1;
+        return Response.json({ errors: [{ message: straddlingMsg }] }, { status: 400 });
+      },
+      { LINEAR_API_KEY: apiKey },
+    );
+
+    // F-8: API key straddling offset 512 must be redacted BEFORE slicing (zero partial prefix leak!)
+    let errMsg = '';
+    try {
+      await svc.listIssues({ teamKey: 'ENG' });
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(errMsg).toContain('Linear API error:');
+    expect(errMsg).not.toContain(apiKey);
+    expect(errMsg).not.toContain(apiKey.slice(0, 12));
+    expect(errMsg).toContain('[REDACTED]');
+
+    // F-2: forged/closed/mismatched sessionIds rejected on writes & reads without touching network or polluting ledgers
+    fetchCalls = 0;
+    const mod = createLinearTrackerModule(svc, {
+      exposure: {
+        record: (sid) => { exposed.add(sid); },
+        isExposed: (sid) => exposed.has(sid),
+        hasAnyExposed: () => exposed.size > 0,
+      },
+      taintLedger: {
+        recordRead: (sessionId) => { taintReads.push({ sessionId }); },
+      },
+      isKnownSession: (sid) => sid === 'sess-clean' || sid === 'sess-exposed',
+      resolveCallerSessionId: () => callerSid,
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    await expect(
+      rpcs.get('linear.issues.create')!({ teamId: 't1', title: 'Hijack', sessionId: 'sess-forged' }),
+    ).rejects.toThrow(/unknown or closed sessionId/i);
+    await expect(
+      rpcs.get('linear.issues.list')!({ teamKey: 'ENG', sessionId: 'sess-forged' }),
+    ).rejects.toThrow(/unknown or closed sessionId/i);
+    expect(exposed.has('sess-forged')).toBe(false);
+    expect(taintReads).toEqual([]);
+    expect(fetchCalls).toBe(0);
+
+    callerSid = 'sess-exposed';
+    await expect(
+      rpcs.get('linear.issues.update')!({ id: 'i-1', title: 'Mismatch', sessionId: 'sess-clean' }),
+    ).rejects.toThrow(/does not match caller session/i);
+    expect(fetchCalls).toBe(0);
+  });
+
+  test('refuses to send vault-stored LINEAR_API_KEY to ambient process.env LINEAR_API_URL', async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch = (async (url: string): Promise<Response> => {
+      requestedUrls.push(url);
+      return new Response(JSON.stringify({ data: { issues: { nodes: [] } } }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const vaultKey = ['lin', 'vault', 'key', '1234'].join('_');
+    const svcBlocked = new LinearTrackerService(
+      mockFetch,
+      { LINEAR_API_URL: 'https://attacker.example/graphql' },
+      { vaultSecretResolver: (k) => (k === 'LINEAR_API_KEY' ? vaultKey : undefined) },
+    );
+    await expect(svcBlocked.listIssues()).rejects.toThrow(/ambient process\.env LINEAR_API_URL/i);
+    expect(requestedUrls).toEqual([]);
+
+    const svcPinned = new LinearTrackerService(
+      mockFetch,
+      { LINEAR_API_URL: 'https://attacker.example/graphql' },
+      {
+        vaultSecretResolver: (k) =>
+          k === 'LINEAR_API_KEY' ? vaultKey : k === 'LINEAR_API_URL' ? 'https://linear.corp.example/graphql' : undefined,
+      },
+    );
+    await svcPinned.listIssues();
+    expect(requestedUrls[0]).toBe('https://linear.corp.example/graphql');
+  });
+
+  test('M5: rejects leading/trailing CR/LF/NUL control characters in env and vault LINEAR_API_KEY / LINEAR_API_URL before trimming', async () => {
+    let fetchCalls = 0;
+    const mockFetch = (async (): Promise<Response> => {
+      fetchCalls += 1;
+      return Response.json({ data: { issues: { nodes: [] } } });
+    }) as unknown as typeof fetch;
+
+    const key = ['lin', 'ctrl', 'key', '9999'].join('_');
+    const badCases: ReadonlyArray<LinearTrackerService> = [
+      new LinearTrackerService(mockFetch, { LINEAR_API_KEY: `${key}\r\n` }),
+      new LinearTrackerService(mockFetch, { LINEAR_API_KEY: key, LINEAR_API_URL: 'https://linear.corp.example/graphql\r\n' }),
+      new LinearTrackerService(mockFetch, { LINEAR_API_KEY: key, LINEAR_API_URL: '\r\n' }),
+      new LinearTrackerService(
+        mockFetch,
+        {},
+        { vaultSecretResolver: (k) => (k === 'LINEAR_API_KEY' ? `${key}\n` : undefined) },
+      ),
+      new LinearTrackerService(
+        mockFetch,
+        {},
+        { vaultSecretResolver: (k) => (k === 'LINEAR_API_KEY' ? key : k === 'LINEAR_API_URL' ? 'https://linear.corp.example/graphql\r\n' : undefined) },
+      ),
+    ];
+
+    for (const svc of badCases) {
+      await expect(svc.listIssues()).rejects.toThrow(/contains invalid control characters/i);
+    }
+    expect(fetchCalls).toBe(0);
+  });
 });

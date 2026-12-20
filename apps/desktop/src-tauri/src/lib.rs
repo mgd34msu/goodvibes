@@ -27,6 +27,264 @@ const DAEMON_BOOT_LOG_TAIL_BYTES: u64 = 16 * 1024;
 const WINDOW_ZOOM_MIN: f64 = 0.5;
 const WINDOW_ZOOM_MAX: f64 = 2.5;
 const WINDOW_ZOOM_STEP: f64 = 0.1;
+const HOST_MENU_ITEM_PREFIX: &str = "host-switch:";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopHostProfile {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default = "default_desktop_route_tier")]
+    pub route_tier: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopHostsStore {
+    pub active_host_id: String,
+    pub hosts: Vec<DesktopHostProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchHostPayload {
+    pub host_id: String,
+}
+
+fn default_desktop_route_tier() -> String {
+    "local".to_string()
+}
+
+/// Strict safe host ID check (`^[a-zA-Z0-9._-]{1,64}$`, zero `.`/`..` traversal, zero control chars).
+pub fn is_valid_safe_host_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 64 || id == "." || id == ".." || id.contains("..") {
+        return false;
+    }
+    id.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn normalize_desktop_route_tier(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "local" | "loopback" => Ok("local".to_string()),
+        "lan" => Ok("lan".to_string()),
+        "tailscale" | "tailnet" => Ok("tailscale".to_string()),
+        "relay" => Ok("relay".to_string()),
+        "ssh" => Ok("ssh".to_string()),
+        "public" => Ok("public".to_string()),
+        other => Err(format!("Unsupported desktop host route tier: {other}")),
+    }
+}
+
+fn validate_desktop_host_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err("Desktop host URL must be a valid base URL without whitespace, control chars, query, or fragment".to_string());
+    }
+    let (is_tls, rest) = if let Some(r) = strip_ascii_prefix_ignore_case(trimmed, "https://") {
+        (true, r)
+    } else if let Some(r) = strip_ascii_prefix_ignore_case(trimmed, "wss://") {
+        (true, r)
+    } else if let Some(r) = strip_ascii_prefix_ignore_case(trimmed, "http://") {
+        (false, r)
+    } else if let Some(r) = strip_ascii_prefix_ignore_case(trimmed, "ws://") {
+        (false, r)
+    } else {
+        return Err("Desktop host URL must start with https://, wss://, or loopback http:// / ws://".to_string());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, _port) = parse_authority(authority)?;
+    if !is_tls && !is_loopback_host(&host) {
+        return Err(format!(
+            "Refusing plaintext non-loopback desktop host URL ({host}); use https:// or wss://"
+        ));
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+fn validate_desktop_host_profile(profile: DesktopHostProfile) -> Result<DesktopHostProfile, String> {
+    let id = profile.id.trim().to_string();
+    if !is_valid_safe_host_id(&id) {
+        return Err(format!(
+            "Invalid desktop host id '{id}': must match ^[a-zA-Z0-9._-]{{1,64}}$ without path traversal"
+        ));
+    }
+    let url = validate_desktop_host_url(&profile.url)?;
+    let relay_url = match profile.relay_url {
+        Some(ref r) if !r.trim().is_empty() => Some(validate_desktop_host_url(r)?),
+        _ => None,
+    };
+    let route_tier = normalize_desktop_route_tier(&profile.route_tier)?;
+    let cleaned_label = sanitize_notification_text(&profile.label, 80);
+    let label = if cleaned_label.is_empty() {
+        id.clone()
+    } else {
+        cleaned_label
+    };
+    Ok(DesktopHostProfile {
+        id,
+        label,
+        url,
+        relay_url,
+        route_tier,
+        is_default: profile.is_default,
+    })
+}
+
+pub fn default_desktop_hosts_store() -> DesktopHostsStore {
+    DesktopHostsStore {
+        active_host_id: "local".to_string(),
+        hosts: vec![DesktopHostProfile {
+            id: "local".to_string(),
+            label: "Local Daemon".to_string(),
+            url: "http://127.0.0.1:4878".to_string(),
+            relay_url: None,
+            route_tier: "local".to_string(),
+            is_default: true,
+        }],
+    }
+}
+
+pub fn format_desktop_window_title(profile: &DesktopHostProfile) -> String {
+    let safe_label = sanitize_notification_text(&profile.label, 64);
+    let safe_tier = sanitize_notification_text(&profile.route_tier, 24);
+    if safe_label.is_empty() {
+        "GoodVibes".to_string()
+    } else if safe_tier.is_empty() {
+        format!("GoodVibes — {safe_label}")
+    } else {
+        format!("GoodVibes — {safe_label} [{safe_tier}]")
+    }
+}
+
+/// Load persisted multi-host profiles from `<data_dir>/desktop-hosts.json`.
+pub fn load_desktop_hosts_from(data_dir: &Path) -> DesktopHostsStore {
+    let path = data_dir.join("desktop-hosts.json");
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return default_desktop_hosts_store();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return default_desktop_hosts_store();
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return default_desktop_hosts_store();
+    };
+    let Ok(parsed) = serde_json::from_str::<DesktopHostsStore>(&raw) else {
+        return default_desktop_hosts_store();
+    };
+    let mut hosts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in parsed.hosts {
+        if let Ok(valid) = validate_desktop_host_profile(item) {
+            if seen.insert(valid.id.clone()) {
+                hosts.push(valid);
+            }
+        }
+    }
+    if hosts.is_empty() {
+        return default_desktop_hosts_store();
+    }
+    let active_host_id = if hosts.iter().any(|h| h.id == parsed.active_host_id) {
+        parsed.active_host_id
+    } else if let Some(def) = hosts.iter().find(|h| h.is_default) {
+        def.id.clone()
+    } else {
+        hosts[0].id.clone()
+    };
+    DesktopHostsStore {
+        active_host_id,
+        hosts,
+    }
+}
+
+/// Atomically persist `<data_dir>/desktop-hosts.json` with strict `0600` permissions on Unix.
+pub fn save_desktop_hosts_to(data_dir: &Path, store: &DesktopHostsStore) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Failed creating desktop hosts state dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
+    }
+    let path = data_dir.join("desktop-hosts.json");
+    let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = data_dir.join(format!("desktop-hosts.{}.{seq}.tmp", std::process::id()));
+    let serialized = serde_json::to_string_pretty(store)
+        .map_err(|e| format!("Failed serializing desktop-hosts.json: {e}"))?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("Failed creating temp desktop-hosts.json: {e}"))?;
+    file.write_all(serialized.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("Failed writing temp desktop-hosts.json: {e}"))?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp_path, &path)
+        .map_err(|e| format!("Failed replacing desktop-hosts.json: {e}"))?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn save_desktop_host_in(
+    data_dir: &Path,
+    profile: DesktopHostProfile,
+) -> Result<DesktopHostsStore, String> {
+    let valid = validate_desktop_host_profile(profile)?;
+    let mut store = load_desktop_hosts_from(data_dir);
+    if valid.is_default {
+        for h in &mut store.hosts {
+            h.is_default = false;
+        }
+    }
+    if let Some(slot) = store.hosts.iter_mut().find(|h| h.id == valid.id) {
+        *slot = valid;
+    } else {
+        store.hosts.push(valid);
+    }
+    if !store.hosts.iter().any(|h| h.id == store.active_host_id) {
+        store.active_host_id = store.hosts[0].id.clone();
+    }
+    save_desktop_hosts_to(data_dir, &store)?;
+    Ok(store)
+}
+
+pub fn switch_desktop_host_in(
+    data_dir: &Path,
+    host_id: &str,
+) -> Result<(DesktopHostsStore, DesktopHostProfile), String> {
+    let clean_id = host_id.trim();
+    if !is_valid_safe_host_id(clean_id) {
+        return Err(format!("Invalid desktop host id '{clean_id}'"));
+    }
+    let mut store = load_desktop_hosts_from(data_dir);
+    let Some(found) = store.hosts.iter().find(|h| h.id == clean_id).cloned() else {
+        return Err(format!("Unknown desktop host id '{clean_id}'"));
+    };
+    store.active_host_id = found.id.clone();
+    save_desktop_hosts_to(data_dir, &store)?;
+    Ok((store, found))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1015,9 +1273,61 @@ fn save_window_state(state: WindowState) -> Result<(), String> {
     save_window_state_to(&resolve_v4_home(), state)
 }
 
+fn validate_session_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn validate_host_subroute(sub: &str) -> Result<String, String> {
+    let trimmed = sub.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    match trimmed {
+        "chat" | "work" | "library" | "personal" | "places" | "phone" | "settings" => {
+            Ok(format!("/{trimmed}"))
+        }
+        _ => {
+            if let Some(sid) = trimmed.strip_prefix("session/") {
+                if validate_session_segment(sid) {
+                    return Ok(format!("/session/{sid}"));
+                }
+            }
+            Err(format!("Unsupported host subroute: {trimmed}"))
+        }
+    }
+}
+
+fn validate_host_route_tail(tail: &str) -> Result<String, String> {
+    if tail.is_empty()
+        || tail.chars().any(|c| c.is_control() || c.is_whitespace())
+        || tail.contains('?')
+        || tail.contains('#')
+        || tail.contains('\\')
+    {
+        return Err("Host route contains disallowed characters".to_string());
+    }
+    let trimmed = tail.trim_end_matches('/');
+    let (host_id, subroute) = match trimmed.split_once('/') {
+        Some((id, rest)) => (id, rest),
+        None => (trimmed, ""),
+    };
+    if !is_valid_safe_host_id(host_id) {
+        return Err(format!("Invalid host route id: {host_id}"));
+    }
+    let suffix = validate_host_subroute(subroute)?;
+    Ok(format!("index.html#/host/{host_id}{suffix}"))
+}
+
 /// Validate an allowlisted internal destination route for opening a secondary GoodVibes window.
 pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
     let raw = route.map(str::trim).unwrap_or("");
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("Desktop window route contains control characters".to_string());
+    }
     match raw {
         "" | "#/chat" | "/chat" | "index.html" => Ok("index.html#/chat".to_string()),
         "#/work" | "/work" => Ok("index.html#/work".to_string()),
@@ -1031,14 +1341,15 @@ pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
                 .strip_prefix("#/session/")
                 .or_else(|| raw.strip_prefix("/session/"))
             {
-                if !id.is_empty()
-                    && id.len() <= 128
-                    && id
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                {
+                if validate_session_segment(id) {
                     return Ok(format!("index.html#/session/{id}"));
                 }
+            }
+            if let Some(host_tail) = raw
+                .strip_prefix("#/host/")
+                .or_else(|| raw.strip_prefix("/host/"))
+            {
+                return validate_host_route_tail(host_tail);
             }
             Err("Unsupported desktop window route".to_string())
         }
@@ -1048,6 +1359,9 @@ pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
 /// Strictly map a `goodvibes://` deep-link URL to an allowlisted internal hash route.
 pub fn parse_deep_link_route(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Deep link contains disallowed control characters".to_string());
+    }
     let rest = trimmed
         .strip_prefix("goodvibes://")
         .ok_or_else(|| "Deep link must use goodvibes:// scheme".to_string())?;
@@ -1062,14 +1376,12 @@ pub fn parse_deep_link_route(raw: &str) -> Result<String, String> {
         "settings" => Ok("index.html#/settings".to_string()),
         _ => {
             if let Some(id) = host_or_path.strip_prefix("session/") {
-                if !id.is_empty()
-                    && id.len() <= 128
-                    && id
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                {
+                if validate_session_segment(id) {
                     return Ok(format!("index.html#/session/{id}"));
                 }
+            }
+            if let Some(host_tail) = host_or_path.strip_prefix("host/") {
+                return validate_host_route_tail(host_tail);
             }
             Err(format!("Unsupported goodvibes:// deep-link target: {host_or_path}"))
         }
@@ -1215,6 +1527,16 @@ fn apply_window_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow, action:
     let _ = win.set_zoom(next_zoom);
 }
 
+fn extract_host_id_from_hash_route(hash_route: &str) -> Option<&str> {
+    let tail = hash_route.strip_prefix("#/host/")?;
+    let host_id = tail.split('/').next()?;
+    if is_valid_safe_host_id(host_id) {
+        Some(host_id)
+    } else {
+        None
+    }
+}
+
 fn deliver_deep_link_to_window(app: &tauri::AppHandle, win: &tauri::WebviewWindow, hash_route: &str) {
     focus_window(win);
     if let Ok(js_hash) = serde_json::to_string(hash_route) {
@@ -1223,6 +1545,22 @@ fn deliver_deep_link_to_window(app: &tauri::AppHandle, win: &tauri::WebviewWindo
         ));
     }
     let _ = app.emit("goodvibes:deep-link", hash_route);
+    if let Some(host_id) = extract_host_id_from_hash_route(hash_route) {
+        let _ = apply_desktop_host_switch(app, host_id).or_else(|_| {
+            let payload = SwitchHostPayload {
+                host_id: host_id.to_string(),
+            };
+            emit_webview_app_event(app, "goodvibes:switch-host", &payload);
+            Ok::<DesktopHostProfile, String>(DesktopHostProfile {
+                id: host_id.to_string(),
+                label: host_id.to_string(),
+                url: "http://127.0.0.1:4878".to_string(),
+                relay_url: None,
+                route_tier: "local".to_string(),
+                is_default: false,
+            })
+        });
+    }
 }
 
 fn dispatch_runtime_deep_link(app: &tauri::AppHandle, hash_route: String) {
@@ -1641,6 +1979,155 @@ async fn restart_local_daemon(app: tauri::AppHandle) -> Result<DaemonRestartResu
     .map_err(|e| format!("Failed to join daemon restart task: {e}"))
 }
 
+fn build_hosts_submenu(
+    app: &tauri::AppHandle,
+    store: &DesktopHostsStore,
+) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
+    let mut sub = SubmenuBuilder::new(app, "Hosts");
+    for host in &store.hosts {
+        let marker = if host.id == store.active_host_id { "● " } else { "  " };
+        let title = format!("{marker}{} [{}]", host.label, host.route_tier);
+        let item_id = format!("{HOST_MENU_ITEM_PREFIX}{}", host.id);
+        let item = MenuItemBuilder::with_id(item_id, title).build(app)?;
+        sub = sub.item(&item);
+    }
+    sub.build()
+}
+
+fn build_app_menu(
+    app: &tauri::AppHandle,
+    store: &DesktopHostsStore,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let app_menu = SubmenuBuilder::new(app, "GoodVibes")
+        .item(
+            &MenuItemBuilder::with_id("new-window", "New Window")
+                .accelerator("CmdOrCtrl+Shift+N")
+                .build(app)?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("open-settings", "Settings...")
+                .accelerator("CmdOrCtrl+,")
+                .build(app)?,
+        )
+        .separator()
+        .item(&PredefinedMenuItem::quit(app, None)?)
+        .build()?;
+    let edit_menu = SubmenuBuilder::new(app, "Edit")
+        .item(&PredefinedMenuItem::undo(app, None)?)
+        .item(&PredefinedMenuItem::redo(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, None)?)
+        .item(&PredefinedMenuItem::copy(app, None)?)
+        .item(&PredefinedMenuItem::paste(app, None)?)
+        .item(&PredefinedMenuItem::select_all(app, None)?)
+        .build()?;
+    let hosts_menu = build_hosts_submenu(app, store)?;
+    let view_menu = SubmenuBuilder::new(app, "View")
+        .item(
+            &MenuItemBuilder::with_id("view-reload", "Reload")
+                .accelerator("CmdOrCtrl+R")
+                .build(app)?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("toggle-inspector", "Toggle Inspector")
+                .accelerator("CmdOrCtrl+J")
+                .build(app)?,
+        )
+        .separator()
+        .item(
+            &MenuItemBuilder::with_id("zoom-in", "Zoom In")
+                .accelerator("CmdOrCtrl+=")
+                .build(app)?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("zoom-out", "Zoom Out")
+                .accelerator("CmdOrCtrl+-")
+                .build(app)?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("zoom-reset", "Reset Zoom")
+                .accelerator("CmdOrCtrl+0")
+                .build(app)?,
+        )
+        .build()?;
+    MenuBuilder::new(app)
+        .items(&[&app_menu, &edit_menu, &hosts_menu, &view_menu])
+        .build()
+}
+
+fn build_tray_menu(
+    app: &tauri::AppHandle,
+    store: &DesktopHostsStore,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let hosts_menu = build_hosts_submenu(app, store)?;
+    MenuBuilder::new(app)
+        .item(&MenuItemBuilder::with_id("tray-show", "Show GoodVibes").build(app)?)
+        .item(&MenuItemBuilder::with_id("new-window", "New Window").build(app)?)
+        .separator()
+        .item(&hosts_menu)
+        .separator()
+        .item(&MenuItemBuilder::with_id("tray-quit", "Quit").build(app)?)
+        .build()
+}
+
+fn refresh_desktop_host_menus(app: &tauri::AppHandle, store: &DesktopHostsStore) {
+    if let Ok(menu) = build_app_menu(app, store) {
+        let _ = app.set_menu(menu);
+    }
+    if let Some(tray) = app.tray_by_id("goodvibes-tray") {
+        if let Ok(tray_menu) = build_tray_menu(app, store) {
+            let _ = tray.set_menu(Some(tray_menu));
+        }
+    }
+}
+
+fn update_window_titles_for_host(app: &tauri::AppHandle, profile: &DesktopHostProfile) {
+    let title = format_desktop_window_title(profile);
+    for win in app.webview_windows().values() {
+        let _ = win.set_title(&title);
+    }
+}
+
+fn apply_desktop_host_switch(
+    app: &tauri::AppHandle,
+    host_id: &str,
+) -> Result<DesktopHostProfile, String> {
+    let (store, profile) = switch_desktop_host_in(&resolve_v4_home(), host_id)?;
+    refresh_desktop_host_menus(app, &store);
+    update_window_titles_for_host(app, &profile);
+    let payload = SwitchHostPayload {
+        host_id: profile.id.clone(),
+    };
+    emit_webview_app_event(app, "goodvibes:switch-host", &payload);
+    Ok(profile)
+}
+
+#[tauri::command]
+fn list_desktop_hosts() -> DesktopHostsStore {
+    load_desktop_hosts_from(&resolve_v4_home())
+}
+
+#[tauri::command]
+fn save_desktop_host(
+    app: tauri::AppHandle,
+    host: DesktopHostProfile,
+) -> Result<DesktopHostsStore, String> {
+    let store = save_desktop_host_in(&resolve_v4_home(), host)?;
+    refresh_desktop_host_menus(&app, &store);
+    if let Some(active) = store.hosts.iter().find(|h| h.id == store.active_host_id) {
+        update_window_titles_for_host(&app, active);
+    }
+    Ok(store)
+}
+
+#[tauri::command]
+fn switch_desktop_host(
+    app: tauri::AppHandle,
+    host_id: String,
+) -> Result<DesktopHostProfile, String> {
+    apply_desktop_host_switch(&app, &host_id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SingleInstanceMessage {
     Focus,
@@ -1920,63 +2407,18 @@ pub fn run() {
                 });
             }
 
-            // Native App, Edit & View Menus with standard accelerators aligned with WebUI shortcuts
-            let app_menu = SubmenuBuilder::new(app, "GoodVibes")
-                .item(
-                    &MenuItemBuilder::with_id("new-window", "New Window")
-                        .accelerator("CmdOrCtrl+Shift+N")
-                        .build(app)?,
-                )
-                .item(
-                    &MenuItemBuilder::with_id("open-settings", "Settings...")
-                        .accelerator("CmdOrCtrl+,")
-                        .build(app)?,
-                )
-                .separator()
-                .item(&PredefinedMenuItem::quit(app, None)?)
-                .build()?;
-            let edit_menu = SubmenuBuilder::new(app, "Edit")
-                .item(&PredefinedMenuItem::undo(app, None)?)
-                .item(&PredefinedMenuItem::redo(app, None)?)
-                .separator()
-                .item(&PredefinedMenuItem::cut(app, None)?)
-                .item(&PredefinedMenuItem::copy(app, None)?)
-                .item(&PredefinedMenuItem::paste(app, None)?)
-                .item(&PredefinedMenuItem::select_all(app, None)?)
-                .build()?;
-            let view_menu = SubmenuBuilder::new(app, "View")
-                .item(
-                    &MenuItemBuilder::with_id("view-reload", "Reload")
-                        .accelerator("CmdOrCtrl+R")
-                        .build(app)?,
-                )
-                .item(
-                    &MenuItemBuilder::with_id("toggle-inspector", "Toggle Inspector")
-                        .accelerator("CmdOrCtrl+J")
-                        .build(app)?,
-                )
-                .separator()
-                .item(
-                    &MenuItemBuilder::with_id("zoom-in", "Zoom In")
-                        .accelerator("CmdOrCtrl+=")
-                        .build(app)?,
-                )
-                .item(
-                    &MenuItemBuilder::with_id("zoom-out", "Zoom Out")
-                        .accelerator("CmdOrCtrl+-")
-                        .build(app)?,
-                )
-                .item(
-                    &MenuItemBuilder::with_id("zoom-reset", "Reset Zoom")
-                        .accelerator("CmdOrCtrl+0")
-                        .build(app)?,
-                )
-                .build()?;
-            let menu = MenuBuilder::new(app)
-                .items(&[&app_menu, &edit_menu, &view_menu])
-                .build()?;
+            // Native App, Edit, Hosts & View Menus with standard accelerators aligned with WebUI shortcuts
+            let initial_hosts = load_desktop_hosts_from(&resolve_v4_home());
+            let menu = build_app_menu(app.handle(), &initial_hosts)?;
             let _ = app.set_menu(menu);
-            app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+            app.on_menu_event(|app_handle, event| {
+                let id = event.id().as_ref();
+                if let Some(host_id) = id.strip_prefix(HOST_MENU_ITEM_PREFIX) {
+                    let _ = apply_desktop_host_switch(app_handle, host_id);
+                    show_or_open_window(app_handle);
+                    return;
+                }
+                match id {
                 "new-window" => {
                     let handle = app_handle.clone();
                     std::thread::spawn(move || {
@@ -2029,16 +2471,11 @@ pub fn run() {
                     app_handle.exit(0);
                 }
                 _ => {}
+                }
             });
 
-            // System Tray with Show / New Window / Quit actions
-            if let Ok(tray_menu) = MenuBuilder::new(app)
-                .item(&MenuItemBuilder::with_id("tray-show", "Show GoodVibes").build(app)?)
-                .item(&MenuItemBuilder::with_id("new-window", "New Window").build(app)?)
-                .separator()
-                .item(&MenuItemBuilder::with_id("tray-quit", "Quit").build(app)?)
-                .build()
-            {
+            // System Tray with Show / New Window / Hosts submenu / Quit actions
+            if let Ok(tray_menu) = build_tray_menu(app.handle(), &initial_hosts) {
                 let mut tray_builder = TrayIconBuilder::with_id("goodvibes-tray")
                     .menu(&tray_menu)
                     .tooltip("GoodVibes")
@@ -2059,6 +2496,13 @@ pub fn run() {
             }
 
             if let Some(win) = app.get_webview_window("main") {
+                if let Some(active_host) = initial_hosts
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == initial_hosts.active_host_id)
+                {
+                    let _ = win.set_title(&format_desktop_window_title(active_host));
+                }
                 if let Some(saved) = load_window_state_from(&resolve_v4_home()) {
                     let monitors = collect_window_monitors(&win);
                     let validated = clamp_window_state_to_monitors(saved, &monitors);
@@ -2108,6 +2552,9 @@ pub fn run() {
             start_local_daemon,
             get_daemon_boot_diagnostics,
             restart_local_daemon,
+            list_desktop_hosts,
+            save_desktop_host,
+            switch_desktop_host,
         ])
         .build(tauri::generate_context!())
         .expect("error while building GoodVibes desktop");
@@ -2982,7 +3429,9 @@ mod tests {
         let csp = conf_json["app"]["security"]["csp"]
             .as_str()
             .expect("csp string");
-        assert!(csp.contains("script-src 'self'"), "CSP must lock script-src to 'self'");
+        assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval'"), "CSP must lock script-src to 'self' 'wasm-unsafe-eval'");
+        assert!(csp.contains("worker-src 'self' blob:"), "CSP must allow self-hosted blob: workers for document viewers");
+        assert!(csp.contains("object-src 'none'"), "CSP must forbid plugins via object-src 'none'");
         assert!(csp.contains("font-src 'self'"), "CSP must lock font-src to 'self'");
         assert!(csp.contains("base-uri 'self'"), "CSP must lock base-uri to 'self'");
         assert!(csp.contains("form-action 'self'"), "CSP must lock form-action to 'self'");
@@ -2990,7 +3439,11 @@ mod tests {
             csp.contains("frame-src 'self' https: http://127.0.0.1:* http://localhost:* http://[::1]:*;"),
             "CSP frame-src must allow remote https: previews and IPv4/IPv6 loopback previews"
         );
-        assert!(!csp.contains("unsafe-eval"), "CSP must not allow unsafe-eval");
+        assert!(
+            !csp.split(|c: char| c.is_whitespace() || c == ';')
+                .any(|tok| tok == "'unsafe-eval'" || tok == "unsafe-eval"),
+            "CSP must not allow 'unsafe-eval'"
+        );
         assert!(!csp.contains("img-src 'self' data: blob: https: http:;"), "CSP must not permit broad remote http: images");
 
         // 1b. Explicit Tauri v2 capability ACL manifest exists, scopes windows, and grants new daemon diagnostic commands
@@ -3004,6 +3457,9 @@ mod tests {
         let cap_perms = cap_json["permissions"].as_array().expect("permissions array");
         assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-get-daemon-boot-diagnostics")));
         assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-restart-local-daemon")));
+        assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-list-desktop-hosts")));
+        assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-save-desktop-host")));
+        assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-switch-desktop-host")));
 
         // 2. Every Tauri invokeTauri() command in desktop-bridge.ts is registered in lib.rs generate_handler!
         let bridge_src = fs::read_to_string(repo_root.join("apps/web/src/lib/desktop-bridge.ts"))
@@ -3021,6 +3477,9 @@ mod tests {
             "start_local_daemon",
             "get_daemon_boot_diagnostics",
             "restart_local_daemon",
+            "list_desktop_hosts",
+            "save_desktop_host",
+            "switch_desktop_host",
         ];
         let mut checked_cmds = 0usize;
         for line in bridge_src.lines() {
@@ -3047,8 +3506,14 @@ mod tests {
         );
 
         // 3. Canonical @goodvibes/contracts defines all expected drivers, permission modes, and autonomy levels
-        let contracts_src = fs::read_to_string(repo_root.join("packages/contracts/src/index.ts"))
+        let mut contracts_src = fs::read_to_string(repo_root.join("packages/contracts/src/index.ts"))
             .expect("read packages/contracts/src/index.ts");
+        if let Ok(core_records) =
+            fs::read_to_string(repo_root.join("packages/contracts/src/core-records.ts"))
+        {
+            contracts_src.push('\n');
+            contracts_src.push_str(&core_records);
+        }
         for driver in ["'native'", "'claude-code'", "'codex'", "'opencode'", "'muse'", "'acp'", "'antigravity'"] {
             assert!(contracts_src.contains(driver), "contracts missing driver {driver}");
         }
@@ -3070,5 +3535,181 @@ mod tests {
         assert!(daemon_router_src.contains("'/ws'"));
         assert!(daemon_router_src.contains("'/mcp'"));
         assert!(daemon_auth_src.contains("media-src 'self' data: blob:"));
+    }
+
+    #[test]
+    fn validates_host_deep_links_and_window_routes_strictly() {
+        let max_id = "a".repeat(64);
+        let overlong_id = "a".repeat(65);
+        let max_deep = format!("goodvibes://host/{max_id}/chat");
+        let max_expected = format!("index.html#/host/{max_id}/chat");
+        let overlong_deep = format!("goodvibes://host/{overlong_id}/chat");
+        let overlong_win = format!("#/host/{overlong_id}/chat");
+
+        for (uri, expected) in [
+            ("goodvibes://host/prod-1", "index.html#/host/prod-1"),
+            ("goodvibes://host/prod-1/", "index.html#/host/prod-1"),
+            ("goodvibes://host/gpu_01.ts.net/chat", "index.html#/host/gpu_01.ts.net/chat"),
+            ("goodvibes://host/gpu_01.ts.net/work", "index.html#/host/gpu_01.ts.net/work"),
+            ("goodvibes://host/gpu_01.ts.net/settings", "index.html#/host/gpu_01.ts.net/settings"),
+            (
+                "goodvibes://host/prod-1/session/sess_abc-123",
+                "index.html#/host/prod-1/session/sess_abc-123",
+            ),
+            (max_deep.as_str(), max_expected.as_str()),
+        ] {
+            assert_eq!(parse_deep_link_route(uri).expect("valid host deep link"), expected);
+            let hash_only = expected.trim_start_matches("index.html");
+            assert_eq!(validate_window_route(Some(hash_only)).expect("valid host window route"), expected);
+            assert_eq!(
+                decode_single_instance_message(uri),
+                Some(SingleInstanceMessage::DeepLink(hash_only.to_string()))
+            );
+        }
+
+        // Reject traversal, empty id, >64 chars, CRLF/control chars, query strings, unknown subroutes
+        for bad_uri in [
+            "goodvibes://host/",
+            "goodvibes://host/.",
+            "goodvibes://host/..",
+            "goodvibes://host/../etc/passwd",
+            "goodvibes://host/prod..1/chat",
+            "goodvibes://host/prod%2f..%2fetc/chat",
+            "goodvibes://host/prod\r\n/chat",
+            "goodvibes://host/prod\n/chat",
+            "goodvibes://host/prod\x00/chat",
+            "goodvibes://host/prod-1/chat?ws=ws://evil",
+            "goodvibes://host/prod-1/unknown-page",
+            "goodvibes://host/prod-1/session/../etc",
+            "goodvibes://host/bad host/chat",
+            overlong_deep.as_str(),
+        ] {
+            assert!(
+                parse_deep_link_route(bad_uri).is_err(),
+                "parse_deep_link_route must reject {bad_uri:?}"
+            );
+        }
+
+        for bad_win in [
+            "#/host/",
+            "#/host/..",
+            "#/host/../etc",
+            "#/host/prod..1/chat",
+            "#/host/prod\r\n/chat",
+            "#/host/prod-1/chat?ws=ws://evil",
+            "#/host/prod-1/unknown",
+            "#/host/prod-1/session/../etc",
+            overlong_win.as_str(),
+        ] {
+            assert!(
+                validate_window_route(Some(bad_win)).is_err(),
+                "validate_window_route must reject {bad_win:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn persists_desktop_hosts_store_with_0600_permissions_and_validates_profiles() {
+        let dir = temp_test_dir("desktop-hosts");
+
+        // 1. Default store when desktop-hosts.json does not exist yet
+        let initial = load_desktop_hosts_from(&dir);
+        assert_eq!(initial.active_host_id, "local");
+        assert_eq!(initial.hosts.len(), 1);
+        assert_eq!(initial.hosts[0].id, "local");
+
+        // 2. Save a remote Tailscale host profile as default -> enforces 0600 & single default
+        let store = save_desktop_host_in(
+            &dir,
+            DesktopHostProfile {
+                id: "prod-gpu.1".to_string(),
+                label: "Prod GPU".to_string(),
+                url: "https://gpu.tail.ts.net:4878/".to_string(),
+                relay_url: Some("https://relay.goodvibes.example/".to_string()),
+                route_tier: "tailnet".to_string(),
+                is_default: true,
+            },
+        )
+        .expect("save prod host");
+        assert_eq!(store.hosts.len(), 2);
+        assert!(!store.hosts.iter().find(|h| h.id == "local").unwrap().is_default);
+        let prod = store.hosts.iter().find(|h| h.id == "prod-gpu.1").unwrap();
+        assert!(prod.is_default);
+        assert_eq!(prod.route_tier, "tailscale");
+        assert_eq!(prod.url, "https://gpu.tail.ts.net:4878");
+        assert_eq!(prod.relay_url.as_deref(), Some("https://relay.goodvibes.example"));
+        assert_eq!(format_desktop_window_title(prod), "GoodVibes — Prod GPU [tailscale]");
+
+        let file_path = dir.join("desktop-hosts.json");
+        assert!(file_path.is_file());
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&file_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "desktop-hosts.json must be mode 0600 on Unix");
+        }
+
+        // 3. Reload & switch active host
+        let (switched_store, active) =
+            switch_desktop_host_in(&dir, "prod-gpu.1").expect("switch to prod host");
+        assert_eq!(switched_store.active_host_id, "prod-gpu.1");
+        assert_eq!(active.id, "prod-gpu.1");
+        let reloaded = load_desktop_hosts_from(&dir);
+        assert_eq!(reloaded.active_host_id, "prod-gpu.1");
+        assert_eq!(reloaded.hosts.len(), 2);
+
+        // 4. Reject unknown host on switch, invalid IDs, plaintext non-loopback URLs, userinfo URLs
+        assert!(switch_desktop_host_in(&dir, "does-not-exist").is_err());
+        assert!(switch_desktop_host_in(&dir, "../escape").is_err());
+        for bad_profile in [
+            DesktopHostProfile {
+                id: "../evil".to_string(),
+                label: "Bad".to_string(),
+                url: "https://ok.example:4878".to_string(),
+                relay_url: None,
+                route_tier: "tailscale".to_string(),
+                is_default: false,
+            },
+            DesktopHostProfile {
+                id: "plaintext-remote".to_string(),
+                label: "Plaintext".to_string(),
+                url: "http://10.0.0.5:4878".to_string(),
+                relay_url: None,
+                route_tier: "lan".to_string(),
+                is_default: false,
+            },
+            DesktopHostProfile {
+                id: "userinfo-url".to_string(),
+                label: "Creds".to_string(),
+                url: "https://user:pass@ok.example:4878".to_string(),
+                relay_url: None,
+                route_tier: "public".to_string(),
+                is_default: false,
+            },
+            DesktopHostProfile {
+                id: "bad-tier".to_string(),
+                label: "Tier".to_string(),
+                url: "https://ok.example:4878".to_string(),
+                relay_url: None,
+                route_tier: "carrier-pigeon".to_string(),
+                is_default: false,
+            },
+        ] {
+            assert!(
+                save_desktop_host_in(&dir, bad_profile).is_err(),
+                "must reject invalid host profile"
+            );
+        }
+
+        // 5. Corrupt desktop-hosts.json falls back cleanly to default local store
+        fs::write(&file_path, "{not-valid-json").expect("corrupt json");
+        let fallback = load_desktop_hosts_from(&dir);
+        assert_eq!(fallback.active_host_id, "local");
+        assert_eq!(fallback.hosts.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

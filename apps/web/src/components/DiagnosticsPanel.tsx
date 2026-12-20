@@ -1,7 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, Cpu, HeartPulse, Radio, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+
+const ObservabilityOperatorPanel = lazy(() =>
+  import('./ObservabilityOperatorPanel.tsx').then((m) => ({ default: m.ObservabilityOperatorPanel })),
+);
+const DaemonOpsPanel = lazy(() =>
+  import('./DaemonOpsPanel.tsx').then((m) => ({ default: m.DaemonOpsPanel })),
+);
+const OidcAdminPanel = lazy(() =>
+  import('./OidcSsoControls.tsx').then((m) => ({ default: m.OidcAdminPanel })),
+);
 
 interface DaemonStatusSnapshot {
   readonly ok?: boolean | undefined;
@@ -132,6 +142,7 @@ export function DiagnosticsPanel(props: {
   const [perfUnsupported, setPerfUnsupported] = useState(false);
   const [providerHealth, setProviderHealth] = useState<readonly ProviderHealthEntry[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [diagSubTab, setDiagSubTab] = useState<'overview' | 'observe' | 'ops' | 'oidc'>('overview');
   const reqGenRef = useRef(0);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
@@ -204,20 +215,58 @@ export function DiagnosticsPanel(props: {
 
   return (
     <div className="gv-dest-stack">
-      <div className="gv-row-between">
+      <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
         <div className="gv-row">
           <Activity size={15} />
           <strong>Live Daemon Diagnostics &amp; Health</strong>
         </div>
-        <button
-          type="button"
-          className="gv-btn"
-          disabled={!client || !connected || loading}
-          onClick={() => void refresh()}
-        >
-          <RefreshCw size={12} /> {loading ? 'Refreshing…' : 'Refresh'}
-        </button>
+        <div className="gv-row-wrap" style={{ gap: 6 }}>
+          {([
+            ['overview', 'Overview'],
+            ['observe', 'Observability & Decisions'],
+            ['ops', 'Daemon Ops & Power'],
+            ['oidc', 'OIDC SSO'],
+          ] as const).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`gv-btn ${diagSubTab === id ? 'gv-btn-accent' : ''}`}
+              onClick={() => setDiagSubTab(id)}
+            >
+              {label}
+            </button>
+          ))}
+          <button
+            type="button"
+            className="gv-btn"
+            disabled={!client || !connected || loading}
+            onClick={() => void refresh()}
+          >
+            <RefreshCw size={12} /> {loading ? 'Refreshing…' : 'Refresh'}
+          </button>
+        </div>
       </div>
+
+      {diagSubTab === 'observe' && (
+        <Suspense fallback={<div className="gv-lazy-fallback">Loading Observability &amp; Decisions…</div>}>
+          <ObservabilityOperatorPanel client={client} connected={connected} onNotify={onNotify} />
+        </Suspense>
+      )}
+
+      {diagSubTab === 'ops' && (
+        <Suspense fallback={<div className="gv-lazy-fallback">Loading Daemon Ops &amp; Power…</div>}>
+          <DaemonOpsPanel client={client} connected={connected} onNotify={onNotify} />
+        </Suspense>
+      )}
+
+      {diagSubTab === 'oidc' && (
+        <Suspense fallback={<div className="gv-lazy-fallback">Loading OIDC SSO Controls…</div>}>
+          <OidcAdminPanel client={client} connected={connected} onNotify={onNotify} />
+        </Suspense>
+      )}
+
+      {diagSubTab === 'overview' && (
+      <>
 
       {!connected && (
         <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
@@ -387,6 +436,8 @@ export function DiagnosticsPanel(props: {
           </div>
         )}
       </div>
+      </>
+      )}
     </div>
   );
 }

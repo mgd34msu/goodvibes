@@ -40,6 +40,7 @@ import {
   sanitizeSnapshotForPrincipal,
   securityHeaders,
   toPrincipalIdempotencyScope,
+  toPrincipalKey,
   validateWorkspacePath,
   type ActiveSseClient,
   type AuthPrincipal,
@@ -589,7 +590,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             if (!liveSsePrincipal) return false;
             if (sessionFilter && env.sessionId && env.sessionId !== sessionFilter) return false;
             if (domainFilter && !domainFilter.has(getEventDomain(env.event))) return false;
-            const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(env, liveSsePrincipal);
+            const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(
+              env,
+              liveSsePrincipal,
+              undefined,
+              (sid) => sink.getSession(sid)?.projectId,
+            );
             if (!sanitizedEnv) return false;
             const idLine = sanitizedEnv.seq > 0 ? `id: ${sanitizedEnv.seq}\n` : '';
             enqueueText(`event: event\n${idLine}data: ${encodeSsePayload(sanitizedEnv)}\n\n`);
@@ -600,6 +606,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             ...(principal.kind === 'device'
               ? { deviceId: principal.deviceId, authKind: (isPeerSse ? 'peer' : 'device') as DeviceAuthKind }
               : {}),
+            principalKey: toPrincipalKey(principal),
             ...(authRes.cookieId ? { cookieId: authRes.cookieId } : {}),
             ...(ssePresentedRelayCode ? { relayCode: ssePresentedRelayCode } : {}),
             principal: currentPrincipal,

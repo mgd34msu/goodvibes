@@ -19,6 +19,9 @@
     "allow-take-pending-deep-link",
     "allow-start-local-daemon",
     "allow-get-daemon-boot-diagnostics",
-    "allow-restart-local-daemon"
+    "allow-restart-local-daemon",
+    "allow-list-desktop-hosts",
+    "allow-save-desktop-host",
+    "allow-switch-desktop-host"
   ]
 }

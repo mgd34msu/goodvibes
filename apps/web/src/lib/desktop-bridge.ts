@@ -69,9 +69,28 @@ export interface DesktopDaemonEventHandlers {
   readonly onBootError?: ((event: DaemonBootErrorEvent) => void) | undefined;
 }
 
+export interface DesktopHostProfile {
+  readonly id: string;
+  readonly label: string;
+  readonly url: string;
+  readonly relayUrl?: string | null | undefined;
+  readonly relay_url?: string | null | undefined;
+  readonly routeTier?: string | undefined;
+  readonly route_tier?: string | undefined;
+  readonly isDefault?: boolean | undefined;
+  readonly is_default?: boolean | undefined;
+}
+
+export interface DesktopHostsStore {
+  readonly activeHostId?: string | undefined;
+  readonly active_host_id?: string | undefined;
+  readonly hosts: readonly DesktopHostProfile[];
+}
+
 export interface DesktopMenuEventHandlers {
   readonly onOpenSettings?: (() => void) | undefined;
   readonly onToggleInspector?: (() => void) | undefined;
+  readonly onSwitchHost?: ((hostId: string) => void) | undefined;
 }
 
 export interface WaitForDesktopDaemonOptions {
@@ -747,7 +766,19 @@ export function subscribeDesktopDaemonEvents(handlers: DesktopDaemonEventHandler
   return () => { for (const u of unsubs) u(); };
 }
 
-/** Subscribe to `goodvibes:open-settings` and `goodvibes:toggle-inspector` native menu events. */
+function parseSwitchHostPayload(raw: unknown): string | null {
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj['hostId'] === 'string'
+    ? obj['hostId'].trim()
+    : typeof obj['host_id'] === 'string'
+      ? obj['host_id'].trim()
+      : '';
+  return id || null;
+}
+
+/** Subscribe to `goodvibes:open-settings`, `goodvibes:toggle-inspector`, and `goodvibes:switch-host` native desktop events. */
 export function subscribeDesktopMenuEvents(handlers: DesktopMenuEventHandlers): () => void {
   const unsubs: Array<() => void> = [];
   if (handlers.onOpenSettings) {
@@ -758,7 +789,24 @@ export function subscribeDesktopMenuEvents(handlers: DesktopMenuEventHandlers): 
     const fn = handlers.onToggleInspector;
     unsubs.push(subscribeDesktopEvent('goodvibes:toggle-inspector', () => fn()));
   }
+  if (handlers.onSwitchHost) {
+    const fn = handlers.onSwitchHost;
+    unsubs.push(subscribeDesktopEvent(
+      'goodvibes:switch-host',
+      (raw) => { const id = parseSwitchHostPayload(raw); if (id) fn(id); },
+      (raw) => parseSwitchHostPayload(raw) ?? '',
+    ));
+  }
   return () => { for (const u of unsubs) u(); };
+}
+
+export async function listDesktopHosts(): Promise<DesktopHostsStore | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await invokeTauri<DesktopHostsStore>('list_desktop_hosts');
+  } catch {
+    return null;
+  }
 }
 
 /**

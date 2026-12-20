@@ -30,6 +30,11 @@ import {
   handlePluginsModalKey,
 } from './modal-keys/plugins-panels.ts';
 import {
+  handleHostsModalHit,
+  handleHostsModalKey,
+  openHostsWorkspaceModal,
+} from './modal-keys/hosts.ts';
+import {
   activateSettingsEntry,
   handleAutonomyModalKey,
   handleModulesModalKey,
@@ -45,10 +50,12 @@ export {
   activateSettingsEntry,
   callAutoEnableRpc,
   getSettingsTopics,
+  handleHostsModalHit,
   loadChangesModalFiles,
   loadRecentCommits,
   loadResourceInspector,
   mapRpcMcpServerEntry,
+  openHostsWorkspaceModal,
   switchChangesScope,
   toggleModuleEntry,
 };
@@ -152,6 +159,24 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'hosts' && wm.mode === 'form' && !(ev.ctrl && ev.name === 'c')) {
+      wm.mode = 'browse';
+      wm.statusNotice = undefined;
+      actions.renderNow();
+      return;
+    }
+    if (wm.kind === 'hosts' && wm.confirmRemoveId && !(ev.ctrl && ev.name === 'c')) {
+      wm.confirmRemoveId = undefined;
+      wm.statusNotice = 'Cancelled removal';
+      actions.renderNow();
+      return;
+    }
+    if (wm.kind === 'hosts' && wm.query.length > 0 && !(ev.ctrl && ev.name === 'c')) {
+      wm.query = '';
+      wm.selectedIndex = 0;
+      actions.renderNow();
+      return;
+    }
     if (wm.kind === 'theme') {
       actions.setThemeId(wm.originalThemeId);
     }
@@ -180,6 +205,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'panels':
       handlePanelsModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'hosts':
+      handleHostsModalKey(tui, actions, wm, ev, nav);
       return;
     case 'context':
       handleContextModalKey(tui, actions, wm, ev, nav);

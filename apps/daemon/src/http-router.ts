@@ -292,6 +292,36 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (url.pathname === '/api/pair/redeem' && req.method === 'POST') {
       return authRoutes.handlePairRedeem(req, helpers);
     }
+    if (url.pathname === '/api/share/redeem') {
+      return daemon.shareAndRooms
+        ? daemon.shareAndRooms.handleShareRedeem(req, helpers)
+        : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'Share link service unavailable' }, { status: 503 }));
+    }
+    if (url.pathname === '/api/auth/oidc/status') {
+      return daemon.oidcAuth
+        ? daemon.oidcAuth.handleOidcStatus(req, helpers)
+        : withCors(Response.json({ ok: true, enabled: false, configured: false, startPath: '/api/auth/oidc/start' }, { status: 200 }));
+    }
+    if (url.pathname === '/api/auth/oidc/start') {
+      return daemon.oidcAuth
+        ? daemon.oidcAuth.handleOidcStart(req, helpers)
+        : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'OIDC SSO service unavailable' }, { status: 503 }));
+    }
+    if (url.pathname === '/api/auth/oidc/callback') {
+      return daemon.oidcAuth
+        ? daemon.oidcAuth.handleOidcCallback(req, helpers)
+        : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'OIDC SSO service unavailable' }, { status: 503 }));
+    }
+    if (url.pathname === '/api/auth/oidc/logout') {
+      return daemon.oidcAuth
+        ? daemon.oidcAuth.handleOidcLogout(req, helpers)
+        : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'OIDC SSO service unavailable' }, { status: 503 }));
+    }
+    if (url.pathname === '/api/handoff/upload') {
+      return daemon.handoffV2
+        ? daemon.handoffV2.handleHandoffUpload(req, httpCtx, helpers)
+        : withCors(Response.json({ ok: false, code: 'UNAVAILABLE', message: 'Handoff v2 service unavailable' }, { status: 503 }));
+    }
     if (url.pathname === '/ws') {
       return rpcSseWs.handleWsUpgrade(req, httpCtx, helpers);
     }

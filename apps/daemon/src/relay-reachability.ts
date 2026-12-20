@@ -21,6 +21,7 @@ import {
   isSessionScopedPrincipal,
   relayStepUpVerifiedStorage,
   requestRelayedStorage,
+  toPrincipalKey,
   type DaemonAuthManager,
   type ResolvedRequestAuth,
   type SessionScopeLookup,
@@ -400,7 +401,11 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
             principalId: async (headers, canonicalHeaders, requestContext) => {
               const resolved = await resolveRelayedAuth(headers, canonicalHeaders, requestContext);
               if (!resolved) return null;
-              return resolved.principal.kind === 'owner' ? 'owner' : resolved.principal.deviceId;
+              return resolved.principal.kind === 'owner'
+                ? 'owner'
+                : resolved.principal.kind === 'device'
+                  ? resolved.principal.deviceId
+                  : toPrincipalKey(resolved.principal);
             },
             authorize: async ({ method, path, headers, canonicalHeaders, requestContext }) => {
               const resolved = await resolveRelayedAuth(headers, canonicalHeaders, requestContext);

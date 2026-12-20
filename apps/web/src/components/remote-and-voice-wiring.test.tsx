@@ -299,7 +299,7 @@ describe('VoiceStreamClient streaming capture, spoken turns, barge-in & fallback
     expect(spokenRes.chunks.length).toBe(2);
     expect(calledMethods).toEqual(['voice.spoken.start', 'voice.spoken.push', 'voice.spoken.finish']);
 
-    // Start another spoken session and trigger barge-in interrupt
+    // Start another spoken session, verify real voice.spoken.status, and trigger barge-in interrupt
     await streamingClient.startSpoken('alloy');
     expect(streamingClient.getSpokenStatus().state).toBe('speaking');
     const interrupted = await streamingClient.bargeInSpoken();
@@ -307,6 +307,55 @@ describe('VoiceStreamClient streaming capture, spoken turns, barge-in & fallback
     expect(localPlaybackStopped).toBe(1);
     expect(streamingClient.getSpokenStatus().state).toBe('idle');
     expect(calledMethods).toContain('voice.spoken.interrupt');
+    expect(calledMethods).not.toContain('voice.spoken.bargeIn');
+
+    // Verify real voice.capture.status and voice.spoken.status RPCs work directly without phantom bargeIn fallback
+    const statusCalls: string[] = [];
+    const statusClient = new VoiceStreamClient({
+      async call<T = unknown>(method: string): Promise<T> {
+        statusCalls.push(method);
+        if (method === 'voice.capture.status') {
+          return {
+            active: true,
+            activeSessionId: 'vcap_live_1',
+            backend: 'pw-record',
+            noiseSuppressionSupported: true,
+          } as T;
+        }
+        if (method === 'voice.spoken.status') {
+          return {
+            active: true,
+            activeSessionId: 'vsess_live_1',
+            chunkCount: 3,
+            interrupted: false,
+          } as T;
+        }
+        if (method === 'voice.spoken.start') return { sessionId: 'vsess_live_2' } as T;
+        if (method === 'voice.spoken.interrupt') throw new Error('Method not found: voice.spoken.interrupt');
+        throw new Error(`Unexpected RPC: ${method}`);
+      },
+    });
+    const capStatus = await statusClient.fetchCaptureStatus();
+    expect(capStatus.state).toBe('capturing');
+    expect(capStatus.captureId).toBe('vcap_live_1');
+    expect(capStatus.backend).toBe('pw-record');
+    expect(capStatus.noiseSuppressionSupported).toBe(true);
+
+    const spkStatus = await statusClient.fetchSpokenStatus();
+    expect(spkStatus.state).toBe('speaking');
+    expect(spkStatus.sessionId).toBe('vsess_live_1');
+    expect(spkStatus.chunkCount).toBe(3);
+
+    await statusClient.startSpoken('alloy');
+    const missingInterrupt = await statusClient.bargeInSpoken();
+    expect(missingInterrupt).toBe(false);
+    expect(statusCalls).toEqual([
+      'voice.capture.status',
+      'voice.spoken.status',
+      'voice.spoken.start',
+      'voice.spoken.interrupt',
+    ]);
+    expect(statusCalls).not.toContain('voice.spoken.bargeIn');
 
     // Batch fallback when voice.spoken.start is unavailable
     const batchCalls: string[] = [];
@@ -356,7 +405,7 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
             { id: 'r_local', nodeId: 'n1', label: 'Workstation', url: 'http://127.0.0.1:4878', kind: 'loopback', online: true, awake: true },
             { id: 'r_lan', nodeId: 'n2', label: 'Mac Studio', url: 'http://192.168.1.40:4878', kind: 'lan', online: true, powerState: 'keep-awake' },
             { id: 'r_ts', nodeId: 'n3', label: 'GPU Box', url: 'https://gpu.tailnet.ts.net', kind: 'tailnet', online: true, awake: true },
-            { id: 'r_relay', nodeId: 'n4', label: 'Travel Laptop', url: 'wss://relay.goodvibes.dev/ws', kind: 'relay', online: false, awake: false },
+            { id: 'r_relay', nodeId: 'n4', label: 'Travel Laptop', url: 'wss://relay.example.test/ws', kind: 'relay', online: false, awake: false },
           ],
         } as T;
       },

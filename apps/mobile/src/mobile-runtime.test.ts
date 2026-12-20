@@ -1,0 +1,621 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  GoodVibesClient,
+  createMobileClientOptions,
+  getBrowserOrigin,
+  hasBrowserWindow,
+  resolveFetchImpl,
+  resolveWebSocketCtor,
+  type ClientTunnelRequestInput,
+  type ClientTunnelResponse,
+  type MobilePlatformAdapter,
+  type ParsedRelayPairingPayload,
+  type RelayTunnelConnection,
+  type RelayTunnelDialer,
+} from '@goodvibes/client-runtime';
+import type { EventEnvelope } from '@goodvibes/contracts';
+import {
+  DEFAULT_APNS_TOPIC,
+  DEFAULT_DEVICE_GRANTS,
+  MobileCredentialVault,
+  MobilePhoneNodeBridge,
+  MobileSessionClient,
+  applyEventToLiveActivity,
+  createInMemorySecureStoreBridge,
+  createPushTokenRegistrar,
+  createSecureStoreAdapter,
+  formatLiveActivityState,
+  formatMobilePushRegistrationPayload,
+  parsePhoneCommandEnvelope,
+  registerMobilePushToken,
+  unregisterMobilePushToken,
+  type MobilePhoneNodeClient,
+} from './index.ts';
+
+function makeStubPairingPayload(): ParsedRelayPairingPayload {
+  return {
+    relayUrl: 'wss://relay.goodvibes.example/v1/relay',
+    rendezvousId: 'rnd_test_mobile_01',
+    daemonStaticPub: new Uint8Array(65).fill(4),
+    daemonStaticPubBase64Url: 'BAQEB',
+    relayCode: 'RELAY-CODE-1234',
+  };
+}
+
+function makeStubRelayDialer(
+  handler: (req: ClientTunnelRequestInput) => ClientTunnelResponse,
+): {
+  readonly dialer: RelayTunnelDialer;
+  readonly requests: ClientTunnelRequestInput[];
+  readonly isClosed: () => boolean;
+} {
+  const requests: ClientTunnelRequestInput[] = [];
+  const closeCallbacks = new Set<(error?: Error) => void>();
+  let closed = false;
+
+  const dialer: RelayTunnelDialer = {
+    async dial(): Promise<RelayTunnelConnection> {
+      const conn: RelayTunnelConnection = {
+        get isConnected(): boolean {
+          return !closed;
+        },
+        activePipeId: 'pipe_stub_1',
+        transcriptHash: null,
+        verificationCode: null,
+        async ping(ts = Date.now()): Promise<number> {
+          return ts;
+        },
+        async request(req: ClientTunnelRequestInput): Promise<ClientTunnelResponse> {
+          requests.push(req);
+          return handler(req);
+        },
+        async cancelRequest(): Promise<void> {},
+        async fetch(input: string | URL, init?: RequestInit): Promise<Response> {
+          const path = typeof input === 'string' ? input : input.pathname;
+          const bodyText = typeof init?.body === 'string' ? init.body : '';
+          const resp = handler({
+            method: init?.method ?? 'GET',
+            path,
+            body: new TextEncoder().encode(bodyText),
+          });
+          return new Response(new Uint8Array(resp.body), { status: resp.status });
+        },
+        close(): void {
+          closed = true;
+          for (const cb of [...closeCallbacks]) cb();
+        },
+        onClose(cb: (error?: Error) => void): () => void {
+          closeCallbacks.add(cb);
+          return () => { closeCallbacks.delete(cb); };
+        },
+      };
+      return conn;
+    },
+  };
+
+  return {
+    dialer,
+    requests,
+    isClosed: () => closed,
+  };
+}
+
+function createTestPlatformAdapter(options?: {
+  readonly requireBiometric?: boolean | undefined;
+}): {
+  readonly adapter: MobilePlatformAdapter;
+  readonly secureBridge: ReturnType<typeof createInMemorySecureStoreBridge>;
+  readonly pushedRegistrations: Array<{ readonly platform: 'apns' | 'fcm'; readonly deviceToken: string; readonly topic?: string | undefined }>;
+} {
+  const plainStore = new Map<string, string>();
+  const secureBridge = createInMemorySecureStoreBridge({
+    isHardwareBacked: true,
+    supportsBiometric: true,
+  });
+  const pushedRegistrations: Array<{ readonly platform: 'apns' | 'fcm'; readonly deviceToken: string; readonly topic?: string | undefined }> = [];
+
+  const adapter: MobilePlatformAdapter = {
+    storage: {
+      get: (key) => plainStore.get(key) ?? null,
+      set: (key, val) => { plainStore.set(key, val); },
+      remove: (key) => { plainStore.delete(key); },
+    },
+    secureStorage: createSecureStoreAdapter(secureBridge, {
+      requireBiometric: options?.requireBiometric ?? false,
+    }),
+    createWebSocket: (url) => {
+      throw new Error(`Unexpected direct WebSocket dial in stub adapter: ${url}`);
+    },
+    registerPushToken: async (reg) => {
+      pushedRegistrations.push({
+        platform: reg.platform,
+        deviceToken: reg.deviceToken,
+        ...(reg.topic ? { topic: reg.topic } : {}),
+      });
+      return {
+        ok: true,
+        platform: reg.platform,
+        deviceToken: reg.deviceToken,
+        ...(reg.topic ? { topic: reg.topic } : {}),
+        registeredAt: 1_700_000_000_000,
+      };
+    },
+    fetchImpl: Object.assign(
+      async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      { preconnect: () => {} },
+    ),
+  };
+
+  return { adapter, secureBridge, pushedRegistrations };
+}
+
+function makeEnvelope(seq: number, event: EventEnvelope['event']): EventEnvelope {
+  return {
+    seq,
+    eventId: `evt_${seq}`,
+    ts: 1_700_000_000_000 + seq * 1_000,
+    event,
+  };
+}
+
+describe('DOM-free client-runtime hygiene', () => {
+  test('treats React Native globalThis.window alias (no location.origin) as non-browser', () => {
+    const g = globalThis as { window?: unknown };
+    const prevWindow = g.window;
+    try {
+      // Simulate React Native / Hermes where globalThis.window === globalThis without location.origin
+      g.window = { navigator: { product: 'ReactNative' } };
+      expect(getBrowserOrigin()).toBeUndefined();
+      expect(hasBrowserWindow()).toBe(false);
+
+      // Real browser-like window with string location.origin returns true
+      g.window = { location: { origin: 'https://app.goodvibes.example' } };
+      expect(getBrowserOrigin()).toBe('https://app.goodvibes.example');
+      expect(hasBrowserWindow()).toBe(true);
+    } finally {
+      if (prevWindow === undefined) delete g.window;
+      else g.window = prevWindow;
+    }
+  });
+
+  test('resolves injectable WebSocket and fetch cleanly when globals are absent', () => {
+    const g = globalThis as { WebSocket?: typeof WebSocket; fetch?: typeof fetch };
+    const prevWs = g.WebSocket;
+    const prevFetch = g.fetch;
+    try {
+      delete g.WebSocket;
+      delete g.fetch;
+
+      expect(() => resolveWebSocketCtor()).toThrow(/WebSocket/);
+      expect(() => resolveFetchImpl()).toThrow(/fetch/);
+
+      const stubFetch: typeof fetch = Object.assign(
+        async () => new Response('ok', { status: 200 }),
+        { preconnect: () => {} },
+      );
+      expect(resolveFetchImpl(stubFetch)).toBe(stubFetch);
+
+      const { adapter } = createTestPlatformAdapter();
+      const opts = createMobileClientOptions({ ...adapter, fetchImpl: stubFetch }, {
+        wsUrl: 'wss://daemon.example/ws',
+      });
+      const client = new GoodVibesClient(opts);
+      expect(client.getState().connection).toBe('disconnected');
+      client.dispose();
+    } finally {
+      if (prevWs !== undefined) g.WebSocket = prevWs;
+      if (prevFetch !== undefined) g.fetch = prevFetch;
+    }
+  });
+});
+
+describe('MobileCredentialVault & SecureStore custody', () => {
+  test('persists, loads with biometric option, indexes, and deletes credentials without leaking tokens in errors', async () => {
+    const bridge = createInMemorySecureStoreBridge({
+      isHardwareBacked: true,
+      supportsBiometric: true,
+    });
+    const vault = new MobileCredentialVault(createSecureStoreAdapter(bridge), {
+      requireBiometric: true,
+    });
+
+    await vault.saveCredential({
+      environmentId: 'laptop-home',
+      deviceId: 'dev_iphone_01',
+      deviceName: 'iPhone 16 Pro',
+      token: 'gvdev_secret_token_alpha',
+      principalId: 'owner-ios',
+      scopes: ['read', 'write'],
+      savedAt: 1_700_000_000_000,
+    });
+
+    expect(await vault.listEnvironmentIds()).toEqual(['laptop-home']);
+    const loaded = await vault.loadCredential('laptop-home');
+    expect(loaded).not.toBeNull();
+    expect(loaded?.deviceId).toBe('dev_iphone_01');
+    expect(loaded?.token).toBe('gvdev_secret_token_alpha');
+    expect(bridge.lastOptionsByKey.get('gv.cred.v4.laptop-home')?.requireBiometric).toBe(true);
+
+    await vault.deleteCredential('laptop-home');
+    expect(await vault.loadCredential('laptop-home')).toBeNull();
+    expect(await vault.listEnvironmentIds()).toEqual([]);
+
+    // Malformed payload error never exposes raw content
+    bridge.setItem('gv.cred.v4.broken', '{bad-token-gvdev_leak');
+    await expect(vault.loadCredential('broken')).rejects.toThrow(/malformed JSON/);
+  });
+});
+
+describe('Mobile push bridge (APNs / FCM)', () => {
+  test('formats APNs and FCM registration payloads and calls remote.registerPush / unregisterPush', async () => {
+    const apnsPayload = formatMobilePushRegistrationPayload({
+      deviceId: 'dev_ios_1',
+      platform: 'apns',
+      deviceToken: 'aabbccddeeff0011223344',
+    });
+    expect(apnsPayload).toEqual({
+      deviceId: 'dev_ios_1',
+      platform: 'apns',
+      deviceToken: 'aabbccddeeff0011223344',
+      topic: DEFAULT_APNS_TOPIC,
+    });
+
+    const fcmPayload = formatMobilePushRegistrationPayload({
+      deviceId: 'dev_android_1',
+      platform: 'fcm',
+      deviceToken: 'fcm-token-xyz-999',
+      topic: 'com.goodvibes.mobile.alerts',
+    });
+    expect(fcmPayload).toEqual({
+      deviceId: 'dev_android_1',
+      platform: 'fcm',
+      deviceToken: 'fcm-token-xyz-999',
+      topic: 'com.goodvibes.mobile.alerts',
+    });
+
+    expect(() =>
+      formatMobilePushRegistrationPayload({
+        deviceId: 'dev_ios_1',
+        platform: 'apns',
+        deviceToken: 'bad token with spaces',
+      }),
+    ).toThrow(/whitespace/);
+
+    const calls: Array<{ method: string; params: unknown }> = [];
+    const rpcClient = {
+      async call<TResult = unknown>(method: string, params?: unknown): Promise<TResult> {
+        calls.push({ method, params });
+        if (method === 'remote.unregisterPush') {
+          return { removed: 1 } as TResult;
+        }
+        return { ok: true, createdAt: 1_700_000_123_000 } as TResult;
+      },
+    };
+
+    const res = await registerMobilePushToken(rpcClient, {
+      deviceId: 'dev_ios_1',
+      platform: 'apns',
+      deviceToken: 'deadbeef01',
+    });
+    expect(res).toEqual({
+      ok: true,
+      platform: 'apns',
+      deviceToken: 'deadbeef01',
+      topic: DEFAULT_APNS_TOPIC,
+      registeredAt: 1_700_000_123_000,
+    });
+    expect(calls[0]?.method).toBe('remote.registerPush');
+
+    const registrar = createPushTokenRegistrar(rpcClient, 'dev_android_1');
+    const fcmRes = await registrar({
+      platform: 'fcm',
+      deviceToken: 'fcm_token_abc',
+      topic: 'builds',
+    });
+    expect(fcmRes.ok).toBe(true);
+    expect(calls[1]?.params).toEqual({
+      deviceId: 'dev_android_1',
+      platform: 'fcm',
+      deviceToken: 'fcm_token_abc',
+      topic: 'builds',
+    });
+
+    const unreg = await unregisterMobilePushToken(rpcClient, { deviceId: 'dev_ios_1' });
+    expect(unreg).toEqual({ removed: 1 });
+    expect(calls[2]?.method).toBe('remote.unregisterPush');
+  });
+});
+
+describe('MobilePhoneNodeBridge & Live Activity state', () => {
+  test('enforces DeviceGrants, deduplicates commands, rejects expired commands, and dispatches phone.commandResult', async () => {
+    const listeners = new Set<(env: unknown) => void>();
+    const rpcCalls: Array<{ method: string; params: unknown }> = [];
+    let now = 1_700_000_000_000;
+
+    const client: MobilePhoneNodeClient = {
+      subscribeEvents(fn) {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+      async call<TResult = unknown>(method: string, params?: unknown): Promise<TResult> {
+        rpcCalls.push({ method, params });
+        return { ok: true } as TResult;
+      },
+    };
+
+    const bridge = new MobilePhoneNodeBridge({
+      deviceId: 'dev_phone_42',
+      initialGrants: {
+        location: 'allow',
+        camera: 'deny',
+        clipboard: 'ask',
+      },
+      nowFn: () => now,
+      capabilities: {
+        getLocation: async () => ({ latitude: 37.7749, longitude: -122.4194 }),
+        readClipboard: async () => 'clipboard-secret',
+        captureCamera: async () => ({ width: 100, height: 100 }),
+      },
+      confirmAsk: async () => false,
+    });
+
+    expect(DEFAULT_DEVICE_GRANTS.camera).toBe('ask');
+    expect(bridge.getGrants().location).toBe('allow');
+    expect(bridge.getGrants().camera).toBe('deny');
+
+    const detach = bridge.attach(client);
+
+    // Allowed command succeeds
+    const locEvent = parsePhoneCommandEnvelope({
+      event: 'phone.command',
+      commandId: 'phcmd_loc_1',
+      deviceId: 'dev_phone_42',
+      command: 'location.get',
+      expiresAtMs: now + 5_000,
+    });
+    expect(locEvent).not.toBeNull();
+    const locRes = await bridge.executeCommand(locEvent!);
+    expect(locRes?.ok).toBe(true);
+    expect(locRes?.output).toEqual({ latitude: 37.7749, longitude: -122.4194 });
+
+    // Duplicate command is suppressed
+    expect(await bridge.executeCommand(locEvent!)).toBeNull();
+
+    // Denied capability fails closed
+    const camRes = await bridge.executeCommand({
+      eventType: 'phone.command',
+      commandId: 'phcmd_cam_1',
+      deviceId: 'dev_phone_42',
+      command: 'camera.capture',
+      capability: 'camera',
+    });
+    expect(camRes?.ok).toBe(false);
+    expect(camRes?.error).toMatch(/denied/i);
+
+    // Ask capability denied when confirmAsk returns false
+    const clipRes = await bridge.executeCommand({
+      eventType: 'phone.command',
+      commandId: 'phcmd_clip_1',
+      deviceId: 'dev_phone_42',
+      command: 'clipboard.read',
+      capability: 'clipboard',
+    });
+    expect(clipRes?.ok).toBe(false);
+    expect(clipRes?.error).toMatch(/declined/i);
+
+    // Expired command fails without calling handler
+    now += 10_000;
+    const expRes = await bridge.executeCommand({
+      eventType: 'phone.command',
+      commandId: 'phcmd_exp_1',
+      deviceId: 'dev_phone_42',
+      command: 'location.get',
+      capability: 'location',
+      expiresAtMs: now - 1,
+    });
+    expect(expRes?.ok).toBe(false);
+    expect(expRes?.error).toMatch(/expired/i);
+
+    // Live envelope dispatch reports phone.commandResult via client.call
+    const customEnvelope = {
+      seq: 1,
+      ts: now,
+      domain: 'system',
+      event: {
+        type: 'phone.command',
+        commandId: 'phcmd_live_1',
+        deviceId: 'dev_phone_42',
+        command: 'location.get',
+      },
+    };
+    for (const fn of listeners) fn(customEnvelope);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rpcCalls.length).toBe(1);
+    expect(rpcCalls[0]?.method).toBe('phone.commandResult');
+    expect(rpcCalls[0]?.params).toEqual({
+      commandId: 'phcmd_live_1',
+      deviceId: 'dev_phone_42',
+      ok: true,
+      output: { latitude: 37.7749, longitude: -122.4194 },
+    });
+
+    detach();
+  });
+
+  test('formats Live Activity turn-progress state across turn and approval lifecycle events', () => {
+    let clock = 1_700_000_000_000;
+    let activity = formatLiveActivityState({
+      sessionId: 'sess_mobile_1',
+      title: 'Fix auth bug',
+      status: 'idle',
+      nowMs: clock,
+    });
+    expect(activity.statusLabel).toBe('Ready');
+    expect(activity.progress).toBe(0);
+
+    clock += 1_000;
+    activity = applyEventToLiveActivity(
+      activity,
+      makeEnvelope(1, {
+        type: 'turn.started',
+        sessionId: 'sess_mobile_1',
+        turnId: 'turn_1',
+        userMessageId: 'u_1',
+        assistantMessageId: 'a_1',
+        driverId: 'native',
+      }),
+      () => clock,
+    );
+    expect(activity.status).toBe('running');
+    expect(activity.statusLabel).toBe('Working');
+    expect(activity.stepLabel).toBe('Thinking');
+
+    clock += 2_000;
+    activity = applyEventToLiveActivity(
+      activity,
+      makeEnvelope(2, {
+        type: 'turn.tool_call',
+        sessionId: 'sess_mobile_1',
+        turnId: 'turn_1',
+        tool: {
+          callId: 'call_1',
+          toolName: 'bash',
+          status: 'running',
+          label: 'Running tests',
+          startedAt: clock,
+        },
+      }),
+      () => clock,
+    );
+    expect(activity.stepLabel).toBe('Running tests');
+    expect(activity.elapsedMs).toBe(2_000);
+
+    clock += 1_500;
+    activity = applyEventToLiveActivity(
+      activity,
+      makeEnvelope(3, {
+        type: 'approval.requested',
+        approval: {
+          id: 'appr_1',
+          sessionId: 'sess_mobile_1',
+          turnId: 'turn_1',
+          callId: 'call_1',
+          toolName: 'bash',
+          riskClass: 'exec',
+          summary: 'Run shell command',
+          detail: 'bun test',
+          status: 'pending',
+          createdAt: clock,
+        },
+      }),
+      () => clock,
+    );
+    expect(activity.status).toBe('awaiting_approval');
+    expect(activity.statusLabel).toBe('Approval Needed');
+    expect(activity.pendingApprovalCount).toBe(1);
+
+    clock += 3_000;
+    activity = applyEventToLiveActivity(
+      activity,
+      makeEnvelope(4, {
+        type: 'approval.resolved',
+        approval: {
+          id: 'appr_1',
+          sessionId: 'sess_mobile_1',
+          turnId: 'turn_1',
+          callId: 'call_1',
+          toolName: 'bash',
+          riskClass: 'exec',
+          summary: 'Run shell command',
+          detail: 'bun test',
+          status: 'approved',
+          createdAt: clock - 3_000,
+          resolvedAt: clock,
+        },
+      }),
+      () => clock,
+    );
+    expect(activity.status).toBe('running');
+    expect(activity.pendingApprovalCount).toBe(0);
+
+    clock += 2_000;
+    activity = applyEventToLiveActivity(
+      activity,
+      makeEnvelope(5, {
+        type: 'turn.completed',
+        sessionId: 'sess_mobile_1',
+        turnId: 'turn_1',
+        assistantMessageId: 'a_1',
+        content: 'Done!',
+      }),
+      () => clock,
+    );
+    expect(activity.status).toBe('completed');
+    expect(activity.statusLabel).toBe('Done');
+    expect(activity.progress).toBe(1);
+    expect(activity.elapsedMs).toBe(8_500);
+  });
+});
+
+describe('MobileSessionClient end-to-end cold relay pairing & resume', () => {
+  test('pairs cold over relay, saves credential in SecureStore, registers in pool, and forgets cleanly', async () => {
+    const { adapter, secureBridge } = createTestPlatformAdapter({ requireBiometric: true });
+    const stubDialer = makeStubRelayDialer((req) => {
+      expect(req.method).toBe('POST');
+      expect(req.path).toBe('/api/pair/redeem');
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(
+          JSON.stringify({
+            ok: true,
+            bearerToken: 'gvdev_mobile_minted_01',
+            deviceId: 'dev_mobile_01',
+            deviceName: 'Pixel 9 Pro',
+            principalId: 'owner-android',
+            scopes: ['read', 'write'],
+          }),
+        ),
+      };
+    });
+
+    const liveUpdates: string[] = [];
+    const sessionClient = new MobileSessionClient({
+      adapter,
+      requireBiometric: true,
+      onLiveActivityUpdate: (a) => { liveUpdates.push(`${a.sessionId}:${a.status}`); },
+      nowFn: () => 1_700_000_500_000,
+    });
+
+    const pairRes = await sessionClient.pairOverRelay({
+      environmentId: 'workstation-1',
+      pairing: makeStubPairingPayload(),
+      pairCode: '849201',
+      deviceName: 'Pixel 9 Pro',
+      principalId: 'owner-android',
+      dialer: stubDialer.dialer,
+    });
+
+    expect(pairRes.credential.deviceId).toBe('dev_mobile_01');
+    expect(pairRes.credential.token).toBe('gvdev_mobile_minted_01');
+    expect(stubDialer.requests.length).toBe(1);
+    expect(stubDialer.isClosed()).toBe(true);
+    expect(secureBridge.lastOptionsByKey.get('gv.cred.v4.workstation-1')?.requireBiometric).toBe(true);
+    expect(sessionClient.pool.getClient('workstation-1')).toBe(pairRes.client);
+
+    // Resume from vault using direct LAN route without needing relay payload re-entry
+    const resumed = await sessionClient.resumeEnvironment({
+      environmentId: 'workstation-1',
+      directRoutes: [{ kind: 'lan', url: 'ws://192.168.1.10:4878/ws', httpBaseUrl: 'http://192.168.1.10:4878' }],
+    });
+    expect(resumed).not.toBeNull();
+    expect(sessionClient.pool.listEnvironments().length).toBe(1);
+
+    await sessionClient.forgetEnvironment('workstation-1');
+    expect(sessionClient.pool.getClient('workstation-1')).toBeNull();
+    expect(await sessionClient.vault.loadCredential('workstation-1')).toBeNull();
+
+    sessionClient.dispose();
+  });
+});

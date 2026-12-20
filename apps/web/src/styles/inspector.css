@@ -14,11 +14,27 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   border-bottom: 1px solid var(--line);
   padding: 6px 8px 0;
 }
 
-.gv-tabs { display: flex; gap: 4px; }
+.gv-tabs-bar > .gv-icon-btn {
+  flex-shrink: 0;
+}
+
+.gv-tabs {
+  display: flex;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.gv-tabs::-webkit-scrollbar {
+  display: none;
+}
 
 .gv-tab {
   border: none;
@@ -27,6 +43,8 @@
   padding: 7px 10px;
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   border-bottom: 2px solid transparent;
   transition: color var(--motion-fast) ease-out, border-color var(--motion-fast) ease-out;

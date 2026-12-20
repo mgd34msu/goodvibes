@@ -6,6 +6,11 @@ import type {
 } from '@goodvibes/contracts';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
+  WS_READY_STATE_OPEN,
+  hasBrowserWindow,
+  resolveFetchImpl,
+} from './mobile-adapter.ts';
+import {
   adoptConnectedSse,
   connectSse,
   dialSseRoute,
@@ -341,7 +346,7 @@ export class GoodVibesClient {
     }
 
     const hasLiveTransport =
-      (t.ws !== null && t.ws.readyState === WebSocket.OPEN)
+      (t.ws !== null && t.ws.readyState === WS_READY_STATE_OPEN)
       || (t.relayTunnel !== null && t.relayTunnel.isConnected)
       || t.sseAbort !== null;
     if (t.state.connection === 'disconnected' || !hasLiveTransport) {
@@ -550,7 +555,7 @@ export class GoodVibesClient {
     if (t.snapshotResyncInFlight) {
       return;
     }
-    if (t.ws && t.ws.readyState === WebSocket.OPEN) {
+    if (t.ws && t.ws.readyState === WS_READY_STATE_OPEN) {
       t.snapshotResyncInFlight = true;
       try {
         this.sendFrame({
@@ -765,7 +770,7 @@ export class GoodVibesClient {
 
   private sendFrame(frame: WsClientFrame): void {
     const ws = this.transport.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (!ws || ws.readyState !== WS_READY_STATE_OPEN) {
       throw new Error('GoodVibes client is not connected');
     }
     const serialized = JSON.stringify(frame);
@@ -802,7 +807,7 @@ export class GoodVibesClient {
       throw callerSignal.reason instanceof Error ? callerSignal.reason : new Error(`RPC "${method}" aborted`);
     }
 
-    const hasLiveDirectWs = t.activeTransport === 'ws' && t.ws !== null && t.ws.readyState === WebSocket.OPEN;
+    const hasLiveDirectWs = t.activeTransport === 'ws' && t.ws !== null && t.ws.readyState === WS_READY_STATE_OPEN;
     const useRelayTransport = !hasLiveDirectWs && (
       t.activeTransport === 'relay'
       || (t.activeTransport !== 'sse' && t.activeRoute?.kind === 'relay' && t.ws === null)
@@ -837,7 +842,7 @@ export class GoodVibesClient {
           body: serializedBody,
         });
       } else {
-        const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
+        const fetchFn = resolveFetchImpl(this.options.fetchImpl);
         const base = this.resolveCurrentHttpBaseUrl();
         if (!base) {
           throw new Error('GoodVibes HTTP base URL is not configured');
@@ -845,7 +850,7 @@ export class GoodVibesClient {
         res = await fetchFn(`${base}/api/rpc`, {
           method: 'POST',
           headers,
-          ...(typeof globalThis.window !== 'undefined' ? { credentials: 'include' as RequestCredentials } : {}),
+          ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
           ...(combinedSignal ? { signal: combinedSignal } : {}),
           body: serializedBody,
         });
@@ -1015,7 +1020,7 @@ export class GoodVibesClient {
           );
         });
       }
-      if (t.ws && t.ws.readyState === WebSocket.OPEN) {
+      if (t.ws && t.ws.readyState === WS_READY_STATE_OPEN) {
         return new Promise<ResumeProbeResult<LiveResumeHandle>>((resolve) => {
           const onPong = (alive: boolean): void => {
             signal.removeEventListener('abort', onAbort);
@@ -1041,11 +1046,11 @@ export class GoodVibesClient {
       if (t.activeTransport === 'sse' && t.sseAbort !== null && !t.sseAbort.signal.aborted) {
         const base = this.resolveCurrentHttpBaseUrl();
         if (!base) return Promise.resolve({ ok: false });
-        const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
+        const fetchFn = resolveFetchImpl(this.options.fetchImpl);
         const activeSseAbort = t.sseAbort;
         return fetchFn(`${base}/health`, {
           method: 'GET',
-          ...(typeof globalThis.window !== 'undefined' ? { credentials: 'include' as RequestCredentials } : {}),
+          ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
           signal,
         }).then(
           async (res) => {
@@ -1289,14 +1294,14 @@ export class GoodVibesClient {
     if (wasRelay || !logoutBase || t.disposed) {
       return;
     }
-    const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
+    const fetchFn = resolveFetchImpl(this.options.fetchImpl);
     try {
       const headers: Record<string, string> = {};
       if (logoutToken) headers['Authorization'] = `Bearer ${logoutToken}`;
       const res = await fetchFn(`${logoutBase}/api/logout`, {
         method: 'POST',
         headers,
-        ...(typeof globalThis.window !== 'undefined' ? { credentials: 'include' as RequestCredentials } : {}),
+        ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
         signal: AbortSignal.timeout(3_000),
       });
       await res.body?.cancel().catch(() => {});

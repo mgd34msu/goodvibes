@@ -1,0 +1,595 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { z } from 'zod';
+import {
+  UserWorkspaceRoleSchema,
+  type ModuleContext,
+  type UserWorkspaceRole,
+} from '@goodvibes/contracts';
+import { isEffectivelyRevoked } from '@goodvibes/mod-cluster';
+import {
+  OIDC_CLIENT_SECRET_KEY,
+  OIDC_TRANSACTION_TTL_MS,
+  OidcSsoService,
+  type OidcSsoConfig,
+} from '@goodvibes/mod-remote-access';
+import { redactLocalText } from '@goodvibes/redaction';
+import {
+  buildDefaultExportRedactionContext,
+  isAdminPrincipal,
+  makeRoomForSessionEntry,
+  registerPrincipalRedactionProvider,
+  requestPrincipalStorage,
+  securityHeaders,
+  toPrincipalKey,
+  type AuthPrincipal,
+} from './auth-principals.ts';
+import type { DaemonContext } from './daemon-context.ts';
+import type { HttpRequestHelpers } from './http/shared.ts';
+
+export const OIDC_CONFIG_SETTING_KEY = 'auth.oidc.config';
+export const OIDC_REVOKED_USERS_SETTING_KEY = 'auth.oidc.revokedUsers';
+export const OIDC_TX_COOKIE_NAME = 'gv_oidc_tx';
+
+export interface StoredOidcConfig extends OidcSsoConfig {
+  readonly enabled: boolean;
+  readonly workspaceIds?: readonly string[] | undefined;
+}
+
+interface RevokedUserEntry {
+  readonly revokedAt: number;
+  readonly epoch: number;
+  readonly reason?: string | undefined;
+}
+
+export interface DaemonOidcAuthService {
+  readonly registerRpcs: (ctx: ModuleContext) => void;
+  readonly handleOidcStatus: (req: Request, helpers: HttpRequestHelpers) => Promise<Response>;
+  readonly handleOidcStart: (req: Request, helpers: HttpRequestHelpers) => Promise<Response>;
+  readonly handleOidcCallback: (req: Request, helpers: HttpRequestHelpers) => Promise<Response>;
+  readonly handleOidcLogout: (req: Request, helpers: HttpRequestHelpers) => Promise<Response>;
+  readonly isUserPrincipalActive: (userId: string, epoch?: number) => boolean;
+  readonly revokeUserLocally: (userId: string, reason?: string) => { readonly epoch: number };
+}
+
+const StoredOidcConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  issuerUrl: z.string().trim().min(1).max(2048),
+  clientId: z.string().trim().min(1).max(512),
+  redirectUri: z.string().trim().min(1).max(2048),
+  scopes: z.array(z.string().trim().min(1).max(128)).max(32).optional(),
+  roleClaim: z.string().trim().min(1).max(128).optional(),
+  roleMapping: z.record(z.string().trim().min(1).max(256), UserWorkspaceRoleSchema).optional(),
+  defaultRole: UserWorkspaceRoleSchema.optional(),
+  workspaceIds: z.array(z.string().trim().min(1).max(256)).max(128).optional(),
+  requireEmailVerified: z.boolean().optional(),
+  allowInsecureLoopback: z.boolean().optional(),
+  clockSkewSeconds: z.number().int().min(0).max(300).optional(),
+});
+
+function constantTimeEqualUtf8(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAuthService {
+  let cachedConfigJson = '';
+  let cachedService: OidcSsoService | null = null;
+
+  const readStoredConfig = (): StoredOidcConfig | null => {
+    if (daemon.sink.isClosed()) return null;
+    const raw = daemon.sink.getSetting<unknown>(OIDC_CONFIG_SETTING_KEY, null);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const parsed = StoredOidcConfigSchema.safeParse(raw);
+    if (!parsed.success) return null;
+    return parsed.data;
+  };
+
+  const readRevokedUsers = (): Record<string, RevokedUserEntry> => {
+    if (daemon.sink.isClosed()) return {};
+    const raw = daemon.sink.getSetting<unknown>(OIDC_REVOKED_USERS_SETTING_KEY, null);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: Record<string, RevokedUserEntry> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      const rec = v as Record<string, unknown>;
+      const revokedAt = typeof rec['revokedAt'] === 'number' && Number.isFinite(rec['revokedAt']) ? rec['revokedAt'] : 0;
+      const epoch = typeof rec['epoch'] === 'number' && Number.isInteger(rec['epoch']) ? rec['epoch'] : 1;
+      const reason = typeof rec['reason'] === 'string' ? rec['reason'] : undefined;
+      out[k] = { revokedAt, epoch, ...(reason ? { reason } : {}) };
+    }
+    return out;
+  };
+
+  const getOidcService = (): { readonly service: OidcSsoService; readonly config: StoredOidcConfig } | null => {
+    const cfg = readStoredConfig();
+    if (!cfg || !cfg.enabled) {
+      cachedService = null;
+      cachedConfigJson = '';
+      return null;
+    }
+    const serialized = JSON.stringify(cfg);
+    if (cachedService && cachedConfigJson === serialized) {
+      return { service: cachedService, config: cfg };
+    }
+    const svc = new OidcSsoService(cfg, {
+      secrets: {
+        get: (key) => daemon.secrets.get(key),
+        set: (key, value) => {
+          if (key === OIDC_CLIENT_SECRET_KEY) {
+            daemon.secrets.set('oidc.clientSecret', value, 'daemon-needed');
+          } else {
+            throw new Error(`Unsupported OIDC secret key: ${key}`);
+          }
+        },
+        delete: (key) => daemon.secrets.delete(key),
+      },
+      nowFn: daemon.clockNow,
+      getExtraSecrets: daemon.secretValuesProvider,
+    });
+    cachedConfigJson = serialized;
+    cachedService = svc;
+    return { service: svc, config: cfg };
+  };
+
+  const isUserPrincipalActive = (userId: string, epoch?: number): boolean => {
+    const trimmed = userId.trim();
+    if (!trimmed) return false;
+    const revoked = readRevokedUsers()[trimmed];
+    if (revoked) {
+      const tokenEpoch = epoch ?? 0;
+      if (tokenEpoch <= revoked.epoch) {
+        return false;
+      }
+    }
+    const cluster = daemon.live.clusterService;
+    if (cluster && cluster.group.getStatus().inGroup) {
+      try {
+        const doc = cluster.group.getAuthorityDocument();
+        if (doc && isEffectivelyRevoked(doc, 'user', trimmed)) {
+          return false;
+        }
+      } catch {
+        // Non-fatal if cluster doc unavailable
+      }
+    }
+    return true;
+  };
+
+  const revokeUserLocally = (userId: string, reason?: string): { readonly epoch: number } => {
+    const trimmed = userId.trim();
+    if (!trimmed) {
+      throw new Error('userId cannot be empty');
+    }
+    const currentMap = readRevokedUsers();
+    const prevEpoch = currentMap[trimmed]?.epoch ?? 0;
+    const nextEpoch = prevEpoch + 1;
+    const safeReason = reason ? redactLocalText(reason.trim(), daemon.secretValuesProvider()).slice(0, 256) : undefined;
+    const updated: Record<string, RevokedUserEntry> = {
+      ...currentMap,
+      [trimmed]: {
+        revokedAt: daemon.clockNow(),
+        epoch: nextEpoch,
+        ...(safeReason ? { reason: safeReason } : {}),
+      },
+    };
+    daemon.sink.setSetting(OIDC_REVOKED_USERS_SETTING_KEY, updated);
+    daemon.auth.revokePrincipalSessions(`user:${trimmed}`);
+    return { epoch: nextEpoch };
+  };
+
+  const propagateUserRevocationToCluster = (userId: string, reason: string): void => {
+    const cluster = daemon.live.clusterService;
+    if (!cluster || !cluster.group.getStatus().inGroup) return;
+    try {
+      const doc = cluster.group.getAuthorityDocument();
+      const key = `user:${userId}`;
+      if (!doc?.entries[key]) {
+        cluster.group.mutateAuthority({
+          action: 'issue',
+          kind: 'user',
+          id: userId,
+          state: { userId, authSource: 'oidc' },
+        });
+      }
+      cluster.group.mutateAuthority({
+        action: 'revoke',
+        kind: 'user',
+        id: userId,
+        reason,
+      });
+    } catch {
+      // Non-fatal if cluster authority cannot be mutated
+    }
+  };
+
+  const handleOidcStart: DaemonOidcAuthService['handleOidcStart'] = async (req, helpers) => {
+    const { isHttpsRequest, withCors } = helpers;
+    if (req.method !== 'GET') {
+      return withCors(
+        new Response('Method Not Allowed', {
+          status: 405,
+          headers: { ...securityHeaders(), allow: 'GET, OPTIONS', 'cache-control': 'no-store' },
+        }),
+      );
+    }
+    const active = getOidcService();
+    if (!active) {
+      return withCors(
+        Response.json(
+          { ok: false, code: 'OIDC_NOT_CONFIGURED', message: 'OIDC SSO is not configured or enabled' },
+          { status: 404, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+        ),
+      );
+    }
+    try {
+      const started = await active.service.beginAuthorization();
+      const secureAttr = isHttpsRequest ? '; Secure' : '';
+      const maxAgeSec = Math.max(60, Math.floor(OIDC_TRANSACTION_TTL_MS / 1000));
+      const txCookie = `${OIDC_TX_COOKIE_NAME}=${started.state}; HttpOnly; SameSite=Lax; Path=/api/auth/oidc/callback; Max-Age=${maxAgeSec}${secureAttr}`;
+      const headers = new Headers({
+        location: started.authorizationUrl,
+        'cache-control': 'no-store',
+        ...securityHeaders(),
+      });
+      headers.append('set-cookie', txCookie);
+      return withCors(new Response(null, { status: 302, headers }));
+    } catch (err) {
+      const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), daemon.secretValuesProvider());
+      return withCors(
+        Response.json(
+          { ok: false, code: 'OIDC_START_FAILED', message: safeMsg },
+          { status: 502, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
+        ),
+      );
+    }
+  };
+
+  const handleOidcCallback: DaemonOidcAuthService['handleOidcCallback'] = async (req, helpers) => {
+    const { url, isHttpsRequest, withCors } = helpers;
+    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    const clearTxCookie = `${OIDC_TX_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/api/auth/oidc/callback; Max-Age=0${secureAttr}`;
+
+    if (req.method !== 'GET') {
+      return withCors(
+        new Response('Method Not Allowed', {
+          status: 405,
+          headers: { ...securityHeaders(), allow: 'GET, OPTIONS', 'cache-control': 'no-store' },
+        }),
+      );
+    }
+    const active = getOidcService();
+    if (!active) {
+      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
+      headers.append('set-cookie', clearTxCookie);
+      return withCors(
+        Response.json(
+          { ok: false, code: 'OIDC_NOT_CONFIGURED', message: 'OIDC SSO is not configured or enabled' },
+          { status: 404, headers },
+        ),
+      );
+    }
+
+    const idpError = url.searchParams.get('error')?.trim();
+    if (idpError) {
+      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
+      headers.append('set-cookie', clearTxCookie);
+      return withCors(
+        Response.json(
+          { ok: false, code: 'OIDC_IDP_ERROR', message: `OIDC identity provider returned error: ${idpError}` },
+          { status: 401, headers },
+        ),
+      );
+    }
+
+    const code = url.searchParams.get('code')?.trim() ?? '';
+    const state = url.searchParams.get('state')?.trim() ?? '';
+    const txCookieState = daemon.auth.readCookieValue(req, OIDC_TX_COOKIE_NAME)?.trim() ?? '';
+    if (!code || !state || !txCookieState || !constantTimeEqualUtf8(state, txCookieState)) {
+      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
+      headers.append('set-cookie', clearTxCookie);
+      return withCors(
+        Response.json(
+          { ok: false, code: 'OIDC_STATE_MISMATCH', message: 'Missing or mismatched OIDC transaction state cookie' },
+          { status: 400, headers },
+        ),
+      );
+    }
+
+    let verified: Awaited<ReturnType<OidcSsoService['completeAuthorization']>>;
+    try {
+      verified = await active.service.completeAuthorization({ code, state });
+    } catch (err) {
+      const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), daemon.secretValuesProvider());
+      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
+      headers.append('set-cookie', clearTxCookie);
+      return withCors(
+        Response.json(
+          { ok: false, code: 'OIDC_VERIFICATION_FAILED', message: safeMsg },
+          { status: 401, headers },
+        ),
+      );
+    }
+
+    const userId = verified.sub;
+    const nowMs = daemon.clockNow();
+    const revokedRecord = readRevokedUsers()[userId];
+    // Re-authenticated user after a prior revocation receives a fresh epoch > revoked.epoch,
+    // UNLESS the cluster authority document carries a permanent revocation tombstone for this user.
+    const cluster = daemon.live.clusterService;
+    if (cluster && cluster.group.getStatus().inGroup) {
+      try {
+        const doc = cluster.group.getAuthorityDocument();
+        if (doc && isEffectivelyRevoked(doc, 'user', userId)) {
+          const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
+          headers.append('set-cookie', clearTxCookie);
+          return withCors(
+            Response.json(
+              { ok: false, code: 'USER_REVOKED', message: `User "${userId}" is revoked in cluster authority` },
+              { status: 403, headers },
+            ),
+          );
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const sessionEpoch = (revokedRecord?.epoch ?? 0) + 1;
+    const cookieExpiresAt = nowMs + daemon.auth.BROWSER_SESSION_TTL_MS;
+    const userPrincipal: AuthPrincipal = {
+      kind: 'user',
+      userId,
+      subject: verified.sub,
+      issuer: verified.issuer,
+      ...(verified.email ? { email: verified.email } : {}),
+      ...(verified.name ? { displayName: verified.name } : {}),
+      role: verified.role as UserWorkspaceRole,
+      ...(active.config.workspaceIds !== undefined ? { workspaceIds: active.config.workspaceIds } : {}),
+      authSource: 'oidc',
+      epoch: sessionEpoch,
+      credentialExpiresAt: cookieExpiresAt,
+    };
+    registerPrincipalRedactionProvider(userPrincipal, () =>
+      buildDefaultExportRedactionContext({
+        secretValues: daemon.secretValuesProvider(),
+        profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
+      }),
+    );
+
+    const principalKey = toPrincipalKey(userPrincipal);
+    if (
+      !makeRoomForSessionEntry(
+        daemon.auth.browserSessions,
+        principalKey,
+        daemon.auth.MAX_BROWSER_SESSIONS,
+        daemon.auth.MAX_BROWSER_SESSIONS_PER_DEVICE,
+        nowMs,
+        daemon.auth.revokeCookieConnections,
+      )
+    ) {
+      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
+      headers.append('set-cookie', clearTxCookie);
+      return withCors(
+        Response.json(
+          { ok: false, code: 'RATE_LIMITED', message: 'Too many active browser sessions' },
+          { status: 429, headers },
+        ),
+      );
+    }
+
+    const sessionCookie = randomBytes(24).toString('base64url');
+    const maxAgeSec = Math.max(1, Math.floor((cookieExpiresAt - nowMs) / 1000));
+    daemon.auth.browserSessions.set(sessionCookie, {
+      rawToken: '',
+      principal: userPrincipal,
+      authSource: 'oidc',
+      principalKey,
+      expiresAt: cookieExpiresAt,
+    });
+
+    const sessionSetCookie = `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secureAttr}`;
+    const accept = (req.headers.get('accept') ?? '').toLowerCase();
+    const wantsJson = accept.includes('application/json') && !accept.includes('text/html');
+
+    const headers = new Headers({
+      'cache-control': 'no-store',
+      ...securityHeaders(),
+    });
+    headers.append('set-cookie', clearTxCookie);
+    headers.append('set-cookie', sessionSetCookie);
+
+    if (wantsJson) {
+      return withCors(
+        Response.json(
+          {
+            ok: true,
+            principalKind: 'user',
+            userId,
+            role: userPrincipal.role,
+            ...(userPrincipal.email ? { email: userPrincipal.email } : {}),
+            epoch: sessionEpoch,
+            expiresAt: cookieExpiresAt,
+          },
+          { status: 200, headers },
+        ),
+      );
+    }
+
+    headers.set('location', '/');
+    return withCors(new Response(null, { status: 302, headers }));
+  };
+
+  const handleOidcLogout: DaemonOidcAuthService['handleOidcLogout'] = async (req, helpers) => {
+    const { isHttpsRequest, withCors, isAllowedForRequest } = helpers;
+    if (req.method !== 'POST') {
+      return withCors(
+        new Response('Method Not Allowed', {
+          status: 405,
+          headers: { ...securityHeaders(), allow: 'POST, OPTIONS', 'cache-control': 'no-store' },
+        }),
+      );
+    }
+    const cookieId = daemon.auth.readCookieValue(req, 'gv_session');
+    if (cookieId && !isAllowedForRequest(true)) {
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+    }
+    if (cookieId) {
+      daemon.auth.browserSessions.delete(cookieId);
+      daemon.auth.revokeCookieConnections(cookieId);
+    }
+    const secureAttr = isHttpsRequest ? '; Secure' : '';
+    const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
+    headers.append('set-cookie', `gv_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`);
+    headers.append('set-cookie', `${OIDC_TX_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/api/auth/oidc/callback; Max-Age=0${secureAttr}`);
+    return withCors(Response.json({ ok: true }, { status: 200, headers }));
+  };
+
+  const registerRpcs = (ctx: ModuleContext): void => {
+    ctx.registerRpc({
+      method: 'auth.oidc.status',
+      riskClass: 'read',
+      description: 'Return non-secret OIDC SSO configuration status',
+      inputSchema: z.object({}).optional(),
+      handler: async () => {
+        const cfg = readStoredConfig();
+        const hasClientSecret = Boolean(daemon.secrets.get(OIDC_CLIENT_SECRET_KEY)?.trim());
+        if (!cfg) {
+          return {
+            configured: false,
+            enabled: false,
+            hasClientSecret,
+          };
+        }
+        return {
+          configured: true,
+          enabled: cfg.enabled,
+          issuerUrl: cfg.issuerUrl,
+          clientId: cfg.clientId,
+          redirectUri: cfg.redirectUri,
+          defaultRole: cfg.defaultRole ?? 'viewer',
+          ...(cfg.workspaceIds ? { workspaceIds: cfg.workspaceIds } : {}),
+          hasClientSecret,
+          revokedUsersCount: Object.keys(readRevokedUsers()).length,
+        };
+      },
+    });
+
+    ctx.registerRpc({
+      method: 'auth.oidc.configure',
+      riskClass: 'admin',
+      description: 'Configure self-hosted OIDC PKCE + JWKS SSO (storing client secret exclusively in encrypted vault)',
+      inputSchema: z.object({
+        enabled: z.boolean().optional(),
+        issuerUrl: z.string().trim().min(1).max(2048),
+        clientId: z.string().trim().min(1).max(512),
+        redirectUri: z.string().trim().min(1).max(2048),
+        clientSecret: z.string().max(1024).optional(),
+        clearClientSecret: z.boolean().optional(),
+        scopes: z.array(z.string().trim().min(1).max(128)).max(32).optional(),
+        roleClaim: z.string().trim().min(1).max(128).optional(),
+        roleMapping: z.record(z.string().trim().min(1).max(256), UserWorkspaceRoleSchema).optional(),
+        defaultRole: UserWorkspaceRoleSchema.optional(),
+        workspaceIds: z.array(z.string().trim().min(1).max(256)).max(128).optional(),
+        requireEmailVerified: z.boolean().optional(),
+        allowInsecureLoopback: z.boolean().optional(),
+        clockSkewSeconds: z.number().int().min(0).max(300).optional(),
+      }),
+      handler: async (p) => {
+        const caller = requestPrincipalStorage.getStore();
+        if (caller && !isAdminPrincipal(caller)) {
+          throw new Error('Forbidden: only owner or admin principals may configure OIDC SSO');
+        }
+        const cfg: StoredOidcConfig = {
+          enabled: p.enabled ?? true,
+          issuerUrl: p.issuerUrl,
+          clientId: p.clientId,
+          redirectUri: p.redirectUri,
+          ...(p.scopes ? { scopes: p.scopes } : {}),
+          ...(p.roleClaim ? { roleClaim: p.roleClaim } : {}),
+          ...(p.roleMapping ? { roleMapping: p.roleMapping } : {}),
+          ...(p.defaultRole ? { defaultRole: p.defaultRole } : {}),
+          ...(p.workspaceIds !== undefined ? { workspaceIds: p.workspaceIds } : {}),
+          ...(p.requireEmailVerified !== undefined ? { requireEmailVerified: p.requireEmailVerified } : {}),
+          ...(p.allowInsecureLoopback !== undefined ? { allowInsecureLoopback: p.allowInsecureLoopback } : {}),
+          ...(p.clockSkewSeconds !== undefined ? { clockSkewSeconds: p.clockSkewSeconds } : {}),
+        };
+        // Validate URLs & config immediately via constructor
+        new OidcSsoService(cfg, { nowFn: daemon.clockNow });
+
+        if (p.clearClientSecret) {
+          daemon.secrets.delete(OIDC_CLIENT_SECRET_KEY);
+        } else if (p.clientSecret !== undefined && p.clientSecret.trim().length > 0) {
+          daemon.secrets.set('oidc.clientSecret', p.clientSecret.trim(), 'daemon-needed');
+        }
+
+        daemon.sink.setSetting(OIDC_CONFIG_SETTING_KEY, cfg);
+        cachedService = null;
+        cachedConfigJson = '';
+        return {
+          ok: true,
+          enabled: cfg.enabled,
+          issuerUrl: cfg.issuerUrl,
+          clientId: cfg.clientId,
+          redirectUri: cfg.redirectUri,
+          hasClientSecret: Boolean(daemon.secrets.get(OIDC_CLIENT_SECRET_KEY)?.trim()),
+        };
+      },
+    });
+
+    ctx.registerRpc({
+      method: 'auth.oidc.revokeUser',
+      riskClass: 'admin',
+      description: 'Revoke an OIDC/SSO user principal immediately across local browser/WS/SSE sessions and cluster authority',
+      inputSchema: z.object({
+        userId: z.string().trim().min(1).max(256),
+        reason: z.string().trim().max(256).optional(),
+      }),
+      handler: async (p) => {
+        const caller = requestPrincipalStorage.getStore();
+        if (caller && !isAdminPrincipal(caller)) {
+          throw new Error('Forbidden: only owner or admin principals may revoke OIDC users');
+        }
+        const { epoch } = revokeUserLocally(p.userId, p.reason);
+        propagateUserRevocationToCluster(p.userId, p.reason ?? 'oidc-user-revoked');
+        return {
+          ok: true,
+          userId: p.userId,
+          epoch,
+          revoked: true,
+        };
+      },
+    });
+  };
+
+  const handleOidcStatus = async (req: Request, helpers: HttpRequestHelpers): Promise<Response> => {
+    if (req.method !== 'GET') {
+      return helpers.withCors(Response.json(
+        { ok: false, code: 'METHOD_NOT_ALLOWED', message: 'GET required' },
+        { status: 405, headers: { ...securityHeaders(), Allow: 'GET' } },
+      ));
+    }
+    const cfg = readStoredConfig();
+    const enabled = Boolean(cfg?.enabled);
+    return helpers.withCors(Response.json(
+      {
+        ok: true,
+        enabled,
+        configured: Boolean(cfg),
+        startPath: '/api/auth/oidc/start',
+      },
+      { status: 200, headers: { ...securityHeaders(), 'Cache-Control': 'no-store' } },
+    ));
+  };
+
+  return {
+    registerRpcs,
+    handleOidcStatus,
+    handleOidcStart,
+    handleOidcCallback,
+    handleOidcLogout,
+    isUserPrincipalActive,
+    revokeUserLocally,
+  };
+}

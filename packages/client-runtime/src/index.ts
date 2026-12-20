@@ -3,6 +3,7 @@ export * from './relay-client.ts';
 export * from './wire-compact.ts';
 export * from './pool.ts';
 export * from './ranking.ts';
+export * from './mobile-adapter.ts';
 
 export {
   applyEnvelope,

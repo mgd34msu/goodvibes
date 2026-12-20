@@ -1,10 +1,19 @@
-import { useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useMemo, useRef, useState } from 'react';
 import { Copy, Download, FileCode2, X } from 'lucide-react';
 import type { MessageRecord } from '@goodvibes/contracts';
+import {
+  detectDocumentKind,
+  getDocumentMimeType,
+  type DocumentArtifactKind,
+} from '../lib/document-parsers.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
+
+const DocumentArtifactViewer = lazy(() =>
+  import('./DocumentArtifactViewer.tsx').then((m) => ({ default: m.DocumentArtifactViewer })),
+);
 
 export interface SessionArtifact {
   readonly id: string;
@@ -24,11 +33,12 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
       if (!att || typeof att !== 'object') continue;
       const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
       const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
+      const docKind = detectDocumentKind(mime, name);
       out.push({
         id: `${msg.id}_att_${att.id}`,
         title: `Attachment: ${name}`,
-        language: mime === 'application/pdf' ? 'pdf' : isSafeAttachmentImageMime(mime) ? 'image' : 'text',
-        content: typeof att.dataBase64 === 'string' && att.dataBase64 ? `data:${mime || 'application/octet-stream'};base64,${att.dataBase64}` : (att.path ?? name),
+        language: docKind ?? (isSafeAttachmentImageMime(mime) ? 'image' : 'text'),
+        content: typeof att.dataBase64 === 'string' && att.dataBase64 ? `data:${mime || (docKind ? getDocumentMimeType(docKind) : 'application/octet-stream')};base64,${att.dataBase64}` : (att.path ?? name),
         messageId: msg.id,
         isAttachment: true,
       });
@@ -83,13 +93,16 @@ export function ArtifactsPanel(props: {
       : art.language === 'svg' ? 'svg'
       : art.language === 'json' ? 'json'
       : art.language === 'markdown' || art.language === 'md' ? 'md'
-      : art.language === 'pdf' ? 'pdf'
+      : art.language === 'pdf' || art.language === 'docx' || art.language === 'xlsx' || art.language === 'pptx' ? art.language
       : 'txt';
     if (dataUriMatch) {
       const rawMime = (dataUriMatch[1] ?? 'application/octet-stream').trim().toLowerCase();
-      const safeMime = rawMime === 'application/pdf' || isSafeAttachmentImageMime(rawMime)
-        ? rawMime
-        : 'application/octet-stream';
+      const docKindForMime = detectDocumentKind(rawMime, art.title);
+      const safeMime = docKindForMime
+        ? getDocumentMimeType(docKindForMime)
+        : isSafeAttachmentImageMime(rawMime)
+          ? rawMime
+          : 'application/octet-stream';
       const b64 = (dataUriMatch[2] ?? '').replace(/\s+/g, '');
       const raw = safeAtob(b64);
       if (raw === null) {
@@ -99,7 +112,7 @@ export function ArtifactsPanel(props: {
       const bytes = new Uint8Array(raw.length);
       for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
       blob = new Blob([bytes], { type: safeMime });
-      if (safeMime === 'application/pdf') ext = 'pdf';
+      if (docKindForMime) ext = docKindForMime;
       else if (safeMime === 'image/png') ext = 'png';
       else if (safeMime === 'image/jpeg') ext = 'jpg';
       else if (safeMime === 'image/webp') ext = 'webp';
@@ -124,7 +137,11 @@ export function ArtifactsPanel(props: {
     ? /^data:([^;,]+);base64,/i.exec(active.content)
     : null;
   const isImageDataUri = Boolean(imageDataUriMatch?.[1] && isSafeAttachmentImageMime(imageDataUriMatch[1]));
-  const isPdfDataUri = Boolean(active && active.language === 'pdf' && active.content.startsWith('data:application/pdf'));
+  const activeDocKind: DocumentArtifactKind | null =
+    active && (active.language === 'pdf' || active.language === 'docx' || active.language === 'xlsx' || active.language === 'pptx')
+      ? active.language
+      : null;
+  const isDocDataUri = Boolean(activeDocKind && active && /^data:[^;,]+;base64,/i.test(active.content));
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
@@ -201,18 +218,15 @@ export function ArtifactsPanel(props: {
                     <div className="gv-card" style={{ alignItems: 'center', justifyContent: 'center', padding: 16 }}>
                       <img src={active.content} alt={active.title} style={{ maxHeight: '60vh', maxWidth: '100%', borderRadius: 6 }} />
                     </div>
-                  ) : isPdfDataUri ? (
-                    <div className="gv-card" style={{ padding: 20, gap: 10 }}>
-                      <strong>PDF Attachment</strong>
-                      <div className="gv-muted">
-                        Binary PDF document ({Math.max(1, Math.round((active.content.length * 0.75) / 1024))} KB). Use Download to save and open it locally.
-                      </div>
-                      <div>
-                        <button type="button" className="gv-btn gv-btn-accent" onClick={() => downloadArtifact(active)}>
-                          <Download size={12} /> Download PDF
-                        </button>
-                      </div>
-                    </div>
+                  ) : isDocDataUri && activeDocKind ? (
+                    <Suspense fallback={<div className="gv-card gv-muted">Loading {activeDocKind.toUpperCase()} viewer…</div>}>
+                      <DocumentArtifactViewer
+                        kind={activeDocKind}
+                        title={active.title.replace(/^Attachment:\s*/i, '')}
+                        dataBase64OrUri={active.content}
+                        onDownload={() => downloadArtifact(active)}
+                      />
+                    </Suspense>
                   ) : (
                     <HighlightedCodeBlock code={active.content} language={active.language} />
                   )}

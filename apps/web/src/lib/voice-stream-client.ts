@@ -139,8 +139,8 @@ export class VoiceStreamClient {
   }
 
   /**
-   * Query daemon capture status (`voice.capture.status` if present, otherwise `voice.capture.backends`
-   * + `voice.capture.noiseSuppressionSupport`) and merge with local capture state.
+   * Query daemon capture status (`voice.capture.status`, falling back to `voice.capture.backends`
+   * + `voice.capture.noiseSuppressionSupport` on older daemons) and merge with local capture state.
    */
   async fetchCaptureStatus(): Promise<VoiceCaptureStatus> {
     const base = this.getCaptureStatus();
@@ -148,14 +148,17 @@ export class VoiceStreamClient {
       const remote = await this.client.call<{
         active?: boolean;
         captureId?: string | null;
+        activeSessionId?: string | null;
         backend?: string | null;
         sampleRate?: number | null;
         backends?: readonly { readonly backend: string; readonly path: string }[];
         noiseSuppressionSupported?: boolean;
-      }>('voice.capture.status', {});
+      }>('voice.capture.status', this.activeCaptureId ? { captureId: this.activeCaptureId } : {});
+      const remoteId = remote.activeSessionId !== undefined ? remote.activeSessionId : remote.captureId;
       return {
         ...base,
-        ...(remote.captureId !== undefined ? { captureId: remote.captureId } : {}),
+        ...(remote.active === true && base.state === 'idle' ? { state: 'capturing' as const } : {}),
+        ...(remoteId !== undefined ? { captureId: remoteId } : {}),
         ...(remote.backend !== undefined ? { backend: remote.backend } : {}),
         ...(remote.sampleRate !== undefined ? { sampleRate: remote.sampleRate } : {}),
         ...(remote.backends ? { availableBackends: remote.backends } : {}),
@@ -316,15 +319,25 @@ export class VoiceStreamClient {
     try {
       const remote = await this.client.call<{
         active?: boolean;
+        speaking?: boolean;
         sessionId?: string | null;
+        activeSessionId?: string | null;
         chunkCount?: number;
+        queuedChunks?: number;
         interrupted?: boolean;
-      }>('voice.spoken.status', {});
+      }>('voice.spoken.status', this.activeSpokenSessionId ? { sessionId: this.activeSpokenSessionId } : {});
+      const remoteSessionId = remote.activeSessionId !== undefined ? remote.activeSessionId : remote.sessionId;
+      const remoteChunkCount = typeof remote.chunkCount === 'number'
+        ? remote.chunkCount
+        : typeof remote.queuedChunks === 'number'
+          ? remote.queuedChunks
+          : undefined;
+      const isSpeaking = remote.speaking === true || remote.active === true;
       return {
         ...base,
-        ...(remote.sessionId !== undefined ? { sessionId: remote.sessionId } : {}),
-        ...(typeof remote.chunkCount === 'number' ? { chunkCount: remote.chunkCount } : {}),
-        ...(remote.interrupted === true ? { state: 'interrupted' } : remote.active === true ? { state: 'speaking' } : {}),
+        ...(remoteSessionId !== undefined ? { sessionId: remoteSessionId } : {}),
+        ...(remoteChunkCount !== undefined ? { chunkCount: remoteChunkCount } : {}),
+        ...(remote.interrupted === true ? { state: 'interrupted' as const } : isSpeaking ? { state: 'speaking' as const } : {}),
       };
     } catch {
       return base;
@@ -364,15 +377,7 @@ export class VoiceStreamClient {
     try {
       const res = await this.client.call<{ interrupted?: boolean }>('voice.spoken.interrupt', { sessionId });
       return Boolean(res.interrupted);
-    } catch (err) {
-      if (isRpcNotFound(err)) {
-        try {
-          const fallbackRes = await this.client.call<{ interrupted?: boolean }>('voice.spoken.bargeIn', { sessionId });
-          return Boolean(fallbackRes.interrupted);
-        } catch {
-          return false;
-        }
-      }
+    } catch {
       return false;
     }
   }
@@ -416,7 +421,7 @@ export class VoiceStreamClient {
 
   /**
    * Immediately interrupt (barge-in) any active spoken-turn synthesis session and stop local audio playback.
-   * Calls `voice.spoken.interrupt` (canonical `mod-voice` RPC) with fallback to `voice.spoken.bargeIn`.
+   * Calls canonical `voice.spoken.interrupt` RPC.
    */
   async bargeInSpoken(): Promise<boolean> {
     this.spokenGeneration += 1;

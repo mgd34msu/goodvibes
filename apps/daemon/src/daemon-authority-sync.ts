@@ -786,11 +786,15 @@ export function createDaemonAuthoritySync(deps: {
         }]);
       }
 
-      // 3. Apply replicated authority revocations for paired devices
+      // 3. Apply replicated authority revocations for paired devices and SSO/OIDC users
       const doc = cluster.group.getAuthorityDocument();
-      if (doc && live.remoteAccessService) {
+      if (doc) {
         for (const entry of Object.values(doc.entries)) {
-          if (entry.kind !== 'device-token') continue;
+          if (entry.kind === 'user' && isEffectivelyRevoked(doc, 'user', entry.id)) {
+            auth.revokePrincipalSessions(`user:${entry.id}`);
+            continue;
+          }
+          if (entry.kind !== 'device-token' || !live.remoteAccessService) continue;
           if (isEffectivelyRevoked(doc, 'device-token', entry.id)) {
             if (live.remoteAccessService.isDeviceActive(entry.id)) {
               try {

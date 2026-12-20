@@ -1100,9 +1100,15 @@ describe('mod-remote-access', () => {
         const offer = modSvc!.createPairingCode();
         const { device } = modSvc!.redeemPairingCode({ code: offer.code, deviceName: 'Laptop', principalId: 'p1' });
         const mintRpc = rpcs.get('relay.pairing.mint')!;
+        // Fails closed when neither relayUrl nor defaultRelayUrl is configured
+        await expect(mintRpc.handler({
+          deviceId: device.id,
+          name: 'Missing Relay URL',
+        })).rejects.toThrow(/Relay URL is not configured; set remote\.relayUrl or pass relayUrl explicitly/);
         const minted = await mintRpc.handler({
           deviceId: device.id,
           name: `Device ${secretVal}`,
+          relayUrl: 'wss://relay.example.test/ws',
           label: `Label ${secretVal}`,
         }) as { readonly payload: string; readonly record: { readonly name: string } };
         expect(minted.record.name).not.toContain(secretVal);

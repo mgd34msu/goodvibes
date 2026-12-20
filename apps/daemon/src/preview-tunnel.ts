@@ -15,6 +15,18 @@ export type PreviewTunnelPrincipal =
       readonly scopes: readonly string[];
       readonly peerCeiling?: string | undefined;
       readonly sessionId?: string | undefined;
+    }
+  | {
+      readonly kind: 'guest';
+      readonly shareId: string;
+      readonly role: string;
+      readonly sessionId: string;
+    }
+  | {
+      readonly kind: 'user';
+      readonly userId: string;
+      readonly role: 'viewer' | 'participant' | 'editor' | 'admin';
+      readonly sessionId?: string | undefined;
     };
 
 export interface PreviewTunnelTarget {
@@ -30,6 +42,12 @@ export function hasPreviewTunnelScope(principal: PreviewTunnelPrincipal | null |
   if (!principal) return false;
   if (principal.sessionId !== undefined) return false;
   if (principal.kind === 'owner') return true;
+  if (principal.kind === 'guest') return false;
+  if (principal.kind === 'user') {
+    // Block guests, viewers, and participants from opening raw TCP preview tunnels;
+    // only user editors/admins may access preview tunnels when permitted by policy.
+    return principal.role === 'editor' || principal.role === 'admin';
+  }
   if (principal.peerCeiling !== undefined) return false;
   return principal.scopes.includes('admin') || principal.scopes.includes('terminal:operate');
 }

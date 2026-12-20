@@ -22,6 +22,7 @@ import {
   sanitizeEventEnvelopeForPrincipal,
   sanitizeSnapshotForPrincipal,
   toPrincipalIdempotencyScope,
+  toPrincipalKey,
   type ActiveLiveWsClient,
   type AuthPrincipal,
   type DeviceAuthKind,
@@ -286,6 +287,7 @@ export function createBunWebsocketHandler(
         const deviceWsEntry = {
           deviceId: principal.deviceId,
           authKind: (peerWs ? 'peer' : 'device') as DeviceAuthKind,
+          principalKey: toPrincipalKey(principal),
           close: () => detachAndClose(4003, 'Device revoked'),
         };
         ws.data.deviceWsEntry = deviceWsEntry;
@@ -302,6 +304,16 @@ export function createBunWebsocketHandler(
             reason: remoteReason,
           }).catch(() => {});
         }
+      } else if (principal.kind === 'guest' || principal.kind === 'user') {
+        const key = toPrincipalKey(principal);
+        const principalWsEntry = {
+          deviceId: key,
+          authKind: 'device' as DeviceAuthKind,
+          principalKey: key,
+          close: () => detachAndClose(4003, 'Session revoked'),
+        };
+        ws.data.deviceWsEntry = principalWsEntry;
+        auth.activeDeviceWsEntries.add(principalWsEntry);
       }
       const checkWsSessionAndRelayAlive = (): { readonly code: string; readonly message: string; readonly status: number } | null => {
         if (live.daemonStopped || sink.isClosed()) {
@@ -349,7 +361,12 @@ export function createBunWebsocketHandler(
             || isSessionScopedPrincipal(liveWsPrincipal)
           ) {
             if (frame.kind === 'event') {
-              const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(frame.envelope, liveWsPrincipal);
+              const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(
+                frame.envelope,
+                liveWsPrincipal,
+                undefined,
+                (sid) => sink.getSession(sid)?.projectId,
+              );
               if (!sanitizedEnv) {
                 return true;
               }
@@ -486,7 +503,12 @@ export function createBunWebsocketHandler(
           const paramSessionId = typeof paramsObj?.['sessionId'] === 'string' && paramsObj['sessionId'].trim()
             ? paramsObj['sessionId'].trim()
             : undefined;
-          const principalId = livePrincipal.kind === 'owner' ? 'owner' : livePrincipal.deviceId;
+          const principalId =
+            livePrincipal.kind === 'owner'
+              ? 'owner'
+              : livePrincipal.kind === 'device'
+                ? livePrincipal.deviceId
+                : toPrincipalKey(livePrincipal);
           const activeRid = live.relayReachabilityController?.rendezvousId ?? undefined;
           let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
           try {
@@ -567,11 +589,12 @@ export function createBunWebsocketHandler(
           if (!livePrincipal) {
             return fn();
           }
-          const liveTransport: RequestTransportKind = livePrincipal.kind === 'device'
-            ? 'paired-channel'
-            : ws.data.isRelayed === true
-              ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
-              : (ws.data.transport ?? 'remote-unpaired');
+          const liveTransport: RequestTransportKind =
+            livePrincipal.kind === 'device' || livePrincipal.kind === 'guest' || livePrincipal.kind === 'user'
+              ? 'paired-channel'
+              : ws.data.isRelayed === true
+                ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
+                : (ws.data.transport ?? 'remote-unpaired');
           return requestPrincipalStorage.run(livePrincipal, () =>
             requestTransportStorage.run(liveTransport, () =>
               requestRpcTransportStorage.run('ws', () =>
@@ -632,11 +655,12 @@ export function createBunWebsocketHandler(
         ws.data.tunnelSession?.onWsMessage(message);
         return;
       }
-      const transport: RequestTransportKind = livePrincipal.kind === 'device'
-        ? 'paired-channel'
-        : ws.data.isRelayed === true
-          ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
-          : (ws.data.transport ?? 'remote-unpaired');
+      const transport: RequestTransportKind =
+        livePrincipal.kind === 'device' || livePrincipal.kind === 'guest' || livePrincipal.kind === 'user'
+          ? 'paired-channel'
+          : ws.data.isRelayed === true
+            ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
+            : (ws.data.transport ?? 'remote-unpaired');
       const raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
       const isSubscribeFrame = raw.includes('"subscribe"') && (() => {
         try {

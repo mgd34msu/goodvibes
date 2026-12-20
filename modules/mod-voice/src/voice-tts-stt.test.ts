@@ -841,7 +841,7 @@ process.stdout.write(Buffer.alloc(640));
     }
   });
 
-  test('/-4 & all voice.* RPCs require admin riskClass and dispose() awaits async capture cancellation', async () => {
+  test('voice.* RPCs enforce split read/write/admin RBAC risk classes and dispose() awaits async capture cancellation', async () => {
     const risks = new Map<string, string>();
     const svc = new VoiceService(async () => new Response('', { status: 200 }), {});
     const mod = createVoiceModule(svc);
@@ -850,11 +850,27 @@ process.stdout.write(Buffer.alloc(640));
       publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
     });
 
-    // 1. Area 6 R35 P1-4: ALL voice.* RPCs require riskClass === 'admin'
-    expect(risks.size).toBeGreaterThanOrEqual(14);
-    for (const [method, riskClass] of risks.entries()) {
-      expect(method.startsWith('voice.')).toBe(true);
-      expect(riskClass).toBe('admin');
+    const expectedRisks: Readonly<Record<string, 'read' | 'write' | 'admin'>> = {
+      'voice.providers': 'read',
+      'voice.capture.backends': 'read',
+      'voice.capture.noiseSuppressionSupport': 'read',
+      'voice.capture.diagnoseFailure': 'read',
+      'voice.capture.status': 'read',
+      'voice.spoken.status': 'read',
+      'voice.spoken.stripMarkdown': 'read',
+      'voice.synthesize': 'write',
+      'voice.transcribe': 'write',
+      'voice.spoken.start': 'write',
+      'voice.spoken.push': 'write',
+      'voice.spoken.interrupt': 'write',
+      'voice.spoken.finish': 'write',
+      'voice.capture.start': 'admin',
+      'voice.capture.stop': 'admin',
+      'voice.capture.cancel': 'admin',
+    };
+    expect(risks.size).toBe(Object.keys(expectedRisks).length);
+    for (const [method, expectedRisk] of Object.entries(expectedRisks)) {
+      expect(risks.get(method)).toBe(expectedRisk);
     }
 
     // 2. P2-2: dispose() awaits in-flight capture cancellation before resolving

@@ -50,6 +50,9 @@ const DiagnosticsPanel = lazy(() =>
 const PluginsManagerTab = lazy(() =>
   import('./PluginsManagerTab.tsx').then((m) => ({ default: m.PluginsManagerTab })),
 );
+const DriversAndContextPanel = lazy(() =>
+  import('./DriversAndContextPanel.tsx').then((m) => ({ default: m.DriversAndContextPanel })),
+);
 
 export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
 export type UiDensity = 'comfortable' | 'compact';
@@ -926,6 +929,9 @@ export function SettingsModal(props: {
                     </div>
                   ))}
                 </div>
+                <Suspense fallback={<div className="gv-lazy-fallback">Loading Driver Auth &amp; Context Windows…</div>}>
+                  <DriversAndContextPanel client={client} connected={state.connection === 'connected'} onNotify={onNotify} />
+                </Suspense>
               </div>
             )}
 

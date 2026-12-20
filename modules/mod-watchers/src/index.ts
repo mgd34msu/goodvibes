@@ -1237,6 +1237,23 @@ export class WatcherRegistry {
               this.scheduleDirectoryRescan(record.id, dir);
               return;
             }
+            if (!this.isWatchableDirectory(record.workspaceRoot, dir)) {
+              for (const [watchedDir, h] of [...handles.entries()]) {
+                if (watchedDir === dir || watchedDir.startsWith(`${dir}${sep}`)) {
+                  try { h.close(); } catch { /* ignore */ }
+                  handles.delete(watchedDir);
+                }
+              }
+              this.cancelDebounceTimersForPath(record.id, dir);
+              if (handles.size === 0) {
+                this.updateRecord(record.id, {
+                  state: 'degraded',
+                  lastError: `Watch directory no longer exists: ${dir}`,
+                });
+              }
+              this.scheduleDirectoryRescan(record.id, dirname(dir));
+              return;
+            }
           }
         }
         if (this.matchesWatcher(record, safeCandidate)) {

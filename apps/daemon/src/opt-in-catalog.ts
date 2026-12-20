@@ -46,7 +46,7 @@ import { classifyCredentialScope, type ExposureTracker, type UntrustedContentLed
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
-import { isPeerPrincipal, requestPrincipalStorage } from './auth-principals.ts';
+import { isAdminPrincipal, isPeerPrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 
@@ -110,6 +110,8 @@ function resolveAllowedBrowserSecretKey(key: string): string | undefined {
     normalized.startsWith('peer.')
     || normalized.startsWith('peers.')
     || normalized.startsWith('peer_link.')
+    || normalized.startsWith('cluster.')
+    || normalized.startsWith('oidc.')
     || normalized.startsWith('payments.')
     || normalized.startsWith('email.')
     || normalized.startsWith('calendar.')
@@ -499,6 +501,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly defaultTriggerCwd?: (() => string | undefined) | string | undefined;
   readonly workflowStepRunner?: WorkflowStepRunner | undefined;
   readonly workflowToolRunner?: WorkflowToolRunner | undefined;
+  readonly workflowRemoteStepExecutor?: import('@goodvibes/mod-workflows').WorkflowRemoteStepExecutor<import('@goodvibes/mod-workflows').WorkflowStepDef, import('@goodvibes/mod-workflows').WorkflowStepRunContext> | undefined;
   readonly resolveWorkflowParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   readonly onWorkflowsReady?: ((engine: WorkflowEngine | null) => void) | undefined;
   readonly autoResumeInterruptedWorkflows?: boolean | undefined;
@@ -986,8 +989,16 @@ export function createDefaultOptInCatalog(deps: {
       ));
     }),
     entry('mod-workflows', async () => {
-      const { createWorkflowsModule } = await import('@goodvibes/mod-workflows');
-      return wrapModuleWithWarmSecrets(createWorkflowsModule(deps.db, deps.workflowStepRunner, {
+      const { createWorkflowsModule, WorkflowEngine } = await import('@goodvibes/mod-workflows');
+      const engineOrDb = deps.workflowRemoteStepExecutor
+        ? new WorkflowEngine(deps.db, {
+            toolRunner: deps.workflowToolRunner,
+            remoteExecutor: deps.workflowRemoteStepExecutor,
+            getExtraSecrets: deps.getExtraSecrets,
+            resolveParentRunId: deps.resolveWorkflowParentRunId,
+          })
+        : deps.db;
+      return wrapModuleWithWarmSecrets(createWorkflowsModule(engineOrDb, deps.workflowStepRunner, {
         isNonOwnerSession: deps.isNonOwnerSession,
         getExtraSecrets: deps.getExtraSecrets,
         resolveParentRunId: deps.resolveWorkflowParentRunId,
@@ -1732,8 +1743,7 @@ export function createDefaultOptInCatalog(deps: {
       const isCurrentPrincipalAdmin = (): boolean => {
         const caller = requestPrincipalStorage.getStore();
         if (!caller) return true;
-        if (caller.kind === 'owner') return true;
-        return caller.peerCeiling === undefined && caller.scopes.includes('admin');
+        return isAdminPrincipal(caller);
       };
       return createContractsModule(deps.db, {
         launchAttempt: deps.launchContractAttempt,

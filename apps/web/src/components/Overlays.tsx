@@ -49,6 +49,9 @@ export {
 const PairingQrScanner = lazy(() =>
   import('./PairingQrScanner.tsx').then((m) => ({ default: m.PairingQrScanner })),
 );
+const OidcSsoLoginButton = lazy(() =>
+  import('./OidcSsoControls.tsx').then((m) => ({ default: m.OidcSsoLoginButton })),
+);
 
 export { ErrorBoundary, ToastStack, useModalPortalTarget, type ToastItem };
 
@@ -1014,6 +1017,9 @@ export function ConnectionGate(props: {
               Connect Locally
             </button>
           )}
+          <Suspense fallback={null}>
+            <OidcSsoLoginButton daemonUrl={wsUrl} />
+          </Suspense>
           <div className="gv-segmented" role="group" aria-label="Connection mode">
             <button type="button" className={`gv-segmented-btn ${mode === 'direct' ? 'active' : ''}`} onClick={() => setMode('direct')}>
               Direct

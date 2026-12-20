@@ -48,11 +48,14 @@ import {
   buildDefaultExportRedactionContext,
   buildFleetReadFilterForPrincipal,
   deleteSessionCeiling,
+  getPrincipalAllowedSessionIds,
+  isAdminPrincipal,
   isRestrictedDevicePrincipal,
   requestOriginStorage,
   requestPrincipalStorage,
   requestRelayedStorage,
   requestTransportStorage,
+  toPrincipalKey,
   withKeyedLock,
   type DaemonAuthManager,
   type SessionScopeLookup,
@@ -369,6 +372,7 @@ export function createContainedOptInModuleFactory(
 }
 
 export function populateOptInCatalog(deps: {
+  readonly daemonCtx: DaemonContext;
   readonly host: string;
   readonly dataDir: string;
   readonly dbPath: string;
@@ -428,6 +432,7 @@ export function populateOptInCatalog(deps: {
   readonly clearTriggerSlots: () => void;
 }): void {
   const {
+    daemonCtx,
     host,
     dataDir,
     dbPath,
@@ -600,6 +605,8 @@ export function populateOptInCatalog(deps: {
     onContractsReady: (eng) => { live.contractsEngine = eng; },
     workflowStepRunner: turnPipeline.runWorkflowStepInDaemon,
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
+    workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
+    onWorkflowsReady: (eng) => { daemonCtx.clusterBridges?.onWorkflowsReady(eng); },
     resolveWorkflowParentRunId: (sessionId) => {
       if (live.daemonStopped || sink.isClosed()) return undefined;
       const trimmed = sessionId.trim();
@@ -646,6 +653,7 @@ export function populateOptInCatalog(deps: {
     onHooksReady: (eng) => { live.hooksEngine = eng; },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
+      daemonCtx.clusterBridges?.onMemoryReady(h);
       if (h) ensurePersistentTurnInjectionHistory();
     },
     onKnowledgeReady: (st) => {
@@ -700,6 +708,7 @@ export function populateOptInCatalog(deps: {
     onClusterReady: (svc: ClusterService | null) => {
       authoritySync.detachClusterTransportBridge();
       live.clusterService = svc;
+      daemonCtx.clusterBridges?.onClusterReady(svc);
       if (svc) {
         authoritySync.attachClusterTransportBridge(svc);
         authoritySync.applyClusterStateToLocal();
@@ -829,10 +838,21 @@ export function populateOptInCatalog(deps: {
           ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
         };
       }
+      if (p.kind === 'device') {
+        return {
+          kind: 'device',
+          deviceId: p.deviceId,
+          scopes: p.scopes,
+          authSource,
+          ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
+        };
+      }
+      // Map guest & OIDC/SSO user principals to a non-owner device descriptor with isolated key
+      // so passkeys (`stepup.credentials.*`) and module guards NEVER share `'owner'` identity!
       return {
         kind: 'device',
-        deviceId: p.deviceId,
-        scopes: p.scopes,
+        deviceId: toPrincipalKey(p),
+        scopes: p.kind === 'user' && p.role === 'admin' ? ['admin'] : ['session:read'],
         authSource,
         ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
       };
@@ -849,6 +869,7 @@ export function populateOptInCatalog(deps: {
     subscribeSetting,
     onPowerReady: (mgr) => {
       live.powerManager = mgr;
+      daemonCtx.clusterBridges?.onPowerReady(mgr);
       if (mgr) {
         for (const [turnId, reason] of activeTurnPowerReasons) {
           void mgr.setWorkSignal({
@@ -886,6 +907,7 @@ export function populateOptInCatalog(deps: {
     },
     onPowerBeforeSleep: () => {
       if (live.daemonStopped || sink.isClosed()) return;
+      daemonCtx.clusterBridges?.syncLocalPowerState('sleeping');
       try {
         sink.flushStreamingDeltas();
       } catch {
@@ -901,6 +923,7 @@ export function populateOptInCatalog(deps: {
     },
     onPowerWake: (ev) => {
       if (live.daemonStopped || sink.isClosed()) return;
+      daemonCtx.clusterBridges?.syncLocalPowerState('awake');
       if (live.clusterService) {
         try {
           live.clusterService.group.onWakeFromSuspend(ev.jumpMs ?? 0);
@@ -1095,6 +1118,9 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
       registerSystemRpcs(monitoredCtx, daemonCtx);
+      daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
+      daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);
+      daemonCtx.oidcAuth?.registerRpcs(monitoredCtx);
     },
   });
 
@@ -1141,8 +1167,8 @@ export async function registerCoreAndBuiltinModules(deps: {
                 riskClass: 'admin',
                 handler: async (input) => {
                   const caller = requestPrincipalStorage.getStore();
-                  if (caller?.kind === 'device' && !caller.scopes.includes('admin')) {
-                    throw new Error(`Forbidden: device "${caller.deviceId}" requires admin scope for git.checkpoint.restore`);
+                  if (caller && !isAdminPrincipal(caller)) {
+                    throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope for git.checkpoint.restore`);
                   }
                   const rec = input && typeof input === 'object' ? (input as Record<string, unknown>) : undefined;
                   const cp = rec?.['checkpoint'] && typeof rec['checkpoint'] === 'object'
@@ -1281,14 +1307,17 @@ export async function registerCoreAndBuiltinModules(deps: {
   );
   await registry.register(createPreviewModule(preview));
   const rawFleetModule = createFleetModule(fleet, {
-    resolveReadFilter: () =>
-      buildFleetReadFilterForPrincipal(
-        requestPrincipalStorage.getStore(),
+    resolveReadFilter: () => {
+      const caller = requestPrincipalStorage.getStore();
+      return buildFleetReadFilterForPrincipal(
+        caller,
         buildDefaultExportRedactionContext({
           secretValues: secretValuesProvider(),
           profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
         }),
-      ),
+        getPrincipalAllowedSessionIds(caller, sink),
+      );
+    },
   });
   await registry.register({
     manifest: rawFleetModule.manifest,

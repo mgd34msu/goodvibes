@@ -45,15 +45,24 @@ import {
 import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
 import { diffWorktree, removeManagedWorktree, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
 import {
+  assertPrincipalCanAccessSession,
+  buildDefaultExportRedactionContext,
   deleteSessionCeiling,
   intersectAutonomyLevels,
   intersectPermissionModes,
+  isAdminPrincipal,
+  isNonOwnerTurnPrincipal,
   isPeerPrincipal,
+  isPrincipalAllowedProject,
+  isPrincipalAllowedSession,
+  isRestrictedDevicePrincipal,
   readSessionCeiling,
   reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
+  shouldStripHostPathsForPrincipal,
+  toPrincipalKey,
   validateWorkspacePath,
   withKeyedLock,
   writeSessionCeiling,
@@ -95,36 +104,23 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     deleteSessionProvenance,
   } = daemon;
 
-  const isRestrictedDevicePrincipal = (
-    caller: ReturnType<typeof requestPrincipalStorage.getStore>,
-  ): boolean => Boolean(caller?.kind === 'device' && (caller.peerCeiling !== undefined || !caller.scopes.includes('admin')));
-
-  const buildExportRedactionContext = () => {
-    const secretVals = secretValuesProvider();
-    let currentUser: string | undefined;
-    try { currentUser = userInfo().username; } catch { /* ignore */ }
-    return {
-      secretValues: secretVals,
+  const buildExportRedactionContext = () =>
+    buildDefaultExportRedactionContext({
+      secretValues: secretValuesProvider(),
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-      homeDirectory: homedir(),
-      ...(currentUser ? { userName: currentUser } : {}),
-    };
-  };
+    });
 
   const canonicalizePath = (raw: string): string => {
     const resolved = resolve(raw);
-    try {
-      return realpathSync(resolved);
-    } catch {
-      return resolved;
-    }
+    try { return realpathSync(resolved); } catch { return resolved; }
   };
 
   const assertSessionScope = (sessionId: string): void => {
-    const scopedSid = requestPrincipalStorage.getStore()?.sessionId;
-    if (scopedSid && scopedSid !== sessionId) {
-      throw new Error(`Forbidden: continuation token is scoped to session "${scopedSid}" and cannot access session "${sessionId}"`);
+    const caller = requestPrincipalStorage.getStore();
+    if (caller?.sessionId && caller.sessionId !== sessionId) {
+      throw new Error(`Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot access session "${sessionId}"`);
     }
+    assertPrincipalCanAccessSession(caller, sink.getSession(sessionId));
   };
 
   const redactAttachments = (
@@ -193,25 +189,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      if (caller?.kind === 'device') {
-        if (caller.peerCeiling !== undefined && p.worktreePath !== undefined) {
-          throw new Error('Forbidden: peer links cannot set a custom worktreePath');
+      if (!isPrincipalAllowedProject(caller, p.projectId)) {
+        throw new Error(`Forbidden: principal "${toPrincipalKey(caller!)}" cannot create sessions in workspace "${p.projectId}"`);
+      }
+      if (isRestrictedDevicePrincipal(caller)) {
+        if (shouldStripHostPathsForPrincipal(caller) && p.worktreePath !== undefined) {
+          throw new Error('Forbidden: restricted principal cannot set a custom worktreePath');
         }
-        if (caller.peerCeiling !== undefined || !caller.scopes.includes('admin')) {
-          if (p.systemPrompt !== undefined) {
-            throw new Error(
-              caller.peerCeiling !== undefined
-                ? 'Forbidden: peer links cannot set a custom systemPrompt'
-                : 'Forbidden: non-admin paired devices cannot set a custom systemPrompt',
-            );
-          }
-          if (p.turnInputParty !== undefined) {
-            throw new Error(
-              caller.peerCeiling !== undefined
-                ? 'Forbidden: peer links cannot override turnInputParty'
-                : 'Forbidden: non-admin paired devices cannot override turnInputParty',
-            );
-          }
+        if (p.systemPrompt !== undefined) {
+          throw new Error('Forbidden: restricted principal cannot set a custom systemPrompt');
+        }
+        if (p.turnInputParty !== undefined) {
+          throw new Error('Forbidden: restricted principal cannot override turnInputParty');
         }
       }
       if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
@@ -518,21 +507,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const rawResults = await sink.searchSessionsAndMessagesAsync(p.query, p.limit ?? 50);
-      const scopedSid = caller?.sessionId;
-      const peerStrip = isPeerPrincipal(caller);
-      const filteredSessions = scopedSid
-        ? rawResults.sessions.filter((s) => s.id === scopedSid)
-        : rawResults.sessions;
+      const stripPaths = shouldStripHostPathsForPrincipal(caller);
+      const filteredSessions = rawResults.sessions.filter((s) => isPrincipalAllowedSession(caller, s));
+      const allowedSids = new Set(sink.listSessions().filter((s) => isPrincipalAllowedSession(caller, s)).map((s) => s.id));
       const scopedResults = {
-        sessions: peerStrip
-          ? filteredSessions.map((s) => {
-              const { worktreePath: _wt, ...rest } = s;
-              return rest;
-            })
+        sessions: stripPaths
+          ? filteredSessions.map(({ worktreePath: _wt, ...rest }) => rest)
           : filteredSessions,
-        messages: scopedSid
-          ? rawResults.messages.filter((m) => m.sessionId === scopedSid)
-          : rawResults.messages,
+        messages: rawResults.messages.filter((m) => allowedSids.has(m.sessionId)),
       };
       if (isRestrictedDevicePrincipal(caller)) {
         const redacted = redactValue(scopedResults, 'export', buildExportRedactionContext()) as typeof scopedResults;
@@ -705,18 +687,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const principal = requestPrincipalStorage.getStore();
       const detail = await sink.getSessionDetailAsync(p.sessionId);
       if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
-      const forceExportRedaction = principal?.kind === 'device' || p.redactForExport !== false;
+      const forceExportRedaction = isRestrictedDevicePrincipal(principal) || principal?.kind === 'device' || p.redactForExport !== false;
       const exportCtx = buildExportRedactionContext();
       const secretVals = exportCtx.secretValues;
       if ((p.format ?? 'markdown') === 'json') {
-        const sanitizedDetail = isPeerPrincipal(principal)
-          ? {
-              ...detail,
-              session: (() => {
-                const { worktreePath: _wt, ...rest } = detail.session;
-                return rest;
-              })(),
-            }
+        const sanitizedDetail = shouldStripHostPathsForPrincipal(principal)
+          ? { ...detail, session: (({ worktreePath: _wt, ...rest }) => rest)(detail.session) }
           : detail;
         const payload = forceExportRedaction
           ? redactValue(sanitizedDetail, 'export', exportCtx)
@@ -832,21 +808,23 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!p.content.trim()) throw new Error('Message content cannot be empty');
       assertSessionTurnDriverAllowed(targetSession);
       const caller = requestPrincipalStorage.getStore();
-      const isPeerCaller = caller?.kind === 'device' && caller.peerCeiling !== undefined;
-      const isNonAdminDeviceCaller = caller?.kind === 'device' && !caller.scopes.includes('admin');
+      const isPeerCaller = isPeerPrincipal(caller);
+      const isNonAdminCaller = isRestrictedDevicePrincipal(caller);
       const isContinuationCaller = caller?.sessionId !== undefined;
-      if (isPeerCaller) {
+      if (isPeerCaller || isNonOwnerTurnPrincipal(caller)) {
         daemon.narrowSessionCeiling(p.sessionId);
+        if (caller && (caller.kind === 'guest' || caller.kind === 'user')) {
+          const origin = `principal:${toPrincipalKey(caller)}`;
+          exposure.record(p.sessionId, 'channel', origin);
+          policy.taintLedger.recordRead(p.sessionId, 'channel', origin, p.content);
+        }
       }
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
-      // Expand @path workspace file mentions canonically on the daemon so WebUI, Desktop, CLI, and headless `run` behave identically,
-      // EXCEPT skip expansion for peer links, non-admin paired devices, continuation tokens, non-owner sessions, and peer-exposed sessions,
-      // and gate every candidate @path through PolicyGate (enforcing sensitive-file, product-reach, policy-pack, and plan/ask mode rails).
       let effectiveContent = p.content;
       const sessionOv = engine.getSessionOverrides(p.sessionId);
       const skipAtFileExpansion =
         isPeerCaller
-        || isNonAdminDeviceCaller
+        || isNonAdminCaller
         || isContinuationCaller
         || sessionOv?.turnInputParty?.party === 'other'
         || daemon.isPeerExposed(p.sessionId);
@@ -1365,7 +1343,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'delegate.spawn',
     riskClass: 'write',
-    description: 'Spawn a parallel subagent task on a child session tracked in Fleet (with optional Git worktree isolation)',
+    description: 'Spawn a parallel subagent task on a child session tracked in Fleet (with optional Git worktree isolation or remote cluster placement)',
     inputSchema: z.object({
       projectId: z.string().min(1),
       parentSessionId: z.string().optional(),
@@ -1374,22 +1352,28 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       driverId: DriverIdSchema.optional(),
       model: z.string().optional(),
       worktree: z.boolean().optional(),
+      targetNodeId: z.string().trim().min(1).max(128).optional(),
+      placement: z.object({
+        nodeId: z.string().trim().min(1).max(128).optional(),
+        requiredCapabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
+        fallbackLocal: z.boolean().optional(),
+      }).optional(),
     }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      const isNonAdminOrPeer =
-        isPeerPrincipal(caller)
-        || (caller?.kind === 'device' && !caller.scopes.includes('admin'));
+      const isNonAdminOrPeer = isRestrictedDevicePrincipal(caller);
       if (isNonAdminOrPeer && p.worktree === true) {
         throw new Error('Forbidden: non-admin paired devices and peer links cannot create host Git worktrees via delegate.spawn');
       }
-      const effectiveReq = isNonAdminOrPeer ? { ...p, worktree: false } : p;
-      const spawned = await daemon.spawnDelegatedSession(effectiveReq);
+      const spawned = await daemon.spawnDelegatedSession(isNonAdminOrPeer ? { ...p, worktree: false } : p);
       return {
         sessionId: spawned.sessionId,
         turnId: spawned.turnId,
         ...(spawned.worktreePath ? { worktreePath: spawned.worktreePath } : {}),
         ...(spawned.branchName ? { branchName: spawned.branchName } : {}),
+        ...(spawned.hostNodeId ? { hostNodeId: spawned.hostNodeId } : {}),
+        ...(spawned.remoteSessionId ? { remoteSessionId: spawned.remoteSessionId } : {}),
+        ...(spawned.fencingToken !== undefined ? { fencingToken: spawned.fencingToken } : {}),
       };
     },
   });
@@ -1960,6 +1944,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       targetProjectId: z.string().min(1).optional(),
       includeDiff: z.boolean().optional(),
       markReadOnly: z.boolean().optional(),
+      version: z.union([z.literal(1), z.literal(2)]).optional(),
     }).refine(
       (data) => Boolean(data.peerId || data.linkId || data.targetUrl),
       { message: 'session.handoff requires peerId, linkId, or targetUrl' },
@@ -1970,8 +1955,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (caller?.sessionId) {
         throw new Error('Forbidden: single-session continuation tokens cannot invoke session.handoff');
       }
-      if (caller?.kind === 'device' && (isPeerPrincipal(caller) || !caller.scopes.includes('admin'))) {
-        throw new Error(`Forbidden: device "${caller.deviceId}" requires admin scope for session.handoff`);
+      if (caller && !isAdminPrincipal(caller)) {
+        throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope for session.handoff`);
       }
       if (p.peerId && p.linkId && p.peerId !== p.linkId) {
         throw new Error('session.handoff received conflicting peerId and linkId values');
@@ -2025,6 +2010,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
 
+      if (p.version === 2 && daemon.handoffV2) {
+        const v2Res = await daemon.handoffV2.sendChunkedHandoffV2({
+          sessionId: detail.session.id,
+          ...(resolvedLinkId ? { linkId: resolvedLinkId } : {}),
+          ...(p.targetUrl ? { targetUrl: p.targetUrl } : {}),
+          bearerToken: resolvedToken ?? '',
+          ...(p.targetProjectId ? { targetProjectId: p.targetProjectId } : {}),
+          includeGit: p.includeDiff !== false,
+        });
+        return { ok: true, version: 2, sourceSessionId: detail.session.id, ...(resolvedLinkId ? { peerId: resolvedLinkId } : {}), handedOff: true, readOnly: p.markReadOnly !== false, ...v2Res };
+      }
       const proj = sink.listProjects().find((pr) => pr.id === detail.session.projectId);
       const secretVals = secretValuesProvider();
       const handoffSecrets = resolvedToken ? [...secretVals, resolvedToken] : secretVals;

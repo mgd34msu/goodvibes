@@ -1,3 +1,5 @@
+import { inferRouteKindFromUrl } from '@goodvibes/client-runtime';
+import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { completeAtFileCandidates } from '../tui-helpers.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
@@ -10,6 +12,7 @@ import {
   buildCompactionModal,
   buildContextInspectorModal,
   buildDriversModal,
+  buildHostsModal,
   buildMcpWorkspaceModal,
   buildModelWorkspaceModal,
   buildModulesModal,
@@ -199,12 +202,34 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.targetTier ?? ''}` : ''}|${wm.statusNotice ?? ''}`;
     case 'panels':
       return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
+    case 'hosts':
+      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.hosts.map((h) => `${h.id}:${h.active ? 1 : 0}:${h.routeTier}:${h.powerState}:${h.status}:${h.isDefault ? 1 : 0}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.statusNotice ?? ''}|${wm.powerSummary ?? ''}|${wm.formField}|${wm.form.label}|${wm.form.url}|${wm.form.relayUrl}|${wm.form.routeTier}|${wm.form.isDefault ? 1 : 0}`;
     case 'setup': {
       const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
       const fields = wm.fieldsByTopic[topic] ?? [];
       return `${base}|${wm.topicIndex}|${wm.selectedIndex}|${fields.map((f) => `${f.id}:${String(f.value)}:${f.dirty ? 1 : 0}:${f.validationError ?? ''}`).join('|')}`;
     }
   }
+}
+
+function formatActiveHostChrome(s: TuiSessionState): string {
+  const st = s.client.getState();
+  const activeHost = s.deps.getActiveHostSummary?.();
+  if (activeHost) {
+    return formatHostChromeBadge({
+      label: activeHost.label,
+      routeTier: activeHost.routeTier,
+      powerState: activeHost.powerState,
+      connection: st.connection,
+    });
+  }
+  const route = s.client.getActiveRoute?.();
+  return formatHostChromeBadge({
+    label: route?.label || route?.id || 'Local Daemon',
+    routeTier: route?.kind ?? (route?.url ? inferRouteKindFromUrl(route.url) : 'loopback'),
+    powerState: st.connection === 'connected' ? 'online' : 'offline',
+    connection: st.connection,
+  });
 }
 
 export function buildWorkspaceModalLayer(s: TuiSessionState, wm: ActiveWorkspaceModal): CompositorModalState {
@@ -411,7 +436,7 @@ function buildWorkspaceModalLayerUncached(
       modulesEnabled: wm.modulesEnabled,
       modulesTotal: wm.modulesTotal,
       version: s.deps.cliVersion,
-      connectionLabel: st.connection === 'connected' ? 'daemon connected' : 'local mode',
+      connectionLabel: formatActiveHostChrome(s),
     };
     const layer = buildSettingsModal({
       cols,
@@ -516,6 +541,23 @@ function buildWorkspaceModalLayerUncached(
       tokens,
     });
     return { kind: 'surface', title: 'Plugin Panels', query: '', items: [], selectedIndex: wm.selectedPanelIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'hosts') {
+    const layer = buildHostsModal({
+      mode: wm.mode,
+      cols,
+      rows,
+      hosts: wm.hosts,
+      query: wm.query,
+      selectedIndex: wm.selectedIndex,
+      ...(wm.confirmRemoveId ? { confirmRemoveId: wm.confirmRemoveId } : {}),
+      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      ...(wm.powerSummary ? { powerSummary: wm.powerSummary } : {}),
+      form: { ...wm.form, focusedField: wm.formField },
+      isLight,
+      tokens,
+    });
+    return { kind: 'surface', title: 'Hosts & Remote Daemons', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
   const fields = wm.fieldsByTopic[topic] ?? [];
@@ -648,7 +690,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       ...(pluginStatuses ? { pluginStatuses } : {}),
       sessionTitle: cur.title,
       version: s.deps.cliVersion,
-      where: st.connection === 'connected' ? 'daemon connected' : 'this computer',
+      where: formatActiveHostChrome(s),
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       fallbackActive: s.autonomyFallbackActive,
       ...(isTurnRunning(s)

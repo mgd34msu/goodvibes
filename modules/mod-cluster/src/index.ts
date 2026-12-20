@@ -45,6 +45,24 @@ export * from './authority-record.ts';
 export * from './config-replication.ts';
 export * from './election.ts';
 export * from './mesh-transport.ts';
+export * from './job-lease.ts';
+export * from './memory-replication.ts';
+export * from './session-replication.ts';
+
+export type ClusterNodePowerState = 'awake' | 'sleeping' | 'battery-blocked' | 'draining';
+
+const VALID_CLUSTER_POWER_STATES: ReadonlySet<string> = new Set([
+  'awake',
+  'sleeping',
+  'battery-blocked',
+  'draining',
+]);
+
+function normalizeNodePowerState(raw: unknown): ClusterNodePowerState {
+  return typeof raw === 'string' && VALID_CLUSTER_POWER_STATES.has(raw)
+    ? (raw as ClusterNodePowerState)
+    : 'awake';
+}
 
 export interface ClusterNodeRecord {
   readonly id: string;
@@ -53,6 +71,7 @@ export interface ClusterNodeRecord {
   readonly capabilities: readonly string[];
   readonly loadScore: number;
   readonly draining: boolean;
+  readonly powerState: ClusterNodePowerState;
   readonly lastHeartbeatAt: number;
   readonly online: boolean;
   readonly createdAt: number;
@@ -87,10 +106,15 @@ export class ClusterCoordinator {
         capabilities_json TEXT NOT NULL,
         load_score REAL NOT NULL DEFAULT 0,
         draining INTEGER NOT NULL DEFAULT 0,
+        power_state TEXT NOT NULL DEFAULT 'awake',
         last_heartbeat_at INTEGER NOT NULL,
         created_at INTEGER NOT NULL
       );
     `);
+    const nodeCols = this.db.query<{ name: string }, []>('PRAGMA table_info(mod_cluster_nodes)').all();
+    if (!nodeCols.some((c) => c.name === 'power_state')) {
+      this.db.exec("ALTER TABLE mod_cluster_nodes ADD COLUMN power_state TEXT NOT NULL DEFAULT 'awake'");
+    }
   }
 
   registerNode(input: {
@@ -99,6 +123,7 @@ export class ClusterCoordinator {
     readonly endpoint: string;
     readonly capabilities?: readonly string[] | undefined;
     readonly loadScore?: number | undefined;
+    readonly powerState?: ClusterNodePowerState | undefined;
   }): ClusterNodeRecord {
     const id = input.id?.trim() || `node_${randomUUID().slice(0, 10)}`;
     const label = redactLocalText(input.label.trim(), this.getExtraSecrets?.());
@@ -106,18 +131,24 @@ export class ClusterCoordinator {
     const endpoint = validateNodeEndpoint(input.endpoint);
     const capabilities = [...new Set((input.capabilities ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean))];
     const loadScore = Number.isFinite(input.loadScore) ? Math.max(0, Math.min(100, input.loadScore!)) : 0;
+    const powerState = normalizeNodePowerState(input.powerState);
+    const drainingVal = powerState === 'draining' ? 1 : 0;
     const now = this.nowFn();
-    const row = this.db.query<{ created_at: number; draining: number }, [string, string, string, string, number, number, number]>(`
-      INSERT INTO mod_cluster_nodes (id, label, endpoint, capabilities_json, load_score, draining, last_heartbeat_at, created_at)
-      VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+    const row = this.db.query<{ created_at: number; draining: number; power_state: string }, [string, string, string, string, number, number, string, number, number]>(`
+      INSERT INTO mod_cluster_nodes (id, label, endpoint, capabilities_json, load_score, draining, power_state, last_heartbeat_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         label = excluded.label,
         endpoint = excluded.endpoint,
         capabilities_json = excluded.capabilities_json,
         load_score = excluded.load_score,
+        power_state = excluded.power_state,
+        draining = CASE WHEN excluded.power_state = 'draining' THEN 1 ELSE mod_cluster_nodes.draining END,
         last_heartbeat_at = excluded.last_heartbeat_at
-      RETURNING created_at, draining
-    `).get(id, label, endpoint, JSON.stringify(capabilities), loadScore, now, now)!;
+      RETURNING created_at, draining, power_state
+    `).get(id, label, endpoint, JSON.stringify(capabilities), loadScore, drainingVal, powerState, now, now)!;
+    const effectivePowerState: ClusterNodePowerState =
+      row.draining === 1 ? 'draining' : normalizeNodePowerState(row.power_state);
     return {
       id,
       label,
@@ -125,28 +156,47 @@ export class ClusterCoordinator {
       capabilities,
       loadScore,
       draining: row.draining === 1,
+      powerState: effectivePowerState,
       lastHeartbeatAt: now,
       online: true,
       createdAt: row.created_at,
     };
   }
 
-  heartbeat(id: string, loadScore?: number): boolean {
+  heartbeat(id: string, loadScore?: number, powerState?: ClusterNodePowerState): boolean {
     const now = this.nowFn();
+    if (loadScore !== undefined && (!Number.isFinite(loadScore) || loadScore < 0 || loadScore > 100)) {
+      throw new Error(`Invalid loadScore: ${loadScore}`);
+    }
+    const normalizedPower = powerState !== undefined ? normalizeNodePowerState(powerState) : undefined;
+    if (loadScore !== undefined && normalizedPower !== undefined) {
+      return this.db.query('UPDATE mod_cluster_nodes SET last_heartbeat_at = ?, load_score = ?, power_state = ?, draining = CASE WHEN ? = \'draining\' THEN 1 ELSE draining END WHERE id = ?')
+        .run(now, loadScore, normalizedPower, normalizedPower, id).changes > 0;
+    }
     if (loadScore !== undefined) {
-      if (!Number.isFinite(loadScore) || loadScore < 0 || loadScore > 100) {
-        throw new Error(`Invalid loadScore: ${loadScore}`);
-      }
       return this.db.query('UPDATE mod_cluster_nodes SET last_heartbeat_at = ?, load_score = ? WHERE id = ?')
         .run(now, loadScore, id).changes > 0;
+    }
+    if (normalizedPower !== undefined) {
+      return this.db.query('UPDATE mod_cluster_nodes SET last_heartbeat_at = ?, power_state = ?, draining = CASE WHEN ? = \'draining\' THEN 1 ELSE draining END WHERE id = ?')
+        .run(now, normalizedPower, normalizedPower, id).changes > 0;
     }
     return this.db.query('UPDATE mod_cluster_nodes SET last_heartbeat_at = ? WHERE id = ?')
       .run(now, id).changes > 0;
   }
 
+  setPowerState(id: string, powerState: ClusterNodePowerState): boolean {
+    if (!VALID_CLUSTER_POWER_STATES.has(powerState)) {
+      throw new Error(`Invalid cluster node powerState: ${String(powerState)}`);
+    }
+    const draining = powerState === 'draining' ? 1 : 0;
+    return this.db.query('UPDATE mod_cluster_nodes SET power_state = ?, draining = ? WHERE id = ?')
+      .run(powerState, draining, id).changes > 0;
+  }
+
   setDraining(id: string, draining: boolean): boolean {
-    return this.db.query('UPDATE mod_cluster_nodes SET draining = ? WHERE id = ?')
-      .run(draining ? 1 : 0, id).changes > 0;
+    return this.db.query("UPDATE mod_cluster_nodes SET draining = ?, power_state = CASE WHEN ? = 1 THEN 'draining' WHEN power_state = 'draining' THEN 'awake' ELSE power_state END WHERE id = ?")
+      .run(draining ? 1 : 0, draining ? 1 : 0, id).changes > 0;
   }
 
   listNodes(staleAfterMs = 60_000, limit = 200): ClusterNodeRecord[] {
@@ -161,6 +211,7 @@ export class ClusterCoordinator {
         capabilities_json: string;
         load_score: number;
         draining: number;
+        power_state: string;
         last_heartbeat_at: number;
         created_at: number;
       },
@@ -172,16 +223,23 @@ export class ClusterCoordinator {
       capabilities: parseCapabilitiesJson(r.capabilities_json),
       loadScore: r.load_score,
       draining: r.draining === 1,
+      powerState: r.draining === 1 ? 'draining' : normalizeNodePowerState(r.power_state),
       lastHeartbeatAt: r.last_heartbeat_at,
       online: r.last_heartbeat_at >= cutoff,
       createdAt: r.created_at,
     }));
   }
 
-  routeJob(input: { readonly requiredCapabilities?: readonly string[] | undefined; readonly staleAfterMs?: number | undefined }): ClusterNodeRecord | null {
+  routeJob(input: {
+    readonly requiredCapabilities?: readonly string[] | undefined;
+    readonly staleAfterMs?: number | undefined;
+    readonly isNodeAwake?: ((nodeId: string) => boolean) | undefined;
+    readonly excludeNodeIds?: readonly string[] | undefined;
+  }): ClusterNodeRecord | null {
     const threshold = Math.max(1_000, Math.floor(Number.isFinite(input.staleAfterMs) ? input.staleAfterMs! : 60_000));
     const cutoff = this.nowFn() - threshold;
     const required = (input.requiredCapabilities ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean);
+    const excluded = input.excludeNodeIds ? new Set(input.excludeNodeIds) : null;
     const rows = this.db.query<
       {
         id: string;
@@ -190,14 +248,17 @@ export class ClusterCoordinator {
         capabilities_json: string;
         load_score: number;
         draining: number;
+        power_state: string;
         last_heartbeat_at: number;
         created_at: number;
       },
       [number]
     >(
-      'SELECT * FROM mod_cluster_nodes WHERE draining = 0 AND last_heartbeat_at >= ? ORDER BY load_score ASC, last_heartbeat_at DESC, id ASC',
+      "SELECT * FROM mod_cluster_nodes WHERE draining = 0 AND power_state = 'awake' AND last_heartbeat_at >= ? ORDER BY load_score ASC, last_heartbeat_at DESC, id ASC",
     ).all(cutoff);
     for (const r of rows) {
+      if (excluded?.has(r.id)) continue;
+      if (input.isNodeAwake && !input.isNodeAwake(r.id)) continue;
       const capabilities = parseCapabilitiesJson(r.capabilities_json);
       if (required.every((cap) => capabilities.includes(cap))) {
         return {
@@ -207,6 +268,7 @@ export class ClusterCoordinator {
           capabilities,
           loadScore: r.load_score,
           draining: false,
+          powerState: 'awake',
           lastHeartbeatAt: r.last_heartbeat_at,
           online: true,
           createdAt: r.created_at,
@@ -674,6 +736,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
         'mod_cluster_config_held',
         'mod_cluster_secret_revisions',
         'mod_cluster_fencing_tokens',
+        'mod_cluster_job_leases',
       ]);
       getService();
 

@@ -18,6 +18,7 @@ import {
 import {
   activateSettingsEntry,
   getSettingsTopics,
+  handleHostsModalHit,
   handleWorkspaceModalKey,
   switchChangesScope,
   toggleModuleEntry,
@@ -244,6 +245,8 @@ export function handleTerminalEvent(
               toggleModuleEntry(tui, actions, tui.activeWorkspaceModal, target);
             }
           } else if (handlePluginsPanelsMouseHit(tui, actions, hit.id)) {
+            return;
+          } else if (handleHostsModalHit(tui, actions, hit.id)) {
             return;
           } else if (tui.activeWorkspaceModal?.kind === 'model') {
             if (hit.id === 'tab:back') {

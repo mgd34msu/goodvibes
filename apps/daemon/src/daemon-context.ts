@@ -65,10 +65,14 @@ import type {
 import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
+import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
+import type { DaemonHandoffV2Service } from './handoff-v2.ts';
+import type { DaemonOidcAuthService } from './oidc-routes.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 
 export interface OptInModuleEntry {
   readonly manifest: ModuleManifest;
@@ -298,6 +302,12 @@ export interface DaemonLiveServices {
   mcpConfigGeneration: number;
 }
 
+export interface SpawnDelegatedSessionPlacement {
+  readonly nodeId?: string | undefined;
+  readonly requiredCapabilities?: readonly string[] | undefined;
+  readonly fallbackLocal?: boolean | undefined;
+}
+
 export interface SpawnDelegatedSessionRequest {
   readonly projectId?: string | undefined;
   readonly parentSessionId?: string | undefined;
@@ -308,6 +318,8 @@ export interface SpawnDelegatedSessionRequest {
   readonly worktree?: boolean | undefined;
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
+  readonly targetNodeId?: string | undefined;
+  readonly placement?: SpawnDelegatedSessionPlacement | undefined;
 }
 
 export interface SpawnDelegatedSessionResult {
@@ -317,6 +329,9 @@ export interface SpawnDelegatedSessionResult {
   readonly summary: string;
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
+  readonly hostNodeId?: string | undefined;
+  readonly remoteSessionId?: string | undefined;
+  readonly fencingToken?: number | undefined;
 }
 
 export interface NarrowSessionCeilingOverrides {
@@ -484,4 +499,9 @@ export interface DaemonContext {
     extraOverrides?: NarrowSessionCeilingOverrides,
   ) => void;
   spawnDelegatedSession: (req: SpawnDelegatedSessionRequest) => Promise<SpawnDelegatedSessionResult>;
+  // Phase 5 distributed, handoff v2, share/rooms, and OIDC services
+  clusterBridges?: DaemonClusterBridges | undefined;
+  handoffV2?: DaemonHandoffV2Service | undefined;
+  shareAndRooms?: DaemonShareAndRoomsService | undefined;
+  oidcAuth?: DaemonOidcAuthService | undefined;
 }

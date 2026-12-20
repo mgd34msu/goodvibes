@@ -51,8 +51,11 @@ const PluginPanelRenderer = lazy(() =>
 const XtermTerminal = lazy(() =>
   import('./XtermTerminal.tsx').then((m) => ({ default: m.XtermTerminal })),
 );
+const SessionOpsPanel = lazy(() =>
+  import('./SessionOpsPanel.tsx').then((m) => ({ default: m.SessionOpsPanel })),
+);
 
-export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview' | 'plugins';
+export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview' | 'plugins' | 'ops';
 
 const VALID_PANEL_SLOTS = new Set<string>(['inspector', 'page', 'work', 'places']);
 
@@ -866,7 +869,7 @@ export function InspectorPanels(props: {
     <aside className="gv-inspector" aria-label="Developer Cockpit">
       <div className="gv-tabs-bar">
         <div className="gv-tabs">
-          {(['fleet', 'git', 'terminal', 'preview', 'plugins'] as const).map((tab) => (
+          {(['fleet', 'git', 'terminal', 'preview', 'plugins', 'ops'] as const).map((tab) => (
             <button
               key={tab}
               type="button"
@@ -881,7 +884,9 @@ export function InspectorPanels(props: {
                     ? 'Terminal'
                     : tab === 'preview'
                       ? 'Preview'
-                      : `Plugins${pluginPanels.length > 0 ? ` (${pluginPanels.length})` : ''}`}
+                      : tab === 'ops'
+                        ? 'Session Ops'
+                        : `Plugins${pluginPanels.length > 0 ? ` (${pluginPanels.length})` : ''}`}
             </button>
           ))}
         </div>
@@ -939,10 +944,17 @@ export function InspectorPanels(props: {
                   <div key={node.id} className="gv-card" style={depth > 0 ? { marginLeft: depth * 14, borderLeft: '2px solid var(--accent)' } : undefined}>
                     <div className="gv-row-between">
                       <strong>{depth > 0 ? '↳ ' : ''}{node.label}</strong>
-                      <span className="gv-pill">{node.status}</span>
+                      <div className="gv-row" style={{ gap: 4 }}>
+                        {node.hostNodeId && (
+                          <span className="gv-pill" data-remote-node={node.hostNodeId}>
+                            remote: {node.hostNodeId}
+                          </span>
+                        )}
+                        <span className="gv-pill">{node.status}</span>
+                      </div>
                     </div>
                     <div className="gv-muted" style={{ fontSize: 12 }}>
-                      {node.kind}{node.driverId ? ` · ${node.driverId}` : ''}
+                      {node.kind}{node.driverId ? ` · ${node.driverId}` : ''}{node.remoteSessionId ? ` · remote ${node.remoteSessionId.slice(0, 8)}` : ''}
                     </div>
                     <div className="gv-row-wrap" style={{ gap: 6 }}>
                       {node.sessionId && onSelectSession && (
@@ -964,7 +976,7 @@ export function InspectorPanels(props: {
                         </button>
                       )}
                     </div>
-                    {node.status === 'running' && node.sessionId && (
+                    {node.status === 'running' && (node.sessionId || node.hostNodeId) && (
                       <form
                         className="gv-row"
                         onSubmit={(e) => {
@@ -977,8 +989,10 @@ export function InspectorPanels(props: {
                           const targetLabel = node.label;
                           steeringNodeIdsRef.current.add(targetNodeId);
                           setSteeringNodeIds((p) => ({ ...p, [targetNodeId]: true }));
-                          void reqClient.call('turn.steer', { sessionId: node.sessionId!, content: steerText })
-                            .then(() => {
+                          void (node.hostNodeId
+                            ? reqClient.call('fleet.steer', { nodeId: node.id, message: steerText })
+                            : reqClient.call('turn.steer', { sessionId: node.sessionId!, content: steerText })
+                          ).then(() => {
                               if (isCurrentHost(reqClient, reqHostGen)) {
                                 setFleetSteerById((p) => ({ ...p, [targetNodeId]: '' }));
                                 onNotify(`Steered ${targetLabel}`, 'info');
@@ -1767,6 +1781,12 @@ export function InspectorPanels(props: {
               </>
             )}
           </>
+        )}
+
+        {activeTab === 'ops' && (
+          <Suspense fallback={<div className="gv-card gv-muted">Loading Session Ops, Share Links &amp; Rooms…</div>}>
+            <SessionOpsPanel client={client} activeSessionId={activeSessionId} onNotify={onNotify} />
+          </Suspense>
         )}
       </div>
 

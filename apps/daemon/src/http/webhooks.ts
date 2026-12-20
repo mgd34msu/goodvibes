@@ -15,6 +15,7 @@ import {
   requestRpcTransportStorage,
   requestTransportStorage,
   securityHeaders,
+  toPrincipalKey,
   type AuthPrincipal,
   type RequestTransportKind,
 } from '../auth-principals.ts';
@@ -622,7 +623,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         headers: headersObj,
         ...(rawBody !== undefined ? { rawBody, body: parsedBody } : {}),
         ...(routePrincipal
-          ? { principal: routePrincipal.kind === 'owner' ? 'owner' : `device:${routePrincipal.deviceId}` }
+          ? { principal: toPrincipalKey(routePrincipal) }
           : {}),
       };
       const execRoute = async () => matchedModuleRoute.handler(modReq);

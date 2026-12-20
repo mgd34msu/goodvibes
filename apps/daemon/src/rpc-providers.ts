@@ -1088,7 +1088,7 @@ export function registerProviderRpcs(
       const accessLevel: 'public' | 'authenticated' | 'operator' | 'internal' =
         rpcTransport === 'internal' && !caller
           ? 'internal'
-          : caller?.kind === 'owner' || (caller?.kind === 'device' && caller.scopes.includes('admin'))
+          : caller?.kind === 'owner' || (caller?.kind === 'device' && caller.scopes.includes('admin')) || (caller?.kind === 'user' && caller.role === 'admin')
             ? 'operator'
             : caller
               ? 'authenticated'
@@ -1352,9 +1352,9 @@ export function registerProviderRpcs(
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const isRestrictedDevice =
-        caller?.kind === 'device'
-        && !caller.scopes.includes('admin')
-        && !caller.scopes.includes('network');
+        caller?.kind === 'guest'
+        || (caller?.kind === 'user' && caller.role !== 'admin')
+        || (caller?.kind === 'device' && !caller.scopes.includes('admin') && !caller.scopes.includes('network'));
       if (Array.isArray(p?.extraEndpoints) && p.extraEndpoints.length > 0 && isRestrictedDevice) {
         throw new Error('Forbidden: providers.discoverLocal with extraEndpoints requires owner, admin, or network scope');
       }

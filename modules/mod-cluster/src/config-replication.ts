@@ -251,6 +251,7 @@ const DISALLOWED_REPLICATED_SECRET_PREFIXES: readonly string[] = [
   'mcp.',
   'remote.',
   'cluster.',
+  'cluster.worker.',
   'cloudflare.',
   'cloudflare_',
   'op_',

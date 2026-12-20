@@ -259,6 +259,7 @@ export function App() {
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,
+    handleDesktopSwitchHost,
     handleConnectClusterRoute,
     handleDisconnectPoolEnvironment,
     handleSignOut,
@@ -455,8 +456,9 @@ export function App() {
     return subscribeDesktopMenuEvents({
       onOpenSettings: () => openSettingsTab(),
       onToggleInspector: toggleInspector,
+      onSwitchHost: handleDesktopSwitchHost,
     });
-  }, [openSettingsTab, signedOut, toggleInspector]);
+  }, [handleDesktopSwitchHost, openSettingsTab, signedOut, toggleInspector]);
 
   const openPhoneNode = useCallback(() => {
     const seq = ++deepLinkSeqRef.current;
@@ -487,6 +489,10 @@ export function App() {
     }
   }, [setActivePluginPageKey]);
 
+  const handleSelectPluginPage = useCallback((panelKey: string | undefined) => {
+    if (panelKey) setActivePluginPageKey(panelKey);
+  }, []);
+
   useDeepLinks({
     rawClientRef,
     clientRef,
@@ -504,9 +510,7 @@ export function App() {
     setPlacesInitialTab,
     setWorkInitialTab,
     setFocusApprovalId,
-    onSelectPluginPage: (panelKey) => {
-      if (panelKey) setActivePluginPageKey(panelKey);
-    },
+    onSelectPluginPage: handleSelectPluginPage,
     openInspector,
     openSettingsTab,
     callWithStepUp,

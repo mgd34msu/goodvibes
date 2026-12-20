@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { GoodVibesClient, RouteKind } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   permissionModeToAutonomyLevel,
@@ -9,6 +9,12 @@ import {
   type PermissionMode,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import type {
+  CliHostsListResult,
+  CliHostSummary,
+  CliHostSwitchResult,
+  SavedHostProfile,
+} from '../cli-hosts.ts';
 import type {
   ResourceInspectorModalKind,
   SlashCommandContext,
@@ -39,6 +45,7 @@ import type {
   CompactionHistoryEntry,
   DriverModalEntry,
   ExposureEntry,
+  HostModalEntry,
   McpWorkspaceServerEntry,
   ModelCatalogEntry,
   ModelCategoryFilter,
@@ -266,6 +273,24 @@ export type ActiveWorkspaceModal =
       formEditing: boolean;
       formValues: Record<string, string | boolean>;
       statusNotice?: string | undefined;
+    }
+  | {
+      readonly kind: 'hosts';
+      mode: 'browse' | 'form';
+      hosts: HostModalEntry[];
+      query: string;
+      selectedIndex: number;
+      confirmRemoveId?: string | undefined;
+      statusNotice?: string | undefined;
+      powerSummary?: string | undefined;
+      formField: 0 | 1 | 2 | 3 | 4;
+      form: {
+        label: string;
+        url: string;
+        relayUrl: string;
+        routeTier: RouteKind;
+        isDefault: boolean;
+      };
     };
 
 export function isSessionScopedWorkspaceModal(wm: ActiveWorkspaceModal | null): boolean {
@@ -355,6 +380,11 @@ export interface FullScreenTuiDeps {
   readonly onSessionChanged?: ((id: string) => void) | undefined;
   readonly onModeOverrideChanged?: ((mode: PermissionMode | undefined) => void) | undefined;
   readonly onAutonomyLevelChanged?: ((level: AutonomyLevel | undefined) => void) | undefined;
+  readonly getActiveHostSummary?: (() => CliHostSummary | undefined) | undefined;
+  readonly listHosts?: (() => Promise<CliHostsListResult>) | undefined;
+  readonly switchHost?: ((target: string) => Promise<CliHostSwitchResult>) | undefined;
+  readonly saveHostProfile?: ((profile: SavedHostProfile) => Promise<readonly SavedHostProfile[]> | readonly SavedHostProfile[]) | undefined;
+  readonly removeHostProfile?: ((id: string) => Promise<readonly SavedHostProfile[]> | readonly SavedHostProfile[]) | undefined;
   readonly buildCmdContext?: (() => SlashCommandContext) | undefined;
   /** Optional testable I/O hooks (defaulting to `process.stdout`/`process.stdin`). */
   readonly writeStdout?: ((ansi: string) => void) | undefined;

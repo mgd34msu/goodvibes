@@ -712,12 +712,21 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
       expect(relayedHandoffComplete.ok).toBe(false);
       expect(relayedHandoffComplete.message ?? '').toContain('relay');
 
-      // P1-2: relay.pairing.mint with default wss://relay.goodvibes.dev/ws succeeds end-to-end with valid QR!
-      const mintedQr = await callRpc<{ payload: string; qr: { svg: string; ascii: string } }>(
+      // WL-P5-D4-02: relay.pairing.mint fails closed when remote.relayUrl is unset (no phantom relay.goodvibes.dev default),
+      // and succeeds with valid QR when an explicit relayUrl is configured or provided!
+      const missingRelayQr = await callRpc(
         daemon.url,
         daemon.token,
         'relay.pairing.mint',
         { deviceId: 'dev_qr_proof', name: 'QR Proof Device' },
+      );
+      expect(missingRelayQr.ok).toBe(false);
+
+      const mintedQr = await callRpc<{ payload: string; qr: { svg: string; ascii: string } }>(
+        daemon.url,
+        daemon.token,
+        'relay.pairing.mint',
+        { deviceId: 'dev_qr_proof', name: 'QR Proof Device', relayUrl: 'wss://relay.example.test/ws' },
       );
       expect(mintedQr.ok).toBe(true);
       expect(mintedQr.result!.payload.startsWith('gvrelay1.')).toBe(true);

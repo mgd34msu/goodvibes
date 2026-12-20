@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   Cloud,
   Globe,
@@ -26,6 +26,10 @@ import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+
+const CloudflareOperatorPanel = lazy(() =>
+  import('./CloudflareOperatorPanel.tsx').then((m) => ({ default: m.CloudflareOperatorPanel })),
+);
 
 export {
   fetchClusterNodeRoutes,
@@ -843,45 +847,55 @@ export function InfraView(props: {
           )}
 
           {tab === 'cloudflare' && (
-            <div className="gv-card">
-              <strong>Cloudflare Tunnels</strong>
-              <div className="gv-row">
-                <input className="gv-input" style={{ flex: 1 }} placeholder="Account ID" value={cfAccountId} onChange={(e) => setCfAccountId(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn"
-                  disabled={!cfAccountId.trim()}
-                  onClick={() => void loadCloudflareTunnels()}
-                >
-                  Load Tunnels
-                </button>
-              </div>
-              <div className="gv-row">
-                <input className="gv-input" style={{ flex: 1 }} placeholder="New tunnel name" value={cfTunnelName} onChange={(e) => setCfTunnelName(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!cfAccountId.trim() || !cfTunnelName.trim()}
-                  onClick={() => void runGuardedStepUp(
-                    'cloudflare.tunnels.create',
-                    { accountId: cfAccountId.trim(), name: cfTunnelName.trim() },
-                    async () => {
-                      const createdAccountId = cfAccountId.trim();
-                      setCfTunnelName('');
-                      await loadCloudflareTunnels(createdAccountId);
-                      onNotify('Created Cloudflare tunnel', 'success');
-                    },
-                  )}
-                >
-                  Create Tunnel
-                </button>
-              </div>
-              {cfTunnels.map((t) => (
-                <div key={t.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                  <span><strong>{t.name}</strong> ({t.id})</span>
-                  <span className="gv-pill">{t.status}</span>
+            <div className="gv-dest-stack">
+              <div className="gv-card">
+                <strong>Cloudflare Tunnels</strong>
+                <div className="gv-row">
+                  <input className="gv-input" style={{ flex: 1 }} placeholder="Account ID" value={cfAccountId} onChange={(e) => setCfAccountId(e.target.value)} />
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    disabled={!cfAccountId.trim()}
+                    onClick={() => void loadCloudflareTunnels()}
+                  >
+                    Load Tunnels
+                  </button>
                 </div>
-              ))}
+                <div className="gv-row">
+                  <input className="gv-input" style={{ flex: 1 }} placeholder="New tunnel name" value={cfTunnelName} onChange={(e) => setCfTunnelName(e.target.value)} />
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    disabled={!cfAccountId.trim() || !cfTunnelName.trim()}
+                    onClick={() => void runGuardedStepUp(
+                      'cloudflare.tunnels.create',
+                      { accountId: cfAccountId.trim(), name: cfTunnelName.trim() },
+                      async () => {
+                        const createdAccountId = cfAccountId.trim();
+                        setCfTunnelName('');
+                        await loadCloudflareTunnels(createdAccountId);
+                        onNotify('Created Cloudflare tunnel', 'success');
+                      },
+                    )}
+                  >
+                    Create Tunnel
+                  </button>
+                </div>
+                {cfTunnels.map((t) => (
+                  <div key={t.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                    <span><strong>{t.name}</strong> ({t.id})</span>
+                    <span className="gv-pill">{t.status}</span>
+                  </div>
+                ))}
+              </div>
+              <Suspense fallback={<div className="gv-lazy-fallback">Loading Cloudflare Control Plane…</div>}>
+                <CloudflareOperatorPanel
+                  client={client}
+                  accountId={cfAccountId}
+                  onChangeAccountId={setCfAccountId}
+                  onNotify={onNotify}
+                />
+              </Suspense>
             </div>
           )}
 

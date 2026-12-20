@@ -1,32 +1,25 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { homedir, networkInterfaces, userInfo } from 'node:os';
-import { basename, isAbsolute, relative, resolve } from 'node:path';
+import { networkInterfaces } from 'node:os';
+import { isAbsolute, relative, resolve } from 'node:path';
 import {
   autonomyLevelToPermissionMode,
   AutonomyLevelSchema,
   getAutonomyLevelSpec,
-  getEventDomain,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
   type AutonomyLevel,
-  type EventDomain,
-  type EventEnvelope,
   type GoodVibesModule,
   type PermissionMode,
   type RiskClass,
-  type RpcAuthPolicy,
   type RpcMethodRegistration,
-  type SessionEvent,
-  type SessionRecord,
   unrefTimer,
 } from '@goodvibes/contracts';
 import {
   computeFleetAggregateUsage,
   type FleetCoordinator,
   type FleetProcessNode,
-  type FleetReadFilterOptions,
   type ProcessCostSource,
   type ProcessCostState,
   type ProcessUsage,
@@ -41,20 +34,88 @@ import {
   type RemoteAccessService,
 } from '@goodvibes/mod-remote-access';
 import type { PolicyGate } from '@goodvibes/policy';
-import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import type { ExportRedactionContext } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import type { PreviewTunnelSession, PreviewTunnelTarget } from './preview-tunnel.ts';
-import { resolveRpcAuthPolicy } from './rpc-auth-policy.ts';
+import {
+  assertPrincipalCanAccessSession,
+  authorizePrincipalRpc,
+  buildDefaultExportRedactionContext,
+  buildFleetReadFilterForPrincipal,
+  getPrincipalAllowedSessionIds,
+  getPrincipalPermissionCeiling,
+  isAdminPrincipal,
+  isGuestPrincipal,
+  isNonOwnerTurnPrincipal,
+  isOwnerPrincipal,
+  isPeerPrincipal,
+  isPrincipalAllowedProject,
+  isPrincipalAllowedSession,
+  isRestrictedDevicePrincipal,
+  isSessionScopedPrincipal,
+  isUserPrincipal,
+  PASSKEY_OFFER_RPC_METHODS,
+  PEER_DENIED_EVENT_DOMAINS,
+  registerPrincipalRedactionProvider,
+  RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
+  sanitizeEventEnvelopeForPrincipal,
+  sanitizeSessionDetailForPrincipal,
+  sanitizeSessionRecordForPrincipal,
+  sanitizeSnapshotForPrincipal,
+  shouldStripHostPathsForPrincipal,
+  toPrincipalIdempotencyScope,
+  toPrincipalKey,
+  type AuthPrincipal,
+  type PrincipalRevocationKind,
+  type ResolvedAuthSource,
+  type RpcAuthDecision,
+  type RpcAuthDenialCode,
+} from './principal-isolation.ts';
 import {
   isValidWildcardOriginPattern,
   SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES,
 } from './ws-auth-cache.ts';
 
-export { isValidWildcardOriginPattern, SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES };
+export {
+  assertPrincipalCanAccessSession,
+  authorizePrincipalRpc,
+  buildDefaultExportRedactionContext,
+  buildFleetReadFilterForPrincipal,
+  getPrincipalAllowedSessionIds,
+  getPrincipalPermissionCeiling,
+  isAdminPrincipal,
+  isGuestPrincipal,
+  isNonOwnerTurnPrincipal,
+  isOwnerPrincipal,
+  isPeerPrincipal,
+  isPrincipalAllowedProject,
+  isPrincipalAllowedSession,
+  isRestrictedDevicePrincipal,
+  isSessionScopedPrincipal,
+  isUserPrincipal,
+  isValidWildcardOriginPattern,
+  PASSKEY_OFFER_RPC_METHODS,
+  PEER_DENIED_EVENT_DOMAINS,
+  registerPrincipalRedactionProvider,
+  RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
+  sanitizeEventEnvelopeForPrincipal,
+  sanitizeSessionDetailForPrincipal,
+  sanitizeSessionRecordForPrincipal,
+  sanitizeSnapshotForPrincipal,
+  shouldStripHostPathsForPrincipal,
+  SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES,
+  toPrincipalIdempotencyScope,
+  toPrincipalKey,
+  type AuthPrincipal,
+  type PrincipalRevocationKind,
+  type ResolvedAuthSource,
+  type RpcAuthDecision,
+  type RpcAuthDenialCode,
+};
 
 export const FORBIDDEN_WORKSPACE_PREFIXES = [
   '/etc/',
@@ -265,34 +326,9 @@ export function securityHeaders(): Record<string, string> {
     'referrer-policy': 'no-referrer',
     // W3C CSP3 host-source grammar forbids IPv6 bracket literals (`[::1]`); `'self'` already covers same-origin HTTP/WS on IPv6 loopback.
     'content-security-policy':
-      "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; frame-src 'self' http://127.0.0.1:* http://localhost:*;",
+      "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; frame-src 'self' http://127.0.0.1:* http://localhost:*;",
   };
 }
-
-export type AuthPrincipal =
-  | {
-      readonly kind: 'owner';
-      readonly authSource?: ResolvedAuthSource | undefined;
-      readonly sessionId?: string | undefined;
-      readonly targetSurface?: string | undefined;
-      readonly credentialExpiresAt?: number | undefined;
-      readonly cfEmail?: string | undefined;
-      readonly cfTeamDomain?: string | undefined;
-      readonly cfExpectedAud?: string | undefined;
-    }
-  | {
-      readonly kind: 'device';
-      readonly deviceId: string;
-      readonly scopes: readonly string[];
-      readonly authSource?: ResolvedAuthSource | undefined;
-      readonly peerCeiling?: PermissionMode | undefined;
-      readonly sessionId?: string | undefined;
-      readonly targetSurface?: string | undefined;
-      readonly credentialExpiresAt?: number | undefined;
-      readonly cfEmail?: string | undefined;
-      readonly cfTeamDomain?: string | undefined;
-      readonly cfExpectedAud?: string | undefined;
-    };
 
 export type RequestTransportKind = 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired';
 
@@ -362,8 +398,6 @@ export function deviceAuthKindFromToken(rawToken: string): DeviceAuthKind | unde
   return undefined;
 }
 
-export type ResolvedAuthSource = 'token' | 'continuation' | 'cloudflare-jwt';
-
 export interface ActiveLiveWsClient {
   readonly getPrincipal: () => AuthPrincipal | undefined;
   readonly revalidatePrincipal?: (() => AuthPrincipal | null) | undefined;
@@ -379,7 +413,7 @@ export interface WsData {
   authSource?: ResolvedAuthSource | undefined;
   cookieId?: string | undefined;
   cookieCloser?: (() => void) | undefined;
-  deviceWsEntry?: { readonly deviceId: string; readonly authKind: DeviceAuthKind; readonly close: () => void } | undefined;
+  deviceWsEntry?: { readonly deviceId: string; readonly authKind: DeviceAuthKind; readonly principalKey?: string | undefined; readonly close: () => void } | undefined;
   remotePowerSignalId?: string | undefined;
   liveWsClient?: ActiveLiveWsClient | undefined;
   presentedRelayCode?: string | undefined;
@@ -437,51 +471,17 @@ export const PEER_ALLOWED_WRITE_METHODS = new Set([
   'delegate.spawn',
   'contracts.run',
   'session.receiveHandoff',
+  'session.handoff.init',
+  'session.handoff.chunk',
+  'session.handoff.commit',
 ]);
-
-export const PEER_DENIED_EVENT_DOMAINS = new Set<EventDomain>(['pty', 'preview', 'settings', 'approval']);
-export const RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS = new Set<EventDomain>(['pty', 'preview', 'settings', 'approval']);
-
-export function isPeerPrincipal(principal: AuthPrincipal | undefined): boolean {
-  return principal?.kind === 'device' && principal.peerCeiling !== undefined;
-}
-
-export function isRestrictedDevicePrincipal(principal: AuthPrincipal | undefined): boolean {
-  return Boolean(
-    principal?.kind === 'device'
-    && (principal.peerCeiling !== undefined || !principal.scopes.includes('admin')),
-  );
-}
-
-export function isSessionScopedPrincipal(principal: AuthPrincipal | undefined): boolean {
-  return Boolean(principal?.sessionId);
-}
-
-const principalRedactionProviders = new WeakMap<AuthPrincipal, () => ExportRedactionContext>();
-
-export function buildDefaultExportRedactionContext(
-  overrides?: Partial<ExportRedactionContext>,
-): ExportRedactionContext {
-  let currentUser: string | undefined;
-  try {
-    currentUser = userInfo().username;
-  } catch {
-    /* ignore */
-  }
-  const effectiveUser = overrides?.userName ?? currentUser;
-  return {
-    homeDirectory: overrides?.homeDirectory ?? homedir(),
-    ...(effectiveUser ? { userName: effectiveUser } : {}),
-    ...(overrides?.secretValues ? { secretValues: overrides.secretValues } : {}),
-    ...(overrides?.profileValues ? { profileValues: overrides.profileValues } : {}),
-  };
-}
 
 export interface SessionScopeLookup {
   readonly resolveFleetNodeSessionId?: ((nodeId: string) => string | undefined) | undefined;
   readonly hasFleetNode?: ((nodeId: string) => boolean) | undefined;
   readonly resolveApprovalSessionId?: ((approvalId: string) => string | undefined) | undefined;
   readonly resolveSessionCwd?: ((sessionId: string) => string | undefined) | undefined;
+  readonly resolveSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
   readonly hasSessionCheckpoint?: ((sessionId: string, checkpointId: string, commitSha: string) => boolean) | undefined;
 }
 
@@ -535,6 +535,11 @@ export function createSessionScopeLookup(
       if (!sess) return undefined;
       const proj = sink.listProjects().find((p) => p.id === sess.projectId);
       return sess.worktreePath ?? proj?.path;
+    },
+    resolveSessionProjectId: (sessionId: string): string | undefined => {
+      const trimmed = sessionId.trim();
+      if (!trimmed) return undefined;
+      return sink.getSession(trimmed)?.projectId;
     },
     hasSessionCheckpoint: (sessionId: string, checkpointId: string, commitSha: string): boolean => {
       const trimmedSid = sessionId.trim();
@@ -699,6 +704,20 @@ export function authorizePrincipalSessionScope(
     }
   }
 
+  if (principal?.kind === 'user' && principal.workspaceIds !== undefined && paramsObj) {
+    const requestedProjectId = typeof paramsObj['projectId'] === 'string' ? paramsObj['projectId'].trim() : '';
+    if (requestedProjectId && !principal.workspaceIds.includes(requestedProjectId)) {
+      return `Forbidden: user "${principal.userId}" cannot access workspace "${requestedProjectId}"`;
+    }
+    const requestedSessionId = typeof paramsObj['sessionId'] === 'string' ? paramsObj['sessionId'].trim() : '';
+    if (requestedSessionId && lookup?.resolveSessionProjectId) {
+      const sessProjId = lookup.resolveSessionProjectId(requestedSessionId);
+      if (sessProjId !== undefined && !principal.workspaceIds.includes(sessProjId)) {
+        return `Forbidden: user "${principal.userId}" cannot access session "${requestedSessionId}" outside allowed workspaces`;
+      }
+    }
+  }
+
   const scopedSessionId = principal?.sessionId;
   if (!scopedSessionId) return null;
 
@@ -834,285 +853,28 @@ export function authorizePrincipalSessionScope(
     return null;
   }
 
+  if (principal?.kind === 'guest') {
+    if (
+      method === 'rooms.get'
+      || method === 'rooms.list'
+      || method === 'rooms.postMessage'
+      || method === 'rooms.join'
+      || method === 'rooms.leave'
+    ) {
+      const requestedRoomId = typeof paramsObj?.['roomId'] === 'string' ? paramsObj['roomId'].trim() : '';
+      if (method === 'rooms.list') return null;
+      if (!principal.roomId || requestedRoomId !== principal.roomId) {
+        return `Forbidden: guest share "${principal.shareId}" is not authorized for room "${requestedRoomId || 'unknown'}"`;
+      }
+      return null;
+    }
+  }
+
   if (SESSION_SCOPED_FILTERED_READ_METHODS.has(method)) {
     return null;
   }
 
   return `Forbidden: continuation token scoped to session "${scopedSessionId}" cannot invoke "${method}"`;
-}
-
-export function sanitizeSnapshotForPrincipal(
-  snap: ReturnType<EventSink['getShellSnapshot']>,
-  principal: AuthPrincipal | undefined,
-  redactionContext?: ExportRedactionContext | undefined,
-): ReturnType<EventSink['getShellSnapshot']> {
-  let out = snap;
-  const isPeer = isPeerPrincipal(principal);
-  const isRestricted = isRestrictedDevicePrincipal(principal);
-
-  if (isPeer) {
-    out = {
-      ...out,
-      previews: [],
-      approvals: [],
-      projects: out.projects.map((p) => ({
-        ...p,
-        path: `[workspace]/${basename(p.path) || p.name}`,
-      })),
-      sessions: out.sessions.map((s) => {
-        const { worktreePath: _wt, ...rest } = s;
-        return rest;
-      }),
-      drivers: out.drivers.map((d) => {
-        const { binaryPath: _bp, ...rest } = d;
-        return rest;
-      }),
-      fleet: out.fleet.filter(
-        (f) =>
-          Boolean(f.sessionId)
-          && !f.isBackgroundService
-          && !f.id.startsWith('obs_')
-          && !f.id.startsWith('svc_'),
-      ),
-    };
-  } else if (isRestricted) {
-    // Non-admin paired devices lack `admin` scope required for `approval.resolve`
-    // and must not receive pending owner approval commands/details, host previews, or observed OS/service nodes.
-    out = {
-      ...out,
-      previews: [],
-      approvals: [],
-      fleet: out.fleet.filter(
-        (f) => !f.isBackgroundService && !f.id.startsWith('obs_') && !f.id.startsWith('svc_'),
-      ),
-    };
-  }
-
-  if (principal?.sessionId) {
-    const allowedSid = principal.sessionId;
-    const scopedSessions = out.sessions.filter((s) => s.id === allowedSid);
-    const allowedProjectIds = new Set(scopedSessions.map((s) => s.projectId));
-    out = {
-      ...out,
-      projects: out.projects.filter((p) => allowedProjectIds.has(p.id)),
-      sessions: scopedSessions,
-      approvals: out.approvals.filter((a) => a.sessionId === allowedSid),
-      fleet: out.fleet.filter((f) => f.sessionId === allowedSid),
-      previews: [],
-    };
-  }
-
-  const effectiveCtx =
-    redactionContext
-    ?? (principal ? principalRedactionProviders.get(principal)?.() : undefined)
-    ?? buildDefaultExportRedactionContext();
-
-  if (isRestricted) {
-    return redactValue(out, 'export', effectiveCtx) as ReturnType<EventSink['getShellSnapshot']>;
-  }
-  return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as ReturnType<EventSink['getShellSnapshot']>;
-}
-
-function stripOptionalRecordKeys<T extends object>(value: T, keys: readonly string[]): T {
-  const rec = value as Record<string, unknown>;
-  let found = false;
-  for (const key of keys) {
-    if (key in rec) {
-      found = true;
-      break;
-    }
-  }
-  if (!found) return value;
-  const clone: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(rec)) {
-    if (!keys.includes(k)) {
-      clone[k] = v;
-    }
-  }
-  return clone as T;
-}
-
-/**
- * Filter and sanitize a single `EventEnvelope` for live/replayed delivery over `/ws` or `/api/events`.
- * Returns `null` when the event must be dropped for `principal`.
- */
-export function sanitizeEventEnvelopeForPrincipal(
-  envelope: EventEnvelope,
-  principal: AuthPrincipal | undefined,
-  redactionContext?: ExportRedactionContext | undefined,
-): EventEnvelope | null {
-  const domain = getEventDomain(envelope.event);
-  const isPeer = isPeerPrincipal(principal);
-  const isRestricted = isRestrictedDevicePrincipal(principal);
-
-  if (isPeer && PEER_DENIED_EVENT_DOMAINS.has(domain)) {
-    return null;
-  }
-  if (isRestricted && RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(domain)) {
-    return null;
-  }
-  if (principal?.sessionId && envelope.sessionId !== principal.sessionId) {
-    return null;
-  }
-
-  if (!isPeer && !isRestricted) {
-    return envelope;
-  }
-
-  let sanitizedEvent: SessionEvent = envelope.event;
-  switch (sanitizedEvent.type) {
-    case 'approval.requested':
-    case 'approval.resolved':
-    case 'pty.output':
-    case 'pty.exited':
-    case 'preview.updated':
-    case 'settings.updated':
-      return null;
-    case 'fleet.upserted': {
-      const node = sanitizedEvent.node;
-      if (
-        node.isBackgroundService
-        || node.id.startsWith('obs_')
-        || node.id.startsWith('svc_')
-        || (isPeer && !node.sessionId)
-      ) {
-        return null;
-      }
-      const cleanedNode = stripOptionalRecordKeys(node, ['needsAttention', 'observedPid', 'binaryPath', 'worktreePath']);
-      if (cleanedNode !== node) {
-        sanitizedEvent = { ...sanitizedEvent, node: cleanedNode };
-      }
-      break;
-    }
-    case 'fleet.removed': {
-      if (sanitizedEvent.nodeId.startsWith('obs_') || sanitizedEvent.nodeId.startsWith('svc_')) {
-        return null;
-      }
-      break;
-    }
-    case 'project.upserted': {
-      if (isPeer) {
-        sanitizedEvent = {
-          ...sanitizedEvent,
-          project: {
-            ...sanitizedEvent.project,
-            path: `[workspace]/${basename(sanitizedEvent.project.path) || sanitizedEvent.project.name}`,
-          },
-        };
-      }
-      break;
-    }
-    case 'session.created':
-    case 'session.updated': {
-      if (isPeer) {
-        const { worktreePath: _wt, ...rest } = sanitizedEvent.session;
-        sanitizedEvent = {
-          ...sanitizedEvent,
-          session: stripOptionalRecordKeys(rest, ['binaryPath']),
-        };
-      } else {
-        const cleanedSession = stripOptionalRecordKeys(sanitizedEvent.session, ['binaryPath']);
-        if (cleanedSession !== sanitizedEvent.session) {
-          sanitizedEvent = { ...sanitizedEvent, session: cleanedSession };
-        }
-      }
-      break;
-    }
-    default:
-      break;
-  }
-
-  const sanitizedEnvelope: EventEnvelope = sanitizedEvent === envelope.event
-    ? envelope
-    : { ...envelope, event: sanitizedEvent };
-  const effectiveCtx =
-    redactionContext
-    ?? (principal ? principalRedactionProviders.get(principal)?.() : undefined)
-    ?? buildDefaultExportRedactionContext();
-  return redactValue(sanitizedEnvelope, 'export', effectiveCtx) as EventEnvelope;
-}
-
-/**
- * Build a principal-scoped Fleet read filter used consistently across `fleet.list`,
- * `fleet.inspect`, `fleet.archive`, and `fleet.status`.
- */
-export function buildFleetReadFilterForPrincipal(
-  principal: AuthPrincipal | undefined,
-  redactionContext?: ExportRedactionContext | undefined,
-): FleetReadFilterOptions {
-  const isPeer = isPeerPrincipal(principal);
-  const isRestricted = isRestrictedDevicePrincipal(principal);
-  const effectiveCtx =
-    redactionContext
-    ?? (principal ? principalRedactionProviders.get(principal)?.() : undefined)
-    ?? buildDefaultExportRedactionContext();
-  return {
-    isPeer,
-    hideHostProcesses: isRestricted,
-    hideApprovalDetails: isRestricted,
-    principalKey: principal ? toPrincipalKey(principal) : 'owner',
-    ...(principal?.sessionId ? { sessionId: principal.sessionId } : {}),
-    redactText: isRestricted
-      ? (text: string) => redactExportText(text, effectiveCtx)
-      : (text: string) => redactLocalText(text, effectiveCtx.secretValues),
-  };
-}
-
-/**
- * Sanitize and redact a `SessionRecord` according to caller principal boundaries:
- * strips host `worktreePath` for peer links, applies export-tier redaction for restricted
- * devices, and local secret redaction for owners.
- */
-export function sanitizeSessionRecordForPrincipal(
-  session: SessionRecord,
-  principal: AuthPrincipal | undefined,
-  redactionContext?: ExportRedactionContext | undefined,
-): SessionRecord {
-  const isPeer = isPeerPrincipal(principal);
-  const isRestricted = isRestrictedDevicePrincipal(principal);
-  const stripped: SessionRecord = isPeer
-    ? (() => {
-        const { worktreePath: _wt, ...rest } = session;
-        return rest;
-      })()
-    : session;
-  const effectiveCtx =
-    redactionContext
-    ?? (principal ? principalRedactionProviders.get(principal)?.() : undefined)
-    ?? buildDefaultExportRedactionContext();
-  if (isRestricted) {
-    return redactValue(stripped, 'export', effectiveCtx) as SessionRecord;
-  }
-  return redactValue(stripped, 'local', { secretValues: effectiveCtx.secretValues }) as SessionRecord;
-}
-
-/**
- * Sanitize and redact a `SessionDetail` payload according to caller principal boundaries.
- */
-export function sanitizeSessionDetailForPrincipal(
-  detail: NonNullable<ReturnType<EventSink['getSessionDetail']>>,
-  principal: AuthPrincipal | undefined,
-  redactionContext?: ExportRedactionContext | undefined,
-): NonNullable<ReturnType<EventSink['getSessionDetail']>> {
-  const isPeer = isPeerPrincipal(principal);
-  const isRestricted = isRestrictedDevicePrincipal(principal);
-  const out = isPeer
-    ? {
-        ...detail,
-        session: (() => {
-          const { worktreePath: _wt, ...rest } = detail.session;
-          return rest;
-        })(),
-      }
-    : detail;
-  const effectiveCtx =
-    redactionContext
-    ?? (principal ? principalRedactionProviders.get(principal)?.() : undefined)
-    ?? buildDefaultExportRedactionContext();
-  if (isRestricted) {
-    return redactValue(out, 'export', effectiveCtx) as NonNullable<ReturnType<EventSink['getSessionDetail']>>;
-  }
-  return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as NonNullable<ReturnType<EventSink['getSessionDetail']>>;
 }
 
 export const SESSION_CEILING_SETTING_PREFIX = 'session.ceiling.';
@@ -1359,65 +1121,6 @@ export function withKeyedLock<T>(
   });
 }
 
-export const PASSKEY_OFFER_RPC_METHODS = new Set([
-  'stepup.registration.begin',
-  'stepup.registration.complete',
-]);
-
-export type RpcAuthDenialCode =
-  | 'FORBIDDEN_UNCLASSIFIED_RPC' | 'FORBIDDEN_OWNER_ONLY' | 'FORBIDDEN_ADMIN_REQUIRED'
-  | 'FORBIDDEN_PEER_DENIED' | 'FORBIDDEN_SESSION_SCOPED' | 'FORBIDDEN_MISSING_SCOPE';
-
-export type RpcAuthDecision =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly code: RpcAuthDenialCode; readonly message: string };
-
-const denyRpcAuth = (code: RpcAuthDenialCode, message: string): RpcAuthDecision => ({ ok: false, code, message });
-
-export function authorizePrincipalRpc(
-  principal: AuthPrincipal,
-  method: string,
-  reg?: { readonly authPolicy?: RpcAuthPolicy | undefined },
-  hasPasskeyRegOffer?: (deviceId: string) => boolean,
-): RpcAuthDecision {
-  const policy = resolveRpcAuthPolicy(method, reg);
-  if (principal.kind === 'owner') {
-    if (principal.sessionId) {
-      if (!policy) return denyRpcAuth('FORBIDDEN_UNCLASSIFIED_RPC', `Unclassified RPC "${method}" denied (no authPolicy registered)`);
-      if ((policy.sessionScoped ?? 'forbidden') === 'forbidden') return denyRpcAuth('FORBIDDEN_SESSION_SCOPED', `Continuation token scoped to session "${principal.sessionId}" cannot invoke "${method}"`);
-    }
-    return { ok: true };
-  }
-  if (!policy) return denyRpcAuth('FORBIDDEN_UNCLASSIFIED_RPC', `Unclassified RPC "${method}" denied for device "${principal.deviceId}" (no authPolicy registered)`);
-  if (principal.sessionId && (policy.sessionScoped ?? 'forbidden') === 'forbidden') return denyRpcAuth('FORBIDDEN_SESSION_SCOPED', `Continuation token scoped to session "${principal.sessionId}" cannot invoke "${method}"`);
-  if (policy.access === 'owner-only') return denyRpcAuth('FORBIDDEN_OWNER_ONLY', `Paired device "${principal.deviceId}" cannot invoke owner-only RPC "${method}"`);
-  if (principal.peerCeiling !== undefined && policy.peerAllowed !== true) return denyRpcAuth('FORBIDDEN_PEER_DENIED', `Peer link "${principal.deviceId}" is not permitted to invoke "${method}"`);
-  const scopes = new Set(principal.scopes);
-  if (scopes.has('admin')) return { ok: true };
-  if (PASSKEY_OFFER_RPC_METHODS.has(method) && principal.peerCeiling === undefined && hasPasskeyRegOffer?.(principal.deviceId) === true) return { ok: true };
-  if (policy.access === 'admin') return denyRpcAuth('FORBIDDEN_ADMIN_REQUIRED', `Paired device "${principal.deviceId}" lacks "admin" scope required for "${method}"`);
-  const requiredScopes = policy.requiredScopes ?? [];
-  if (requiredScopes.length === 0) return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `Paired device "${principal.deviceId}" denied "${method}" (empty requiredScopes policy)`);
-  for (const required of requiredScopes) {
-    if (!scopes.has(required) && !(scopes.has('*') && (required === 'session:read' || required === 'session:write'))) {
-      return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `Paired device "${principal.deviceId}" lacks "${required}" scope required for "${method}"`);
-    }
-  }
-  return { ok: true };
-}
-
-export const toPrincipalKey = (principal: AuthPrincipal): string =>
-  principal.kind === 'owner' ? 'owner' : `device:${principal.deviceId}`;
-
-/**
- * Partition RPC idempotency caches by both principal identity AND single-session scope so
- * unscoped parent-device responses can never leak to single-session `gvcont_` tokens (or across sessions).
- */
-export const toPrincipalIdempotencyScope = (principal: AuthPrincipal | undefined): string => {
-  const base = principal?.kind === 'device' ? `device:${principal.deviceId}` : 'owner';
-  return principal?.sessionId ? `${base}:session:${principal.sessionId}` : base;
-};
-
 export function makeRoomForSessionEntry<V extends { readonly expiresAt: number; readonly principalKey: string }>(
   map: Map<string, V>,
   principalKey: string,
@@ -1486,6 +1189,7 @@ export function makeRoomForSessionEntry<V extends { readonly expiresAt: number; 
 export interface ActiveSseClient {
   readonly deviceId?: string | undefined;
   readonly authKind?: DeviceAuthKind | undefined;
+  readonly principalKey?: string | undefined;
   readonly cookieId?: string | undefined;
   readonly relayCode?: string | undefined;
   principal?: AuthPrincipal | undefined;
@@ -1497,6 +1201,7 @@ export interface ActiveSseClient {
 export interface ActiveDeviceWsEntry {
   readonly deviceId: string;
   readonly authKind: DeviceAuthKind;
+  readonly principalKey?: string | undefined;
   readonly close: () => void;
 }
 
@@ -1540,6 +1245,8 @@ export interface DaemonAuthDeps {
   readonly getBoundPort: () => number;
   readonly isDaemonStopped: () => boolean;
   readonly getRedactionContext?: (() => ExportRedactionContext) | undefined;
+  readonly isShareLinkActive?: ((shareId: string) => boolean) | undefined;
+  readonly isUserPrincipalActive?: ((userId: string, epoch?: number) => boolean) | undefined;
 }
 
 export interface DaemonAuthManager {
@@ -1565,6 +1272,7 @@ export interface DaemonAuthManager {
   severRevokedRelayPipes(reason?: string): number;
   disconnectSseDevice(deviceId?: string, authKind?: DeviceAuthKind): void;
   disconnectWsDevice(deviceId?: string, authKind?: DeviceAuthKind): void;
+  revokePrincipalSessions(principalKey: string): void;
   revokeCookieConnections(cookieId: string): void;
   isCookieSessionAlive(cookieId: string | undefined): boolean;
   revokeBrowserSessions(deviceId?: string, authKind?: DeviceAuthKind): void;
@@ -1578,7 +1286,9 @@ export interface DaemonAuthManager {
     event: Readonly<Record<string, unknown>>,
     opts?: {
       readonly targetDeviceId?: string | undefined;
+      readonly targetPrincipalKey?: string | undefined;
       readonly allowPeer?: boolean | undefined;
+      readonly allowGuest?: boolean | undefined;
       readonly adminOnly?: boolean | undefined;
     },
   ): number;
@@ -1754,6 +1464,35 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     return undefined;
   };
 
+  const revokePrincipalSessions = (principalKey: string): void => {
+    invalidateAuthCache();
+    for (const [cookieId, entry] of [...browserSessions.entries()]) {
+      if (entry.principalKey === principalKey) {
+        browserSessions.delete(cookieId);
+        revokeCookieConnections(cookieId);
+      }
+    }
+    for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
+      if (ticketVal.principalKey === principalKey) {
+        wsTickets.delete(ticketKey);
+      }
+    }
+    for (const client of [...activeSseClients]) {
+      const clientKey = client.principalKey ?? (client.principal ? toPrincipalKey(client.principal) : undefined);
+      if (clientKey === principalKey) {
+        activeSseClients.delete(client);
+        try { client.close(); } catch { /* already closed */ }
+      }
+    }
+    for (const entry of [...activeDeviceWsEntries]) {
+      const entryKey = entry.principalKey ?? `device:${entry.deviceId}`;
+      if (entryKey === principalKey) {
+        activeDeviceWsEntries.delete(entry);
+        try { entry.close(); } catch { /* already closed */ }
+      }
+    }
+  };
+
   const revokeBrowserSessions = (deviceId?: string, authKind?: DeviceAuthKind): void => {
     invalidateAuthCache();
     for (const [cookieId, entry] of [...browserSessions.entries()]) {
@@ -1776,7 +1515,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
 
   const attachRedactionProvider = <T extends AuthPrincipal>(principal: T): T => {
     if (deps.getRedactionContext) {
-      principalRedactionProviders.set(principal, deps.getRedactionContext);
+      registerPrincipalRedactionProvider(principal, deps.getRedactionContext);
     }
     return principal;
   };
@@ -1853,7 +1592,34 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     const nowMs = deps.clockNow();
     const inferredSource: ResolvedAuthSource =
       entry.authSource
-      ?? (entry.rawToken?.startsWith('gvcont_') ? 'continuation' : 'token');
+      ?? (entry.principal?.kind === 'guest'
+        ? 'share-link'
+        : entry.principal?.kind === 'user'
+          ? entry.principal.authSource
+          : entry.rawToken?.startsWith('gvcont_')
+            ? 'continuation'
+            : 'token');
+    if (inferredSource === 'share-link' || entry.principal?.kind === 'guest') {
+      const principal = entry.principal;
+      if (!principal || principal.kind !== 'guest') return null;
+      const exp = principal.credentialExpiresAt ?? principal.expiresAt;
+      if (exp !== undefined && nowMs >= exp) return null;
+      if (deps.isShareLinkActive && !deps.isShareLinkActive(principal.shareId)) {
+        return null;
+      }
+      return attachRedactionProvider(principal);
+    }
+    if (inferredSource === 'oidc' || (entry.principal?.kind === 'user' && entry.principal.authSource === 'oidc')) {
+      const principal = entry.principal;
+      if (!principal || principal.kind !== 'user') return null;
+      if (principal.credentialExpiresAt !== undefined && nowMs >= principal.credentialExpiresAt) {
+        return null;
+      }
+      if (deps.isUserPrincipalActive && !deps.isUserPrincipalActive(principal.userId, principal.epoch)) {
+        return null;
+      }
+      return attachRedactionProvider(principal);
+    }
     if (inferredSource === 'cloudflare-jwt') {
       const principal = entry.principal;
       if (!principal) return null;
@@ -1872,8 +1638,10 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         if (!principal.cfEmail || !cfConfig.ownerEmails.includes(principal.cfEmail)) {
           return null;
         }
+      } else if (principal.kind === 'user' && deps.isUserPrincipalActive && !deps.isUserPrincipalActive(principal.userId, principal.epoch)) {
+        return null;
       }
-      return principal;
+      return attachRedactionProvider(principal);
     }
     if (inferredSource === 'continuation') {
       const remoteAccessService = deps.getRemoteAccessService();
@@ -1886,6 +1654,9 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         && entry.principal.deviceId !== 'local-owner'
         && !remoteAccessService.isDeviceActive(entry.principal.deviceId)
       ) {
+        return null;
+      }
+      if (entry.principal.kind !== 'owner' && entry.principal.kind !== 'device') {
         return null;
       }
       return attachRedactionProvider(
@@ -1904,7 +1675,9 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     event: Readonly<Record<string, unknown>>,
     opts?: {
       readonly targetDeviceId?: string | undefined;
+      readonly targetPrincipalKey?: string | undefined;
       readonly allowPeer?: boolean | undefined;
+      readonly allowGuest?: boolean | undefined;
       readonly adminOnly?: boolean | undefined;
     },
   ): number => {
@@ -1916,11 +1689,15 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     };
     const matchesRecipient = (principal: AuthPrincipal | undefined): boolean => {
       if (!principal) return false;
-      if (isSessionScopedPrincipal(principal)) return false;
+      if (!opts?.allowGuest && principal.kind === 'guest') return false;
+      if (principal.kind !== 'guest' && isSessionScopedPrincipal(principal)) return false;
       if (!opts?.allowPeer && isPeerPrincipal(principal)) return false;
       if (opts?.adminOnly) {
-        const isAdmin = principal.kind === 'owner' || (principal.kind === 'device' && principal.scopes.includes('admin'));
-        if (!isAdmin) return false;
+        if (!isAdminPrincipal(principal)) return false;
+      }
+      if (opts?.targetPrincipalKey) {
+        if (principal.kind === 'owner') return true;
+        return toPrincipalKey(principal) === opts.targetPrincipalKey;
       }
       if (opts?.targetDeviceId) {
         if (principal.kind === 'owner') return true;
@@ -2351,6 +2128,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     severRevokedRelayPipes,
     disconnectSseDevice,
     disconnectWsDevice,
+    revokePrincipalSessions,
     revokeCookieConnections,
     isCookieSessionAlive,
     revokeBrowserSessions,
@@ -2426,8 +2204,9 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
   const assertContainedInRegisteredProject = (rawPath: string, label = 'workspace'): string => {
     const root = validateWorkspacePath(rawPath);
     const caller = requestPrincipalStorage.getStore();
-    if (caller?.kind === 'device' && !caller.scopes.includes('admin')) {
+    if (isRestrictedDevicePrincipal(caller)) {
       for (const proj of sink.listProjects()) {
+        if (!isPrincipalAllowedProject(caller, proj.id)) continue;
         try {
           return assertWithinWorkspace(proj.path, root);
         } catch {
@@ -2520,7 +2299,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                   }
                 }
                 const caller = requestPrincipalStorage.getStore();
-                const isNonAdminDevice = caller?.kind === 'device' && !caller.scopes.includes('admin');
+                const isNonAdminDevice = isRestrictedDevicePrincipal(caller);
                 if (isNonAdminDevice) {
                   if (typeof rec['rootDir'] === 'string') {
                     const contained = assertContainedInRegisteredProject(rec['rootDir'], `${reg.method} rootDir`);

@@ -1,4 +1,4 @@
-import { memo, type ReactNode } from 'react';
+import { Suspense, lazy, memo, useState, type ReactNode } from 'react';
 import {
   Brain,
   ChevronDown,
@@ -15,6 +15,7 @@ import {
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
+import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { MarkdownMessage, isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 import {
@@ -22,6 +23,10 @@ import {
   type TurnInjectionProvenanceRecord,
 } from './MemoryProvenanceChip.tsx';
 import { Spark } from './Spark.tsx';
+
+const DocumentArtifactViewer = lazy(() =>
+  import('./DocumentArtifactViewer.tsx').then((m) => ({ default: m.DocumentArtifactViewer })),
+);
 
 export interface ToolCallCardProps {
   readonly tool: ToolActivitySummary;
@@ -123,6 +128,12 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     onExportMarkdown,
     onNotify,
   } = props;
+  const [openDocAttachment, setOpenDocAttachment] = useState<{
+    readonly key: string;
+    readonly kind: DocumentArtifactKind;
+    readonly name: string;
+    readonly dataBase64: string;
+  } | null>(null);
 
   const actionButtons = (
     <div className="gv-msg-actions">
@@ -225,27 +236,53 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       )}
 
       {Array.isArray(m.attachments) && m.attachments.length > 0 && (
-        <div className="gv-row-wrap" style={{ margin: '6px 0' }}>
-          {m.attachments.map((att, attIdx) => {
-            if (!att || typeof att !== 'object') return null;
-            const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
-            const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
-            const key = typeof att.id === 'string' && att.id ? att.id : `att_${attIdx}`;
-            if (isSafeAttachmentImageMime(mime) && typeof att.dataBase64 === 'string' && att.dataBase64) {
-              return (
-                <img
-                  key={key}
-                  src={`data:${mime};base64,${att.dataBase64}`}
-                  alt={name}
-                  style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--line)' }}
-                />
-              );
-            }
-            if (mime === 'application/pdf') {
-              return <span key={key} className="gv-pill gv-pill-ok"><Paperclip size={11} /> PDF · {name}</span>;
-            }
-            return <span key={key} className="gv-pill"><Paperclip size={11} /> {name}</span>;
-          })}
+        <div className="gv-dest-stack" style={{ margin: '6px 0', gap: 6 }}>
+          <div className="gv-row-wrap">
+            {m.attachments.map((att, attIdx) => {
+              if (!att || typeof att !== 'object') return null;
+              const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
+              const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
+              const key = typeof att.id === 'string' && att.id ? att.id : `att_${attIdx}`;
+              if (isSafeAttachmentImageMime(mime) && typeof att.dataBase64 === 'string' && att.dataBase64) {
+                return (
+                  <img
+                    key={key}
+                    src={`data:${mime};base64,${att.dataBase64}`}
+                    alt={name}
+                    style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--line)' }}
+                  />
+                );
+              }
+              const docKind = detectDocumentKind(mime, name);
+              if (docKind && typeof att.dataBase64 === 'string' && att.dataBase64) {
+                const isOpen = openDocAttachment?.key === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`gv-pill ${isOpen ? 'gv-pill-ok' : ''}`}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setOpenDocAttachment(isOpen ? null : { key, kind: docKind, name, dataBase64: att.dataBase64! })}
+                  >
+                    <Paperclip size={11} /> {docKind.toUpperCase()} · {name} ({isOpen ? 'Hide' : 'Preview'})
+                  </button>
+                );
+              }
+              if (docKind) {
+                return <span key={key} className="gv-pill gv-pill-ok"><Paperclip size={11} /> {docKind.toUpperCase()} · {name}</span>;
+              }
+              return <span key={key} className="gv-pill"><Paperclip size={11} /> {name}</span>;
+            })}
+          </div>
+          {openDocAttachment && (
+            <Suspense fallback={<div className="gv-card gv-muted">Loading {openDocAttachment.kind.toUpperCase()} preview…</div>}>
+              <DocumentArtifactViewer
+                kind={openDocAttachment.kind}
+                title={openDocAttachment.name}
+                dataBase64OrUri={openDocAttachment.dataBase64}
+              />
+            </Suspense>
+          )}
         </div>
       )}
 

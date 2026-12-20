@@ -662,7 +662,10 @@ export function WorkView(props: {
             <strong>Active Fleet Nodes ({state.fleet.filter((n) => !n.isBackgroundService).length})</strong>
             {state.fleet.filter((n) => !n.isBackgroundService).map((n) => (
               <div key={n.id} className="gv-row-between">
-                <span>{n.label} ({n.kind})</span>
+                <span>
+                  {n.label} ({n.kind})
+                  {n.hostNodeId ? ` · remote: ${n.hostNodeId}` : ''}
+                </span>
                 <span className="gv-pill">{n.status}</span>
               </div>
             ))}

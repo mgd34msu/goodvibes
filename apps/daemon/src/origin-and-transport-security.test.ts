@@ -6508,21 +6508,13 @@ describe('origin and transport security', () => {
         ['hooks.list', {}],
         ['hooks.traces', { limit: 10 }],
         ['hooks.dispatch', { stage: 'pre-tool', toolName: 'exec' }],
-        // P1-4: ALL voice.* RPCs
-        ['voice.providers', {}],
-        ['voice.synthesize', { text: 'Hello' }],
-        ['voice.transcribe', { audioBase64: Buffer.from('RIFFtest').toString('base64') }],
+        // WL-P5-D4-01: host-mic capture voice.capture.{start,stop,cancel,backends,noiseSuppressionSupport,diagnoseFailure} stay strictly admin-only
         ['voice.capture.start', {}],
         ['voice.capture.stop', { captureId: 'vcap_none' }],
         ['voice.capture.cancel', { captureId: 'vcap_none' }],
         ['voice.capture.backends', {}],
         ['voice.capture.noiseSuppressionSupport', {}],
         ['voice.capture.diagnoseFailure', { stderr: 'no device' }],
-        ['voice.spoken.stripMarkdown', { text: '**hi**' }],
-        ['voice.spoken.start', {}],
-        ['voice.spoken.push', { sessionId: 'vs_1', delta: 'hi' }],
-        ['voice.spoken.interrupt', { sessionId: 'vs_1' }],
-        ['voice.spoken.finish', { sessionId: 'vs_1' }],
         // P2-4: owner.notes.classify
         ['owner.notes.classify', { text: 'Prefers espresso' }],
       ];
@@ -6532,6 +6524,18 @@ describe('origin and transport security', () => {
         expect(res.status, `${method} must return 403`).toBe(403);
         expect(res.body.ok).toBe(false);
         expect(res.body.message ?? '').toMatch(new RegExp(`lacks "admin" scope required for "${method.replace(/\./g, '\\.')}"`, 'i'));
+      }
+
+      // WL-P5-D4-01: scoped voice status & spoken-TTS read RPCs are allowed for paired devices with session:read
+      for (const [method, params] of [
+        ['voice.providers', {}],
+        ['voice.capture.status', {}],
+        ['voice.spoken.status', {}],
+        ['voice.spoken.stripMarkdown', { text: '**hi**' }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        const res = await rawRpc(deviceToken, method, params);
+        expect(res.status, `${method} must be permitted for scoped paired device`).toBe(200);
+        expect(res.body.ok).toBe(true);
       }
 
       // P1-1 live opt-in-catalog proof: vault secrets stored via secrets.set MUST NOT pair with process.env URLs!

@@ -109,6 +109,7 @@ export type WorkspaceModalKind =
   | 'modules'
   | 'plugins'
   | 'panels'
+  | 'hosts'
   | 'help'
   | ResourceInspectorModalKind;
 
@@ -1903,6 +1904,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const target = args.join(' ').trim();
         if (!target) {
+          if (ctx.openWorkspaceModal) {
+            await ctx.openWorkspaceModal('hosts');
+            return;
+          }
           if (ctx.listHosts) {
             const listRes = await ctx.listHosts();
             ctx.write(formatCliHostList(listRes));

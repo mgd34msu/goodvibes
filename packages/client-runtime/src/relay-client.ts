@@ -1,4 +1,9 @@
 import {
+  WS_READY_STATE_CLOSED,
+  WS_READY_STATE_CLOSING,
+  resolveWebSocketCtor,
+} from './mobile-adapter.ts';
+import {
   DEFAULT_MAX_RELAY_MESSAGE_BYTES,
   DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
   DEFAULT_TUNNEL_FRAGMENT_CHUNK_BYTES,
@@ -241,7 +246,7 @@ export function wrapWebSocketAsRelaySocket(
   const textListeners = new Set<(data: string) => void>();
   const binaryListeners = new Set<(data: Uint8Array) => void>();
   const closeListeners = new Set<(code?: number, reason?: string) => void>();
-  let closedNotified = ws.readyState === WebSocket.CLOSED;
+  let closedNotified = ws.readyState === WS_READY_STATE_CLOSED;
   let closedCode: number | undefined = closedNotified ? 1006 : undefined;
   let closedReason: string | undefined = closedNotified ? 'websocket-closed' : undefined;
   let pendingQueue: Promise<void> | null = null;
@@ -384,7 +389,7 @@ export function wrapWebSocketAsRelaySocket(
   });
 
   ws.addEventListener('error', () => {
-    if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+    if (ws.readyState === WS_READY_STATE_CLOSED || ws.readyState === WS_READY_STATE_CLOSING) {
       notifyClose(1006, 'websocket-error');
     }
   });
@@ -441,7 +446,12 @@ export function openWebSocketRelaySocket(
   } catch (err) {
     return Promise.reject(err instanceof Error ? err : new Error(String(err)));
   }
-  const WsCtor = options?.webSocketImpl ?? WebSocket;
+  let WsCtor: typeof WebSocket;
+  try {
+    WsCtor = resolveWebSocketCtor(options?.webSocketImpl);
+  } catch (err) {
+    return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+  }
   return new Promise<ClientRelaySocket>((resolve, reject) => {
     let settled = false;
     let ws: WebSocket;

@@ -1207,10 +1207,19 @@ describe('mod-remote-access', () => {
         })).rejects.toThrow(/restricted/i);
         expect(modDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_relay_codes').get()?.c).toBe(0);
 
-        // P1-2: relay.pairing.mint with default wss://relay.goodvibes.dev/ws succeeds with full QR!
+        // WL-P5-D4-02: relay.pairing.mint fails closed when neither relayUrl nor defaultRelayUrl is configured
+        await expect(rpcs.get('relay.pairing.mint')!.invoke({
+          deviceId: 'dev_default_qr',
+          name: 'Unconfigured Relay QR',
+          label: 'Home Workstation',
+        })).rejects.toThrow(/Relay URL is not configured; set remote\.relayUrl or pass relayUrl explicitly/);
+        expect(modDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_relay_codes').get()?.c).toBe(0);
+
+        // P1-2: relay.pairing.mint with explicit relayUrl succeeds with full QR!
         const mintedRelay = await rpcs.get('relay.pairing.mint')!.invoke({
           deviceId: 'dev_default_qr',
-          name: 'Default Relay QR',
+          name: 'Explicit Relay QR',
+          relayUrl: 'wss://relay.example.test/ws',
           label: 'Home Workstation',
         }) as { payload: string; qr: { svg: string; ascii: string } };
         expect(mintedRelay.payload.startsWith('gvrelay1.')).toBe(true);
@@ -1248,6 +1257,7 @@ describe('mod-remote-access', () => {
         await expect(rpcs.get('relay.pairing.mint')!.invoke({
           deviceId: devA.device.id,
           name: 'Revoked Device',
+          relayUrl: 'wss://relay.example.test/ws',
         })).rejects.toThrow(/revoked/i);
 
         // P2-8: pairing.guidedHttps & inspectGuidedHttps reject shell metacharacters in host

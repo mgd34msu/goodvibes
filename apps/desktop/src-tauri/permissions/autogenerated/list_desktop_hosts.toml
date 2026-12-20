@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-desktop-hosts"
+description = "Enables the list_desktop_hosts command without any pre-configured scope."
+commands.allow = ["list_desktop_hosts"]
+
+[[permission]]
+identifier = "deny-list-desktop-hosts"
+description = "Denies the list_desktop_hosts command without any pre-configured scope."
+commands.deny = ["list_desktop_hosts"]

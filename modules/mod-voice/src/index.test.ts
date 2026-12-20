@@ -1,5 +1,14 @@
 import { describe, expect, test } from 'bun:test';
-import { VoiceService, buildRecorderCommand, synthesizeGoogleCloud } from './index.ts';
+import type { ModuleContext } from '@goodvibes/contracts';
+import {
+  PushToTalkSession,
+  VoiceService,
+  buildRecorderCommand,
+  createVoiceModule,
+  synthesizeGoogleCloud,
+  type SpokenTurnStatus,
+  type VoiceCaptureStatus,
+} from './index.ts';
 
 describe('mod-voice', () => {
   test('synthesizes TTS and transcribes STT via configured local endpoints', async () => {
@@ -100,5 +109,113 @@ describe('mod-voice', () => {
     const asyncOpenAi = (await svc.listProvidersAsync()).find((p) => p.id === 'openai');
     expect(syncOpenAi?.available).toBe(false);
     expect(asyncOpenAi?.available).toBe(false);
+  });
+
+  test('voice.capture.status and voice.spoken.status report live state and enforce split read/write/admin risk classes', async () => {
+    class StubCaptureSession extends PushToTalkSession {
+      override async start() {
+        return {
+          backend: 'pw-record' as const,
+          command: ['pw-record', '--raw', '-'],
+          sampleRate: 16_000,
+          channels: 1 as const,
+        };
+      }
+      override async finish() {
+        return {
+          durationMs: 100,
+          sampleCount: 1600,
+          rms: 500,
+          isSilent: false,
+          noiseSuppressed: true,
+          wavBase64: '',
+        };
+      }
+      override async cancel(): Promise<void> {}
+      override hasTimedOut(): boolean {
+        return false;
+      }
+    }
+
+    const svc = new VoiceService(
+      async () => new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'audio/wav' } }),
+      { GOODVIBES_PIPER_URL: 'http://127.0.0.1:5000/piper' },
+      undefined,
+      (opts) => new StubCaptureSession(opts),
+    );
+    const mod = createVoiceModule(svc);
+    const rpcs = new Map<string, { readonly riskClass: string; readonly invoke: (raw: unknown) => Promise<unknown> }>();
+    const ctx: ModuleContext = {
+      registerRpc: (reg) => {
+        rpcs.set(reg.method, {
+          riskClass: reg.riskClass,
+          invoke: async (raw) => reg.handler(reg.inputSchema ? reg.inputSchema.parse(raw) : (raw as never)),
+        });
+      },
+      publishEvent: () => { throw new Error('Unexpected publishEvent'); },
+    };
+    await mod.setup(ctx);
+    try {
+      // Risk classes: read / write / admin (host mic remains admin)
+      expect(rpcs.get('voice.capture.status')?.riskClass).toBe('read');
+      expect(rpcs.get('voice.spoken.status')?.riskClass).toBe('read');
+      expect(rpcs.get('voice.providers')?.riskClass).toBe('read');
+      expect(rpcs.get('voice.synthesize')?.riskClass).toBe('write');
+      expect(rpcs.get('voice.transcribe')?.riskClass).toBe('write');
+      expect(rpcs.get('voice.spoken.start')?.riskClass).toBe('write');
+      expect(rpcs.get('voice.capture.start')?.riskClass).toBe('admin');
+      expect(rpcs.get('voice.capture.stop')?.riskClass).toBe('admin');
+      expect(rpcs.get('voice.capture.cancel')?.riskClass).toBe('admin');
+
+      // Idle capture status
+      const idleCap = (await rpcs.get('voice.capture.status')!.invoke({})) as VoiceCaptureStatus;
+      expect(idleCap.active).toBe(false);
+      expect(idleCap.backend).toBeNull();
+      expect(idleCap.activeSessionId).toBeNull();
+      expect(idleCap.startedAt).toBeNull();
+      expect(typeof idleCap.noiseSuppressionSupported).toBe('boolean');
+
+      // Start capture -> active capture status
+      const startedCap = (await rpcs.get('voice.capture.start')!.invoke({})) as { captureId: string };
+      const activeCap = (await rpcs.get('voice.capture.status')!.invoke({})) as VoiceCaptureStatus;
+      expect(activeCap.active).toBe(true);
+      expect(activeCap.backend).toBe('pw-record');
+      expect(activeCap.activeSessionId).toBe(startedCap.captureId);
+      expect(typeof activeCap.startedAt).toBe('number');
+
+      // Cancel capture -> back to idle
+      await rpcs.get('voice.capture.cancel')!.invoke({ captureId: startedCap.captureId });
+      const afterCancel = (await rpcs.get('voice.capture.status')!.invoke({})) as VoiceCaptureStatus;
+      expect(afterCancel.active).toBe(false);
+      expect(afterCancel.activeSessionId).toBeNull();
+
+      // Spoken turn status lifecycle: idle -> speaking -> interrupted -> finished (idle)
+      const idleSpoken = (await rpcs.get('voice.spoken.status')!.invoke({})) as SpokenTurnStatus;
+      expect(idleSpoken).toEqual({ speaking: false, turnId: null, sessionId: null, interrupted: false });
+
+      const startedSpoken = (await rpcs.get('voice.spoken.start')!.invoke({ turnId: 'turn_42' })) as { sessionId: string };
+      const speaking = (await rpcs.get('voice.spoken.status')!.invoke({})) as SpokenTurnStatus;
+      expect(speaking).toEqual({
+        speaking: true,
+        turnId: 'turn_42',
+        sessionId: startedSpoken.sessionId,
+        interrupted: false,
+      });
+
+      await rpcs.get('voice.spoken.interrupt')!.invoke({ sessionId: startedSpoken.sessionId });
+      const interrupted = (await rpcs.get('voice.spoken.status')!.invoke({ sessionId: startedSpoken.sessionId })) as SpokenTurnStatus;
+      expect(interrupted).toEqual({
+        speaking: false,
+        turnId: 'turn_42',
+        sessionId: startedSpoken.sessionId,
+        interrupted: true,
+      });
+
+      await rpcs.get('voice.spoken.finish')!.invoke({ sessionId: startedSpoken.sessionId });
+      const finished = (await rpcs.get('voice.spoken.status')!.invoke({})) as SpokenTurnStatus;
+      expect(finished).toEqual({ speaking: false, turnId: null, sessionId: null, interrupted: false });
+    } finally {
+      await mod.dispose?.();
+    }
   });
 });

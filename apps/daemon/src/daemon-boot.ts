@@ -27,6 +27,7 @@ import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
 import {
   detectObservedExternalProcesses,
   FleetCoordinator,
+  type FleetRemoteControlHandler,
 } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ExposureTracker, ManagedPolicy, PolicyGate } from '@goodvibes/policy';
@@ -47,14 +48,19 @@ import {
 } from './auth-principals.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
+import { createDaemonClusterBridges } from './cluster-bridges.ts';
 import type {
   ActiveDriverSessionEntry,
   ActiveSubscriptionFlow,
+  DaemonContext,
   DaemonLiveServices,
   DaemonOptions,
 } from './daemon-context.ts';
 import { ensureSessionProvenanceSchema } from './daemon-migrations.ts';
+import { createDaemonHandoffV2Service } from './handoff-v2.ts';
+import { createDaemonOidcAuthService } from './oidc-routes.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
 export {
   createDaemonBootTimer,
   type DaemonBootPhase,
@@ -1010,6 +1016,7 @@ export function createDaemonFleetCoordinator(deps: {
     readonly cwd?: string | undefined;
     readonly prompt: string;
   }) => Promise<{ readonly allowed: boolean; readonly prompt: string; readonly reason?: string | undefined }>;
+  readonly onRemoteControl?: FleetRemoteControlHandler | undefined;
 }): {
   readonly fleet: FleetCoordinator;
   readonly syncObservedFleetProcesses: () => Promise<void>;
@@ -1030,10 +1037,12 @@ export function createDaemonFleetCoordinator(deps: {
     resolveSessionCwd,
     assertSessionTurnDriverAllowed,
     runPreTurnHooksForSteer,
+    onRemoteControl,
   } = deps;
 
   const fleet = new FleetCoordinator(sink, {
     redactText: (t) => redactLocalText(t, secretValuesProvider()),
+    ...(onRemoteControl ? { onRemoteControl } : {}),
     onStopNode: (node) => {
       if (node.sessionId) {
         pausedFleetSessions.delete(node.sessionId);
@@ -1321,4 +1330,11 @@ export function createDaemonAutoUpdater(deps: {
       options.autoUpdate?.onReceipt?.(receipt);
     },
   });
+}
+
+export function attachPhase5Services(daemonCtx: DaemonContext): void {
+  daemonCtx.clusterBridges = createDaemonClusterBridges(() => daemonCtx);
+  daemonCtx.handoffV2 = createDaemonHandoffV2Service(daemonCtx);
+  daemonCtx.shareAndRooms = createDaemonShareAndRoomsService(daemonCtx);
+  daemonCtx.oidcAuth = createDaemonOidcAuthService(daemonCtx);
 }

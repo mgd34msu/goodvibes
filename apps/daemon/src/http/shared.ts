@@ -15,6 +15,7 @@ import {
   parseHostHeaderHostname,
   relayStepUpVerifiedStorage,
   requestRelayedStorage,
+  toPrincipalKey,
   type AuthPrincipal,
   type RequestTransportKind,
   type SessionScopeLookup,
@@ -38,8 +39,18 @@ export function authorizeModuleHttpRouteDeviceScopes(
     readonly requiredScopes: readonly string[];
   },
 ): string | null {
-  if (route.auth !== 'device' || principal.kind !== 'device') {
+  if (route.auth !== 'device') {
     return null;
+  }
+  if (principal.kind === 'owner') {
+    return null;
+  }
+  if (principal.kind === 'guest') {
+    return `Forbidden: guest share "${principal.shareId}" cannot access module HTTP route ${route.method} ${route.path}`;
+  }
+  if (principal.kind === 'user') {
+    if (principal.role === 'admin') return null;
+    return `Forbidden: user "${principal.userId}" (role="${principal.role}") cannot access device module HTTP route ${route.method} ${route.path}`;
   }
   const required = route.requiredScopes;
   if (required.length === 0) {
@@ -233,14 +244,14 @@ export function createHttpRequestHelpers(
   const classifyRequestTransport = (authRes: { readonly principal: AuthPrincipal; readonly viaCookie: boolean }): RequestTransportKind => {
     const isRelayed = requestRelayedStorage.getStore() === true || hasRelayedHeader(req.headers);
     if (isRelayed) {
-      if (authRes.principal.kind === 'device') return 'paired-channel';
+      if (authRes.principal.kind === 'device' || authRes.principal.kind === 'user' || authRes.principal.kind === 'guest') return 'paired-channel';
       const hasRelayCode = Boolean(req.headers.get(RELAY_CODE_HEADER)?.trim());
       if (relayStepUpVerifiedStorage.getStore() === true || hasRelayCode) {
         return 'paired-channel';
       }
       return 'remote-unpaired';
     }
-    if (authRes.principal.kind === 'device') return 'paired-channel';
+    if (authRes.principal.kind === 'device' || authRes.principal.kind === 'user' || authRes.principal.kind === 'guest') return 'paired-channel';
     const rawAddr = httpCtx.remoteAddress;
     const hasForwardingHeader = FORWARDING_HEADERS.some((h) => req.headers.has(h));
     const hostHeader = req.headers.get('host');
@@ -282,7 +293,12 @@ export function createHttpRequestHelpers(
       };
     }
     const { expectedOrigins, expectedRpId } = auth.resolveStepUpWebAuthnExpectations(input.boundPort, input.validatedOrigin);
-    const principalId = input.principal.kind === 'owner' ? 'owner' : input.principal.deviceId;
+    const principalId =
+      input.principal.kind === 'owner'
+        ? 'owner'
+        : input.principal.kind === 'device'
+          ? input.principal.deviceId
+          : toPrincipalKey(input.principal);
     const activeRid = live.relayReachabilityController?.rendezvousId ?? undefined;
     let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
     try {
@@ -412,7 +428,12 @@ export function createHttpRequestHelpers(
     const paramSessionId = typeof paramsObj?.['sessionId'] === 'string' && paramsObj['sessionId'].trim()
       ? paramsObj['sessionId'].trim()
       : undefined;
-    const principalId = input.principal.kind === 'owner' ? 'owner' : input.principal.deviceId;
+    const principalId =
+      input.principal.kind === 'owner'
+        ? 'owner'
+        : input.principal.kind === 'device'
+          ? input.principal.deviceId
+          : toPrincipalKey(input.principal);
     const activeRid = live.relayReachabilityController?.rendezvousId ?? undefined;
     let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
     try {

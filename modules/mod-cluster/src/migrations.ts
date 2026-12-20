@@ -35,6 +35,29 @@ const MOD_CLUSTER_MESH_V1_DDL = `
   );
 `;
 
+const MOD_CLUSTER_MESH_V2_JOB_LEASES_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_cluster_job_leases (
+    job_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    owner_node_id TEXT NOT NULL,
+    worker_node_id TEXT NOT NULL,
+    fencing_epoch INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    lease_ttl_ms INTEGER NOT NULL,
+    claimed_at INTEGER NOT NULL,
+    last_heartbeat_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    control_state TEXT,
+    result_json TEXT,
+    error TEXT,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_mod_cluster_job_leases_status_expires
+    ON mod_cluster_job_leases(status, expires_at);
+  CREATE INDEX IF NOT EXISTS idx_mod_cluster_job_leases_worker
+    ON mod_cluster_job_leases(worker_node_id, status);
+`;
+
 export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -46,6 +69,14 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       if (!secretRevCols.some((c) => c.name === 'origin')) {
         db.exec("ALTER TABLE mod_cluster_secret_revisions ADD COLUMN origin TEXT NOT NULL DEFAULT ''");
       }
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_cluster_mesh_v2_job_leases',
+    checksumSource: MOD_CLUSTER_MESH_V2_JOB_LEASES_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CLUSTER_MESH_V2_JOB_LEASES_DDL);
     },
   },
 ];

@@ -1,0 +1,57 @@
+{
+  "expo": {
+    "name": "GoodVibes",
+    "slug": "goodvibes-mobile",
+    "version": "4.0.0",
+    "scheme": "goodvibes",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "bundleIdentifier": "com.goodvibes.mobile",
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSSupportsLiveActivities": true,
+        "NSSupportsLiveActivitiesFrequentUpdates": true,
+        "NSFaceIDUsageDescription": "Unlock paired GoodVibes daemon credentials stored in the iOS Keychain.",
+        "UIBackgroundModes": ["remote-notification", "fetch"]
+      },
+      "entitlements": {
+        "aps-environment": "production",
+        "keychain-access-groups": ["$(AppIdentifierPrefix)com.goodvibes.mobile.credentials"],
+        "com.apple.developer.associated-domains": ["applinks:goodvibes.app"]
+      }
+    },
+    "android": {
+      "package": "com.goodvibes.mobile",
+      "permissions": [
+        "POST_NOTIFICATIONS",
+        "USE_BIOMETRIC",
+        "CAMERA",
+        "ACCESS_FINE_LOCATION"
+      ],
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "data": [
+            {
+              "scheme": "goodvibes"
+            }
+          ],
+          "category": ["BROWSABLE", "DEFAULT"]
+        }
+      ],
+      "googleServicesFile": "./google-services.json"
+    },
+    "extra": {
+      "push": {
+        "apnsTopic": "com.goodvibes.mobile",
+        "liveActivityPushType": "liveactivity",
+        "fcmEnabled": true
+      },
+      "nitro": {
+        "modules": ["secure-store", "phone-node", "live-activity"]
+      }
+    }
+  }
+}

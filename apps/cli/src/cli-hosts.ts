@@ -1,3 +1,5 @@
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   GoodVibesClient,
   inferRouteKindFromUrl,
@@ -11,6 +13,21 @@ import {
 import type { EventEnvelope, ShellSnapshot } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+
+export const SAFE_HOST_PROFILE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+export const SAFE_HOST_TOKEN_REF_RE = /^(?:vault|env):[A-Za-z0-9._:-]{1,128}$/;
+
+export interface SavedHostProfile {
+  readonly id: string;
+  readonly label: string;
+  readonly url: string;
+  readonly relayUrl?: string | undefined;
+  readonly routeTier: RouteKind;
+  readonly isDefault?: boolean | undefined;
+  /** Vault or env reference key (`vault:...` or `env:...`) — NEVER a raw plaintext secret token. */
+  readonly tokenRef?: string | undefined;
+  readonly updatedAt?: number | undefined;
+}
 
 export interface ClusterRouteEntry {
   readonly id: string;
@@ -46,6 +63,10 @@ export interface CliHostSummary {
   readonly powerState: EnvironmentPowerState;
   readonly active: boolean;
   readonly connection: string;
+  readonly isDefault?: boolean | undefined;
+  readonly saved?: boolean | undefined;
+  readonly relayUrl?: string | undefined;
+  readonly tokenRef?: string | undefined;
 }
 
 export interface CliHostsListResult {
@@ -136,6 +157,217 @@ export function createSwitchableGoodVibesClient(initialClient: GoodVibesClient):
 }
 
 const VALID_ROUTE_KINDS = new Set<string>(['loopback', 'lan', 'tailnet', 'public', 'ssh', 'relay']);
+
+/** Human-facing display label for a `RouteKind` tier in TUI chrome & modals. */
+export function formatRouteTierBadge(tier: RouteKind): string {
+  switch (tier) {
+    case 'loopback':
+      return 'local';
+    case 'tailnet':
+      return 'tailscale';
+    default:
+      return tier;
+  }
+}
+
+/** Format active host chrome (`<label> · <tier> · <powerState>`) for TUI header & settings. */
+export function formatHostChromeBadge(host: {
+  readonly label: string;
+  readonly routeTier: RouteKind;
+  readonly powerState: EnvironmentPowerState;
+  readonly connection?: string | undefined;
+}): string {
+  const safeLabel = sanitizeDisplayText(host.label).trim() || 'Local Daemon';
+  const tier = formatRouteTierBadge(host.routeTier);
+  const power =
+    host.connection === 'reconnecting'
+      ? 'reconnecting'
+      : host.powerState === 'sleeping'
+        ? 'sleeping'
+        : host.powerState === 'offline' || host.connection === 'disconnected'
+          ? 'offline'
+          : host.powerState === 'unknown'
+            ? 'unknown'
+            : 'online';
+  return `${safeLabel} · ${tier} · ${power}`;
+}
+
+export function getSavedHostsFilePath(dataDir: string): string {
+  return join(dataDir, 'hosts.json');
+}
+
+export function validateSavedHostProfile(raw: {
+  readonly id: string;
+  readonly label?: string | undefined;
+  readonly url: string;
+  readonly relayUrl?: string | undefined;
+  readonly routeTier?: string | undefined;
+  readonly isDefault?: boolean | undefined;
+  readonly tokenRef?: string | undefined;
+  readonly updatedAt?: number | undefined;
+}): SavedHostProfile {
+  const id = raw.id.trim();
+  if (!SAFE_HOST_PROFILE_ID_RE.test(id) || id === '.' || id === '..' || id.includes('..')) {
+    throw new Error(`Invalid host profile id "${sanitizeDisplayText(raw.id)}"`);
+  }
+  const normalized = normalizeDaemonWsUrl(raw.url);
+  if (!normalized) {
+    throw new Error(
+      `Invalid host profile URL "${sanitizeDisplayText(raw.url)}": use wss://, https://, or loopback ws:// / http:// without embedded credentials`,
+    );
+  }
+  let cleanRelayUrl: string | undefined;
+  if (raw.relayUrl && raw.relayUrl.trim()) {
+    const normRelay = normalizeDaemonWsUrl(raw.relayUrl);
+    if (!normRelay) {
+      throw new Error(
+        `Invalid host relay URL "${sanitizeDisplayText(raw.relayUrl)}": use wss://, https://, or loopback without embedded credentials`,
+      );
+    }
+    cleanRelayUrl = normRelay.httpBaseUrl;
+  }
+  let cleanTokenRef: string | undefined;
+  if (raw.tokenRef && raw.tokenRef.trim()) {
+    const ref = raw.tokenRef.trim();
+    if (!SAFE_HOST_TOKEN_REF_RE.test(ref)) {
+      throw new Error(
+        'Refusing to store raw credential in hosts.json: tokenRef must be a vault:... or env:... reference key',
+      );
+    }
+    cleanTokenRef = ref;
+  }
+  const rawTier = raw.routeTier?.trim().toLowerCase();
+  const mappedTier = rawTier === 'local' ? 'loopback' : rawTier === 'tailscale' ? 'tailnet' : rawTier;
+  const routeTier: RouteKind = mappedTier && VALID_ROUTE_KINDS.has(mappedTier)
+    ? (mappedTier as RouteKind)
+    : inferRouteKindFromUrl(normalized.wsUrl);
+  const label = sanitizeDisplayText(raw.label ?? '').trim().slice(0, 80) || id;
+  return {
+    id,
+    label,
+    url: normalized.httpBaseUrl,
+    ...(cleanRelayUrl ? { relayUrl: cleanRelayUrl } : {}),
+    routeTier,
+    ...(raw.isDefault === true ? { isDefault: true } : {}),
+    ...(cleanTokenRef ? { tokenRef: cleanTokenRef } : {}),
+    updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now(),
+  };
+}
+
+/** Load persisted saved host profiles from `<dataDir>/hosts.json` (never loads raw plaintext secrets). */
+export function loadSavedHostProfiles(dataDir: string): SavedHostProfile[] {
+  const filePath = getSavedHostsFilePath(dataDir);
+  let rawText: string;
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return [];
+    rawText = readFileSync(filePath, 'utf8');
+  } catch {
+    return [];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return [];
+  }
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { hosts?: unknown }).hosts))
+      ? (parsed as { hosts: unknown[] }).hosts
+      : [];
+  const out: SavedHostProfile[] = [];
+  const seen = new Set<string>();
+  for (const item of entries) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec['id'] !== 'string' || typeof rec['url'] !== 'string') continue;
+    try {
+      const validated = validateSavedHostProfile({
+        id: rec['id'],
+        label: typeof rec['label'] === 'string' ? rec['label'] : undefined,
+        url: rec['url'],
+        relayUrl: typeof rec['relayUrl'] === 'string' ? rec['relayUrl'] : undefined,
+        routeTier: typeof rec['routeTier'] === 'string' ? rec['routeTier'] : undefined,
+        isDefault: rec['isDefault'] === true,
+        tokenRef: typeof rec['tokenRef'] === 'string' ? rec['tokenRef'] : undefined,
+        updatedAt: typeof rec['updatedAt'] === 'number' ? rec['updatedAt'] : undefined,
+      });
+      if (!seen.has(validated.id)) {
+        seen.add(validated.id);
+        out.push(validated);
+      }
+    } catch {
+      // Skip invalid or tampered entries fail-closed
+    }
+  }
+  return out;
+}
+
+/** Atomically persist saved host profiles to `<dataDir>/hosts.json` with strict `0600` permissions. */
+export function saveHostProfiles(
+  dataDir: string,
+  profiles: readonly SavedHostProfile[],
+): SavedHostProfile[] {
+  const validated: SavedHostProfile[] = [];
+  const seen = new Set<string>();
+  let hasDefault = false;
+  for (const p of profiles) {
+    const clean = validateSavedHostProfile(p);
+    if (seen.has(clean.id)) continue;
+    seen.add(clean.id);
+    if (clean.isDefault && !hasDefault) {
+      hasDefault = true;
+      validated.push(clean);
+    } else if (clean.isDefault) {
+      const { isDefault: _drop, ...rest } = clean;
+      validated.push(rest);
+    } else {
+      validated.push(clean);
+    }
+  }
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const filePath = getSavedHostsFilePath(dataDir);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const serialized = `${JSON.stringify({ version: 1, hosts: validated }, null, 2)}\n`;
+  writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
+  try { chmodSync(tmpPath, 0o600); } catch { /* Windows */ }
+  renameSync(tmpPath, filePath);
+  try { chmodSync(filePath, 0o600); } catch { /* Windows */ }
+  return validated;
+}
+
+export function upsertSavedHostProfile(
+  dataDir: string,
+  profile: Omit<SavedHostProfile, 'routeTier'> & { readonly routeTier?: string | undefined },
+): SavedHostProfile[] {
+  const clean = validateSavedHostProfile(profile);
+  const existing = loadSavedHostProfiles(dataDir);
+  const next: SavedHostProfile[] = [];
+  let replaced = false;
+  for (const item of existing) {
+    if (item.id === clean.id) {
+      next.push(clean);
+      replaced = true;
+    } else if (clean.isDefault && item.isDefault) {
+      const { isDefault: _drop, ...rest } = item;
+      next.push(rest);
+    } else {
+      next.push(item);
+    }
+  }
+  if (!replaced) {
+    next.push(clean);
+  }
+  return saveHostProfiles(dataDir, next);
+}
+
+export function removeSavedHostProfile(dataDir: string, id: string): SavedHostProfile[] {
+  const cleanId = id.trim();
+  const existing = loadSavedHostProfiles(dataDir);
+  const filtered = existing.filter((p) => p.id !== cleanId);
+  return saveHostProfiles(dataDir, filtered);
+}
 
 function isLoopbackHostName(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -331,7 +563,9 @@ export class CliMultiHostController {
   private client: GoodVibesClient;
   private readonly createClient: CliHostClientFactory;
   private readonly connectTimeoutMs: number;
+  private readonly dataDir?: string | undefined;
   private readonly onClientSwapped?: ((nextClient: GoodVibesClient, prevClient: GoodVibesClient) => void) | undefined;
+  private readonly savedProfiles = new Map<string, SavedHostProfile>();
   private initialHostId: string;
   private readonly initialHostWsUrl: string;
   private activeHostId: string;
@@ -365,6 +599,7 @@ export class CliMultiHostController {
   constructor(options: {
     readonly client: GoodVibesClient;
     readonly initialWsUrl: string;
+    readonly dataDir?: string | undefined;
     readonly token?: string | undefined;
     readonly peerTokens?: Readonly<Record<string, string | undefined>> | undefined;
     readonly initialHostId?: string | undefined;
@@ -374,6 +609,7 @@ export class CliMultiHostController {
     readonly onClientSwapped?: ((nextClient: GoodVibesClient, prevClient: GoodVibesClient) => void) | undefined;
   }) {
     this.client = options.client;
+    this.dataDir = options.dataDir;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
     this.onClientSwapped = options.onClientSwapped;
     this.createClient = options.clientFactory ?? ((opts) => new GoodVibesClient({
@@ -443,6 +679,118 @@ export class CliMultiHostController {
       status: 'online',
     });
     this.provenanceByEnv.set(this.activeHostId, { kind: 'bootstrap' });
+
+    if (this.dataDir) {
+      for (const profile of loadSavedHostProfiles(this.dataDir)) {
+        this.registerSavedProfileInPool(profile);
+      }
+    }
+  }
+
+  private registerSavedProfileInPool(profile: SavedHostProfile): void {
+    this.savedProfiles.set(profile.id, profile);
+    if (profile.id === this.activeHostId || profile.id === this.initialHostId) {
+      return;
+    }
+    const norm = normalizeDaemonWsUrl(profile.url);
+    if (!norm) return;
+    const routes: ClientRoute[] = [
+      {
+        id: profile.id,
+        kind: profile.routeTier,
+        url: norm.wsUrl,
+        httpBaseUrl: norm.httpBaseUrl,
+        label: profile.label,
+        primary: true,
+      },
+    ];
+    if (profile.relayUrl) {
+      const normRelay = normalizeDaemonWsUrl(profile.relayUrl);
+      if (normRelay) {
+        routes.push({
+          id: `${profile.id}:relay`,
+          kind: 'relay',
+          url: normRelay.wsUrl,
+          httpBaseUrl: normRelay.httpBaseUrl,
+          label: `${profile.label} (relay)`,
+        });
+      }
+    }
+    this.pool.registerEnvironment({
+      environmentId: profile.id,
+      label: profile.label,
+      routes,
+      powerState: 'online',
+      clearToken: true,
+    });
+    this.metaByEnv.set(profile.id, {
+      label: profile.label,
+      url: norm.httpBaseUrl,
+      wsUrl: norm.wsUrl,
+      status: 'online',
+    });
+    this.provenanceByEnv.set(profile.id, { kind: 'user' });
+  }
+
+  getSavedHostProfiles(): readonly SavedHostProfile[] {
+    return [...this.savedProfiles.values()];
+  }
+
+  saveHostProfile(
+    profile: Omit<SavedHostProfile, 'routeTier'> & { readonly routeTier?: string | undefined },
+  ): readonly SavedHostProfile[] {
+    const clean = validateSavedHostProfile(profile);
+    if (this.dataDir) {
+      const all = upsertSavedHostProfile(this.dataDir, clean);
+      this.savedProfiles.clear();
+      for (const p of all) this.registerSavedProfileInPool(p);
+      return all;
+    }
+    if (clean.isDefault) {
+      for (const [k, existing] of this.savedProfiles.entries()) {
+        if (existing.isDefault && k !== clean.id) {
+          const { isDefault: _drop, ...rest } = existing;
+          this.savedProfiles.set(k, rest);
+        }
+      }
+    }
+    this.registerSavedProfileInPool(clean);
+    return this.getSavedHostProfiles();
+  }
+
+  removeHostProfile(id: string): readonly SavedHostProfile[] {
+    const cleanId = id.trim();
+    const updated = this.dataDir ? removeSavedHostProfile(this.dataDir, cleanId) : undefined;
+    this.savedProfiles.delete(cleanId);
+    if (cleanId !== this.activeHostId && cleanId !== this.initialHostId) {
+      this.pool.removeEnvironment(cleanId);
+      this.metaByEnv.delete(cleanId);
+      this.provenanceByEnv.delete(cleanId);
+    }
+    if (updated) {
+      this.savedProfiles.clear();
+      for (const p of updated) this.savedProfiles.set(p.id, p);
+      return updated;
+    }
+    return this.getSavedHostProfiles();
+  }
+
+  getActiveHostSummary(): CliHostSummary {
+    const found = this.listHosts().find((h) => h.active);
+    if (found) return found;
+    const activeRoute = this.client.getActiveRoute();
+    const wsUrl = activeRoute?.url ?? this.activeHostWsUrl;
+    return {
+      id: this.activeHostId,
+      label: this.activeHostLabel,
+      url: activeRoute?.httpBaseUrl ?? wsUrl,
+      wsUrl,
+      routeTier: activeRoute?.kind ?? inferRouteKindFromUrl(wsUrl),
+      status: 'online',
+      powerState: 'online',
+      active: true,
+      connection: this.client.getState().connection,
+    };
   }
 
   getActiveClient(): GoodVibesClient {
@@ -725,16 +1073,21 @@ export class CliMultiHostController {
           : env.powerState === 'offline'
             ? 'offline'
             : 'online');
+      const saved = this.savedProfiles.get(env.environmentId);
       return {
         id: env.environmentId,
-        label: env.label ?? meta?.label ?? env.environmentId,
+        label: env.label ?? saved?.label ?? meta?.label ?? env.environmentId,
         url: displayUrl,
         wsUrl,
-        routeTier: primaryRoute?.kind ?? inferRouteKindFromUrl(wsUrl),
+        routeTier: primaryRoute?.kind ?? saved?.routeTier ?? inferRouteKindFromUrl(wsUrl),
         status,
         powerState: env.powerState,
         active: isActive,
         connection: isActive ? this.client.getState().connection : env.connection,
+        ...(saved ? { saved: true } : {}),
+        ...(saved?.isDefault ? { isDefault: true } : {}),
+        ...(saved?.relayUrl ? { relayUrl: saved.relayUrl } : {}),
+        ...(saved?.tokenRef ? { tokenRef: saved.tokenRef } : {}),
       };
     });
 

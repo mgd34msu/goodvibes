@@ -86,6 +86,17 @@ const PROPOSAL_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['kept_fingerprint', 'TEXT'],
 ];
 
+const MOD_MEMORY_V2_REPLICATION_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_memory_tombstones (
+    memory_id TEXT PRIMARY KEY,
+    origin_node_id TEXT NOT NULL,
+    lamport_rev INTEGER NOT NULL,
+    deleted_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_mod_memories_lamport_rev ON mod_memories(lamport_rev);
+  CREATE INDEX IF NOT EXISTS idx_mod_memory_tombstones_lamport_rev ON mod_memory_tombstones(lamport_rev);
+`;
+
 export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -104,6 +115,21 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
         if (!propCols.has(col)) db.exec(`ALTER TABLE mod_memory_consolidation_proposals ADD COLUMN ${col} ${def}`);
       }
       db.exec(MOD_MEMORY_V1_INDEXES);
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_memory_v2_replication',
+    checksumSource: `${MOD_MEMORY_V2_REPLICATION_DDL}\n-- additive-v2:origin_node_id,lamport_rev`,
+    up(db: Database): void {
+      const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_memories)').all().map((c) => c.name));
+      if (!cols.has('origin_node_id')) {
+        db.exec('ALTER TABLE mod_memories ADD COLUMN origin_node_id TEXT');
+      }
+      if (!cols.has('lamport_rev')) {
+        db.exec('ALTER TABLE mod_memories ADD COLUMN lamport_rev INTEGER NOT NULL DEFAULT 0');
+      }
+      db.exec(MOD_MEMORY_V2_REPLICATION_DDL);
     },
   },
 ];

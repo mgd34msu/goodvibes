@@ -41,6 +41,7 @@ const EXPECTED_GROUP_B_TABLES: Readonly<Record<string, readonly string[]>> = {
     'mod_companion_tokens',
     'mod_native_continuations',
     'mod_relay_codes',
+    'mod_share_links',
     'mod_stepup_credentials',
     'mod_stepup_reg_offers',
   ],

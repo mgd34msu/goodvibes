@@ -13,6 +13,9 @@ fn main() {
             "start_local_daemon",
             "get_daemon_boot_diagnostics",
             "restart_local_daemon",
+            "list_desktop_hosts",
+            "save_desktop_host",
+            "switch_desktop_host",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

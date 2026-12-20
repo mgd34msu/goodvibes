@@ -38,6 +38,7 @@ import {
   MAX_SPOKEN_SESSION_CHARS,
   StreamingVoiceSessionManager,
   stripMarkdownForSpeech,
+  type SpokenTurnStatus,
 } from './spoken-turn.ts';
 
 export * from './capture/noise-suppression.ts';
@@ -50,6 +51,14 @@ export interface VoiceProviderStatus {
   readonly supportsStt: boolean;
   readonly supportsTts: boolean;
   readonly available: boolean;
+}
+
+export interface VoiceCaptureStatus {
+  readonly active: boolean;
+  readonly backend: RecorderBackendKind | null;
+  readonly noiseSuppressionSupported: boolean;
+  readonly activeSessionId: string | null;
+  readonly startedAt: number | null;
 }
 
 export type VoiceFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -132,6 +141,7 @@ const ABANDONED_CAPTURE_GRACE_MS = 60_000;
 export class VoiceService {
   readonly spokenSessions: StreamingVoiceSessionManager;
   private readonly captureSessions = new Map<string, PushToTalkSession>();
+  private readonly captureMeta = new Map<string, { readonly backend: RecorderBackendKind; readonly startedAt: number }>();
   private readonly abandonedCaptureTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly extraSecrets?: (() => readonly string[]) | undefined;
   private disposeController = new AbortController();
@@ -723,6 +733,7 @@ export class VoiceService {
       this.clearAbandonedCaptureTimer(id);
       if (this.captureSessions.get(id) === session) {
         this.captureSessions.delete(id);
+        this.captureMeta.delete(id);
         await session.cancel().catch(() => {});
       }
     }
@@ -762,6 +773,7 @@ export class VoiceService {
           const current = this.captureSessions.get(captureId);
           if (current && current === ptt) {
             this.captureSessions.delete(captureId);
+            this.captureMeta.delete(captureId);
             void current.cancel().catch(() => {});
           }
         }, ABANDONED_CAPTURE_GRACE_MS);
@@ -777,18 +789,73 @@ export class VoiceService {
         this.clearAbandonedCaptureTimer(captureId);
         if (this.captureSessions.get(captureId) === ptt) {
           this.captureSessions.delete(captureId);
+          this.captureMeta.delete(captureId);
         }
         await ptt.cancel().catch(() => {});
         throw new Error('Capture cancelled');
       }
+      this.captureMeta.set(captureId, { backend: spec.backend, startedAt: Date.now() });
       return { captureId, spec };
     } catch (err) {
       this.clearAbandonedCaptureTimer(captureId);
       if (this.captureSessions.get(captureId) === ptt) {
         this.captureSessions.delete(captureId);
+        this.captureMeta.delete(captureId);
       }
       throw err;
     }
+  }
+
+  getCaptureStatus(captureId?: string): VoiceCaptureStatus {
+    this.assertNotDisposed();
+    const nsSupported = noiseSuppressionSupport().supported;
+    if (captureId !== undefined) {
+      const session = this.captureSessions.get(captureId);
+      if (!session || (typeof session.hasTimedOut === 'function' && session.hasTimedOut())) {
+        return {
+          active: false,
+          backend: null,
+          noiseSuppressionSupported: nsSupported,
+          activeSessionId: null,
+          startedAt: null,
+        };
+      }
+      const meta = this.captureMeta.get(captureId);
+      return {
+        active: true,
+        backend: meta?.backend ?? null,
+        noiseSuppressionSupported: nsSupported,
+        activeSessionId: captureId,
+        startedAt: meta?.startedAt ?? null,
+      };
+    }
+    let activeId: string | null = null;
+    for (const [id, session] of this.captureSessions.entries()) {
+      if (typeof session.hasTimedOut === 'function' && session.hasTimedOut()) continue;
+      activeId = id;
+    }
+    if (!activeId) {
+      return {
+        active: false,
+        backend: null,
+        noiseSuppressionSupported: nsSupported,
+        activeSessionId: null,
+        startedAt: null,
+      };
+    }
+    const meta = this.captureMeta.get(activeId);
+    return {
+      active: true,
+      backend: meta?.backend ?? null,
+      noiseSuppressionSupported: nsSupported,
+      activeSessionId: activeId,
+      startedAt: meta?.startedAt ?? null,
+    };
+  }
+
+  getSpokenStatus(sessionId?: string): SpokenTurnStatus {
+    this.assertNotDisposed();
+    return this.spokenSessions.getStatus(sessionId);
   }
 
   async stopCapture(captureId: string): Promise<PushToTalkResult> {
@@ -796,6 +863,7 @@ export class VoiceService {
     const ptt = this.captureSessions.get(captureId);
     if (!ptt) throw new Error(`Unknown voice capture session: ${captureId}`);
     this.captureSessions.delete(captureId);
+    this.captureMeta.delete(captureId);
     return ptt.finish();
   }
 
@@ -804,6 +872,7 @@ export class VoiceService {
     const ptt = this.captureSessions.get(captureId);
     if (!ptt) return false;
     this.captureSessions.delete(captureId);
+    this.captureMeta.delete(captureId);
     await ptt.cancel().catch(() => {});
     return true;
   }
@@ -820,6 +889,7 @@ export class VoiceService {
     this.abandonedCaptureTimers.clear();
     const active = [...this.captureSessions.values()];
     this.captureSessions.clear();
+    this.captureMeta.clear();
     await Promise.allSettled(active.map((p) => p.cancel()));
   }
 }
@@ -844,9 +914,9 @@ export function createVoiceModule(
       description: 'Local microphone push-to-talk with SpeexDSP WASM noise suppression, streaming spoken turns, and OpenAI / ElevenLabs / Deepgram / Google / Azure / Whisper / Piper providers',
       capabilities: [
         'voice.providers', 'voice.synthesize', 'voice.transcribe',
-        'voice.capture.backends', 'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure',
+        'voice.capture.backends', 'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.status',
         'voice.capture.start', 'voice.capture.stop', 'voice.capture.cancel',
-        'voice.spoken.stripMarkdown', 'voice.spoken.start', 'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
+        'voice.spoken.stripMarkdown', 'voice.spoken.status', 'voice.spoken.start', 'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
       ],
     },
     setup(ctx) {
@@ -856,14 +926,14 @@ export function createVoiceModule(
       initialSvc.reopen();
       ctx.registerRpc({
         method: 'voice.providers',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'List available STT/TTS voice runtimes',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ providers: await getService().listProvidersAsync() }),
       });
       ctx.registerRpc({
         method: 'voice.synthesize',
-        riskClass: 'admin',
+        riskClass: 'write',
         description: 'Synthesize speech audio from redacted text (OpenAI, ElevenLabs, Google, Azure, or local Piper)',
         inputSchema: z.object({
           text: z.string().trim().min(1).max(4096),
@@ -874,7 +944,7 @@ export function createVoiceModule(
       });
       ctx.registerRpc({
         method: 'voice.transcribe',
-        riskClass: 'admin',
+        riskClass: 'write',
         description: 'Transcribe base64 audio to text (OpenAI, Deepgram, Google, Azure, or local Whisper)',
         inputSchema: z.object({
           audioBase64: z.string().min(1).max(MAX_AUDIO_INPUT_B64_CHARS),
@@ -922,8 +992,15 @@ export function createVoiceModule(
         handler: async (p) => ({ cancelled: await getService().cancelCapture(p.captureId) }),
       });
       ctx.registerRpc({
+        method: 'voice.capture.status',
+        riskClass: 'read',
+        description: 'Inspect active host microphone capture session state, backend, and noise-suppression readiness',
+        inputSchema: z.object({ captureId: z.string().min(1).optional() }).optional(),
+        handler: async (p) => getService().getCaptureStatus(p?.captureId),
+      });
+      ctx.registerRpc({
         method: 'voice.capture.backends',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'Discover available host audio capture backends (pw-record, parecord, arecord, ffmpeg, sox)',
         inputSchema: z.object({}).optional(),
         handler: async () => {
@@ -933,7 +1010,7 @@ export function createVoiceModule(
       });
       ctx.registerRpc({
         method: 'voice.capture.noiseSuppressionSupport',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'Check embedded SpeexDSP 1.2.1 WASM noise-suppression support',
         inputSchema: z.object({}).optional(),
         handler: async () => {
@@ -943,7 +1020,7 @@ export function createVoiceModule(
       });
       ctx.registerRpc({
         method: 'voice.capture.diagnoseFailure',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'Diagnose a local audio recorder stderr message',
         inputSchema: z.object({ stderr: z.string().max(MAX_SPOKEN_SESSION_CHARS) }),
         handler: async (p) => {
@@ -953,7 +1030,7 @@ export function createVoiceModule(
       });
       ctx.registerRpc({
         method: 'voice.spoken.stripMarkdown',
-        riskClass: 'admin',
+        riskClass: 'read',
         description: 'Convert markdown text into clean spoken-turn prose',
         inputSchema: z.object({ text: z.string().max(MAX_SPOKEN_SESSION_CHARS) }),
         handler: async (p) => {
@@ -962,37 +1039,46 @@ export function createVoiceModule(
         },
       });
       ctx.registerRpc({
+        method: 'voice.spoken.status',
+        riskClass: 'read',
+        description: 'Inspect active streaming spoken-turn synthesis state',
+        inputSchema: z.object({ sessionId: z.string().min(1).optional() }).optional(),
+        handler: async (p) => getService().getSpokenStatus(p?.sessionId),
+      });
+      ctx.registerRpc({
         method: 'voice.spoken.start',
-        riskClass: 'admin',
+        riskClass: 'write',
         description: 'Start a streaming spoken-turn TTS session',
         inputSchema: z.object({
           voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
           provider: z.enum(['auto', 'openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
+          turnId: z.string().trim().min(1).max(128).optional(),
         }).optional(),
         handler: async (p) => ({
           sessionId: getService().spokenSessions.start({
             ...(p?.voice ? { voice: p.voice } : {}),
             ...(p?.provider ? { provider: p.provider } : {}),
+            ...(p?.turnId ? { turnId: p.turnId } : {}),
           }),
         }),
       });
       ctx.registerRpc({
         method: 'voice.spoken.push',
-        riskClass: 'admin',
+        riskClass: 'write',
         description: 'Push a streaming text delta into an active spoken-turn session',
         inputSchema: z.object({ sessionId: z.string().min(1), delta: z.string().max(MAX_SPOKEN_DELTA_CHARS) }),
         handler: async (p) => ({ queuedChunks: await getService().spokenSessions.pushDelta(p.sessionId, p.delta) }),
       });
       ctx.registerRpc({
         method: 'voice.spoken.interrupt',
-        riskClass: 'admin',
+        riskClass: 'write',
         description: 'Immediately barge-in / cancel an active spoken-turn synthesis session',
         inputSchema: z.object({ sessionId: z.string().min(1) }),
         handler: async (p) => ({ interrupted: getService().spokenSessions.interrupt(p.sessionId) }),
       });
       ctx.registerRpc({
         method: 'voice.spoken.finish',
-        riskClass: 'admin',
+        riskClass: 'write',
         description: 'Flush remaining speech chunks and close a spoken-turn session',
         inputSchema: z.object({ sessionId: z.string().min(1) }),
         handler: async (p) => getService().spokenSessions.finish(p.sessionId),

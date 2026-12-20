@@ -1025,4 +1025,5 @@ export const MOD_REMOTE_ACCESS_OWNED_TABLES = [
   'mod_relay_codes',
   'mod_stepup_credentials',
   'mod_stepup_reg_offers',
+  'mod_share_links',
 ] as const;

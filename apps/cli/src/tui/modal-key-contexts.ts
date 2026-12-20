@@ -230,6 +230,21 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'onboarding.close', label: 'Close Onboarding', defaultBindings: ['escape'] },
     ],
   },
+  {
+    id: 'modal.hosts',
+    title: 'Hosts & Remote Daemons',
+    actions: [
+      { id: 'hosts.switch', label: 'Switch active daemon host', defaultBindings: ['enter'] },
+      { id: 'hosts.add', label: 'Add saved host profile', defaultBindings: ['ctrl+n'] },
+      { id: 'hosts.delete', label: 'Remove saved host profile', defaultBindings: ['ctrl+d', 'delete'] },
+      { id: 'hosts.refresh', label: 'Refresh cluster & saved hosts', defaultBindings: ['ctrl+r'] },
+      { id: 'hosts.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
+      { id: 'hosts.close', label: 'Close Hosts modal', defaultBindings: ['escape'] },
+      { id: 'hosts.confirm-delete', label: 'Confirm host removal', defaultBindings: ['y', 'enter'], scope: 'confirm' },
+      { id: 'hosts.cancel-delete', label: 'Cancel host removal', defaultBindings: ['n', 'escape'], scope: 'confirm' },
+      { id: 'hosts.form-save', label: 'Save host profile form', defaultBindings: ['enter', 'ctrl+s'], scope: 'form' },
+    ],
+  },
 ];
 
 function formatLeaderDisplay(raw: string, leaderPrefix: string): string {

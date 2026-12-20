@@ -100,6 +100,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const hostController = new CliMultiHostController({
     client: switchableClient.getCurrent(),
     initialWsUrl: wsUrl,
+    dataDir,
     token,
     onClientSwapped: (nextClient) => {
       switchableClient.swap(nextClient);
@@ -615,6 +616,18 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       onAutonomyLevelChanged: (level) => {
         state.activeAutonomyLevel = level;
       },
+      getActiveHostSummary: () => hostController.getActiveHostSummary(),
+      listHosts: () => hostController.refreshFromClusterRoutes(),
+      switchHost: (target) => switchInteractiveHost(target, async (nextSid) => {
+        state.activeModeOverride = undefined;
+        state.activeAutonomyLevel = undefined;
+        pendingShellContext.length = 0;
+        if (nextSid) {
+          state.activeSessionId = nextSid;
+        }
+      }),
+      saveHostProfile: (profile) => hostController.saveHostProfile(profile),
+      removeHostProfile: (id) => hostController.removeHostProfile(id),
     });
     return 0;
   }

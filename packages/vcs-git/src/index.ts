@@ -23,7 +23,7 @@ import {
 } from './hardening.ts';
 
 export { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError };
-
+export * from './handoff-bundle.ts';
 export interface GitFileStatus {
   readonly path: string;
   readonly oldPath?: string | undefined;
@@ -135,7 +135,7 @@ const DEFAULT_CHECKPOINT_MAX_REFS_PER_SESSION = 20;
 const DEFAULT_CHECKPOINT_MAX_TOTAL_REFS = 200;
 const DEFAULT_CHECKPOINT_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 const DEFAULT_ORPHAN_WORKTREE_MIN_AGE_MS = 5 * 60 * 1000;
-const MANAGED_ORPHAN_BRANCH_RE = /^gv\/(?:subagent|contract)-/;
+const MANAGED_ORPHAN_BRANCH_RE = /^gv\/(?:subagent|contract|handoff)-/;
 const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 const MAX_WORKTREE_GITFILE_BYTES = 8 * 1024;
@@ -1404,7 +1404,7 @@ function getManagedWorktreeActivityMs(worktreePath: string, expectedCommonGitDir
  * Scan linked worktrees of `repoRoot` and remove orphaned GoodVibes-managed worktrees:
  * - Strictly verifies the durable `goodvibes-created` marker so user worktrees are NEVER touched.
  * - Spares any worktree present in `activeWorktreePaths` or younger than `minAgeMs` (default 5 min; 0 for immediate cleanup).
- * - Optionally deletes managed branches matching `gv/subagent-*` or `gv/contract-*` when `deleteBranches` is true.
+ * - Optionally deletes managed branches matching `gv/subagent-*`, `gv/contract-*`, or `gv/handoff-*` when `deleteBranches` is true.
  */
 export async function pruneOrphanManagedWorktrees(
   repoRoot: string,

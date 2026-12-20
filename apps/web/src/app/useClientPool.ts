@@ -33,6 +33,7 @@ import {
   discoverLocalDaemon,
   isLoopbackBrowserOrigin,
   isTauriDesktop,
+  listDesktopHosts,
   parseSafeDaemonUrl,
   resolveDaemonConnection,
   triggerGuardedLocalReauthReload,
@@ -151,6 +152,7 @@ export interface UseClientPoolResult {
     },
   ) => void;
   readonly handleSwitchPoolEnvironment: (envId: string) => void;
+  readonly handleDesktopSwitchHost: (hostId: string) => void;
   readonly handleConnectClusterRoute: (route: ClusterNodeRouteEntry) => void;
   readonly handleDisconnectPoolEnvironment: (envId: string) => void;
   readonly handleSignOut: () => void;
@@ -1129,6 +1131,44 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPluginPromptQueue,
   ]);
 
+  const handleDesktopSwitchHost = useCallback((rawHostId: string) => {
+    const hostId = rawHostId.trim();
+    if (!hostId) return;
+    const pool = poolRef.current;
+    if (pool && !pool.isDisposed) {
+      const existing = pool.listEnvironments().find(
+        (env) => env.environmentId === hostId || env.label === hostId,
+      );
+      if (existing) {
+        handleSwitchPoolEnvironment(existing.environmentId);
+        return;
+      }
+      if (hostId === 'local' && pool.getClient('default')) {
+        handleSwitchPoolEnvironment('default');
+        return;
+      }
+    }
+    void listDesktopHosts().then((store) => {
+      const match = store?.hosts.find((h) => h.id === hostId || h.label === hostId);
+      if (!match) return;
+      const tier = (match.routeTier ?? match.route_tier ?? 'local').toLowerCase();
+      const kind: ClusterNodeRouteEntry['kind'] =
+        tier === 'tailnet' || tier === 'lan' || tier === 'relay' ? tier : 'loopback';
+      const targetUrl = (kind === 'relay' ? (match.relayUrl ?? match.relay_url ?? match.url) : match.url).trim();
+      if (!targetUrl) return;
+      handleConnectClusterRoute({
+        id: `desktop_${match.id}`,
+        nodeId: match.id === 'local' ? 'default' : match.id,
+        label: match.label || match.id,
+        url: targetUrl,
+        kind,
+        online: true,
+        draining: false,
+        awake: true,
+      });
+    }).catch(() => {});
+  }, [handleConnectClusterRoute, handleSwitchPoolEnvironment]);
+
   const handleDisconnectPoolEnvironment = useCallback((envId: string) => {
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
@@ -1232,6 +1272,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,
+    handleDesktopSwitchHost,
     handleConnectClusterRoute,
     handleDisconnectPoolEnvironment,
     handleSignOut,

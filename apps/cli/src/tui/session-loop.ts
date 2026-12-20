@@ -37,6 +37,7 @@ import {
   loadRecentCommits,
   loadResourceInspector,
   mapRpcMcpServerEntry,
+  openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
 import {
   openPanelsWorkspaceModal,
@@ -878,6 +879,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       await openPanelsWorkspaceModal(tui, actions, isStaleOpen);
       return;
     }
+    if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
 
     if (kind === 'settings') {
       const cur = getActiveSession(tui);
@@ -1955,6 +1957,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:modules', label: 'Toggle Opt-In Modules (/modules)', category: 'Modal', detail: 'Enable or disable live modules' },
       { id: '__modal:plugins', label: 'Plugins Manager (/plugins)', category: 'Modal', detail: 'Inspect, reload, unload, and trust sandboxed plugins' },
       { id: '__modal:panels', label: 'Plugin Panels (/panels)', category: 'Modal', detail: 'Render interactive declarative plugin UI panels' },
+      { id: '__modal:hosts', label: 'Hosts & Remote Daemons (/hosts)', category: 'Modal', detail: 'Switch, add, or manage local, LAN, Tailscale, and relay daemon hosts' },
       { id: '__modal:fleet', label: 'Toggle Fleet & Autonomy Cockpit', category: 'Modal', detail: 'Active subagents, harnesses, approvals' },
       { id: '__modal:setup', label: 'Onboarding Wizard (/setup)', category: 'Modal', detail: 'Configure providers, harness, autonomy, and theme' },
       { id: '__modal:shortcuts', label: 'Keyboard Shortcuts (/help)', category: 'Help', detail: 'View navigation, Work Tree, and Emacs Kill Ring keys' },
@@ -1983,6 +1986,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:modules') { await openWorkspaceModal('modules'); return; }
     if (picked.id === '__modal:plugins') { await openWorkspaceModal('plugins'); return; }
     if (picked.id === '__modal:panels') { await openWorkspaceModal('panels'); return; }
+    if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }
     if (picked.id === '__modal:bookmarks') { await openWorkspaceModal('bookmarks'); return; }

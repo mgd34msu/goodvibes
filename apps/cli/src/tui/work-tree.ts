@@ -91,8 +91,8 @@ export type LaneEvent =
       readonly isDiff?: boolean | undefined;
       readonly processId?: string | undefined;
     }
-  | { readonly kind: 'spawn'; readonly id: string; readonly parent: string; readonly lane: string; readonly label: string; readonly agentId?: string | undefined }
-  | { readonly kind: 'folded'; readonly id: string; readonly lane: string; readonly child: string; readonly label: string; readonly agentId?: string | undefined }
+  | { readonly kind: 'spawn'; readonly id: string; readonly parent: string; readonly lane: string; readonly label: string; readonly agentId?: string | undefined; readonly hostNodeId?: string | undefined }
+  | { readonly kind: 'folded'; readonly id: string; readonly lane: string; readonly child: string; readonly label: string; readonly agentId?: string | undefined; readonly hostNodeId?: string | undefined }
   | { readonly kind: 'merge'; readonly id: string; readonly lane: string; readonly label?: string | undefined }
   | { readonly kind: 'answer'; readonly id: string; readonly label: string };
 
@@ -437,6 +437,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
           child: ev.lane,
           label: ev.label,
           ...(ev.agentId ? { agentId: ev.agentId } : {}),
+          ...(ev.hostNodeId ? { hostNodeId: ev.hostNodeId } : {}),
         });
         foldedLanes.set(ev.lane, ev.id);
         hiddenCountsByHeader.set(ev.id, 0);
@@ -507,9 +508,10 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       blockKind = 'lane';
       agentId = ev.agentId;
       const safeLabel = sanitizeDisplayText(ev.label);
-      titleText = `${isFolded || ev.kind === 'folded' ? glyphs.foldClosed : glyphs.foldOpen} ${safeLabel}`;
+      const remoteBadge = ev.hostNodeId ? ` [@${sanitizeDisplayText(ev.hostNodeId)}]` : '';
+      titleText = `${isFolded || ev.kind === 'folded' ? glyphs.foldClosed : glyphs.foldOpen} ${safeLabel}${remoteBadge}`;
       if (isFolded && hiddenCount > 0) rightText = `${hiddenCount} hidden`;
-      rawContent = safeLabel;
+      rawContent = `${safeLabel}${remoteBadge}`;
     } else if (ev.kind === 'bead') {
       blockKind = 'bead';
       processId = ev.processId;

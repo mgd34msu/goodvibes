@@ -1,6 +1,14 @@
 import type { WsServerFrame } from '@goodvibes/contracts';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
+  WS_READY_STATE_CONNECTING,
+  WS_READY_STATE_OPEN,
+  getBrowserOrigin,
+  hasBrowserWindow,
+  resolveFetchImpl,
+  resolveWebSocketCtor,
+} from './mobile-adapter.ts';
+import {
   adoptConnectedSse,
   connectSse,
   dialSseRoute,
@@ -65,7 +73,7 @@ export function startHeartbeat(ctx: ClientTransportContext, ws: WebSocket): void
       stopHeartbeat(ctx);
       return;
     }
-    if (ws.readyState !== WebSocket.OPEN) {
+    if (ws.readyState !== WS_READY_STATE_OPEN) {
       stopHeartbeat(ctx);
       ctx.ws = null;
       ctx.snapshotResyncInFlight = false;
@@ -235,10 +243,11 @@ async function prepareBrowserWsProtocols(
 ): Promise<string[] | undefined> {
   const effectiveRoute = route ?? ctx.activeRoute;
   const routeToken = ctx.getTokenForRoute(effectiveRoute);
-  if (typeof globalThis.window === 'undefined' || !routeToken) return undefined;
+  const winOrigin = getBrowserOrigin();
+  if (!winOrigin || !routeToken) return undefined;
   if (signal?.aborted) return undefined;
   if (effectiveRoute?.kind === 'relay') return undefined;
-  const fetchFn = ctx.options.fetchImpl ?? globalThis.fetch;
+  const fetchFn = resolveFetchImpl(ctx.options.fetchImpl);
   let base: string;
   try {
     base = route
@@ -250,8 +259,7 @@ async function prepareBrowserWsProtocols(
   if (!base) return undefined;
   let isSameOrigin = false;
   try {
-    const winOrigin = globalThis.window.location?.origin;
-    if (winOrigin && winOrigin !== 'null') {
+    if (winOrigin !== 'null') {
       isSameOrigin = new URL(base).origin === winOrigin;
     }
   } catch {
@@ -314,7 +322,7 @@ export async function dialWsRoute(
   }
   const routeToken = ctx.getTokenForRoute(route);
   let protocols: string[] | undefined;
-  if (typeof globalThis.window !== 'undefined' && routeToken) {
+  if (hasBrowserWindow() && routeToken) {
     const preAuthTimeoutMs = ctx.options.rpcTimeoutMs ?? 15_000;
     const preAuthSignal = preAuthTimeoutMs > 0
       ? AbortSignal.any([signal, AbortSignal.timeout(preAuthTimeoutMs)])
@@ -324,13 +332,13 @@ export async function dialWsRoute(
   if (signal.aborted) {
     throw new Error('WebSocket dial aborted');
   }
-  const WsCtor = ctx.options.webSocketImpl ?? WebSocket;
+  const WsCtor = resolveWebSocketCtor(ctx.options.webSocketImpl);
   const targetUrl = applyCompactParam(ctx.options.compact, route.url);
   return new Promise<WebSocket>((resolve, reject) => {
     let settled = false;
     let ws: WebSocket;
     try {
-      ws = routeToken && typeof globalThis.window === 'undefined'
+      ws = routeToken && !hasBrowserWindow()
         ? createWebSocketWithHeaders(WsCtor, targetUrl, { Authorization: `Bearer ${routeToken}` })
         : protocols && protocols.length > 0
           ? new WsCtor(targetUrl, protocols)
@@ -381,7 +389,7 @@ export function adoptConnectedWebSocket(
   ws: WebSocket,
   route: ClientRoute,
 ): void {
-  if (ws.readyState !== WebSocket.OPEN) {
+  if (ws.readyState !== WS_READY_STATE_OPEN) {
     try { ws.close(); } catch { /* ignore */ }
     throw new Error(`WebSocket closed before adoption (${route.url})`);
   }
@@ -835,7 +843,7 @@ export function openSocket(ctx: ClientTransportContext, singleAttempt = false): 
     connection: ctx.reconnectAttempt > 0 ? 'reconnecting' : 'connecting',
   });
   const routeToken = ctx.getTokenForRoute(ctx.activeRoute);
-  if (typeof globalThis.window !== 'undefined' && routeToken) {
+  if (hasBrowserWindow() && routeToken) {
     const preAuthAbort = new AbortController();
     const pendingOpenReject = ctx.openReject;
     const settleAbortedOpen = (reason: string): void => {
@@ -885,11 +893,11 @@ function attachSocket(
   singleAttempt = false,
 ): void {
   if (ctx.closed || ctx.disposed) return;
-  const WsCtor = ctx.options.webSocketImpl ?? WebSocket;
   const routeToken = ctx.getTokenForRoute(ctx.activeRoute);
   let ws: WebSocket;
   try {
-    ws = routeToken && typeof globalThis.window === 'undefined'
+    const WsCtor = resolveWebSocketCtor(ctx.options.webSocketImpl);
+    ws = routeToken && !hasBrowserWindow()
       ? createWebSocketWithHeaders(WsCtor, buildWsUrl(ctx), { Authorization: `Bearer ${routeToken}` })
       : protocols && protocols.length > 0
         ? new WsCtor(buildWsUrl(ctx), protocols)
@@ -1133,7 +1141,7 @@ function attachSocket(
 }
 
 export function hasLiveTransportForReconnectGuard(ctx: ClientTransportContext): boolean {
-  if (ctx.ws !== null && (ctx.ws.readyState === WebSocket.OPEN || ctx.ws.readyState === WebSocket.CONNECTING)) {
+  if (ctx.ws !== null && (ctx.ws.readyState === WS_READY_STATE_OPEN || ctx.ws.readyState === WS_READY_STATE_CONNECTING)) {
     return true;
   }
   if (ctx.relayTunnel !== null && ctx.relayTunnel.isConnected && ctx.sseAbort !== null && !ctx.sseAbort.signal.aborted) {

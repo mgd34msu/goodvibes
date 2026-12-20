@@ -1,4 +1,30 @@
 import { z } from 'zod';
+import {
+  ApprovalRecordSchema,
+  AutonomyLevelSchema,
+  CheckpointRecordSchema,
+  DriverIdSchema,
+  DriverStatusRecordSchema,
+  FleetNodeRecordSchema,
+  MessageRecordSchema,
+  PermissionModeSchema,
+  PreviewTargetRecordSchema,
+  ProjectRecordSchema,
+  QueuedMessageRecordSchema,
+  SessionRecordSchema,
+  ToolActivitySummarySchema,
+  TurnUsageSchema,
+  type RiskClass,
+} from './core-records.ts';
+import {
+  RoomAgentMentionedEventSchema,
+  RoomCreatedEventSchema,
+  RoomMessageEventSchema,
+  RoomParticipantUpdatedEventSchema,
+} from './handoff-and-rooms.ts';
+
+export * from './core-records.ts';
+export * from './handoff-and-rooms.ts';
 
 // ---------------------------------------------------------------------------
 // Result & Typed Errors
@@ -37,335 +63,6 @@ export function gvError(
     ...(options?.details !== undefined ? { details: options.details } : {}),
   };
 }
-
-// ---------------------------------------------------------------------------
-// Core Enumerations
-// ---------------------------------------------------------------------------
-
-export const DRIVER_IDS = [
-  'native',
-  'claude-code',
-  'codex',
-  'opencode',
-  'muse',
-  'acp',
-  'antigravity',
-] as const;
-
-export const DriverIdSchema = z.enum(DRIVER_IDS);
-export type DriverId = z.infer<typeof DriverIdSchema>;
-
-export const PERMISSION_MODES = ['ask', 'jev-decides', 'plan', 'just-vibes', 'yolo'] as const;
-export const PermissionModeSchema = z.enum(PERMISSION_MODES);
-export type PermissionMode = z.infer<typeof PermissionModeSchema>;
-
-/**
- * Unified 6-step Autonomy Slider (`off` -> `low` -> `medium` -> `high` -> `max` -> `yolo`),
- * mirroring reasoning effort UX mapped cleanly onto `PermissionMode`.
- */
-export const AUTONOMY_LEVELS = ['off', 'low', 'medium', 'high', 'max', 'yolo'] as const;
-export const AutonomyLevelSchema = z.enum(AUTONOMY_LEVELS);
-export type AutonomyLevel = z.infer<typeof AutonomyLevelSchema>;
-
-export interface AutonomyLevelSpec {
-  readonly level: AutonomyLevel;
-  readonly index: number;
-  readonly label: string;
-  readonly shortLabel: string;
-  readonly permissionMode: PermissionMode;
-  readonly hitlProfile: 'supervised' | 'assisted' | 'autonomous';
-  readonly description: string;
-}
-
-export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze([
-  {
-    level: 'off',
-    index: 0,
-    label: 'Off (Plan only)',
-    shortLabel: 'Off',
-    permissionMode: 'plan',
-    hitlProfile: 'supervised',
-    description: 'Read-only inspection and planning only; zero writes or side-effecting exec.',
-  },
-  {
-    level: 'low',
-    index: 1,
-    label: 'Low',
-    shortLabel: 'Low',
-    permissionMode: 'ask',
-    hitlProfile: 'supervised',
-    description: 'High HITL — asks owner before every non-read write, exec, network, or admin action.',
-  },
-  {
-    level: 'medium',
-    index: 2,
-    label: 'Medium',
-    shortLabel: 'Med',
-    permissionMode: 'jev-decides',
-    hitlProfile: 'assisted',
-    description: 'Guided HITL — System One auto-approves safe workspace work and asks on outward/ambiguous/tainted actions.',
-  },
-  {
-    level: 'high',
-    index: 3,
-    label: 'High',
-    shortLabel: 'High',
-    permissionMode: 'jev-decides',
-    hitlProfile: 'autonomous',
-    description: 'Self-driving — System One drives bounded workspace, retries, CI repair, and PR loops; revises snags and defers only hard boundaries.',
-  },
-  {
-    level: 'max',
-    index: 4,
-    label: 'Max',
-    shortLabel: 'Max',
-    permissionMode: 'just-vibes',
-    hitlProfile: 'autonomous',
-    description: 'Maximum workspace velocity — auto-approves workspace writes/exec/network while still gating admin, tainted egress, and hard rails.',
-  },
-  {
-    level: 'yolo',
-    index: 5,
-    label: 'YOLO!',
-    shortLabel: 'YOLO!',
-    permissionMode: 'yolo',
-    hitlProfile: 'autonomous',
-    description: 'Auto-approves everything except the unbreakable hard floor (MODEL_NEVER, catastrophic never-run, product-reach, non-owner).',
-  },
-]);
-
-export function getAutonomyLevelSpec(level: AutonomyLevel): AutonomyLevelSpec {
-  // Fail closed to 'off' (plan-only) on any unrecognized runtime value.
-  return AUTONOMY_LEVEL_SPECS.find((s) => s.level === level) ?? AUTONOMY_LEVEL_SPECS[0]!;
-}
-
-export function autonomyLevelToPermissionMode(level: AutonomyLevel): PermissionMode {
-  return getAutonomyLevelSpec(level).permissionMode;
-}
-
-export function permissionModeToAutonomyLevel(
-  mode: PermissionMode,
-  hitlProfile?: 'supervised' | 'assisted' | 'autonomous' | 'unattended-strict',
-): AutonomyLevel {
-  switch (mode) {
-    case 'plan':
-      return 'off';
-    case 'ask':
-      return 'low';
-    case 'jev-decides':
-      return hitlProfile === 'autonomous' ? 'high' : 'medium';
-    case 'just-vibes':
-      return 'max';
-    case 'yolo':
-      return 'yolo';
-    default:
-      return 'off';
-  }
-}
-
-export function parseAutonomyLevel(raw: string): AutonomyLevel | undefined {
-  const norm = raw.trim().toLowerCase().replace(/!+$/, '');
-  if (norm === 'off' || norm === 'plan' || norm === 'plan-only' || norm === '0') return 'off';
-  if (norm === 'low' || norm === 'ask' || norm === '1') return 'low';
-  if (norm === 'medium' || norm === 'med' || norm === 'jev-decides' || norm === 'jev' || norm === '2') return 'medium';
-  if (norm === 'high' || norm === 'autonomous' || norm === 'auto' || norm === '3') return 'high';
-  if (norm === 'max' || norm === 'just-vibes' || norm === '4') return 'max';
-  if (norm === 'yolo' || norm === '5') return 'yolo';
-  return undefined;
-}
-
-export const RISK_CLASSES = ['read', 'write', 'exec', 'network', 'admin'] as const;
-export const RiskClassSchema = z.enum(RISK_CLASSES);
-export type RiskClass = z.infer<typeof RiskClassSchema>;
-
-export const MESSAGE_DELIVERY_STATES = ['sent', 'queued', 'streaming', 'cancelled', 'failed'] as const;
-export const MessageDeliveryStateSchema = z.enum(MESSAGE_DELIVERY_STATES);
-export type MessageDeliveryState = z.infer<typeof MessageDeliveryStateSchema>;
-
-export const APPROVAL_SCOPES = ['once', 'session', 'workspace', 'always'] as const;
-export const ApprovalScopeSchema = z.enum(APPROVAL_SCOPES);
-export type ApprovalScope = z.infer<typeof ApprovalScopeSchema>;
-
-export const REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'max'] as const;
-export const ReasoningEffortSchema = z.enum(REASONING_EFFORTS);
-export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
-
-export const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
-export const MAX_ATTACHMENT_BASE64_CHARS = 24 * 1024 * 1024;
-
-export const AttachmentRecordSchema = z.object({
-  id: z.string().min(1).max(256),
-  name: z.string().min(1).max(512),
-  mimeType: z.string().min(1).max(256),
-  sizeBytes: z.number().int().nonnegative().max(MAX_ATTACHMENT_BYTES),
-  dataBase64: z.string().max(MAX_ATTACHMENT_BASE64_CHARS).optional(),
-  path: z.string().max(4096).optional(),
-});
-export type AttachmentRecord = z.infer<typeof AttachmentRecordSchema>;
-
-export const TurnUsageSchema = z.object({
-  inputTokens: z.number().int().nonnegative(),
-  outputTokens: z.number().int().nonnegative(),
-  cacheReadTokens: z.number().int().nonnegative().optional(),
-  cacheWriteTokens: z.number().int().nonnegative().optional(),
-  costUsd: z.number().nonnegative().optional(),
-  model: z.string().optional(),
-});
-export type TurnUsage = z.infer<typeof TurnUsageSchema>;
-
-// ---------------------------------------------------------------------------
-// Domain Records (Materialized Projections)
-// ---------------------------------------------------------------------------
-
-export const ProjectRecordSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  path: z.string().min(1),
-  defaultBranch: z.string().optional(),
-  createdAt: z.number().int(),
-  updatedAt: z.number().int(),
-});
-export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
-
-export const SessionRecordSchema = z.object({
-  id: z.string().min(1),
-  projectId: z.string().min(1),
-  parentSessionId: z.string().min(1).optional(),
-  title: z.string().min(1),
-  driverId: DriverIdSchema,
-  model: z.string().optional(),
-  worktreePath: z.string().optional(),
-  branchName: z.string().optional(),
-  status: z.enum(['idle', 'running', 'waiting_approval', 'closed']),
-  activeTurnId: z.string().nullable(),
-  lastUsage: TurnUsageSchema.optional(),
-  createdAt: z.number().int(),
-  updatedAt: z.number().int(),
-});
-export type SessionRecord = z.infer<typeof SessionRecordSchema>;
-
-export const ToolActivitySummarySchema = z.object({
-  callId: z.string().min(1),
-  toolName: z.string().min(1),
-  status: z.enum(['running', 'done', 'error', 'cancelled']),
-  label: z.string(),
-  detail: z.string().optional(),
-  error: z.string().optional(),
-  startedAt: z.number().int(),
-  finishedAt: z.number().int().optional(),
-});
-export type ToolActivitySummary = z.infer<typeof ToolActivitySummarySchema>;
-
-export const MessageRecordSchema = z.object({
-  id: z.string().min(1),
-  sessionId: z.string().min(1),
-  turnId: z.string().optional(),
-  role: z.enum(['user', 'assistant', 'system']),
-  content: z.string(),
-  thinking: z.string().optional(),
-  driverId: DriverIdSchema.optional(),
-  deliveryState: MessageDeliveryStateSchema,
-  tools: z.array(ToolActivitySummarySchema).optional(),
-  attachments: z.array(AttachmentRecordSchema).max(32).optional(),
-  createdAt: z.number().int(),
-  updatedAt: z.number().int(),
-});
-export type MessageRecord = z.infer<typeof MessageRecordSchema>;
-
-export const QueuedMessageRecordSchema = z.object({
-  id: z.string().min(1),
-  sessionId: z.string().min(1),
-  content: z.string().min(1),
-  attachments: z.array(AttachmentRecordSchema).max(32).optional(),
-  position: z.number().int().nonnegative(),
-  createdAt: z.number().int(),
-});
-export type QueuedMessageRecord = z.infer<typeof QueuedMessageRecordSchema>;
-
-export const ApprovalRecordSchema = z.object({
-  id: z.string().min(1),
-  sessionId: z.string().min(1),
-  turnId: z.string().min(1),
-  callId: z.string().min(1),
-  toolName: z.string().min(1),
-  riskClass: RiskClassSchema,
-  summary: z.string().min(1),
-  detail: z.string().optional(),
-  status: z.enum(['pending', 'approved', 'denied']),
-  decisionReason: z.string().optional(),
-  createdAt: z.number().int(),
-  resolvedAt: z.number().int().optional(),
-});
-export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
-
-export const CheckpointRecordSchema = z.object({
-  id: z.string().min(1),
-  sessionId: z.string().min(1),
-  turnId: z.string().optional(),
-  refName: z.string().min(1),
-  commitSha: z.string().min(1),
-  label: z.string(),
-  createdAt: z.number().int(),
-});
-export type CheckpointRecord = z.infer<typeof CheckpointRecordSchema>;
-
-export const FleetNodeRecordSchema = z.object({
-  id: z.string().min(1),
-  parentId: z.string().optional(),
-  sessionId: z.string().optional(),
-  kind: z.enum(['session', 'subagent', 'external-harness', 'background-service']),
-  driverId: DriverIdSchema.optional(),
-  label: z.string().min(1),
-  status: z.enum(['running', 'idle', 'waiting', 'done', 'error']),
-  isBackgroundService: z.boolean(),
-  updatedAt: z.number().int(),
-});
-export type FleetNodeRecord = z.infer<typeof FleetNodeRecordSchema>;
-
-export const PreviewTargetRecordSchema = z.object({
-  id: z.string().min(1).max(256),
-  projectId: z.string().min(1).max(256),
-  port: z.number().int().min(1).max(65535),
-  url: z
-    .string()
-    .url()
-    .max(2048)
-    .refine(
-      (raw) => {
-        try {
-          const parsed = new URL(raw);
-          return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-        } catch {
-          return false;
-        }
-      },
-      { message: 'Preview URL must use http:// or https://' },
-    ),
-  title: z.string().max(1024),
-  alive: z.boolean(),
-  detectedAt: z.number().int(),
-});
-export type PreviewTargetRecord = z.infer<typeof PreviewTargetRecordSchema>;
-
-export const DriverStatusRecordSchema = z.object({
-  id: DriverIdSchema,
-  displayName: z.string(),
-  installed: z.boolean(),
-  authenticated: z.boolean(),
-  version: z.string().optional(),
-  binaryPath: z.string().optional(),
-  e2eTestingPaused: z.boolean().optional(),
-  testingNote: z.string().optional(),
-  models: z.array(z.string()),
-  capabilities: z.object({
-    streaming: z.boolean(),
-    tools: z.boolean(),
-    steer: z.boolean(),
-    rollback: z.boolean(),
-    usageProbe: z.boolean(),
-  }),
-});
-export type DriverStatusRecord = z.infer<typeof DriverStatusRecordSchema>;
 
 // ---------------------------------------------------------------------------
 // Single Canonical Event Protocol (Cursor-Resumable Delta Stream)
@@ -480,6 +177,10 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     defaultDriver: DriverIdSchema,
     providerDrivers: z.record(z.string(), DriverIdSchema),
   }),
+  RoomCreatedEventSchema,
+  RoomMessageEventSchema,
+  RoomParticipantUpdatedEventSchema,
+  RoomAgentMentionedEventSchema,
 ]);
 export type SessionEvent = z.infer<typeof SessionEventSchema>;
 
@@ -534,6 +235,7 @@ export const EVENT_DOMAINS = [
   'module',
   'driver',
   'project',
+  'room',
 ] as const;
 export const EventDomainSchema = z.enum(EVENT_DOMAINS);
 export type EventDomain = z.infer<typeof EventDomainSchema>;
@@ -590,6 +292,11 @@ export function getEventDomain(event: SessionEvent): EventDomain {
       return 'pty';
     case 'settings.updated':
       return 'settings';
+    case 'room.created':
+    case 'room.message':
+    case 'room.participant.updated':
+    case 'room.agent.mentioned':
+      return 'room';
     default:
       return 'session';
   }

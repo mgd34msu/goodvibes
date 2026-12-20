@@ -62,11 +62,13 @@ import {
   isValidWildcardOriginPattern,
   ownBrowserOrigins,
   requestPrincipalStorage,
+  toPrincipalKey,
   type SessionScopeLookup,
 } from './auth-principals.ts';
 import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
 import { createDaemonAuthoritySync } from './daemon-authority-sync.ts';
 import {
+  attachPhase5Services,
   canonicalizeWorktreePath,
   createDaemonAutoUpdater,
   createDaemonBootTimer,
@@ -520,6 +522,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const mcpServerLocks = new Map<string, Promise<void>>();
     const mcpPinStore = new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json'));
 
+    let daemonCtxRef: DaemonContext | undefined;
     const getBoundPort = (): number => cleanupRefs.server?.port ?? requestedPort;
     const auth = createDaemonAuthManager({
       host,
@@ -536,6 +539,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getRelayReachabilityController: () => live.relayReachabilityController,
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
+      isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
+      isUserPrincipalActive: (uid, ep) => daemonCtxRef?.oidcAuth?.isUserPrincipalActive(uid, ep) ?? true,
       getRedactionContext: () =>
         buildDefaultExportRedactionContext({
           secretValues: secretValuesProvider(),
@@ -937,6 +942,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       resolveSessionCwd,
       assertSessionTurnDriverAllowed,
       runPreTurnHooksForSteer,
+      onRemoteControl: (node, verb, payload) => daemonCtxRef!.clusterBridges!.handleRemoteFleetControl(node, verb, payload),
     });
     fleetRef = fleet;
     engine.setSessionTerminatedPredicate((sessionId) => fleet.isSessionTerminated(sessionId));
@@ -944,11 +950,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const resolvePtyCallerContext = (): PtyAccessContext | undefined => {
       const caller = requestPrincipalStorage.getStore();
       if (!caller) return undefined;
-      const isAdmin =
-        caller.kind === 'owner'
-        || (caller.kind === 'device' && caller.peerCeiling === undefined && caller.scopes.includes('admin'));
+      const isAdmin = caller.kind === 'owner' || (caller.kind === 'device' && caller.peerCeiling === undefined && caller.scopes.includes('admin'));
       return {
-        principalId: caller.kind === 'owner' ? 'owner' : `device:${caller.deviceId}`,
+        principalId: toPrincipalKey(caller),
         ...(caller.sessionId !== undefined ? { sessionId: caller.sessionId } : {}),
         isAdmin,
         ...(isAdmin ? {} : { allowedWorkspaceRoots: sink.listProjects().map((p) => p.path) }),
@@ -1186,6 +1190,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       narrowSessionCeiling: () => {},
       spawnDelegatedSession: async () => { throw new Error('Turn pipeline not initialized'); },
     };
+    daemonCtxRef = daemonCtx;
+    attachPhase5Services(daemonCtx);
 
     const mcpManager = createDaemonMcpManager(daemonCtx);
     daemonCtx.connectAndPersistMcpServer = mcpManager.connectAndPersistMcpServer;
@@ -1213,6 +1219,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     bootTimer.startPhase('modulesMs');
     populateOptInCatalog({
+      daemonCtx,
       host,
       dataDir,
       dbPath,

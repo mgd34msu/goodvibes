@@ -878,16 +878,26 @@ export function ChatView(props: {
       totalBytes += file.size;
       const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const isImage = file.type.startsWith('image/');
-      const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-      if (isImage || isPdf) {
+      const lowerName = file.name.toLowerCase();
+      const docMime = file.type === 'application/pdf' || lowerName.endsWith('.pdf')
+        ? 'application/pdf'
+        : lowerName.endsWith('.docx')
+          ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          : lowerName.endsWith('.xlsx')
+            ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : lowerName.endsWith('.pptx')
+              ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+              : '';
+      if (isImage || docMime) {
         const dataBase64 = await readFileAsBase64(file).catch(() => '');
+        const label = docMime === 'application/pdf' ? 'PDF' : docMime ? 'Document' : 'Image';
         next.push({
           id,
           name: file.name,
-          mimeType: isPdf ? 'application/pdf' : file.type,
+          mimeType: docMime || file.type,
           sizeBytes: file.size,
           ...(dataBase64 ? { dataBase64 } : {}),
-          textPreview: `[${isPdf ? 'PDF' : 'Image'}: ${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)]`,
+          textPreview: `[${label}: ${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)]`,
         });
       } else {
         const text = await file.text().catch(() => '');

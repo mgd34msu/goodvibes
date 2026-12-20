@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
@@ -16,6 +16,10 @@ import {
 import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
+
+const DaemonOpsPanel = lazy(() =>
+  import('./DaemonOpsPanel.tsx').then((m) => ({ default: m.DaemonOpsPanel })),
+);
 
 export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
 
@@ -94,7 +98,7 @@ export function PlacesView(props: {
   const [schPrompt, setSchPrompt] = useState('');
 
   const [channels, setChannels] = useState<Array<{ id: string; kind: string; label: string; target: string; enabled: boolean }>>([]);
-  const [chKind, setChKind] = useState<'webhook' | 'slack' | 'discord' | 'telegram'>('webhook');
+  const [chKind, setChKind] = useState<'webhook' | 'slack' | 'discord' | 'telegram' | 'whatsapp' | 'ntfy' | 'homeassistant'>('webhook');
   const [chLabel, setChLabel] = useState('');
   const [chTarget, setChTarget] = useState('');
 
@@ -114,7 +118,7 @@ export function PlacesView(props: {
   const [relayCodes, setRelayCodes] = useState<Array<{ id: string; deviceId: string; name: string; revokedAt?: number }>>([]);
   const [relayDeviceId, setRelayDeviceId] = useState('');
   const [relayLabel, setRelayLabel] = useState('');
-  const [relayUrlInput, setRelayUrlInput] = useState('wss://relay.goodvibes.dev/ws');
+  const [relayUrlInput, setRelayUrlInput] = useState('');
   const [mintedRelayPayload, setMintedRelayPayload] = useState('');
   const [mintedRelayQrSvg, setMintedRelayQrSvg] = useState('');
   const [passkeyCount, setPasskeyCount] = useState<number | null>(null);
@@ -261,6 +265,7 @@ export function PlacesView(props: {
       setRelayCodes([]);
       setRelayDeviceId('');
       setRelayLabel('');
+      setRelayUrlInput('');
       setPasskeyCount(null);
       setClusterRoutes([]);
       setClusterRoutesAvailable(false);
@@ -710,55 +715,127 @@ export function PlacesView(props: {
             </div>
           )}
 
-          {tab === 'channels' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Add Messaging Channel</strong>
-                <select className="gv-select" value={chKind} onChange={(e) => setChKind(e.target.value as typeof chKind)}>
-                  <option value="webhook">Webhook</option>
-                  <option value="slack">Slack</option>
-                  <option value="discord">Discord</option>
-                  <option value="telegram">Telegram</option>
-                </select>
-                <input className="gv-input" placeholder="Channel label" value={chLabel} onChange={(e) => setChLabel(e.target.value)} />
-                <input className="gv-input" placeholder="https://..." value={chTarget} onChange={(e) => setChTarget(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!chLabel.trim() || !chTarget.trim()}
-                  onClick={async () => {
-                    const reqClient = client;
-                    if (!reqClient) return;
-                    const reqHostGen = hostGenRef.current;
-                    try {
-                      await callWithStepUp('channels.upsertProfile', { kind: chKind, label: chLabel.trim(), target: chTarget.trim() });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setChLabel('');
-                      setChTarget('');
-                      await loadTab();
-                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Saved channel profile', 'success');
-                    } catch (err) {
-                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                    }
-                  }}
-                >
-                  Save Channel
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>Configured Channels ({channels.length})</strong>
-                {channels.map((c) => (
-                  <div key={c.id} className="gv-row-between">
-                    <div>
-                      <strong>{c.label}</strong> ({c.kind})
-                      <div className="gv-muted" style={{ fontSize: 11 }}>{c.target}</div>
+          {tab === 'channels' && (() => {
+            const targetPlaceholders: Readonly<Record<typeof chKind, string>> = {
+              webhook: 'https://hooks.example.com/goodvibes',
+              slack: 'https://hooks.slack.com/services/...',
+              discord: 'https://discord.com/api/webhooks/...',
+              telegram: '<botToken>:<chatId>',
+              whatsapp: '<phoneNumberId>:<accessToken>:<recipientPhone>',
+              ntfy: 'https://ntfy.sh/<topic>',
+              homeassistant: 'https://homeassistant.local:8123|<notify_service>',
+            };
+            return (
+              <div className="gv-dest-grid">
+                <div className="gv-card">
+                  <strong>Add Messaging Channel</strong>
+                  <select aria-label="Channel kind" className="gv-select" value={chKind} onChange={(e) => setChKind(e.target.value as typeof chKind)}>
+                    <option value="webhook">Webhook</option>
+                    <option value="slack">Slack</option>
+                    <option value="discord">Discord</option>
+                    <option value="telegram">Telegram</option>
+                    <option value="whatsapp">WhatsApp</option>
+                    <option value="ntfy">ntfy</option>
+                    <option value="homeassistant">Home Assistant</option>
+                  </select>
+                  <input className="gv-input" placeholder="Channel label" value={chLabel} onChange={(e) => setChLabel(e.target.value)} />
+                  <input className="gv-input" placeholder={targetPlaceholders[chKind]} value={chTarget} onChange={(e) => setChTarget(e.target.value)} />
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    disabled={!chLabel.trim() || !chTarget.trim()}
+                    onClick={async () => {
+                      const reqClient = client;
+                      if (!reqClient) return;
+                      const reqHostGen = hostGenRef.current;
+                      try {
+                        await callWithStepUp('channels.upsertProfile', { kind: chKind, label: chLabel.trim(), target: chTarget.trim(), enabled: true });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        setChLabel('');
+                        setChTarget('');
+                        await loadTab();
+                        if (isCurrentHost(reqClient, reqHostGen)) onNotify('Saved channel profile', 'success');
+                      } catch (err) {
+                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      }
+                    }}
+                  >
+                    Save Channel
+                  </button>
+                </div>
+                <div className="gv-card">
+                  <strong>Configured Channels ({channels.length})</strong>
+                  {channels.length === 0 ? (
+                    <div className="gv-muted" style={{ fontSize: 12 }}>No channels configured yet.</div>
+                  ) : channels.map((c) => (
+                    <div key={c.id} className="gv-row-between" style={{ gap: 8 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <strong>{c.label}</strong> ({c.kind})
+                        <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{c.target}</div>
+                      </div>
+                      <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
+                        <label className="gv-row" style={{ gap: 4, fontSize: 11, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Toggle channel ${c.label}`}
+                            checked={c.enabled}
+                            onChange={async (e) => {
+                              const reqClient = client;
+                              if (!reqClient) return;
+                              const reqHostGen = hostGenRef.current;
+                              const nextEnabled = e.target.checked;
+                              try {
+                                await callWithStepUp('channels.upsertProfile', {
+                                  id: c.id,
+                                  kind: c.kind,
+                                  label: c.label,
+                                  target: c.target,
+                                  enabled: nextEnabled,
+                                });
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                await loadTab();
+                                if (isCurrentHost(reqClient, reqHostGen)) onNotify(`${nextEnabled ? 'Enabled' : 'Disabled'} ${c.label}`, 'info');
+                              } catch (err) {
+                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                              }
+                            }}
+                          />
+                          <span className="gv-pill">{c.enabled ? 'enabled' : 'disabled'}</span>
+                        </label>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          aria-label={`Delete channel ${c.label}`}
+                          title="Delete channel"
+                          onClick={() => setConfirmAction({
+                            title: 'Delete Messaging Channel?',
+                            message: `Permanently delete channel "${c.label}" (${c.kind}) and its encrypted target secret?`,
+                            confirmLabel: 'Delete Channel',
+                            danger: true,
+                            run: async () => {
+                              const reqClient = client;
+                              if (!reqClient) return;
+                              const reqHostGen = hostGenRef.current;
+                              try {
+                                await callWithStepUp('channels.removeProfile', { id: c.id });
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                await loadTab();
+                                if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Deleted channel ${c.label}`, 'info');
+                              } catch (err) {
+                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                              }
+                            },
+                          })}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     </div>
-                    <span className="gv-pill">{c.enabled ? 'enabled' : 'disabled'}</span>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {tab === 'remote' && !hostChangedSinceEffect && (
             <div className="gv-dest-grid">
@@ -1067,10 +1144,16 @@ export function PlacesView(props: {
                 <input
                   className="gv-input"
                   aria-label="Relay WebSocket URL"
-                  placeholder="wss://relay.goodvibes.dev/ws"
+                  placeholder="wss://relay.example.com/ws (configure remote.relayUrl)"
                   value={relayUrlInput}
                   onChange={(e) => setRelayUrlInput(e.target.value)}
                 />
+                {!relayUrlInput.trim() && (
+                  <div className="gv-banner-warn" style={{ fontSize: 11 }}>
+                    <ShieldAlert size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                    No relay URL configured. Set <code>remote.relayUrl</code> or enter your self-hosted E2EE relay WebSocket URL (<code>wss://...</code>) to mint a relay pairing payload.
+                  </div>
+                )}
                 <div className="gv-row">
                   <input
                     className="gv-input"
@@ -1278,6 +1361,9 @@ export function PlacesView(props: {
                     {keepAwakeNote}
                   </div>
                 )}
+                <Suspense fallback={<div className="gv-lazy-fallback">Loading Power Policy Controls…</div>}>
+                  <DaemonOpsPanel client={client} connected={state.connection === 'connected'} focus="power" onNotify={onNotify} />
+                </Suspense>
               </div>
             );
           })()}

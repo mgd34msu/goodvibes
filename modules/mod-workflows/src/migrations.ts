@@ -51,6 +51,12 @@ const WORKFLOW_RUN_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['parent_run_id', 'TEXT'],
 ];
 
+const MOD_WORKFLOWS_V2_PLACEMENT_CHECKSUM = `
+  ALTER TABLE mod_workflow_step_runs ADD COLUMN node_id TEXT;
+  ALTER TABLE mod_workflow_step_runs ADD COLUMN fencing_token INTEGER;
+  CREATE INDEX IF NOT EXISTS idx_workflow_step_runs_node ON mod_workflow_step_runs(node_id, status);
+`;
+
 export const MOD_WORKFLOWS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -68,6 +74,23 @@ export const MOD_WORKFLOWS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       for (const [col, def] of WORKFLOW_RUN_ADDITIVE_COLS) {
         if (!runCols.has(col)) db.exec(`ALTER TABLE mod_workflow_runs ADD COLUMN ${col} ${def}`);
       }
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_workflows_v2_step_placement',
+    checksumSource: MOD_WORKFLOWS_V2_PLACEMENT_CHECKSUM,
+    up(db: Database): void {
+      const stepCols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_workflow_step_runs)').all().map((c) => c.name),
+      );
+      if (!stepCols.has('node_id')) {
+        db.exec('ALTER TABLE mod_workflow_step_runs ADD COLUMN node_id TEXT');
+      }
+      if (!stepCols.has('fencing_token')) {
+        db.exec('ALTER TABLE mod_workflow_step_runs ADD COLUMN fencing_token INTEGER');
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_workflow_step_runs_node ON mod_workflow_step_runs(node_id, status)');
     },
   },
 ];

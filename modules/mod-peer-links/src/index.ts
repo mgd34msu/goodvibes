@@ -68,6 +68,25 @@ export interface PeerLinkRecord {
   readonly allowInsecureHttp?: boolean | undefined;
 }
 
+export interface ForwardHandoffChunksOptions {
+  readonly bearerToken: string;
+  readonly initMethod?: string | undefined;
+  readonly chunkMethod?: string | undefined;
+  readonly commitMethod?: string | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
+  readonly allowInsecureHttp?: boolean | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface ForwardHandoffChunksResult {
+  readonly initResponse: unknown;
+  readonly chunkResponses: readonly unknown[];
+  readonly commitResponse: unknown;
+  readonly chunksForwarded: number;
+}
+
 const MODE_RANK: Record<PermissionMode, number> = {
   plan: 0,
   ask: 1,
@@ -294,16 +313,19 @@ export class PeerLinkStore {
     return mapPeerLinkRow(r);
   }
 
-  /** Forward a JSON-RPC call to an active peer daemon link over HTTP `/api/rpc`. */
-  async forwardRpc(input: {
+  private async resolvePeerRpcTarget(input: {
     readonly linkId: string;
-    readonly method: string;
-    readonly params?: unknown;
-    readonly bearerToken: string;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
+    readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
     readonly allowInsecureHttp?: boolean | undefined;
-  }): Promise<unknown> {
+  }): Promise<{
+    readonly rpcUrl: URL;
+    readonly addresses: readonly string[];
+    readonly usePinnedTransport: boolean;
+    readonly fetchImpl: typeof fetch;
+    readonly requestFn: typeof pinnedHttpRequestAnyAddress;
+  }> {
     const link = this.getLinkById(input.linkId);
     if (!link || !link.enabled || link.revokedAt !== undefined) {
       throw new Error(`Active peer link not found: ${input.linkId}`);
@@ -311,7 +333,7 @@ export class PeerLinkStore {
     const allowInsecureHttp = link.allowInsecureHttp === true || input.allowInsecureHttp === true;
     const validatedUrl = validatePeerUrl(link.url, { allowInsecureHttp });
     const fetchImpl = input.fetchImpl ?? fetch;
-    const usePinnedTransport = fetchImpl === fetch;
+    const usePinnedTransport = input.requestFn !== undefined || fetchImpl === fetch;
     const dest = await resolveSafeServiceDestination(validatedUrl, 'peer link URL', {
       ...(input.dnsLookupFn
         ? { dnsLookupFn: input.dnsLookupFn }
@@ -330,31 +352,130 @@ export class PeerLinkStore {
     }
     const basePath = dest.url.pathname.replace(/\/$/, '');
     const rpcUrl = new URL(`${dest.url.origin}${basePath}/api/rpc`);
+    return {
+      rpcUrl,
+      addresses: dest.addresses,
+      usePinnedTransport,
+      fetchImpl,
+      requestFn: input.requestFn ?? pinnedHttpRequestAnyAddress,
+    };
+  }
+
+  private async postPeerRpc(
+    target: {
+      readonly rpcUrl: URL;
+      readonly addresses: readonly string[];
+      readonly usePinnedTransport: boolean;
+      readonly fetchImpl: typeof fetch;
+      readonly requestFn: typeof pinnedHttpRequestAnyAddress;
+    },
+    method: string,
+    params: unknown,
+    bearerToken: string,
+    timeoutMs = 20_000,
+  ): Promise<unknown> {
     const headers: Record<string, string> = {
       'content-type': 'application/json',
-      authorization: `Bearer ${input.bearerToken}`,
+      authorization: `Bearer ${bearerToken}`,
     };
-    const body = JSON.stringify({ method: input.method, params: input.params ?? {} });
-    const signal = AbortSignal.timeout(20_000);
-    const resp = usePinnedTransport && dest.addresses.length > 0
-      ? await pinnedHttpRequestAnyAddress(rpcUrl, dest.addresses, {
-          method: 'POST',
-          headers,
-          body,
-          signal,
-        })
-      : await fetchImpl(rpcUrl.toString(), {
-          method: 'POST',
-          redirect: 'error',
-          headers,
-          signal,
-          body,
-        });
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(`Peer RPC "${input.method}" failed: HTTP ${resp.status}`);
+    const body = JSON.stringify({ method, params: params ?? {} });
+    const signal = AbortSignal.timeout(timeoutMs);
+    try {
+      const resp = target.usePinnedTransport && target.addresses.length > 0
+        ? await target.requestFn(target.rpcUrl, target.addresses, {
+            method: 'POST',
+            headers,
+            body,
+            signal,
+          })
+        : await target.fetchImpl(target.rpcUrl.toString(), {
+            method: 'POST',
+            redirect: 'error',
+            headers,
+            signal,
+            body,
+          });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Peer RPC "${method}" redirect rejected: HTTP ${resp.status}`);
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Peer RPC "${method}" failed: HTTP ${resp.status}`);
+      }
+      return await readBoundedJsonStrict(resp, 1024 * 1024, 'Peer RPC response');
+    } catch (err) {
+      const safeMessage = redactLocalText(
+        err instanceof Error ? err.message : String(err),
+        bearerToken ? [bearerToken] : undefined,
+      );
+      throw new Error(safeMessage);
     }
-    return readBoundedJsonStrict(resp, 1024 * 1024, 'Peer RPC response');
+  }
+
+  /** Forward a JSON-RPC call to an active peer daemon link over HTTP `/api/rpc`. */
+  async forwardRpc(input: {
+    readonly linkId: string;
+    readonly method: string;
+    readonly params?: unknown;
+    readonly bearerToken: string;
+    readonly fetchImpl?: typeof fetch | undefined;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
+    readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
+    readonly allowInsecureHttp?: boolean | undefined;
+  }): Promise<unknown> {
+    const target = await this.resolvePeerRpcTarget(input);
+    return this.postPeerRpc(target, input.method, input.params, input.bearerToken);
+  }
+
+  /**
+   * Forward a chunked handoff sequence (`init` -> ordered `chunks` -> `commit`) to an active peer daemon
+   * over the canonical DNS-pinned HTTPS transport while honoring `allowInsecureHttp` and redacting bearer tokens.
+   */
+  async forwardHandoffChunks(
+    linkId: string,
+    initPayload: unknown,
+    chunks: readonly unknown[],
+    commitPayload: unknown,
+    opts: ForwardHandoffChunksOptions,
+  ): Promise<ForwardHandoffChunksResult> {
+    const bearerToken = opts.bearerToken.trim();
+    if (!bearerToken) {
+      throw new Error('Peer handoff bearerToken cannot be empty');
+    }
+    const initMethod = opts.initMethod?.trim() || 'handoff.init';
+    const chunkMethod = opts.chunkMethod?.trim() || 'handoff.chunk';
+    const commitMethod = opts.commitMethod?.trim() || 'handoff.commit';
+    const timeoutMs = opts.timeoutMs ?? 20_000;
+
+    let target: Awaited<ReturnType<PeerLinkStore['resolvePeerRpcTarget']>>;
+    try {
+      target = await this.resolvePeerRpcTarget({
+        linkId,
+        fetchImpl: opts.fetchImpl,
+        dnsLookupFn: opts.dnsLookupFn,
+        requestFn: opts.requestFn,
+        allowInsecureHttp: opts.allowInsecureHttp,
+      });
+    } catch (err) {
+      throw new Error(
+        redactLocalText(err instanceof Error ? err.message : String(err), [bearerToken]),
+      );
+    }
+
+    const initResponse = await this.postPeerRpc(target, initMethod, initPayload, bearerToken, timeoutMs);
+    const chunkResponses: unknown[] = [];
+    for (const chunk of chunks) {
+      const resp = await this.postPeerRpc(target, chunkMethod, chunk, bearerToken, timeoutMs);
+      chunkResponses.push(resp);
+    }
+    const commitResponse = await this.postPeerRpc(target, commitMethod, commitPayload, bearerToken, timeoutMs);
+    return {
+      initResponse,
+      chunkResponses,
+      commitResponse,
+      chunksForwarded: chunks.length,
+    };
   }
 
   revokeLink(linkId: string): boolean {

@@ -110,3 +110,11 @@ export {
   buildAutonomyModal,
   buildThemePickerModal,
 } from './modals/settings.ts';
+
+export {
+  HOST_ROUTE_TIERS,
+  type HostModalEntry,
+  type HostFormModalState,
+  filterHostModalEntries,
+  buildHostsModal,
+} from './modals/hosts.ts';

@@ -96,6 +96,23 @@ test.describe('WebUI performance budgets, keyboard guards, and modal polish', ()
         await assertNoHorizontalOverflow(page, `${dest.nav} (${testInfo.project.name})`);
       }
 
+      // 1b. Verify Phase 5 PlacesView Channels (all 7 kinds) & zero phantom relay.goodvibes.dev
+      await openDestination(page, 'Places');
+      await page.getByRole('button', { name: 'Channels', exact: true }).click();
+      const enableChannelsBtn = page.getByRole('button', { name: 'Enable mod-channels', exact: true });
+      const kindSelect = page.getByLabel('Channel kind');
+      await expect(enableChannelsBtn.or(kindSelect)).toBeVisible();
+      if (await enableChannelsBtn.isVisible()) {
+        await enableChannelsBtn.click();
+      }
+      await expect(kindSelect).toBeVisible();
+      await expect(kindSelect).toContainText('WhatsApp');
+      await expect(kindSelect).toContainText('ntfy');
+      await expect(kindSelect).toContainText('Home Assistant');
+      await page.getByRole('button', { name: 'Remote & Pairing', exact: true }).click();
+      await expect(page.locator('body')).not.toContainText('relay.goodvibes.dev');
+      await openDestination(page, 'Chat');
+
       // 2. Modal focus-trap & stacked Escape order (Settings -> YOLO! confirm alertdialog)
       await ensureSidebarVisible(page);
       await page.locator('aside.gv-sidebar .gv-sidebar-footer').getByRole('button', { name: /Settings/i }).click();
@@ -185,6 +202,10 @@ test.describe('WebUI performance budgets, keyboard guards, and modal polish', ()
       // Press Ctrl+K inside xterm — Command Palette MUST NOT open
       await page.keyboard.press('Control+k');
       await expect(page.getByRole('dialog', { name: 'Command Palette' })).toHaveCount(0);
+
+      // Verify Session Ops lazy tab loads without console errors
+      await inspector.getByRole('button', { name: 'Session Ops', exact: true }).click();
+      await expect(inspector.locator('[data-testid="session-ops-panel"]')).toBeVisible({ timeout: 10_000 });
 
       // Close inspector and verify Ctrl+K works normally outside xterm
       await inspector.getByRole('button', { name: 'Close inspector' }).click();

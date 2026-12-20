@@ -1,5 +1,9 @@
 import type { EventEnvelope, ShellSnapshot } from '@goodvibes/contracts';
 import { unrefTimer } from '@goodvibes/contracts';
+import {
+  hasBrowserWindow,
+  resolveFetchImpl,
+} from './mobile-adapter.ts';
 import { deriveHttpBaseUrl, getRouteKey, type ClientRoute } from './routes.ts';
 import { measureUtf8Bytes } from './wire-compact.ts';
 import {
@@ -29,7 +33,7 @@ export async function dialSseRoute(
     throw new Error('SSE route is missing HTTP base URL');
   }
   const sseTargetUrl = `${base}${buildRelativeSsePath(ctx.options, ctx.state.cursor)}`;
-  const fetchFn = ctx.options.fetchImpl ?? globalThis.fetch;
+  const fetchFn = resolveFetchImpl(ctx.options.fetchImpl);
   const abort = new AbortController();
   const onOuterAbort = (): void => {
     abort.abort(signal.reason ?? new Error('Aborted'));
@@ -49,7 +53,7 @@ export async function dialSseRoute(
     const res = await fetchFn(sseTargetUrl, {
       method: 'GET',
       headers,
-      ...(typeof globalThis.window !== 'undefined' ? { credentials: 'include' as RequestCredentials } : {}),
+      ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
       signal: abort.signal,
     });
     signal.removeEventListener('abort', onOuterAbort);
@@ -108,7 +112,7 @@ export async function connectSse(
     ...ctx.state,
     connection: ctx.reconnectAttempt > 0 ? 'reconnecting' : 'connecting',
   });
-  const fetchFn = override?.fetchFn ?? ctx.options.fetchImpl ?? globalThis.fetch;
+  const fetchFn = override?.fetchFn ?? resolveFetchImpl(ctx.options.fetchImpl);
   const sseTargetUrl = override?.sseUrl ?? buildSseUrl(ctx);
   const transportLabel = override?.transportLabel ?? 'sse';
   const abort = new AbortController();
@@ -129,7 +133,7 @@ export async function connectSse(
     res = await fetchFn(sseTargetUrl, {
       method: 'GET',
       headers,
-      ...(typeof globalThis.window !== 'undefined' && transportLabel !== 'relay' ? { credentials: 'include' as RequestCredentials } : {}),
+      ...(hasBrowserWindow() && transportLabel !== 'relay' ? { credentials: 'include' as RequestCredentials } : {}),
       signal: abort.signal,
     });
     if (ctx.closed || ctx.disposed || ctx.connectGen !== startGen || ctx.sseAbort !== abort) {

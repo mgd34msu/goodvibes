@@ -1,4 +1,4 @@
-import { useEffect, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import type {
   ClientRuntimeState,
   GoodVibesClient,
@@ -92,6 +92,8 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
     callWithStepUp,
     notify,
   } = params;
+
+  const initialDeepLinkAppliedRef = useRef(false);
 
   // Apply cold-start / runtime `goodvibes://` deep links, Back/Forward history, and SW notification routing
   useEffect(() => {
@@ -234,12 +236,15 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
         if (isMobileViewport(960)) setSidebarOpen(false);
       }
     };
-    if (window.location.hash) {
-      applyDeepLinkHash(window.location.hash);
+    if (!initialDeepLinkAppliedRef.current) {
+      initialDeepLinkAppliedRef.current = true;
+      if (window.location.hash) {
+        applyDeepLinkHash(window.location.hash);
+      }
+      void takePendingDeepLink().then((route) => {
+        if (!cancelled && route) applyDeepLinkHash(route);
+      });
     }
-    void takePendingDeepLink().then((route) => {
-      if (!cancelled && route) applyDeepLinkHash(route);
-    });
     const onHashOrPop = (): void => applyDeepLinkHash(window.location.hash || '#/chat');
     const onDesktopDeepLink = (ev: Event): void => {
       const detail = (ev as CustomEvent<unknown>).detail;

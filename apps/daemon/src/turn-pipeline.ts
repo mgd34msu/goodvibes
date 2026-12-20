@@ -54,11 +54,14 @@ import {
   removeManagedWorktree,
 } from '@goodvibes/vcs-git';
 import {
+  getPrincipalPermissionCeiling,
   intersectAutonomyLevels,
+  isNonOwnerTurnPrincipal,
   isPeerPrincipal,
   readSessionCeiling,
   reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
+  toPrincipalKey,
   writeSessionCeiling,
 } from './auth-principals.ts';
 import type {
@@ -208,7 +211,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   ): void => {
     if (!sink.getSession(sessionId)) return;
     const caller = requestPrincipalStorage.getStore();
-    const peerCeiling = caller?.kind === 'device' ? caller.peerCeiling : undefined;
+    const peerCeiling = getPrincipalPermissionCeiling(caller);
     if (caller?.kind === 'device' && caller.peerCeiling !== undefined) {
       markPeerExposed(sessionId);
       exposure.record(sessionId, 'peer', caller.deviceId);
@@ -284,13 +287,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       }
     }
     const peerExposedNow = Boolean(
-      (caller?.kind === 'device' && caller.peerCeiling !== undefined)
+      isNonOwnerTurnPrincipal(caller)
       || isPeerExposed(sessionId),
     );
     const peerFallbackParty = peerExposedNow
       ? {
           party: 'other' as const,
-          who: caller?.kind === 'device' ? caller.deviceId : 'peer',
+          who: caller ? (caller.kind === 'device' ? caller.deviceId : toPrincipalKey(caller)) : 'peer',
         }
       : undefined;
     const mergedParty =
@@ -347,6 +350,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   const spawnDelegatedSession = async (
     req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
   ): Promise<SpawnDelegatedSessionResult> => {
+    if ((req.targetNodeId || req.placement) && daemon.clusterBridges) {
+      const remoteSpawned = await daemon.clusterBridges.trySpawnRemoteDelegatedSession(req);
+      if (remoteSpawned) return remoteSpawned;
+    }
     const parentDepth = req.parentSessionId ? (delegationDepth.get(req.parentSessionId) ?? 0) : 0;
     if (parentDepth >= MAX_DELEGATE_DEPTH) {
       throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);

@@ -1227,12 +1227,16 @@ export function buildScreenFrame(
   const whereText = state.header.failoverNote
     ? sanitizeDisplayText(state.header.failoverNote)
     : sanitizeDisplayText(state.header.where ?? 'this computer');
-  const isDaemonConnected = !state.header.failoverNote && whereText.toLowerCase().includes('daemon');
+  const lowerWhere = whereText.toLowerCase();
+  const isOnlineHost = !state.header.failoverNote && (lowerWhere.endsWith('· online') || lowerWhere.includes('daemon connected'));
+  const isWarningHost = !state.header.failoverNote && (lowerWhere.endsWith('· sleeping') || lowerWhere.endsWith('· waking') || lowerWhere.endsWith('· reconnecting'));
   const rightStr = state.header.failoverNote
     ? `${fg(tokens.warning, { bold: true })}▲ ${whereText}${rst}`
-    : isDaemonConnected
+    : isOnlineHost
       ? `${fg(tokens.success)}●${rst} ${fg(tokens.textFaint)}${whereText}${rst}`
-      : `${fg(tokens.textFaint)}${whereText}${rst}`;
+      : isWarningHost
+        ? `${fg(tokens.warning)}◐${rst} ${fg(tokens.textFaint)}${whereText}${rst}`
+        : `${fg(tokens.textFaint)}${whereText}${rst}`;
   const rightWidth = getDisplayWidth(stripAnsi(rightStr));
 
   const leftBase = ` ${brandWord} ${fg(tokens.textFaint)}${versionStr}${rst}`;

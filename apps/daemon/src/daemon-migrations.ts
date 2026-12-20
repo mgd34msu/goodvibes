@@ -82,6 +82,54 @@ CREATE INDEX IF NOT EXISTS idx_channel_session_bindings_session
   ON channel_session_bindings (session_id);
 `;
 
+export const DAEMON_ROOMS_V2_DDL = `
+CREATE TABLE IF NOT EXISTS rooms (
+  id TEXT PRIMARY KEY,
+  project_id TEXT,
+  session_id TEXT,
+  title TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  guest_access_role TEXT,
+  permission_ceiling TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rooms_project_updated
+  ON rooms (project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_rooms_session
+  ON rooms (session_id);
+CREATE TABLE IF NOT EXISTS room_participants (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  driver_id TEXT,
+  session_id TEXT,
+  joined_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (room_id, principal_id)
+);
+CREATE INDEX IF NOT EXISTS idx_room_participants_room
+  ON room_participants (room_id, joined_at ASC);
+CREATE TABLE IF NOT EXISTS room_messages (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL,
+  sender_id TEXT NOT NULL,
+  sender_kind TEXT NOT NULL,
+  sender_display_name TEXT NOT NULL,
+  content TEXT NOT NULL,
+  mentions_json TEXT,
+  reply_to_message_id TEXT,
+  attachments_json TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_room_messages_room_created
+  ON room_messages (room_id, created_at ASC);
+`;
+
 export function ensureMcpServersSchema(db: Database): void {
   db.exec(MCP_SERVERS_DDL);
   const mcpCols = new Set(
@@ -108,6 +156,10 @@ export function ensureChannelSessionBindingsSchema(db: Database): void {
   db.exec(CHANNEL_SESSION_BINDINGS_DDL);
 }
 
+export function ensureRoomsSchema(db: Database): void {
+  db.exec(DAEMON_ROOMS_V2_DDL);
+}
+
 const DAEMON_BASELINE_V1_CHECKSUM_SOURCE = [
   MCP_SERVERS_DDL,
   DAEMON_PHONE_COMMANDS_DDL,
@@ -127,6 +179,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureSessionProvenanceSchema(db);
       ensureTurnPipelineSchema(db);
       ensureChannelSessionBindingsSchema(db);
+    },
+  },
+  {
+    version: 2,
+    name: 'daemon_rooms_v2',
+    checksumSource: DAEMON_ROOMS_V2_DDL,
+    up(db) {
+      ensureRoomsSchema(db);
     },
   },
 ];

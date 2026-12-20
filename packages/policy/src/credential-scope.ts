@@ -148,9 +148,13 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'GOODVIBES_CLUSTER_GROUP_MATERIAL', match: 'exact', scope: 'daemon-needed', why: 'Daemon encrypted cluster group symmetric keys and node private keys stored in vault by mod-cluster.' },
   { key: 'GOODVIBES_RELAY_IDENTITY', match: 'exact', scope: 'daemon-needed', why: 'Daemon persistent P-256 static E2EE relay identity private JWK in mod-remote-access.' },
   { key: 'push.vapid.keypair', match: 'exact', scope: 'daemon-needed', why: 'Daemon persistent VAPID P-256 signing keypair for RFC 8292 Web Push notifications in mod-remote-access.' },
+  { key: 'oidc.clientSecret', match: 'exact', scope: 'daemon-needed', why: 'Daemon OIDC/SSO client secret used for server-side token exchange in multi-user authentication.' },
   { key: 'OP_SERVICE_ACCOUNT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon secrets-1password resolves 1Password references.' },
 
   // Active namespaced prefixes
+  { key: 'cluster.worker.', match: 'prefix', scope: 'daemon-needed', why: 'Daemon cluster worker node authentication tokens and credentials managed by mod-cluster.' },
+  { key: 'push.apns.', match: 'prefix', scope: 'daemon-needed', why: 'Daemon APNs signing keys and certificates for native iOS/macOS push notifications.' },
+  { key: 'push.fcm.', match: 'prefix', scope: 'daemon-needed', why: 'Daemon FCM service-account credentials for native Android push notifications.' },
   { key: 'mcp.', match: 'prefix', scope: 'daemon-needed', why: 'MCP server headers/env credentials are stored and resolved by the daemon.' },
   { key: 'GOODVIBES_MCP_OAUTH_', match: 'prefix', scope: 'daemon-needed', why: 'MCP OAuth 2.1 access and rotating refresh tokens are stored and refreshed by the daemon.' },
   { key: 'payments.card.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted payment card material used exclusively by isolated checkout autofill in mod-payments.' },

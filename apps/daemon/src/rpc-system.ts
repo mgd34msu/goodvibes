@@ -643,10 +643,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      if (caller?.kind === 'device') {
-        if (isPeerPrincipal(caller) || !caller.scopes.includes('admin')) {
-          throw new Error(`Forbidden: device "${caller.deviceId}" requires admin scope to dispatch phone commands`);
-        }
+      if (caller?.kind === 'guest' || (caller?.kind === 'user' && caller.role !== 'admin') || (caller?.kind === 'device' && (isPeerPrincipal(caller) || !caller.scopes.includes('admin')))) {
+        throw new Error('Forbidden: requires admin scope to dispatch phone commands');
       }
       const createdAt = clockNow();
       const commandId = `phcmd_${createdAt.toString(36)}_${randomBytes(4).toString('hex')}`;
@@ -895,8 +893,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const caller = requestPrincipalStorage.getStore();
       const restricted = isRestrictedDevicePrincipal(caller);
       if (isAdminOnlySettingKey(p.key) && restricted) {
-        const deviceId = caller?.kind === 'device' ? caller.deviceId : 'unknown';
-        throw new Error(`Forbidden: paired device "${deviceId}" cannot read restricted setting "${p.key}"`);
+        const callerId = caller?.kind === 'device' ? caller.deviceId : caller?.kind === 'user' ? caller.userId : caller?.kind === 'guest' ? caller.shareId : 'unknown';
+        throw new Error(`Forbidden: restricted principal "${callerId}" cannot read restricted setting "${p.key}"`);
       }
       const rawValue = sink.getSetting<unknown>(p.key, null);
       const safeValue = restricted

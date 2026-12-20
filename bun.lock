@@ -108,6 +108,14 @@
       "name": "@goodvibes/desktop",
       "version": "4.0.0",
     },
+    "apps/mobile": {
+      "name": "@goodvibes/mobile",
+      "version": "4.0.0",
+      "dependencies": {
+        "@goodvibes/client-runtime": "workspace:*",
+        "@goodvibes/contracts": "workspace:*",
+      },
+    },
     "apps/web": {
       "name": "@goodvibes/web",
       "version": "4.0.0",
@@ -742,6 +750,7 @@
       "version": "4.0.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -811,6 +820,8 @@
     "@goodvibes/judgment": ["@goodvibes/judgment@workspace:packages/judgment"],
 
     "@goodvibes/kernel": ["@goodvibes/kernel@workspace:packages/kernel"],
+
+    "@goodvibes/mobile": ["@goodvibes/mobile@workspace:apps/mobile"],
 
     "@goodvibes/mod-bookmarks": ["@goodvibes/mod-bookmarks@workspace:modules/mod-bookmarks"],
 

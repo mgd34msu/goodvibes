@@ -7,8 +7,19 @@ import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contr
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
+import {
+  executePlacedWorkflowStep,
+  failoverStepsForDisconnectedWorker,
+  preserveNumericFencingTokens,
+  WorkflowStepPlacementSchema,
+  type WorkerDisconnectFailoverSummary,
+  type WorkflowRemoteStepExecutor,
+  type WorkflowStepPlacement,
+} from './placement.ts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
+
+export * from './placement.ts';
 
 export interface WorkflowCondition {
   readonly stepId: string;
@@ -38,6 +49,7 @@ export interface WorkflowStepDef {
   readonly onDependencyFailure?: 'skip' | 'run' | 'fail' | undefined;
   readonly retry?: WorkflowRetryPolicy | undefined;
   readonly files?: readonly string[] | undefined;
+  readonly placement?: WorkflowStepPlacement | undefined;
 }
 
 export interface WorkflowDefinition {
@@ -71,6 +83,8 @@ export interface WorkflowStepResult {
   readonly approval?: WorkflowStepApprovalDecision | undefined;
   readonly startedAt?: number | undefined;
   readonly finishedAt?: number | undefined;
+  readonly executedOnNodeId?: string | undefined;
+  readonly fencingToken?: number | undefined;
 }
 
 export type WorkflowRunStatus = 'running' | 'waiting_approval' | 'interrupted' | 'completed' | 'failed' | 'cancelled';
@@ -262,10 +276,12 @@ export interface WorkflowRunOptions {
   readonly signal?: AbortSignal | undefined;
   readonly sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
   readonly toolRunner?: WorkflowToolRunner | undefined;
+  readonly remoteExecutor?: WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext> | undefined;
 }
 
 export interface WorkflowEngineOptions {
   readonly toolRunner?: WorkflowToolRunner | undefined;
+  readonly remoteExecutor?: WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext> | undefined;
   readonly maxConcurrentRuns?: number | undefined;
   readonly maxRecursionDepth?: number | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
@@ -359,6 +375,8 @@ interface StepCheckpointPayload {
   readonly attempts?: number | undefined;
   readonly approval?: WorkflowStepApprovalDecision | undefined;
   readonly pendingApproval?: WorkflowPendingApproval | undefined;
+  readonly executedOnNodeId?: string | undefined;
+  readonly fencingToken?: number | undefined;
 }
 
 function safeParseJsonValue<T>(raw: string | null | undefined, fallback: T): T {
@@ -378,6 +396,7 @@ export class WorkflowEngine {
   private readonly activeRunPromises = new Map<string, Promise<WorkflowRunRecord>>();
   private readonly db?: Database | undefined;
   private readonly defaultToolRunner?: WorkflowToolRunner | undefined;
+  private readonly defaultRemoteExecutor?: WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext> | undefined;
   private readonly maxConcurrentRuns: number;
   private readonly maxRecursionDepth: number;
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
@@ -387,6 +406,7 @@ export class WorkflowEngine {
   constructor(db?: Database, options?: WorkflowEngineOptions) {
     this.db = db;
     this.defaultToolRunner = options?.toolRunner;
+    this.defaultRemoteExecutor = options?.remoteExecutor;
     this.maxConcurrentRuns = Math.max(1, Math.min(256, Math.floor(options?.maxConcurrentRuns ?? MAX_CONCURRENT_WORKFLOW_RUNS)));
     this.maxRecursionDepth = Math.max(1, Math.min(16, Math.floor(options?.maxRecursionDepth ?? MAX_WORKFLOW_RECURSION_DEPTH)));
     this.getExtraSecrets = options?.getExtraSecrets;
@@ -505,7 +525,7 @@ export class WorkflowEngine {
 
   private redactObj<T>(val: T): T {
     const extra = this.extraSecrets();
-    return redactValue(val, 'local', extra ? { secretValues: extra } : {}) as T;
+    return preserveNumericFencingTokens(val, redactValue(val, 'local', extra ? { secretValues: extra } : {}) as T);
   }
 
   private loadFromDb(): void {
@@ -602,9 +622,19 @@ export class WorkflowEngine {
   private loadRunSteps(runId: string, fallbackResultsJson: string): WorkflowStepResult[] {
     if (!this.db) return safeParseStepResults(fallbackResultsJson);
     const stepRows = this.db.query<
-      { step_id: string; status: string; attempts: number; output: string | null; error: string | null; started_at: number | null; finished_at: number | null },
+      {
+        step_id: string;
+        status: string;
+        attempts: number;
+        output: string | null;
+        error: string | null;
+        started_at: number | null;
+        finished_at: number | null;
+        node_id: string | null;
+        fencing_token: number | null;
+      },
       [string]
-    >('SELECT step_id, status, attempts, output, error, started_at, finished_at FROM mod_workflow_step_runs WHERE run_id = ? ORDER BY rowid ASC').all(runId);
+    >('SELECT step_id, status, attempts, output, error, started_at, finished_at, node_id, fencing_token FROM mod_workflow_step_runs WHERE run_id = ? ORDER BY rowid ASC').all(runId);
     const checkpointRows = this.db.query<
       { step_id: string; status: string; output_json: string | null; updated_at: number },
       [string]
@@ -625,12 +655,16 @@ export class WorkflowEngine {
           ...(payload?.output !== undefined ? { output: payload.output } : {}),
           ...(payload?.error !== undefined ? { error: payload.error } : {}),
           ...(payload?.approval ? { approval: payload.approval } : {}),
+          ...(payload?.executedOnNodeId !== undefined ? { executedOnNodeId: payload.executedOnNodeId } : {}),
+          ...(payload?.fencingToken !== undefined ? { fencingToken: payload.fencingToken } : {}),
           finishedAt: cp.updated_at,
         };
       });
     }
     return stepRows.map((s) => {
       const payload = checkpointByStep.get(s.step_id);
+      const nodeId = s.node_id ?? payload?.executedOnNodeId;
+      const fencingToken = s.fencing_token ?? payload?.fencingToken;
       return {
         stepId: s.step_id,
         status: s.status as WorkflowStepResult['status'],
@@ -640,6 +674,8 @@ export class WorkflowEngine {
         ...(payload?.approval ? { approval: payload.approval } : {}),
         ...(s.started_at !== null ? { startedAt: s.started_at } : {}),
         ...(s.finished_at !== null ? { finishedAt: s.finished_at } : {}),
+        ...(nodeId !== undefined ? { executedOnNodeId: nodeId } : {}),
+        ...(fencingToken !== undefined ? { fencingToken } : {}),
       };
     });
   }
@@ -1044,15 +1080,17 @@ export class WorkflowEngine {
       const safeOutput = step.output !== undefined ? this.redactText(step.output) : null;
       const safeError = step.error !== undefined ? this.redactText(step.error) : null;
       this.db.query(`
-        INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, output, error, started_at, finished_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, output, error, started_at, finished_at, node_id, fencing_token)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id, step_id) DO UPDATE SET
           status = excluded.status,
           attempts = excluded.attempts,
           output = excluded.output,
           error = excluded.error,
           started_at = excluded.started_at,
-          finished_at = excluded.finished_at
+          finished_at = excluded.finished_at,
+          node_id = excluded.node_id,
+          fencing_token = excluded.fencing_token
       `).run(
         runId,
         step.stepId,
@@ -1062,6 +1100,8 @@ export class WorkflowEngine {
         safeError,
         step.startedAt ?? null,
         step.finishedAt ?? null,
+        step.executedOnNodeId ?? null,
+        step.fencingToken ?? null,
       );
       const checkpointPayload: StepCheckpointPayload = {
         attempts: step.attempts,
@@ -1069,6 +1109,8 @@ export class WorkflowEngine {
         ...(safeError !== null ? { error: safeError } : {}),
         ...(step.approval ? { approval: this.redactObj(step.approval) } : {}),
         ...(pendingApproval ? { pendingApproval: this.redactObj(pendingApproval) } : {}),
+        ...(step.executedOnNodeId !== undefined ? { executedOnNodeId: step.executedOnNodeId } : {}),
+        ...(step.fencingToken !== undefined ? { fencingToken: step.fencingToken } : {}),
       };
       this.db.query(`
         INSERT INTO mod_workflow_step_checkpoints (run_id, step_id, status, output_json, updated_at)
@@ -1389,6 +1431,7 @@ export class WorkflowEngine {
     const maxConcurrency = Math.max(1, Math.min(16, Math.floor(opts?.maxConcurrency ?? def.maxConcurrency ?? 4)));
     const sleepFn = opts?.sleep ?? defaultSleep;
     const toolRunner = opts?.toolRunner ?? this.defaultToolRunner;
+    const remoteExecutor = opts?.remoteExecutor ?? this.defaultRemoteExecutor;
     const safeInputs = opts?.inputs ? this.redactObj(opts.inputs) : undefined;
     const outputs = Object.create(null) as Record<string, string>;
     for (const [k, v] of Object.entries(safeInputs ?? {})) {
@@ -1451,20 +1494,19 @@ export class WorkflowEngine {
 
         let lastError = 'Unknown step failure';
         let attemptsRun = 0;
+        let lastNodeId = stepState.get(step.id)?.executedOnNodeId;
+        let lastFencingToken = stepState.get(step.id)?.fencingToken;
+        const placementFields = (): Pick<WorkflowStepResult, 'executedOnNodeId' | 'fencingToken'> => ({
+          ...(lastNodeId !== undefined ? { executedOnNodeId: lastNodeId } : {}),
+          ...(lastFencingToken !== undefined ? { fencingToken: lastFencingToken } : {}),
+        });
+        const skipCancelled = (): void => {
+          finishStep({ stepId: step.id, status: 'skipped', attempts: attemptsRun, error: 'Workflow cancelled', startedAt: sStart, finishedAt: Date.now(), ...placementFields() });
+        };
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-          if (controller.signal.aborted) {
-            finishStep({
-              stepId: step.id,
-              status: 'skipped',
-              attempts: attemptsRun,
-              error: 'Workflow cancelled',
-              startedAt: sStart,
-              finishedAt: Date.now(),
-            });
-            return;
-          }
+          if (controller.signal.aborted) { skipCancelled(); return; }
           attemptsRun = attempt;
-          finishStep({ stepId: step.id, status: 'running', attempts: attempt, startedAt: sStart });
+          finishStep({ stepId: step.id, status: 'running', attempts: attempt, startedAt: sStart, ...placementFields() });
           try {
             const interpolatedPrompt = this.redactText(interpolateWorkflowPrompt(step.prompt, safeInputs));
             const effectiveStep: WorkflowStepDef = interpolatedPrompt !== step.prompt
@@ -1481,77 +1523,51 @@ export class WorkflowEngine {
               ...(safeInputs ? { inputs: safeInputs } : {}),
               signal: controller.signal,
             };
-            let out: string;
-            if (kind === 'tool') {
-              if (!toolRunner) {
-                throw new Error(`No toolRunner configured for tool step "${step.id}"`);
+            const localExecute = async (): Promise<string> => {
+              if (kind === 'tool') {
+                if (!toolRunner) throw new Error(`No toolRunner configured for tool step "${step.id}"`);
+                return workflowCallStack.run(stepFrame, () => toolRunner(effectiveStep, stepContext));
               }
-              out = await workflowCallStack.run(stepFrame, () => toolRunner(effectiveStep, stepContext));
-            } else {
-              out = await workflowCallStack.run(stepFrame, () => runner(effectiveStep, { ...outputs }, controller.signal, stepContext));
-            }
-            if (this.disposed) return;
-            if (controller.signal.aborted) {
-              finishStep({
-                stepId: step.id,
-                status: 'skipped',
-                attempts: attemptsRun,
-                error: 'Workflow cancelled',
-                startedAt: sStart,
-                finishedAt: Date.now(),
-              });
-              return;
-            }
-            const safeOut = this.redactText(out);
-            Object.defineProperty(outputs, step.id, { value: safeOut, enumerable: true, writable: true, configurable: true });
-            finishStep({
-              stepId: step.id,
-              status: 'done',
-              attempts: attempt,
-              output: safeOut,
-              startedAt: sStart,
-              finishedAt: Date.now(),
+              return workflowCallStack.run(stepFrame, () => runner(effectiveStep, { ...outputs }, controller.signal, stepContext));
+            };
+            const placed = await executePlacedWorkflowStep({
+              runId,
+              step: effectiveStep,
+              priorOutputs: { ...outputs },
+              signal: controller.signal,
+              context: stepContext,
+              localExecute,
+              remoteExecutor,
+              initialMinFencingToken: lastFencingToken !== undefined ? lastFencingToken + 1 : 1,
+              onAssigned: ({ executedOnNodeId, fencingToken }) => {
+                lastNodeId = executedOnNodeId;
+                lastFencingToken = fencingToken;
+                finishStep({ stepId: step.id, status: 'running', attempts: attempt, startedAt: sStart, ...placementFields() });
+              },
             });
+            lastNodeId = placed.executedOnNodeId;
+            lastFencingToken = placed.fencingToken;
+            if (this.disposed) return;
+            if (controller.signal.aborted) { skipCancelled(); return; }
+            const safeOut = this.redactText(placed.output);
+            Object.defineProperty(outputs, step.id, { value: safeOut, enumerable: true, writable: true, configurable: true });
+            finishStep({ stepId: step.id, status: 'done', attempts: attempt, output: safeOut, startedAt: sStart, finishedAt: Date.now(), ...placementFields() });
             return;
           } catch (err) {
             lastError = this.redactText(err instanceof Error ? err.message : String(err));
-            if (controller.signal.aborted) {
-              finishStep({
-                stepId: step.id,
-                status: 'skipped',
-                attempts: attemptsRun,
-                error: 'Workflow cancelled',
-                startedAt: sStart,
-                finishedAt: Date.now(),
-              });
-              return;
-            }
+            if (controller.signal.aborted) { skipCancelled(); return; }
             if (attempt < maxAttempts) {
               const delay = Math.min(maxBackoff, Math.round(baseBackoff * Math.pow(mult, attempt - 1)));
               try {
                 await sleepFn(delay, controller.signal);
               } catch {
-                finishStep({
-                  stepId: step.id,
-                  status: 'skipped',
-                  attempts: attemptsRun,
-                  error: 'Workflow cancelled',
-                  startedAt: sStart,
-                  finishedAt: Date.now(),
-                });
+                skipCancelled();
                 return;
               }
             }
           }
         }
-        finishStep({
-          stepId: step.id,
-          status: 'failed',
-          attempts: attemptsRun,
-          error: lastError,
-          startedAt: sStart,
-          finishedAt: Date.now(),
-        });
+        finishStep({ stepId: step.id, status: 'failed', attempts: attemptsRun, error: lastError, startedAt: sStart, finishedAt: Date.now(), ...placementFields() });
       })();
 
       inFlight.set(step.id, task);
@@ -2066,7 +2082,13 @@ export class WorkflowEngine {
       if (prior && prior.status !== 'running') {
         stepState.set(s.id, prior);
       } else {
-        const reset: WorkflowStepResult = { stepId: s.id, status: 'pending', attempts: prior?.attempts ?? 0 };
+        const reset: WorkflowStepResult = {
+          stepId: s.id,
+          status: 'pending',
+          attempts: prior?.attempts ?? 0,
+          ...(prior?.executedOnNodeId !== undefined ? { executedOnNodeId: prior.executedOnNodeId } : {}),
+          ...(prior?.fencingToken !== undefined ? { fencingToken: prior.fencingToken } : {}),
+        };
         stepState.set(s.id, reset);
         this.persistStepState(runId, reset);
       }
@@ -2134,6 +2156,11 @@ export class WorkflowEngine {
         this.activeRunPromises.delete(existing.runId);
       }
     }
+  }
+
+  handleWorkerDisconnect(nodeId: string): WorkerDisconnectFailoverSummary {
+    if (this.disposed || !this.db) return { affectedRunIds: [], resetSteps: [] };
+    return failoverStepsForDisconnectedWorker(this.db, nodeId);
   }
 
   private markInterruptedRunFailed(runId: string, errMsg: string): void {
@@ -2334,6 +2361,7 @@ export function createWorkflowsModule(
               multiplier: z.number().min(1).max(5).optional(),
             }).optional(),
             files: z.array(z.string().min(1)).optional(),
+            placement: WorkflowStepPlacementSchema.optional(),
           })).min(1).max(MAX_WORKFLOW_STEPS),
         }),
         handler: async (p) => assertActive().define(p),

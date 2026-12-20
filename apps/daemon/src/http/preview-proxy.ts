@@ -407,10 +407,18 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     }
 
     const principal = authRes.principal;
-    if (isPeerPrincipal(principal) || isSessionScopedPrincipal(principal)) {
+    if (isPeerPrincipal(principal) || isSessionScopedPrincipal(principal) || principal.kind === 'guest') {
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'FORBIDDEN', message: 'Peer-link and single-session principals cannot access plugin panel HTML.' },
+          { ok: false, code: 'FORBIDDEN', message: 'Guest, peer-link, and single-session principals cannot access plugin panel HTML.' },
+          { status: 403 },
+        ),
+      );
+    }
+    if (principal.kind === 'user' && principal.role === 'viewer') {
+      return withPanelHtmlSandbox(
+        Response.json(
+          { ok: false, code: 'FORBIDDEN', message: 'Viewer users cannot access plugin panel HTML.' },
           { status: 403 },
         ),
       );

@@ -1,4 +1,4 @@
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText, StreamingSecretScrubber } from '@goodvibes/redaction';
 import {
   DANGEROUS_INJECTION_ENV_KEYS,
   spawnContainedProcess,
@@ -7,6 +7,11 @@ import {
 } from '@goodvibes/sandbox';
 import { resolveEditText, type CoreToolDefinition, type ToolRegistry } from '@goodvibes/tools-core';
 import { unrefTimer } from '@goodvibes/contracts';
+import {
+  PYTHON_SSH_PTY_KEEPER_DISPATCH,
+  PYTHON_SSH_PTY_KEEPER_HELPERS,
+  scrubRemotePtyReplay,
+} from './ssh-pty-keeper.ts';
 import {
   parseSshTarget,
   SAFE_SSH_HOST_RE,
@@ -82,6 +87,10 @@ export interface RemotePtyOpenOptions {
   readonly cwd?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly stream?: boolean | undefined;
+  readonly keepAlive?: boolean | undefined;
+  readonly ptyId?: string | undefined;
+  readonly idleTtlSec?: number | undefined;
+  readonly replayMaxBytes?: number | undefined;
 }
 
 /** Reject specifying both `command` and `argv`, empty `argv`, or out-of-range dimensions/lengths. */
@@ -124,6 +133,8 @@ MCP_SEQ = 0
 SCRUB = set(${JSON.stringify([...SCRUBBED_REMOTE_ENV_VARS].filter((k) => k !== 'PATH'))})
 VALID_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ROOT = os.path.realpath(os.getcwd())
+
+${PYTHON_SSH_PTY_KEEPER_HELPERS}
 
 def is_dangerous_env_key(k, is_extra=False):
   if not isinstance(k, str):
@@ -635,6 +646,7 @@ def handle(req):
             break
       send({"jsonrpc": "2.0", "id": rid, "result": {"matches": matches}})
       return
+${PYTHON_SSH_PTY_KEEPER_DISPATCH}
     if method == "pty_open":
       if params.get("command") is not None and params.get("argv") is not None:
         raise ValueError("pty_open must not specify both command and argv")
@@ -972,6 +984,7 @@ def cleanup_all_children():
   global IN_CLEANUP
   IN_CLEANUP = True
   SHUTDOWN_EVENT.set()
+  cleanup_keeper_attachments()
   with STATE_LOCK:
     procs_snapshot = list(PROCS.values())
     PROCS.clear()
@@ -1119,6 +1132,9 @@ export type SshToolMethod =
   | 'grep'
   | 'exec'
   | 'pty_open'
+  | 'pty_list'
+  | 'pty_attach'
+  | 'pty_detach'
   | 'pty_write'
   | 'pty_read'
   | 'pty_resize'
@@ -1136,6 +1152,7 @@ export class SshToolShimClient {
   private nextId = 1;
   private readonly pending = new Map<number, { readonly resolve: (v: unknown) => void; readonly reject: (e: Error) => void }>();
   private readonly notificationListeners = new Set<(note: SshNotification) => void>();
+  private readonly ptyStreamScrubbers = new Map<string, StreamingSecretScrubber>();
   private stderrTail = '';
   private closed = false;
 
@@ -1253,9 +1270,36 @@ export class SshToolShimClient {
                 else p.resolve(msg.result);
               }
             } else if (typeof msg.method === 'string') {
+              const rawParams = msg.params && typeof msg.params === 'object' ? msg.params : {};
+              let emitParams = rawParams;
+              if (msg.method === 'pty/data' && typeof rawParams['data'] === 'string') {
+                const ptyKey = typeof rawParams['ptyId'] === 'string' ? rawParams['ptyId'] : '_default';
+                let scrubber = this.ptyStreamScrubbers.get(ptyKey);
+                if (!scrubber) {
+                  scrubber = new StreamingSecretScrubber();
+                  this.ptyStreamScrubbers.set(ptyKey, scrubber);
+                }
+                emitParams = { ...rawParams, data: scrubber.push(rawParams['data']) };
+              } else if (msg.method === 'pty/exit') {
+                const ptyKey = typeof rawParams['ptyId'] === 'string' ? rawParams['ptyId'] : '_default';
+                const scrubber = this.ptyStreamScrubbers.get(ptyKey);
+                if (scrubber) {
+                  this.ptyStreamScrubbers.delete(ptyKey);
+                  const flushed = scrubber.flush();
+                  if (flushed.length > 0) {
+                    const flushNote: SshNotification = {
+                      method: 'pty/data',
+                      params: { ...rawParams, data: flushed },
+                    };
+                    for (const fn of [...this.notificationListeners]) {
+                      try { fn(flushNote); } catch { /* isolate listener errors */ }
+                    }
+                  }
+                }
+              }
               const note: SshNotification = {
                 method: msg.method,
-                params: msg.params && typeof msg.params === 'object' ? msg.params : {},
+                params: emitParams,
               };
               for (const fn of [...this.notificationListeners]) {
                 try { fn(note); } catch { /* isolate listener errors */ }
@@ -1368,11 +1412,25 @@ export class SshToolShimClient {
       tool === 'exec' && typeof safeParams['timeoutMs'] === 'number' && Number.isFinite(safeParams['timeoutMs'])
         ? Math.min(610_000, Math.max(5_000, safeParams['timeoutMs'] + 5_000))
         : undefined;
-    return this.callRaw(tool, safeParams, callTimeout, signal);
+    const result = await this.callRaw(tool, safeParams, callTimeout, signal);
+    if (tool === 'pty_attach' && result && typeof result === 'object') {
+      const rec = result as Record<string, unknown>;
+      if (typeof rec['replay'] === 'string') {
+        return { ...rec, replay: scrubRemotePtyReplay(rec['replay']) };
+      }
+    }
+    if (tool === 'pty_read' && result && typeof result === 'object') {
+      const rec = result as Record<string, unknown>;
+      if (typeof rec['data'] === 'string') {
+        return { ...rec, data: scrubRemotePtyReplay(rec['data']) };
+      }
+    }
+    return result;
   }
 
   async close(): Promise<void> {
     this.closed = true;
+    this.ptyStreamScrubbers.clear();
     const proc = this.proc;
     this.proc = undefined;
     for (const p of this.pending.values()) {

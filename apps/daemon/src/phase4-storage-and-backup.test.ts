@@ -89,11 +89,13 @@ describe('Phase 4 daemon storage, migrations, async reads, SSE replay, and onlin
         keyStorage: 'file',
       });
 
-      // 1. Verify `daemon` namespace migration v1 applied and all 7 daemon-owned tables exist
+      // 1. Verify `daemon` namespace migrations (v1 baseline + v2 rooms) applied and all daemon-owned tables exist
       const applied = listAppliedMigrations(daemon.sink.db, DAEMON_MIGRATIONS_NAMESPACE);
-      expect(applied.length).toBe(1);
+      expect(applied.length).toBe(2);
       expect(applied[0]?.version).toBe(1);
       expect(applied[0]?.name).toBe('daemon_baseline_v1');
+      expect(applied[1]?.version).toBe(2);
+      expect(applied[1]?.name).toBe('daemon_rooms_v2');
 
       const expectedTables = [
         'mcp_servers',
@@ -103,6 +105,9 @@ describe('Phase 4 daemon storage, migrations, async reads, SSE replay, and onlin
         'daemon_workflow_run_sessions',
         'daemon_workflow_run_taint',
         'channel_session_bindings',
+        'rooms',
+        'room_participants',
+        'room_messages',
       ];
       const actualTables = new Set(
         daemon.sink.db
@@ -199,7 +204,7 @@ describe('Phase 4 daemon storage, migrations, async reads, SSE replay, and onlin
         keyStorage: 'file',
       });
       const reApplied = listAppliedMigrations(daemon.sink.db, DAEMON_MIGRATIONS_NAMESPACE);
-      expect(reApplied.length).toBe(1);
+      expect(reApplied.length).toBe(2);
       expect(reApplied[0]?.version).toBe(1);
     } finally {
       await daemon?.stop().catch(() => {});

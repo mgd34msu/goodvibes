@@ -269,9 +269,10 @@ describe('mod-voice', () => {
       expect(() => buildRecorderCommand(backend, { device: 'hw:0,0\n--injected' })).toThrow(/control characters/i);
       expect(() => buildRecorderCommand(backend, { device: 'hw:0,0\r' })).toThrow(/control characters/i);
       expect(() => buildRecorderCommand(backend, { device: 'hw:0,0\0' })).toThrow(/control characters/i);
-      // Benign device names continue to work cleanly
-      const ok = buildRecorderCommand(backend, { device: 'hw:0,0' });
-      expect(ok.command.some((a) => a.includes('hw:0,0'))).toBe(true);
+      // Benign device names continue to work cleanly (macOS ffmpeg avfoundation requires `:<index|name>`)
+      const benignDevice = backend === 'ffmpeg' && process.platform === 'darwin' ? ':0' : 'hw:0,0';
+      const ok = buildRecorderCommand(backend, { device: benignDevice });
+      expect(ok.command.some((a) => a.includes(benignDevice))).toBe(true);
     }
   });
 

@@ -585,7 +585,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
   });
 
   test('cwd = $HOME blocks host-persistence writes to ~/.config/git/config, ~/.cargo/config*, and absent dotfiles across Seatbelt, Landlock, and bwrap', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-sandbox-home-persist-'));
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'gv-sandbox-home-persist-')));
     const origHome = process.env['HOME'];
     const origXdg = process.env['XDG_CONFIG_HOME'];
     const origCargoHome = process.env['CARGO_HOME'];
@@ -762,7 +762,7 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
   });
 
   test('cwd = $HOME keeps executable toolchain and PATH directories read-only across Seatbelt, Landlock, and bwrap', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-sandbox-toolchains-ro-'));
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'gv-sandbox-toolchains-ro-')));
     const origHome = process.env['HOME'];
     const origBunInstall = process.env['BUN_INSTALL'];
     const origRustup = process.env['RUSTUP_HOME'];

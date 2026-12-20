@@ -963,10 +963,11 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
       writeFileSync(join(ws, 'sub', '.ssh', 'config'), 'IdentityFile sub_ssh_secret_leak_888\n');
 
       const colonPemInner = 'MIIE_COLON_PEM_INNER_SECRET_LINE_2';
+      const colonVisibleSentinel = 'COLON_VISIBLE_BENIGN_SENTINEL_42';
       const colonPemBlock = makeSyntheticPemBlock([colonPemInner, 'MIIE_COLON_PEM_INNER_SECRET_LINE_3']);
-      writeFileSync(join(ws, 'foo:bar.pem'), `${colonPemBlock}\n`);
-      writeFileSync(join(ws, 'foo:bar.PEM'), `${colonPemBlock}\n`);
-      writeFileSync(join(ws, 'foo:bar.txt'), `intro\n${colonPemBlock}\noutro\n`);
+      writeFileSync(join(ws, 'foo:bar.pem'), `${colonVisibleSentinel}\n${colonPemBlock}\n`);
+      writeFileSync(join(ws, 'foo:bar.PEM'), `${colonVisibleSentinel}\n${colonPemBlock}\n`);
+      writeFileSync(join(ws, 'foo:bar.txt'), `intro\n${colonVisibleSentinel}\n${colonPemBlock}\noutro\n`);
 
       const bigPemInner = 'MIIE_LARGE_2MB_PEM_INNER_SECRET_LINE';
       const bigPemBlock = makeSyntheticPemBlock([bigPemInner, 'MIIE_LARGE_2MB_PEM_INNER_LINE_3']);
@@ -996,14 +997,25 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
         expect(sshRes.output).not.toContain('sub_ssh_secret_leak_888');
       }
 
-      // 1b: colon filenames (`foo:bar.pem`, `foo:bar.PEM`, `foo:bar.txt`) are parsed accurately via rg -0
+      // 1b: colon filenames (`foo:bar.pem`, `foo:bar.PEM`, `foo:bar.txt`) are parsed accurately via rg -0 (and JS fallback)
+      for (const tool of [rgGrep, fbGrep]) {
+        const visibleRes = await tool.execute({ query: colonVisibleSentinel }, ctx);
+        expect(visibleRes.ok).toBe(true);
+        expect(visibleRes.output).not.toContain('foo:bar.pem');
+        expect(visibleRes.output).not.toContain('foo:bar.PEM');
+        expect(visibleRes.output).toContain('foo:bar.txt:');
+      }
+
       const rgColonPem = await rgGrep.execute({ query: colonPemInner }, ctx);
       expect(rgColonPem.ok).toBe(true);
       expect(rgColonPem.output).not.toContain(colonPemInner);
       expect(rgColonPem.output).not.toContain('foo:bar.pem');
       expect(rgColonPem.output).not.toContain('foo:bar.PEM');
-      expect(rgColonPem.output).toContain('foo:bar.txt:');
-      expect(rgColonPem.output).toContain('[REDACTED_PRIVATE_KEY]');
+      if (Bun.which('rg')) {
+        // When `rg` is installed, `rg -0` locates the raw line and re-reads/redacts the colon filename via PEM redaction
+        expect(rgColonPem.output).toContain('foo:bar.txt:');
+        expect(rgColonPem.output).toContain('[REDACTED_PRIVATE_KEY]');
+      }
 
       const fbColonPem = await fbGrep.execute({ query: colonPemInner }, ctx);
       expect(fbColonPem.ok).toBe(true);

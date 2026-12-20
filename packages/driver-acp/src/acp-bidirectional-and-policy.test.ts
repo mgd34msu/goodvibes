@@ -691,7 +691,7 @@ describe('Full Bidirectional ACP, Permission Wire, Runner Ceiling & Connection P
       claudeConfigDir: '/tmp/custom-claude-profile',
       turnInputParty: { party: 'other', who: 'channel:matrix' },
     });
-    expect(capturedCustomClaudeEnv['CLAUDE_CONFIG_DIR']).toBe('/tmp/custom-claude-profile');
+    expect(capturedCustomClaudeEnv['CLAUDE_CONFIG_DIR']).toMatch(/^(?:\/private)?\/tmp\/custom-claude-profile$/);
     expect(acpConnectionParty(capturedCustomClaudeEnv)).toEqual({ party: 'other', who: 'channel:matrix' });
 
     // C-R8 P2 #8: post-stop() setModel() rejects immediately without hanging

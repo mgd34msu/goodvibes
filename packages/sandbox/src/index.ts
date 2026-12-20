@@ -691,7 +691,15 @@ export function assertWithinWorkspace(workspaceRoot: string, targetPath: string)
   const lexicalFull = isAbsolute(targetPath) ? resolve(targetPath) : resolve(root, targetPath);
   const lexEscapesReal = !isPathAtOrInside(lexicalFull, root);
   const lexEscapesLex = !isPathAtOrInside(lexicalFull, lexicalRoot);
-  if (lexEscapesReal && lexEscapesLex) {
+  // On macOS, `/var`, `/tmp`, and `/etc` are OS symlinks to `/private/{var,tmp,etc}`.
+  // When `workspaceRoot` is already canonical (`/private/var/...`) and an absolute `targetPath`
+  // arrives via its lexical alias (`/var/...`), allow the macOS OS-alias variant through lexical
+  // screening — the realpath component check below still enforces strict workspace containment.
+  const lexMatchesMacAlias =
+    process.platform === 'darwin'
+    && isAbsolute(targetPath)
+    && macPathVariants(lexicalFull).some((v) => isPathAtOrInside(v, root) || isPathAtOrInside(v, lexicalRoot));
+  if (lexEscapesReal && lexEscapesLex && !lexMatchesMacAlias) {
     throw new Error(`Path "${targetPath}" escapes workspace root "${root}"`);
   }
   // Resolve symlinks component-by-component BEFORE `..` collapses them!
@@ -1727,8 +1735,24 @@ export function buildSeatbeltProfile(
     ),
   ];
 
+  const filterOwnExecDir = (rawDir: string): string[] => {
+    const abs = resolve(rawDir);
+    const real = resolveRealOrParent(rawDir);
+    if (real === '/' || abs === '/') return [];
+    if (
+      expandedDeniedForFiles.some((d) =>
+        isPathAtOrInside(abs, d, true)
+        || isPathAtOrInside(d, abs, true)
+        || isPathAtOrInside(real, d, true)
+        || isPathAtOrInside(d, real, true),
+      )
+    ) {
+      return [];
+    }
+    return [...new Set([...macPathVariants(abs), ...macPathVariants(real)])];
+  };
   const ownExecDirVariants = ownExecPath
-    ? [...new Set([...filterExtraBind(dirname(ownExecPath), true), ...(ownExecReal ? filterExtraBind(dirname(ownExecReal), true) : [])])]
+    ? [...new Set([...filterOwnExecDir(dirname(ownExecPath)), ...(ownExecReal ? filterOwnExecDir(dirname(ownExecReal)) : [])])]
     : [];
 
   const readAllowSubpaths = [
@@ -1748,6 +1772,9 @@ export function buildSeatbeltProfile(
       '/private/var/run',
       '/var/db',
       '/private/var/db',
+      '/var/select',
+      '/private/var/select',
+      '/private/preboot',
       '/Applications/Xcode.app',
       ...ownExecDirVariants,
       ...cwdVariants,
@@ -1835,6 +1862,7 @@ export function buildSeatbeltProfile(
   }
 
   const readAllowExpr = [
+    '(literal "/")',
     ...readAllowSubpaths.map((p) => `(subpath "${escapeSbplString(p)}")`),
     ...extraRoFileLiterals.map((p) => `(literal "${escapeSbplString(p)}")`),
   ].join(' ');
@@ -1843,6 +1871,8 @@ export function buildSeatbeltProfile(
     ...tmpVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
     ...extraRwVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
     '(literal "/dev/null")',
+    '(literal "/dev/zero")',
+    '(literal "/dev/dtracehelper")',
     '(literal "/dev/tty")',
   ].join(' ');
   const worktreeAllowExpr = cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ');
@@ -1885,16 +1915,25 @@ export function buildSeatbeltProfile(
 
   const machLookupAllowNames = [
     'com.apple.system.logger',
+    'com.apple.system.notification_center',
     'com.apple.system.opendirectoryd.libinfo',
     'com.apple.system.DirectoryService.libinfo_v1',
+    'com.apple.system.syslogd',
     'com.apple.bsd.dirhelper',
+    'com.apple.diagnosticd',
+    'com.apple.logd',
+    'com.apple.cfprefsd.daemon',
+    'com.apple.cfprefsd.agent',
+    'com.apple.dyld.closured',
+    'com.apple.trustd.agent',
+    'com.apple.SecurityServer',
+    'com.apple.CoreServices.coreservicesd',
     ...(!isolateNetwork
       ? [
           'com.apple.SystemConfiguration.configd',
           'com.apple.SystemConfiguration.DNSConfiguration',
           'com.apple.dnssd.service',
           'com.apple.mDNSResponder',
-          'com.apple.trustd.agent',
         ]
       : []),
   ];
@@ -1905,15 +1944,22 @@ export function buildSeatbeltProfile(
     ';; Fail-closed Seatbelt profile: deny all operations unless explicitly allowlisted below.',
     ';; Apple SBPL evaluates last-matching-rule-wins; sensitive deny rules are emitted last.',
     '(deny default)',
+    '(import "system.sb")',
+    '(deny file-write*)',
     '(allow process-exec)',
     '(allow process-fork)',
     '(allow process-info* (target same-sandbox))',
     '(allow sysctl-read)',
     `(allow mach-lookup ${machLookupExpr})`,
     '(allow ipc-posix-shm*)',
+    '(allow ipc-posix-sem*)',
+    '(allow pseudo-tty)',
+    '(allow system-fsctl)',
+    '(allow system-sched)',
     '(allow signal (target same-sandbox))',
     '(allow file-ioctl)',
     '(allow file-map-executable)',
+    '(allow user-preference-read)',
     ...homeMaskReadDenyRules,
     '(allow file-read-metadata)',
     `(allow file-read* ${readAllowExpr})`,

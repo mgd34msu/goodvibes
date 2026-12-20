@@ -481,10 +481,10 @@ export function resolveTuiTheme(
   probedMode?: 'light' | 'dark' | undefined,
 ): TuiThemePalette {
   const noColor = Boolean(env['NO_COLOR']) || env['TERM'] === 'dumb';
-  if (noColor) {
+  const normalized = (themeId ?? 'goodvibes-dark').toLowerCase().trim();
+  if (noColor || normalized === 'plain') {
     return { id: 'plain', name: 'No Color', accent: '', heading: '', muted: '', success: '', warning: '', danger: '', code: '', border: '' };
   }
-  const normalized = (themeId ?? 'goodvibes-dark').toLowerCase().trim();
   if (normalized === 'system' || normalized === 'auto') {
     const colorfgbg = env['COLORFGBG'] ?? '';
     const isLight = probedMode

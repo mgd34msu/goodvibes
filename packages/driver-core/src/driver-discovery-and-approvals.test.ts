@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PolicyGate, reachesProductPastGate } from '@goodvibes/policy';
@@ -546,7 +546,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     expect(patExtracted.targetPaths).toContain('/tmp/secret.txt');
 
     // Regression and security verification tests
-    const customHome = mkdtempSync(join(tmpdir(), 'gv-claude-home-'));
+    const customHome = realpathSync(mkdtempSync(join(tmpdir(), 'gv-claude-home-')));
     try {
       const cfgDir = join(customHome, 'my-claude-cfg');
       const { mkdirSync } = await import('node:fs');

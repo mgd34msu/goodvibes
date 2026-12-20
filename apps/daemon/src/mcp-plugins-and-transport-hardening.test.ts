@@ -816,26 +816,31 @@ describe('Transport hardening: isLoopbackPeerSameUid fail-closed and /api/previe
     });
 
     try {
-      // 1. CRITICAL UX INVARIANT (F-18): Local same-UID loopback browser auto-connect works seamlessly
+      // 1. CRITICAL UX INVARIANT (F-18): Local same-UID loopback browser auto-connect works seamlessly on Linux
+      // (and fails closed on non-Linux hosts where /proc/net/tcp* peer-UID verification is unavailable)
       const htmlResp = await fetch(`${daemon.url}/`);
       expect(htmlResp.status).toBe(200);
       const html = await htmlResp.text();
       const nonceMatch = /<meta\s+name="gv-local-bootstrap"\s+content="([^"]+)">/i.exec(html);
-      expect(nonceMatch).not.toBeNull();
-      const localSessResp = await fetch(`${daemon.url}/api/local-session`, {
-        method: 'POST',
-        headers: {
-          Origin: daemon.url,
-          'Sec-Fetch-Site': 'same-origin',
-          'Sec-Fetch-Mode': 'cors',
-          'Sec-Fetch-Dest': 'empty',
-          'Content-Type': 'application/json',
-          'X-GoodVibes-Local-Bootstrap': nonceMatch![1]!,
-        },
-        body: '{}',
-      });
-      expect(localSessResp.status).toBe(200);
-      expect(localSessResp.headers.get('set-cookie')).toContain('gv_session=');
+      if (process.platform === 'linux') {
+        expect(nonceMatch).not.toBeNull();
+        const localSessResp = await fetch(`${daemon.url}/api/local-session`, {
+          method: 'POST',
+          headers: {
+            Origin: daemon.url,
+            'Sec-Fetch-Site': 'same-origin',
+            'Sec-Fetch-Mode': 'cors',
+            'Sec-Fetch-Dest': 'empty',
+            'Content-Type': 'application/json',
+            'X-GoodVibes-Local-Bootstrap': nonceMatch![1]!,
+          },
+          body: '{}',
+        });
+        expect(localSessResp.status).toBe(200);
+        expect(localSessResp.headers.get('set-cookie')).toContain('gv_session=');
+      } else {
+        expect(nonceMatch).toBeNull();
+      }
 
       // 2. Enable mod-remote-access + WebAuthn step-up for mutations
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {

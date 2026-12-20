@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -14,7 +14,7 @@ describe('shell-ast braces, named-fd redirects, lexing, wrappers, interpreters, 
   let root = '';
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'gv-shell-ast-r10-'));
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'gv-shell-ast-r10-')));
   });
 
   afterEach(() => {

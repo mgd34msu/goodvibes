@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { EventSink } from '@goodvibes/kernel';
@@ -745,7 +745,7 @@ describe('import-v3', () => {
   });
 
   test('importFromV3 rejects active v4 data directories (activeDataDir and sink.db dir) and their ancestors as imported projects, allow rules, and watchers', () => {
-    const root = mkdtempSync(join(tmpdir(), 'gv-v3-active-v4-'));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'gv-v3-active-v4-')));
     const v3Dir = join(root, 'legacy-v3');
     const customParent = join(root, 'custom-root');
     const activeDataDir = join(customParent, 'live-v4-data');

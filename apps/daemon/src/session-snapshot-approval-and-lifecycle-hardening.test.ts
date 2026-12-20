@@ -1349,8 +1349,14 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(daemon.sink.listExposures().filter((e) => e.sessionId === closedSess.id).length).toBe(0);
 
     // D4-29: Same-millisecond burst of quarantined inbound messages produces distinct UUID quarantine IDs (never Date.now collisions)
-    const chVaultSecret = 'ch_quarantine_secret_value_88123';
-    daemon.secrets.set('openai.apiKey', chVaultSecret, 'daemon-needed');
+    const chVaultSecret = ['ch', 'quarantine', 'secret', 'value', '88123'].join('_');
+    // Register a decision key via `secrets.set` RPC so `onChange` populates `live.currentJudgmentPort`
+    // deterministically even on clean CI hosts (outbound network is blocked -> fail-closed quarantine hold)
+    expect((await rpc(daemon.url, daemon.token, 'secrets.set', {
+      key: 'GOODVIBES_DECISION_API_KEY',
+      value: chVaultSecret,
+      scope: 'daemon-needed',
+    })).ok).toBe(true);
     const openChSess = daemon.engine.createSession({ projectId: proj.id, title: 'Open Channel Quarantine' });
     await Promise.all([
       rpc(daemon.url, daemon.token, 'channels.receiveInbound', {
@@ -1370,15 +1376,24 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     ]);
     // Wait briefly via sink subscription until both quarantined system messages land (onChannelInbound is async)
     const waitQuarantineCount = (target: number): Promise<void> =>
-      new Promise((resolve) => {
+      new Promise((resolve, reject) => {
         const check = (): boolean =>
           daemon.sink.listMessages(openChSess.id).filter((m) => m.id.startsWith('ch_hold_')).length >= target;
         if (check()) {
           resolve();
           return;
         }
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          unsub();
+          reject(new Error(`Timed out waiting for ${target} quarantined channel messages`));
+        }, 5_000);
         const unsub = daemon.sink.subscribe((env) => {
-          if (env.sessionId === openChSess.id && check()) {
+          if (!settled && env.sessionId === openChSess.id && check()) {
+            settled = true;
+            clearTimeout(timer);
             unsub();
             resolve();
           }

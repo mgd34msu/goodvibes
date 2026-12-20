@@ -29,6 +29,7 @@ import {
   type CompositorSearchState,
   type ScreenFrame,
 } from './compositor.ts';
+import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { sanitizeImageAlt } from './inline-images.ts';
 import { KeybindingsManager } from './keybindings.ts';
 import type {
@@ -333,6 +334,10 @@ export interface FullScreenTuiDeps {
   readonly subscribeStdin?: ((listener: (chunk: string) => void) => () => void) | undefined;
   readonly paletteProbeTimeoutMs?: number | undefined;
   readonly onReadyController?: ((ctrl: FullScreenTuiController) => void) | undefined;
+  /** When `true`, flush renders synchronously (default for injectable test harnesses); `false` enables 16ms 60fps coalescing in live TTYs. */
+  readonly syncRender?: boolean | undefined;
+  /** Optional scheduler clock/timer hooks for deterministic frame-coalescing tests. */
+  readonly frameSchedulerOptions?: Omit<FrameSchedulerOptions, 'syncRender'> | undefined;
 }
 
 export interface RpcModelCatalogItem {
@@ -421,9 +426,22 @@ export interface TuiSessionState {
   readonly workTreeFocus: WorkTreeFocusController;
   readonly workTreeEvents: LaneEvent[];
   workTreeEventSeq: number;
+  workTreeEventsVersion: number;
   readonly childSessionLanes: Map<string, { readonly lane: string; readonly title: string }>;
   readonly sessionTouchedPaths: Set<string>;
   cachedWorkTree: PaintedWorkTree;
+  workTreeCacheKey?: {
+    readonly eventsVersion: number;
+    readonly eventsSnapshot: readonly LaneEvent[];
+    readonly cols: number;
+    readonly focusRevision: number;
+    readonly isLight: boolean;
+  } | undefined;
+  workspaceModalCache?: {
+    readonly key: string;
+    readonly wmRef: ActiveWorkspaceModal;
+    readonly layer: CompositorModalState;
+  } | undefined;
   readonly compactionHistory: CompactionHistoryEntry[];
   readonly keybindings: KeybindingsManager;
   probedPalette: TerminalPalette | undefined;
@@ -480,6 +498,7 @@ export interface TuiSessionState {
 
 export interface TuiSessionActions {
   readonly renderNow: () => void;
+  readonly scheduleRender?: ((priority?: RenderPriority) => void) | undefined;
   readonly setTransientStatus: (msg: string, ms?: number) => void;
   readonly syncSpinner: () => void;
   readonly stopSubscriptionPoll: () => void;
@@ -719,6 +738,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     workTreeFocus,
     workTreeEvents: [],
     workTreeEventSeq: 0,
+    workTreeEventsVersion: 0,
     childSessionLanes: new Map(),
     sessionTouchedPaths: new Set(),
     cachedWorkTree: { lines: [], blocks: [] },
@@ -817,6 +837,7 @@ export function persistSessionFolds(s: TuiSessionState, sessionId: string): void
 
 export function pushWorkTreeEvent(s: TuiSessionState, ev: LaneEvent): number {
   s.workTreeEvents.push(ev);
+  s.workTreeEventsVersion += 1;
   if (s.workTreeEvents.length > MAX_WORK_TREE_EVENTS) {
     const overflow = s.workTreeEvents.length - MAX_WORK_TREE_EVENTS;
     s.workTreeEvents.splice(0, overflow);
@@ -970,6 +991,7 @@ export function hydrateSessionTranscript(s: TuiSessionState, sessionId: string):
   s.transcriptBlocks.length = 0;
   s.transcriptLines.length = 0;
   s.workTreeEvents.length = 0;
+  s.workTreeEventsVersion += 1;
   const initialMessages = s.client.getState().messagesBySession[sessionId] ?? [];
   const theme = getTuiTheme(s);
   const { cols } = s.getSize();

@@ -684,9 +684,28 @@ export class TerminalBuffer {
   dirtyRows: boolean[];
   private sharedRows: boolean[];
 
-  constructor(width: number, height: number) {
+  constructor(width: number, height: number, initialRows?: readonly Line[] | undefined) {
     this.width = clampTerminalDimension(width, 1);
     this.height = clampTerminalDimension(height, 1);
+    if (initialRows && initialRows.length === this.height) {
+      this.cells = new Array<Line>(this.height);
+      this.sharedRows = new Array<boolean>(this.height);
+      for (let y = 0; y < this.height; y += 1) {
+        const incoming = initialRows[y]!;
+        if (incoming.length === this.width) {
+          this.cells[y] = incoming;
+          this.sharedRows[y] = true;
+        } else {
+          const row = Array.from({ length: this.width }, (_, x) =>
+            x < incoming.length ? cloneCell(incoming[x]!) : createEmptyCell(),
+          );
+          this.cells[y] = row;
+          this.sharedRows[y] = false;
+        }
+      }
+      this.dirtyRows = new Array<boolean>(this.height).fill(true);
+      return;
+    }
     this.cells = Array.from({ length: this.height }, () =>
       Array.from({ length: this.width }, () => createEmptyCell()),
     );
@@ -1005,24 +1024,33 @@ export class DiffEngine {
       }
       const newRow = newBuf.cells[y]!;
       const oldRow = fullRedraw ? null : oldBuf!.cells[y]!;
+      if (oldRow === newRow) {
+        continue;
+      }
 
       for (let x = 0; x < newBuf.width; x += 1) {
         const nc = newRow[x]!;
-        if (nc.char === '') {
+        const rawCh = nc.char;
+        const isAsciiPrintable = rawCh.length === 1 && rawCh.charCodeAt(0) >= 0x20 && rawCh.charCodeAt(0) <= 0x7e;
+        if (isAsciiPrintable) {
+          if (oldRow && cellsVisuallyEqual(oldRow[x]!, nc)) {
+            continue;
+          }
+        } else if (rawCh === '') {
           const prevCell = x > 0 ? newRow[x - 1] : undefined;
           if (prevCell && prevCell.char !== '' && getDisplayWidth(sanitizeCellChar(prevCell.char)) > 1) {
             // Wide-glyph continuation cell: terminal cursor already advanced 2 cols on lead cell
             continue;
           }
         }
-        const safeChar = nc.char === '' ? ' ' : sanitizeCellChar(nc.char);
-        const isWideLead = getDisplayWidth(safeChar) > 1;
+        const safeChar = isAsciiPrintable ? rawCh : (rawCh === '' ? ' ' : sanitizeCellChar(rawCh));
+        const isWideLead = isAsciiPrintable ? false : getDisplayWidth(safeChar) > 1;
         const contChanged =
           isWideLead
           && oldRow !== null
           && x + 1 < newBuf.width
           && !cellsVisuallyEqual(oldRow[x + 1]!, newRow[x + 1]!);
-        if (oldRow && cellsVisuallyEqual(oldRow[x]!, nc) && nc.char !== '' && !contChanged) {
+        if (!isAsciiPrintable && oldRow && cellsVisuallyEqual(oldRow[x]!, nc) && rawCh !== '' && !contChanged) {
           continue;
         }
 

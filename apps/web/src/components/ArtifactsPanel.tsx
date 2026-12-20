@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Copy, Download, FileCode2, X } from 'lucide-react';
 import type { MessageRecord } from '@goodvibes/contracts';
-import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
@@ -67,21 +67,7 @@ export function ArtifactsPanel(props: {
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default' });
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
+  useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default', onEscape: onClose });
 
   if (!open) return null;
 

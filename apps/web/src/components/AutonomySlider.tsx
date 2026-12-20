@@ -1,12 +1,15 @@
 import type { CSSProperties, ReactNode } from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Flame, Shield } from 'lucide-react';
 import {
   AUTONOMY_LEVELS,
   AUTONOMY_LEVEL_SPECS,
   type AutonomyLevel,
 } from '@goodvibes/contracts';
-import { ConfirmDialog } from './Overlays.tsx';
+
+const ConfirmDialog = lazy(() =>
+  import('./Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })),
+);
 
 export function AutonomySlider(props: {
   readonly value: AutonomyLevel;
@@ -211,24 +214,28 @@ export function AutonomySlider(props: {
         )}
       </div>
 
-      <ConfirmDialog
-        open={pendingYolo}
-        title="Enable YOLO! Autonomy Mode?"
-        message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. Continue?"
-        confirmLabel="Enable YOLO!"
-        danger
-        onCancel={() => {
-          setPendingYolo(false);
-          setDraftLevel(null);
-        }}
-        onConfirm={() => {
-          setPendingYolo(false);
-          setDraftLevel(null);
-          if (props.disabled) return;
-          if (props.value === 'yolo' && !inFlightRef.current && queuedLevelRef.current === null) return;
-          dispatchSerialized('yolo');
-        }}
-      />
+      {pendingYolo && (
+        <Suspense fallback={null}>
+          <ConfirmDialog
+            open={pendingYolo}
+            title="Enable YOLO! Autonomy Mode?"
+            message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. Continue?"
+            confirmLabel="Enable YOLO!"
+            danger
+            onCancel={() => {
+              setPendingYolo(false);
+              setDraftLevel(null);
+            }}
+            onConfirm={() => {
+              setPendingYolo(false);
+              setDraftLevel(null);
+              if (props.disabled) return;
+              if (props.value === 'yolo' && !inFlightRef.current && queuedLevelRef.current === null) return;
+              dispatchSerialized('yolo');
+            }}
+          />
+        </Suspense>
+      )}
     </>
   );
 }

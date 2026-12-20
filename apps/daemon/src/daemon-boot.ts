@@ -54,6 +54,12 @@ import type {
   DaemonOptions,
 } from './daemon-context.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+export {
+  createDaemonBootTimer,
+  type DaemonBootPhase,
+  type DaemonBootTimer,
+  type DaemonBootTiming,
+} from './daemon-perf.ts';
 
 export const DAEMON_VERSION: string = (() => {
   try {

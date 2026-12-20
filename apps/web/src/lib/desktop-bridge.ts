@@ -36,10 +36,68 @@ export type DaemonWsUrlValidation =
       readonly error: string;
     };
 
+export interface DaemonReadyEvent {
+  readonly url: string;
+  readonly wsUrl: string;
+}
+
+export interface DaemonBootErrorEvent {
+  readonly message: string;
+  readonly logTail: string;
+}
+
+export interface DaemonBootDiagnostics {
+  readonly logPath: string;
+  readonly lastError: string | null;
+  readonly tailLines: readonly string[];
+  readonly daemonAlive: boolean;
+}
+
+export interface RestartLocalDaemonResult {
+  readonly ok: boolean;
+  readonly message: string;
+  readonly url: string | null;
+  readonly wsUrl: string | null;
+  readonly logPath: string;
+  readonly lastError: string | null;
+  readonly tailLines: readonly string[];
+  readonly daemonAlive: boolean;
+}
+
+export interface DesktopDaemonEventHandlers {
+  readonly onReady?: ((event: DaemonReadyEvent) => void) | undefined;
+  readonly onBootError?: ((event: DaemonBootErrorEvent) => void) | undefined;
+}
+
+export interface DesktopMenuEventHandlers {
+  readonly onOpenSettings?: (() => void) | undefined;
+  readonly onToggleInspector?: (() => void) | undefined;
+}
+
+export interface WaitForDesktopDaemonOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly fallbackPollIntervalMs?: number | undefined;
+}
+
+export type WaitForDesktopDaemonResult =
+  | {
+      readonly status: 'ready';
+      readonly info: DaemonDiscoveryInfo;
+    }
+  | {
+      readonly status: 'boot-error';
+      readonly error: DaemonBootErrorEvent;
+    }
+  | {
+      readonly status: 'timeout' | 'aborted';
+    };
+
 export interface ResolvedDaemonConnection {
   readonly wsUrl: string;
   readonly token?: string | undefined;
   readonly discoveryPending?: boolean | undefined;
+  readonly bootError?: DaemonBootErrorEvent | undefined;
   readonly blockedExternalWs?: {
     readonly wsUrl: string;
     readonly token?: string | undefined;
@@ -51,6 +109,14 @@ declare global {
   interface Window {
     __TAURI_INTERNALS__?: {
       invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+    };
+    __TAURI__?: {
+      event?: {
+        listen?: (
+          event: string,
+          handler: (ev: { readonly payload?: unknown }) => void,
+        ) => Promise<() => void> | (() => void);
+      };
     };
   }
 }
@@ -265,46 +331,19 @@ export async function resolveDaemonConnection(opts?: {
   }
 
   if (isTauriDesktop()) {
-    // Retry briefly so an auto-started local daemon has time to write daemon.json on cold boot
-    for (let attempt = 0; attempt < 16; attempt += 1) {
-      if (signal?.aborted) break;
-      try {
-        const info = await invokeTauri<DaemonDiscoveryInfo>('discover_daemon');
-        if (signal?.aborted) break;
-        if (info?.wsUrl) {
-          const validated = validateDaemonWsUrl(info.wsUrl);
-          if (validated.ok) {
-            if (validated.isLoopback) {
-              lastDiscoveredLocalDaemonWsUrl = validated.wsUrl;
-            }
-            return {
-              wsUrl: validated.wsUrl,
-              token: info.token,
-              ...(blockedExternalWs ? { blockedExternalWs } : {}),
-            };
-          }
-        }
-      } catch {
-        // Wait briefly before retrying
-      }
-      if (attempt < 15 && !signal?.aborted) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            signal?.removeEventListener('abort', onAbort);
-            resolve();
-          }, 250);
-          const onAbort = (): void => {
-            clearTimeout(timer);
-            resolve();
-          };
-          signal?.addEventListener('abort', onAbort, { once: true });
-        });
-      }
+    const waited = await waitForDesktopDaemon({ signal });
+    if (waited.status === 'ready') {
+      return {
+        wsUrl: waited.info.wsUrl,
+        token: waited.info.token,
+        ...(blockedExternalWs ? { blockedExternalWs } : {}),
+      };
     }
     return {
       wsUrl: 'ws://127.0.0.1:4878/ws',
       token: blockedExternalWs ? undefined : queryToken,
       discoveryPending: true,
+      ...(waited.status === 'boot-error' ? { bootError: waited.error } : {}),
       ...(blockedExternalWs ? { blockedExternalWs } : {}),
     };
   }
@@ -577,6 +616,221 @@ export async function startLocalDaemon(): Promise<string> {
   }
   const msg = await invokeTauri<string>('start_local_daemon');
   return msg ?? 'Daemon start requested';
+}
+
+function normalizeDaemonBootDiagnostics(raw: unknown): DaemonBootDiagnostics | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const lastErr = typeof obj['lastError'] === 'string' && obj['lastError'].trim() ? obj['lastError'] : null;
+  return {
+    logPath: typeof obj['logPath'] === 'string' ? obj['logPath'] : '',
+    lastError: lastErr,
+    tailLines: Array.isArray(obj['tailLines']) ? obj['tailLines'].filter((l): l is string => typeof l === 'string') : [],
+    daemonAlive: obj['daemonAlive'] === true,
+  };
+}
+
+export async function getDaemonBootDiagnostics(): Promise<DaemonBootDiagnostics | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return normalizeDaemonBootDiagnostics(await invokeTauri<unknown>('get_daemon_boot_diagnostics'));
+  } catch {
+    return null;
+  }
+}
+
+export async function restartLocalDaemon(): Promise<RestartLocalDaemonResult | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    const raw = await invokeTauri<unknown>('restart_local_daemon');
+    const diag = normalizeDaemonBootDiagnostics(raw);
+    if (!diag || !raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    return {
+      ok: obj['ok'] === true,
+      message: typeof obj['message'] === 'string' ? obj['message'] : '',
+      url: typeof obj['url'] === 'string' && obj['url'].trim() ? obj['url'] : null,
+      wsUrl: typeof obj['wsUrl'] === 'string' && obj['wsUrl'].trim() ? obj['wsUrl'] : null,
+      ...diag,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseDaemonReadyPayload(raw: unknown): DaemonReadyEvent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const wsUrl = typeof obj['wsUrl'] === 'string' ? obj['wsUrl'].trim() : '';
+  const url = typeof obj['url'] === 'string' ? obj['url'].trim() : '';
+  return wsUrl || url ? { url, wsUrl } : null;
+}
+
+function parseDaemonBootErrorPayload(raw: unknown): DaemonBootErrorEvent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const message = typeof obj['message'] === 'string' ? obj['message'].trim() : '';
+  const logTail = typeof obj['logTail'] === 'string' ? obj['logTail'] : '';
+  return message || logTail ? { message: message || 'Local daemon failed to start.', logTail } : null;
+}
+
+function subscribeDesktopEvent(
+  eventName: string,
+  deliver: (raw: unknown) => void,
+  dedupeKey?: (raw: unknown) => string,
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  let disposed = false;
+  const unsubs: Array<() => void> = [];
+  let hasDual = false;
+  let lastKey = '';
+  let lastAt = 0;
+
+  const fire = (raw: unknown): void => {
+    if (disposed) return;
+    if (hasDual) {
+      const key = dedupeKey ? dedupeKey(raw) : '';
+      const now = Date.now();
+      if (key === lastKey && now - lastAt < 50) return;
+      lastKey = key;
+      lastAt = now;
+    }
+    deliver(raw);
+  };
+
+  if (typeof window.addEventListener === 'function' && typeof window.removeEventListener === 'function') {
+    const onDom = (ev: Event): void => fire((ev as CustomEvent<unknown>).detail);
+    window.addEventListener(eventName, onDom);
+    unsubs.push(() => window.removeEventListener(eventName, onDom));
+  }
+
+  const tauriListen = window.__TAURI__?.event?.listen;
+  if (typeof tauriListen === 'function') {
+    try {
+      const res = tauriListen(eventName, (ev) => fire(ev?.payload));
+      hasDual = true;
+      if (typeof res === 'function') unsubs.push(res);
+      else if (res && typeof res.then === 'function') {
+        void res.then((u) => { if (disposed) u(); else unsubs.push(u); }).catch(() => {});
+      }
+    } catch { /* ignore */ }
+  }
+
+  return () => {
+    disposed = true;
+    for (const u of unsubs) {
+      try { u(); } catch { /* ignore */ }
+    }
+    unsubs.length = 0;
+  };
+}
+
+/** Subscribe to `goodvibes:daemon-ready` and `goodvibes:daemon-boot-error` desktop push events. */
+export function subscribeDesktopDaemonEvents(handlers: DesktopDaemonEventHandlers): () => void {
+  const unsubs: Array<() => void> = [];
+  if (handlers.onReady) {
+    const fn = handlers.onReady;
+    unsubs.push(subscribeDesktopEvent(
+      'goodvibes:daemon-ready',
+      (raw) => { const p = parseDaemonReadyPayload(raw); if (p) fn(p); },
+      (raw) => { const p = parseDaemonReadyPayload(raw); return p ? `${p.wsUrl}|${p.url}` : ''; },
+    ));
+  }
+  if (handlers.onBootError) {
+    const fn = handlers.onBootError;
+    unsubs.push(subscribeDesktopEvent(
+      'goodvibes:daemon-boot-error',
+      (raw) => { const p = parseDaemonBootErrorPayload(raw); if (p) fn(p); },
+      (raw) => { const p = parseDaemonBootErrorPayload(raw); return p ? `${p.message}|${p.logTail}` : ''; },
+    ));
+  }
+  return () => { for (const u of unsubs) u(); };
+}
+
+/** Subscribe to `goodvibes:open-settings` and `goodvibes:toggle-inspector` native menu events. */
+export function subscribeDesktopMenuEvents(handlers: DesktopMenuEventHandlers): () => void {
+  const unsubs: Array<() => void> = [];
+  if (handlers.onOpenSettings) {
+    const fn = handlers.onOpenSettings;
+    unsubs.push(subscribeDesktopEvent('goodvibes:open-settings', () => fn()));
+  }
+  if (handlers.onToggleInspector) {
+    const fn = handlers.onToggleInspector;
+    unsubs.push(subscribeDesktopEvent('goodvibes:toggle-inspector', () => fn()));
+  }
+  return () => { for (const u of unsubs) u(); };
+}
+
+/**
+ * Wait for the local Tauri desktop daemon to become discoverable.
+ * Resolves immediately on `goodvibes:daemon-ready` or `goodvibes:daemon-boot-error` push events,
+ * keeping only a short fallback poll if no push arrives before `timeoutMs`.
+ */
+export async function waitForDesktopDaemon(
+  opts?: WaitForDesktopDaemonOptions,
+): Promise<WaitForDesktopDaemonResult> {
+  const signal = opts?.signal;
+  if (signal?.aborted) return { status: 'aborted' };
+  if (!isTauriDesktop()) return { status: 'timeout' };
+
+  const timeoutMs = opts?.timeoutMs ?? 4000;
+  const pollMs = opts?.fallbackPollIntervalMs ?? 500;
+  if (timeoutMs <= 0) return { status: 'timeout' };
+
+  return new Promise<WaitForDesktopDaemonResult>((resolve) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let probing = false;
+
+    const finish = (result: WaitForDesktopDaemonResult): void => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer !== null) clearTimeout(pollTimer);
+      clearTimeout(timeoutTimer);
+      unsub();
+      signal?.removeEventListener('abort', onAbort);
+      resolve(result);
+    };
+
+    const onAbort = (): void => finish({ status: 'aborted' });
+
+    const runProbe = async (): Promise<void> => {
+      if (settled || probing) return;
+      probing = true;
+      try {
+        const info = await discoverLocalDaemon();
+        if (!settled && info) {
+          finish({ status: 'ready', info });
+          return;
+        }
+      } finally {
+        probing = false;
+      }
+      if (!settled && pollMs > 0) {
+        pollTimer = setTimeout(() => { pollTimer = null; void runProbe(); }, pollMs);
+      }
+    };
+
+    const unsub = subscribeDesktopDaemonEvents({
+      onReady: (ev) => {
+        if (settled) return;
+        void discoverLocalDaemon().then((info) => {
+          if (settled) return;
+          if (info) { finish({ status: 'ready', info }); return; }
+          const v = validateDaemonWsUrl(ev.wsUrl || ev.url);
+          if (v.ok) {
+            if (v.isLoopback) lastDiscoveredLocalDaemonWsUrl = v.wsUrl;
+            finish({ status: 'ready', info: { ...(ev.url ? { url: ev.url } : {}), wsUrl: v.wsUrl } });
+          }
+        });
+      },
+      onBootError: (error) => finish({ status: 'boot-error', error }),
+    });
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timeoutTimer = setTimeout(() => finish({ status: 'timeout' }), timeoutMs);
+    void runProbe();
+  });
 }
 
 export async function getDesktopInfo(): Promise<DesktopInfo | null> {

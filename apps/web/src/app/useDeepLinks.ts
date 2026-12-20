@@ -13,8 +13,7 @@ import {
 import {
   getPushOwnerScope,
   resolvePushHostScope,
-  syncPushSubscriptionChange,
-} from '../lib/push-client.ts';
+} from '../lib/push-scope.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isMobileViewport } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -309,7 +308,14 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           ownerEnvId = 'default';
         }
         if (ownerClient) {
-          void syncPushSubscriptionChange(ownerClient, data.subscription, { envId: ownerEnvId }).catch(() => {});
+          const targetClient = ownerClient;
+          const targetEnvId = ownerEnvId;
+          const sub = data.subscription;
+          void import('../lib/push-client.ts')
+            .then(({ syncPushSubscriptionChange }) =>
+              syncPushSubscriptionChange(targetClient, sub, { envId: targetEnvId }),
+            )
+            .catch(() => {});
         }
       }
     };

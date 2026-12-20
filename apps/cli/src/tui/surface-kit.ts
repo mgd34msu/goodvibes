@@ -356,6 +356,28 @@ export class SurfaceCanvas {
   }
 }
 
+export type ModalSizePreset = 'compact' | 'standard' | 'tall' | 'workspace';
+
+const MODAL_SIZE_PRESET_SPECS: Readonly<Record<ModalSizePreset, { readonly frac: number; readonly min: number; readonly max: number }>> = {
+  compact: { frac: 0.55, min: 13, max: 18 },
+  standard: { frac: 0.70, min: 18, max: 26 },
+  tall: { frac: 0.80, min: 22, max: 32 },
+  workspace: { frac: 0.88, min: 26, max: 40 },
+};
+
+/**
+ * Deterministic viewport-derived modal height (`ModalSizePreset`) independent of transient
+ * filter counts, async catalog loads, tab switches, or status/confirmation notices.
+ */
+export function fitModalPresetHeight(screenRowsRaw: number, preset: ModalSizePreset): number {
+  const screenRows = clampTerminalDimension(screenRowsRaw, 1);
+  const topY = Math.min(Math.max(0, screenRows - 1), Math.max(1, Math.round(screenRows * 0.08)));
+  const maxH = Math.max(1, Math.min(Math.max(1, screenRows - 2), Math.max(5, screenRows - 2 * topY)));
+  const spec = MODAL_SIZE_PRESET_SPECS[preset];
+  const target = Math.max(spec.min, Math.min(spec.max, Math.round(screenRows * spec.frac)));
+  return Math.max(Math.min(5, maxH), Math.min(maxH, target));
+}
+
 export interface ModalGeometry {
   readonly x: number;
   readonly y: number;

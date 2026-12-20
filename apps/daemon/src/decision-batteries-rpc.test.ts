@@ -77,7 +77,19 @@ function startMockSystemOneServer() {
 }
 
 describe('Full Platform Decision Registry, Wired Domain Batteries, Calibrate CLI & Daemon RPCs', () => {
-  test('all 62 spine + domain System One batteries register via daemon startup imports', () => {
+  test('all 62 spine + domain System One batteries register across spine and lazy opt-in domain modules', async () => {
+    // Opt-in modules are lazily loaded on demand (WL-P1-G5-03); load domain battery modules to verify full registry coverage.
+    await Promise.all([
+      import('@goodvibes/mod-memory'),
+      import('@goodvibes/mod-knowledge'),
+      import('@goodvibes/mod-payments'),
+      import('@goodvibes/mod-contracts'),
+      import('@goodvibes/mod-browser'),
+      import('@goodvibes/mod-email'),
+      import('@goodvibes/mod-hooks'),
+      import('@goodvibes/mod-occasions'),
+      import('@goodvibes/mod-owner-profile'),
+    ]);
     const names = new Set(platformDecisionRegistry.list().map((d) => d.name));
     expect(names.size).toBeGreaterThanOrEqual(62);
     for (const required of [

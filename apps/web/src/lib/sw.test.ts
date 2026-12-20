@@ -300,20 +300,24 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     const sw = createSwHarness();
     await sw.caches.open('goodvibes-v4-shell-v1');
     await sw.caches.open('goodvibes-v4-assets-v1');
+    await sw.caches.open('goodvibes-v4-shell-v2');
+    await sw.caches.open('goodvibes-v4-assets-v2');
     await sw.caches.open('third-party-cache');
 
     await sw.dispatchInstall();
     expect(sw.skipWaitingCalled).toBe(true);
-    const shell = await sw.caches.open('goodvibes-v4-shell-v2');
+    const shell = await sw.caches.open('goodvibes-v4-shell-v3');
     expect((await shell.keys()).length).toBe(4);
 
     await sw.dispatchActivate();
     expect(sw.claimedCalled).toBe(true);
     const remaining = await sw.caches.keys();
-    expect(remaining).toContain('goodvibes-v4-shell-v2');
+    expect(remaining).toContain('goodvibes-v4-shell-v3');
     expect(remaining).toContain('third-party-cache');
     expect(remaining).not.toContain('goodvibes-v4-shell-v1');
     expect(remaining).not.toContain('goodvibes-v4-assets-v1');
+    expect(remaining).not.toContain('goodvibes-v4-shell-v2');
+    expect(remaining).not.toContain('goodvibes-v4-assets-v2');
   });
 
   test('never intercepts or caches API, MCP, auth, health, Vite dev modules, cross-origin, or authenticated URLs', async () => {
@@ -364,7 +368,7 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     expect(await first.response?.text()).toBe('console.log("asset")');
     expect(networkCalls).toBe(1);
 
-    const assetCache = await sw.caches.open('goodvibes-v4-assets-v2');
+    const assetCache = await sw.caches.open('goodvibes-v4-assets-v3');
     const opsBeforeSecond = assetCache.ops.length;
     const second = await sw.dispatchFetch('https://gv.example/assets/index-abc.js');
     expect(second.intercepted).toBe(true);
@@ -376,6 +380,15 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     // private/no-store asset must NOT be stored in cache
     await sw.dispatchFetch('https://gv.example/assets/private.js');
     expect(await assetCache.match('https://gv.example/assets/private.js')).toBeUndefined();
+
+    // SPA HTML fallback or MIME-mismatched response for a missing lazy chunk must NEVER be cached
+    sw.setFetchHandler(async () =>
+      makeBasicResponse('<!doctype html><html>index</html>', {
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+    );
+    await sw.dispatchFetch('https://gv.example/assets/ChatView-OLDHASH.js');
+    expect(await assetCache.match('https://gv.example/assets/ChatView-OLDHASH.js')).toBeUndefined();
   });
 
   test('navigation caches only text/html under canonical /index.html and serves offline fallback when uncached', async () => {
@@ -383,7 +396,7 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     sw.setFetchHandler(async () => makeBasicResponse('{"not":"html"}', { headers: { 'content-type': 'application/json' } }));
 
     await sw.dispatchFetch('https://gv.example/chat', { mode: 'navigate' });
-    const shell = await sw.caches.open('goodvibes-v4-shell-v2');
+    const shell = await sw.caches.open('goodvibes-v4-shell-v3');
     expect(await shell.match('/index.html')).toBeUndefined();
 
     // When offline and uncached, returns 503 offline HTML document
@@ -547,7 +560,7 @@ describe('apps/web/public/sw.js service line & push parity', () => {
   test('loopback origins never precache, cache, or serve stale/nonce-less HTML shells across daemon restarts', async () => {
     const sw = createSwHarness('http://127.0.0.1:4878');
     // Seed a legacy stale nonce-less shell entry to ensure activate purges it
-    const shell = await sw.caches.open('goodvibes-v4-shell-v2');
+    const shell = await sw.caches.open('goodvibes-v4-shell-v3');
     await shell.put('/index.html', makeBasicResponse('<html>stale nonce-less</html>', { headers: { 'content-type': 'text/html' } }));
     await shell.put('/', makeBasicResponse('<html>stale root</html>', { headers: { 'content-type': 'text/html' } }));
 

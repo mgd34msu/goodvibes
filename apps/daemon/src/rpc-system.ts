@@ -43,6 +43,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.ts';
+import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
@@ -1624,21 +1625,18 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'daemon.transport.metrics',
     riskClass: 'read',
-    description: 'Inspect WebSocket fanout memoization, SSE stream count, and EffectWorker concurrency metrics',
+    description: 'Inspect WebSocket fanout memoization, SSE stream count, EffectWorker concurrency, boot timing, and RPC latency metrics',
     inputSchema: z.object({}).optional(),
-    handler: async () => ({
-      ws: live.hub?.getMetrics() ?? {
-        connectedClients: 0,
-        subscribedClients: 0,
-        memoizedSerializationHits: 0,
-        memoizedSerializationMisses: 0,
-        broadcastDeliveries: 0,
-      },
-      sseClients: auth.activeSseClients.size,
-      wsOutboxes: auth.activeWsOutboxes.size,
-      wsEventsDropped: auth.getWsEventsDropped(),
-      outboxWorker: engine.getOutboxWorkerStats(),
-    }),
+    handler: async () => buildTransportMetricsSnapshot(daemon),
+  });
+
+  ctx.registerRpc({
+    method: 'daemon.perf.metrics',
+    riskClass: 'read',
+    exposure: 'ui',
+    description: 'Inspect daemon cold-start boot timings, RPC latency metrics, and control-plane budget violations',
+    inputSchema: z.object({}).optional(),
+    handler: async () => buildDaemonPerfMetricsSnapshot(daemon),
   });
 
   ctx.registerRpc({

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
-import { highlightCodeLines } from '../lib/highlight.ts';
+import { highlightCodeLines, highlightCodeLinesAsync } from '../lib/highlight.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
 import {
   AttemptComparison,
@@ -175,9 +175,9 @@ describe('MarkdownMessage security guards & highlight auto-detect', () => {
     expect(pngHtml).toContain('data:image/png;base64,iVBORw0KGgo=');
   });
 
-  test('highlightCodeLines auto-detects untagged completed code blocks but skips auto-detect when disabled', () => {
+  test('highlightCodeLinesAsync auto-detects untagged completed code blocks but skips auto-detect when disabled', async () => {
     const tsCode = 'export interface User { readonly id: string; }\nexport function greet(u: User): string { return u.id; }';
-    const auto = highlightCodeLines(tsCode, undefined, { autoDetect: true });
+    const auto = await highlightCodeLinesAsync(tsCode, undefined, { autoDetect: true });
     expect(auto.language).not.toBe('plaintext');
     const streaming = highlightCodeLines(tsCode, undefined, { autoDetect: false });
     expect(streaming.language).toBe('plaintext');

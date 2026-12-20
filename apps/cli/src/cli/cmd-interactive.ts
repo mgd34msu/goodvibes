@@ -485,6 +485,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       commands,
       slashMap,
       initialPluginCommands,
+      syncRender: false,
       getEffectiveTheme: (tid, probedMode) => resolveTuiTheme(tid, parsed.noColor ? { ...process.env, NO_COLOR: '1' } : process.env, dataDir, probedMode),
       executeLine: async (line, io) => {
         const prevConfirm = state.activeConfirmDirectSshExec;

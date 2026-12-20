@@ -1,63 +1,34 @@
-import hljs from 'highlight.js/lib/core';
-import bash from 'highlight.js/lib/languages/bash';
-import c from 'highlight.js/lib/languages/c';
-import cpp from 'highlight.js/lib/languages/cpp';
-import css from 'highlight.js/lib/languages/css';
-import diff from 'highlight.js/lib/languages/diff';
-import dockerfile from 'highlight.js/lib/languages/dockerfile';
-import go from 'highlight.js/lib/languages/go';
-import graphql from 'highlight.js/lib/languages/graphql';
-import ini from 'highlight.js/lib/languages/ini';
-import java from 'highlight.js/lib/languages/java';
-import javascript from 'highlight.js/lib/languages/javascript';
-import json from 'highlight.js/lib/languages/json';
-import kotlin from 'highlight.js/lib/languages/kotlin';
-import markdown from 'highlight.js/lib/languages/markdown';
-import php from 'highlight.js/lib/languages/php';
-import plaintext from 'highlight.js/lib/languages/plaintext';
-import python from 'highlight.js/lib/languages/python';
-import ruby from 'highlight.js/lib/languages/ruby';
-import rust from 'highlight.js/lib/languages/rust';
-import shell from 'highlight.js/lib/languages/shell';
-import sql from 'highlight.js/lib/languages/sql';
-import swift from 'highlight.js/lib/languages/swift';
-import typescript from 'highlight.js/lib/languages/typescript';
-import xml from 'highlight.js/lib/languages/xml';
-import yaml from 'highlight.js/lib/languages/yaml';
+import type { HLJSApi, LanguageFn } from 'highlight.js';
 
-let registered = false;
+const LANGUAGE_LOADERS: Readonly<Record<string, () => Promise<{ readonly default: LanguageFn }>>> = {
+  typescript: () => import('highlight.js/lib/languages/typescript'),
+  javascript: () => import('highlight.js/lib/languages/javascript'),
+  json: () => import('highlight.js/lib/languages/json'),
+  bash: () => import('highlight.js/lib/languages/bash'),
+  shell: () => import('highlight.js/lib/languages/shell'),
+  python: () => import('highlight.js/lib/languages/python'),
+  rust: () => import('highlight.js/lib/languages/rust'),
+  go: () => import('highlight.js/lib/languages/go'),
+  sql: () => import('highlight.js/lib/languages/sql'),
+  css: () => import('highlight.js/lib/languages/css'),
+  xml: () => import('highlight.js/lib/languages/xml'),
+  markdown: () => import('highlight.js/lib/languages/markdown'),
+  yaml: () => import('highlight.js/lib/languages/yaml'),
+  diff: () => import('highlight.js/lib/languages/diff'),
+  dockerfile: () => import('highlight.js/lib/languages/dockerfile'),
+  ini: () => import('highlight.js/lib/languages/ini'),
+  c: () => import('highlight.js/lib/languages/c'),
+  cpp: () => import('highlight.js/lib/languages/cpp'),
+  java: () => import('highlight.js/lib/languages/java'),
+  ruby: () => import('highlight.js/lib/languages/ruby'),
+  php: () => import('highlight.js/lib/languages/php'),
+  swift: () => import('highlight.js/lib/languages/swift'),
+  kotlin: () => import('highlight.js/lib/languages/kotlin'),
+  graphql: () => import('highlight.js/lib/languages/graphql'),
+  plaintext: () => import('highlight.js/lib/languages/plaintext'),
+};
 
-function ensureRegistered(): void {
-  if (registered) return;
-  registered = true;
-  hljs.registerLanguage('typescript', typescript);
-  hljs.registerLanguage('javascript', javascript);
-  hljs.registerLanguage('json', json);
-  hljs.registerLanguage('bash', bash);
-  hljs.registerLanguage('shell', shell);
-  hljs.registerLanguage('python', python);
-  hljs.registerLanguage('rust', rust);
-  hljs.registerLanguage('go', go);
-  hljs.registerLanguage('sql', sql);
-  hljs.registerLanguage('css', css);
-  hljs.registerLanguage('xml', xml);
-  hljs.registerLanguage('markdown', markdown);
-  hljs.registerLanguage('yaml', yaml);
-  hljs.registerLanguage('diff', diff);
-  hljs.registerLanguage('dockerfile', dockerfile);
-  hljs.registerLanguage('ini', ini);
-  hljs.registerLanguage('c', c);
-  hljs.registerLanguage('cpp', cpp);
-  hljs.registerLanguage('java', java);
-  hljs.registerLanguage('ruby', ruby);
-  hljs.registerLanguage('php', php);
-  hljs.registerLanguage('swift', swift);
-  hljs.registerLanguage('kotlin', kotlin);
-  hljs.registerLanguage('graphql', graphql);
-  hljs.registerLanguage('plaintext', plaintext);
-}
-
-const LANGUAGE_ALIASES: Record<string, string> = {
+const LANGUAGE_ALIASES: Readonly<Record<string, string>> = {
   ts: 'typescript',
   tsx: 'typescript',
   mts: 'typescript',
@@ -97,23 +68,97 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   txt: 'plaintext',
 };
 
-export const REGISTERED_LANGUAGES: readonly string[] = [
-  'typescript', 'javascript', 'json', 'bash', 'shell', 'python', 'rust', 'go',
-  'sql', 'css', 'xml', 'markdown', 'yaml', 'diff', 'dockerfile', 'ini',
-  'c', 'cpp', 'java', 'ruby', 'php', 'swift', 'kotlin', 'graphql', 'plaintext',
+export const REGISTERED_LANGUAGES: readonly string[] = Object.keys(LANGUAGE_LOADERS);
+
+const REGISTERED_LANGUAGE_SET: ReadonlySet<string> = new Set(REGISTERED_LANGUAGES);
+
+const AUTO_DETECT_CANDIDATES: readonly string[] = [
+  'typescript',
+  'javascript',
+  'python',
+  'rust',
+  'go',
+  'json',
+  'bash',
+  'sql',
+  'css',
+  'xml',
+  'yaml',
+  'diff',
 ];
+
+let hljsCoreInstance: HLJSApi | null = null;
+let hljsCorePromise: Promise<HLJSApi> | null = null;
+const loadedLanguages = new Set<string>();
+const inflightLanguages = new Map<string, Promise<boolean>>();
+
+async function loadHljsCore(): Promise<HLJSApi> {
+  if (hljsCoreInstance) return hljsCoreInstance;
+  if (!hljsCorePromise) {
+    hljsCorePromise = import('highlight.js/lib/core').then((mod) => {
+      hljsCoreInstance = mod.default;
+      return mod.default;
+    });
+  }
+  return hljsCorePromise;
+}
 
 export interface HighlightToken {
   readonly className?: string | undefined;
   readonly text: string;
 }
 
+export interface HighlightLinesResult {
+  readonly language: string;
+  readonly lines: readonly (readonly HighlightToken[])[];
+  readonly pending?: boolean | undefined;
+}
+
 export function normalizeLanguage(raw?: string | undefined): string {
   const cleaned = (raw ?? '').trim().toLowerCase().replace(/^language-/, '');
   if (!cleaned) return 'plaintext';
   const mapped = LANGUAGE_ALIASES[cleaned] ?? cleaned;
-  ensureRegistered();
-  return hljs.getLanguage(mapped) ? mapped : 'plaintext';
+  return REGISTERED_LANGUAGE_SET.has(mapped) ? mapped : 'plaintext';
+}
+
+export function isHighlightLanguageLoaded(raw?: string | undefined): boolean {
+  const normalized = normalizeLanguage(raw);
+  if (normalized === 'plaintext') return true;
+  return hljsCoreInstance !== null && loadedLanguages.has(normalized);
+}
+
+/**
+ * Lazily loads `highlight.js/lib/core` and the grammar module for `rawLanguage` on demand,
+ * deduplicating concurrent requests via an async cache.
+ */
+export async function loadHighlightLanguage(rawLanguage?: string | undefined): Promise<boolean> {
+  const normalized = normalizeLanguage(rawLanguage);
+  if (normalized === 'plaintext') return true;
+  if (hljsCoreInstance !== null && loadedLanguages.has(normalized)) return true;
+  const loader = LANGUAGE_LOADERS[normalized];
+  if (!loader) return false;
+  const inflight = inflightLanguages.get(normalized);
+  if (inflight) return inflight;
+
+  const task = Promise.all([loadHljsCore(), loader()])
+    .then(([hljs, langMod]) => {
+      if (!hljs.getLanguage(normalized)) {
+        hljs.registerLanguage(normalized, langMod.default);
+      }
+      loadedLanguages.add(normalized);
+      return true;
+    })
+    .catch(() => false)
+    .finally(() => {
+      inflightLanguages.delete(normalized);
+    });
+
+  inflightLanguages.set(normalized, task);
+  return task;
+}
+
+function toPlainLines(trimmed: string): HighlightToken[][] {
+  return trimmed.split('\n').map((line) => (line ? [{ text: line }] : []));
 }
 
 function decodeHtmlEntities(input: string): string {
@@ -175,17 +220,16 @@ function parseHljsHtmlToLines(html: string): HighlightToken[][] {
   return lines;
 }
 
-const AUTO_DETECT_LANGUAGES = REGISTERED_LANGUAGES.filter((l) => l !== 'plaintext');
-
+/**
+ * Synchronous highlight fast-path using already-loaded grammars.
+ * When a grammar has not been loaded yet, returns plain token lines with `pending: true`
+ * so the caller can load the grammar asynchronously via `highlightCodeLinesAsync`.
+ */
 export function highlightCodeLines(
   code: string,
   rawLanguage?: string | undefined,
   options?: { readonly autoDetect?: boolean | undefined },
-): {
-  readonly language: string;
-  readonly lines: readonly (readonly HighlightToken[])[];
-} {
-  ensureRegistered();
+): HighlightLinesResult {
   const explicit = (rawLanguage ?? '').trim().replace(/^language-/i, '');
   const normalized = normalizeLanguage(rawLanguage);
   const trimmed = code.replace(/\n$/, '');
@@ -193,40 +237,73 @@ export function highlightCodeLines(
     return { language: normalized, lines: [[]] };
   }
   if (trimmed.length > 120_000) {
-    return {
-      language: normalized,
-      lines: trimmed.split('\n').map((line) => (line ? [{ text: line }] : [])),
-    };
+    return { language: normalized, lines: toPlainLines(trimmed) };
   }
   if (!explicit && options?.autoDetect && trimmed.length <= 24_000) {
-    try {
-      const detected = hljs.highlightAuto(trimmed, AUTO_DETECT_LANGUAGES);
-      if (detected.language && detected.relevance >= 4) {
-        return {
-          language: detected.language,
-          lines: parseHljsHtmlToLines(detected.value),
-        };
+    const loadedForAuto = AUTO_DETECT_CANDIDATES.filter((l) => loadedLanguages.has(l));
+    if (hljsCoreInstance && loadedForAuto.length > 0) {
+      try {
+        const detected = hljsCoreInstance.highlightAuto(trimmed, loadedForAuto);
+        if (detected.language && detected.relevance >= 4) {
+          return {
+            language: detected.language,
+            lines: parseHljsHtmlToLines(detected.value),
+          };
+        }
+      } catch {
+        // Fall back to plaintext
       }
-    } catch {
-      // Fall back to plaintext
     }
-  }
-  if (normalized === 'plaintext') {
     return {
-      language: normalized,
-      lines: trimmed.split('\n').map((line) => (line ? [{ text: line }] : [])),
+      language: 'plaintext',
+      lines: toPlainLines(trimmed),
+      pending: !hljsCoreInstance || loadedForAuto.length < AUTO_DETECT_CANDIDATES.length,
     };
   }
+  if (normalized === 'plaintext') {
+    return { language: normalized, lines: toPlainLines(trimmed) };
+  }
+  if (!hljsCoreInstance || !loadedLanguages.has(normalized)) {
+    return { language: normalized, lines: toPlainLines(trimmed), pending: true };
+  }
   try {
-    const result = hljs.highlight(trimmed, { language: normalized, ignoreIllegals: true });
+    const result = hljsCoreInstance.highlight(trimmed, { language: normalized, ignoreIllegals: true });
     return {
       language: normalized,
       lines: parseHljsHtmlToLines(result.value),
     };
   } catch {
-    return {
-      language: normalized,
-      lines: trimmed.split('\n').map((line) => (line ? [{ text: line }] : [])),
-    };
+    return { language: normalized, lines: toPlainLines(trimmed) };
   }
+}
+
+/**
+ * Async syntax highlighter that lazily fetches the required highlight.js grammar chunk(s)
+ * on first use and caches them in memory for subsequent synchronous renders.
+ */
+export async function highlightCodeLinesAsync(
+  code: string,
+  rawLanguage?: string | undefined,
+  options?: { readonly autoDetect?: boolean | undefined },
+): Promise<HighlightLinesResult> {
+  const explicit = (rawLanguage ?? '').trim().replace(/^language-/i, '');
+  const normalized = normalizeLanguage(rawLanguage);
+  const trimmed = code.replace(/\n$/, '');
+  if (!trimmed) {
+    return { language: normalized, lines: [[]] };
+  }
+  if (trimmed.length > 120_000) {
+    return { language: normalized, lines: toPlainLines(trimmed) };
+  }
+  if (!explicit && options?.autoDetect && trimmed.length <= 24_000) {
+    await Promise.all(AUTO_DETECT_CANDIDATES.map((lang) => loadHighlightLanguage(lang)));
+    const result = highlightCodeLines(code, undefined, { autoDetect: true });
+    return { language: result.language, lines: result.lines };
+  }
+  if (normalized === 'plaintext') {
+    return { language: normalized, lines: toPlainLines(trimmed) };
+  }
+  await loadHighlightLanguage(normalized);
+  const result = highlightCodeLines(code, normalized, { autoDetect: false });
+  return { language: result.language, lines: result.lines };
 }

@@ -26,6 +26,10 @@ export interface SessionRewindWatermark {
   readonly upToRewinds?: readonly { readonly cursor: number; readonly upToMessageId: string }[] | undefined;
 }
 
+export interface ApplyEventOptions {
+  readonly trackPtyOutputInState?: boolean | undefined;
+}
+
 export interface ClientRuntimeState {
   readonly connection: ConnectionState;
   readonly cursor: number;
@@ -49,6 +53,8 @@ export interface ClientRuntimeState {
   readonly rewindBySession?: Readonly<Record<string, SessionRewindWatermark>> | undefined;
   readonly deletedAtCursorBySession?: Readonly<Record<string, number>> | undefined;
   readonly messageCursorById?: Readonly<Record<string, number>> | undefined;
+  readonly needsResync?: boolean | undefined;
+  readonly resyncSessionIds?: readonly string[] | undefined;
   readonly lastError?: string | undefined;
 }
 
@@ -141,6 +147,35 @@ function recordMessageCursors(
     }
   }
   return next;
+}
+
+function addResyncSessionId(
+  prev: readonly string[] | undefined,
+  sessionId: string,
+): readonly string[] {
+  if (prev && prev.includes(sessionId)) return prev;
+  return prev ? [...prev, sessionId] : [sessionId];
+}
+
+function removeResyncSessionId(
+  state: ClientRuntimeState,
+  sessionId: string,
+): { readonly needsResync?: boolean | undefined; readonly resyncSessionIds?: readonly string[] | undefined } {
+  const prev = state.resyncSessionIds;
+  if (!prev || !prev.includes(sessionId)) {
+    return {
+      ...(state.needsResync ? { needsResync: state.needsResync } : {}),
+      ...(prev && prev.length > 0 ? { resyncSessionIds: prev } : {}),
+    };
+  }
+  const remaining = prev.filter((id) => id !== sessionId);
+  if (remaining.length === 0) {
+    return {};
+  }
+  return {
+    needsResync: true,
+    resyncSessionIds: remaining,
+  };
 }
 
 export function createInitialClientState(): ClientRuntimeState {
@@ -242,6 +277,8 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     rewindBySession: _prevRewind,
     deletedAtCursorBySession: _prevDeleted,
     messageCursorById: _prevMsgCursors,
+    needsResync: _prevNeedsResync,
+    resyncSessionIds: _prevResyncSessions,
     ...baseState
   } = state;
   return {
@@ -409,7 +446,13 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   const nextMessageCursorById = messageCursorById !== undefined
     ? (Object.keys(messageCursorById).length > 0 ? messageCursorById : undefined)
     : state.messageCursorById;
-  const { messageCursorById: _prevMsgCursors, ...baseState } = state;
+  const resyncPatch = removeResyncSessionId(state, sid);
+  const {
+    messageCursorById: _prevMsgCursors,
+    needsResync: _prevNeedsResync,
+    resyncSessionIds: _prevResyncSessions,
+    ...baseState
+  } = state;
   return {
     ...baseState,
     sessions: nextSessions,
@@ -423,6 +466,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     thinkingByMessage: thinkingByMessage ?? state.thinkingByMessage,
     lastUsageBySession,
     ...(nextMessageCursorById ? { messageCursorById: nextMessageCursorById } : {}),
+    ...resyncPatch,
   };
 }
 
@@ -456,7 +500,11 @@ function mergeDeltaText(existing: string, delta: string, offset?: number, isEphe
   return existing + delta;
 }
 
-export function applyEnvelope(state: ClientRuntimeState, env: EventEnvelope): ClientRuntimeState {
+export function applyEnvelope(
+  state: ClientRuntimeState,
+  env: EventEnvelope,
+  options?: ApplyEventOptions,
+): ClientRuntimeState {
   if (!env || !env.event || typeof (env.event as { type?: unknown }).type !== 'string') {
     return state;
   }
@@ -467,10 +515,10 @@ export function applyEnvelope(state: ClientRuntimeState, env: EventEnvelope): Cl
   const eventTs = typeof env.ts === 'number' && Number.isFinite(env.ts) ? env.ts : undefined;
   if (seq === 0) {
     // Ephemeral live streaming delta or custom broadcast event (does not advance durable cursor)
-    return applySessionEvent(state, env.event, true, undefined, eventTs);
+    return applySessionEvent(state, env.event, true, undefined, eventTs, options);
   }
   if (seq <= state.cursor) return state;
-  const next = applySessionEvent(state, env.event, false, seq, eventTs);
+  const next = applySessionEvent(state, env.event, false, seq, eventTs, options);
   return { ...next, cursor: seq };
 }
 
@@ -480,6 +528,7 @@ export function applySessionEvent(
   isEphemeral = false,
   eventSeq?: number,
   eventTs?: number,
+  options?: ApplyEventOptions,
 ): ClientRuntimeState {
   const effectiveTs = typeof eventTs === 'number' && Number.isFinite(eventTs) ? eventTs : Date.now();
   switch (ev.type) {
@@ -535,10 +584,13 @@ export function applySessionEvent(
         ev.sessionId,
         eventSeq ?? state.cursor,
       );
+      const resyncPatch = removeResyncSessionId(state, ev.sessionId);
       const {
         rewindBySession: _prevRw,
         deletedAtCursorBySession: _prevDel,
         messageCursorById: _prevMsgCursors,
+        needsResync: _prevNeedsResync,
+        resyncSessionIds: _prevResyncSessions,
         ...baseState
       } = state;
       return {
@@ -554,6 +606,7 @@ export function applySessionEvent(
         ...(nextRewindBySession ? { rewindBySession: nextRewindBySession } : {}),
         deletedAtCursorBySession: nextDeletedBySession,
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+        ...resyncPatch,
       };
     }
     case 'session.rewound': {
@@ -619,13 +672,20 @@ export function applySessionEvent(
         return state;
       }
 
-      const { messageCursorById: _prevMsgCursors, ...baseState } = state;
+      const resyncPatch = removeResyncSessionId(state, ev.sessionId);
+      const {
+        messageCursorById: _prevMsgCursors,
+        needsResync: _prevNeedsResync,
+        resyncSessionIds: _prevResyncSessions,
+        ...baseState
+      } = state;
       return {
         ...baseState,
         messagesBySession: nextMessagesBySession,
         thinkingByMessage: nextThinking,
         rewindBySession: setOwnRecordEntry(state.rewindBySession, ev.sessionId, nextWatermark),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+        ...resyncPatch,
       };
     }
     case 'message.upserted': {
@@ -744,6 +804,43 @@ export function applySessionEvent(
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
     }
+    case 'turn.delta_ack': {
+      if (isEphemeral) return state;
+      const expectedEnd = ev.offset + ev.length;
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      if (ev.deltaKind === 'text') {
+        if (prev === undefined) return state;
+        const msg = prev.find((m) => m.id === ev.assistantMessageId);
+        if (msg && msg.deliveryState !== 'streaming') return state;
+        if (!msg || msg.content.length < expectedEnd) {
+          return {
+            ...state,
+            needsResync: true,
+            resyncSessionIds: addResyncSessionId(state.resyncSessionIds, ev.sessionId),
+          };
+        }
+        const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+        return nextMsgCursors
+          ? { ...state, messageCursorById: nextMsgCursors }
+          : state;
+      }
+      const existingMsg = prev?.find((m) => m.id === ev.assistantMessageId);
+      if (existingMsg && existingMsg.deliveryState !== 'streaming') return state;
+      const hasThinkingTracking = prev !== undefined || hasOwn(state.thinkingByMessage, ev.assistantMessageId);
+      if (!hasThinkingTracking) return state;
+      const currentThinking = getOwn(state.thinkingByMessage, ev.assistantMessageId) ?? existingMsg?.thinking ?? '';
+      if (currentThinking.length < expectedEnd) {
+        return {
+          ...state,
+          needsResync: true,
+          resyncSessionIds: addResyncSessionId(state.resyncSessionIds, ev.sessionId),
+        };
+      }
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+      return nextMsgCursors
+        ? { ...state, messageCursorById: nextMsgCursors }
+        : state;
+    }
     case 'turn.usage': {
       const sessionKnown = state.sessions.some((s) => s.id === ev.sessionId);
       const hasMessagesForSession = hasOwn(state.messagesBySession, ev.sessionId);
@@ -813,8 +910,10 @@ export function applySessionEvent(
           )
         : state.messagesBySession;
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+      const resyncPatch = removeResyncSessionId(state, ev.sessionId);
+      const { needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
       return {
-        ...state,
+        ...baseState,
         sessions: state.sessions.map((s) =>
           s.id === ev.sessionId && s.activeTurnId === ev.turnId
             ? { ...s, status: 'idle', activeTurnId: null, updatedAt: Math.max(s.updatedAt, effectiveTs) }
@@ -822,6 +921,7 @@ export function applySessionEvent(
         ),
         messagesBySession: nextMessagesBySession,
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+        ...resyncPatch,
       };
     }
     case 'turn.cancelled': {
@@ -838,8 +938,10 @@ export function applySessionEvent(
           )
         : state.messagesBySession;
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+      const resyncPatch = removeResyncSessionId(state, ev.sessionId);
+      const { needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
       return {
-        ...state,
+        ...baseState,
         sessions: state.sessions.map((s) =>
           s.id === ev.sessionId && s.activeTurnId === ev.turnId
             ? { ...s, status: 'idle', activeTurnId: null, updatedAt: Math.max(s.updatedAt, effectiveTs) }
@@ -847,6 +949,7 @@ export function applySessionEvent(
         ),
         messagesBySession: nextMessagesBySession,
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+        ...resyncPatch,
       };
     }
     case 'turn.failed': {
@@ -870,8 +973,10 @@ export function applySessionEvent(
           )
         : state.messagesBySession;
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
+      const resyncPatch = removeResyncSessionId(state, ev.sessionId);
+      const { needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
       return {
-        ...state,
+        ...baseState,
         sessions: state.sessions.map((s) =>
           s.id === ev.sessionId && s.activeTurnId === ev.turnId
             ? { ...s, status: 'idle', activeTurnId: null, updatedAt: Math.max(s.updatedAt, effectiveTs) }
@@ -879,6 +984,7 @@ export function applySessionEvent(
         ),
         messagesBySession: nextMessagesBySession,
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+        ...resyncPatch,
       };
     }
     case 'approval.requested':
@@ -920,6 +1026,9 @@ export function applySessionEvent(
     case 'preview.updated':
       return { ...state, previews: ev.targets };
     case 'pty.output': {
+      if (!options?.trackPtyOutputInState) {
+        return state;
+      }
       const prev = getOwn(state.ptyOutputById, ev.ptyId) ?? '';
       const next = (prev + ev.chunk).slice(-64 * 1024);
       const prevTotal = getOwn(state.ptyTotalLenById, ev.ptyId) ?? 0;
@@ -943,6 +1052,9 @@ export function applySessionEvent(
       };
     }
     case 'pty.exited': {
+      if (!options?.trackPtyOutputInState && !hasOwn(state.ptyOutputById, ev.ptyId) && !hasOwn(state.ptyTotalLenById, ev.ptyId)) {
+        return state;
+      }
       return {
         ...state,
         ptyOutputById: deleteOwnRecordEntry(state.ptyOutputById, ev.ptyId),

@@ -29,6 +29,12 @@ import {
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import type { EventSink } from './event-sink.ts';
+import {
+  buildDeltaAckEnvelope,
+  ClientLiveDeltaTracker,
+  deltaKindFromEventType,
+} from './delta-coalescer.ts';
+import { RpcLatencyTracker, type RpcLatencySnapshot } from './rpc-latency.ts';
 import { WebSocketMessageAssembler } from './ws-transport.ts';
 
 const IDEMPOTENCY_DENIED_METHOD_PREFIXES: readonly string[] = [
@@ -393,6 +399,7 @@ export class ModuleRegistry {
   private readonly moduleHttpRoutes = new Map<string, InternalHttpRouteEntry>();
   private readonly storagePrefixOwners = new Map<string, string>();
   private readonly inFlightIdempotent = new Map<string, Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }>>();
+  private readonly rpcLatency = new RpcLatencyTracker();
   private readonly sink: EventSink;
   private readonly toolBridge?: ModuleToolBridge | undefined;
   private readonly outboxBridge?: ModuleOutboxBridge | undefined;
@@ -849,7 +856,29 @@ export class ModuleRegistry {
     }));
   }
 
+  getRpcLatencyMetrics(): RpcLatencySnapshot {
+    return this.rpcLatency.getSnapshot();
+  }
+
   async invoke(
+    method: string,
+    rawParams: unknown,
+    idempotencyKey?: string,
+    authorize?: (method: string, riskClass: RiskClass) => string | null,
+    principalScope = 'owner',
+  ): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> {
+    const startedAt = performance.now();
+    let isError = true;
+    try {
+      const outcome = await this.invokeInternal(method, rawParams, idempotencyKey, authorize, principalScope);
+      isError = !outcome.ok;
+      return outcome;
+    } finally {
+      this.rpcLatency.record(method, performance.now() - startedAt, isError);
+    }
+  }
+
+  private async invokeInternal(
     method: string,
     rawParams: unknown,
     idempotencyKey?: string,
@@ -993,6 +1022,7 @@ export interface WsConnectionAdapter {
 interface ClientSubState {
   readonly adapter: WsConnectionAdapter;
   readonly assembler: WebSocketMessageAssembler;
+  readonly liveDeltas: ClientLiveDeltaTracker;
   sessionFilter?: string | undefined;
   domainFilter?: ReadonlySet<EventDomain> | undefined;
   subscribed: boolean;
@@ -1025,24 +1055,81 @@ export class KernelWsHub {
     private readonly sink: EventSink,
     private readonly registry: ModuleRegistry,
   ) {
-    const fanout = (envelope: EventEnvelope): void => {
+    const matchesClient = (client: ClientSubState, envelope: EventEnvelope, domain: EventDomain): boolean => {
+      if (!client.subscribed) return false;
+      const boundSessionId = client.adapter.sessionId?.trim() || undefined;
+      if (boundSessionId) {
+        if (envelope.sessionId !== boundSessionId) return false;
+      } else if (client.sessionFilter && envelope.sessionId && envelope.sessionId !== client.sessionFilter) {
+        return false;
+      }
+      if (client.domainFilter && !client.domainFilter.has(domain)) {
+        return false;
+      }
+      return true;
+    };
+
+    const liveFanout = (envelope: EventEnvelope): void => {
       const domain = getEventDomain(envelope.event);
+      const ev = envelope.event;
+      const isStreamDelta = ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta';
+      const deltaKind = isStreamDelta ? deltaKindFromEventType(ev.type) : undefined;
       for (const client of this.clients) {
-        if (!client.subscribed) continue;
-        const boundSessionId = client.adapter.sessionId?.trim() || undefined;
-        if (boundSessionId) {
-          if (envelope.sessionId !== boundSessionId) continue;
-        } else if (client.sessionFilter && envelope.sessionId && envelope.sessionId !== client.sessionFilter) {
-          continue;
+        if (!matchesClient(client, envelope, domain)) continue;
+        const delivered = this.deliverEvent(client, envelope);
+        if (delivered && isStreamDelta && deltaKind !== undefined && typeof ev.offset === 'number') {
+          client.liveDeltas.recordRange(ev.sessionId, ev.turnId, ev.assistantMessageId, deltaKind, ev.offset, ev.delta.length);
         }
-        if (client.domainFilter && !client.domainFilter.has(domain)) {
-          continue;
-        }
-        this.deliverEvent(client, envelope);
       }
     };
-    this.unsubSink = this.sink.subscribe(fanout);
-    this.unsubLiveDelta = this.sink.subscribeLiveDelta(fanout);
+
+    const durableFanout = (envelope: EventEnvelope): void => {
+      const domain = getEventDomain(envelope.event);
+      const ev = envelope.event;
+      if (ev.type === 'turn.started') {
+        for (const client of this.clients) {
+          client.liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
+        }
+      }
+      if (ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta') {
+        const ackEnvelope = buildDeltaAckEnvelope(envelope);
+        const deltaKind = deltaKindFromEventType(ev.type);
+        const offset = ev.offset;
+        const length = ev.delta.length;
+        for (const client of this.clients) {
+          if (!matchesClient(client, envelope, domain)) continue;
+          if (
+            ackEnvelope !== null
+            && offset !== undefined
+            && client.liveDeltas.coversRange(ev.sessionId, ev.turnId, ev.assistantMessageId, deltaKind, offset, length)
+          ) {
+            this.deliverEvent(client, ackEnvelope);
+          } else {
+            const delivered = this.deliverEvent(client, envelope);
+            if (delivered && offset !== undefined) {
+              client.liveDeltas.recordRange(ev.sessionId, ev.turnId, ev.assistantMessageId, deltaKind, offset, length);
+            }
+          }
+        }
+        return;
+      }
+      for (const client of this.clients) {
+        if (!matchesClient(client, envelope, domain)) continue;
+        this.deliverEvent(client, envelope);
+      }
+      if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
+        for (const client of this.clients) {
+          client.liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
+        }
+      } else if (ev.type === 'session.deleted' || ev.type === 'session.rewound') {
+        for (const client of this.clients) {
+          client.liveDeltas.clearSession(ev.sessionId);
+        }
+      }
+    };
+
+    this.unsubSink = this.sink.subscribe(durableFanout);
+    this.unsubLiveDelta = this.sink.subscribeLiveDelta(liveFanout);
   }
 
   private getSerializedEventFrame(envelope: EventEnvelope): string {
@@ -1060,6 +1147,7 @@ export class KernelWsHub {
   private dropClient(client: ClientSubState): void {
     client.subscribed = false;
     client.assembler.reset();
+    client.liveDeltas.clear();
     this.clients.delete(client);
     try { client.adapter.close?.(); } catch { /* already closed */ }
   }
@@ -1079,19 +1167,21 @@ export class KernelWsHub {
     }
   }
 
-  private deliverEvent(client: ClientSubState, envelope: EventEnvelope): void {
-    if (!this.clients.has(client)) return;
+  private deliverEvent(client: ClientSubState, envelope: EventEnvelope): boolean {
+    if (!this.clients.has(client)) return false;
     try {
       const delivered = client.adapter.sendRaw
         ? client.adapter.sendRaw(this.getSerializedEventFrame(envelope))
         : client.adapter.send({ kind: 'event', envelope });
       if (delivered === false) {
         this.dropClient(client);
-        return;
+        return false;
       }
       this.broadcastDeliveries += 1;
+      return true;
     } catch {
       this.dropClient(client);
+      return false;
     }
   }
 
@@ -1126,6 +1216,7 @@ export class KernelWsHub {
     const state: ClientSubState = {
       adapter,
       assembler: new WebSocketMessageAssembler(),
+      liveDeltas: new ClientLiveDeltaTracker(),
       subscribed: false,
     };
     this.clients.add(state);
@@ -1170,6 +1261,7 @@ export class KernelWsHub {
     const onClose = (): void => {
       state.subscribed = false;
       state.assembler.reset();
+      state.liveDeltas.clear();
       this.clients.delete(state);
     };
 
@@ -1227,6 +1319,7 @@ export class KernelWsHub {
         // Keep subscribed=false while flushing/reading snapshot or replay so flushStreamingDeltas()
         // cannot fanout a future seq before replay events are delivered.
         client.subscribed = false;
+        client.liveDeltas.clear();
         client.sessionFilter = effectiveSessionFilter;
         client.domainFilter = normalizedDomains
           ? new Set<EventDomain>(normalizedDomains)
@@ -1269,6 +1362,7 @@ export class KernelWsHub {
         if (!frame.sessionId || client.sessionFilter === frame.sessionId) {
           client.sessionFilter = undefined;
           client.domainFilter = undefined;
+          client.liveDeltas.clear();
           client.subscribed = false;
         }
         break;

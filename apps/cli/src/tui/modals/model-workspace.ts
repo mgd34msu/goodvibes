@@ -1,3 +1,4 @@
+import { rankModels, rankProviders } from '@goodvibes/client-runtime';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
@@ -6,6 +7,7 @@ import {
   drawMeter,
   drawTabs,
   finishModal,
+  fitModalPresetHeight,
   inset,
   insetLines,
   resolveKitTokens,
@@ -16,7 +18,6 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { fitModalHeight } from './layout.ts';
 
 // ---------------------------------------------------------------------------
 // 6. Two-Column Model Workspace Modal
@@ -182,15 +183,63 @@ export function buildModelWorkspaceProviderSummaries(
       sampleModels: list.slice(0, 4).map((m) => m.id),
     });
   }
-  return summaries.sort((a, b) => {
-    if (a.isSyntheticPool !== b.isSyntheticPool) return a.isSyntheticPool ? -1 : 1;
-    if (a.available !== b.available) return a.available ? -1 : 1;
-    return a.id.localeCompare(b.id);
-  });
+  const syntheticPools = summaries.filter((s) => s.isSyntheticPool);
+  const regularPools = rankProviders(
+    summaries
+      .filter((s) => !s.isSyntheticPool)
+      .map((s) => ({
+        id: s.id,
+        displayName: s.displayName,
+        configured: s.available,
+        subscriptionProvider: s.tiers.includes('subscription'),
+        entry: s,
+      })),
+  ).map((r) => r.entry);
+  return [...syntheticPools, ...regularPools];
+}
+
+export interface ModelWorkspaceViewResult {
+  readonly mode: 'providers' | 'search' | 'provider-models' | 'grouped';
+  readonly providerMatches: readonly ModelWorkspaceProviderSummary[];
+  readonly syntheticMatches: readonly ModelCatalogEntry[];
+  readonly modelMatches: readonly ModelCatalogEntry[];
+  readonly groupedSections?: readonly GroupedModelSection[] | undefined;
+  readonly flat: readonly ModelWorkspaceFlatEntry[];
+}
+
+interface ModelWorkspaceViewCacheEntry {
+  readonly models: readonly ModelCatalogEntry[];
+  readonly query: string;
+  readonly categoryFilter: ModelCategoryFilter;
+  readonly availableOnly: boolean;
+  readonly groupBy: ModelGroupBy;
+  readonly selectedProvider: string | null;
+  readonly providerNames: Readonly<Record<string, string>> | undefined;
+  readonly result: ModelWorkspaceViewResult;
+}
+
+const MODEL_VIEW_CACHE_LIMIT = 8;
+const modelWorkspaceViewCache: ModelWorkspaceViewCacheEntry[] = [];
+
+function rankCatalogModels(models: readonly ModelCatalogEntry[], query: string): ModelCatalogEntry[] {
+  return rankModels(
+    models.map((m) => ({
+      id: m.id,
+      name: getBareModelName(m),
+      provider: m.provider,
+      configured: m.available,
+      subscriptionProvider: m.pricingTier === 'subscription',
+      pinned: Boolean(m.pinned),
+      ...(m.recent ? { recentRank: 0 } : {}),
+      entry: m,
+    })),
+    { query },
+  ).map((r) => r.entry);
 }
 
 /**
- * Compute the exact ordered list of interactive rows for Model Workspace:
+ * Compute the exact ordered list of interactive rows for Model Workspace (memoized by input
+ * tuple so repeated render frames and Up/Down navigation never re-sort the full catalog):
  * - Level 1 (`selectedProvider === null`, empty query): Provider list first (`Multi-Provider Synthetic` + configured + rest).
  * - Level 1 (`selectedProvider === null`, non-empty query): Strictly separated sections:
  *     1. `providers` (matched ONLY by provider ID / displayName)
@@ -206,17 +255,54 @@ export function resolveModelWorkspaceView(input: {
   readonly groupBy?: ModelGroupBy | undefined;
   readonly selectedProvider?: string | null | undefined;
   readonly providerNames?: Readonly<Record<string, string>> | undefined;
-}): {
-  readonly mode: 'providers' | 'search' | 'provider-models' | 'grouped';
-  readonly providerMatches: readonly ModelWorkspaceProviderSummary[];
-  readonly syntheticMatches: readonly ModelCatalogEntry[];
-  readonly modelMatches: readonly ModelCatalogEntry[];
-  readonly groupedSections?: readonly GroupedModelSection[] | undefined;
-  readonly flat: readonly ModelWorkspaceFlatEntry[];
-} {
-  const q = input.query.trim().toLowerCase();
+}): ModelWorkspaceViewResult {
   const activeProv = input.selectedProvider ?? null;
   const effectiveGroupBy: ModelGroupBy = input.groupBy ?? 'provider';
+
+  for (let i = modelWorkspaceViewCache.length - 1; i >= 0; i -= 1) {
+    const cached = modelWorkspaceViewCache[i]!;
+    if (
+      cached.models === input.models
+      && cached.query === input.query
+      && cached.categoryFilter === input.categoryFilter
+      && cached.availableOnly === input.availableOnly
+      && cached.groupBy === effectiveGroupBy
+      && cached.selectedProvider === activeProv
+      && cached.providerNames === input.providerNames
+    ) {
+      return cached.result;
+    }
+  }
+
+  const result = computeModelWorkspaceView(input, activeProv, effectiveGroupBy);
+  if (modelWorkspaceViewCache.length >= MODEL_VIEW_CACHE_LIMIT) {
+    modelWorkspaceViewCache.shift();
+  }
+  modelWorkspaceViewCache.push({
+    models: input.models,
+    query: input.query,
+    categoryFilter: input.categoryFilter,
+    availableOnly: input.availableOnly,
+    groupBy: effectiveGroupBy,
+    selectedProvider: activeProv,
+    providerNames: input.providerNames,
+    result,
+  });
+  return result;
+}
+
+function computeModelWorkspaceView(
+  input: {
+    readonly models: readonly ModelCatalogEntry[];
+    readonly query: string;
+    readonly categoryFilter: ModelCategoryFilter;
+    readonly availableOnly: boolean;
+    readonly providerNames?: Readonly<Record<string, string>> | undefined;
+  },
+  activeProv: string | null,
+  effectiveGroupBy: ModelGroupBy,
+): ModelWorkspaceViewResult {
+  const q = input.query.trim().toLowerCase();
 
   if (effectiveGroupBy !== 'provider') {
     const baseModels = activeProv
@@ -243,18 +329,8 @@ export function resolveModelWorkspaceView(input: {
     const inProvider = input.models.filter(
       (m) => m.provider === activeProv && matchesCategoryAndAvailability(m, input),
     );
-    const matched = q
-      ? inProvider
-          .map((m) => ({ m, s: scoreBareModelMatch(m, q) }))
-          .filter((x) => x.s > 0)
-          .sort((a, b) => b.s - a.s || Number(b.m.available) - Number(a.m.available) || a.m.id.localeCompare(b.m.id))
-          .map((x) => x.m)
-      : [...inProvider].sort(
-          (a, b) =>
-            Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
-            || Number(b.available) - Number(a.available)
-            || a.id.localeCompare(b.id),
-        );
+    const filtered = q ? inProvider.filter((m) => scoreBareModelMatch(m, q) > 0) : inProvider;
+    const matched = rankCatalogModels(filtered, q);
     return {
       mode: 'provider-models',
       providerMatches: [],
@@ -277,26 +353,28 @@ export function resolveModelWorkspaceView(input: {
   }
 
   // Global strict search: providers keyed ONLY on provider ID/displayName; models keyed ONLY on bare model name!
-  const providerMatches = allProviders
-    .filter((p) => !p.isSyntheticPool)
-    .map((p) => ({ p, s: scoreProviderMatch(p, q) }))
-    .filter((x) => x.s > 0)
-    .sort((a, b) => b.s - a.s || Number(b.p.available) - Number(a.p.available) || a.p.id.localeCompare(b.p.id))
-    .map((x) => x.p);
+  const providerMatches = rankProviders(
+    allProviders
+      .filter((p) => !p.isSyntheticPool && scoreProviderMatch(p, q) > 0)
+      .map((p) => ({
+        id: p.id,
+        displayName: p.displayName,
+        configured: p.available,
+        subscriptionProvider: p.tiers.includes('subscription'),
+        entry: p,
+      })),
+    q,
+  ).map((r) => r.entry);
 
-  const syntheticMatches = input.models
-    .filter((m) => m.provider === 'multi' && matchesCategoryAndAvailability(m, input))
-    .map((m) => ({ m, s: scoreBareModelMatch(m, q) }))
-    .filter((x) => x.s > 0)
-    .sort((a, b) => b.s - a.s || Number(b.m.available) - Number(a.m.available) || (b.m.synthetic?.backendCount ?? 0) - (a.m.synthetic?.backendCount ?? 0) || a.m.id.localeCompare(b.m.id))
-    .map((x) => x.m);
+  const syntheticMatches = rankCatalogModels(
+    input.models.filter((m) => m.provider === 'multi' && matchesCategoryAndAvailability(m, input) && scoreBareModelMatch(m, q) > 0),
+    q,
+  );
 
-  const modelMatches = input.models
-    .filter((m) => m.provider !== 'multi' && matchesCategoryAndAvailability(m, input))
-    .map((m) => ({ m, s: scoreBareModelMatch(m, q) }))
-    .filter((x) => x.s > 0)
-    .sort((a, b) => b.s - a.s || Number(b.m.available) - Number(a.m.available) || a.m.id.localeCompare(b.m.id))
-    .map((x) => x.m);
+  const modelMatches = rankCatalogModels(
+    input.models.filter((m) => m.provider !== 'multi' && matchesCategoryAndAvailability(m, input) && scoreBareModelMatch(m, q) > 0),
+    q,
+  );
 
   const flat: ModelWorkspaceFlatEntry[] = [
     ...providerMatches.map((provider) => ({ kind: 'provider' as const, provider })),
@@ -329,20 +407,7 @@ export function groupModelCatalog(
     return true;
   });
 
-  const scoreModel = (m: ModelCatalogEntry): number => {
-    if (!q) return 0;
-    const bareScore = scoreBareModelMatch(m, q);
-    if (bareScore > 0) return bareScore;
-    const prov = m.provider.toLowerCase();
-    if (prov === q) return 70;
-    if (prov.startsWith(q)) return 60;
-    if (prov.includes(q)) return 50;
-    return 10;
-  };
-  const sortModels = (list: ModelCatalogEntry[]): ModelCatalogEntry[] =>
-    q
-      ? [...list].sort((a, b) => scoreModel(b) - scoreModel(a) || Number(b.available) - Number(a.available) || a.id.localeCompare(b.id))
-      : [...list].sort((a, b) => Number(b.available) - Number(a.available) || a.id.localeCompare(b.id));
+  const sortModels = (list: ModelCatalogEntry[]): ModelCatalogEntry[] => rankCatalogModels(list, q);
 
   const sections: GroupedModelSection[] = [];
   const pinned = sortModels(filtered.filter((m) => m.pinned));
@@ -562,7 +627,7 @@ export function buildModelWorkspaceModal(input: {
     title,
     sub: `${input.refreshing ? 'refreshing live… · ' : ''}group: ${input.groupBy} · ${input.categoryFilter}${input.availableOnly ? ' · ready' : ''}`,
     hints,
-    height: fitModalHeight(input.rows, Math.max(22, Math.min(28, input.models.length + 10))),
+    height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
     tokens,
     isLight: input.isLight,

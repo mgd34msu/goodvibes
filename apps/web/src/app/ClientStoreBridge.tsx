@@ -1,0 +1,38 @@
+import { Suspense, lazy, type ReactNode } from 'react';
+import type { ClientRuntimeState } from '@goodvibes/client-runtime';
+import {
+  useClientState,
+  useSessionMessages,
+  type ClientStore,
+} from '../lib/client-store.ts';
+
+const ArtifactsPanel = lazy(() =>
+  import('../components/ArtifactsPanel.tsx').then((m) => ({ default: m.ArtifactsPanel })),
+);
+
+export function ClientStateBridge(props: {
+  readonly store: ClientStore;
+  readonly children: (state: ClientRuntimeState) => ReactNode;
+}): ReactNode {
+  const state = useClientState(props.store);
+  return props.children(state);
+}
+
+export function ArtifactsPanelBridge(props: {
+  readonly store: ClientStore;
+  readonly sessionId: string | undefined;
+  readonly onClose: () => void;
+  readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}) {
+  const messages = useSessionMessages(props.store, props.sessionId);
+  return (
+    <Suspense fallback={null}>
+      <ArtifactsPanel
+        open
+        messages={messages}
+        onClose={props.onClose}
+        onNotify={props.onNotify}
+      />
+    </Suspense>
+  );
+}

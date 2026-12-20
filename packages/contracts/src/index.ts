@@ -414,6 +414,15 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     offset: z.number().int().nonnegative().optional(),
   }),
   z.object({
+    type: z.literal('turn.delta_ack'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    assistantMessageId: z.string(),
+    deltaKind: z.enum(['text', 'thinking']),
+    offset: z.number().int().nonnegative(),
+    length: z.number().int().nonnegative(),
+  }),
+  z.object({
     type: z.literal('turn.usage'),
     sessionId: z.string(),
     turnId: z.string(),
@@ -560,6 +569,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'turn.started':
     case 'turn.delta':
     case 'turn.thinking_delta':
+    case 'turn.delta_ack':
     case 'turn.usage':
     case 'turn.completed':
     case 'turn.cancelled':

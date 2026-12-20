@@ -1,20 +1,32 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 struct PendingDeepLink(Mutex<Option<String>>);
+struct DaemonBootTracker(Mutex<Option<String>>);
+struct WindowZoomState(Mutex<HashMap<String, f64>>);
 
 static NEXT_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
 static SETUP_COMPLETE: AtomicBool = AtomicBool::new(false);
+
+const DAEMON_BOOT_LOG_MAX_BYTES: u64 = 1024 * 1024;
+const DAEMON_BOOT_LOG_TAIL_LINES: usize = 40;
+const DAEMON_BOOT_LOG_TAIL_BYTES: u64 = 16 * 1024;
+const WINDOW_ZOOM_MIN: f64 = 0.5;
+const WINDOW_ZOOM_MAX: f64 = 2.5;
+const WINDOW_ZOOM_STEP: f64 = 0.1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +37,52 @@ pub struct DaemonDiscovery {
     pub url: String,
     pub ws_url: String,
     pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonReadyPayload {
+    pub url: String,
+    pub ws_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBootErrorPayload {
+    pub message: String,
+    pub log_tail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonBootDiagnostics {
+    pub log_path: String,
+    pub last_error: Option<String>,
+    pub tail_lines: Vec<String>,
+    pub daemon_alive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonRestartResult {
+    pub ok: bool,
+    pub message: String,
+    pub url: Option<String>,
+    pub ws_url: Option<String>,
+    pub log_path: String,
+    pub last_error: Option<String>,
+    pub tail_lines: Vec<String>,
+    pub daemon_alive: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64,
+    pub is_primary: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,6 +213,32 @@ fn parse_proc_real_uid(status_text: &str) -> Option<u32> {
     })
 }
 
+#[cfg(unix)]
+fn posix_pid_exists(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` performs a POSIX signal-0 liveness check without delivering
+    // any signal and has no memory safety preconditions.
+    let rc = unsafe { kill(raw_pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1) {
+        // EPERM: process exists (owned by another user / restricted).
+        return true;
+    }
+    // ESRCH (3) or any other failure -> not alive.
+    false
+}
+
 /// Verify that a `daemon.json` PID refers to a live process owned by the current user
 /// (and matching a GoodVibes/Bun/Node runtime where inspectable). Prevents stale `daemon.json`
 /// files from trusting a different process that later reused the loopback port.
@@ -164,6 +248,9 @@ pub fn is_daemon_pid_alive(pid: u32) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        if !posix_pid_exists(pid) {
+            return false;
+        }
         let status_path = format!("/proc/{pid}/status");
         let Ok(status_text) = fs::read_to_string(&status_path) else {
             return false;
@@ -205,48 +292,7 @@ pub fn is_daemon_pid_alive(pid: u32) -> bool {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let self_uid = Command::new("/bin/ps")
-            .args(["-p", &std::process::id().to_string(), "-o", "uid="])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok());
-        let Ok(out) = Command::new("/bin/ps")
-            .args(["-p", &pid.to_string(), "-o", "stat=,uid=,command="])
-            .output()
-        else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let Some(stat_str) = parts.next() else {
-            return false;
-        };
-        if stat_str.starts_with('Z') {
-            return false;
-        }
-        let Some(uid_str) = parts.next() else {
-            return false;
-        };
-        if let (Some(expected_uid), Ok(actual_uid)) = (self_uid, uid_str.parse::<u32>()) {
-            if actual_uid != expected_uid {
-                return false;
-            }
-        }
-        let cmdline = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-        let is_self_in_test = cfg!(test) && pid == std::process::id();
-        is_self_in_test
-            || cmdline.is_empty()
-            || cmdline.contains("goodvibes")
-            || cmdline.contains("bun")
-            || cmdline.contains("node")
+        posix_pid_exists(pid)
     }
     #[cfg(windows)]
     {
@@ -612,6 +658,201 @@ pub fn clamp_window_state(state: WindowState) -> WindowState {
     }
 }
 
+fn normalized_scale(scale_factor: f64) -> f64 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    }
+}
+
+/// Validate saved window geometry against currently attached monitors.
+/// Keeps the saved rect if at least 25% of the saved window area (or 25% of the monitor area if
+/// the window is larger than the monitor) intersects at least one available monitor. Otherwise
+/// falls back to centering the window on the primary monitor (e.g. when an external display was
+/// unplugged between runs).
+pub fn clamp_window_state_to_monitors(
+    state: WindowState,
+    monitors: &[MonitorBounds],
+) -> WindowState {
+    let clamped = clamp_window_state(state);
+    if monitors.is_empty() {
+        return clamped;
+    }
+
+    if let (Some(wx), Some(wy)) = (clamped.x, clamped.y) {
+        let intersects_valid_monitor = monitors.iter().any(|m| {
+            if m.width == 0 || m.height == 0 {
+                return false;
+            }
+            let scale = normalized_scale(m.scale_factor);
+            let win_w = ((clamped.width as f64) * scale).round().max(1.0) as i128;
+            let win_h = ((clamped.height as f64) * scale).round().max(1.0) as i128;
+            let win_l = wx as i128;
+            let win_t = wy as i128;
+            let win_r = win_l + win_w;
+            let win_b = win_t + win_h;
+
+            let mon_l = m.x as i128;
+            let mon_t = m.y as i128;
+            let mon_r = mon_l + m.width as i128;
+            let mon_b = mon_t + m.height as i128;
+
+            let inter_w = (win_r.min(mon_r) - win_l.max(mon_l)).max(0);
+            let inter_h = (win_b.min(mon_b) - win_t.max(mon_t)).max(0);
+            let inter_area = inter_w * inter_h;
+            let win_area = win_w * win_h;
+            let mon_area = (m.width as i128) * (m.height as i128);
+            let threshold_base = win_area.min(mon_area);
+            threshold_base > 0 && inter_area * 4 >= threshold_base
+        });
+
+        if intersects_valid_monitor {
+            return clamped;
+        }
+    }
+
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary && m.width > 0 && m.height > 0)
+        .or_else(|| monitors.iter().find(|m| m.width > 0 && m.height > 0))
+        .unwrap_or(&monitors[0]);
+
+    let scale = normalized_scale(primary.scale_factor);
+    let primary_logical_w = ((primary.width as f64) / scale).floor().max(1.0) as u32;
+    let primary_logical_h = ((primary.height as f64) / scale).floor().max(1.0) as u32;
+    let width = if primary_logical_w >= 800 {
+        clamped.width.clamp(800, primary_logical_w)
+    } else {
+        primary_logical_w.max(1)
+    };
+    let height = if primary_logical_h >= 560 {
+        clamped.height.clamp(560, primary_logical_h)
+    } else {
+        primary_logical_h.max(1)
+    };
+
+    let win_phys_w = ((width as f64) * scale).round() as i64;
+    let win_phys_h = ((height as f64) * scale).round() as i64;
+    let centered_x = primary.x as i64 + ((primary.width as i64 - win_phys_w).max(0) / 2);
+    let centered_y = primary.y as i64 + ((primary.height as i64 - win_phys_h).max(0) / 2);
+
+    WindowState {
+        width,
+        height,
+        x: Some(centered_x.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+        y: Some(centered_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+        maximized: clamped.maximized,
+    }
+}
+
+fn collect_window_monitors(win: &tauri::WebviewWindow) -> Vec<MonitorBounds> {
+    let primary = win.primary_monitor().ok().flatten();
+    let primary_key = primary.as_ref().map(|m| (*m.position(), *m.size()));
+    let Ok(available) = win.available_monitors() else {
+        return primary
+            .into_iter()
+            .map(|m| MonitorBounds {
+                x: m.position().x,
+                y: m.position().y,
+                width: m.size().width,
+                height: m.size().height,
+                scale_factor: m.scale_factor(),
+                is_primary: true,
+            })
+            .collect();
+    };
+    available
+        .into_iter()
+        .map(|m| {
+            let pos = *m.position();
+            let size = *m.size();
+            MonitorBounds {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                scale_factor: m.scale_factor(),
+                is_primary: primary_key == Some((pos, size)),
+            }
+        })
+        .collect()
+}
+
+fn capture_window_state(win: &tauri::WebviewWindow) -> Option<WindowState> {
+    if win.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    let size = win.inner_size().ok()?;
+    if size.width == 0 || size.height == 0 {
+        return None;
+    }
+    let scale = normalized_scale(win.scale_factor().unwrap_or(1.0));
+    let maximized = win.is_maximized().unwrap_or(false);
+    let pos = win.outer_position().ok();
+    Some(WindowState {
+        width: ((size.width as f64) / scale).round() as u32,
+        height: ((size.height as f64) / scale).round() as u32,
+        x: pos.map(|p| p.x),
+        y: pos.map(|p| p.y),
+        maximized,
+    })
+}
+
+fn persist_window_state_now(win: &tauri::WebviewWindow) {
+    if let Some(state) = capture_window_state(win) {
+        let _ = save_window_state_to(&resolve_v4_home(), state);
+    }
+}
+
+struct WindowStateDebouncer {
+    seq: AtomicU64,
+    pending: AtomicBool,
+}
+
+impl WindowStateDebouncer {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    fn cancel_pending(&self) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn schedule(self: &Arc<Self>, win: &tauri::WebviewWindow) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        if self
+            .pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let debouncer = Arc::clone(self);
+        let win_clone = win.clone();
+        std::thread::spawn(move || loop {
+            let observed = debouncer.seq.load(Ordering::Acquire);
+            std::thread::sleep(Duration::from_millis(400));
+            if debouncer.seq.load(Ordering::Acquire) == observed {
+                debouncer.pending.store(false, Ordering::Release);
+                if debouncer.seq.load(Ordering::Acquire) != observed
+                    && debouncer
+                        .pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
+                persist_window_state_now(&win_clone);
+                break;
+            }
+        });
+    }
+}
+
 pub fn load_window_state_from(data_dir: &Path) -> Option<WindowState> {
     let path = data_dir.join("window-state.json");
     let raw = fs::read_to_string(path).ok()?;
@@ -881,6 +1122,16 @@ fn find_primary_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     windows.get(label).cloned()
 }
 
+fn focused_or_primary_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    let windows = app.webview_windows();
+    for win in windows.values() {
+        if win.is_focused().unwrap_or(false) {
+            return Some(win.clone());
+        }
+    }
+    find_primary_window(app)
+}
+
 fn focus_window(win: &tauri::WebviewWindow) {
     let _ = win.unminimize();
     let _ = win.show();
@@ -898,6 +1149,72 @@ fn show_or_open_window(app: &tauri::AppHandle) {
     }
 }
 
+fn escape_js_json_literal(json: &str) -> String {
+    json.replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+fn emit_webview_app_event<T: Serialize>(app: &tauri::AppHandle, event_name: &str, payload: &T) {
+    let _ = app.emit(event_name, payload);
+    if let (Ok(js_name), Ok(raw_detail)) = (
+        serde_json::to_string(event_name),
+        serde_json::to_string(payload),
+    ) {
+        let js_detail = escape_js_json_literal(&raw_detail);
+        let script = format!(
+            "window.dispatchEvent(new CustomEvent({js_name}, {{ detail: {js_detail} }}));"
+        );
+        for win in app.webview_windows().values() {
+            let _ = win.eval(&script);
+        }
+    }
+}
+
+fn emit_webview_window_event(win: &tauri::WebviewWindow, event_name: &str) {
+    let _ = win.emit(event_name, ());
+    if let Ok(js_name) = serde_json::to_string(event_name) {
+        let _ = win.eval(format!(
+            "window.dispatchEvent(new CustomEvent({js_name}));"
+        ));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoomAction {
+    In,
+    Out,
+    Reset,
+}
+
+/// Compute the next clamped webview zoom scale factor, rounded to 2 decimals to avoid float drift.
+pub fn step_zoom_level(current: f64, action: ZoomAction) -> f64 {
+    let base = if current.is_finite() && current > 0.0 {
+        current
+    } else {
+        1.0
+    };
+    let next = match action {
+        ZoomAction::In => base + WINDOW_ZOOM_STEP,
+        ZoomAction::Out => base - WINDOW_ZOOM_STEP,
+        ZoomAction::Reset => 1.0,
+    };
+    let clamped = next.clamp(WINDOW_ZOOM_MIN, WINDOW_ZOOM_MAX);
+    (clamped * 100.0).round() / 100.0
+}
+
+fn apply_window_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow, action: ZoomAction) {
+    let label = win.label().to_string();
+    let next_zoom = if let Ok(mut map) = app.state::<WindowZoomState>().0.lock() {
+        let current = map.get(&label).copied().unwrap_or(1.0);
+        let next = step_zoom_level(current, action);
+        map.insert(label, next);
+        next
+    } else {
+        step_zoom_level(1.0, action)
+    };
+    let _ = win.set_zoom(next_zoom);
+}
+
 fn deliver_deep_link_to_window(app: &tauri::AppHandle, win: &tauri::WebviewWindow, hash_route: &str) {
     focus_window(win);
     if let Ok(js_hash) = serde_json::to_string(hash_route) {
@@ -906,6 +1223,19 @@ fn deliver_deep_link_to_window(app: &tauri::AppHandle, win: &tauri::WebviewWindo
         ));
     }
     let _ = app.emit("goodvibes:deep-link", hash_route);
+}
+
+fn dispatch_runtime_deep_link(app: &tauri::AppHandle, hash_route: String) {
+    if let Some(win) = find_primary_window(app) {
+        deliver_deep_link_to_window(app, &win, &hash_route);
+    } else if SETUP_COMPLETE.load(Ordering::Acquire) {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            let _ = build_new_window(&handle, Some(&hash_route));
+        });
+    } else if let Ok(mut pending) = app.state::<PendingDeepLink>().0.lock() {
+        *pending = Some(hash_route);
+    }
 }
 
 #[tauri::command]
@@ -983,7 +1313,136 @@ fn find_checkout_daemon_entry(start_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-fn start_local_daemon_blocking() -> Result<String, String> {
+/// Canonical path to the desktop-managed local daemon boot diagnostics log.
+pub fn daemon_boot_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs").join("desktop-daemon-boot.log")
+}
+
+/// Ensure `<data_dir>/logs/desktop-daemon-boot.log` exists with owner-only permissions
+/// (`0700` dir / `0600` file on Unix), rotating to `.log.1` when the current file reaches 1 MiB.
+pub fn prepare_daemon_boot_log(data_dir: &Path) -> Result<(PathBuf, fs::File), String> {
+    let logs_dir = data_dir.join("logs");
+    fs::create_dir_all(&logs_dir)
+        .map_err(|e| format!("Failed creating daemon logs dir {}: {e}", logs_dir.display()))?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o700));
+    }
+    let log_path = daemon_boot_log_path(data_dir);
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() >= DAEMON_BOOT_LOG_MAX_BYTES {
+            let rotated = logs_dir.join("desktop-daemon-boot.log.1");
+            let _ = fs::rename(&log_path, &rotated);
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&log_path)
+        .map_err(|e| format!("Failed opening daemon boot log {}: {e}", log_path.display()))?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok((log_path, file))
+}
+
+fn append_daemon_boot_log_line(data_dir: &Path, line: &str) {
+    if let Ok((_, mut file)) = prepare_daemon_boot_log(data_dir) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "[{ts}] {line}");
+    }
+}
+
+/// Read up to the last `max_lines` lines from `<data_dir>/logs/desktop-daemon-boot.log`
+/// (bounded to the trailing 16 KiB so large logs never allocate excessively).
+pub fn read_daemon_boot_log_tail(data_dir: &Path, max_lines: usize) -> Vec<String> {
+    let path = daemon_boot_log_path(data_dir);
+    let Ok(mut file) = fs::File::open(&path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    if len == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let start = len.saturating_sub(DAEMON_BOOT_LOG_TAIL_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.take(DAEMON_BOOT_LOG_TAIL_BYTES).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+    if start > 0 && !lines.is_empty() {
+        // Drop potentially partial first line when seeking mid-file.
+        lines.remove(0);
+    }
+    if lines.len() > max_lines {
+        let keep_from = lines.len() - max_lines;
+        lines.drain(..keep_from);
+    }
+    lines
+}
+
+/// Collect a point-in-time snapshot of local daemon boot diagnostics for `data_dir`.
+pub fn collect_daemon_boot_diagnostics_in(
+    data_dir: &Path,
+    last_error: Option<String>,
+) -> DaemonBootDiagnostics {
+    let daemon_alive = resolve_daemon_discovery(data_dir)
+        .ok()
+        .filter(is_daemon_reachable)
+        .is_some();
+    DaemonBootDiagnostics {
+        log_path: daemon_boot_log_path(data_dir).display().to_string(),
+        last_error,
+        tail_lines: read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES),
+        daemon_alive,
+    }
+}
+
+fn spawn_daemon_with_log(cmd: &mut Command, data_dir: &Path, label: &str) -> Result<u32, String> {
+    let (_, mut log_file) = prepare_daemon_boot_log(data_dir)?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(log_file, "[{ts}] Launching local daemon: {label}");
+    let stderr_file = log_file
+        .try_clone()
+        .map_err(|e| format!("Failed cloning daemon boot log handle: {e}"))?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {label}: {e}"))?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<String, String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -1003,16 +1462,12 @@ fn start_local_daemon_blocking() -> Result<String, String> {
         if needs_daemon_arg {
             cmd.arg("daemon");
         }
-        if let Ok(mut child) = cmd
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            let pid = child.id();
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        let label = if needs_daemon_arg {
+            format!("{} daemon", bin.display())
+        } else {
+            bin.display().to_string()
+        };
+        if let Ok(pid) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
             return Ok(format!("Started {} (pid {pid})", bin.display()));
         }
     }
@@ -1031,22 +1486,133 @@ fn start_local_daemon_blocking() -> Result<String, String> {
         for bun in bun_bins {
             let mut cmd = Command::new(&bun);
             cmd.arg(&entry);
-            if let Ok(mut child) = cmd
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                let pid = child.id();
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+            let label = format!("{} {}", bun.display(), entry.display());
+            if let Ok(pid) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
                 return Ok(format!("Started {} {} (pid {pid})", bun.display(), entry.display()));
             }
         }
     }
 
-    Err("Could not find `goodvibes-daemon` or `goodvibes` in sibling dir, ~/.goodvibes/bin, ~/.local/bin, or PATH".to_string())
+    let err = "Could not find `goodvibes-daemon` or `goodvibes` in sibling dir, ~/.goodvibes/bin, ~/.local/bin, or PATH".to_string();
+    append_daemon_boot_log_line(data_dir, &format!("Boot error: {err}"));
+    Err(err)
+}
+
+fn start_local_daemon_blocking() -> Result<String, String> {
+    start_local_daemon_blocking_in(&resolve_v4_home())
+}
+
+fn set_last_boot_error(app: &tauri::AppHandle, err: Option<String>) {
+    if let Ok(mut guard) = app.state::<DaemonBootTracker>().0.lock() {
+        *guard = err;
+    }
+}
+
+fn get_last_boot_error(app: &tauri::AppHandle) -> Option<String> {
+    app.state::<DaemonBootTracker>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+fn ensure_local_daemon_and_notify(
+    app: &tauri::AppHandle,
+    data_dir: &Path,
+    wait_attempts: usize,
+) -> DaemonRestartResult {
+    if let Ok(disc) = resolve_daemon_discovery(data_dir) {
+        if is_daemon_reachable(&disc) {
+            set_last_boot_error(app, None);
+            let ready = DaemonReadyPayload {
+                url: disc.url.clone(),
+                ws_url: disc.ws_url.clone(),
+            };
+            emit_webview_app_event(app, "goodvibes:daemon-ready", &ready);
+            let diag = collect_daemon_boot_diagnostics_in(data_dir, None);
+            return DaemonRestartResult {
+                ok: true,
+                message: format!("Local daemon is running at {}", disc.url),
+                url: Some(disc.url),
+                ws_url: Some(disc.ws_url),
+                log_path: diag.log_path,
+                last_error: diag.last_error,
+                tail_lines: diag.tail_lines,
+                daemon_alive: true,
+            };
+        }
+    }
+
+    let spawn_msg = match start_local_daemon_blocking_in(data_dir) {
+        Ok(msg) => msg,
+        Err(err) => {
+            set_last_boot_error(app, Some(err.clone()));
+            let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
+            let payload = DaemonBootErrorPayload {
+                message: err.clone(),
+                log_tail: tail_lines.join("\n"),
+            };
+            emit_webview_app_event(app, "goodvibes:daemon-boot-error", &payload);
+            return DaemonRestartResult {
+                ok: false,
+                message: err.clone(),
+                url: None,
+                ws_url: None,
+                log_path: daemon_boot_log_path(data_dir).display().to_string(),
+                last_error: Some(err),
+                tail_lines,
+                daemon_alive: false,
+            };
+        }
+    };
+
+    for _ in 0..wait_attempts {
+        if let Ok(disc) = resolve_daemon_discovery(data_dir) {
+            if is_daemon_reachable(&disc) {
+                set_last_boot_error(app, None);
+                let ready = DaemonReadyPayload {
+                    url: disc.url.clone(),
+                    ws_url: disc.ws_url.clone(),
+                };
+                emit_webview_app_event(app, "goodvibes:daemon-ready", &ready);
+                let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
+                return DaemonRestartResult {
+                    ok: true,
+                    message: spawn_msg,
+                    url: Some(disc.url),
+                    ws_url: Some(disc.ws_url),
+                    log_path: daemon_boot_log_path(data_dir).display().to_string(),
+                    last_error: None,
+                    tail_lines,
+                    daemon_alive: true,
+                };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let err = format!(
+        "Local daemon process was started ({spawn_msg}) but did not become reachable. Inspect {}",
+        daemon_boot_log_path(data_dir).display()
+    );
+    append_daemon_boot_log_line(data_dir, &format!("Boot timeout: {err}"));
+    set_last_boot_error(app, Some(err.clone()));
+    let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
+    let payload = DaemonBootErrorPayload {
+        message: err.clone(),
+        log_tail: tail_lines.join("\n"),
+    };
+    emit_webview_app_event(app, "goodvibes:daemon-boot-error", &payload);
+    DaemonRestartResult {
+        ok: false,
+        message: err.clone(),
+        url: None,
+        ws_url: None,
+        log_path: daemon_boot_log_path(data_dir).display().to_string(),
+        last_error: Some(err),
+        tail_lines,
+        daemon_alive: false,
+    }
 }
 
 #[tauri::command]
@@ -1056,34 +1622,316 @@ async fn start_local_daemon() -> Result<String, String> {
         .map_err(|e| format!("Failed to join daemon start task: {e}"))?
 }
 
+#[tauri::command]
+async fn get_daemon_boot_diagnostics(app: tauri::AppHandle) -> Result<DaemonBootDiagnostics, String> {
+    let last_error = get_last_boot_error(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        collect_daemon_boot_diagnostics_in(&resolve_v4_home(), last_error)
+    })
+    .await
+    .map_err(|e| format!("Failed to join daemon boot diagnostics task: {e}"))
+}
+
+#[tauri::command]
+async fn restart_local_daemon(app: tauri::AppHandle) -> Result<DaemonRestartResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_local_daemon_and_notify(&app, &resolve_v4_home(), 25)
+    })
+    .await
+    .map_err(|e| format!("Failed to join daemon restart task: {e}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SingleInstanceMessage {
+    Focus,
+    DeepLink(String),
+}
+
+/// Encode a single-instance handoff line (`FOCUS\n` or `ROUTE:<hash_route>\n`).
+pub fn encode_single_instance_message(msg: &SingleInstanceMessage) -> String {
+    match msg {
+        SingleInstanceMessage::Focus => "FOCUS\n".to_string(),
+        SingleInstanceMessage::DeepLink(route) => format!("ROUTE:{route}\n"),
+    }
+}
+
+/// Strictly decode and re-validate a single-instance IPC message received from a secondary process.
+pub fn decode_single_instance_message(raw: &str) -> Option<SingleInstanceMessage> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    if trimmed == "FOCUS" {
+        return Some(SingleInstanceMessage::Focus);
+    }
+    if let Some(route) = trimmed.strip_prefix("ROUTE:") {
+        let validated = validate_window_route(Some(route)).ok()?;
+        let hash_route = validated.trim_start_matches("index.html").to_string();
+        return Some(SingleInstanceMessage::DeepLink(hash_route));
+    }
+    if trimmed.starts_with("goodvibes://") {
+        let validated = parse_deep_link_route(trimmed).ok()?;
+        let hash_route = validated.trim_start_matches("index.html").to_string();
+        return Some(SingleInstanceMessage::DeepLink(hash_route));
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub enum SingleInstanceAcquire {
+    Primary(SingleInstanceListener),
+    SecondaryNotified,
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+pub struct SingleInstanceListener {
+    listener: std::os::unix::net::UnixListener,
+    sock_path: PathBuf,
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+pub struct SingleInstanceHandle {
+    sock_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+impl SingleInstanceHandle {
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = std::os::unix::net::UnixStream::connect(&self.sock_path);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        let _ = fs::remove_file(&self.sock_path);
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+impl Drop for SingleInstanceHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+impl SingleInstanceListener {
+    pub fn spawn_dispatch<F>(self, mut on_message: F) -> SingleInstanceHandle
+    where
+        F: FnMut(SingleInstanceMessage) + Send + 'static,
+    {
+        use std::io::BufRead;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let listener = self.listener;
+        let sock_path = self.sock_path.clone();
+        let join = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_clone.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                let mut reader = std::io::BufReader::new(Read::by_ref(&mut stream).take(512));
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() {
+                    if let Some(msg) = decode_single_instance_message(&line) {
+                        on_message(msg);
+                        let _ = stream.write_all(b"OK\n");
+                    } else {
+                        let _ = stream.write_all(b"ERR\n");
+                    }
+                    let _ = stream.flush();
+                }
+            }
+            let _ = fs::remove_file(&sock_path);
+        });
+        SingleInstanceHandle {
+            sock_path: self.sock_path,
+            stop,
+            join: Some(join),
+        }
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+fn notify_existing_unix_instance(
+    sock_path: &Path,
+    message: &SingleInstanceMessage,
+) -> std::io::Result<()> {
+    let mut stream = std::os::unix::net::UnixStream::connect(sock_path)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let encoded = encode_single_instance_message(message);
+    stream.write_all(encoded.as_bytes())?;
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut ack = [0u8; 16];
+    let _ = stream.read(&mut ack);
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+pub fn try_acquire_single_instance_in(
+    data_dir: &Path,
+    message: &SingleInstanceMessage,
+) -> Result<SingleInstanceAcquire, String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Failed creating state dir for single-instance socket: {e}"))?;
+    let sock_path = data_dir.join("desktop-instance.sock");
+
+    match notify_existing_unix_instance(&sock_path, message) {
+        Ok(()) => return Ok(SingleInstanceAcquire::SecondaryNotified),
+        Err(err) => match err.kind() {
+            std::io::ErrorKind::NotFound => {}
+            std::io::ErrorKind::ConnectionRefused => {
+                // Clean stale socket ONLY when connect fails with ECONNREFUSED.
+                if !sock_path.is_dir() {
+                    let _ = fs::remove_file(&sock_path);
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Single-instance socket check failed for {}: {err}",
+                    sock_path.display()
+                ));
+            }
+        },
+    }
+
+    match std::os::unix::net::UnixListener::bind(&sock_path) {
+        Ok(listener) => {
+            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            Ok(SingleInstanceAcquire::Primary(SingleInstanceListener {
+                listener,
+                sock_path,
+            }))
+        }
+        Err(bind_err) if bind_err.kind() == std::io::ErrorKind::AddrInUse => {
+            // Another instance won the bind race — hand off to it.
+            notify_existing_unix_instance(&sock_path, message)
+                .map(|()| SingleInstanceAcquire::SecondaryNotified)
+                .map_err(|e| format!("Failed notifying racing primary instance: {e}"))
+        }
+        Err(bind_err) => Err(format!(
+            "Failed binding single-instance socket {}: {bind_err}",
+            sock_path.display()
+        )),
+    }
+}
+
+#[cfg(windows)]
+pub struct SingleInstanceListener;
+
+#[cfg(windows)]
+pub struct SingleInstanceHandle;
+
+#[cfg(windows)]
+impl SingleInstanceListener {
+    pub fn spawn_dispatch<F>(self, _on_message: F) -> SingleInstanceHandle
+    where
+        F: FnMut(SingleInstanceMessage) + Send + 'static,
+    {
+        SingleInstanceHandle
+    }
+}
+
+#[cfg(windows)]
+pub fn try_acquire_single_instance_in(
+    _data_dir: &Path,
+    message: &SingleInstanceMessage,
+) -> Result<SingleInstanceAcquire, String> {
+    let pipe_path = r"\\.\pipe\goodvibes-v4-desktop";
+    if let Ok(mut pipe) = OpenOptions::new().read(true).write(true).open(pipe_path) {
+        let encoded = encode_single_instance_message(message);
+        if pipe.write_all(encoded.as_bytes()).is_ok() && pipe.flush().is_ok() {
+            return Ok(SingleInstanceAcquire::SecondaryNotified);
+        }
+    }
+    Ok(SingleInstanceAcquire::Primary(SingleInstanceListener))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+struct SingleInstanceGuard(Mutex<Option<SingleInstanceHandle>>);
+
 pub fn run() {
     let cold_deep_link = std::env::args()
         .skip(1)
         .find_map(|arg| parse_deep_link_route(&arg).ok())
         .map(|route| route.trim_start_matches("index.html").to_string());
 
-    let app = tauri::Builder::default()
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let single_instance_listener = {
+        let handoff_msg = match &cold_deep_link {
+            Some(route) => SingleInstanceMessage::DeepLink(route.clone()),
+            None => SingleInstanceMessage::Focus,
+        };
+        match try_acquire_single_instance_in(&resolve_v4_home(), &handoff_msg) {
+            Ok(SingleInstanceAcquire::SecondaryNotified) => {
+                std::process::exit(0);
+            }
+            Ok(SingleInstanceAcquire::Primary(listener)) => Some(listener),
+            Err(_) => None,
+        }
+    };
+
+    let mut builder = tauri::Builder::default()
         .manage(PendingDeepLink(Mutex::new(cold_deep_link)))
-        .setup(|app| {
+        .manage(DaemonBootTracker(Mutex::new(None)))
+        .manage(WindowZoomState(Mutex::new(HashMap::new())));
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        builder = builder.manage(SingleInstanceGuard(Mutex::new(None)));
+    }
+
+    let app = builder
+        .setup(move |app| {
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            if let Some(listener) = single_instance_listener {
+                let app_handle = app.handle().clone();
+                let handle = listener.spawn_dispatch(move |msg| match msg {
+                    SingleInstanceMessage::Focus => show_or_open_window(&app_handle),
+                    SingleInstanceMessage::DeepLink(hash_route) => {
+                        dispatch_runtime_deep_link(&app_handle, hash_route);
+                    }
+                });
+                if let Ok(mut guard) = app.state::<SingleInstanceGuard>().0.lock() {
+                    *guard = Some(handle);
+                }
+            }
+
             // Auto-start local daemon on a background thread so UI creation never blocks on TCP health probes
             let no_autostart = std::env::var("GOODVIBES_NO_AUTOSTART_DAEMON")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
             if !no_autostart {
-                std::thread::spawn(|| {
-                    let live_daemon = resolve_daemon_discovery(&resolve_v4_home())
-                        .ok()
-                        .filter(is_daemon_reachable)
-                        .is_some();
-                    if !live_daemon {
-                        let _ = start_local_daemon_blocking();
-                    }
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let _ = ensure_local_daemon_and_notify(&app_handle, &resolve_v4_home(), 40);
                 });
             }
 
-            // Native App & Edit Menu (ensures macOS Cmd+C/V/X/A/Z and standard desktop menus work)
+            // Native App, Edit & View Menus with standard accelerators aligned with WebUI shortcuts
             let app_menu = SubmenuBuilder::new(app, "GoodVibes")
-                .item(&MenuItemBuilder::with_id("new-window", "New Window").build(app)?)
+                .item(
+                    &MenuItemBuilder::with_id("new-window", "New Window")
+                        .accelerator("CmdOrCtrl+Shift+N")
+                        .build(app)?,
+                )
+                .item(
+                    &MenuItemBuilder::with_id("open-settings", "Settings...")
+                        .accelerator("CmdOrCtrl+,")
+                        .build(app)?,
+                )
                 .separator()
                 .item(&PredefinedMenuItem::quit(app, None)?)
                 .build()?;
@@ -1096,21 +1944,91 @@ pub fn run() {
                 .item(&PredefinedMenuItem::paste(app, None)?)
                 .item(&PredefinedMenuItem::select_all(app, None)?)
                 .build()?;
+            let view_menu = SubmenuBuilder::new(app, "View")
+                .item(
+                    &MenuItemBuilder::with_id("view-reload", "Reload")
+                        .accelerator("CmdOrCtrl+R")
+                        .build(app)?,
+                )
+                .item(
+                    &MenuItemBuilder::with_id("toggle-inspector", "Toggle Inspector")
+                        .accelerator("CmdOrCtrl+J")
+                        .build(app)?,
+                )
+                .separator()
+                .item(
+                    &MenuItemBuilder::with_id("zoom-in", "Zoom In")
+                        .accelerator("CmdOrCtrl+=")
+                        .build(app)?,
+                )
+                .item(
+                    &MenuItemBuilder::with_id("zoom-out", "Zoom Out")
+                        .accelerator("CmdOrCtrl+-")
+                        .build(app)?,
+                )
+                .item(
+                    &MenuItemBuilder::with_id("zoom-reset", "Reset Zoom")
+                        .accelerator("CmdOrCtrl+0")
+                        .build(app)?,
+                )
+                .build()?;
             let menu = MenuBuilder::new(app)
-                .items(&[&app_menu, &edit_menu])
+                .items(&[&app_menu, &edit_menu, &view_menu])
                 .build()?;
             let _ = app.set_menu(menu);
-            app.on_menu_event(|app_handle, event| {
-                if event.id().as_ref() == "new-window" {
+            app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+                "new-window" => {
                     let handle = app_handle.clone();
                     std::thread::spawn(move || {
                         let _ = build_new_window(&handle, None);
                     });
-                } else if event.id().as_ref() == "tray-show" {
+                }
+                "open-settings" => {
+                    if let Some(win) = focused_or_primary_window(app_handle) {
+                        focus_window(&win);
+                        emit_webview_window_event(&win, "goodvibes:open-settings");
+                    } else {
+                        let handle = app_handle.clone();
+                        std::thread::spawn(move || {
+                            let _ = build_new_window(&handle, Some("#/settings"));
+                        });
+                    }
+                }
+                "view-reload" => {
+                    if let Some(win) = focused_or_primary_window(app_handle) {
+                        let _ = win.reload();
+                    }
+                }
+                "toggle-inspector" => {
+                    if let Some(win) = focused_or_primary_window(app_handle) {
+                        emit_webview_window_event(&win, "goodvibes:toggle-inspector");
+                    }
+                }
+                "zoom-in" => {
+                    if let Some(win) = focused_or_primary_window(app_handle) {
+                        apply_window_zoom(app_handle, &win, ZoomAction::In);
+                    }
+                }
+                "zoom-out" => {
+                    if let Some(win) = focused_or_primary_window(app_handle) {
+                        apply_window_zoom(app_handle, &win, ZoomAction::Out);
+                    }
+                }
+                "zoom-reset" => {
+                    if let Some(win) = focused_or_primary_window(app_handle) {
+                        apply_window_zoom(app_handle, &win, ZoomAction::Reset);
+                    }
+                }
+                "tray-show" => {
                     show_or_open_window(app_handle);
-                } else if event.id().as_ref() == "tray-quit" {
+                }
+                "tray-quit" => {
+                    if let Some(win) = find_primary_window(app_handle) {
+                        persist_window_state_now(&win);
+                    }
                     app_handle.exit(0);
                 }
+                _ => {}
             });
 
             // System Tray with Show / New Window / Quit actions
@@ -1142,38 +2060,36 @@ pub fn run() {
 
             if let Some(win) = app.get_webview_window("main") {
                 if let Some(saved) = load_window_state_from(&resolve_v4_home()) {
+                    let monitors = collect_window_monitors(&win);
+                    let validated = clamp_window_state_to_monitors(saved, &monitors);
                     let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-                        saved.width as f64,
-                        saved.height as f64,
+                        validated.width as f64,
+                        validated.height as f64,
                     )));
-                    if let (Some(x), Some(y)) = (saved.x, saved.y) {
+                    if let (Some(x), Some(y)) = (validated.x, validated.y) {
                         let _ = win.set_position(tauri::Position::Physical(
                             tauri::PhysicalPosition::new(x, y),
                         ));
                     }
-                    if saved.maximized {
+                    if validated.maximized {
                         let _ = win.maximize();
                     }
                 }
+                // Reveal window only after geometry is validated and positioned (eliminates startup flash)
+                let _ = win.show();
+                let _ = win.set_focus();
+
                 let win_clone = win.clone();
-                win.on_window_event(move |ev| {
-                    if let tauri::WindowEvent::CloseRequested { .. } = ev {
-                        if let Ok(size) = win_clone.inner_size() {
-                            let scale = win_clone.scale_factor().unwrap_or(1.0);
-                            let maximized = win_clone.is_maximized().unwrap_or(false);
-                            let pos = win_clone.outer_position().ok();
-                            let _ = save_window_state_to(
-                                &resolve_v4_home(),
-                                WindowState {
-                                    width: ((size.width as f64) / scale).round() as u32,
-                                    height: ((size.height as f64) / scale).round() as u32,
-                                    x: pos.map(|p| p.x),
-                                    y: pos.map(|p| p.y),
-                                    maximized,
-                                },
-                            );
-                        }
+                let debouncer = Arc::new(WindowStateDebouncer::new());
+                win.on_window_event(move |ev| match ev {
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                        debouncer.schedule(&win_clone);
                     }
+                    tauri::WindowEvent::CloseRequested { .. } => {
+                        debouncer.cancel_pending();
+                        persist_window_state_now(&win_clone);
+                    }
+                    _ => {}
                 });
             }
             SETUP_COMPLETE.store(true, Ordering::Release);
@@ -1190,26 +2106,32 @@ pub fn run() {
             open_deep_link,
             take_pending_deep_link,
             start_local_daemon,
+            get_daemon_boot_diagnostics,
+            restart_local_daemon,
         ])
         .build(tauri::generate_context!())
         .expect("error while building GoodVibes desktop");
 
-    app.run(|_app_handle, _event| {
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = &event {
+            if let Some(win) = find_primary_window(app_handle) {
+                persist_window_state_now(&win);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        if let tauri::RunEvent::Exit = &event {
+            if let Ok(mut guard) = app_handle.state::<SingleInstanceGuard>().0.lock() {
+                if let Some(handle) = guard.take() {
+                    handle.stop();
+                }
+            }
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if let tauri::RunEvent::Opened { urls } = _event {
+        if let tauri::RunEvent::Opened { urls } = event {
             for u in urls {
                 if let Ok(route) = parse_deep_link_route(u.as_str()) {
                     let hash_route = route.trim_start_matches("index.html").to_string();
-                    if let Some(win) = find_primary_window(_app_handle) {
-                        deliver_deep_link_to_window(_app_handle, &win, &hash_route);
-                    } else if SETUP_COMPLETE.load(Ordering::Acquire) {
-                        let handle = _app_handle.clone();
-                        std::thread::spawn(move || {
-                            let _ = build_new_window(&handle, Some(&hash_route));
-                        });
-                    } else if let Ok(mut pending) = _app_handle.state::<PendingDeepLink>().0.lock() {
-                        *pending = Some(hash_route);
-                    }
+                    dispatch_runtime_deep_link(app_handle, hash_route);
                 }
             }
         }
@@ -1751,6 +2673,291 @@ mod tests {
             lib_src.contains("async fn start_local_daemon()"),
             "start_local_daemon must be async so binary spawning runs off the UI thread"
         );
+        assert!(
+            lib_src.contains("async fn get_daemon_boot_diagnostics("),
+            "get_daemon_boot_diagnostics must be async so log/probe IO runs off the UI thread"
+        );
+        assert!(
+            lib_src.contains("async fn restart_local_daemon("),
+            "restart_local_daemon must be async so daemon launch/wait runs off the UI thread"
+        );
+    }
+
+    #[test]
+    fn clamps_window_state_to_available_monitors_and_handles_unplugged_display() {
+        let primary = MonitorBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let secondary = MonitorBounds {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+
+        // 1. Saved rect fully on secondary display stays put when secondary is still attached
+        let on_secondary = WindowState {
+            width: 1200,
+            height: 800,
+            x: Some(2100),
+            y: Some(150),
+            maximized: false,
+        };
+        assert_eq!(
+            clamp_window_state_to_monitors(on_secondary.clone(), &[primary, secondary]),
+            on_secondary
+        );
+
+        // 2. When external display is unplugged, saved rect has 0% intersection -> centered on primary
+        let unplugged = clamp_window_state_to_monitors(on_secondary, &[primary]);
+        assert_eq!(unplugged.width, 1200);
+        assert_eq!(unplugged.height, 800);
+        assert_eq!(unplugged.x, Some(360)); // (1920 - 1200) / 2
+        assert_eq!(unplugged.y, Some(140)); // (1080 - 800) / 2
+        assert!(!unplugged.maximized);
+
+        // 3. Partially off-screen but >= 25% visible (e.g. 50% visible on right edge) -> kept
+        let half_visible = WindowState {
+            width: 1000,
+            height: 600,
+            x: Some(1420), // 500px inside [0, 1920] => 50% area
+            y: Some(200),
+            maximized: false,
+        };
+        assert_eq!(
+            clamp_window_state_to_monitors(half_visible.clone(), &[primary]),
+            half_visible
+        );
+
+        // 4. Mostly off-screen (< 25% visible, only 10% inside) -> clamped back to centered primary
+        let barely_visible = WindowState {
+            width: 1000,
+            height: 600,
+            x: Some(1820), // 100px inside [0, 1920] => 10% area (< 25%)
+            y: Some(200),
+            maximized: true,
+        };
+        let recentered = clamp_window_state_to_monitors(barely_visible, &[primary]);
+        assert_eq!(recentered.x, Some(460));
+        assert_eq!(recentered.y, Some(240));
+        assert!(recentered.maximized);
+
+        // 5. Oversized window from unplugged 4K monitor shrinks to fit smaller laptop primary display
+        let laptop = MonitorBounds {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1600,
+            scale_factor: 2.0, // logical 1280x800
+            is_primary: true,
+        };
+        let huge_unplugged = WindowState {
+            width: 2400,
+            height: 1300,
+            x: Some(3000),
+            y: Some(100),
+            maximized: false,
+        };
+        let fit_laptop = clamp_window_state_to_monitors(huge_unplugged, &[laptop]);
+        assert_eq!(fit_laptop.width, 1280);
+        assert_eq!(fit_laptop.height, 800);
+        assert_eq!(fit_laptop.x, Some(0));
+        assert_eq!(fit_laptop.y, Some(0));
+
+        // 6. Empty monitor list falls back cleanly to basic clamp
+        let no_monitors = clamp_window_state_to_monitors(
+            WindowState {
+                width: 1000,
+                height: 700,
+                x: Some(100),
+                y: Some(100),
+                maximized: false,
+            },
+            &[],
+        );
+        assert_eq!(no_monitors.x, Some(100));
+        assert_eq!(no_monitors.y, Some(100));
+    }
+
+    #[test]
+    fn rotates_daemon_boot_log_sets_permissions_and_reads_tail() {
+        let dir = temp_test_dir("boot-log");
+        let (log_path, mut file) = prepare_daemon_boot_log(&dir).expect("prepare log");
+        assert_eq!(log_path, dir.join("logs").join("desktop-daemon-boot.log"));
+        writeln!(file, "line-1").expect("write line 1");
+        writeln!(file, "line-2").expect("write line 2");
+        drop(file);
+
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(dir.join("logs"))
+                .expect("logs dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(&log_path)
+                .expect("log file meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "logs dir must be 0700 on Unix");
+            assert_eq!(file_mode, 0o600, "boot log file must be 0600 on Unix");
+        }
+
+        let tail = read_daemon_boot_log_tail(&dir, 10);
+        assert_eq!(tail, vec!["line-1".to_string(), "line-2".to_string()]);
+
+        // Grow log to >= 1 MiB and verify rotation to desktop-daemon-boot.log.1
+        let big = vec![b'x'; DAEMON_BOOT_LOG_MAX_BYTES as usize];
+        fs::write(&log_path, &big).expect("write 1 MiB log");
+        let (_, mut fresh) = prepare_daemon_boot_log(&dir).expect("rotate log");
+        writeln!(fresh, "post-rotation-entry").expect("write post rotation");
+        drop(fresh);
+
+        let rotated = dir.join("logs").join("desktop-daemon-boot.log.1");
+        assert!(rotated.is_file(), "expected rotated .log.1 file");
+        assert_eq!(
+            fs::metadata(&rotated).expect("rotated meta").len(),
+            DAEMON_BOOT_LOG_MAX_BYTES
+        );
+        assert_eq!(
+            read_daemon_boot_log_tail(&dir, 10),
+            vec!["post-rotation-entry".to_string()]
+        );
+
+        let diag = collect_daemon_boot_diagnostics_in(&dir, Some("sample boot error".to_string()));
+        assert_eq!(diag.log_path, log_path.display().to_string());
+        assert_eq!(diag.last_error.as_deref(), Some("sample boot error"));
+        assert_eq!(diag.tail_lines, vec!["post-rotation-entry".to_string()]);
+        assert!(!diag.daemon_alive);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checks_unix_pid_without_spawning_subprocess() {
+        assert!(posix_pid_exists(std::process::id()));
+        assert!(!posix_pid_exists(0));
+        assert!(!posix_pid_exists(u32::MAX));
+        assert!(is_daemon_pid_alive(std::process::id()));
+        assert!(!is_daemon_pid_alive(0));
+        assert!(!is_daemon_pid_alive(u32::MAX));
+
+        // Verify lib.rs no longer spawns /bin/ps for PID liveness checks
+        let lib_src = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+            .expect("read src/lib.rs");
+        assert!(
+            !lib_src.contains("Command::new(\"/bin/ps\")"),
+            "is_daemon_pid_alive must not spawn /bin/ps subprocesses"
+        );
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+    #[test]
+    fn single_instance_unix_socket_focus_and_deep_link_handoff() {
+        use std::sync::mpsc;
+
+        let dir = temp_test_dir("single-inst");
+        let sock_path = dir.join("desktop-instance.sock");
+
+        // 1. Primary instance binds the Unix socket with 0600 permissions
+        let primary = match try_acquire_single_instance_in(&dir, &SingleInstanceMessage::Focus)
+            .expect("acquire primary")
+        {
+            SingleInstanceAcquire::Primary(listener) => listener,
+            SingleInstanceAcquire::SecondaryNotified => panic!("expected primary role"),
+        };
+
+        let sock_mode = fs::metadata(&sock_path)
+            .expect("sock meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "single-instance socket must be 0600");
+
+        let (tx, rx) = mpsc::channel::<SingleInstanceMessage>();
+        let handle = primary.spawn_dispatch(move |msg| {
+            let _ = tx.send(msg);
+        });
+
+        // 2. Secondary launch without deep link sends FOCUS and exits as SecondaryNotified
+        let second_focus = try_acquire_single_instance_in(&dir, &SingleInstanceMessage::Focus)
+            .expect("secondary focus");
+        assert!(matches!(second_focus, SingleInstanceAcquire::SecondaryNotified));
+        let received_focus = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("primary receives FOCUS");
+        assert_eq!(received_focus, SingleInstanceMessage::Focus);
+
+        // 3. Secondary launch with validated deep link delivers ROUTE to running primary
+        let deep_route = parse_deep_link_route("goodvibes://session/sess_warm_99")
+            .expect("parse deep link")
+            .trim_start_matches("index.html")
+            .to_string();
+        let second_link = try_acquire_single_instance_in(
+            &dir,
+            &SingleInstanceMessage::DeepLink(deep_route.clone()),
+        )
+        .expect("secondary deep link");
+        assert!(matches!(second_link, SingleInstanceAcquire::SecondaryNotified));
+        let received_link = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("primary receives deep link");
+        assert_eq!(received_link, SingleInstanceMessage::DeepLink(deep_route));
+
+        // 4. Malformed route sent directly to socket is rejected (never dispatched)
+        {
+            let mut rogue = std::os::unix::net::UnixStream::connect(&sock_path).expect("connect");
+            rogue
+                .write_all(b"ROUTE:/../../etc/passwd\n")
+                .expect("write rogue");
+            let mut reply = [0u8; 8];
+            let n = rogue.read(&mut reply).expect("read reply");
+            assert_eq!(&reply[..n], b"ERR\n");
+        }
+        assert!(rx.try_recv().is_err(), "invalid route must never dispatch");
+
+        // 5. Clean shutdown removes socket
+        handle.stop();
+        assert!(!sock_path.exists(), "socket must be removed on clean stop");
+
+        // 6. Stale socket (listener dropped without unlink -> ECONNREFUSED) is cleaned and rebound
+        {
+            let stale_listener =
+                std::os::unix::net::UnixListener::bind(&sock_path).expect("bind stale");
+            drop(stale_listener);
+        }
+        assert!(sock_path.exists(), "stale socket file exists");
+        let recovered = try_acquire_single_instance_in(&dir, &SingleInstanceMessage::Focus)
+            .expect("recover stale socket");
+        let recovered_listener = match recovered {
+            SingleInstanceAcquire::Primary(l) => l,
+            SingleInstanceAcquire::SecondaryNotified => {
+                panic!("expected primary after stale ECONNREFUSED cleanup")
+            }
+        };
+        let recovered_handle = recovered_listener.spawn_dispatch(|_| {});
+        recovered_handle.stop();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn steps_and_clamps_window_zoom_levels() {
+        assert_eq!(step_zoom_level(1.0, ZoomAction::In), 1.1);
+        assert_eq!(step_zoom_level(1.1, ZoomAction::Out), 1.0);
+        assert_eq!(step_zoom_level(1.7, ZoomAction::Reset), 1.0);
+        assert_eq!(step_zoom_level(WINDOW_ZOOM_MAX, ZoomAction::In), WINDOW_ZOOM_MAX);
+        assert_eq!(step_zoom_level(WINDOW_ZOOM_MIN, ZoomAction::Out), WINDOW_ZOOM_MIN);
+        assert_eq!(step_zoom_level(f64::NAN, ZoomAction::In), 1.1);
     }
 
     #[test]
@@ -1762,11 +2969,16 @@ mod tests {
             .and_then(Path::parent)
             .expect("repo root");
 
-        // 1. tauri.conf.json keeps strict CSP with base-uri, form-action, no unsafe-eval, and no broad http: img-src
+        // 1. tauri.conf.json keeps strict CSP, hidden startup main window (no flash), and no broad http: img-src
         let tauri_conf = fs::read_to_string(manifest_dir.join("tauri.conf.json"))
             .expect("read tauri.conf.json");
         let conf_json: serde_json::Value =
             serde_json::from_str(&tauri_conf).expect("parse tauri.conf.json");
+        assert_eq!(
+            conf_json["app"]["windows"][0]["visible"],
+            serde_json::Value::Bool(false),
+            "main window must start with visible: false so setup() positions it before showing"
+        );
         let csp = conf_json["app"]["security"]["csp"]
             .as_str()
             .expect("csp string");
@@ -1781,7 +2993,7 @@ mod tests {
         assert!(!csp.contains("unsafe-eval"), "CSP must not allow unsafe-eval");
         assert!(!csp.contains("img-src 'self' data: blob: https: http:;"), "CSP must not permit broad remote http: images");
 
-        // 1b. Explicit Tauri v2 capability ACL manifest exists and scopes windows
+        // 1b. Explicit Tauri v2 capability ACL manifest exists, scopes windows, and grants new daemon diagnostic commands
         let cap_raw = fs::read_to_string(manifest_dir.join("capabilities/default.json"))
             .expect("read capabilities/default.json");
         let cap_json: serde_json::Value =
@@ -1790,7 +3002,8 @@ mod tests {
         let cap_windows = cap_json["windows"].as_array().expect("windows array");
         assert!(cap_windows.iter().any(|w| w.as_str() == Some("main")));
         let cap_perms = cap_json["permissions"].as_array().expect("permissions array");
-        assert!(!cap_perms.is_empty());
+        assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-get-daemon-boot-diagnostics")));
+        assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-restart-local-daemon")));
 
         // 2. Every Tauri invokeTauri() command in desktop-bridge.ts is registered in lib.rs generate_handler!
         let bridge_src = fs::read_to_string(repo_root.join("apps/web/src/lib/desktop-bridge.ts"))
@@ -1806,6 +3019,8 @@ mod tests {
             "open_deep_link",
             "take_pending_deep_link",
             "start_local_daemon",
+            "get_daemon_boot_diagnostics",
+            "restart_local_daemon",
         ];
         let mut checked_cmds = 0usize;
         for line in bridge_src.lines() {

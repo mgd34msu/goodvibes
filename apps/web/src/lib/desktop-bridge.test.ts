@@ -3,10 +3,17 @@ import {
   consumePairingFragment,
   defaultSameOriginWsUrl,
   getAppBasePath,
+  getDaemonBootDiagnostics,
   matchesCurrentSwScope,
   parseSafeDaemonUrl,
   resolveDaemonConnection,
+  restartLocalDaemon,
+  subscribeDesktopDaemonEvents,
+  subscribeDesktopMenuEvents,
   validateDaemonWsUrl,
+  waitForDesktopDaemon,
+  type DaemonBootErrorEvent,
+  type DaemonReadyEvent,
 } from './desktop-bridge.ts';
 import {
   assessPairingOrigin,
@@ -38,15 +45,27 @@ class MemoryStorage {
 
 const origWindow = (globalThis as { window?: unknown }).window;
 
-function installFakeWindow(href: string, opts?: { readonly throwingStorage?: boolean }): {
+function installFakeWindow(
+  href: string,
+  opts?: {
+    readonly throwingStorage?: boolean;
+    readonly tauriInvoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+    readonly tauriListen?: (
+      event: string,
+      handler: (ev: { readonly payload?: unknown }) => void,
+    ) => Promise<() => void> | (() => void);
+  },
+): {
   readonly replacedUrls: string[];
   readonly localStorage: MemoryStorage;
   readonly sessionStorage: MemoryStorage;
+  readonly dispatchEvent: (event: Event) => boolean;
 } {
   const url = new URL(href);
   const replacedUrls: string[] = [];
   const localStorage = new MemoryStorage();
   const sessionStorage = new MemoryStorage();
+  const eventTarget = new EventTarget();
 
   const throwingStorage = {
     getItem() {
@@ -78,9 +97,19 @@ function installFakeWindow(href: string, opts?: { readonly throwingStorage?: boo
     },
     localStorage: opts?.throwingStorage ? throwingStorage : localStorage,
     sessionStorage: opts?.throwingStorage ? throwingStorage : sessionStorage,
+    addEventListener: eventTarget.addEventListener.bind(eventTarget),
+    removeEventListener: eventTarget.removeEventListener.bind(eventTarget),
+    dispatchEvent: eventTarget.dispatchEvent.bind(eventTarget),
+    ...(opts?.tauriInvoke ? { __TAURI_INTERNALS__: { invoke: opts.tauriInvoke } } : {}),
+    ...(opts?.tauriListen ? { __TAURI__: { event: { listen: opts.tauriListen } } } : {}),
   };
 
-  return { replacedUrls, localStorage, sessionStorage };
+  return {
+    replacedUrls,
+    localStorage,
+    sessionStorage,
+    dispatchEvent: eventTarget.dispatchEvent.bind(eventTarget),
+  };
 }
 
 afterEach(() => {
@@ -233,5 +262,182 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect(safeBase64UrlToUint8Array('%%%bad%%%')).toBeNull();
     const bytes = safeBase64UrlToUint8Array('AQID');
     expect(bytes ? [...bytes] : null).toEqual([1, 2, 3]);
+  });
+
+  test('getDaemonBootDiagnostics and restartLocalDaemon wrap Tauri commands cleanly', async () => {
+    // Non-Tauri browser returns null
+    installFakeWindow('https://app.goodvibes.test/');
+    expect(await getDaemonBootDiagnostics()).toBeNull();
+    expect(await restartLocalDaemon()).toBeNull();
+
+    const calls: string[] = [];
+    installFakeWindow('tauri://localhost/', {
+      tauriInvoke: async (cmd) => {
+        calls.push(cmd);
+        if (cmd === 'get_daemon_boot_diagnostics') {
+          return {
+            logPath: '/home/dev/.goodvibes/v4/logs/desktop-daemon-boot.log',
+            lastError: 'Address already in use',
+            tailLines: ['[1] Launching local daemon', '[2] Error: EADDRINUSE'],
+            daemonAlive: false,
+          };
+        }
+        if (cmd === 'restart_local_daemon') {
+          return {
+            ok: true,
+            message: 'Started goodvibes-daemon (pid 4242)',
+            url: 'http://127.0.0.1:4878',
+            wsUrl: 'ws://127.0.0.1:4878/ws',
+            logPath: '/home/dev/.goodvibes/v4/logs/desktop-daemon-boot.log',
+            lastError: null,
+            tailLines: ['[3] Listening on 127.0.0.1:4878'],
+            daemonAlive: true,
+          };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    });
+
+    const diag = await getDaemonBootDiagnostics();
+    expect(diag).toEqual({
+      logPath: '/home/dev/.goodvibes/v4/logs/desktop-daemon-boot.log',
+      lastError: 'Address already in use',
+      tailLines: ['[1] Launching local daemon', '[2] Error: EADDRINUSE'],
+      daemonAlive: false,
+    });
+
+    const restarted = await restartLocalDaemon();
+    expect(restarted).toEqual({
+      ok: true,
+      message: 'Started goodvibes-daemon (pid 4242)',
+      url: 'http://127.0.0.1:4878',
+      wsUrl: 'ws://127.0.0.1:4878/ws',
+      logPath: '/home/dev/.goodvibes/v4/logs/desktop-daemon-boot.log',
+      lastError: null,
+      tailLines: ['[3] Listening on 127.0.0.1:4878'],
+      daemonAlive: true,
+    });
+    expect(calls).toEqual(['get_daemon_boot_diagnostics', 'restart_local_daemon']);
+  });
+
+  test('subscribeDesktopDaemonEvents and waitForDesktopDaemon resolve immediately on push events', async () => {
+    let discoverCalls = 0;
+    let daemonUp = false;
+    const fake = installFakeWindow('tauri://localhost/', {
+      tauriInvoke: async (cmd) => {
+        if (cmd === 'discover_daemon') {
+          discoverCalls += 1;
+          if (!daemonUp) throw new Error('Not running yet');
+          return {
+            pid: 9001,
+            host: '127.0.0.1',
+            port: 4878,
+            url: 'http://127.0.0.1:4878',
+            wsUrl: 'ws://127.0.0.1:4878/ws',
+            token: 'pushed_tok',
+          };
+        }
+        return null;
+      },
+    });
+
+    const readyEvents: DaemonReadyEvent[] = [];
+    const errorEvents: DaemonBootErrorEvent[] = [];
+    const unsub = subscribeDesktopDaemonEvents({
+      onReady: (ev) => readyEvents.push(ev),
+      onBootError: (ev) => errorEvents.push(ev),
+    });
+
+    // Start waiting with a huge poll interval so only the push event can resolve immediately
+    const waitPromise = waitForDesktopDaemon({ timeoutMs: 30_000, fallbackPollIntervalMs: 30_000 });
+    await Promise.resolve();
+    daemonUp = true;
+    fake.dispatchEvent(
+      new CustomEvent('goodvibes:daemon-ready', {
+        detail: { url: 'http://127.0.0.1:4878', wsUrl: 'ws://127.0.0.1:4878/ws' },
+      }),
+    );
+
+    const result = await waitPromise;
+    expect(result.status).toBe('ready');
+    if (result.status === 'ready') {
+      expect(result.info.wsUrl).toBe('ws://127.0.0.1:4878/ws');
+      expect(result.info.token).toBe('pushed_tok');
+    }
+    expect(discoverCalls).toBe(2);
+    expect(readyEvents).toEqual([{ url: 'http://127.0.0.1:4878', wsUrl: 'ws://127.0.0.1:4878/ws' }]);
+
+    // Boot error push immediately settles resolveDaemonConnection without polling 16x250ms
+    daemonUp = false;
+    const connPromise = resolveDaemonConnection();
+    await Promise.resolve();
+    fake.dispatchEvent(
+      new CustomEvent('goodvibes:daemon-boot-error', {
+        detail: { message: 'Could not find goodvibes-daemon', logTail: '[1] Boot error: missing binary' },
+      }),
+    );
+    const conn = await connPromise;
+    expect(conn.discoveryPending).toBe(true);
+    expect(conn.bootError).toEqual({
+      message: 'Could not find goodvibes-daemon',
+      logTail: '[1] Boot error: missing binary',
+    });
+    expect(errorEvents).toEqual([
+      { message: 'Could not find goodvibes-daemon', logTail: '[1] Boot error: missing binary' },
+    ]);
+
+    // Unsubscribe stops further delivery
+    unsub();
+    fake.dispatchEvent(
+      new CustomEvent('goodvibes:daemon-ready', {
+        detail: { url: 'http://127.0.0.1:4878', wsUrl: 'ws://127.0.0.1:4878/ws' },
+      }),
+    );
+    expect(readyEvents.length).toBe(1);
+
+    // AbortSignal resolves immediately
+    const ctrl = new AbortController();
+    const abortedPromise = waitForDesktopDaemon({ signal: ctrl.signal, timeoutMs: 30_000, fallbackPollIntervalMs: 30_000 });
+    ctrl.abort();
+    expect(await abortedPromise).toEqual({ status: 'aborted' });
+  });
+
+  test('subscribeDesktopMenuEvents delivers goodvibes:open-settings and goodvibes:toggle-inspector and deduplicates dual channels', () => {
+    const tauriHandlers = new Map<string, (ev: { readonly payload?: unknown }) => void>();
+    const fake = installFakeWindow('tauri://localhost/', {
+      tauriListen: (event, handler) => {
+        tauriHandlers.set(event, handler);
+        return () => {
+          tauriHandlers.delete(event);
+        };
+      },
+    });
+
+    let settingsCount = 0;
+    let inspectorCount = 0;
+    const unsub = subscribeDesktopMenuEvents({
+      onOpenSettings: () => {
+        settingsCount += 1;
+      },
+      onToggleInspector: () => {
+        inspectorCount += 1;
+      },
+    });
+
+    // Dual delivery (Tauri emit + DOM CustomEvent) within same tick triggers once
+    tauriHandlers.get('goodvibes:open-settings')?.({ payload: null });
+    fake.dispatchEvent(new CustomEvent('goodvibes:open-settings'));
+    expect(settingsCount).toBe(1);
+
+    fake.dispatchEvent(new CustomEvent('goodvibes:toggle-inspector'));
+    tauriHandlers.get('goodvibes:toggle-inspector')?.({ payload: null });
+    expect(inspectorCount).toBe(1);
+
+    unsub();
+    expect(tauriHandlers.size).toBe(0);
+    fake.dispatchEvent(new CustomEvent('goodvibes:open-settings'));
+    fake.dispatchEvent(new CustomEvent('goodvibes:toggle-inspector'));
+    expect(settingsCount).toBe(1);
+    expect(inspectorCount).toBe(1);
   });
 });

@@ -123,6 +123,7 @@ describe('SessionEngine streaming secret redaction', () => {
       const cAsst = sink.listMessages(cancelSess.id).find((m) => m.role === 'assistant')!;
       engine.emitDelta(cancelSess.id, cStart.turnId!, cAsst.id, `pre ${exactSecret.slice(0, 8)}`);
       engine.emitDelta(cancelSess.id, cStart.turnId!, cAsst.id, `${exactSecret.slice(8)} end sk`);
+      sink.flushLiveDeltas();
       // "sk" is still held back until settle
       expect(liveCancel.join('')).toBe('pre [REDACTED] end ');
       engine.settleTurnCancelled(cancelSess.id, cStart.turnId!, cAsst.id, 'pre [REDACTED] end sk');

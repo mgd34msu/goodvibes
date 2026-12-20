@@ -30,7 +30,8 @@ import {
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor } from './composer.ts';
-import { renderUserMessageCard, TUI_SHORTCUTS_HELP_LINES } from './compositor.ts';
+import { buildTuiShortcutsHelpLines, renderUserMessageCard } from './compositor.ts';
+import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import {
   loadChangesModalFiles,
   loadRecentCommits,
@@ -98,19 +99,13 @@ import {
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
 export { readSafeSavedBookmarkFile, sanitizeTranscriptAnsi };
 
-/**
- * Run the full-screen double-buffered 2D Cell-grid TUI compositor on an interactive TTY.
- * Preserves the GoodVibes vaporwave gradient splash on empty sessions, live streaming
- * Markdown with `web-tree-sitter` WASM syntax highlighting & ASCII Mermaid diagrams,
- * multi-lane git-graph Work Tree, mouse & keyboard text selection with chrome stripping,
- * rebindable `KeybindingsManager` + Emacs `KillRing`, non-blocking OSC palette probing,
- * and all 7 interactive workspace modals.
- */
+/** Run the full-screen double-buffered 2D Cell-grid TUI compositor on an interactive TTY. */
 export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<void> {
   const tui = createInitialTuiState(deps);
-  const renderNow = (): void => {
-    renderTuiFrame(tui);
-  };
+  const syncRender = deps.syncRender ?? Boolean(deps.onReadyController || deps.subscribeStdin || deps.writeStdout);
+  const frameScheduler = createFrameScheduler(() => renderTuiFrame(tui), { syncRender, ...deps.frameSchedulerOptions });
+  const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
+  const renderNow = (): void => scheduleRender('immediate');
 
   // Re-render markdown blocks whenever async `web-tree-sitter` WASM finishes parsing!
   const unsubSyntax = tui.syntaxHighlighter.onReady(() => {
@@ -204,7 +199,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (running && !tui.spinnerInterval && !tui.closed) {
       tui.spinnerInterval = setInterval(() => {
         tui.compositor.tickSpinner();
-        renderNow();
+        scheduleRender('frame');
       }, 100);
       unrefTimer(tui.spinnerInterval);
     } else if (!running && tui.spinnerInterval) {
@@ -275,7 +270,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       query: '',
       items: [],
       selectedIndex: 0,
-      bodyLines: TUI_SHORTCUTS_HELP_LINES,
+      bodyLines: buildTuiShortcutsHelpLines(tui.keybindings),
     };
     renderNow();
   };
@@ -1811,6 +1806,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.transcriptBlocks.length = 0;
       tui.transcriptLines.length = 0;
       tui.workTreeEvents.length = 0;
+      tui.workTreeEventsVersion += 1;
       tui.thinkingPartialLine = '';
       tui.turnHadAnyStreamedDelta = false;
       tui.turnActive = false;
@@ -2310,6 +2306,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const actions: TuiSessionActions = {
     renderNow,
+    scheduleRender,
     setTransientStatus,
     syncSpinner,
     stopSubscriptionPoll,
@@ -2341,19 +2338,21 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   // Subscribe to daemon stream events and update transcript + Work Tree live (deduplicated + subagent-routed)
   const unsubEvents = tui.client.subscribeEvents((rawEnv: EventEnvelope) => {
-    handleDaemonEvent(tui, actions, rawEnv);
+    const t = rawEnv.event.type;
+    const isStreamToken = t === 'turn.delta' || t === 'turn.thinking_delta' || t === 'turn.usage';
+    frameScheduler.batch(() => handleDaemonEvent(tui, actions, rawEnv), isStreamToken ? 'frame' : 'immediate');
   });
 
-  let lastObservedConnection = tui.client.getState().connection;
-  let lastObservedCursor = tui.client.getState().cursor;
+  let prevObservedState = tui.client.getState();
+  let lastObservedConnection = prevObservedState.connection;
+  let lastObservedCursor = prevObservedState.cursor;
   let needsReconnectResync = false;
   let awaitingGapSnapshot = false;
 
   const unsubState = tui.client.subscribeState((st) => {
-    if (st.connection !== 'connected') {
-      needsReconnectResync = true;
-    }
-    // Cursor rollback (e.g. `triggerSnapshotResync` resetting cursor to 0 on stream/cursor gap)
+    const prevState = prevObservedState;
+    prevObservedState = st;
+    if (st.connection !== 'connected') needsReconnectResync = true;
     if (lastObservedCursor > 0 && st.cursor < lastObservedCursor) {
       awaitingGapSnapshot = true;
       resetMidStreamBuffers(tui);
@@ -2375,7 +2374,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resyncActiveSession();
     }
     syncSpinner();
-    renderNow();
+    if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
+    scheduleRender('frame');
   });
 
   const schedulePendingEscapeFlush = (syncFlushStandaloneEsc: boolean, rawChunk: string): void => {
@@ -2435,9 +2435,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (ev.kind === 'key') keyEventCount += 1;
     }
     const isBurstBatch = keyEventCount > 1;
-    for (const ev of decodedEvents) {
-      handleTerminalEvent(tui, actions, ev, { isBurstBatch });
-    }
+    frameScheduler.batch(() => {
+      for (const ev of decodedEvents) handleTerminalEvent(tui, actions, ev, { isBurstBatch });
+    });
     if (wasInPaste && !tui.decoder.isInPaste()) {
       tui.pasteTrackerState.inPaste = false;
       tui.pasteTrackerState.tail = '';
@@ -2490,14 +2490,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
   const onSigterm = (): void => { tui.finishLoop?.(); };
-  const onSighup = (): void => {
-    restoreTtySync();
-    tui.finishLoop?.();
-  };
+  const onSighup = (): void => { restoreTtySync(); tui.finishLoop?.(); };
   const onSigtstp = (): void => {
     restoreTtySync();
-    // Re-raise SIGSTOP so the kernel actually suspends the process to the parent shell;
-    // SIGCONT restores raw mode and alt-screen when the user runs `fg`.
     try { process.kill(process.pid, 'SIGSTOP'); } catch { /* ignore */ }
   };
   const onSigcont = (): void => {
@@ -2518,6 +2513,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.finishLoop = (): void => {
       if (tui.closed) return;
       tui.closed = true;
+    frameScheduler.dispose();
       resolveLoop();
     };
 
@@ -2624,6 +2620,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   }).finally(async () => {
     tui.closed = true;
+    frameScheduler.dispose();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
     if (tui.escapeFlushTimer) { clearTimeout(tui.escapeFlushTimer); tui.escapeFlushTimer = null; }

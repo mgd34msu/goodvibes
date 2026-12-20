@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
+import { hasOpenModal, modalStack, type ModalStackEntry } from './modal-stack-state.ts';
 
+export { hasOpenModal };
 export type ModalLayer = 'default' | 'confirm' | 'stepup';
 
 const LAYER_PRIORITY: Record<ModalLayer, number> = {
@@ -21,16 +23,9 @@ const FOCUSABLE_SELECTOR = [
   '[contenteditable="true"]',
 ].join(', ');
 
-interface ModalStackEntry {
-  readonly seq: number;
-  readonly priority: number;
-  readonly getBackdrop: () => HTMLElement | null;
-  readonly getDialog: () => HTMLElement | null;
-}
-
-const modalStack: ModalStackEntry[] = [];
 let modalSeq = 0;
 let listenersAttached = false;
+let windowEscapeAttached = false;
 
 function setElementInert(el: HTMLElement, inert: boolean): void {
   const inertEl = el as HTMLElement & { inert?: boolean };
@@ -183,7 +178,24 @@ function syncModalInertState(): void {
   }
 }
 
+function handleGlobalModalEscape(e: KeyboardEvent): void {
+  if (e.key !== 'Escape' || e.defaultPrevented) return;
+  const top = getTopmostEntry();
+  if (!top) return;
+  const dialog = top.getDialog();
+  if (!dialog || !dialog.isConnected) return;
+  const onEscape = top.getOnEscape();
+  if (!onEscape) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  onEscape();
+}
+
 function handleGlobalModalKeyDown(e: KeyboardEvent): void {
+  if (e.key === 'Escape') {
+    handleGlobalModalEscape(e);
+    return;
+  }
   if (e.key !== 'Tab') return;
   const top = getTopmostEntry();
   if (!top) return;
@@ -233,22 +245,28 @@ function handleGlobalModalFocusIn(e: FocusEvent): void {
 }
 
 function ensureGlobalModalListeners(): void {
-  if (listenersAttached || typeof document === 'undefined') return;
-  document.addEventListener('keydown', handleGlobalModalKeyDown, true);
-  document.addEventListener('focusin', handleGlobalModalFocusIn, true);
-  listenersAttached = true;
+  if (!listenersAttached && typeof document !== 'undefined') {
+    document.addEventListener('keydown', handleGlobalModalKeyDown, true);
+    document.addEventListener('focusin', handleGlobalModalFocusIn, true);
+    listenersAttached = true;
+  }
+  if (!windowEscapeAttached && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('keydown', handleGlobalModalEscape, true);
+    windowEscapeAttached = true;
+  }
 }
 
 function maybeDetachGlobalModalListeners(): void {
-  if (!listenersAttached || modalStack.length > 0 || typeof document === 'undefined') return;
-  document.removeEventListener('keydown', handleGlobalModalKeyDown, true);
-  document.removeEventListener('focusin', handleGlobalModalFocusIn, true);
-  listenersAttached = false;
-}
-
-/** Returns `true` when at least one modal is currently registered in the focus-trap stack. */
-export function hasOpenModal(): boolean {
-  return modalStack.length > 0;
+  if (modalStack.length > 0) return;
+  if (listenersAttached && typeof document !== 'undefined') {
+    document.removeEventListener('keydown', handleGlobalModalKeyDown, true);
+    document.removeEventListener('focusin', handleGlobalModalFocusIn, true);
+    listenersAttached = false;
+  }
+  if (windowEscapeAttached && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('keydown', handleGlobalModalEscape, true);
+    windowEscapeAttached = false;
+  }
 }
 
 /**
@@ -270,6 +288,8 @@ export function registerModalFocusEntry(options: {
   readonly getBackdrop: () => HTMLElement | null;
   readonly getDialog: () => HTMLElement | null;
   readonly layer?: ModalLayer | undefined;
+  readonly onEscape?: (() => void) | undefined;
+  readonly getOnEscape?: (() => (() => void) | undefined) | undefined;
 }): () => void {
   if (typeof document === 'undefined') return () => {};
   const layer = options.layer ?? 'default';
@@ -279,6 +299,7 @@ export function registerModalFocusEntry(options: {
     priority: LAYER_PRIORITY[layer],
     getBackdrop: options.getBackdrop,
     getDialog: options.getDialog,
+    getOnEscape: options.getOnEscape ?? (() => options.onEscape),
   };
   modalStack.push(entry);
   ensureGlobalModalListeners();
@@ -317,10 +338,13 @@ export function useModalFocusTrap(options: {
   readonly dialogRef: RefObject<HTMLElement | null>;
   readonly portalTarget: HTMLElement | null;
   readonly layer?: ModalLayer | undefined;
+  readonly onEscape?: (() => void) | undefined;
 }): void {
-  const { open, backdropRef, dialogRef, portalTarget, layer = 'default' } = options;
+  const { open, backdropRef, dialogRef, portalTarget, layer = 'default', onEscape } = options;
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const openSessionRef = useRef(false);
+  const onEscapeRef = useRef<(() => void) | undefined>(onEscape);
+  onEscapeRef.current = onEscape;
 
   // Capture previously focused element before DOM commit on closed -> open so even modals
   // with `autoFocus` inputs restore focus to the exact trigger element when dismissed.
@@ -346,6 +370,7 @@ export function useModalFocusTrap(options: {
       getBackdrop: () => backdropRef.current,
       getDialog: () => dialogRef.current,
       layer,
+      getOnEscape: () => onEscapeRef.current,
     });
   }, [open, portalTarget, layer, backdropRef, dialogRef]);
 

@@ -21,6 +21,7 @@ import {
 
 export type ClientTransportMode = 'ws' | 'sse' | 'auto';
 export type ActiveClientTransport = 'ws' | 'sse' | 'relay';
+export type ClientStateFlushMode = 'sync' | 'microtask' | 'raf';
 
 export interface GoodVibesClientOptions {
   readonly wsUrl?: string | undefined;
@@ -44,6 +45,8 @@ export interface GoodVibesClientOptions {
   readonly maxReconnectDelayMs?: number | undefined;
   readonly rpcTimeoutMs?: number | undefined;
   readonly heartbeatIntervalMs?: number | undefined;
+  readonly stateFlushMode?: ClientStateFlushMode | undefined;
+  readonly trackPtyOutputInState?: boolean | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly webSocketImpl?: typeof WebSocket | undefined;
 }

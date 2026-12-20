@@ -316,7 +316,12 @@ export function XtermTerminal(props: {
           Kill
         </button>
       </div>
-      <div ref={hostRef} className="gv-xterm-host" aria-label="Interactive VT100 terminal" />
+      <div
+        ref={hostRef}
+        className="gv-xterm-host"
+        data-terminal-surface="true"
+        aria-label="Interactive VT100 terminal"
+      />
     </div>
   );
 }

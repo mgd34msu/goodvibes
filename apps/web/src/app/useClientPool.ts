@@ -1,7 +1,6 @@
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type Dispatch,
@@ -16,15 +15,16 @@ import {
   relayBase64UrlDecode,
   type ClientRelayOptions,
   type ClientRoute,
-  type ClientRuntimeState,
   type EnvironmentMembershipNode,
   type EnvironmentPoolRecord,
   type ParsedRelayPairingPayload,
 } from '@goodvibes/client-runtime';
 import {
-  fetchClusterNodeRoutes,
-  type ClusterNodeRouteEntry,
-} from '../components/InfraView.tsx';
+  ClientStore,
+  useConnectionState,
+  useLastError,
+} from '../lib/client-store.ts';
+import type { ClusterNodeRouteEntry } from '../lib/cluster-routes.ts';
 import type { PluginPromptItem } from '../components/Overlays.tsx';
 import {
   bootstrapLocalLoopbackSessionDetailed,
@@ -39,19 +39,12 @@ import {
   validateDaemonWsUrl,
   type ResolvedDaemonConnection,
 } from '../lib/desktop-bridge.ts';
-import {
-  attachDaemonDispatch,
-  getSharedPhoneNodeExecutor,
-  loadPhoneNodeIdentity,
-  resolvePhoneNodeHostScope,
-  type PhoneNodeExecutor,
-} from '../lib/phone-node.ts';
+import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import {
   getPushOwnerScope,
   isPushOwnedByClient,
-  reconcilePushSubscriptionOnOpen,
   resolvePushHostScope,
-} from '../lib/push-client.ts';
+} from '../lib/push-scope.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import {
   safeGetSessionStorage,
@@ -65,8 +58,10 @@ import {
   type StepUpAssertionPayload,
   type StepUpChallengeContext,
 } from '../lib/step-up-rpc.ts';
-import { clearPersistedTurnFailures } from '../lib/turn-failure.ts';
-import { performSignOutReset } from './SignedOutGate.tsx';
+import {
+  TURN_FAILURES_STORAGE_KEY,
+  performSignOutReset,
+} from './signout-reset.ts';
 import {
   buildClientRoutes,
   buildClusterMembershipNodes,
@@ -74,6 +69,21 @@ import {
   normalizeHttpBaseUrl,
   resolveClusterPeerEnvironmentId,
 } from './routes-and-cluster.ts';
+
+function hasAnyStoredPhoneNodeIdentity(): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith('gv_phone_node_identity')) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
 
 export interface PendingPairInfo {
   readonly code: string;
@@ -113,11 +123,11 @@ export interface UseClientPoolParams {
 }
 
 export interface UseClientPoolResult {
-  readonly state: ClientRuntimeState;
+  readonly clientStore: ClientStore;
   readonly poolEnvironments: readonly EnvironmentPoolRecord[];
   readonly poolRef: RefObject<MultiEnvironmentConnectionPool | null>;
   readonly signedOut: boolean;
-  readonly activePhoneExecutor: PhoneNodeExecutor;
+  readonly activePhoneExecutor: PhoneNodeExecutor | undefined;
   readonly syncClusterRoutesToPool: (routes: readonly ClusterNodeRouteEntry[]) => void;
   readonly handleReconnect: (wsUrl: string, token: string) => void;
   readonly handleReconnectRelay: (
@@ -169,8 +179,12 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   } | null>(null);
   const poolRef = useRef<MultiEnvironmentConnectionPool | null>(null);
   const poolUnsubRef = useRef<(() => void) | null>(null);
-  const clientUnsubRef = useRef<(() => void) | null>(null);
   const phoneDispatchDetachRef = useRef<(() => void) | null>(null);
+  const clientStoreRef = useRef<ClientStore | null>(null);
+  if (!clientStoreRef.current) {
+    clientStoreRef.current = new ClientStore(createInitialClientState());
+  }
+  const clientStore = clientStoreRef.current;
   const manualRemoteOverrideRef = useRef<boolean>(false);
   // Track explicit manual bearer-token logins per environment ID so multi-host reconnects
   // never clobber 'default' loopback auth isolation (M6).
@@ -184,17 +198,13 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const signedOutRef = useRef<boolean>(false);
   const initialBootstrapAbortRef = useRef<AbortController | null>(null);
 
-  const [state, setState] = useState<ClientRuntimeState>(createInitialClientState);
+  const connection = useConnectionState(clientStore);
+  const lastError = useLastError(clientStore);
   const [poolEnvironments, setPoolEnvironments] = useState<readonly EnvironmentPoolRecord[]>([]);
   const [discoveryPending, setDiscoveryPending] = useState(false);
   const [signedOut, setSignedOut] = useState(false);
   const [phoneNodeVersion, setPhoneNodeVersion] = useState(0);
-
-  const activePhoneScope = resolvePhoneNodeHostScope(activeClientState);
-  const activePhoneExecutor = useMemo(
-    () => getSharedPhoneNodeExecutor(activePhoneScope ?? activeClientState),
-    [activeClientState, activePhoneScope],
-  );
+  const [activePhoneExecutor, setActivePhoneExecutor] = useState<PhoneNodeExecutor | undefined>(undefined);
 
   const disposePool = useCallback((): void => {
     clearCachedStepUpWsTickets();
@@ -295,8 +305,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     cancelAllGlobalStepUps();
     phoneDispatchDetachRef.current?.();
     phoneDispatchDetachRef.current = null;
-    clientUnsubRef.current?.();
-    clientUnsubRef.current = null;
+    clientStore.setClient(null);
     const routes = buildClientRoutes(wsUrl, extraOpts?.routes);
     const envId = extraOpts?.environmentId?.trim() || 'default';
     const pool = ensurePool();
@@ -336,10 +345,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       token: rawClient.getAuthToken?.()?.trim() || (token?.trim() || undefined),
     };
     setActiveClientState(client);
-    setState(rawClient.getState());
-    clientUnsubRef.current = rawClient.subscribeState((next) => {
-      if (rawClientRef.current === rawClient) setState(next);
-    });
+    clientStore.setClient(rawClient);
     setPoolEnvironments(pool.listEnvironments());
     if (rawClient.getState().connection === 'disconnected') {
       void pool.connectEnvironment(envId).catch(() => {});
@@ -421,8 +427,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       cancelAllGlobalStepUps();
       phoneDispatchDetachRef.current?.();
       phoneDispatchDetachRef.current = null;
-      clientUnsubRef.current?.();
-      clientUnsubRef.current = null;
+      clientStore.dispose();
       rawClientRef.current = null;
       clientRef.current = null;
       activeConnectionTargetRef.current = null;
@@ -449,57 +454,69 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
 
   // Attach PhoneNodeExecutor daemon dispatch strictly for hosts explicitly bound as a Phone Node
   // (never inheriting Host A's identity/grants or Web Push ownership on Host B).
+  // Lazily loads `phone-node.ts` only when a bound Phone Node identity exists in storage.
   useEffect(() => {
     phoneDispatchDetachRef.current?.();
     phoneDispatchDetachRef.current = null;
     const activeClient = activeClientState ?? clientRef.current;
-    if (state.connection !== 'connected' || signedOut || !activeClient) {
+    if (connection !== 'connected' || signedOut || !activeClient || !hasAnyStoredPhoneNodeIdentity()) {
+      setActivePhoneExecutor(undefined);
       return undefined;
     }
-    const hostScope = resolvePhoneNodeHostScope(activeClient);
-    const identity = loadPhoneNodeIdentity(activeClient, {
-      allowLegacyDefault: activeEnvId === 'default',
-    });
-    if (!identity) {
-      return undefined;
-    }
-    const pushOwnerScope = getPushOwnerScope();
-    const isPushOwnerHost = pushOwnerScope
-      ? (hostScope !== null && pushOwnerScope === hostScope)
-      : (activeEnvId === 'default' && isPushOwnedByClient(activeClient));
-    const detach = attachDaemonDispatch(activeClient, {
-      deviceId: identity.nodeId,
-      ...(hostScope ? { hostScope } : {}),
-      isPushOwnerHost,
-      executor: activePhoneExecutor,
-      confirmAsk: async (cap) => {
-        if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-          return window.confirm(`Allow GoodVibes daemon to access "${cap}" on this device?`);
-        }
-        return false;
-      },
-      onOutcome: (outcome, cmd) => {
-        if (outcome.status === 'failed' && outcome.error) {
-          notify(`Phone node (${cmd.capability}): ${outcome.error}`, 'error');
-        }
-      },
-    });
-    phoneDispatchDetachRef.current = detach;
+    let cancelled = false;
+    let detach: (() => void) | null = null;
+    void import('../lib/phone-node.ts').then((mod) => {
+      if (cancelled) return;
+      const hostScope = mod.resolvePhoneNodeHostScope(activeClient);
+      const identity = mod.loadPhoneNodeIdentity(activeClient, {
+        allowLegacyDefault: activeEnvId === 'default',
+      });
+      if (!identity) {
+        setActivePhoneExecutor(undefined);
+        return;
+      }
+      const executor = mod.getSharedPhoneNodeExecutor(hostScope ?? activeClient);
+      setActivePhoneExecutor(executor);
+      const pushOwnerScope = getPushOwnerScope();
+      const isPushOwnerHost = pushOwnerScope
+        ? (hostScope !== null && pushOwnerScope === hostScope)
+        : (activeEnvId === 'default' && isPushOwnedByClient(activeClient));
+      detach = mod.attachDaemonDispatch(activeClient, {
+        deviceId: identity.nodeId,
+        ...(hostScope ? { hostScope } : {}),
+        isPushOwnerHost,
+        executor,
+        confirmAsk: async (cap) => {
+          if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+            return window.confirm(`Allow GoodVibes daemon to access "${cap}" on this device?`);
+          }
+          return false;
+        },
+        onOutcome: (outcome, cmd) => {
+          if (outcome.status === 'failed' && outcome.error) {
+            notify(`Phone node (${cmd.capability}): ${outcome.error}`, 'error');
+          }
+        },
+      });
+      phoneDispatchDetachRef.current = detach;
+    }).catch(() => {});
     return () => {
-      detach();
-      if (phoneDispatchDetachRef.current === detach) {
+      cancelled = true;
+      detach?.();
+      if (detach && phoneDispatchDetachRef.current === detach) {
         phoneDispatchDetachRef.current = null;
       }
     };
-  }, [activeClientState, activeEnvId, activePhoneExecutor, activePhoneScope, clientRef, notify, phoneNodeVersion, signedOut, state.connection]);
+  }, [activeClientState, activeEnvId, clientRef, connection, notify, phoneNodeVersion, signedOut]);
 
   // Sync multi-host cluster membership into MultiEnvironmentConnectionPool on connect and cluster events
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
-    if (state.connection !== 'connected' || signedOut || !activeClient) return undefined;
+    if (connection !== 'connected' || signedOut || !activeClient) return undefined;
     let cancelled = false;
     const refreshClusterMembership = (): void => {
-      void fetchClusterNodeRoutes(activeClient)
+      void import('../lib/cluster-routes.ts')
+        .then(({ fetchClusterNodeRoutes }) => fetchClusterNodeRoutes(activeClient))
         .then((res) => {
           if (!cancelled && res.available && res.routes.length > 0) {
             syncClusterRoutesToPool(res.routes);
@@ -555,7 +572,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       cancelled = true;
       unsubEvents();
     };
-  }, [activeClientState, activeEnvId, clientRef, notify, setPluginPromptQueue, signedOut, state.connection, syncClusterRoutesToPool]);
+  }, [activeClientState, activeEnvId, clientRef, connection, notify, setPluginPromptQueue, signedOut, syncClusterRoutesToPool]);
 
   // Resume previously activated environments in the pool when the browser tab wakes or regains
   // network connectivity (never dialing unsolicited sockets to idle background cluster nodes).
@@ -587,10 +604,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   }, [clientRef, signedOut]);
 
   useEffect(() => {
-    if (state.connection === 'connected') {
+    if (connection === 'connected') {
       clearLocalReauthReloadGuard();
     }
-  }, [state.connection]);
+  }, [connection]);
 
   // If the local daemon restarts while a loopback browser tab is open, its in-memory session
   // cookie expires with 401; transparently re-establish a local same-origin session and reconnect.
@@ -605,11 +622,11 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       || manualExplicitTokenRef.current.has('default')
       || activeEnvId !== 'default'
       || activeEnvIdRef.current !== 'default'
-      || state.connection !== 'disconnected'
+      || connection !== 'disconnected'
     ) {
       return undefined;
     }
-    if (!/\b401\b|unauthorized|authentication failed/i.test(state.lastError ?? '')) {
+    if (!/\b401\b|unauthorized|authentication failed/i.test(lastError ?? '')) {
       return undefined;
     }
     const now = Date.now();
@@ -638,14 +655,14 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     return () => {
       cancelled = true;
     };
-  }, [activeEnvId, activeEnvIdRef, connectClient, hostEpochRef, pendingPair, signedOut, state.connection, state.lastError]);
+  }, [activeEnvId, activeEnvIdRef, connectClient, connection, hostEpochRef, lastError, pendingPair, signedOut]);
 
   // Cold-boot / reconnect desktop daemon re-discovery: if local daemon boots slowly (>4s)
   // or rotates token on restart, keep polling discover_daemon until connected.
   useEffect(() => {
     if (
       !isTauriDesktop()
-      || state.connection === 'connected'
+      || connection === 'connected'
       || manualRemoteOverrideRef.current
       || activeEnvId !== 'default'
       || activeEnvIdRef.current !== 'default'
@@ -691,7 +708,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       cancelled = true;
       clearInterval(interval);
     };
-  }, [activeEnvId, activeEnvIdRef, connectClient, discoveryPending, hostEpochRef, rawClientRef, signedOut, state.connection]);
+  }, [activeEnvId, activeEnvIdRef, connectClient, connection, discoveryPending, hostEpochRef, rawClientRef, signedOut]);
 
   // Reconcile Web Push subscription on app startup / reconnect strictly for the push-owning host
   // (either the explicit `gv_push_owner_scope` owner after `forceTakeover`, or legacy `'default'` when unscoped),
@@ -704,7 +721,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       ? (activeScope !== null && pushOwnerScope === activeScope)
       : (activeEnvId === 'default' && activeEnvIdRef.current === 'default');
     if (
-      state.connection !== 'connected'
+      connection !== 'connected'
       || !activeClient
       || !canReconcilePush
     ) {
@@ -713,8 +730,12 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     }
     if (reconciledPushRef.current) return;
     reconciledPushRef.current = true;
-    void reconcilePushSubscriptionOnOpen(activeClient, { envId: activeEnvId }).catch(() => {});
-  }, [activeClientState, activeEnvId, activeEnvIdRef, activePhoneScope, clientRef, state.connection]);
+    void import('../lib/push-client.ts')
+      .then(({ reconcilePushSubscriptionOnOpen }) =>
+        reconcilePushSubscriptionOnOpen(activeClient, { envId: activeEnvId }),
+      )
+      .catch(() => {});
+  }, [activeClientState, activeEnvId, activeEnvIdRef, clientRef, connection]);
 
   const handleReconnect = useCallback((wsUrl: string, token: string) => {
     const validated = validateDaemonWsUrl(wsUrl);
@@ -765,8 +786,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setBlockedExternalNotice(undefined);
     onReconnectResetUi();
     setPluginPromptQueue([]);
-    setState(createInitialClientState());
-    clearPersistedTurnFailures();
+    clientStore.setState(createInitialClientState(), true);
+    safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
     const cleanToken = token.trim();
     // Keep manualRemoteOverrideRef active whenever connecting to any secondary environment
     // or any URL other than the browser's own origin (web) / auto-discovered local daemon (Tauri).
@@ -828,8 +849,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setBlockedExternalNotice(undefined);
     onReconnectResetUi();
     setPluginPromptQueue([]);
-    setState(createInitialClientState());
-    clearPersistedTurnFailures();
+    clientStore.setState(createInitialClientState(), true);
+    safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
     manualRemoteOverrideRef.current = true;
     // Never leave an orphaned unscoped token in sessionStorage when switching to relay mode
     safeRemoveSessionStorage('gv_ws_url');
@@ -925,8 +946,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     cancelAllGlobalStepUps();
     phoneDispatchDetachRef.current?.();
     phoneDispatchDetachRef.current = null;
-    clientUnsubRef.current?.();
-    clientUnsubRef.current = null;
+    clientStore.setClient(null);
     const client = createStepUpAwareClientProxy(rawClient, requestGlobalStepUpAssertion);
     activeEnvIdRef.current = envId;
     setActiveEnvId(envId);
@@ -946,11 +966,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPendingPair(null);
     setBlockedExternalNotice(undefined);
     setPluginPromptQueue([]);
-    clearPersistedTurnFailures();
-    setState(rawClient.getState());
-    clientUnsubRef.current = rawClient.subscribeState((next) => {
-      if (rawClientRef.current === rawClient) setState(next);
-    });
+    safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
+    clientStore.setClient(rawClient);
     if (rawClient.getState().connection === 'disconnected') {
       void pool.connectEnvironment(envId).catch(() => {});
     }
@@ -1048,7 +1065,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setBlockedExternalNotice(undefined);
     onSwitchEnvironmentResetUi();
     setPluginPromptQueue([]);
-    clearPersistedTurnFailures();
+    safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
     // Any secondary host (envId !== 'default'), including loopback peers, must suppress default local auto-reauth/re-discovery.
     manualRemoteOverrideRef.current = peerEnvId !== 'default' || !validated.isLoopback;
     const prevStoredWsUrl = safeGetSessionStorage('gv_ws_url');
@@ -1105,8 +1122,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         cancelAllGlobalStepUps();
         phoneDispatchDetachRef.current?.();
         phoneDispatchDetachRef.current = null;
-        clientUnsubRef.current?.();
-        clientUnsubRef.current = null;
+        clientStore.setClient(null);
         const prevClient = rawClientRef.current ?? clientRef.current;
         rawClientRef.current = null;
         clientRef.current = null;
@@ -1146,7 +1162,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         setBlockedExternalNotice(undefined);
         onSignOutResetUi();
         setPluginPromptQueue([]);
-        setState(createInitialClientState());
+        clientStore.setState(createInitialClientState(), true);
       },
       onLogoutDone: () => {
         if (detachedPool && !detachedPool.isDisposed) {
@@ -1178,7 +1194,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   ]);
 
   return {
-    state,
+    clientStore,
     poolEnvironments,
     poolRef,
     signedOut,

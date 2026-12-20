@@ -50,6 +50,8 @@
   border-radius: var(--radius-md);
   overflow: hidden;
   background: var(--code);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 
 .gv-diff-file-head {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Camera, X } from 'lucide-react';
-import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import {
   detectQrFromVideoFrame,
   parsePairingPayloadDetailed,
@@ -131,22 +131,7 @@ export function PairingQrScanner(props: {
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default' });
-
-  // Escape key dismissal (capture phase so keypress does not bubble to App.tsx)
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
+  useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default', onEscape: onClose });
 
   useEffect(() => {
     if (!open) {

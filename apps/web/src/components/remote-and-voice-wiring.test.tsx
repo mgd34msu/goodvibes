@@ -24,7 +24,8 @@ import {
   resolveStepUpRpcBinding,
 } from '../lib/step-up-rpc.ts';
 import { VoiceStreamClient, type VoiceRpcCaller } from '../lib/voice-stream-client.ts';
-import { buildClusterMembershipNodes, SignedOutGate } from '../App.tsx';
+import { SignedOutGate } from '../app/SignedOutGate.tsx';
+import { buildClusterMembershipNodes } from '../App.tsx';
 import { ChatView } from './ChatView.tsx';
 import { ClusterRoutesCard, fetchClusterNodeRoutes } from './InfraView.tsx';
 import { InspectorPanels } from './InspectorPanels.tsx';

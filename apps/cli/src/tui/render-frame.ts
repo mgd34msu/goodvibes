@@ -135,12 +135,95 @@ export function getContextInspectorData(s: TuiSessionState): {
   return { contextWindow, systemTokens, toolSchemaTokens, messages, warnCompact: pct >= 80 };
 }
 
+function computeWorkspaceModalCacheKey(
+  s: TuiSessionState,
+  wm: ActiveWorkspaceModal,
+  cols: number,
+  rows: number,
+  isLight: boolean,
+): string {
+  const base = `${wm.kind}|${cols}x${rows}|${s.themeId}|${isLight ? 1 : 0}`;
+  switch (wm.kind) {
+    case 'context': {
+      const msgs = s.client.getState().messagesBySession[s.activeSessionId] ?? [];
+      const cur = getActiveSession(s);
+      const last = msgs[msgs.length - 1];
+      return `${base}|${wm.scrollBack}|${msgs.length}|${last?.id ?? ''}:${last?.content.length ?? 0}|${s.toolCount}|${cur.model ?? ''}`;
+    }
+    case 'compaction':
+      return `${base}|${wm.selectedIndex}|${wm.entries.length}|${wm.entries[0]?.snapshotId ?? ''}`;
+    case 'changes': {
+      const f = wm.files[wm.selectedIndex];
+      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${f?.path ?? ''}:${f?.staged ? 1 : 0}:${f?.reviewed ? 1 : 0}:${f?.added ?? 0}:${f?.removed ?? 0}|${wm.recentCommits.length}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}`;
+    }
+    case 'bookmarks': {
+      const list = s.bookmarks.list();
+      return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}`;
+    }
+    case 'mcp':
+      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${wm.servers.map((sv) => `${sv.id}:${sv.status}:${sv.toolCount}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${wm.form.name}|${wm.form.scope}|${wm.form.transport}|${wm.form.target}|${wm.statusNotice ?? ''}`;
+    case 'model':
+      return `${base}|${wm.models.length}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
+    case 'providers':
+      return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
+    case 'drivers':
+      return `${base}|${wm.drivers.length}|${wm.drivers.map((d) => `${d.id}:${d.installed ? 1 : 0}:${d.authenticated ? 1 : 0}:${d.active ? 1 : 0}`).join(',')}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
+    case 'permissions': {
+      const permMode = s.activeModeOverride ?? s.client.getState().permissionMode;
+      return `${base}|${wm.tab}|${permMode}|${wm.rules.length}|${wm.neverRun.length}|${wm.exposures.length}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}`;
+    }
+    case 'inspector':
+      return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.items.length}|${wm.items[wm.selectedIndex]?.id ?? ''}:${wm.items[wm.selectedIndex]?.status ?? ''}|${wm.statusNotice ?? ''}`;
+    case 'settings': {
+      const lvl = getCurrentAutonomyLevel(s);
+      const st = s.client.getState();
+      const curSess = getActiveSession(s);
+      const tick = lvl === 'yolo' ? s.compositor.getSpinnerTick() : 0;
+      const vals = wm.entries.map((e) => e.value).join('|');
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${s.autonomyFallbackActive ? 1 : 0}|${wm.decisionModelAvailable ? 1 : 0}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${vals}`;
+    }
+    case 'autonomy': {
+      const lvl = getCurrentAutonomyLevel(s);
+      const tick = wm.selectedIndex === 5 ? s.compositor.getSpinnerTick() : 0;
+      return `${base}|${lvl}|${wm.selectedIndex}|${wm.confirmingYolo ? 1 : 0}|${wm.decisionModelAvailable ? 1 : 0}|${wm.fallbackActive ? 1 : 0}|${wm.fallbackReason ?? ''}|${tick}`;
+    }
+    case 'theme':
+      return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
+    case 'sessions':
+      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}`;
+    case 'modules':
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
+    case 'setup': {
+      const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
+      const fields = wm.fieldsByTopic[topic] ?? [];
+      return `${base}|${wm.topicIndex}|${wm.selectedIndex}|${fields.map((f) => `${f.id}:${String(f.value)}:${f.dirty ? 1 : 0}:${f.validationError ?? ''}`).join('|')}`;
+    }
+  }
+}
+
 export function buildWorkspaceModalLayer(s: TuiSessionState, wm: ActiveWorkspaceModal): CompositorModalState {
   const rawSize = s.getSize();
   const cols = clampTerminalDimension(rawSize.cols, 1);
   const rows = clampTerminalDimension(rawSize.rows, 1);
   const theme = getTuiTheme(s);
   const isLight = isLightTuiTheme(theme);
+  const cacheKey = computeWorkspaceModalCacheKey(s, wm, cols, rows, isLight);
+  if (s.workspaceModalCache && s.workspaceModalCache.wmRef === wm && s.workspaceModalCache.key === cacheKey) {
+    return s.workspaceModalCache.layer;
+  }
+  const built = buildWorkspaceModalLayerUncached(s, wm, cols, rows, theme, isLight);
+  s.workspaceModalCache = { key: cacheKey, wmRef: wm, layer: built };
+  return built;
+}
+
+function buildWorkspaceModalLayerUncached(
+  s: TuiSessionState,
+  wm: ActiveWorkspaceModal,
+  cols: number,
+  rows: number,
+  theme: ReturnType<typeof getTuiTheme>,
+  isLight: boolean,
+): CompositorModalState {
   const tokens = getThemeTokens(theme);
   if (wm.kind === 'context') {
     const ctxData = getContextInspectorData(s);
@@ -418,28 +501,57 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const theme = getTuiTheme(s);
   const cols = clampTerminalDimension(s.getSize().cols, 80, MAX_TERMINAL_DIMENSION, 1);
 
-  // Recompute active workspace modal layer dynamically so resize & state mutations stay crisp
+  // Recompute active workspace modal layer dynamically (memoized by modal state, viewport, theme, and animation tick)
   if (s.activeWorkspaceModal) {
     s.modal = buildWorkspaceModalLayer(s, s.activeWorkspaceModal);
+  } else {
+    s.workspaceModalCache = undefined;
   }
 
   const isLight = isLightTuiTheme(theme);
 
-  // Paint live multi-lane Work Tree ONLY when real tool beads or subagent lanes exist (never duplicate plain chat turns!)
+  // Paint live multi-lane Work Tree ONLY when real tool beads or subagent lanes exist (memoized!)
   const hasWorkTreeActivity = s.workTreeEvents.some((e) => e.kind === 'bead' || e.kind === 'spawn' || e.kind === 'merge');
   if (hasWorkTreeActivity) {
-    s.cachedWorkTree = paintWorkTree({
-      events: s.workTreeEvents,
-      width: cols,
-      expandedIds: s.workTreeFocus.getExpandedIds(),
-      foldedIds: s.workTreeFocus.getFoldedIds(),
-      unfoldedIds: s.workTreeFocus.getUnfoldedIds(),
-      uncappedIds: s.workTreeFocus.getUncappedIds(),
-      focusedId: s.workTreeFocus.getFocusedId(),
-      isLight,
-    });
+    const focusRevision = s.workTreeFocus.getRevision();
+    const prevKey = s.workTreeCacheKey;
+    let workTreeCacheHit =
+      prevKey !== undefined
+      && prevKey.eventsVersion === s.workTreeEventsVersion
+      && prevKey.cols === cols
+      && prevKey.focusRevision === focusRevision
+      && prevKey.isLight === isLight
+      && prevKey.eventsSnapshot.length === s.workTreeEvents.length;
+    if (workTreeCacheHit && prevKey) {
+      for (let i = 0; i < s.workTreeEvents.length; i += 1) {
+        if (prevKey.eventsSnapshot[i] !== s.workTreeEvents[i]) {
+          workTreeCacheHit = false;
+          break;
+        }
+      }
+    }
+    if (!workTreeCacheHit) {
+      s.cachedWorkTree = paintWorkTree({
+        events: s.workTreeEvents,
+        width: cols,
+        expandedIds: s.workTreeFocus.getExpandedIds(),
+        foldedIds: s.workTreeFocus.getFoldedIds(),
+        unfoldedIds: s.workTreeFocus.getUnfoldedIds(),
+        uncappedIds: s.workTreeFocus.getUncappedIds(),
+        focusedId: s.workTreeFocus.getFocusedId(),
+        isLight,
+      });
+      s.workTreeCacheKey = {
+        eventsVersion: s.workTreeEventsVersion,
+        eventsSnapshot: [...s.workTreeEvents],
+        cols,
+        focusRevision,
+        isLight,
+      };
+    }
   } else {
     s.cachedWorkTree = { lines: [], blocks: [] };
+    s.workTreeCacheKey = undefined;
   }
 
   const pendingPreview: string[] = [];
@@ -516,6 +628,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     modal: s.modal,
     search: s.search,
     slashCompletions,
+    keybindings: s.keybindings,
     theme,
     noColor: s.deps.noColor,
     isLightTheme: isLight,

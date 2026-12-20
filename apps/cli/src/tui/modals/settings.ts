@@ -8,6 +8,7 @@ import {
   drawMeter,
   drawTabs,
   finishModal,
+  fitModalPresetHeight,
   gradientAt,
   inset,
   insetLines,
@@ -20,7 +21,7 @@ import {
 } from '../surface-kit.ts';
 import { getThemeTokens, type TuiThemePalette, type TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
-import { fitModalHeight, sanitizeModalInput } from './layout.ts';
+import { sanitizeModalInput } from './layout.ts';
 
 function drawAutonomyBar(
   canvas: ReturnType<typeof beginModal>['canvas'],
@@ -112,13 +113,12 @@ export function buildOnboardingWizardModal(input: {
   const clamped = input.fields.length > 0 ? Math.max(0, Math.min(input.fields.length - 1, input.selectedIndex)) : 0;
   const focused = input.fields[clamped];
 
-  // Lock height across all 11 onboarding topics so Left/Right topic navigation never jumps the modal
   const frame = beginModal(input.cols, input.rows, {
     title: 'GoodVibes Onboarding & Setup',
     crumbs: [input.topic],
     sub: `${topicIdx + 1}/${ONBOARDING_TOPICS.length}`,
     hints: [['↑↓', 'field'], ['←→', 'topic'], ['⏎', 'edit'], ['ctrl+s', 'save'], ['esc', 'close']],
-    height: fitModalHeight(input.rows, Math.max(ONBOARDING_TOPICS.length + 3, 14)),
+    height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -317,19 +317,6 @@ export function buildSettingsModal(input: {
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
 
-  // Compute fixed max height across ALL topics & entries so navigating topics, rows, or search NEVER jumps the modal!
-  const countByTopic = new Map<string, number>();
-  for (const e of input.entries) {
-    countByTopic.set(e.category, (countByTopic.get(e.category) ?? 0) + 1);
-  }
-  const maxTopicRows = Math.max(1, ...countByTopic.values());
-  const hasTallWidget = input.entries.some((e) =>
-    e.id === 'cycle:autonomy' || e.id === 'cycle:theme' || e.id === 'cycle:compact' || e.id === 'open:context',
-  );
-  const stableBody = Math.max(
-    topics.length + 4,
-    Math.min(19, maxTopicRows + (hasTallWidget ? 9 : 6) + 3),
-  );
   const needsTallCard = !searching && (
     focused?.id === 'cycle:autonomy'
     || focused?.id === 'cycle:theme'
@@ -343,7 +330,7 @@ export function buildSettingsModal(input: {
     hints: searching
       ? [['↑↓', 'move'], ['⏎', 'change'], ['←→', 'cycle'], ['esc', 'clear']]
       : [['tab', showSidebarHint ? 'pane' : 'topic'], ['↑↓', 'move'], ['⏎/space', 'change'], ['←→', 'cycle'], ['esc', 'close']],
-    height: fitModalHeight(input.rows, stableBody),
+    height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -614,7 +601,7 @@ export function buildAutonomyModal(input: {
       ? [['⏎', 'confirm YOLO!'], ['esc', 'cancel']]
       : [['←→/↑↓', 'slide'], ['⏎', 'apply'], ['esc', 'close']],
     width: Math.min(90, Math.max(46, input.cols - 4)),
-    height: fitModalHeight(input.rows, 15),
+    height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -736,7 +723,7 @@ export function buildThemePickerModal(input: {
     title: 'Theme Picker',
     sub: `${input.themes.length} themes · live preview`,
     hints: [['↑↓', 'preview'], ['⏎', 'apply'], ['esc', 'revert']],
-    height: fitModalHeight(input.rows, Math.max(12, Math.min(18, input.themes.length + 1))),
+    height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,

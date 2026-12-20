@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, ShieldAlert, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, ShieldAlert, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
@@ -15,7 +15,7 @@ import {
   openExternalUrl,
   type DesktopInfo,
 } from '../lib/desktop-bridge.ts';
-import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -26,10 +26,21 @@ import {
   getStoredWakePhrase,
   isWakeEnabledInStorage,
   setWakeSettingsInStorage,
-} from '../lib/voice/wake-runtime.ts';
+} from '../lib/voice/wake-settings.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+import {
+  SETTINGS_SEARCH_INDEX,
+  SETTINGS_SECTION_META,
+  type SettingsSection,
+} from './settings-sections.ts';
+
+export type { SettingsSection };
+
+const DiagnosticsPanel = lazy(() =>
+  import('./DiagnosticsPanel.tsx').then((m) => ({ default: m.DiagnosticsPanel })),
+);
 
 export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
 export type UiDensity = 'comfortable' | 'compact';
@@ -98,58 +109,10 @@ interface DriverUsageEntry {
   readonly windows: ReadonlyArray<{ readonly label: string; readonly usedPct?: number | undefined; readonly resetsAt?: string | undefined }>;
 }
 
-export type SettingsSection = 'appearance' | 'providers' | 'harnesses' | 'permissions' | 'voice' | 'remote' | 'modules' | 'migration';
-
 interface DecisionFallbackEntry {
   readonly baseUrl: string;
   readonly model?: string | undefined;
 }
-
-const SETTINGS_SECTION_META: Record<SettingsSection, { readonly title: string; readonly subtitle: string }> = {
-  harnesses: {
-    title: 'Harnesses & Routing',
-    subtitle: 'Choose your default driver and concurrent per-provider CLI harnesses.',
-  },
-  providers: {
-    title: 'Providers & API Keys',
-    subtitle: 'Manage subscriptions, OAuth logins, encrypted API keys, and reasoning effort.',
-  },
-  permissions: {
-    title: 'Permissions & Jev',
-    subtitle: 'Autonomy level, permission mode, System One decisions endpoint, and hard-deny rails.',
-  },
-  voice: {
-    title: 'Voice (TTS / STT)',
-    subtitle: 'Configure dictation, speech synthesis, and opt-in hands-free wake word.',
-  },
-  remote: {
-    title: 'Remote & QR Pairing',
-    subtitle: 'Pair mobile devices or remote browsers over your reachable daemon origin.',
-  },
-  modules: {
-    title: 'Modules',
-    subtitle: 'Enable or disable opt-in GoodVibes platform extensions.',
-  },
-  appearance: {
-    title: 'Appearance & Theme',
-    subtitle: 'Switch between Light, Dark, Auto, and GoodVibes Neon themes or adjust density.',
-  },
-  migration: {
-    title: 'v3 Import & System',
-    subtitle: 'Read-only migration from GoodVibes v3 and desktop runtime diagnostics.',
-  },
-};
-
-const SETTINGS_SEARCH_INDEX: ReadonlyArray<{ readonly section: SettingsSection; readonly title: string; readonly keywords: string }> = [
-  { section: 'harnesses', title: 'Default Harness & Per-Provider CLI Routing', keywords: 'harness driver claude codex opencode muse acp antigravity subscription routing quota usage' },
-  { section: 'providers', title: 'Native Providers & Reasoning Effort', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort' },
-  { section: 'permissions', title: 'Permission Mode, Decisions System (Jev) & Fallbacks', keywords: 'permission mode jev system one decision model fallback endpoint keyless local never-run rules' },
-  { section: 'voice', title: 'Voice TTS & STT Settings', keywords: 'voice speech audio tts stt microphone whisper elevenlabs synthesize transcribe' },
-  { section: 'remote', title: 'Remote Pairing & QR Code', keywords: 'remote pair qr code mobile phone device token handoff' },
-  { section: 'modules', title: 'Opt-In Platform Modules', keywords: 'module enable disable email calendar browser schedules triggers watchers contracts' },
-  { section: 'appearance', title: 'Theme, Density & Motion', keywords: 'theme dark light neon auto density compact comfortable reduced motion appearance' },
-  { section: 'migration', title: 'GoodVibes v3 Import & Desktop Diagnostics', keywords: 'import v3 migration desktop tauri state dir diagnostics' },
-];
 
 export function SettingsModal(props: {
   readonly open: boolean;
@@ -281,21 +244,7 @@ export function SettingsModal(props: {
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default' });
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
+  useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default', onEscape: onClose });
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
     mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
 
@@ -523,6 +472,7 @@ export function SettingsModal(props: {
               ['remote', 'Remote & QR Pairing', QrCode],
               ['modules', `Modules (${modules.length})`, Puzzle],
               ['appearance', 'Appearance & Theme', Palette],
+              ['diagnostics', 'Diagnostics & Health', Activity],
               ['migration', 'v3 Import & System', Upload],
             ] as const).map(([id, label, Icon]) => {
               const hasSearchHit = Boolean(q) && (
@@ -1653,6 +1603,16 @@ export function SettingsModal(props: {
                   </div>
                 ))}
               </div>
+            )}
+
+            {section === 'diagnostics' && (
+              <Suspense fallback={<div className="gv-lazy-fallback">Loading Diagnostics…</div>}>
+                <DiagnosticsPanel
+                  client={client}
+                  connected={state.connection === 'connected'}
+                  onNotify={onNotify}
+                />
+              </Suspense>
             )}
 
             {section === 'migration' && (

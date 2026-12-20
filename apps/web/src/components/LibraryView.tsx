@@ -81,12 +81,19 @@ export function LibraryView(props: {
   const portalTarget = useModalPortalTarget();
   const renderModalBackdropRef = useRef<HTMLDivElement | null>(null);
   const renderModalDialogRef = useRef<HTMLDivElement | null>(null);
+  const closeRenderModal = (): void => {
+    renderModalGenRef.current += 1;
+    renderingTplRef.current = false;
+    setRenderingTpl(false);
+    setRenderModalTpl(null);
+  };
   useModalFocusTrap({
     open: renderModalTpl !== null,
     backdropRef: renderModalBackdropRef,
     dialogRef: renderModalDialogRef,
     portalTarget,
     layer: 'default',
+    onEscape: closeRenderModal,
   });
   const loadGenRef = useRef(0);
   const skillReadGenRef = useRef(0);
@@ -217,26 +224,7 @@ export function LibraryView(props: {
     };
   }, [tab, state.connection, activeCwd, client]);
 
-  const closeRenderModal = (): void => {
-    renderModalGenRef.current += 1;
-    renderingTplRef.current = false;
-    setRenderingTpl(false);
-    setRenderModalTpl(null);
-  };
-
-  useEffect(() => {
-    if (!renderModalTpl) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        if (e.defaultPrevented || !isTopmostModal(renderModalDialogRef.current)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        closeRenderModal();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [renderModalTpl]);
+  // Escape dismissal for render modal is routed centrally via `useModalFocusTrap({ onEscape: closeRenderModal })`
 
   const enableModule = async (modId: string): Promise<void> => {
     const reqClient = client;

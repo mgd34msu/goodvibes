@@ -1499,7 +1499,8 @@ describe('client-runtime state reducer', () => {
     expect(preLogout.approvals).toHaveLength(1);
     expect(preLogout.fleet).toHaveLength(1);
     expect(preLogout.previews).toHaveLength(1);
-    expect(preLogout.ptyOutputById['pty1']).toBe('terminal secret\n');
+    expect(preLogout.ptyOutputById['pty1']).toBeUndefined();
+    expect(client.getPtyBufferedOutput('pty1')).toBe('terminal secret\n');
     expect(preLogout.lastUsageBySession['s1']?.inputTokens).toBe(100);
     expect(preLogout.lastUsageBySession['s1']?.outputTokens).toBe(50);
     expect(preLogout.lastError).toBe('E_WARN: prior error');
@@ -1511,6 +1512,7 @@ describe('client-runtime state reducer', () => {
     const logoutP = client.logout();
     expect(activeSock.closed).toBe(true);
     expect(client.getState()).toEqual(createInitialClientState());
+    expect(client.getPtyBufferedOutput('pty1')).toBe('');
     await expect(pendingRpc).rejects.toThrow(/Client logged out/);
 
     // Late incoming WS frames on the torn-down socket must NOT mutate wiped state
@@ -1527,6 +1529,7 @@ describe('client-runtime state reducer', () => {
       }),
     });
     expect(client.getState()).toEqual(createInitialClientState());
+    expect(client.getPtyBufferedOutput('pty1')).toBe('');
 
     // Verify /api/logout request used POST, auth header, and a bounded AbortSignal
     expect(logoutCapture.method).toBe('POST');

@@ -1,6 +1,8 @@
-import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
-import { Camera, KeyRound, Keyboard, Play, Radio, Search, ShieldCheck, X } from 'lucide-react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Camera, KeyRound, Keyboard, Play, Radio, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
+import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.tsx';
 import {
   parseRelayPairingPayload,
   relayBase64UrlDecode,
@@ -11,12 +13,15 @@ import {
   bootstrapLocalLoopbackSessionDetailed,
   defaultSameOriginWsUrl,
   discoverLocalDaemon,
+  getDaemonBootDiagnostics,
   isLoopbackBrowserOrigin,
   isTauriDesktop,
   parseSafeDaemonUrl,
-  startLocalDaemon,
+  restartLocalDaemon,
+  subscribeDesktopDaemonEvents,
   triggerGuardedLocalReauthReload,
   validateDaemonWsUrl,
+  type DaemonBootDiagnostics,
 } from '../lib/desktop-bridge.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -44,32 +49,7 @@ const PairingQrScanner = lazy(() =>
   import('./PairingQrScanner.tsx').then((m) => ({ default: m.PairingQrScanner })),
 );
 
-export { useModalPortalTarget };
-
-export interface ToastItem {
-  readonly id: string;
-  readonly message: string;
-  readonly tone: 'info' | 'success' | 'error';
-}
-
-export function ToastStack(props: {
-  readonly toasts: readonly ToastItem[];
-  readonly onDismiss: (id: string) => void;
-}) {
-  if (props.toasts.length === 0) return null;
-  return (
-    <div className="gv-toast-stack" role="status" aria-live="polite">
-      {props.toasts.map((t) => (
-        <div key={t.id} className={`gv-toast ${t.tone}`}>
-          <span>{t.message}</span>
-          <button type="button" className="gv-icon-btn" aria-label="Dismiss notification" onClick={() => props.onDismiss(t.id)}>
-            <X size={13} />
-          </button>
-        </div>
-      ))}
-    </div>
-  );
-}
+export { ErrorBoundary, ToastStack, useModalPortalTarget, type ToastItem };
 
 export interface PaletteAction {
   readonly id: string;
@@ -110,21 +90,14 @@ export function CommandPalette(props: {
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap({ open: props.open, backdropRef, dialogRef, portalTarget, layer: 'default' });
-
-  useEffect(() => {
-    if (!props.open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        props.onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [props.open, props.onClose]);
+  useModalFocusTrap({
+    open: props.open,
+    backdropRef,
+    dialogRef,
+    portalTarget,
+    layer: 'default',
+    onEscape: props.onClose,
+  });
 
   useEffect(() => {
     if (!props.open) {
@@ -297,37 +270,16 @@ export function ShortcutsModal(props: { readonly open: boolean; readonly onClose
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap({ open: props.open, backdropRef, dialogRef, portalTarget, layer: 'default' });
-
-  useEffect(() => {
-    if (!props.open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        props.onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [props.open, props.onClose]);
+  useModalFocusTrap({
+    open: props.open,
+    backdropRef,
+    dialogRef,
+    portalTarget,
+    layer: 'default',
+    onEscape: props.onClose,
+  });
 
   if (!props.open) return null;
-  const rows = [
-    ['Ctrl/Cmd + K / P', 'Open Command Palette & Cross-Session Search'],
-    ['Ctrl/Cmd + J', 'Toggle Developer Cockpit (Fleet / Diff / Terminal / Preview)'],
-    ['Alt + N', 'Start New Chat'],
-    ['Ctrl/Cmd + Shift + A', 'Open Session Artifacts Panel'],
-    ['Ctrl/Cmd + F', 'In-Chat Message Search'],
-    ['Ctrl/Cmd + B', 'Toggle Left Sidebar'],
-    ['Ctrl/Cmd + ,', 'Open Settings Modal'],
-    ['Ctrl/Cmd + Enter', 'Steer active turn immediately'],
-    ['y / a / w / n', 'Resolve pending approval (Once / Session / Workspace / Deny)'],
-    ['Enter / Shift+Enter', 'Send (or Queue while running) / Newline'],
-    ['Esc', 'Dismiss modal or Stop active turn'],
-    ['?', 'Toggle Keyboard Shortcuts Cheatsheet'],
-  ];
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={() => props.onClose()}>
       <div ref={dialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts" onClick={(e) => e.stopPropagation()}>
@@ -336,10 +288,10 @@ export function ShortcutsModal(props: { readonly open: boolean; readonly onClose
           <button type="button" className="gv-icon-btn" aria-label="Close keyboard shortcuts" onClick={() => props.onClose()}><X size={16} /></button>
         </div>
         <div className="gv-shortcuts-grid">
-          {rows.map(([keys, desc]) => (
-            <div key={keys} className="gv-row-between gv-shortcut-row">
-              <span>{desc}</span>
-              <kbd className="gv-kbd">{keys}</kbd>
+          {SHORTCUT_REGISTRY.map((spec) => (
+            <div key={spec.id} className="gv-row-between gv-shortcut-row">
+              <span>{spec.description}</span>
+              <kbd className="gv-kbd">{spec.displayKeys}</kbd>
             </div>
           ))}
         </div>
@@ -438,7 +390,6 @@ export function StepUpVerificationModal(props: {
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const isOpen = props.open && props.prompt !== null;
-  useModalFocusTrap({ open: isOpen, backdropRef, dialogRef, portalTarget, layer: 'stepup' });
 
   const promptIdentityKey = props.prompt
     ? [
@@ -470,21 +421,16 @@ export function StepUpVerificationModal(props: {
     props.onCancel(props.prompt?.promptId);
   }, [props.onCancel, props.prompt?.promptId, verifying]);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        if (!verifying) {
-          handleCancelClick();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [isOpen, verifying, handleCancelClick]);
+  useModalFocusTrap({
+    open: isOpen,
+    backdropRef,
+    dialogRef,
+    portalTarget,
+    layer: 'stepup',
+    onEscape: () => {
+      if (!verifying) handleCancelClick();
+    },
+  });
 
   if (!isOpen || !props.prompt) return null;
   const prompt = props.prompt;
@@ -614,8 +560,14 @@ export function ConnectionGate(props: {
   const [qrCrossOriginWarning, setQrCrossOriginWarning] = useState(false);
   const [stepUpModalOpen, setStepUpModalOpen] = useState(false);
   const [connectBusy, setConnectBusy] = useState(false);
+  const [bootDiagnostics, setBootDiagnostics] = useState<DaemonBootDiagnostics | null>(null);
+  const [restartingDaemon, setRestartingDaemon] = useState(false);
+  const [refreshingDiagnostics, setRefreshingDiagnostics] = useState(false);
   const userConnectGenRef = useRef(0);
   const localBootPollGenRef = useRef(0);
+  const onReconnectRef = useRef(props.onReconnect);
+  onReconnectRef.current = props.onReconnect;
+  const isDesktop = isTauriDesktop();
   const prevConnectionRef = useRef(props.connection);
   const prevClientRef = useRef(props.client);
   const prevModeRef = useRef(mode);
@@ -735,8 +687,82 @@ export function ConnectionGate(props: {
       setRelayPayloadInput('');
       setBootStatus('');
       setQrCrossOriginWarning(false);
+      setBootDiagnostics(null);
+      setRestartingDaemon(false);
     }
   }, [props.connection, props.blockedExternalNotice, effectiveStepUpPrompt, hasPendingPair]);
+
+  const refreshBootDiagnostics = useCallback(async (): Promise<void> => {
+    if (!isTauriDesktop()) return;
+    setRefreshingDiagnostics(true);
+    try {
+      const diag = await getDaemonBootDiagnostics();
+      if (mountedRef.current && diag) setBootDiagnostics(diag);
+    } finally {
+      if (mountedRef.current) setRefreshingDiagnostics(false);
+    }
+  }, []);
+
+  const reconnectDiscoveredLocal = useCallback(async (fallbackUrl?: string | null): Promise<void> => {
+    const discovered = await discoverLocalDaemon();
+    if (!mountedRef.current) return;
+    if (discovered?.wsUrl) { onReconnectRef.current(discovered.wsUrl, discovered.token ?? ''); return; }
+    if (fallbackUrl) {
+      const v = validateDaemonWsUrl(fallbackUrl);
+      if (v.ok) onReconnectRef.current(v.wsUrl, '');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isDesktop || props.connection === 'connected') return undefined;
+    let cancelled = false;
+    const syncDiagnostics = (): void => {
+      void getDaemonBootDiagnostics().then((diag) => {
+        if (!cancelled && mountedRef.current && diag) setBootDiagnostics(diag);
+      });
+    };
+    syncDiagnostics();
+    const unsub = subscribeDesktopDaemonEvents({
+      onBootError: (ev) => {
+        if (cancelled || !mountedRef.current) return;
+        const lines = ev.logTail ? ev.logTail.split(/\r?\n/).filter(Boolean) : [];
+        setBootDiagnostics((prev) => ({ logPath: prev?.logPath ?? '', lastError: ev.message, tailLines: lines.length ? lines : (prev?.tailLines ?? []), daemonAlive: false }));
+        syncDiagnostics();
+      },
+      onReady: (ev) => {
+        if (cancelled || !mountedRef.current) return;
+        syncDiagnostics();
+        if (!hasPendingPair && !props.blockedExternalNotice) void reconnectDiscoveredLocal(ev.wsUrl || ev.url);
+      },
+    });
+    return () => { cancelled = true; unsub(); };
+  }, [hasPendingPair, isDesktop, props.blockedExternalNotice, props.connection, props.lastError, reconnectDiscoveredLocal]);
+
+  const handleRestartLocalDaemon = useCallback(async (): Promise<void> => {
+    if (!isTauriDesktop() || restartingDaemon) return;
+    const pollGen = ++localBootPollGenRef.current;
+    setRestartingDaemon(true);
+    setBootStatus('Restarting local daemon…');
+    try {
+      const res = await restartLocalDaemon();
+      if (!mountedRef.current || localBootPollGenRef.current !== pollGen) return;
+      if (!res) {
+        await refreshBootDiagnostics();
+        if (mountedRef.current && localBootPollGenRef.current === pollGen) setBootStatus('Failed to restart local daemon — inspect desktop-daemon-boot.log.');
+        return;
+      }
+      setBootDiagnostics({ logPath: res.logPath, lastError: res.lastError, tailLines: res.tailLines, daemonAlive: res.daemonAlive });
+      setBootStatus(res.message || (res.ok ? 'Local daemon restarted.' : 'Local daemon restart failed.'));
+      if (res.ok) await reconnectDiscoveredLocal(res.wsUrl ?? res.url);
+    } catch (err) {
+      if (mountedRef.current && localBootPollGenRef.current === pollGen) {
+        setBootStatus(errMsg(err));
+        void refreshBootDiagnostics();
+      }
+    } finally {
+      if (mountedRef.current && localBootPollGenRef.current === pollGen) setRestartingDaemon(false);
+    }
+  }, [reconnectDiscoveredLocal, refreshBootDiagnostics, restartingDaemon]);
 
   if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt && !hasPendingPair) return null;
 
@@ -842,6 +868,15 @@ export function ConnectionGate(props: {
 
   const isAuthError = /\b401\b|unauthorized|authentication failed/i.test(props.lastError ?? '');
   const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
+  const showDesktopBootRecovery = isDesktop && props.connection !== 'connected' && (
+    props.connection === 'disconnected'
+    || props.connection === 'reconnecting'
+    || Boolean(props.lastError)
+    || Boolean(bootDiagnostics?.lastError)
+    || (bootDiagnostics !== null && !bootDiagnostics.daemonAlive)
+  );
+  const recoveryError = bootDiagnostics?.lastError ?? props.lastError;
+  const recoveryTailLines = bootDiagnostics?.tailLines ?? [];
 
   return (
     <div className="gv-conn-banner">
@@ -1004,34 +1039,14 @@ export function ConnectionGate(props: {
               Relay
             </button>
           </div>
-          {isTauriDesktop() && (
+          {isDesktop && !showDesktopBootRecovery && (
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              onClick={async () => {
-                const pollGen = ++localBootPollGenRef.current;
-                try {
-                  const msg = await startLocalDaemon();
-                  if (!mountedRef.current || localBootPollGenRef.current !== pollGen) return;
-                  setBootStatus(msg);
-                  for (let i = 0; i < 6; i += 1) {
-                    await new Promise<void>((r) => setTimeout(r, 350));
-                    if (!mountedRef.current || localBootPollGenRef.current !== pollGen) return;
-                    const discovered = await discoverLocalDaemon();
-                    if (!mountedRef.current || localBootPollGenRef.current !== pollGen) return;
-                    if (discovered?.wsUrl && discovered.token) {
-                      props.onReconnect(discovered.wsUrl, discovered.token);
-                      break;
-                    }
-                  }
-                } catch (err) {
-                  if (mountedRef.current && localBootPollGenRef.current === pollGen) {
-                    setBootStatus(err instanceof Error ? err.message : String(err));
-                  }
-                }
-              }}
+              disabled={restartingDaemon}
+              onClick={() => void handleRestartLocalDaemon()}
             >
-              <Play size={13} /> Start Local Daemon
+              <Play size={13} /> {restartingDaemon ? 'Starting…' : 'Start Local Daemon'}
             </button>
           )}
           {mode !== 'relay' && (
@@ -1142,6 +1157,38 @@ export function ConnectionGate(props: {
         </div>
       </div>
       )}
+      {showDesktopBootRecovery && (
+        <section className="gv-banner-warn" data-testid="desktop-boot-recovery" aria-label="Desktop Boot Recovery" style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="gv-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <div className="gv-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              <AlertTriangle size={14} />
+              <strong>Desktop Boot Recovery</strong>
+              {bootDiagnostics && (
+                <span className={`gv-pill ${bootDiagnostics.daemonAlive ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
+                  {bootDiagnostics.daemonAlive ? 'daemon reachable' : 'daemon offline'}
+                </span>
+              )}
+            </div>
+            <div className="gv-row" style={{ gap: 6 }}>
+              <button type="button" className="gv-btn" disabled={refreshingDiagnostics || restartingDaemon} onClick={() => void refreshBootDiagnostics()}>
+                <RefreshCw size={12} /> {refreshingDiagnostics ? 'Refreshing…' : 'Refresh Log'}
+              </button>
+              <button type="button" className="gv-btn gv-btn-accent" disabled={restartingDaemon} onClick={() => void handleRestartLocalDaemon()}>
+                <Play size={13} /> {restartingDaemon ? 'Restarting Local Daemon…' : 'Restart Local Daemon'}
+              </button>
+            </div>
+          </div>
+          {recoveryError && <div role="alert" style={{ fontSize: 12 }}><strong>Last error:</strong> {recoveryError}</div>}
+          {bootDiagnostics?.logPath && <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>Log: {bootDiagnostics.logPath}</div>}
+          {recoveryTailLines.length > 0 ? (
+            <pre className="gv-mono" data-testid="desktop-boot-log-tail" style={{ margin: 0, padding: '8px 10px', maxHeight: 150, overflow: 'auto', fontSize: 11, lineHeight: 1.45, borderRadius: 6, background: 'rgba(0, 0, 0, 0.25)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+              {recoveryTailLines.join('\n')}
+            </pre>
+          ) : (
+            <div className="gv-muted" style={{ fontSize: 12 }}>No lines recorded in desktop-daemon-boot.log yet.</div>
+          )}
+        </section>
+      )}
       {scannerOpen && (
         <Suspense fallback={null}>
           <PairingQrScanner
@@ -1213,21 +1260,14 @@ export function ConfirmDialog(props: {
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap({ open: props.open, backdropRef, dialogRef, portalTarget, layer: 'confirm' });
-
-  useEffect(() => {
-    if (!props.open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        props.onCancel();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [props.open, props.onCancel]);
+  useModalFocusTrap({
+    open: props.open,
+    backdropRef,
+    dialogRef,
+    portalTarget,
+    layer: 'confirm',
+    onEscape: props.onCancel,
+  });
 
   if (!props.open) return null;
   const modal = (
@@ -1284,7 +1324,18 @@ export function PluginPromptModal(props: {
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap({ open: props.prompt !== null, backdropRef, dialogRef, portalTarget, layer: 'default' });
+  useModalFocusTrap({
+    open: props.prompt !== null,
+    backdropRef,
+    dialogRef,
+    portalTarget,
+    layer: 'default',
+    onEscape: () => {
+      if (props.prompt) {
+        void submitForPrompt(props.prompt.promptId, undefined, true);
+      }
+    },
+  });
   const submittingRef = useRef(false);
   const activePromptIdRef = useRef<string | null>(props.prompt?.promptId ?? null);
   const mountedRef = useRef(true);
@@ -1330,20 +1381,7 @@ export function PluginPromptModal(props: {
     }
   };
 
-  useEffect(() => {
-    if (!props.prompt) return;
-    const currentPromptId = props.prompt.promptId;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        void submitForPrompt(currentPromptId, undefined, true);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [props.prompt]);
+  // Escape dismissal is routed centrally via `useModalFocusTrap({ onEscape })`
 
   if (!props.prompt) return null;
   const active = props.prompt;
@@ -1452,31 +1490,4 @@ export function PluginPromptModal(props: {
     </div>
   );
   return renderInModalPortal(modal, portalTarget);
-}
-
-export class ErrorBoundary extends Component<{ readonly children: ReactNode }, { error: Error | null }> {
-  override state: { error: Error | null } = { error: null };
-
-  static getDerivedStateFromError(error: Error): { error: Error } {
-    return { error };
-  }
-
-  override componentDidCatch(_error: Error, _info: ErrorInfo): void {
-    // Captured into local UI boundary
-  }
-
-  override render(): ReactNode {
-    if (this.state.error) {
-      return (
-        <div className="gv-empty-hero" style={{ padding: 32 }}>
-          <h2>Something went wrong in the GoodVibes UI</h2>
-          <pre className="gv-code">{this.state.error.message}</pre>
-          <button type="button" className="gv-btn gv-btn-accent" onClick={() => this.setState({ error: null })}>
-            Recover View
-          </button>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
 }

@@ -1,4 +1,6 @@
 import type { SurfaceLayer } from '../cell-grid.ts';
+import type { KeybindingsManager } from '../keybindings.ts';
+import { buildTuiShortcutSections, type GeneratedShortcutSection } from '../modal-key-contexts.ts';
 import {
   beginModal,
   clipText,
@@ -7,6 +9,7 @@ import {
   drawList,
   drawMeter,
   finishModal,
+  fitModalPresetHeight,
   inset,
   insetLines,
   resolveKitTokens,
@@ -17,7 +20,6 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { fitModalHeight } from './layout.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Context Inspector Modal
@@ -55,11 +57,9 @@ export function measureContextInspectorScroll(
   rows: number,
   warnCompact: boolean,
 ): { readonly maxBodyRows: number; readonly maxScrollBack: number } {
-  const headerRowsCount = contextInspectorHeaderLines(warnCompact);
-  const desiredBody = Math.max(7, headerRowsCount + Math.max(1, messageCount));
   const layout = computeModalFrameLayout(cols, rows, {
     hints: CONTEXT_INSPECTOR_HINTS,
-    height: fitModalHeight(rows, desiredBody),
+    height: fitModalPresetHeight(rows, 'tall'),
     center: true,
   });
   let y = layout.top + 2;
@@ -89,14 +89,12 @@ export function buildContextInspectorModal(input: {
   const pct = frac * 100;
   const warnCompact = pct >= 80;
 
-  const headerRowsCount = contextInspectorHeaderLines(warnCompact);
-  const desiredBody = Math.max(7, headerRowsCount + Math.max(1, input.messages.length));
   const frame = beginModal(input.cols, input.rows, {
     title: 'Context Inspector',
     sub: `${input.messages.length} messages`,
     cap: warnCompact ? 'warning' : 'brand',
     hints: CONTEXT_INSPECTOR_HINTS,
-    height: fitModalHeight(input.rows, desiredBody),
+    height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -194,7 +192,7 @@ export function buildCompactionModal(input: {
     title: 'Compaction Preview & History',
     sub: `${input.entries.length} snapshot${input.entries.length === 1 ? '' : 's'}`,
     hints: [['↑↓', 'select'], ['⏎', 'restore snapshot'], ['esc', 'close']],
-    height: fitModalHeight(input.rows, Math.max(12, input.entries.length + 4)),
+    height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -259,68 +257,12 @@ export function buildCompactionModal(input: {
 // 13. Purpose-Built Two-Column Keyboard Shortcuts & Help Modal (`?` / `/help`)
 // ---------------------------------------------------------------------------
 
-interface ShortcutSection {
-  readonly title: string;
-  readonly items: ReadonlyArray<readonly [string, string]>;
-}
-
-const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
-  {
-    title: 'Navigation & Modals',
-    items: [
-      ['Ctrl+K', 'Command Palette'],
-      ['Shift+Tab', 'Cycle Autonomy (off–YOLO)'],
-      ['F2 / Ctrl+O', 'Toggle Agents & Fleet'],
-      ['Ctrl+F', 'Search in transcript'],
-      ['Ctrl+R', 'Reverse history search'],
-      ['Ctrl+G m/d/c', 'Models / Diff / Context'],
-      ['Ctrl+G b/p/s', 'Bookmarks / MCP / Setup'],
-      ['?', 'Open Shortcuts reference'],
-    ],
-  },
-  {
-    title: 'Composer & Editing',
-    items: [
-      ['Enter', 'Send prompt / command'],
-      ['Shift+Enter', 'Newline (or Ctrl+J)'],
-      ['Tab', 'Complete /slash or @file'],
-      ['Alt+E', 'Edit prompt in $EDITOR'],
-      ['Ctrl+A / E', 'Line start / line end'],
-      ['Ctrl+U / K', 'Kill to start / to end'],
-      ['Ctrl+Y / Alt+Y', 'Yank / cycle kill ring'],
-      ['Ctrl+Z / Esc', 'Undo / cancel active turn'],
-    ],
-  },
-  {
-    title: 'Work Tree & Selection',
-    items: [
-      ['Alt+↑', 'Focus git-graph Work Tree'],
-      ['← / → / Enter', 'Fold / expand tool bead'],
-      ['y / s / b', 'Copy / save / bookmark'],
-      ['Alt+A', 'Transcript Block Actions'],
-      ['Shift+Arrows', 'Keyboard text selection'],
-      ['PgUp / PgDn', 'Scroll transcript history'],
-    ],
-  },
-  {
-    title: 'Slash Commands',
-    items: [
-      ['/settings', 'Interactive Settings'],
-      ['/autonomy', '6-stop Autonomy Slider'],
-      ['/model /theme', 'Models & Theme Picker'],
-      ['/diff /context', 'Diff & Token Inspector'],
-      ['/mcp /modules', 'MCP & Opt-In Modules'],
-      ['/sessions /new', 'Switch or create session'],
-    ],
-  },
-];
-
 type ShortcutColumnRow =
   | { readonly kind: 'blank' }
   | { readonly kind: 'header'; readonly title: string }
   | { readonly kind: 'item'; readonly key: string; readonly desc: string };
 
-function flattenShortcutSections(secs: readonly ShortcutSection[]): ShortcutColumnRow[] {
+function flattenShortcutSections(secs: readonly GeneratedShortcutSection[]): ShortcutColumnRow[] {
   const out: ShortcutColumnRow[] = [];
   secs.forEach((sec, sIdx) => {
     if (sIdx > 0) out.push({ kind: 'blank' });
@@ -332,20 +274,24 @@ function flattenShortcutSections(secs: readonly ShortcutSection[]): ShortcutColu
   return out;
 }
 
-export function measureShortcutsModalScroll(cols: number, rows: number): {
+export function measureShortcutsModalScroll(
+  cols: number,
+  rows: number,
+  keybindings?: KeybindingsManager | undefined,
+): {
   readonly totalRows: number;
   readonly visibleRows: number;
   readonly maxScroll: number;
 } {
+  const sections = buildTuiShortcutSections(keybindings);
   const twoCol = cols >= 88;
-  const leftRows = flattenShortcutSections([SHORTCUT_SECTIONS[0]!, SHORTCUT_SECTIONS[2]!]);
-  const rightRows = flattenShortcutSections([SHORTCUT_SECTIONS[1]!, SHORTCUT_SECTIONS[3]!]);
-  const allRows = flattenShortcutSections(SHORTCUT_SECTIONS);
+  const leftRows = flattenShortcutSections([sections[0]!, sections[2]!]);
+  const rightRows = flattenShortcutSections([sections[1]!, sections[3]!]);
+  const allRows = flattenShortcutSections(sections);
   const totalRows = twoCol ? Math.max(leftRows.length, rightRows.length) : allRows.length;
-  const desiredBody = totalRows + 1;
   const layout = computeModalFrameLayout(cols, rows, {
     hints: [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']],
-    height: fitModalHeight(rows, desiredBody),
+    height: fitModalPresetHeight(rows, 'tall'),
     center: true,
   });
   const visibleRows = Math.max(1, layout.bottom - layout.top + 1);
@@ -360,24 +306,25 @@ export function buildShortcutsHelpModal(input: {
   readonly cols: number;
   readonly rows: number;
   readonly scrollOffset?: number | undefined;
+  readonly keybindings?: KeybindingsManager | undefined;
   readonly isLight?: boolean | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const sections = buildTuiShortcutSections(input.keybindings);
   const twoCol = input.cols >= 88;
-  const leftRows = flattenShortcutSections([SHORTCUT_SECTIONS[0]!, SHORTCUT_SECTIONS[2]!]);
-  const rightRows = flattenShortcutSections([SHORTCUT_SECTIONS[1]!, SHORTCUT_SECTIONS[3]!]);
-  const allRows = flattenShortcutSections(SHORTCUT_SECTIONS);
+  const leftRows = flattenShortcutSections([sections[0]!, sections[2]!]);
+  const rightRows = flattenShortcutSections([sections[1]!, sections[3]!]);
+  const allRows = flattenShortcutSections(sections);
   const totalRows = twoCol ? Math.max(leftRows.length, rightRows.length) : allRows.length;
-  const desiredBody = totalRows + 1;
-  const scrollMetrics = measureShortcutsModalScroll(input.cols, input.rows);
+  const scrollMetrics = measureShortcutsModalScroll(input.cols, input.rows, input.keybindings);
   const scrollable = scrollMetrics.maxScroll > 0;
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'GoodVibes Keyboard Shortcuts',
     sub: 'rebindable via ~/.goodvibes/v4/keybindings.json',
     hints: scrollable ? [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']] : [['esc / ?', 'close']],
-    height: fitModalHeight(input.rows, desiredBody),
+    height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -503,7 +450,7 @@ export function buildResourceInspectorModal(input: {
     title: input.title,
     sub: input.subtitle ?? `${input.items.length} item${input.items.length === 1 ? '' : 's'}`,
     hints,
-    height: fitModalHeight(input.rows, Math.max(18, Math.min(24, input.items.length + 9))),
+    height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
     tokens,
     isLight: input.isLight,

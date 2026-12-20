@@ -1,16 +1,29 @@
 import type { ReactNode } from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, WrapText } from 'lucide-react';
-import { highlightCodeLines } from './highlight.ts';
+import {
+  highlightCodeLines,
+  highlightCodeLinesAsync,
+  normalizeLanguage,
+  type HighlightLinesResult,
+} from './highlight.ts';
 import { safeCopyText } from './safe-browser.ts';
 
-export function HighlightedCodeBlock(props: {
+const STREAMING_HIGHLIGHT_IDLE_MS = 120;
+
+export const HighlightedCodeBlock = memo(function HighlightedCodeBlock(props: {
   readonly code: string;
   readonly language?: string | undefined;
   readonly autoDetect?: boolean | undefined;
+  readonly deferHighlight?: boolean | undefined;
 }): ReactNode {
+  const { code, language, autoDetect, deferHighlight } = props;
   const [copied, setCopied] = useState(false);
   const [wrap, setWrap] = useState(false);
+  const [asyncResult, setAsyncResult] = useState<{
+    readonly key: string;
+    readonly value: HighlightLinesResult;
+  } | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -22,15 +35,56 @@ export function HighlightedCodeBlock(props: {
     };
   }, []);
 
-  const highlighted = useMemo(
-    () => highlightCodeLines(props.code, props.language, { autoDetect: props.autoDetect }),
-    [props.code, props.language, props.autoDetect],
-  );
+  const cacheKey = `${language ?? ''}\0${autoDetect ? '1' : '0'}\0${code}`;
 
-  const displayLang = (props.language ?? '').trim().toLowerCase().replace(/^language-/, '') || highlighted.language;
+  // When actively streaming inside an open fence, render plain text synchronously without
+  // re-running hljs on every token; highlight once the fence closes or after 120ms idle.
+  const syncResult = useMemo<HighlightLinesResult>(() => {
+    if (deferHighlight) {
+      const normalized = normalizeLanguage(language);
+      const trimmed = code.replace(/\n$/, '');
+      return {
+        language: normalized,
+        lines: trimmed ? trimmed.split('\n').map((line) => (line ? [{ text: line }] : [])) : [[]],
+        pending: true,
+      };
+    }
+    return highlightCodeLines(code, language, { autoDetect });
+  }, [code, language, autoDetect, deferHighlight]);
+
+  const highlighted = asyncResult && asyncResult.key === cacheKey ? asyncResult.value : syncResult;
+
+  useEffect(() => {
+    const needsAsync = Boolean(deferHighlight || syncResult.pending);
+    if (!needsAsync) return undefined;
+
+    let cancelled = false;
+    const run = (): void => {
+      void highlightCodeLinesAsync(code, language, { autoDetect }).then((res) => {
+        if (!cancelled) {
+          setAsyncResult({ key: cacheKey, value: res });
+        }
+      });
+    };
+
+    if (deferHighlight) {
+      const timer = setTimeout(run, STREAMING_HIGHLIGHT_IDLE_MS);
+      return () => {
+        cancelled = true;
+        clearTimeout(timer);
+      };
+    }
+
+    run();
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheKey, code, language, autoDetect, deferHighlight, syncResult.pending]);
+
+  const displayLang = (language ?? '').trim().toLowerCase().replace(/^language-/, '') || highlighted.language;
 
   const handleCopy = async (): Promise<void> => {
-    const ok = await safeCopyText(props.code);
+    const ok = await safeCopyText(code);
     if (!ok) return;
     setCopied(true);
     if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
@@ -84,4 +138,4 @@ export function HighlightedCodeBlock(props: {
       </pre>
     </div>
   );
-}
+});

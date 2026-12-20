@@ -44,6 +44,34 @@ jobs:
       - name: Run full validation suite (12 gates)
         run: bun run validate
 
+      - name: Run performance benchmark budgets
+        if: runner.os == 'Linux'
+        run: bun scripts/perf-bench.ts
+
+  web-e2e:
+    name: WebUI Playwright E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: bunx playwright install --with-deps chromium
+
+      - name: Build production WebUI
+        run: bun run build:web
+
+      - name: Run WebUI Playwright E2E suite
+        run: bun --cwd apps/web run test:e2e
+
   live-sandbox:
     name: Live Linux Bubblewrap Sandbox Proof
     runs-on: ubuntu-22.04

@@ -1,0 +1,423 @@
+import { randomUUID } from 'node:crypto';
+import {
+  unrefTimer,
+  type EventEnvelope,
+  type SessionEvent,
+} from '@goodvibes/contracts';
+
+export type StreamingDeltaEvent = Extract<SessionEvent, { type: 'turn.delta' | 'turn.thinking_delta' }>;
+export type StreamingDeltaKind = StreamingDeltaEvent['type'];
+export type DeltaAckKind = 'text' | 'thinking';
+
+export interface PendingStreamingDelta {
+  readonly kind: StreamingDeltaKind;
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly assistantMessageId: string;
+  readonly offset: number;
+  delta: string;
+}
+
+export const LIVE_DELTA_COALESCE_INTERVAL_MS = 16;
+export const LIVE_DELTA_COALESCE_MAX_CHARS = 256;
+export const DURABLE_DELTA_FLUSH_INTERVAL_MS = 50;
+export const DURABLE_DELTA_FLUSH_MAX_CHARS = 512;
+
+const MAX_TRACKED_DELTA_STREAMS = 1000;
+const MAX_CLIENT_LIVE_RANGES = 256;
+
+function makeSinkStreamKey(
+  sessionId: string,
+  turnId: string,
+  assistantMessageId: string,
+  kind: StreamingDeltaKind,
+): string {
+  return `${sessionId}\0${turnId}\0${assistantMessageId}\0${kind}`;
+}
+
+function makeClientRangeKey(
+  sessionId: string,
+  turnId: string,
+  assistantMessageId: string,
+  deltaKind: DeltaAckKind,
+): string {
+  return `${sessionId}\0${turnId}\0${assistantMessageId}\0${deltaKind}`;
+}
+
+export function deltaKindFromEventType(kind: StreamingDeltaKind): DeltaAckKind {
+  return kind === 'turn.delta' ? 'text' : 'thinking';
+}
+
+function buildLiveDeltaEnvelope(item: PendingStreamingDelta): EventEnvelope {
+  return {
+    seq: 0,
+    eventId: randomUUID(),
+    ts: Date.now(),
+    sessionId: item.sessionId,
+    event: item.kind === 'turn.delta'
+      ? {
+          type: 'turn.delta',
+          sessionId: item.sessionId,
+          turnId: item.turnId,
+          assistantMessageId: item.assistantMessageId,
+          delta: item.delta,
+          offset: item.offset,
+        }
+      : {
+          type: 'turn.thinking_delta',
+          sessionId: item.sessionId,
+          turnId: item.turnId,
+          assistantMessageId: item.assistantMessageId,
+          delta: item.delta,
+          offset: item.offset,
+        },
+  };
+}
+
+export function buildDeltaAckEnvelope(envelope: EventEnvelope): EventEnvelope | null {
+  const ev = envelope.event;
+  if (ev.type !== 'turn.delta' && ev.type !== 'turn.thinking_delta') return null;
+  if (typeof ev.offset !== 'number' || !Number.isSafeInteger(ev.offset) || ev.offset < 0) {
+    return null;
+  }
+  return {
+    seq: envelope.seq,
+    eventId: envelope.eventId,
+    ts: envelope.ts,
+    ...(envelope.sessionId !== undefined ? { sessionId: envelope.sessionId } : {}),
+    event: {
+      type: 'turn.delta_ack',
+      sessionId: ev.sessionId,
+      turnId: ev.turnId,
+      assistantMessageId: ev.assistantMessageId,
+      deltaKind: deltaKindFromEventType(ev.type),
+      offset: ev.offset,
+      length: ev.delta.length,
+    },
+  };
+}
+
+export interface CoalescerCallbacks {
+  readonly hasLiveSubscribers: () => boolean;
+  readonly emitLive: (envelope: EventEnvelope) => void;
+  readonly onDurableFlushDue: () => void;
+}
+
+/**
+ * Coordinates two-tier streaming delta coalescing for `EventSink`:
+ * 1. Ephemeral live fanout (`seq: 0`): immediate zero-TTFT flush on the first token
+ *    of a stream, then 16ms / 256-char micro-coalescing to cut WS frame overhead.
+ * 2. Durable SQLite persistence (`seq > 0`): 50ms / 512-char batching with full text
+ *    preserved in SQLite for reconnect/gap replay.
+ */
+export class StreamingDeltaCoalescer {
+  private readonly pendingLive = new Map<string, PendingStreamingDelta>();
+  private readonly pendingDurable = new Map<string, PendingStreamingDelta>();
+  private readonly deltaOffsets = new Map<string, number>();
+  private readonly firstTokenFlushed = new Set<string>();
+  private readonly liveDeliveredEnd = new Map<string, number>();
+  private liveFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private durableFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  emit(
+    event: StreamingDeltaEvent,
+    resolvedSessionId: string,
+    callbacks: CoalescerCallbacks,
+  ): void {
+    const key = makeSinkStreamKey(
+      resolvedSessionId,
+      event.turnId,
+      event.assistantMessageId,
+      event.type,
+    );
+
+    const offset = this.deltaOffsets.get(key) ?? 0;
+    if (this.deltaOffsets.size >= MAX_TRACKED_DELTA_STREAMS && !this.deltaOffsets.has(key)) {
+      for (const oldKey of this.deltaOffsets.keys()) {
+        if (!this.pendingDurable.has(oldKey) && !this.pendingLive.has(oldKey)) {
+          this.deltaOffsets.delete(oldKey);
+          this.firstTokenFlushed.delete(oldKey);
+          this.liveDeliveredEnd.delete(oldKey);
+          break;
+        }
+      }
+    }
+    const nextEnd = offset + event.delta.length;
+    this.deltaOffsets.set(key, nextEnd);
+
+    const existingDurable = this.pendingDurable.get(key);
+    if (existingDurable) {
+      existingDurable.delta += event.delta;
+    } else {
+      this.pendingDurable.set(key, {
+        kind: event.type,
+        sessionId: resolvedSessionId,
+        turnId: event.turnId,
+        assistantMessageId: event.assistantMessageId,
+        offset,
+        delta: event.delta,
+      });
+    }
+
+    if (callbacks.hasLiveSubscribers()) {
+      if (!this.firstTokenFlushed.has(key)) {
+        this.firstTokenFlushed.add(key);
+        this.liveDeliveredEnd.set(key, nextEnd);
+        callbacks.emitLive(
+          buildLiveDeltaEnvelope({
+            kind: event.type,
+            sessionId: resolvedSessionId,
+            turnId: event.turnId,
+            assistantMessageId: event.assistantMessageId,
+            offset,
+            delta: event.delta,
+          }),
+        );
+      } else {
+        const existingLive = this.pendingLive.get(key);
+        if (existingLive) {
+          existingLive.delta += event.delta;
+        } else {
+          this.pendingLive.set(key, {
+            kind: event.type,
+            sessionId: resolvedSessionId,
+            turnId: event.turnId,
+            assistantMessageId: event.assistantMessageId,
+            offset,
+            delta: event.delta,
+          });
+        }
+        const currentLive = this.pendingLive.get(key)!;
+        if (currentLive.delta.length >= LIVE_DELTA_COALESCE_MAX_CHARS) {
+          this.flushLive(callbacks.hasLiveSubscribers, callbacks.emitLive);
+        } else if (!this.liveFlushTimer) {
+          this.liveFlushTimer = setTimeout(() => {
+            this.liveFlushTimer = null;
+            this.flushLive(callbacks.hasLiveSubscribers, callbacks.emitLive);
+          }, LIVE_DELTA_COALESCE_INTERVAL_MS);
+          unrefTimer(this.liveFlushTimer);
+        }
+      }
+    }
+
+    const currentDurable = this.pendingDurable.get(key);
+    if (currentDurable && currentDurable.delta.length >= DURABLE_DELTA_FLUSH_MAX_CHARS) {
+      callbacks.onDurableFlushDue();
+      return;
+    }
+
+    if (!this.durableFlushTimer) {
+      this.durableFlushTimer = setTimeout(() => {
+        this.durableFlushTimer = null;
+        try {
+          callbacks.onDurableFlushDue();
+        } catch {
+          // Retain pendingDurable on transient SQLite errors; next boundary/timer will retry
+        }
+      }, DURABLE_DELTA_FLUSH_INTERVAL_MS);
+      unrefTimer(this.durableFlushTimer);
+    }
+  }
+
+  flushLive(
+    hasLiveSubscribers: () => boolean,
+    emitLive: (envelope: EventEnvelope) => void,
+  ): number {
+    if (this.liveFlushTimer) {
+      clearTimeout(this.liveFlushTimer);
+      this.liveFlushTimer = null;
+    }
+    if (this.pendingLive.size === 0) return 0;
+    const batch = [...this.pendingLive.entries()];
+    this.pendingLive.clear();
+    if (!hasLiveSubscribers()) return 0;
+
+    let emitted = 0;
+    for (const [key, item] of batch) {
+      if (!item.delta) continue;
+      this.liveDeliveredEnd.set(key, item.offset + item.delta.length);
+      emitLive(buildLiveDeltaEnvelope(item));
+      emitted += 1;
+    }
+    return emitted;
+  }
+
+  collectDurableBatch(): {
+    readonly keys: readonly string[];
+    readonly entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId: string }>;
+  } {
+    if (this.durableFlushTimer) {
+      clearTimeout(this.durableFlushTimer);
+      this.durableFlushTimer = null;
+    }
+    if (this.pendingDurable.size === 0) {
+      return { keys: [], entries: [] };
+    }
+    const keys: string[] = [];
+    const entries: Array<{ readonly event: SessionEvent; readonly sessionId: string }> = [];
+    for (const [key, item] of this.pendingDurable.entries()) {
+      keys.push(key);
+      if (!item.delta) continue;
+      entries.push({
+        sessionId: item.sessionId,
+        event: item.kind === 'turn.delta'
+          ? {
+              type: 'turn.delta',
+              sessionId: item.sessionId,
+              turnId: item.turnId,
+              assistantMessageId: item.assistantMessageId,
+              delta: item.delta,
+              offset: item.offset,
+            }
+          : {
+              type: 'turn.thinking_delta',
+              sessionId: item.sessionId,
+              turnId: item.turnId,
+              assistantMessageId: item.assistantMessageId,
+              delta: item.delta,
+              offset: item.offset,
+            },
+      });
+    }
+    return { keys, entries };
+  }
+
+  deleteDurableKeys(keys: readonly string[]): void {
+    for (const key of keys) {
+      this.pendingDurable.delete(key);
+    }
+  }
+
+  getLiveDeliveredOffset(
+    sessionId: string,
+    turnId: string,
+    assistantMessageId: string,
+    kind: StreamingDeltaKind,
+  ): number {
+    return this.liveDeliveredEnd.get(
+      makeSinkStreamKey(sessionId, turnId, assistantMessageId, kind),
+    ) ?? 0;
+  }
+
+  clearTurn(sessionId: string, turnId: string, assistantMessageId: string): void {
+    const textKey = makeSinkStreamKey(sessionId, turnId, assistantMessageId, 'turn.delta');
+    const thinkKey = makeSinkStreamKey(sessionId, turnId, assistantMessageId, 'turn.thinking_delta');
+    for (const key of [textKey, thinkKey]) {
+      this.pendingLive.delete(key);
+      this.pendingDurable.delete(key);
+      this.deltaOffsets.delete(key);
+      this.firstTokenFlushed.delete(key);
+      this.liveDeliveredEnd.delete(key);
+    }
+  }
+
+  purgeSession(sessionId: string): void {
+    const prefix = `${sessionId}\0`;
+    for (const key of [...this.pendingLive.keys()]) {
+      if (key.startsWith(prefix)) this.pendingLive.delete(key);
+    }
+    for (const key of [...this.pendingDurable.keys()]) {
+      if (key.startsWith(prefix)) this.pendingDurable.delete(key);
+    }
+    for (const key of [...this.deltaOffsets.keys()]) {
+      if (key.startsWith(prefix)) this.deltaOffsets.delete(key);
+    }
+    for (const key of [...this.firstTokenFlushed]) {
+      if (key.startsWith(prefix)) this.firstTokenFlushed.delete(key);
+    }
+    for (const key of [...this.liveDeliveredEnd.keys()]) {
+      if (key.startsWith(prefix)) this.liveDeliveredEnd.delete(key);
+    }
+  }
+
+  clearTimers(): void {
+    if (this.liveFlushTimer) {
+      clearTimeout(this.liveFlushTimer);
+      this.liveFlushTimer = null;
+    }
+    if (this.durableFlushTimer) {
+      clearTimeout(this.durableFlushTimer);
+      this.durableFlushTimer = null;
+    }
+  }
+}
+
+interface DeliveredRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Per-WebSocket-client tracker of contiguous streaming delta character ranges
+ * delivered over the wire, allowing `KernelWsHub` to replace redundant durable
+ * `turn.delta` / `turn.thinking_delta` payloads with compact `turn.delta_ack`
+ * frames ONLY for clients confirmed to have already received that exact range.
+ */
+export class ClientLiveDeltaTracker {
+  private readonly ranges = new Map<string, DeliveredRange>();
+
+  recordRange(
+    sessionId: string,
+    turnId: string,
+    assistantMessageId: string,
+    deltaKind: DeltaAckKind,
+    offset: number,
+    length: number,
+  ): void {
+    if (length <= 0 || !Number.isSafeInteger(offset) || offset < 0) return;
+    const key = makeClientRangeKey(sessionId, turnId, assistantMessageId, deltaKind);
+    const end = offset + length;
+    const existing = this.ranges.get(key);
+    if (!existing) {
+      if (this.ranges.size >= MAX_CLIENT_LIVE_RANGES) {
+        const oldest = this.ranges.keys().next().value;
+        if (oldest !== undefined) this.ranges.delete(oldest);
+      }
+      this.ranges.set(key, { start: offset, end });
+      return;
+    }
+    // Refresh LRU order
+    this.ranges.delete(key);
+    if (offset <= existing.end && end >= existing.start) {
+      existing.start = Math.min(existing.start, offset);
+      existing.end = Math.max(existing.end, end);
+      this.ranges.set(key, existing);
+    } else {
+      // Disjoint gap: do not claim contiguous coverage across the missing range
+      this.ranges.set(key, { start: offset, end });
+    }
+  }
+
+  coversRange(
+    sessionId: string,
+    turnId: string,
+    assistantMessageId: string,
+    deltaKind: DeltaAckKind,
+    offset: number,
+    length: number,
+  ): boolean {
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) {
+      return false;
+    }
+    if (length === 0) return true;
+    const key = makeClientRangeKey(sessionId, turnId, assistantMessageId, deltaKind);
+    const existing = this.ranges.get(key);
+    return existing !== undefined && existing.start <= offset && existing.end >= offset + length;
+  }
+
+  clearTurn(sessionId: string, turnId: string, assistantMessageId: string): void {
+    this.ranges.delete(makeClientRangeKey(sessionId, turnId, assistantMessageId, 'text'));
+    this.ranges.delete(makeClientRangeKey(sessionId, turnId, assistantMessageId, 'thinking'));
+  }
+
+  clearSession(sessionId: string): void {
+    const prefix = `${sessionId}\0`;
+    for (const key of [...this.ranges.keys()]) {
+      if (key.startsWith(prefix)) this.ranges.delete(key);
+    }
+  }
+
+  clear(): void {
+    this.ranges.clear();
+  }
+}

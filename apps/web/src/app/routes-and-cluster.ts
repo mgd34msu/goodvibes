@@ -7,14 +7,13 @@ import {
   type EnvironmentMembershipNode,
   type EnvironmentPowerState,
 } from '@goodvibes/client-runtime';
-import type { ClusterNodeRouteEntry } from '../components/InfraView.tsx';
+import type { ClusterNodeRouteEntry } from '../lib/cluster-routes.ts';
 import {
   getLastDiscoveredLocalDaemonWsUrl,
   isTauriDesktop,
   parseSafeDaemonUrl,
   validateDaemonWsUrl,
 } from '../lib/desktop-bridge.ts';
-import { resolvePreviewTunnelUrl } from '../lib/preview-tunnel-client.ts';
 import { normalizeDeepLinkPath } from '../lib/work-deeplink.ts';
 
 export type Destination = 'chat' | 'work' | 'library' | 'personal' | 'places';
@@ -57,8 +56,6 @@ export function buildClientRoutes(
   }
   return routes;
 }
-
-export { resolvePreviewTunnelUrl };
 
 /**
  * Normalize a daemon or cluster route URL into an HTTP(S) base URL:

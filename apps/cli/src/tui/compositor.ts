@@ -13,6 +13,8 @@ import {
   type TerminalCapabilities,
 } from './cell-grid.ts';
 import { ComposerBuffer } from './composer.ts';
+import type { KeybindingsManager } from './keybindings.ts';
+import { buildTuiShortcutsHelpLines } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
@@ -46,6 +48,7 @@ import {
   type TuiThemeTokens,
 } from './themes.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
+import { computeWrappedTranscriptRows, TranscriptWrapCache, type WrapCacheStats, type WrappedTranscriptRow } from './wrap-cache.ts';
 
 export const SYNC_OUTPUT_START = '\x1b[?2026h';
 export const SYNC_OUTPUT_END = '\x1b[?2026l';
@@ -1004,6 +1007,7 @@ export interface CompositorRenderState {
   readonly modal?: CompositorModalState | null | undefined;
   readonly search?: CompositorSearchState | undefined;
   readonly slashCompletions?: SlashCompletionOverlayState | undefined;
+  readonly keybindings?: KeybindingsManager | undefined;
   readonly theme: TuiThemePalette;
   readonly noColor?: boolean | undefined;
   readonly isLightTheme?: boolean | undefined;
@@ -1200,6 +1204,7 @@ export function buildScreenFrame(
   state: CompositorRenderState,
   scrollOffsetRaw: number,
   spinnerTick = 0,
+  wrapCache?: TranscriptWrapCache,
 ): ScreenFrame {
   const cols = clampTerminalDimension(colsRaw, 1);
   const height = clampTerminalDimension(heightRaw, 1);
@@ -1613,7 +1618,7 @@ export function buildScreenFrame(
   const viewportHeight = Math.max(1, height - headerRows.length - footerTotalHeight);
   const viewportRows: string[] = [];
   const viewportCellLines: Line[] = [];
-  const historyLines: Line[] = [];
+  let historyLines: readonly Line[] = [];
   let clampedScroll = 0;
   let maxScroll = 0;
   let scrollTop = 0;
@@ -1639,60 +1644,43 @@ export function buildScreenFrame(
       viewportCellLines.push(stringToLine('', { width: cols, chrome: true }));
     }
   } else {
-    interface WrappedTranscriptRow {
-      readonly text: string;
-      readonly line: Line;
-    }
-    const wrappedTranscript: WrappedTranscriptRow[] = [];
-    const innerCols = Math.max(4, cols - 4);
-    for (const rawLine of state.transcriptLines) {
-      const plainRaw = stripAnsi(rawLine);
-      // Preserve pre-formatted full-width user cards (`  ╻▄...`, `  ┃  ...`, `  ╹▀...`) verbatim
-      const isCardRow = /^ {2}[╻┃╹]/.test(plainRaw);
-      if (isCardRow) {
-        const fitted = fitDisplayWidth(rawLine, cols);
-        const cellLine = stringToLine(fitted, { width: cols, padChrome: true });
-        for (let c = 0; c < Math.min(5, cellLine.length); c += 1) {
-          if (cellLine[c]) cellLine[c]!.chrome = true;
+    let wrappedTranscript: readonly WrappedTranscriptRow[];
+    if (wrapCache) {
+      const resolved = wrapCache.resolveTranscript(state.transcriptLines, cols);
+      if (state.workTreeLines && state.workTreeLines.length > 0) {
+        const combinedWrapped: WrappedTranscriptRow[] = [...resolved.wrapped];
+        const combinedHistory: Line[] = [...resolved.historyLines];
+        for (const wtLine of state.workTreeLines) {
+          const plain = wtLine.map((c) => c.char).join('').trimEnd();
+          const fitted = fitDisplayWidth(plain, cols);
+          combinedWrapped.push({ text: fitted, fittedText: fitted, plainLower: plain.toLowerCase(), line: wtLine });
+          combinedHistory.push(wtLine);
         }
-        wrappedTranscript.push({ text: fitted, line: cellLine });
-        continue;
+        wrappedTranscript = combinedWrapped;
+        historyLines = combinedHistory;
+      } else {
+        wrappedTranscript = resolved.wrapped;
+        historyLines = resolved.historyLines;
       }
-      const isCodeBorder = /^[┌└]─/.test(plainRaw);
-      const isCodeBody = plainRaw.startsWith('│ ');
-      const segs = wrapAnsiLineDetailed(rawLine, innerCols);
-      segs.forEach((seg, segIdx) => {
-        const text = `   ${seg.text}`;
-        const joinMeta = segIdx > 0 && !isCodeBorder
-          ? { wrapJoin: seg.wrapJoin ?? ('' as const) }
-          : {};
-        const cellLine = stringToLine(text, {
-          width: cols,
-          chrome: isCodeBorder,
-          padChrome: true,
-          verbatim: isCodeBody,
-          ...joinMeta,
-        });
-        for (let c = 0; c < Math.min(3, cellLine.length); c += 1) {
-          if (cellLine[c]) cellLine[c]!.chrome = true;
+    } else {
+      const uncachedWrapped: WrappedTranscriptRow[] = [];
+      const uncachedHistory: Line[] = [];
+      for (const rawLine of state.transcriptLines) {
+        for (const row of computeWrappedTranscriptRows(rawLine, cols)) {
+          uncachedWrapped.push(row);
+          uncachedHistory.push(row.line);
         }
-        if (isCodeBody && segIdx === 0) {
-          if (cellLine[3]) cellLine[3].chrome = true;
-          if (cellLine[4]) cellLine[4].chrome = true;
-        }
-        wrappedTranscript.push({ text, line: cellLine });
-      });
-    }
-
-    if (state.workTreeLines && state.workTreeLines.length > 0) {
-      for (const wtLine of state.workTreeLines) {
-        const plain = wtLine.map((c) => c.char).join('').trimEnd();
-        wrappedTranscript.push({ text: fitDisplayWidth(plain, cols), line: wtLine });
       }
-    }
-
-    for (const entry of wrappedTranscript) {
-      historyLines.push(entry.line);
+      if (state.workTreeLines && state.workTreeLines.length > 0) {
+        for (const wtLine of state.workTreeLines) {
+          const plain = wtLine.map((c) => c.char).join('').trimEnd();
+          const fitted = fitDisplayWidth(plain, cols);
+          uncachedWrapped.push({ text: fitted, fittedText: fitted, plainLower: plain.toLowerCase(), line: wtLine });
+          uncachedHistory.push(wtLine);
+        }
+      }
+      wrappedTranscript = uncachedWrapped;
+      historyLines = uncachedHistory;
     }
 
     const searchQuery = state.search?.active ? state.search.query.trim() : '';
@@ -1700,7 +1688,7 @@ export function buildScreenFrame(
     if (searchQuery) {
       const qLower = searchQuery.toLowerCase();
       wrappedTranscript.forEach((entry, idx) => {
-        if (stripAnsi(entry.text).toLowerCase().includes(qLower)) {
+        if (entry.plainLower.includes(qLower)) {
           matchLineIndices.push(idx);
         }
       });
@@ -1747,7 +1735,7 @@ export function buildScreenFrame(
         viewportRows.push(rendered);
         viewportCellLines.push(stringToLine(rendered, { width: cols }));
       } else {
-        viewportRows.push(fitDisplayWidth(item.text, cols));
+        viewportRows.push(item.fittedText);
         viewportCellLines.push(item.line);
       }
     }
@@ -1825,19 +1813,21 @@ export function buildScreenFrame(
     visible: !state.modal && !state.search?.active,
   };
 
-  // Populate 2D typed Cell-grid from base screen rows (before modal overlay so dimming works cleanly!)
-  const grid = new TerminalBuffer(cols, height);
+  // Populate 2D typed Cell-grid using COW shared rows (zero per-frame 3,000-cell clone!)
   const transcriptStartRow = headerRows.length;
   const hasBottomPill = hasTranscript && clampedScroll > 0 && fittedViewportRows.length > 1;
   const transcriptHeight = hasBottomPill ? fittedViewportRows.length - 1 : fittedViewportRows.length;
+  const gridRows: Line[] = new Array<Line>(height);
   for (let y = 0; y < height; y += 1) {
     if (y >= transcriptStartRow && y < transcriptStartRow + fittedViewportRows.length) {
       const vpLine = fittedViewportCellLines[y - transcriptStartRow];
-      grid.blitLine(y, vpLine ?? stringToLine(rows[y] ?? '', { width: cols }));
+      gridRows[y] = vpLine ?? stringToLine(rows[y] ?? '', { width: cols });
     } else {
-      grid.blitLine(y, stringToLine(rows[y] ?? '', { width: cols, chrome: true }));
+      const rowText = rows[y] ?? '';
+      gridRows[y] = wrapCache ? wrapCache.getChromeLine(rowText, cols) : stringToLine(rowText, { width: cols, chrome: true });
     }
   }
+  const grid = new TerminalBuffer(cols, height, gridRows);
 
   // Apply pre-modal transforms (e.g. text selection highlight) BEFORE modals dim/cover the grid
   state.preModalTransformGrid?.(grid, {
@@ -1998,6 +1988,7 @@ export function buildScreenFrame(
         cols,
         rows: height,
         scrollOffset: modal.selectedIndex,
+        keybindings: state.keybindings,
         isLight: state.isLightTheme,
         tokens,
       });
@@ -2117,9 +2108,9 @@ export function diffFramesToAnsi(nextFrame: ScreenFrame, prevRows: readonly stri
  */
 export class TuiCompositor {
   private frontBuffer: TerminalBuffer | null = null;
-  private backBuffer: TerminalBuffer | null = null;
   private readonly diffEngine: DiffEngine;
   private readonly lifecycle: TerminalLifecycleController;
+  private readonly wrapCache = new TranscriptWrapCache();
   private active = false;
   private scrollOffset = 0;
   private spinnerTick = 0;
@@ -2158,7 +2149,6 @@ export class TuiCompositor {
     if (this.active) return;
     this.active = true;
     this.frontBuffer = null;
-    this.backBuffer = null;
     this.diffEngine.reset();
     this.lifecycle.enter();
   }
@@ -2167,7 +2157,6 @@ export class TuiCompositor {
     if (!this.active) return;
     this.active = false;
     this.frontBuffer = null;
-    this.backBuffer = null;
     this.diffEngine.reset();
     this.lifecycle.restore();
   }
@@ -2189,6 +2178,11 @@ export class TuiCompositor {
   invalidate(): void {
     this.frontBuffer = null;
     this.diffEngine.reset();
+    this.wrapCache.clear();
+  }
+
+  getWrapCacheStats(): WrapCacheStats {
+    return this.wrapCache.getStats();
   }
 
   getScrollOffset(): number {
@@ -2218,48 +2212,24 @@ export class TuiCompositor {
 
   render(state: CompositorRenderState): ScreenFrame {
     const { cols, rows } = this.getSize();
-    const frame = buildScreenFrame(cols, rows, state, this.scrollOffset, this.spinnerTick);
+    if (state.transcriptLines.length === 0) this.wrapCache.clear();
+    const frame = buildScreenFrame(cols, rows, state, this.scrollOffset, this.spinnerTick, this.wrapCache);
     state.transformGrid?.(frame.grid);
     this.scrollOffset = frame.scrollOffset;
     this.lastFrame = frame;
     if (this.active) {
-      if (!this.backBuffer) {
-        this.backBuffer = new TerminalBuffer(frame.cols, frame.height);
-      }
-      this.backBuffer.reset(frame.cols, frame.height, this.frontBuffer);
-      for (let y = 0; y < frame.height; y += 1) {
-        this.backBuffer.blitLine(y, frame.grid.cells[y]!);
-      }
       const needClear =
         !this.frontBuffer
-        || this.frontBuffer.width !== this.backBuffer.width
-        || this.frontBuffer.height !== this.backBuffer.height;
-      const out = this.diffEngine.diff(this.frontBuffer, this.backBuffer, frame.cursor, needClear);
+        || this.frontBuffer.width !== frame.grid.width
+        || this.frontBuffer.height !== frame.grid.height;
+      const out = this.diffEngine.diff(this.frontBuffer, frame.grid, frame.cursor, needClear);
       if (out) this.write(out);
-      // Swap double buffers without cloning
-      const prevFront = this.frontBuffer;
-      this.frontBuffer = this.backBuffer;
+      this.frontBuffer = frame.grid;
       this.frontBuffer.clearDirty();
-      this.backBuffer = prevFront;
     }
     return frame;
   }
 }
 
-export const TUI_SHORTCUTS_HELP_LINES: readonly string[] = [
-  'Ctrl+K / Ctrl+P   Open Command Palette (modals, models, diff, bookmarks, MCP)',
-  'Ctrl+R            Reverse history search (loads into composer)',
-  'Ctrl+F            In-transcript search (Enter next · Esc close)',
-  'Shift+Tab         Cycle autonomy / permission level (2-step confirm for YOLO!)',
-  'Ctrl+O / F2       Toggle Agent / Autonomy & Fleet cockpit',
-  'Alt+Up            Focus Work Tree beads (arrows/Enter/y copy/b bookmark/Esc)',
-  'Mouse drag        Select transcript text (strips chrome & auto-copies)',
-  'Ctrl+G <key>      Leader chords (e=$EDITOR · m=Models · d=Diff · c=Context · b=Bookmarks · s=Setup)',
-  'Ctrl+U / Alt+K    Emacs kill to start/end of line (Ctrl+W/Alt+D word)',
-  'Ctrl+Y / Alt+Y    Yank / Yank-pop from Kill Ring (or redo)',
-  'Shift+Enter       Insert newline in multiline composer (or Alt+Enter / Ctrl+J)',
-  'PageUp / PageDown Scroll transcript (or mouse wheel · End = bottom)',
-  'y / a / w / n     Approve once / session / workspace or deny (when pending)',
-  'Ctrl+Z            Undo in composer',
-  'Esc / Ctrl+C      Close modal, cancel active turn, or exit',
-];
+export { buildTuiShortcutsHelpLines };
+export const TUI_SHORTCUTS_HELP_LINES: readonly string[] = buildTuiShortcutsHelpLines();

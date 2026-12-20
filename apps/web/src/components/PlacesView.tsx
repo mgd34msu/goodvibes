@@ -9,12 +9,11 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { resolveTabDeepLink, type TabDeepLinkRequest } from '../lib/work-deeplink.ts';
 import {
-  ClusterRoutesCard,
-  InfraView,
   fetchClusterNodeRoutes,
   type ClusterNodeRouteEntry,
   type ClusterPowerSummary,
-} from './InfraView.tsx';
+} from '../lib/cluster-routes.ts';
+import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
 

@@ -1,3 +1,4 @@
+import { rankProviders } from '@goodvibes/client-runtime';
 import { redactLocalText } from '@goodvibes/redaction';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -6,6 +7,7 @@ import {
   drawList,
   drawTabs,
   finishModal,
+  fitModalPresetHeight,
   inset,
   insetLines,
   resolveKitTokens,
@@ -19,7 +21,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
-import { fitModalHeight, safeIsoTime, safeIsoTimestamp, sanitizeModalInput } from './layout.ts';
+import { safeIsoTime, safeIsoTimestamp, sanitizeModalInput } from './layout.ts';
 
 // ---------------------------------------------------------------------------
 // 5. Two-Column MCP Workspace Modal
@@ -86,7 +88,7 @@ export function buildMcpWorkspaceModal(input: {
       crumbs: [f.editingId ? `Edit ${f.editingId}` : 'Add Server'],
       hints: [['tab', 'next field'], ['←→', 'cycle'], ['⏎', 'save'], ['esc', 'back']],
       width: Math.min(76, Math.max(44, input.cols - 6)),
-      height: fitModalHeight(input.rows, noticeText ? 10 : 6),
+      height: fitModalPresetHeight(input.rows, 'compact'),
       center: true,
       tokens,
       isLight: input.isLight,
@@ -146,7 +148,7 @@ export function buildMcpWorkspaceModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Workspace',
     hints: [['ctrl+n', 'add'], ['ctrl+e', 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close']],
-    height: fitModalHeight(input.rows, Math.max(14, input.servers.length + 5)),
+    height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -268,20 +270,46 @@ export function filterProviderModalEntries(
       || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q))
     );
   });
-  const score = (p: ProviderModalEntry): number => {
-    if (!q) return (p.configured ? 10 : 0) + (p.subscriptionProvider ? 5 : 0);
+  const toRankable = (list: readonly ProviderModalEntry[]) =>
+    rankProviders(
+      list.map((p) => ({
+        id: p.id,
+        displayName: p.displayName ?? p.id,
+        configured: p.configured,
+        subscriptionProvider: Boolean(p.subscriptionProvider),
+        entry: p,
+      })),
+      q,
+    ).map((r) => r.entry);
+
+  if (!q) {
+    return toRankable(base);
+  }
+
+  const exactMatches: ProviderModalEntry[] = [];
+  const directMatches: ProviderModalEntry[] = [];
+  const modelOnlyMatches: ProviderModalEntry[] = [];
+  for (const p of base) {
     const id = p.id.toLowerCase();
-    const name = (p.displayName ?? p.id).toLowerCase();
-    const env = (p.apiKeyEnv ?? '').toLowerCase();
-    if (id === q) return 100;
-    if (id.startsWith(q)) return 90;
-    if (name.startsWith(q)) return 80;
-    if (id.includes(q)) return 70;
-    if (name.includes(q)) return 60;
-    if (env.includes(q)) return 40;
-    return 10;
-  };
-  return [...base].sort((a, b) => score(b) - score(a) || Number(b.configured) - Number(a.configured) || a.id.localeCompare(b.id));
+    const displayLabel = (p.displayName ?? p.id).toLowerCase();
+    if (id === q || displayLabel === q) {
+      exactMatches.push(p);
+    } else if (
+      id.includes(q)
+      || displayLabel.includes(q)
+      || (p.apiKeyEnv ?? '').toLowerCase().includes(q)
+      || (p.subscriptionProvider ? 'subscription oauth login'.includes(q) : false)
+    ) {
+      directMatches.push(p);
+    } else {
+      modelOnlyMatches.push(p);
+    }
+  }
+  return [
+    ...toRankable(exactMatches),
+    ...toRankable(directMatches),
+    ...toRankable(modelOnlyMatches),
+  ];
 }
 
 export function buildProvidersModal(input: {
@@ -337,7 +365,7 @@ export function buildProvidersModal(input: {
     title: 'Providers & Auth',
     sub: `${configuredCount} of ${input.providers.length} configured${input.refreshing ? ' · refreshing…' : ''}`,
     hints,
-    height: fitModalHeight(input.rows, Math.max(22, Math.min(28, input.providers.length + 10))),
+    height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -534,7 +562,7 @@ export function buildDriversModal(input: {
     title: 'Agent Drivers & Harnesses',
     sub: `${input.drivers.filter((d) => d.installed).length} of ${input.drivers.length} installed`,
     hints: [['↑↓', 'move'], ['⏎', 'switch driver'], ['esc', 'close']],
-    height: fitModalHeight(input.rows, Math.max(17, input.drivers.length + 8)),
+    height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -670,7 +698,6 @@ export function buildPermissionsModal(input: {
     });
   }
 
-  const maxRows = Math.max(input.rules.length, input.neverRun.length, input.exposures.length, 6);
   const hints: KitHint[] = input.addingNeverRun
     ? [['⏎', 'add pattern'], ['esc', 'cancel']]
     : input.tab === 'rules'
@@ -683,7 +710,7 @@ export function buildPermissionsModal(input: {
     title: 'Permissions & Safety',
     sub: `mode: ${input.permissionMode}`,
     hints,
-    height: fitModalHeight(input.rows, Math.max(18, Math.min(24, maxRows + 9))),
+    height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
     tokens,
     isLight: input.isLight,

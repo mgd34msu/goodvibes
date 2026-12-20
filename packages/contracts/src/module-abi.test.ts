@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { z } from 'zod';
 import {
   defineModule,
+  EventEnvelopeSchema,
+  getEventDomain,
   MODULE_HTTP_AUTH_MODES,
   MODULE_HTTP_METHODS,
   MODULE_STORAGE_IDENTIFIER_PATTERN,
@@ -9,6 +11,7 @@ import {
   ModuleHttpMethodSchema,
   OUTBOX_REPLAY_CLASSES,
   OutboxReplayClassSchema,
+  SessionEventSchema,
   type EventEnvelope,
   type ModuleContext,
   type ModuleHttpRequest,
@@ -98,5 +101,61 @@ describe('@goodvibes/contracts ModuleContext ABI', () => {
       body: { received: req.path },
     };
     expect(res.status).toBe(200);
+  });
+
+  test('validates turn.delta_ack schema and routes it to the turn domain', () => {
+    const validTextAck = {
+      type: 'turn.delta_ack',
+      sessionId: 'sess_1',
+      turnId: 'turn_1',
+      assistantMessageId: 'msg_1',
+      deltaKind: 'text',
+      offset: 0,
+      length: 512,
+    } as const;
+    const validThinkingAck = {
+      type: 'turn.delta_ack',
+      sessionId: 'sess_1',
+      turnId: 'turn_1',
+      assistantMessageId: 'msg_1',
+      deltaKind: 'thinking',
+      offset: 10,
+      length: 64,
+    } as const;
+
+    const parsedText = SessionEventSchema.safeParse(validTextAck);
+    expect(parsedText.success).toBe(true);
+    if (parsedText.success) {
+      expect(getEventDomain(parsedText.data)).toBe('turn');
+    }
+
+    const parsedThinking = SessionEventSchema.safeParse(validThinkingAck);
+    expect(parsedThinking.success).toBe(true);
+    if (parsedThinking.success) {
+      expect(getEventDomain(parsedThinking.data)).toBe('turn');
+    }
+
+    expect(
+      EventEnvelopeSchema.safeParse({
+        seq: 42,
+        eventId: 'ev_ack_42',
+        ts: Date.now(),
+        sessionId: 'sess_1',
+        event: validTextAck,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      SessionEventSchema.safeParse({
+        ...validTextAck,
+        deltaKind: 'audio',
+      }).success,
+    ).toBe(false);
+    expect(
+      SessionEventSchema.safeParse({
+        ...validTextAck,
+        offset: -1,
+      }).success,
+    ).toBe(false);
   });
 });

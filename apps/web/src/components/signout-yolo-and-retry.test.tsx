@@ -8,12 +8,12 @@ import {
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
 import type { MessageRecord, PermissionMode, SessionRecord } from '@goodvibes/contracts';
+import { SignedOutGate } from '../app/SignedOutGate.tsx';
 import {
-  SignedOutGate,
   buildAppPaletteActions,
   executeAppSlashCommand,
-  performSignOutReset,
-} from '../App.tsx';
+} from '../app/commands-and-palette.ts';
+import { performSignOutReset } from '../App.tsx';
 import {
   dispatchPermissionModeChange,
   evaluatePermissionModeChange,

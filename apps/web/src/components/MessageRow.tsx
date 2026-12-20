@@ -1,0 +1,346 @@
+import { memo, type ReactNode } from 'react';
+import {
+  Brain,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  GitBranch,
+  Paperclip,
+  Pencil,
+  RefreshCw,
+  RotateCcw,
+  Volume2,
+} from 'lucide-react';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
+import { AnsiText } from '../lib/ansi-renderer.tsx';
+import { safeCopyText } from '../lib/safe-browser.ts';
+import { MarkdownMessage, isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
+import {
+  MemoryProvenanceChip,
+  type TurnInjectionProvenanceRecord,
+} from './MemoryProvenanceChip.tsx';
+import { Spark } from './Spark.tsx';
+
+export interface ToolCallCardProps {
+  readonly tool: ToolActivitySummary;
+  readonly expanded: boolean;
+  readonly onToggle: (callId: string) => void;
+}
+
+export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps) {
+  const { tool, expanded, onToggle } = props;
+  const durationMs = tool.finishedAt ? Math.max(0, tool.finishedAt - tool.startedAt) : null;
+  return (
+    <div className={`gv-tool-card ${tool.status}`}>
+      <button
+        type="button"
+        className="gv-tool-card-head"
+        onClick={() => onToggle(tool.callId)}
+      >
+        <span className="gv-tool-left">
+          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          <span className={`gv-dot ${tool.status}`} />
+          <span className="gv-tool-label">{tool.label}</span>
+        </span>
+        <span className="gv-tool-right">
+          {durationMs !== null && <span>{durationMs}ms</span>}
+          <span className="gv-pill">{tool.status}</span>
+        </span>
+      </button>
+      {expanded && (tool.detail || tool.error) && (
+        <div className="gv-tool-detail">
+          {tool.detail && <pre className="gv-code"><AnsiText text={tool.detail} /></pre>}
+          {tool.error && <div className="gv-text-danger">{tool.error}</div>}
+        </div>
+      )}
+    </div>
+  );
+});
+
+export interface MessageRowProps {
+  readonly message: MessageRecord;
+  readonly index: number;
+  readonly totalCount: number;
+  readonly displayContent: string;
+  readonly thinkingText?: string | undefined;
+  readonly isThinkingExpanded: boolean;
+  readonly expandedTools: Readonly<Record<string, boolean>>;
+  readonly isSearchHit: boolean;
+  readonly isEditing: boolean;
+  readonly editingText: string;
+  readonly isTurnActive: boolean;
+  readonly branchActionBusy: boolean;
+  readonly showMemoryProvenance: boolean;
+  readonly turnInjection?: TurnInjectionProvenanceRecord | undefined;
+  readonly client: GoodVibesClient | null;
+  readonly trailingCompactionCard?: ReactNode | undefined;
+  readonly onRegisterRef: (messageId: string, el: HTMLElement | null) => void;
+  readonly onToggleThinking: (messageId: string) => void;
+  readonly onToggleTool: (callId: string) => void;
+  readonly onStartEdit: (messageId: string, content: string) => void;
+  readonly onChangeEditingText: (text: string) => void;
+  readonly onSaveEdit: (msgIndex: number, newText: string) => void;
+  readonly onCancelEdit: () => void;
+  readonly onRegenerate: (assistantIndex: number) => void;
+  readonly onForkAt: (msg: MessageRecord) => void;
+  readonly onRequestRewind: (msg: MessageRecord) => void;
+  readonly onSpeak: (text: string) => void;
+  readonly onExportMarkdown: () => void;
+  readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
+  const {
+    message: m,
+    index: idx,
+    totalCount,
+    displayContent,
+    thinkingText,
+    isThinkingExpanded,
+    expandedTools,
+    isSearchHit,
+    isEditing,
+    editingText,
+    isTurnActive,
+    branchActionBusy,
+    showMemoryProvenance,
+    turnInjection,
+    client,
+    trailingCompactionCard,
+    onRegisterRef,
+    onToggleThinking,
+    onToggleTool,
+    onStartEdit,
+    onChangeEditingText,
+    onSaveEdit,
+    onCancelEdit,
+    onRegenerate,
+    onForkAt,
+    onRequestRewind,
+    onSpeak,
+    onExportMarkdown,
+    onNotify,
+  } = props;
+
+  const actionButtons = (
+    <div className="gv-msg-actions">
+      <button
+        type="button"
+        className="gv-icon-btn"
+        title="Copy message"
+        onClick={() => {
+          void safeCopyText(displayContent).then((ok) => {
+            onNotify(
+              ok ? 'Copied message' : 'Clipboard unavailable in this browser context',
+              ok ? 'info' : 'error',
+            );
+          });
+        }}
+      >
+        <Copy size={13} />
+      </button>
+      {m.role === 'user' && (
+        <button
+          type="button"
+          className="gv-icon-btn"
+          title="Edit & resend"
+          onClick={() => onStartEdit(m.id, m.content)}
+        >
+          <Pencil size={13} />
+        </button>
+      )}
+      {m.role === 'assistant' && !isTurnActive && (
+        <button
+          type="button"
+          className="gv-icon-btn"
+          title="Regenerate response"
+          disabled={branchActionBusy}
+          onClick={() => onRegenerate(idx)}
+        >
+          <RefreshCw size={13} />
+        </button>
+      )}
+      <button
+        type="button"
+        className="gv-icon-btn"
+        title="Fork session from here"
+        disabled={branchActionBusy}
+        onClick={() => onForkAt(m)}
+      >
+        <GitBranch size={13} />
+      </button>
+      <button
+        type="button"
+        className="gv-icon-btn"
+        title="Rewind conversation to this message"
+        onClick={() => onRequestRewind(m)}
+      >
+        <RotateCcw size={13} />
+      </button>
+      {m.role === 'assistant' && displayContent && (
+        <button
+          type="button"
+          className="gv-icon-btn"
+          title="Speak message"
+          aria-label="Speak message"
+          onClick={() => onSpeak(displayContent)}
+        >
+          <Volume2 size={13} />
+        </button>
+      )}
+      {m.role === 'assistant' && (
+        <button
+          type="button"
+          className="gv-icon-btn"
+          title="Export session Markdown"
+          aria-label="Export session Markdown"
+          onClick={onExportMarkdown}
+        >
+          <Download size={13} />
+        </button>
+      )}
+    </div>
+  );
+
+  const bodyNodes = (
+    <>
+      {thinkingText && (
+        <div className="gv-thinking-block">
+          <button
+            type="button"
+            className="gv-thinking-head"
+            onClick={() => onToggleThinking(m.id)}
+          >
+            <span className="gv-row">
+              {isThinkingExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <Brain size={13} />
+              <span>Reasoning ({thinkingText.length} chars)</span>
+            </span>
+            <span className="gv-pill">{isThinkingExpanded ? 'hide' : 'show'}</span>
+          </button>
+          {isThinkingExpanded && <pre className="gv-thinking-body">{thinkingText}</pre>}
+        </div>
+      )}
+
+      {Array.isArray(m.attachments) && m.attachments.length > 0 && (
+        <div className="gv-row-wrap" style={{ margin: '6px 0' }}>
+          {m.attachments.map((att, attIdx) => {
+            if (!att || typeof att !== 'object') return null;
+            const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
+            const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
+            const key = typeof att.id === 'string' && att.id ? att.id : `att_${attIdx}`;
+            if (isSafeAttachmentImageMime(mime) && typeof att.dataBase64 === 'string' && att.dataBase64) {
+              return (
+                <img
+                  key={key}
+                  src={`data:${mime};base64,${att.dataBase64}`}
+                  alt={name}
+                  style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--line)' }}
+                />
+              );
+            }
+            if (mime === 'application/pdf') {
+              return <span key={key} className="gv-pill gv-pill-ok"><Paperclip size={11} /> PDF · {name}</span>;
+            }
+            return <span key={key} className="gv-pill"><Paperclip size={11} /> {name}</span>;
+          })}
+        </div>
+      )}
+
+      {(m.tools ?? []).map((t) => (
+        <ToolCallCard
+          key={t.callId}
+          tool={t}
+          expanded={Boolean(expandedTools[t.callId])}
+          onToggle={onToggleTool}
+        />
+      ))}
+
+      {isEditing ? (
+        <div className="gv-dest-stack" style={{ marginTop: 6 }}>
+          <textarea
+            className="gv-input"
+            rows={3}
+            value={editingText}
+            onChange={(e) => onChangeEditingText(e.target.value)}
+          />
+          <div className="gv-row">
+            <button
+              type="button"
+              className="gv-btn gv-btn-accent"
+              disabled={branchActionBusy}
+              onClick={() => onSaveEdit(idx, editingText)}
+            >
+              Save &amp; Resend
+            </button>
+            <button type="button" className="gv-btn" disabled={branchActionBusy} onClick={onCancelEdit}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (displayContent.trim().length > 0 || m.deliveryState === 'streaming' || m.role === 'user') ? (
+        <div className="gv-markdown">
+          <MarkdownMessage content={displayContent} streaming={m.deliveryState === 'streaming'} />
+          {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
+        </div>
+      ) : null}
+
+      {m.role === 'assistant' && m.deliveryState === 'sent' && (
+        <MemoryProvenanceChip
+          client={client}
+          enabled={showMemoryProvenance}
+          content={m.content}
+          turnInjection={turnInjection}
+          tools={m.tools}
+          onNotify={onNotify}
+        />
+      )}
+    </>
+  );
+
+  return (
+    <div
+      className={`gv-message-wrap ${m.role === 'user' ? 'user-wrap' : ''}`}
+      data-message-index={idx}
+    >
+      <article
+        ref={(el) => onRegisterRef(m.id, el)}
+        aria-posinset={idx + 1}
+        aria-setsize={totalCount}
+        className={`gv-message ${m.role} ${isSearchHit ? 'search-match' : ''}`}
+      >
+        {m.role === 'assistant' ? (
+          <>
+            <div className="gv-msg-gutter" aria-hidden="true">
+              <Spark size={16} />
+            </div>
+            <div className="gv-msg-body">
+              {bodyNodes}
+              <div className="gv-message-meta">
+                <span>
+                  {m.driverId && m.driverId !== 'native' ? m.driverId : ''}
+                  {m.deliveryState !== 'sent' && (
+                    <span className="gv-pill" style={{ marginLeft: m.driverId && m.driverId !== 'native' ? 6 : 0 }}>
+                      {m.deliveryState}
+                    </span>
+                  )}
+                </span>
+                {actionButtons}
+              </div>
+            </div>
+          </>
+        ) : (
+          bodyNodes
+        )}
+      </article>
+      {m.role !== 'assistant' && (
+        <div className="gv-message-meta user-meta">
+          {actionButtons}
+        </div>
+      )}
+      {trailingCompactionCard}
+    </div>
+  );
+});

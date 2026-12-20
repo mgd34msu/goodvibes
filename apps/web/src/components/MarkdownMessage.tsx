@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useState } from 'react';
+import { createContext, memo, useContext, useMemo, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Image as ImageIcon } from 'lucide-react';
@@ -165,14 +165,113 @@ export function MarkdownImage(props: { readonly src?: string | undefined; readon
   );
 }
 
-const LiveMarkdownContext = createContext(false);
+export interface StreamingMarkdownSplit {
+  readonly completed: readonly string[];
+  readonly active: string;
+  readonly hasOpenFence: boolean;
+}
+
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})/;
+
+/**
+ * Splits streaming Markdown into memoizable completed top-level blocks plus the active
+ * trailing block, respecting fenced code blocks so blank lines inside fences never split.
+ */
+export function splitStreamingMarkdownBlocks(content: string): StreamingMarkdownSplit {
+  if (!content) {
+    return { completed: [], active: '', hasOpenFence: false };
+  }
+  const lines = content.split('\n');
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let openFenceChar: '`' | '~' | null = null;
+  let openFenceLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (openFenceChar !== null) {
+      current.push(line);
+      const closeMatch = FENCE_OPEN_RE.exec(line);
+      if (
+        closeMatch
+        && closeMatch[1]![0] === openFenceChar
+        && closeMatch[1]!.length >= openFenceLen
+        && line.slice(closeMatch[0].length).trim() === ''
+      ) {
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
+      continue;
+    }
+
+    const openMatch = FENCE_OPEN_RE.exec(line);
+    if (openMatch) {
+      const marker = openMatch[1]!;
+      const fenceChar = marker[0] as '`' | '~';
+      // Backtick info strings cannot contain backticks per CommonMark
+      const rest = line.slice(openMatch[0].length);
+      if (fenceChar === '~' || !rest.includes('`')) {
+        openFenceChar = fenceChar;
+        openFenceLen = marker.length;
+      }
+      current.push(line);
+      continue;
+    }
+
+    if (line.trim() === '') {
+      if (current.length > 0) {
+        blocks.push(current.join('\n'));
+        current = [];
+      }
+      continue;
+    }
+
+    current.push(line);
+  }
+
+  if (current.length > 0) {
+    blocks.push(current.join('\n'));
+  }
+
+  if (blocks.length === 0) {
+    return { completed: [], active: '', hasOpenFence: openFenceChar !== null };
+  }
+
+  // Keep the trailing block active while streaming; if content ended with a blank line,
+  // all blocks before it are completed and active is empty.
+  const endedWithBlankLine = openFenceChar === null && /\n[ \t]*\n[ \t]*$/.test(content);
+  if (endedWithBlankLine) {
+    return { completed: blocks, active: '', hasOpenFence: false };
+  }
+
+  return {
+    completed: blocks.slice(0, -1),
+    active: blocks[blocks.length - 1] ?? '',
+    hasOpenFence: openFenceChar !== null,
+  };
+}
+
+interface MarkdownRenderMode {
+  readonly live: boolean;
+  readonly deferHighlight: boolean;
+}
+
+const DEFAULT_RENDER_MODE: MarkdownRenderMode = { live: false, deferHighlight: false };
+const LiveMarkdownContext = createContext<MarkdownRenderMode>(DEFAULT_RENDER_MODE);
 
 function MarkdownCode(props: { readonly className?: string | undefined; readonly children?: React.ReactNode }) {
-  const live = useContext(LiveMarkdownContext);
+  const { live, deferHighlight } = useContext(LiveMarkdownContext);
   const raw = String(props.children ?? '');
   const isBlock = Boolean(props.className) || raw.includes('\n');
   if (!isBlock) return <code className="gv-inline-code">{props.children}</code>;
-  return <HighlightedCodeBlock code={raw} language={props.className} autoDetect={!live} />;
+  return (
+    <HighlightedCodeBlock
+      code={raw}
+      language={props.className}
+      autoDetect={!live}
+      deferHighlight={deferHighlight}
+    />
+  );
 }
 
 const REMARK_PLUGINS = [remarkGfm];
@@ -209,12 +308,17 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-export const MarkdownMessage = memo(function MarkdownMessage(props: {
+const MemoMarkdownBlock = memo(function MemoMarkdownBlock(props: {
   readonly content: string;
-  readonly streaming?: boolean | undefined;
+  readonly live: boolean;
+  readonly deferHighlight: boolean;
 }) {
+  const mode = useMemo<MarkdownRenderMode>(
+    () => ({ live: props.live, deferHighlight: props.deferHighlight }),
+    [props.live, props.deferHighlight],
+  );
   return (
-    <LiveMarkdownContext.Provider value={Boolean(props.streaming)}>
+    <LiveMarkdownContext.Provider value={mode}>
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
         components={MARKDOWN_COMPONENTS}
@@ -223,5 +327,35 @@ export const MarkdownMessage = memo(function MarkdownMessage(props: {
         {props.content}
       </ReactMarkdown>
     </LiveMarkdownContext.Provider>
+  );
+});
+
+export const MarkdownMessage = memo(function MarkdownMessage(props: {
+  readonly content: string;
+  readonly streaming?: boolean | undefined;
+}) {
+  const isStreaming = Boolean(props.streaming);
+  const split = useMemo(
+    () => (isStreaming ? splitStreamingMarkdownBlocks(props.content) : null),
+    [isStreaming, props.content],
+  );
+
+  if (!isStreaming || !split) {
+    return <MemoMarkdownBlock content={props.content} live={false} deferHighlight={false} />;
+  }
+
+  return (
+    <>
+      {split.completed.map((block, idx) => (
+        <MemoMarkdownBlock key={idx} content={block} live={false} deferHighlight={false} />
+      ))}
+      {split.active.length > 0 && (
+        <MemoMarkdownBlock
+          content={split.active}
+          live={true}
+          deferHighlight={split.hasOpenFence}
+        />
+      )}
+    </>
   );
 });

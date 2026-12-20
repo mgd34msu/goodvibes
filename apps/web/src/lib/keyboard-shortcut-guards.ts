@@ -1,7 +1,12 @@
+import {
+  TERMINAL_SURFACE_SELECTOR,
+  findMatchingShortcut,
+} from './shortcut-registry.ts';
+
 const MODAL_DOM_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop';
-const CHAT_SEARCH_BLOCKED_CONTAINERS = '.gv-xterm-host, .gv-inspector, [role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop';
+const CHAT_SEARCH_BLOCKED_CONTAINERS = `${TERMINAL_SURFACE_SELECTOR}, .gv-inspector, [role="dialog"], [role="alertdialog"], [aria-modal="true"], .gv-modal-backdrop`;
 const CHAT_SEARCH_ESCAPE_INTERACTIVE_CONTAINERS =
-  '.gv-xterm-host, .gv-inspector, .gv-account-menu, [role="menu"], [role="listbox"], .gv-slash-popup';
+  `${TERMINAL_SURFACE_SELECTOR}, .gv-inspector, .gv-account-menu, [role="menu"], [role="listbox"], .gv-slash-popup`;
 const OPEN_POPUP_SELECTOR = '.gv-account-menu, .gv-slash-popup, [role="menu"], [role="listbox"]';
 
 function asHtmlElement(node: unknown): HTMLElement | null {
@@ -17,6 +22,13 @@ function matchesClosest(node: unknown, selector: string): boolean {
   const el = asHtmlElement(node);
   if (!el || typeof el.closest !== 'function') return false;
   return Boolean(el.closest(selector));
+}
+
+export function isTerminalKeyTarget(target: unknown, activeElement?: unknown): boolean {
+  return (
+    matchesClosest(target, TERMINAL_SURFACE_SELECTOR)
+    || matchesClosest(activeElement, TERMINAL_SURFACE_SELECTOR)
+  );
 }
 
 export function isEditableKeyTarget(target: unknown): boolean {
@@ -123,38 +135,57 @@ export interface AppGlobalShortcutInput {
   readonly signedOut: boolean;
   readonly modalOpen: boolean;
   readonly target?: unknown;
+  readonly activeElement?: unknown;
   readonly doc?: Pick<Document, 'querySelector'> | null | undefined;
 }
+
+const GLOBAL_ACTION_IDS: ReadonlySet<string> = new Set<AppGlobalShortcutAction>([
+  'palette',
+  'inspector',
+  'new_chat',
+  'artifacts',
+  'sidebar',
+  'settings',
+  'shortcuts',
+]);
 
 export function evaluateAppGlobalShortcut(input: AppGlobalShortcutInput): AppGlobalShortcutAction {
   if (input.signedOut || input.defaultPrevented) return 'ignore';
   if (input.modalOpen || hasOpenModalInDom(input.doc)) return 'ignore';
-  const inInput = isEditableKeyTarget(input.target);
-  const lower = input.key.toLowerCase();
 
-  if ((input.ctrlKey || input.metaKey) && !input.altKey && (lower === 'k' || lower === 'p')) {
-    return 'palette';
-  }
-  if ((input.ctrlKey || input.metaKey) && !input.altKey && lower === 'j') {
-    return 'inspector';
-  }
-  if (input.altKey && !input.ctrlKey && !input.metaKey && lower === 'n') {
-    return 'new_chat';
-  }
-  if ((input.ctrlKey || input.metaKey) && input.shiftKey && !input.altKey && lower === 'a') {
-    return 'artifacts';
-  }
-  if ((input.ctrlKey || input.metaKey) && !input.altKey && lower === 'b') {
-    return 'sidebar';
-  }
-  if ((input.ctrlKey || input.metaKey) && !input.altKey && input.key === ',') {
-    return 'settings';
-  }
-  if (input.key === '?' && !inInput && !input.ctrlKey && !input.metaKey && !input.altKey) {
-    return 'shortcuts';
-  }
+  const docActive =
+    input.activeElement !== undefined
+      ? input.activeElement
+      : (typeof document !== 'undefined' ? document.activeElement : null);
+  const inTerminal = isTerminalKeyTarget(input.target, docActive);
+
   if (input.key === 'Escape') {
-    return 'escape';
+    return inTerminal ? 'ignore' : 'escape';
+  }
+
+  // Block ALL non-escape global chords when an integrated terminal is focused so tmux/bash
+  // receive Ctrl+B, Ctrl+K, Ctrl+P, Ctrl+J, Alt+N, etc. without WebUI hijacking.
+  if (inTerminal) {
+    return 'ignore';
+  }
+
+  const inInput = isEditableKeyTarget(input.target);
+  const matched = findMatchingShortcut(
+    {
+      key: input.key,
+      ctrlKey: input.ctrlKey,
+      metaKey: input.metaKey,
+      altKey: input.altKey,
+      shiftKey: input.shiftKey,
+    },
+    {
+      scope: 'global',
+      inEditable: inInput,
+      inTerminal: false,
+    },
+  );
+  if (matched && GLOBAL_ACTION_IDS.has(matched.id)) {
+    return matched.id as AppGlobalShortcutAction;
   }
   return 'ignore';
 }

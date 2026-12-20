@@ -2,6 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { segmentGraphemes } from './width.ts';
+import {
+  buildTuiShortcutSections,
+  buildTuiShortcutsHelpLines,
+  MODAL_KEY_CONTEXTS,
+  type GeneratedShortcutSection,
+} from './modal-key-contexts.ts';
+
+export {
+  buildTuiShortcutSections,
+  buildTuiShortcutsHelpLines,
+  MODAL_KEY_CONTEXTS,
+  type GeneratedShortcutSection,
+};
 
 /**
  * Rebindable `KeybindingsManager` (leader sequences, context scopes, navigation translation,
@@ -155,7 +168,14 @@ export class KeybindingsManager {
 
   constructor(private readonly filePath?: string | undefined) {
     this.registerContext(DEFAULT_GLOBAL_KEY_CONTEXT);
+    for (const ctx of MODAL_KEY_CONTEXTS) {
+      this.registerContext(ctx);
+    }
     if (filePath) this.load();
+  }
+
+  getRegisteredContextIds(): readonly string[] {
+    return [...this.contexts.keys()];
   }
 
   isLeaderPending(): boolean {

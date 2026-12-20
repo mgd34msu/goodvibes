@@ -6,6 +6,11 @@ import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
 import {
+  StreamingDeltaCoalescer,
+  type PendingStreamingDelta,
+  type StreamingDeltaKind,
+} from './delta-coalescer.ts';
+import {
   AUTONOMY_LEVELS,
   permissionModeToAutonomyLevel,
   type ApprovalRecord,
@@ -27,8 +32,9 @@ import {
   type ShellSnapshot,
   type ToolActivitySummary,
   type TurnUsage,
-  unrefTimer,
 } from '@goodvibes/contracts';
+
+export type { PendingStreamingDelta };
 
 export type OutboxReplayClass = 'replay_safe' | 'process_bound';
 
@@ -78,20 +84,9 @@ export type QueuedMessageWithAttachments = QueuedMessageRecord & {
   readonly attachments?: readonly AttachmentRecord[] | undefined;
 };
 
-export interface PendingStreamingDelta {
-  readonly kind: 'turn.delta' | 'turn.thinking_delta';
-  readonly sessionId: string;
-  readonly turnId: string;
-  readonly assistantMessageId: string;
-  readonly offset: number;
-  delta: string;
-}
-
 export type EventSubscriber = (envelope: EventEnvelope) => void;
 
 const MAX_RETAINED_EVENTS = 25_000;
-const DELTA_FLUSH_INTERVAL_MS = 50;
-const DELTA_FLUSH_MAX_CHARS = 512;
 
 export class EventSink {
   readonly db: Database;
@@ -109,9 +104,7 @@ export class EventSink {
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
   private eventsSincePrune = 0;
-  private readonly pendingDeltas = new Map<string, PendingStreamingDelta>();
-  private readonly deltaOffsets = new Map<string, number>();
-  private deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly deltaCoalescer = new StreamingDeltaCoalescer();
   private closed = false;
 
   constructor(dbPath: string, options?: EventSinkOptions) {
@@ -850,10 +843,7 @@ export class EventSink {
     } catch {
       // Best-effort flush; always clear timer and close DB handle to avoid FD leaks
     } finally {
-      if (this.deltaFlushTimer) {
-        clearTimeout(this.deltaFlushTimer);
-        this.deltaFlushTimer = null;
-      }
+      this.deltaCoalescer.clearTimers();
       if (this.journalMode === 'wal') {
         try {
           this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
@@ -899,9 +889,17 @@ export class EventSink {
     return row?.seq ?? 0;
   }
 
+  private emitLiveEnvelope(liveEnv: EventEnvelope): void {
+    for (const fn of [...this.liveDeltaSubscribers]) {
+      if (!this.liveDeltaSubscribers.has(fn)) continue;
+      try { fn(liveEnv); } catch { /* isolate subscriber errors */ }
+    }
+  }
+
   /**
-   * Stream each token immediately to live subscribers (`seq: 0` + `offset`), while batching
-   * SQLite event/message persistence up to 50ms / 512 chars or until the next durable boundary.
+   * Stream deltas to live subscribers (`seq: 0` + `offset`) with immediate first-token flush
+   * and 16ms / 256-char micro-coalescing, while batching durable SQLite persistence up to
+   * 50ms / 512 chars or until the next durable boundary.
    */
   emitStreamingDelta(
     event: Extract<SessionEvent, { type: 'turn.delta' | 'turn.thinking_delta' }>,
@@ -909,121 +907,54 @@ export class EventSink {
   ): void {
     if (this.closed || !event.delta) return;
     const resolvedSessionId = sessionId ?? event.sessionId;
-    const key = `${event.type}:${event.turnId}:${event.assistantMessageId}`;
+    this.deltaCoalescer.emit(event, resolvedSessionId, {
+      hasLiveSubscribers: () => !this.closed && this.liveDeltaSubscribers.size > 0,
+      emitLive: (liveEnv) => this.emitLiveEnvelope(liveEnv),
+      onDurableFlushDue: () => {
+        this.flushStreamingDeltas();
+      },
+    });
+  }
 
-    const offset = this.deltaOffsets.get(key) ?? 0;
-    if (this.deltaOffsets.size >= 1000 && !this.deltaOffsets.has(key)) {
-      // Evict only the oldest non-pending entry so active streaming turns never lose their offsets
-      for (const oldKey of this.deltaOffsets.keys()) {
-        if (!this.pendingDeltas.has(oldKey)) {
-          this.deltaOffsets.delete(oldKey);
-          break;
-        }
-      }
-    }
-    this.deltaOffsets.set(key, offset + event.delta.length);
+  /** Flush any micro-coalesced ephemeral live deltas immediately without forcing a SQLite commit. */
+  flushLiveDeltas(): number {
+    if (this.closed) return 0;
+    return this.deltaCoalescer.flushLive(
+      () => !this.closed && this.liveDeltaSubscribers.size > 0,
+      (liveEnv) => this.emitLiveEnvelope(liveEnv),
+    );
+  }
 
-    if (this.liveDeltaSubscribers.size > 0) {
-      const liveEnv: EventEnvelope = {
-        seq: 0,
-        eventId: randomUUID(),
-        ts: Date.now(),
-        sessionId: resolvedSessionId,
-        event: { ...event, offset },
-      };
-      for (const fn of this.liveDeltaSubscribers) {
-        try { fn(liveEnv); } catch { /* isolate subscriber errors */ }
-      }
-    }
-
-    const existing = this.pendingDeltas.get(key);
-    if (existing) {
-      existing.delta += event.delta;
-    } else {
-      this.pendingDeltas.set(key, {
-        kind: event.type,
-        sessionId: resolvedSessionId,
-        turnId: event.turnId,
-        assistantMessageId: event.assistantMessageId,
-        offset,
-        delta: event.delta,
-      });
-    }
-
-    const current = this.pendingDeltas.get(key)!;
-    if (current.delta.length >= DELTA_FLUSH_MAX_CHARS) {
-      this.flushStreamingDeltas();
-      return;
-    }
-
-    if (!this.deltaFlushTimer) {
-      this.deltaFlushTimer = setTimeout(() => {
-        this.deltaFlushTimer = null;
-        try {
-          this.flushStreamingDeltas();
-        } catch {
-          // Retain pendingDeltas on transient SQLite errors; next boundary/timer will retry
-        }
-      }, DELTA_FLUSH_INTERVAL_MS);
-      unrefTimer(this.deltaFlushTimer);
-    }
+  /** Return the highest character offset delivered to live delta subscribers for a stream. */
+  getLiveDeliveredOffset(
+    sessionId: string,
+    turnId: string,
+    assistantMessageId: string,
+    kind: StreamingDeltaKind,
+  ): number {
+    return this.deltaCoalescer.getLiveDeliveredOffset(sessionId, turnId, assistantMessageId, kind);
   }
 
   private purgeSessionDeltaTracking(sessionId: string): void {
-    for (const [k, item] of this.pendingDeltas.entries()) {
-      if (item.sessionId === sessionId) this.pendingDeltas.delete(k);
-    }
-    const msgIds = new Set(
-      this.db.query<{ id: string }, [string]>('SELECT id FROM messages WHERE session_id = ?').all(sessionId).map((r) => r.id),
-    );
-    for (const k of [...this.deltaOffsets.keys()]) {
-      const lastColon = k.lastIndexOf(':');
-      const msgId = lastColon >= 0 ? k.slice(lastColon + 1) : '';
-      if (msgIds.has(msgId)) this.deltaOffsets.delete(k);
-    }
+    this.deltaCoalescer.purgeSession(sessionId);
   }
 
-  /** Flush all coalesced streaming deltas to SQLite and subscribers immediately. */
+  /** Flush all coalesced streaming deltas to live subscribers and SQLite immediately. */
   flushStreamingDeltas(): EventEnvelope[] {
-    if (this.deltaFlushTimer) {
-      clearTimeout(this.deltaFlushTimer);
-      this.deltaFlushTimer = null;
+    if (this.closed) {
+      this.deltaCoalescer.clearTimers();
+      return [];
     }
-    if (this.closed || this.pendingDeltas.size === 0) return [];
-    const snapshotKeys: string[] = [];
-    const entries: Array<{ readonly event: SessionEvent; readonly sessionId: string }> = [];
-    for (const [key, item] of this.pendingDeltas.entries()) {
-      snapshotKeys.push(key);
-      if (!item.delta) continue;
-      entries.push({
-        sessionId: item.sessionId,
-        event: item.kind === 'turn.delta'
-          ? {
-              type: 'turn.delta',
-              sessionId: item.sessionId,
-              turnId: item.turnId,
-              assistantMessageId: item.assistantMessageId,
-              delta: item.delta,
-              offset: item.offset,
-            }
-          : {
-              type: 'turn.thinking_delta',
-              sessionId: item.sessionId,
-              turnId: item.turnId,
-              assistantMessageId: item.assistantMessageId,
-              delta: item.delta,
-              offset: item.offset,
-            },
-      });
-    }
+    this.flushLiveDeltas();
+    const { keys, entries } = this.deltaCoalescer.collectDurableBatch();
     if (entries.length === 0) {
-      for (const k of snapshotKeys) this.pendingDeltas.delete(k);
+      this.deltaCoalescer.deleteDurableKeys(keys);
       return [];
     }
     // Clear snapshotKeys right after SQLite tx commits and BEFORE synchronous subscriber fanout
     // so re-entrant subscribers cannot recursively re-commit duplicates or lose newly buffered tokens
     return this.commitRaw(entries, [], () => {
-      for (const k of snapshotKeys) this.pendingDeltas.delete(k);
+      this.deltaCoalescer.deleteDurableKeys(keys);
     });
   }
 
@@ -1042,8 +973,7 @@ export class EventSink {
     this.flushStreamingDeltas();
     for (const entry of entries) {
       if (entry.event.type === 'turn.completed' || entry.event.type === 'turn.cancelled' || entry.event.type === 'turn.failed') {
-        this.deltaOffsets.delete(`turn.delta:${entry.event.turnId}:${entry.event.assistantMessageId}`);
-        this.deltaOffsets.delete(`turn.thinking_delta:${entry.event.turnId}:${entry.event.assistantMessageId}`);
+        this.deltaCoalescer.clearTurn(entry.event.sessionId, entry.event.turnId, entry.event.assistantMessageId);
       } else if (entry.event.type === 'session.deleted' || entry.event.type === 'session.rewound') {
         this.purgeSessionDeltaTracking(entry.event.sessionId);
       }
@@ -1679,8 +1609,7 @@ export class EventSink {
   ): void {
     if (this.closed) return;
     this.flushStreamingDeltas();
-    this.deltaOffsets.delete(`turn.delta:${turnId}:${assistantMessageId}`);
-    this.deltaOffsets.delete(`turn.thinking_delta:${turnId}:${assistantMessageId}`);
+    this.deltaCoalescer.clearTurn(sessionId, turnId, assistantMessageId);
     this.commit([{
       sessionId,
       event: {
@@ -1730,8 +1659,7 @@ export class EventSink {
           this.db.query(
             "UPDATE messages SET content = '', thinking = NULL, tools_json = '[]', delivery_state = 'streaming', updated_at = ? WHERE id = ?",
           ).run(now, assistantMessageId);
-          this.deltaOffsets.delete(`turn.delta:${turnId}:${assistantMessageId}`);
-          this.deltaOffsets.delete(`turn.thinking_delta:${turnId}:${assistantMessageId}`);
+          this.deltaCoalescer.clearTurn(sessionId, turnId, assistantMessageId);
           turnRestartInfo = {
             sessionId,
             turnId,

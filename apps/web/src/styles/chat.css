@@ -103,6 +103,8 @@
   max-width: var(--reading-width);
   width: 100%;
   margin: 0 auto;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 
 .gv-message {

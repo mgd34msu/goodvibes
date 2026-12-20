@@ -7,6 +7,18 @@
     "core:default",
     "core:event:default",
     "core:window:allow-show",
-    "core:window:allow-set-focus"
+    "core:window:allow-set-focus",
+    "allow-discover-daemon",
+    "allow-get-desktop-info",
+    "allow-open-external-url",
+    "allow-send-notification",
+    "allow-load-window-state",
+    "allow-save-window-state",
+    "allow-open-new-window",
+    "allow-open-deep-link",
+    "allow-take-pending-deep-link",
+    "allow-start-local-daemon",
+    "allow-get-daemon-boot-diagnostics",
+    "allow-restart-local-daemon"
   ]
 }

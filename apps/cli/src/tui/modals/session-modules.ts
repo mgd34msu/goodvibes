@@ -5,6 +5,7 @@ import {
   clipText,
   drawList,
   finishModal,
+  fitModalPresetHeight,
   inset,
   insetLines,
   resolveKitTokens,
@@ -14,7 +15,7 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { fitModalHeight, sanitizeModalInput } from './layout.ts';
+import { sanitizeModalInput } from './layout.ts';
 
 // ---------------------------------------------------------------------------
 // 0. Two-Column Command Palette (`Ctrl+K` / `/menu`) — port of `main:command-palette.ts`
@@ -65,13 +66,10 @@ export function buildCommandPaletteModal(input: {
     rows.push({ label: `Nothing matches "${sanitizeModalInput(input.query)}".`, muted: true });
   }
 
-  // Lock palette height to the unfiltered pool so typing/clearing search never jumps the modal vertically
-  const stableItemCount = input.totalItemCount ?? input.items.length;
-  const desiredBody = Math.max(12, Math.min(22, stableItemCount + 5));
   const frame = beginModal(input.cols, input.rows, {
     title: input.title,
     hints: [['↑↓', 'move'], ['⏎', 'run'], ['tab', 'fill'], ['ctrl+u', 'clear'], ['esc', 'close']],
-    height: fitModalHeight(input.rows, desiredBody),
+    height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -177,7 +175,7 @@ export function buildSessionPickerModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'Sessions',
     hints: [['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'new session'], ['esc', 'close']],
-    height: fitModalHeight(input.rows, Math.max(14, input.sessions.length + 4)),
+    height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -289,12 +287,11 @@ export function buildModulesModal(input: {
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
 
-  const totalCatCount = new Set(input.modules.map((m) => m.category || 'extension')).size;
   const frame = beginModal(input.cols, input.rows, {
     title: 'Opt-In Modules',
     sub: `${enabledCount}/${input.modules.length} enabled`,
     hints: [['↑↓', 'move'], [input.query.length > 0 ? '⏎' : 'space/⏎', 'toggle live'], ['ctrl+u', 'clear'], ['esc', 'close']],
-    height: fitModalHeight(input.rows, Math.max(12, input.modules.length + totalCatCount + 3)),
+    height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
     tokens,
     isLight: input.isLight,

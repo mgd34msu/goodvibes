@@ -34,6 +34,7 @@ import {
   createPreviewTunnelSession,
   hasPreviewTunnelScope,
 } from '../preview-tunnel.ts';
+import { createWsRevalidationCache } from '../ws-auth-cache.ts';
 
 export function createBunWebsocketHandler(
   daemon: DaemonContext,
@@ -57,6 +58,7 @@ export function createBunWebsocketHandler(
         try { ws.close(code, reason); } catch { /* already closed */ }
       };
       const detachAndClose = (code: number, reason: string): void => {
+        ws.data.invalidateAuthCache?.();
         if (ws.data.tunnelSession) {
           const ts = ws.data.tunnelSession;
           ws.data.tunnelSession = undefined;
@@ -107,6 +109,49 @@ export function createBunWebsocketHandler(
         closeSocket(code, reason);
       };
       ws.data.closeSocket = detachAndClose;
+      const outboundAuthCache = createWsRevalidationCache({
+        clockNow: daemon.clockNow,
+        getAuthGeneration: () => auth.getAuthCacheGeneration(),
+        validateLive: () => {
+          if (live.daemonStopped || sink.isClosed()) {
+            return { ok: false, code: 1001, reason: 'Daemon shutting down' };
+          }
+          if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
+            return { ok: false, code: 4001, reason: 'Session expired or logged out' };
+          }
+          const cookieExpiresAt = ws.data.cookieId
+            ? auth.browserSessions.get(ws.data.cookieId)?.expiresAt
+            : undefined;
+          const liveNow = auth.revalidateStoredPrincipal({
+            rawToken: ws.data.rawToken,
+            principal: ws.data.principal,
+            authSource: ws.data.authSource,
+          });
+          if (!liveNow) {
+            return { ok: false, code: 4001, reason: 'Unauthorized' };
+          }
+          if (ws.data.presentedRelayCode && !auth.isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
+            return { ok: false, code: 4001, reason: 'Relay code revoked' };
+          }
+          return { ok: true, principal: liveNow, cookieExpiresAt };
+        },
+      });
+      ws.data.invalidateAuthCache = outboundAuthCache.invalidate;
+      ws.data.refreshAuthCache = (validatedPrincipal: AuthPrincipal): void => {
+        const cookieExpiresAt = ws.data.cookieId
+          ? auth.browserSessions.get(ws.data.cookieId)?.expiresAt
+          : undefined;
+        outboundAuthCache.recordValidated(validatedPrincipal, cookieExpiresAt);
+      };
+      const revalidateWsPrincipal = (): AuthPrincipal | null => {
+        const res = outboundAuthCache.revalidate();
+        if (!res.ok) {
+          detachAndClose(res.code, res.reason);
+          return null;
+        }
+        ws.data.principal = res.principal;
+        return res.principal;
+      };
       if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
         detachAndClose(4001, 'Session expired or logged out');
         return;
@@ -161,28 +206,10 @@ export function createBunWebsocketHandler(
         const tunnel = createPreviewTunnelSession({
           ws: {
             send: (data) => {
-              if (live.daemonStopped || sink.isClosed()) {
-                detachAndClose(1001, 'Daemon shutting down');
-                return 0;
-              }
-              if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
-                detachAndClose(4001, 'Session expired or logged out');
-                return 0;
-              }
-              if (ws.data.presentedRelayCode && !auth.isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
-                detachAndClose(4001, 'Relay code revoked');
-                return 0;
-              }
-              const liveTunnelNow = auth.revalidateStoredPrincipal({
-                rawToken: ws.data.rawToken,
-                principal: ws.data.principal,
-                authSource: ws.data.authSource,
-              });
+              const liveTunnelNow = revalidateWsPrincipal();
               if (!liveTunnelNow) {
-                detachAndClose(4001, 'Unauthorized');
                 return 0;
               }
-              ws.data.principal = liveTunnelNow;
               if (!hasPreviewTunnelScope(liveTunnelNow)) {
                 detachAndClose(4003, 'Preview tunnel scope revoked');
                 return 0;
@@ -230,27 +257,6 @@ export function createBunWebsocketHandler(
       });
       ws.data.outbox = outbox;
       auth.activeWsOutboxes.add(outbox);
-      const revalidateWsPrincipal = (): AuthPrincipal | null => {
-        if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
-          detachAndClose(4001, 'Session expired or logged out');
-          return null;
-        }
-        const liveCustomNow = auth.revalidateStoredPrincipal({
-          rawToken: ws.data.rawToken,
-          principal: ws.data.principal,
-          authSource: ws.data.authSource,
-        });
-        if (!liveCustomNow) {
-          detachAndClose(4001, 'Unauthorized');
-          return null;
-        }
-        ws.data.principal = liveCustomNow;
-        if (ws.data.presentedRelayCode && !auth.isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
-          detachAndClose(4001, 'Relay code revoked');
-          return null;
-        }
-        return liveCustomNow;
-      };
       const liveWsClient: ActiveLiveWsClient = {
         getPrincipal: () => ws.data.principal,
         revalidatePrincipal: revalidateWsPrincipal,
@@ -326,30 +332,16 @@ export function createBunWebsocketHandler(
           return { code: 'UNAUTHORIZED', message: 'Unauthorized', status: 401 };
         }
         ws.data.principal = liveNow;
+        ws.data.refreshAuthCache?.(liveNow);
         return null;
       };
       ws.data.handlers = live.hub!.attach({
         send: (frame) => {
-          if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
-            detachAndClose(4001, 'Session expired or logged out');
-            return false;
-          }
-          const liveWsNow = auth.revalidateStoredPrincipal({
-            rawToken: ws.data.rawToken,
-            principal: ws.data.principal,
-            authSource: ws.data.authSource,
-          });
-          if (!liveWsNow) {
-            detachAndClose(4001, 'Unauthorized');
-            return false;
-          }
-          ws.data.principal = liveWsNow;
-          if (ws.data.presentedRelayCode && !auth.isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
-            detachAndClose(4001, 'Relay code revoked');
+          const liveWsPrincipal = revalidateWsPrincipal();
+          if (!liveWsPrincipal) {
             return false;
           }
           let outFrame: unknown = frame;
-          const liveWsPrincipal = ws.data.principal;
           if (
             isPeerPrincipal(liveWsPrincipal)
             || isRestrictedDevicePrincipal(liveWsPrincipal)
@@ -377,30 +369,16 @@ export function createBunWebsocketHandler(
         ...(!peerWs && !isRestrictedDevicePrincipal(principal) && !isSessionScopedPrincipal(principal) && ws.data.compactWire !== true
           ? {
               sendRaw: (serialized: string) => {
-                if (!auth.isCookieSessionAlive(ws.data.cookieId)) {
-                  detachAndClose(4001, 'Session expired or logged out');
-                  return false;
-                }
-                const liveRawNow = auth.revalidateStoredPrincipal({
-                  rawToken: ws.data.rawToken,
-                  principal: ws.data.principal,
-                  authSource: ws.data.authSource,
-                });
+                const liveRawNow = revalidateWsPrincipal();
                 if (!liveRawNow) {
-                  detachAndClose(4001, 'Unauthorized');
                   return false;
                 }
-                ws.data.principal = liveRawNow;
                 if (
                   isPeerPrincipal(liveRawNow)
                   || isRestrictedDevicePrincipal(liveRawNow)
                   || isSessionScopedPrincipal(liveRawNow)
                 ) {
                   detachAndClose(4001, 'Principal scope narrowed');
-                  return false;
-                }
-                if (ws.data.presentedRelayCode && !auth.isPresentedRelayCodeActive(ws.data.presentedRelayCode)) {
-                  detachAndClose(4001, 'Relay code revoked');
                   return false;
                 }
                 outbox.send(serialized);
@@ -644,6 +622,7 @@ export function createBunWebsocketHandler(
         return;
       }
       ws.data.principal = livePrincipal;
+      ws.data.refreshAuthCache?.(livePrincipal);
       if (ws.data.kind === 'preview-tunnel') {
         if (!hasPreviewTunnelScope(livePrincipal)) {
           closeNow(4003, 'Preview tunnel scope revoked');
@@ -678,6 +657,9 @@ export function createBunWebsocketHandler(
       ws.data.outbox?.notifyDrain();
     },
     close(ws) {
+      ws.data.invalidateAuthCache?.();
+      ws.data.invalidateAuthCache = undefined;
+      ws.data.refreshAuthCache = undefined;
       if (ws.data.tunnelSession) {
         const ts = ws.data.tunnelSession;
         ws.data.tunnelSession = undefined;

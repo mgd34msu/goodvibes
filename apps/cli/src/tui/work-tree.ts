@@ -614,10 +614,15 @@ export interface WorkTreeKeyAction {
  */
 export class WorkTreeFocusController {
   private focusedId: string | undefined;
+  private revision = 0;
   private readonly expanded = new Set<string>();
   private readonly folded = new Set<string>();
   private readonly unfolded = new Set<string>();
   private readonly uncapped = new Set<string>();
+
+  getRevision(): number {
+    return this.revision;
+  }
 
   isFocused(): boolean {
     return this.focusedId !== undefined;
@@ -651,6 +656,7 @@ export class WorkTreeFocusController {
       this.folded.delete(id);
       this.unfolded.add(id);
     }
+    this.revision += 1;
   }
 
   resetFolds(): void {
@@ -658,6 +664,7 @@ export class WorkTreeFocusController {
     this.folded.clear();
     this.unfolded.clear();
     this.uncapped.clear();
+    this.revision += 1;
   }
 
   enterFocus(blocks: readonly PaintedWorkTreeBlock[], anchorRow?: number): boolean {
@@ -668,11 +675,15 @@ export class WorkTreeFocusController {
     } else {
       this.focusedId = blocks[blocks.length - 1]!.id;
     }
+    this.revision += 1;
     return true;
   }
 
   leaveFocus(): void {
-    this.focusedId = undefined;
+    if (this.focusedId !== undefined) {
+      this.focusedId = undefined;
+      this.revision += 1;
+    }
   }
 
   setExpanded(id: string, open: boolean): void {
@@ -681,6 +692,7 @@ export class WorkTreeFocusController {
       this.expanded.delete(id);
       this.uncapped.delete(id);
     }
+    this.revision += 1;
   }
 
   handleKey(
@@ -711,11 +723,13 @@ export class WorkTreeFocusController {
     if (key.name === 'up') {
       const next = blocks[Math.max(0, (idx < 0 ? blocks.length - 1 : idx - 1))]!;
       this.focusedId = next.id;
+      this.revision += 1;
       return { handled: true, scrollToRow: next.startRow };
     }
     if (key.name === 'down') {
       const next = blocks[Math.min(blocks.length - 1, (idx < 0 ? 0 : idx + 1))]!;
       this.focusedId = next.id;
+      this.revision += 1;
       return { handled: true, scrollToRow: next.startRow };
     }
     if (key.name === 'left' && current) {
@@ -723,8 +737,10 @@ export class WorkTreeFocusController {
         this.setFolded(current.id, true);
       } else if (this.uncapped.has(current.id)) {
         this.uncapped.delete(current.id);
+        this.revision += 1;
       } else {
         this.expanded.delete(current.id);
+        this.revision += 1;
       }
       return { handled: true };
     }
@@ -733,8 +749,10 @@ export class WorkTreeFocusController {
         this.setFolded(current.id, false);
       } else if (!this.expanded.has(current.id)) {
         this.expanded.add(current.id);
+        this.revision += 1;
       } else {
         this.uncapped.add(current.id);
+        this.revision += 1;
       }
       return { handled: true };
     }
@@ -747,8 +765,10 @@ export class WorkTreeFocusController {
       } else if (this.expanded.has(current.id)) {
         this.expanded.delete(current.id);
         this.uncapped.delete(current.id);
+        this.revision += 1;
       } else {
         this.expanded.add(current.id);
+        this.revision += 1;
       }
       return { handled: true };
     }

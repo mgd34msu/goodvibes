@@ -1,11 +1,4 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  FileCode2,
-  PanelLeft,
-  PanelRight,
-  Search,
-  SquarePlus,
-} from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type {
   AutonomyLevel,
@@ -13,34 +6,33 @@ import type {
   ReasoningEffort,
   SessionRecord,
 } from '@goodvibes/contracts';
-import { AutonomySlider } from './components/AutonomySlider.tsx';
-import { ChatView } from './components/ChatView.tsx';
+import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
-import {
-  CommandPalette,
-  ConfirmDialog,
-  ConnectionGate,
-  ErrorBoundary,
-  PluginPromptModal,
-  ShortcutsModal,
-  StepUpVerificationModal,
-  ToastStack,
-  type PaletteAction,
-  type PluginPromptItem,
-  type ToastItem,
-} from './components/Overlays.tsx';
+import type { PluginPromptItem } from './components/Overlays.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
 import {
+  ClientStoreContext,
+  useClientStore,
+  useConnectionState,
+  useDriverState,
+  useFleet,
+  useHasCursor,
+  useLastError,
+  usePendingApprovals,
+  usePermissionState,
+  useProjectList,
+  useSessionList,
+} from './lib/client-store.ts';
+import {
   consumePairingFragment,
-  isTauriDesktop,
-  openNewDesktopWindow,
   sendDesktopNotification,
+  subscribeDesktopMenuEvents,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
-import { hasOpenModal } from './lib/modal-portal.ts';
+import { hasOpenModal } from './lib/modal-stack-state.ts';
 import { dispatchPermissionModeChange } from './lib/permission-mode-guard.ts';
-import { resolvePushHostScope } from './lib/push-client.ts';
+import { resolvePushHostScope } from './lib/push-scope.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 import {
   isMobileViewport,
@@ -57,17 +49,15 @@ import {
   type WorkSubTab,
 } from './lib/work-deeplink.ts';
 import { AppSidebar } from './app/AppSidebar.tsx';
+import { AppTopbar } from './app/AppTopbar.tsx';
+import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
 import {
-  SignedOutGate,
   performSignOutReset,
   type SignOutResetHooks,
-  type SignedOutGateProps,
-} from './app/SignedOutGate.tsx';
-import {
-  buildAppPaletteActions,
-  executeAppSlashCommand,
-  type AppPaletteContext,
-  type AppSlashCommandContext,
+} from './app/signout-reset.ts';
+import type {
+  AppPaletteContext,
+  AppSlashCommandContext,
 } from './app/commands-and-palette.ts';
 import {
   buildClientRoutes,
@@ -75,7 +65,6 @@ import {
   normalizeHttpBaseUrl,
   readHashDestination,
   resolveClusterPeerEnvironmentId,
-  resolvePreviewTunnelUrl,
   type Destination,
 } from './app/routes-and-cluster.ts';
 import {
@@ -94,25 +83,41 @@ import {
 } from './app/useStepUpQueue.ts';
 
 export {
-  SignedOutGate,
-  buildAppPaletteActions,
   buildClientRoutes,
   buildClusterMembershipNodes,
-  executeAppSlashCommand,
   normalizeHttpBaseUrl,
   performSignOutReset,
   performWebAuthnStepUpAssertion,
   resolveClusterPeerEnvironmentId,
-  resolvePreviewTunnelUrl,
   type AppPaletteContext,
   type AppSlashCommandContext,
   type SignOutResetHooks,
-  type SignedOutGateProps,
   type WebAuthnStepUpRequest,
 };
 
-const ArtifactsPanel = lazy(() =>
-  import('./components/ArtifactsPanel.tsx').then((m) => ({ default: m.ArtifactsPanel })),
+const LazyCommandPaletteHost = lazy(() =>
+  import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })),
+);
+const ConfirmDialog = lazy(() =>
+  import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })),
+);
+const ConnectionGate = lazy(() =>
+  import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })),
+);
+const PluginPromptModal = lazy(() =>
+  import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })),
+);
+const ShortcutsModal = lazy(() =>
+  import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })),
+);
+const StepUpVerificationModal = lazy(() =>
+  import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })),
+);
+const LazySignedOutGate = lazy(() =>
+  import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })),
+);
+const ChatView = lazy(() =>
+  import('./components/ChatView.tsx').then((m) => ({ default: m.ChatView })),
 );
 const InspectorPanels = lazy(() =>
   import('./components/InspectorPanels.tsx').then((m) => ({ default: m.InspectorPanels })),
@@ -307,7 +312,7 @@ export function App() {
   }, []);
 
   const {
-    state,
+    clientStore,
     poolEnvironments,
     poolRef,
     signedOut,
@@ -344,6 +349,18 @@ export function App() {
     onSwitchEnvironmentResetUi,
     onSignOutResetUi,
   });
+
+  // Granular slices: App never subscribes to `messagesBySession`, `thinkingByMessage`, `ptyOutputById`, or numeric `cursor`
+  const connection = useConnectionState(clientStore);
+  const lastError = useLastError(clientStore);
+  const sessions = useSessionList(clientStore);
+  const projects = useProjectList(clientStore);
+  const approvals = usePendingApprovals(clientStore);
+  const fleet = useFleet(clientStore);
+  const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
+  const { defaultDriver, drivers } = useDriverState(clientStore);
+  const hasCursor = useHasCursor(clientStore);
+  const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
 
   const togglePin = (id: string): void => {
     setPinnedIds((prev) => {
@@ -489,6 +506,14 @@ export function App() {
     setSettingsOpen(true);
   }, []);
 
+  useEffect(() => {
+    if (signedOut) return undefined;
+    return subscribeDesktopMenuEvents({
+      onOpenSettings: () => openSettingsTab(),
+      onToggleInspector: toggleInspector,
+    });
+  }, [openSettingsTab, signedOut, toggleInspector]);
+
   const openPhoneNode = useCallback(() => {
     const seq = ++deepLinkSeqRef.current;
     setPlacesInitialTab({ tab: 'phone', seq });
@@ -510,7 +535,7 @@ export function App() {
     activeEnvIdRef,
     hostEpochRef,
     deepLinkSeqRef,
-    connection: state.connection,
+    connection,
     pendingApprovalAction,
     setPendingApprovalAction,
     setConfirmDenyApproval,
@@ -528,14 +553,14 @@ export function App() {
 
   // Trigger desktop notification when a new approval arrives
   useEffect(() => {
-    if (state.approvals.length > prevApprovalsRef.current) {
-      const latest = state.approvals[0];
+    if (approvals.length > prevApprovalsRef.current) {
+      const latest = approvals[0];
       if (latest) {
         void sendDesktopNotification('GoodVibes Approval Required', latest.summary);
       }
     }
-    prevApprovalsRef.current = state.approvals.length;
-  }, [state.approvals]);
+    prevApprovalsRef.current = approvals.length;
+  }, [approvals]);
 
   useEffect(() => {
     const pendingCreated = recentlyCreatedSessionRef.current;
@@ -543,20 +568,20 @@ export function App() {
       pendingCreated
       && (
         pendingCreated.hostEpoch !== hostEpochRef.current
-        || state.sessions.some((s) => s.id === pendingCreated.id)
-        || state.deletedAtCursorBySession?.[pendingCreated.id] !== undefined
+        || sessions.some((s) => s.id === pendingCreated.id)
+        || deletedAtCursorBySession?.[pendingCreated.id] !== undefined
       )
     ) {
       recentlyCreatedSessionRef.current = null;
     }
-    if (!activeSessionId && state.sessions.length > 0) {
-      setActiveSessionId(state.sessions[0]!.id);
+    if (!activeSessionId && sessions.length > 0) {
+      setActiveSessionId(sessions[0]!.id);
       return;
     }
-    if (!activeSessionId || state.connection !== 'connected') return;
-    const existsInSessions = state.sessions.some((s) => s.id === activeSessionId);
+    if (!activeSessionId || connection !== 'connected') return;
+    const existsInSessions = sessions.some((s) => s.id === activeSessionId);
     if (existsInSessions) return;
-    const explicitlyDeleted = state.deletedAtCursorBySession?.[activeSessionId] !== undefined;
+    const explicitlyDeleted = deletedAtCursorBySession?.[activeSessionId] !== undefined;
     const isFreshlyCreated =
       !explicitlyDeleted
       && recentlyCreatedSessionRef.current?.id === activeSessionId
@@ -564,19 +589,19 @@ export function App() {
     if (isFreshlyCreated) return;
     const isAuthoritativeSnapshot =
       explicitlyDeleted
-      || state.sessions.length > 0
-      || state.projects.length > 0
-      || state.drivers.length > 0
-      || state.cursor > 0;
+      || sessions.length > 0
+      || projects.length > 0
+      || drivers.length > 0
+      || hasCursor;
     if (isAuthoritativeSnapshot) {
-      setActiveSessionId(state.sessions[0]?.id);
+      setActiveSessionId(sessions[0]?.id);
     }
-  }, [activeSessionId, state.connection, state.cursor, state.deletedAtCursorBySession, state.drivers.length, state.projects.length, state.sessions]);
+  }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, projects.length, sessions]);
 
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
     setReasoningEffort('medium');
-    if (state.connection !== 'connected' || !activeClient) return undefined;
+    if (connection !== 'connected' || !activeClient) return undefined;
     let cancelled = false;
     const reqEpoch = hostEpochRef.current;
     void activeClient
@@ -599,11 +624,11 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeClientState, activeEnvId, state.connection]);
+  }, [activeClientState, activeEnvId, connection]);
 
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
-    if (activeSessionId && state.connection === 'connected' && activeClient) {
+    if (activeSessionId && connection === 'connected' && activeClient) {
       const reqEpoch = hostEpochRef.current;
       const targetSid = activeSessionId;
       void activeClient.loadSessionDetail(targetSid).catch((err) => {
@@ -615,15 +640,15 @@ export function App() {
         }
       });
     }
-  }, [activeClientState, activeEnvId, activeSessionId, state.connection]);
+  }, [activeClientState, activeEnvId, activeSessionId, connection]);
 
   const activeSession = useMemo(
-    () => state.sessions.find((s) => s.id === activeSessionId),
-    [state.sessions, activeSessionId],
+    () => sessions.find((s) => s.id === activeSessionId),
+    [sessions, activeSessionId],
   );
   const activeProject = useMemo(
-    () => state.projects.find((p) => p.id === activeSession?.projectId) ?? state.projects[0],
-    [state.projects, activeSession],
+    () => projects.find((p) => p.id === activeSession?.projectId) ?? projects[0],
+    [projects, activeSession],
   );
   const activeCwd = activeSession?.worktreePath ?? activeProject?.path ?? '.';
 
@@ -633,18 +658,18 @@ export function App() {
     const hasLiveActiveSession = Boolean(
       activeSessionId
       && (
-        state.sessions.some((s) => s.id === activeSessionId)
+        sessions.some((s) => s.id === activeSessionId)
         || (
           recentlyCreatedSessionRef.current?.id === activeSessionId
           && recentlyCreatedSessionRef.current.hostEpoch === hostEpochRef.current
-          && state.deletedAtCursorBySession?.[activeSessionId] === undefined
+          && deletedAtCursorBySession?.[activeSessionId] === undefined
         )
       ),
     );
     if (activeSessionId && hasLiveActiveSession) return activeSessionId;
     const reqEpoch = hostEpochRef.current;
     try {
-      let projectId = state.projects[0]?.id;
+      let projectId = projects[0]?.id;
       if (!projectId) {
         const p = await callWithStepUp<{ id: string }>('project.upsert', { name: 'Workspace', path: newProjectPath.trim() || '.' });
         if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return undefined;
@@ -653,7 +678,7 @@ export function App() {
       const created = await callWithStepUp<SessionRecord>('session.create', {
         projectId,
         title: 'New chat',
-        driverId: state.defaultDriver,
+        driverId: defaultDriver,
       });
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return undefined;
       recentlyCreatedSessionRef.current = { id: created.id, hostEpoch: reqEpoch };
@@ -663,7 +688,7 @@ export function App() {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
       return undefined;
     }
-  }, [activeSessionId, callWithStepUp, newProjectPath, notify, state.defaultDriver, state.deletedAtCursorBySession, state.projects, state.sessions]);
+  }, [activeSessionId, callWithStepUp, newProjectPath, notify, defaultDriver, deletedAtCursorBySession, projects, sessions]);
 
   const handleNewChat = useCallback(async (): Promise<void> => {
     const client = clientRef.current;
@@ -679,7 +704,7 @@ export function App() {
       const created = await callWithStepUp<SessionRecord>('session.create', {
         projectId,
         title: 'New chat',
-        driverId: state.defaultDriver,
+        driverId: defaultDriver,
       });
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return;
       recentlyCreatedSessionRef.current = { id: created.id, hostEpoch: reqEpoch };
@@ -688,7 +713,7 @@ export function App() {
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     }
-  }, [activeProject?.id, callWithStepUp, navigate, notify, state.defaultDriver]);
+  }, [activeProject?.id, callWithStepUp, navigate, notify, defaultDriver]);
 
   const handleAutonomyChange = useCallback(async (level: AutonomyLevel): Promise<void> => {
     const client = clientRef.current;
@@ -705,12 +730,12 @@ export function App() {
   }, [callWithStepUp, notify]);
 
   const requestAutonomyChange = useCallback((level: AutonomyLevel): void => {
-    if (level === 'yolo' && state.autonomyLevel !== 'yolo') {
+    if (level === 'yolo' && autonomyLevel !== 'yolo') {
       setConfirmYoloPending('autonomy');
       return;
     }
     void handleAutonomyChange(level);
-  }, [handleAutonomyChange, state.autonomyLevel]);
+  }, [handleAutonomyChange, autonomyLevel]);
 
   const handlePermissionModeChange = useCallback(async (mode: PermissionMode): Promise<void> => {
     const client = clientRef.current;
@@ -728,11 +753,11 @@ export function App() {
 
   const requestPermissionModeChange = useCallback((mode: PermissionMode): void => {
     dispatchPermissionModeChange(mode, {
-      currentMode: state.permissionMode,
+      currentMode: permissionMode,
       onConfirmYolo: () => setConfirmYoloPending('permission-mode'),
       onApply: handlePermissionModeChange,
     });
-  }, [handlePermissionModeChange, state.permissionMode]);
+  }, [handlePermissionModeChange, permissionMode]);
 
   const selectSession = useCallback((id: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => {
     if (opts?.freshlyCreated) {
@@ -742,6 +767,7 @@ export function App() {
   }, []);
 
   const handleSlashCommand = useCallback(async (raw: string): Promise<boolean> => {
+    const { executeAppSlashCommand } = await import('./app/commands-and-palette.ts');
     return executeAppSlashCommand(raw, {
       client: clientRef.current,
       callRpc: callWithStepUp,
@@ -775,6 +801,7 @@ export function App() {
         signedOut,
         modalOpen: hasOpenModal(),
         target: e.target,
+        activeElement: typeof document !== 'undefined' ? document.activeElement : null,
         doc: typeof document !== 'undefined' ? document : null,
       });
       if (action === 'palette') {
@@ -848,7 +875,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, paletteOpen, pluginPromptQueue.length, renamingSessionId, settingsOpen, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
-  const paletteActions: PaletteAction[] = useMemo(() => buildAppPaletteActions({
+  const paletteContext: AppPaletteContext = useMemo(() => ({
     activeSessionId,
     forkCurrentSession: () => {
       if (!activeSessionId) return;
@@ -951,46 +978,51 @@ export function App() {
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
   const filteredSessions = useMemo(() => {
-    return state.sessions
+    return sessions
       .filter((s) => selectedProjectId === 'all' || s.projectId === selectedProjectId)
       .filter((s) => (showArchived ? archivedSet.has(s.id) : !archivedSet.has(s.id)))
       .filter((s) => !filterText.trim() || s.title.toLowerCase().includes(filterText.trim().toLowerCase()))
       .sort((a, b) => Number(pinnedSet.has(b.id)) - Number(pinnedSet.has(a.id)) || b.updatedAt - a.updatedAt);
-  }, [state.sessions, selectedProjectId, showArchived, archivedSet, filterText, pinnedSet]);
+  }, [sessions, selectedProjectId, showArchived, archivedSet, filterText, pinnedSet]);
   const recentSessions = useMemo(() => filteredSessions.slice(0, 5), [filteredSessions]);
-  const activeFleetCount = state.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
+  const activeFleetCount = fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
 
   if (signedOut) {
     return (
       <ErrorBoundary>
-        <SignedOutGate
-          connection={state.connection}
-          lastError={state.lastError}
-          initialPairCode={pendingPair?.code}
-          initialDaemonUrl={pendingPair?.daemonUrl}
-          crossOriginWarning={pendingPair?.crossOriginWarning}
-          blockedExternalNotice={blockedExternalNotice}
-          onDismissPair={() => {
-            initialPairPendingRef.current = false;
-            setPendingPair(null);
-          }}
-          onDismissBlockedExternal={() => setBlockedExternalNotice(undefined)}
-          onReconnect={handleReconnect}
-          onReconnectRelay={handleReconnectRelay}
-        />
-        <PluginPromptModal
-          prompt={pluginPromptQueue[0] ?? null}
-          onRespond={handleRespondPluginPrompt}
-        />
-
-        <StepUpVerificationModal
-          key={hostMountKey}
-          open={activeStepUpPrompt !== null && state.connection === 'connected'}
-          prompt={activeStepUpPrompt}
-          client={activeGlobalStepUpMatchesHost && activeGlobalStepUp ? activeGlobalStepUp.client : (rawClientRef.current ?? clientRef.current)}
-          onCancel={handleActiveStepUpCancel}
-          onVerified={handleActiveStepUpVerified}
-        />
+        <Suspense fallback={null}>
+          <LazySignedOutGate
+            connection={connection}
+            lastError={lastError}
+            initialPairCode={pendingPair?.code}
+            initialDaemonUrl={pendingPair?.daemonUrl}
+            crossOriginWarning={pendingPair?.crossOriginWarning}
+            blockedExternalNotice={blockedExternalNotice}
+            onDismissPair={() => {
+              initialPairPendingRef.current = false;
+              setPendingPair(null);
+            }}
+            onDismissBlockedExternal={() => setBlockedExternalNotice(undefined)}
+            onReconnect={handleReconnect}
+            onReconnectRelay={handleReconnectRelay}
+          />
+          {pluginPromptQueue[0] && (
+            <PluginPromptModal
+              prompt={pluginPromptQueue[0]}
+              onRespond={handleRespondPluginPrompt}
+            />
+          )}
+          {activeStepUpPrompt !== null && connection === 'connected' && (
+            <StepUpVerificationModal
+              key={hostMountKey}
+              open
+              prompt={activeStepUpPrompt}
+              client={activeGlobalStepUpMatchesHost && activeGlobalStepUp ? activeGlobalStepUp.client : (rawClientRef.current ?? clientRef.current)}
+              onCancel={handleActiveStepUpCancel}
+              onVerified={handleActiveStepUpVerified}
+            />
+          )}
+        </Suspense>
 
         <ToastStack toasts={toasts} onDismiss={dismissToast} />
       </ErrorBoundary>
@@ -999,6 +1031,7 @@ export function App() {
 
   return (
     <ErrorBoundary>
+      <ClientStoreContext.Provider value={clientStore}>
       <div className={`gv-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
         {((isNarrowViewport && sidebarOpen) || inspectorOpen) && (
           <button
@@ -1015,9 +1048,9 @@ export function App() {
           sidebarOpen={sidebarOpen}
           isNarrowViewport={isNarrowViewport}
           destination={destination}
-          connection={state.connection}
-          approvalsCount={state.approvals.length}
-          projects={state.projects}
+          connection={connection}
+          approvalsCount={approvals.length}
+          projects={projects}
           activeProjectName={activeProject?.name}
           selectedProjectId={selectedProjectId}
           onSelectProjectId={setSelectedProjectId}
@@ -1072,399 +1105,394 @@ export function App() {
         />
 
         <main className="gv-main">
-          <header className="gv-topbar">
-            <div className="gv-topbar-group">
-              <button
-                type="button"
-                className="gv-icon-btn"
-                title="Toggle sidebar (Ctrl+B)"
-                aria-label="Toggle sidebar"
-                onClick={toggleSidebar}
-              >
-                <PanelLeft size={16} />
-              </button>
-              <span className="gv-topbar-title gv-truncate">
-                {destination === 'chat'
-                  ? (activeSession?.title ?? 'GoodVibes')
-                  : destination[0]!.toUpperCase() + destination.slice(1)}
-              </span>
-              {activeProject && <span className="gv-pill gv-topbar-secondary">{activeProject.name}</span>}
-              {activeSession?.branchName && <span className="gv-pill gv-topbar-secondary">{activeSession.branchName}</span>}
-            </div>
-
-            <div className="gv-topbar-group">
-              <AutonomySlider
-                key={hostMountKey}
-                hostEpoch={hostMountKey}
-                value={state.autonomyLevel}
-                variant="compact"
-                disabled={state.connection !== 'connected'}
-                onChange={handleAutonomyChange}
-              />
-              <button
-                type="button"
-                className="gv-icon-btn gv-topbar-secondary"
-                title="Command Palette (Ctrl+K)"
-                aria-label="Search commands"
-                onClick={() => setPaletteOpen(true)}
-              >
-                <Search size={15} />
-              </button>
-              <button
-                type="button"
-                className="gv-icon-btn gv-topbar-secondary"
-                title="Session Artifacts (Ctrl+Shift+A)"
-                aria-label="Session Artifacts"
-                onClick={() => setArtifactsOpen(true)}
-              >
-                <FileCode2 size={15} />
-              </button>
-              <button
-                type="button"
-                className="gv-btn gv-btn-ghost gv-topbar-secondary"
-                style={{ padding: '4px 8px', fontSize: 12 }}
-                onClick={() => openInspector('fleet')}
-              >
-                Fleet{activeFleetCount > 0 ? ` · ${activeFleetCount}` : ''}
-              </button>
-              {isTauriDesktop() && (
-                <button
-                  type="button"
-                  className="gv-icon-btn"
-                  title="Open new window"
-                  aria-label="Open new window"
-                  onClick={() => void openNewDesktopWindow(`#/${destination}`)}
-                >
-                  <SquarePlus size={15} />
-                </button>
-              )}
-              <button
-                type="button"
-                className={`gv-icon-btn ${inspectorOpen ? 'active' : ''}`}
-                title="Toggle Developer Cockpit (Ctrl+J)"
-                aria-label="Toggle Developer Cockpit"
-                onClick={toggleInspector}
-              >
-                <PanelRight size={16} />
-              </button>
-            </div>
-          </header>
-
-          <ConnectionGate
-            key={hostMountKey}
-            connection={state.connection}
-            lastError={state.lastError}
-            initialPairCode={pendingPair?.code}
-            initialDaemonUrl={pendingPair?.daemonUrl ?? (activeEnvId !== 'default' ? (clientRef.current?.getActiveRoute()?.httpBaseUrl ?? clientRef.current?.getActiveRoute()?.url) : undefined)}
-            crossOriginWarning={pendingPair?.crossOriginWarning}
-            blockedExternalNotice={blockedExternalNotice}
-            stepUpPrompt={state.connection === 'connected' ? null : activeStepUpPrompt}
-            client={rawClientRef.current ?? clientRef.current}
-            onStepUpVerified={async (assertion, prompt) => {
-              if (activeStepUpPrompt) {
-                await handleActiveStepUpVerified(assertion, prompt?.promptId);
-                return;
-              }
-              const targetClient = rawClientRef.current ?? clientRef.current;
-              if (!targetClient || !prompt) {
-                throw new Error('Cannot verify passkey step-up without an active daemon target and challenge binding.');
-              }
-              const reqEpoch = hostEpochRef.current;
-              await submitConnectionStepUpAssertion(targetClient, prompt, assertion);
-              if (hostEpochRef.current !== reqEpoch || (rawClientRef.current ?? clientRef.current) !== targetClient) {
-                return;
-              }
-              await targetClient.resume();
-              notify('Passkey step-up verified — connection resumed', 'success');
-            }}
-            onDismissStepUp={
-              state.connection !== 'connected' && activeStepUpPrompt
-                ? () => handleActiveStepUpCancel(activeStepUpPrompt.promptId)
-                : undefined
-            }
-            onDismissPair={() => {
-              initialPairPendingRef.current = false;
-              setPendingPair(null);
-            }}
-            onDismissBlockedExternal={() => setBlockedExternalNotice(undefined)}
-            onReconnect={handleReconnect}
-            onReconnectRelay={handleReconnectRelay}
+          <AppTopbar
+            hostMountKey={hostMountKey}
+            destination={destination}
+            activeSession={activeSession}
+            activeProject={activeProject}
+            connection={connection}
+            autonomyLevel={autonomyLevel}
+            activeFleetCount={activeFleetCount}
+            inspectorOpen={inspectorOpen}
+            onToggleSidebar={toggleSidebar}
+            onChangeAutonomy={handleAutonomyChange}
+            onOpenPalette={() => setPaletteOpen(true)}
+            onOpenArtifacts={() => setArtifactsOpen(true)}
+            onOpenInspector={openInspector}
+            onToggleInspector={toggleInspector}
           />
 
+          {(connection !== 'connected' || pendingPair !== null || blockedExternalNotice !== undefined || activeStepUpPrompt !== null) && (
+            <Suspense fallback={null}>
+              <ConnectionGate
+                key={hostMountKey}
+                connection={connection}
+                lastError={lastError}
+                initialPairCode={pendingPair?.code}
+                initialDaemonUrl={pendingPair?.daemonUrl ?? (activeEnvId !== 'default' ? (clientRef.current?.getActiveRoute()?.httpBaseUrl ?? clientRef.current?.getActiveRoute()?.url) : undefined)}
+                crossOriginWarning={pendingPair?.crossOriginWarning}
+                blockedExternalNotice={blockedExternalNotice}
+                stepUpPrompt={connection === 'connected' ? null : activeStepUpPrompt}
+                client={rawClientRef.current ?? clientRef.current}
+                onStepUpVerified={async (assertion, prompt) => {
+                  if (activeStepUpPrompt) {
+                    await handleActiveStepUpVerified(assertion, prompt?.promptId);
+                    return;
+                  }
+                  const targetClient = rawClientRef.current ?? clientRef.current;
+                  if (!targetClient || !prompt) {
+                    throw new Error('Cannot verify passkey step-up without an active daemon target and challenge binding.');
+                  }
+                  const reqEpoch = hostEpochRef.current;
+                  await submitConnectionStepUpAssertion(targetClient, prompt, assertion);
+                  if (hostEpochRef.current !== reqEpoch || (rawClientRef.current ?? clientRef.current) !== targetClient) {
+                    return;
+                  }
+                  await targetClient.resume();
+                  notify('Passkey step-up verified — connection resumed', 'success');
+                }}
+                onDismissStepUp={
+                  connection !== 'connected' && activeStepUpPrompt
+                    ? () => handleActiveStepUpCancel(activeStepUpPrompt.promptId)
+                    : undefined
+                }
+                onDismissPair={() => {
+                  initialPairPendingRef.current = false;
+                  setPendingPair(null);
+                }}
+                onDismissBlockedExternal={() => setBlockedExternalNotice(undefined)}
+                onReconnect={handleReconnect}
+                onReconnectRelay={handleReconnectRelay}
+              />
+            </Suspense>
+          )}
+
           {destination === 'chat' && (
-            <ChatView
-              key={hostMountKey}
-              client={clientRef.current}
-              state={state}
-              activeSession={activeSession}
-              activeProjectName={activeProject?.name}
-              activeCwd={activeCwd}
-              reasoningEffort={reasoningEffort}
-              onChangeReasoningEffort={(eff) => {
-                setReasoningEffort(eff);
-                const reqEpoch = hostEpochRef.current;
-                void callWithStepUp('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => {
-                  if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-                });
-              }}
-              onSlashCommand={handleSlashCommand}
-              onNotify={notify}
-              onSelectSession={(id, opts) => { selectSession(id, opts); navigate('chat'); }}
-              onEnsureSession={ensureSession}
-              onOpenSettings={(section) => openSettingsTab(section ?? 'harnesses')}
-              onOpenInspectorTab={(tab) => openInspector(tab)}
-            />
+            <Suspense fallback={<div className="gv-lazy-fallback">Loading Chat…</div>}>
+              <ChatView
+                key={hostMountKey}
+                client={clientRef.current}
+                clientStore={clientStore}
+                activeSession={activeSession}
+                activeProjectName={activeProject?.name}
+                activeCwd={activeCwd}
+                reasoningEffort={reasoningEffort}
+                onChangeReasoningEffort={(eff) => {
+                  setReasoningEffort(eff);
+                  const reqEpoch = hostEpochRef.current;
+                  void callWithStepUp('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => {
+                    if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+                  });
+                }}
+                onSlashCommand={handleSlashCommand}
+                onNotify={notify}
+                onSelectSession={(id, opts) => { selectSession(id, opts); navigate('chat'); }}
+                onEnsureSession={ensureSession}
+                onOpenSettings={(section) => openSettingsTab(section ?? 'harnesses')}
+                onOpenInspectorTab={(tab) => openInspector(tab)}
+              />
+            </Suspense>
           )}
 
           {destination === 'work' && (
             <Suspense fallback={<div className="gv-lazy-fallback">Loading Work…</div>}>
-              <WorkView
-                key={hostMountKey}
-                client={clientRef.current}
-                state={state}
-                activeProjectId={activeProject?.id}
-                activeCwd={activeCwd}
-                initialTab={workInitialTab}
-                focusApprovalId={focusApprovalId}
-                onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-                onNotify={notify}
-              />
+              <ClientStateBridge store={clientStore}>
+                {(state) => (
+                  <WorkView
+                    key={hostMountKey}
+                    client={clientRef.current}
+                    state={state}
+                    activeProjectId={activeProject?.id}
+                    activeCwd={activeCwd}
+                    initialTab={workInitialTab}
+                    focusApprovalId={focusApprovalId}
+                    onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+                    onNotify={notify}
+                  />
+                )}
+              </ClientStateBridge>
             </Suspense>
           )}
 
           {destination === 'library' && (
             <Suspense fallback={<div className="gv-lazy-fallback">Loading Library…</div>}>
-              <LibraryView
-                key={hostMountKey}
-                client={clientRef.current}
-                state={state}
-                activeCwd={activeCwd}
-                onNotify={notify}
-                onInsertPrompt={(text) => {
-                  const reqEpoch = hostEpochRef.current;
-                  navigate('chat');
-                  void ensureSession().then((sid) => {
-                    if (sid && hostEpochRef.current === reqEpoch) {
-                      void callWithStepUp('turn.send', { sessionId: sid, content: text }).catch((err) => {
-                        if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+              <ClientStateBridge store={clientStore}>
+                {(state) => (
+                  <LibraryView
+                    key={hostMountKey}
+                    client={clientRef.current}
+                    state={state}
+                    activeCwd={activeCwd}
+                    onNotify={notify}
+                    onInsertPrompt={(text) => {
+                      const reqEpoch = hostEpochRef.current;
+                      navigate('chat');
+                      void ensureSession().then((sid) => {
+                        if (sid && hostEpochRef.current === reqEpoch) {
+                          void callWithStepUp('turn.send', { sessionId: sid, content: text }).catch((err) => {
+                            if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+                          });
+                        }
                       });
-                    }
-                  });
-                }}
-              />
+                    }}
+                  />
+                )}
+              </ClientStateBridge>
             </Suspense>
           )}
 
           {destination === 'personal' && (
             <Suspense fallback={<div className="gv-lazy-fallback">Loading Personal…</div>}>
-              <PersonalView key={hostMountKey} client={clientRef.current} state={state} onNotify={notify} />
+              <ClientStateBridge store={clientStore}>
+                {(state) => (
+                  <PersonalView key={hostMountKey} client={clientRef.current} state={state} onNotify={notify} />
+                )}
+              </ClientStateBridge>
             </Suspense>
           )}
 
           {destination === 'places' && (
             <Suspense fallback={<div className="gv-lazy-fallback">Loading Places…</div>}>
-              <PlacesView
-                key={hostMountKey}
-                client={clientRef.current}
-                state={state}
-                activeCwd={activeCwd}
-                initialTab={placesInitialTab}
-                phoneExecutor={activePhoneExecutor}
-                activeRouteUrl={clientRef.current?.getActiveRoute()?.httpBaseUrl ?? clientRef.current?.getActiveRoute()?.url}
-                poolEnvironments={poolEnvironments}
-                activeEnvironmentId={activeEnvId}
-                onConnectClusterRoute={handleConnectClusterRoute}
-                onClusterRoutesLoaded={syncClusterRoutesToPool}
-                onSelectEnvironment={handleSwitchPoolEnvironment}
-                onDisconnectEnvironment={handleDisconnectPoolEnvironment}
-                onNotify={notify}
-              />
+              <ClientStateBridge store={clientStore}>
+                {(state) => (
+                  <PlacesView
+                    key={hostMountKey}
+                    client={clientRef.current}
+                    state={state}
+                    activeCwd={activeCwd}
+                    initialTab={placesInitialTab}
+                    phoneExecutor={activePhoneExecutor}
+                    activeRouteUrl={clientRef.current?.getActiveRoute()?.httpBaseUrl ?? clientRef.current?.getActiveRoute()?.url}
+                    poolEnvironments={poolEnvironments}
+                    activeEnvironmentId={activeEnvId}
+                    onConnectClusterRoute={handleConnectClusterRoute}
+                    onClusterRoutesLoaded={syncClusterRoutesToPool}
+                    onSelectEnvironment={handleSwitchPoolEnvironment}
+                    onDisconnectEnvironment={handleDisconnectPoolEnvironment}
+                    onNotify={notify}
+                  />
+                )}
+              </ClientStateBridge>
             </Suspense>
           )}
         </main>
 
         {inspectorOpen && clientRef.current && (
           <Suspense fallback={<aside className="gv-inspector"><div className="gv-lazy-fallback">Loading Cockpit…</div></aside>}>
-            <InspectorPanels
-              key={hostMountKey}
-              client={clientRef.current}
-              state={state}
-              activeTab={inspectorTab}
-              onSelectTab={setInspectorTab}
-              activeCwd={activeCwd}
-              activeProjectId={activeProject?.id}
-              activeSessionId={activeSessionId}
-              onClose={() => setInspectorOpen(false)}
-              onNotify={notify}
-              onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-              onSendToChat={(text) => {
-                const reqEpoch = hostEpochRef.current;
-                navigate('chat');
-                void ensureSession().then((sid) => {
-                  if (sid && hostEpochRef.current === reqEpoch) {
-                    void callWithStepUp('turn.send', { sessionId: sid, content: text }).catch((err) => {
-                      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+            <ClientStateBridge store={clientStore}>
+              {(state) => (
+                <InspectorPanels
+                  key={hostMountKey}
+                  client={clientRef.current!}
+                  state={state}
+                  activeTab={inspectorTab}
+                  onSelectTab={setInspectorTab}
+                  activeCwd={activeCwd}
+                  activeProjectId={activeProject?.id}
+                  activeSessionId={activeSessionId}
+                  onClose={() => setInspectorOpen(false)}
+                  onNotify={notify}
+                  onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+                  onSendToChat={(text) => {
+                    const reqEpoch = hostEpochRef.current;
+                    navigate('chat');
+                    void ensureSession().then((sid) => {
+                      if (sid && hostEpochRef.current === reqEpoch) {
+                        void callWithStepUp('turn.send', { sessionId: sid, content: text }).catch((err) => {
+                          if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+                        });
+                      }
                     });
-                  }
-                });
-              }}
-            />
+                  }}
+                />
+              )}
+            </ClientStateBridge>
           </Suspense>
         )}
       </div>
 
       {settingsOpen && (
         <Suspense fallback={null}>
-          <SettingsModal
-            key={hostMountKey}
-            open={settingsOpen}
-            initialSection={settingsSection}
-            onClose={() => setSettingsOpen(false)}
-            client={clientRef.current}
-            state={state}
-            activeCwd={activeCwd}
-            activeSessionId={activeSessionId}
-            theme={theme}
-            density={density}
-            reducedMotion={reducedMotion}
-            reasoningEffort={reasoningEffort}
-            onChangeTheme={handleSelectTheme}
-            onChangeDensity={setDensity}
-            onChangeReducedMotion={setReducedMotion}
-            onChangeReasoningEffort={(eff) => {
-              setReasoningEffort(eff);
-              const reqEpoch = hostEpochRef.current;
-              void callWithStepUp('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => {
-                if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-              });
-            }}
-            onNotify={notify}
-            onOpenPhoneNode={openPhoneNode}
-            onSignOut={handleSignOut}
-          />
+          <ClientStateBridge store={clientStore}>
+            {(state) => (
+              <SettingsModal
+                key={hostMountKey}
+                open={settingsOpen}
+                initialSection={settingsSection}
+                onClose={() => setSettingsOpen(false)}
+                client={clientRef.current}
+                state={state}
+                activeCwd={activeCwd}
+                activeSessionId={activeSessionId}
+                theme={theme}
+                density={density}
+                reducedMotion={reducedMotion}
+                reasoningEffort={reasoningEffort}
+                onChangeTheme={handleSelectTheme}
+                onChangeDensity={setDensity}
+                onChangeReducedMotion={setReducedMotion}
+                onChangeReasoningEffort={(eff) => {
+                  setReasoningEffort(eff);
+                  const reqEpoch = hostEpochRef.current;
+                  void callWithStepUp('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => {
+                    if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+                  });
+                }}
+                onNotify={notify}
+                onOpenPhoneNode={openPhoneNode}
+                onSignOut={handleSignOut}
+              />
+            )}
+          </ClientStateBridge>
         </Suspense>
       )}
 
-      <CommandPalette
-        key={hostMountKey}
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        client={clientRef.current}
-        actions={paletteActions}
-        recentSessions={recentSessions}
-        onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-      />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <LazyCommandPaletteHost
+            key={hostMountKey}
+            open={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            client={clientRef.current}
+            paletteContext={paletteContext}
+            recentSessions={recentSessions}
+            onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+          />
+        </Suspense>
+      )}
 
       {artifactsOpen && (
+        <ArtifactsPanelBridge
+          store={clientStore}
+          sessionId={activeSessionId}
+          onClose={() => setArtifactsOpen(false)}
+          onNotify={notify}
+        />
+      )}
+
+      {shortcutsOpen && (
         <Suspense fallback={null}>
-          <ArtifactsPanel
-            open={artifactsOpen}
-            messages={activeSessionId ? (state.messagesBySession[activeSessionId] ?? []) : []}
-            onClose={() => setArtifactsOpen(false)}
-            onNotify={notify}
+          <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
+      )}
+
+      {confirmDeleteId !== null && (
+        <Suspense fallback={null}>
+          <ConfirmDialog
+            open
+            title="Delete Chat Session"
+            message="This permanently removes the conversation transcript and checkpoints from local SQLite storage."
+            confirmLabel="Delete"
+            danger
+            onCancel={() => setConfirmDeleteId(null)}
+            onConfirm={async () => {
+              const targetId = confirmDeleteId;
+              setConfirmDeleteId(null);
+              if (!targetId) return;
+              const reqEpoch = hostEpochRef.current;
+              try {
+                await callWithStepUp('session.delete', { sessionId: targetId });
+                if (hostEpochRef.current !== reqEpoch) return;
+                if (activeSessionId === targetId) setActiveSessionId(undefined);
+                notify('Deleted chat session', 'info');
+              } catch (err) {
+                if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+              }
+            }}
           />
         </Suspense>
       )}
 
-      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      {confirmDenyApproval !== null && (
+        <Suspense fallback={null}>
+          <ConfirmDialog
+            open
+            title="Deny Pending Approval?"
+            message={(() => {
+              const matched = approvals.find((a) => a.id === confirmDenyApproval.approvalId);
+              return matched
+                ? `Deny approval "${matched.summary}" (${confirmDenyApproval.approvalId}) requested via deep link?`
+                : `Deny approval "${confirmDenyApproval.approvalId}" requested via deep link?`;
+            })()}
+            confirmLabel={connection === 'connected' ? 'Deny Approval' : 'Connecting…'}
+            confirmDisabled={connection !== 'connected' || !clientRef.current}
+            danger
+            onCancel={() => setConfirmDenyApproval(null)}
+            onConfirm={async () => {
+              const pending = confirmDenyApproval;
+              if (!pending || !clientRef.current || connection !== 'connected') return;
+              setConfirmDenyApproval(null);
+              if (hostEpochRef.current !== pending.hostEpoch) return;
+              const activeScope = resolvePushHostScope(clientRef.current);
+              const isHostMismatch = Boolean(
+                (pending.targetEnvId && activeEnvIdRef.current !== pending.targetEnvId)
+                || (pending.targetHostScope && activeScope && activeScope !== pending.targetHostScope)
+                || (pending.targetHostScope && !activeScope),
+              );
+              if (isHostMismatch) {
+                notify('Ignored approval deny action for a different host — switch back to the originating daemon first.', 'info');
+                return;
+              }
+              const reqEpoch = hostEpochRef.current;
+              try {
+                await callWithStepUp('approval.resolve', { approvalId: pending.approvalId, approved: false });
+                if (hostEpochRef.current === reqEpoch) {
+                  notify('Denied approval', 'info');
+                }
+              } catch (err) {
+                if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ConfirmDialog
-        open={confirmDeleteId !== null}
-        title="Delete Chat Session"
-        message="This permanently removes the conversation transcript and checkpoints from local SQLite storage."
-        confirmLabel="Delete"
-        danger
-        onCancel={() => setConfirmDeleteId(null)}
-        onConfirm={async () => {
-          const targetId = confirmDeleteId;
-          setConfirmDeleteId(null);
-          if (!targetId) return;
-          const reqEpoch = hostEpochRef.current;
-          try {
-            await callWithStepUp('session.delete', { sessionId: targetId });
-            if (hostEpochRef.current !== reqEpoch) return;
-            if (activeSessionId === targetId) setActiveSessionId(undefined);
-            notify('Deleted chat session', 'info');
-          } catch (err) {
-            if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-          }
-        }}
-      />
+      {confirmYoloPending !== null && (
+        <Suspense fallback={null}>
+          <ConfirmDialog
+            open
+            title={confirmYoloPending === 'permission-mode' ? 'Enable YOLO! Permission Mode?' : 'Enable YOLO! Autonomy Mode?'}
+            message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. Continue?"
+            confirmLabel="Enable YOLO!"
+            danger
+            onCancel={() => setConfirmYoloPending(null)}
+            onConfirm={() => {
+              const target = confirmYoloPending;
+              setConfirmYoloPending(null);
+              if (target === 'permission-mode') {
+                void handlePermissionModeChange('yolo');
+              } else {
+                void handleAutonomyChange('yolo');
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ConfirmDialog
-        open={confirmDenyApproval !== null}
-        title="Deny Pending Approval?"
-        message={(() => {
-          if (!confirmDenyApproval) return '';
-          const matched = state.approvals.find((a) => a.id === confirmDenyApproval.approvalId);
-          return matched
-            ? `Deny approval "${matched.summary}" (${confirmDenyApproval.approvalId}) requested via deep link?`
-            : `Deny approval "${confirmDenyApproval.approvalId}" requested via deep link?`;
-        })()}
-        confirmLabel={state.connection === 'connected' ? 'Deny Approval' : 'Connecting…'}
-        confirmDisabled={state.connection !== 'connected' || !clientRef.current}
-        danger
-        onCancel={() => setConfirmDenyApproval(null)}
-        onConfirm={async () => {
-          const pending = confirmDenyApproval;
-          if (!pending || !clientRef.current || state.connection !== 'connected') return;
-          setConfirmDenyApproval(null);
-          if (hostEpochRef.current !== pending.hostEpoch) return;
-          const activeScope = resolvePushHostScope(clientRef.current);
-          const isHostMismatch = Boolean(
-            (pending.targetEnvId && activeEnvIdRef.current !== pending.targetEnvId)
-            || (pending.targetHostScope && activeScope && activeScope !== pending.targetHostScope)
-            || (pending.targetHostScope && !activeScope),
-          );
-          if (isHostMismatch) {
-            notify('Ignored approval deny action for a different host — switch back to the originating daemon first.', 'info');
-            return;
-          }
-          const reqEpoch = hostEpochRef.current;
-          try {
-            await callWithStepUp('approval.resolve', { approvalId: pending.approvalId, approved: false });
-            if (hostEpochRef.current === reqEpoch) {
-              notify('Denied approval', 'info');
-            }
-          } catch (err) {
-            if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-          }
-        }}
-      />
+      {pluginPromptQueue[0] && (
+        <Suspense fallback={null}>
+          <PluginPromptModal
+            prompt={pluginPromptQueue[0]}
+            onRespond={handleRespondPluginPrompt}
+          />
+        </Suspense>
+      )}
 
-      <ConfirmDialog
-        open={confirmYoloPending !== null}
-        title={confirmYoloPending === 'permission-mode' ? 'Enable YOLO! Permission Mode?' : 'Enable YOLO! Autonomy Mode?'}
-        message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. Continue?"
-        confirmLabel="Enable YOLO!"
-        danger
-        onCancel={() => setConfirmYoloPending(null)}
-        onConfirm={() => {
-          const target = confirmYoloPending;
-          setConfirmYoloPending(null);
-          if (target === 'permission-mode') {
-            void handlePermissionModeChange('yolo');
-          } else {
-            void handleAutonomyChange('yolo');
-          }
-        }}
-      />
-
-      <PluginPromptModal
-        prompt={pluginPromptQueue[0] ?? null}
-        onRespond={handleRespondPluginPrompt}
-      />
-
-      <StepUpVerificationModal
-        key={hostMountKey}
-        open={activeStepUpPrompt !== null && state.connection === 'connected'}
-        prompt={activeStepUpPrompt}
-        client={activeGlobalStepUpMatchesHost && activeGlobalStepUp ? activeGlobalStepUp.client : (rawClientRef.current ?? clientRef.current)}
-        onCancel={handleActiveStepUpCancel}
-        onVerified={handleActiveStepUpVerified}
-      />
+      {activeStepUpPrompt !== null && connection === 'connected' && (
+        <Suspense fallback={null}>
+          <StepUpVerificationModal
+            key={hostMountKey}
+            open
+            prompt={activeStepUpPrompt}
+            client={activeGlobalStepUpMatchesHost && activeGlobalStepUp ? activeGlobalStepUp.client : (rawClientRef.current ?? clientRef.current)}
+            onCancel={handleActiveStepUpCancel}
+            onVerified={handleActiveStepUpVerified}
+          />
+        </Suspense>
+      )}
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      </ClientStoreContext.Provider>
     </ErrorBoundary>
   );
 }

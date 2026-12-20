@@ -11,31 +11,38 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: true,
+    target: 'es2022',
     assetsInlineLimit: 0,
     rolldownOptions: {
       output: {
-        manualChunks(id: string): string | undefined {
-          if (!id.includes('node_modules')) return undefined;
-          if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
-            return 'react';
-          }
-          if (id.includes('/@xterm/')) return 'xterm';
-          if (id.includes('/highlight.js/')) return 'highlight';
-          if (id.includes('/jsqr/')) return 'qr-decoder';
-          if (id.includes('/lucide-react/')) return 'icons';
-          if (
-            id.includes('/react-markdown/')
-            || id.includes('/remark-')
-            || id.includes('/mdast-')
-            || id.includes('/micromark')
-            || id.includes('/hast-')
-            || id.includes('/unified/')
-            || id.includes('/unist-')
-            || id.includes('/vfile/')
-          ) {
-            return 'markdown';
-          }
-          return 'vendor';
+        codeSplitting: {
+          groups: [
+            {
+              name: 'react',
+              priority: 50,
+              test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+            },
+            {
+              name: 'xterm',
+              priority: 40,
+              test: /[\\/]node_modules[\\/]@xterm[\\/]/,
+            },
+            {
+              name: 'highlight-core',
+              priority: 40,
+              test: /[\\/]node_modules[\\/]highlight\.js[\\/](?:lib|es)[\\/]core\.js/,
+            },
+            {
+              name: 'qr-decoder',
+              priority: 40,
+              test: /[\\/]node_modules[\\/]jsqr[\\/]/,
+            },
+            {
+              name: 'markdown',
+              priority: 30,
+              test: /[\\/]node_modules[\\/](?:react-markdown|remark-|mdast-|micromark|hast-|unified|unist-|vfile)/,
+            },
+          ],
         },
       },
     },

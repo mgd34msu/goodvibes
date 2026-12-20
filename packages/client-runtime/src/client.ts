@@ -77,6 +77,10 @@ import {
   type StateListener,
 } from './ws-framing.ts';
 
+const MAX_PTY_BUFFER_CHARS = 64 * 1024;
+const MAX_PTY_BUFFER_CHUNKS = 64;
+const MAX_BUFFERED_PTYS = 64;
+
 /**
  * Single shared WebSocket (+ SSE fallback) cursor-resumable projection client used by
  * WebUI (`apps/web`), Tauri Desktop (`apps/desktop`), and CLI/TUI (`apps/cli`).
@@ -95,6 +99,12 @@ export class GoodVibesClient {
   private pendingGapReset = false;
   private readonly deliveredDeltaLen = new Map<string, number>();
   private readonly deliveredThinkingLen = new Map<string, number>();
+  private readonly ptyBuffers = new Map<string, { chunks: string[]; chars: number }>();
+  private readonly sessionResyncInFlight = new Set<string>();
+  private stateFlushScheduled = false;
+  private stateFlushPending = false;
+  private stateFlushRafId: number | null = null;
+  private stateFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly transport: ClientTransportContext;
 
   constructor(private readonly options: GoodVibesClientOptions) {
@@ -191,6 +201,42 @@ export class GoodVibesClient {
 
   getState(): ClientRuntimeState {
     return this.transport.state;
+  }
+
+  /** Return the bounded 64 KiB ring-buffered output for `ptyId` without subscribing to React state updates. */
+  getPtyBufferedOutput(ptyId: string): string {
+    const entry = this.ptyBuffers.get(ptyId);
+    if (!entry) return '';
+    if (entry.chunks.length > 1 || entry.chars > MAX_PTY_BUFFER_CHARS) {
+      const compacted = entry.chunks.join('').slice(-MAX_PTY_BUFFER_CHARS);
+      entry.chunks = compacted ? [compacted] : [];
+      entry.chars = compacted.length;
+    }
+    return entry.chunks[0] ?? '';
+  }
+
+  private appendPtyOutput(ptyId: string, chunk: string): void {
+    if (!chunk) return;
+    let entry = this.ptyBuffers.get(ptyId);
+    if (!entry) {
+      if (this.ptyBuffers.size >= MAX_BUFFERED_PTYS) {
+        const oldestKey = this.ptyBuffers.keys().next().value;
+        if (oldestKey !== undefined) this.ptyBuffers.delete(oldestKey);
+      }
+      entry = { chunks: [], chars: 0 };
+      this.ptyBuffers.set(ptyId, entry);
+    } else {
+      // Refresh LRU order
+      this.ptyBuffers.delete(ptyId);
+      this.ptyBuffers.set(ptyId, entry);
+    }
+    entry.chunks.push(chunk);
+    entry.chars += chunk.length;
+    if (entry.chunks.length > MAX_PTY_BUFFER_CHUNKS || entry.chars > MAX_PTY_BUFFER_CHARS * 2) {
+      const compacted = entry.chunks.join('').slice(-MAX_PTY_BUFFER_CHARS);
+      entry.chunks = compacted ? [compacted] : [];
+      entry.chars = compacted.length;
+    }
   }
 
   get isClosed(): boolean {
@@ -329,9 +375,70 @@ export class GoodVibesClient {
     return () => { this.eventListeners.delete(fn); };
   }
 
-  private setState(next: ClientRuntimeState): void {
+  private cancelScheduledStateFlush(): void {
+    if (this.stateFlushRafId !== null) {
+      if (typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(this.stateFlushRafId);
+      }
+      this.stateFlushRafId = null;
+    }
+    if (this.stateFlushTimer !== null) {
+      clearTimeout(this.stateFlushTimer);
+      this.stateFlushTimer = null;
+    }
+    this.stateFlushScheduled = false;
+  }
+
+  private flushPendingState(): void {
+    this.stateFlushScheduled = false;
+    if (!this.stateFlushPending) return;
+    this.stateFlushPending = false;
+    if (this.transport.disposed) return;
+    const latest = this.transport.state;
+    for (const fn of [...this.listeners]) {
+      if (this.listeners.has(fn)) fn(latest);
+    }
+  }
+
+  private setState(next: ClientRuntimeState, immediate = false): void {
     this.transport.state = next;
-    for (const fn of this.listeners) fn(next);
+    const mode = this.options.stateFlushMode ?? 'sync';
+    if (immediate || mode === 'sync') {
+      this.cancelScheduledStateFlush();
+      this.stateFlushPending = false;
+      for (const fn of [...this.listeners]) {
+        if (this.listeners.has(fn)) fn(next);
+      }
+      return;
+    }
+    this.stateFlushPending = true;
+    if (this.stateFlushScheduled) return;
+    this.stateFlushScheduled = true;
+    if (mode === 'microtask') {
+      queueMicrotask(() => this.flushPendingState());
+      return;
+    }
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+      this.stateFlushRafId = globalThis.requestAnimationFrame(() => {
+        this.stateFlushRafId = null;
+        this.flushPendingState();
+      });
+    } else {
+      this.stateFlushTimer = setTimeout(() => {
+        this.stateFlushTimer = null;
+        this.flushPendingState();
+      }, 16);
+      unrefTimer(this.stateFlushTimer);
+    }
+  }
+
+  private dispatchEventToListeners(envelope: EventEnvelope): void {
+    if (this.options.onEvent) {
+      try { this.options.onEvent(envelope); } catch { /* isolate observer errors */ }
+    }
+    for (const fn of [...this.eventListeners]) {
+      try { fn(envelope); } catch { /* isolate observer errors */ }
+    }
   }
 
   private resolveCurrentWsUrl(): string {
@@ -524,6 +631,8 @@ export class GoodVibesClient {
         this.streamBudget.reset();
         this.deliveredDeltaLen.clear();
         this.deliveredThinkingLen.clear();
+        this.ptyBuffers.clear();
+        this.sessionResyncInFlight.clear();
         this.setState(applyShellSnapshot(t.state, frame.snapshot, clearCaches));
         break;
       }
@@ -553,12 +662,63 @@ export class GoodVibesClient {
         }
         const isDuplicateDurable = frame.envelope.seq > 0 && frame.envelope.seq <= t.state.cursor;
         const ev = frame.envelope.event;
+        const trackPtyInState = this.options.trackPtyOutputInState === true;
+
+        if (ev.type === 'pty.output') {
+          if (!isDuplicateDurable) {
+            this.appendPtyOutput(ev.ptyId, ev.chunk);
+          }
+          if (!trackPtyInState) {
+            if (!isDuplicateDurable && frame.envelope.seq > t.state.cursor) {
+              // Advance cursor silently so reconnect `sinceSeq` stays accurate without triggering React re-renders.
+              t.state = { ...t.state, cursor: frame.envelope.seq };
+            }
+            if (!isDuplicateDurable) {
+              this.dispatchEventToListeners(frame.envelope);
+            }
+            break;
+          }
+        } else if (ev.type === 'pty.exited') {
+          if (!isDuplicateDurable) {
+            this.ptyBuffers.delete(ev.ptyId);
+          }
+          if (!trackPtyInState && !getOwn(t.state.ptyOutputById, ev.ptyId) && !getOwn(t.state.ptyTotalLenById, ev.ptyId)) {
+            if (!isDuplicateDurable && frame.envelope.seq > t.state.cursor) {
+              t.state = { ...t.state, cursor: frame.envelope.seq };
+            }
+            if (!isDuplicateDurable) {
+              this.dispatchEventToListeners(frame.envelope);
+            }
+            break;
+          }
+        }
+
         const prevMessages = ev.type === 'session.deleted' || ev.type === 'session.rewound'
           ? getOwn(t.state.messagesBySession, ev.sessionId)
           : undefined;
-        const nextState = applyEnvelope(t.state, frame.envelope);
+        const nextState = applyEnvelope(
+          t.state,
+          frame.envelope,
+          trackPtyInState ? { trackPtyOutputInState: true } : undefined,
+        );
         if (nextState !== t.state) {
           this.setState(nextState);
+        }
+        if (
+          !isDuplicateDurable
+          && ev.type === 'turn.delta_ack'
+          && nextState.needsResync
+          && nextState.resyncSessionIds?.includes(ev.sessionId)
+          && !t.closed
+          && !t.disposed
+          && !this.sessionResyncInFlight.has(ev.sessionId)
+        ) {
+          this.sessionResyncInFlight.add(ev.sessionId);
+          void this.loadSessionDetail(ev.sessionId)
+            .catch(() => {})
+            .finally(() => {
+              this.sessionResyncInFlight.delete(ev.sessionId);
+            });
         }
         if (!isDuplicateDurable && prevMessages && prevMessages.length > 0 && (ev.type === 'session.deleted' || ev.type === 'session.rewound')) {
           const remainingIds = new Set((getOwn(nextState.messagesBySession, ev.sessionId) ?? []).map((m) => m.id));
@@ -572,12 +732,7 @@ export class GoodVibesClient {
         if (!isDuplicateDurable) {
           const emitEnv = this.deduplicateDeltaForSubscribers(frame.envelope);
           if (emitEnv) {
-            if (this.options.onEvent) {
-              try { this.options.onEvent(emitEnv); } catch { /* isolate observer errors */ }
-            }
-            for (const fn of [...this.eventListeners]) {
-              try { fn(emitEnv); } catch { /* isolate observer errors */ }
-            }
+            this.dispatchEventToListeners(emitEnv);
           }
         }
         break;
@@ -1114,6 +1269,7 @@ export class GoodVibesClient {
     this.streamBudget.reset();
     this.deliveredDeltaLen.clear();
     this.deliveredThinkingLen.clear();
+    this.sessionResyncInFlight.clear();
   }
 
   async logout(): Promise<void> {
@@ -1125,10 +1281,11 @@ export class GoodVibesClient {
     this.authToken = undefined;
     t.relayOptions = undefined;
     this.boundEndpointKeys = new Set();
+    this.ptyBuffers.clear();
     this.teardownTransport('Client logged out');
     t.reconnectAttempt = 0;
     t.hasOpenedWsOnce = false;
-    this.setState(createInitialClientState());
+    this.setState(createInitialClientState(), true);
     if (wasRelay || !logoutBase || t.disposed) {
       return;
     }
@@ -1150,7 +1307,7 @@ export class GoodVibesClient {
 
   disconnect(): void {
     this.teardownTransport('Client disconnected');
-    this.setState({ ...this.transport.state, connection: 'disconnected' });
+    this.setState({ ...this.transport.state, connection: 'disconnected' }, true);
   }
 
   /**
@@ -1167,8 +1324,9 @@ export class GoodVibesClient {
     this.boundEndpointKeys = new Set();
     t.routeSelector = new MultiRouteSelector();
     t.activeRoute = null;
+    this.ptyBuffers.clear();
     this.teardownTransport('Client disposed');
-    this.setState({ ...t.state, connection: 'disconnected' });
+    this.setState({ ...t.state, connection: 'disconnected' }, true);
     this.listeners.clear();
     this.eventListeners.clear();
   }

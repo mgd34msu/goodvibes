@@ -44,10 +44,15 @@ import { redactExportText, redactLocalText, redactValue, type ExportRedactionCon
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
-  isPublicSuffix,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import type { PreviewTunnelSession, PreviewTunnelTarget } from './preview-tunnel.ts';
+import {
+  isValidWildcardOriginPattern,
+  SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES,
+} from './ws-auth-cache.ts';
+
+export { isValidWildcardOriginPattern, SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES };
 
 export const FORBIDDEN_WORKSPACE_PREFIXES = [
   '/etc/',
@@ -72,41 +77,6 @@ export function validateWorkspacePath(rawPath: string): string {
     }
   }
   return resolved;
-}
-
-export const SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES: ReadonlySet<string> = new Set([
-  'amazonaws.com',
-  'railway.app',
-  'ts.net',
-  'ngrok.io',
-  'ngrok-free.app',
-  'ngrok.app',
-  'trycloudflare.com',
-  'nip.io',
-  'sslip.io',
-  'xip.io',
-  'koyeb.app',
-  'glitch.me',
-  'replit.dev',
-  'replit.app',
-  'azurestaticapps.net',
-  'duckdns.org',
-]);
-
-export function isValidWildcardOriginPattern(entry: string): boolean {
-  const clean = entry.trim().toLowerCase().replace(/\/+$/, '');
-  if (!clean.includes('*')) return true; // not a wildcard
-  // Wildcards MUST use https://*.<domain> (never http://*.foo or bare multi-wildcard)
-  const suffix = clean.startsWith('https://*.')
-    ? clean.slice('https://*.'.length)
-    : clean.startsWith('*.')
-      ? clean.slice(2)
-      : '';
-  if (!suffix || suffix.includes('*') || suffix.includes(':') || suffix.includes('/')) return false;
-  if (isPublicSuffix(suffix) || SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES.has(suffix)) return false;
-  const labels = suffix.split('.');
-  // Require at least 2 non-empty domain labels after `*.` (e.g. `*.example.com`, `*.tailnet.ts.net`), blocking `*.com`, trailing/double dots, & public suffixes
-  return labels.length >= 2 && labels.every((l) => /^[a-z0-9-]+$/.test(l));
 }
 
 /**
@@ -419,6 +389,8 @@ export interface WsData {
   boundPort?: number | undefined;
   outbox?: WebSocketOutbox | undefined;
   closeSocket?: ((code: number, reason: string) => void) | undefined;
+  invalidateAuthCache?: (() => void) | undefined;
+  refreshAuthCache?: ((principal: AuthPrincipal) => void) | undefined;
   handlers?: {
     readonly onMessage: (raw: string) => Promise<void>;
     readonly onClose: () => void;
@@ -1588,6 +1560,8 @@ export interface DaemonAuthManager {
   readonly BROWSER_SESSION_TTL_MS: number;
   getWsEventsDropped(): number;
   incrementWsEventsDropped(): void;
+  getAuthCacheGeneration(): number;
+  invalidateAuthCache(): void;
   authorizeDaemonRpc(principal: AuthPrincipal, method: string, riskClass: RiskClass): string | null;
   severRevokedRelayPipes(reason?: string): number;
   disconnectSseDevice(deviceId?: string, authKind?: DeviceAuthKind): void;
@@ -1654,6 +1628,8 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   const MAX_BROWSER_SESSIONS_PER_DEVICE = 16;
   const BROWSER_SESSION_TTL_MS = deps.browserSessionTtlMs;
   let wsEventsDropped = 0;
+  let authCacheGeneration = 0;
+  const invalidateAuthCache = (): void => { authCacheGeneration += 1; };
   // Single-use `gvcont_` continuation tokens & pre-authenticated relay headers bound once per Headers instance
   const redeemedContinuationsByHeaders = new WeakMap<Headers, ResolvedRequestAuth>();
   const boundResolvedAuthByHeaders = new WeakMap<Headers, ResolvedRequestAuth>();
@@ -1674,6 +1650,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     );
 
   const severRevokedRelayPipes = (reason = 'revoked'): number => {
+    invalidateAuthCache();
     const svc = deps.getRemoteAccessService();
     if (svc) {
       svc.revokeExpiredPairingRelayCodes();
@@ -1716,6 +1693,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   };
 
   const disconnectWsDevice = (deviceId?: string, authKind?: DeviceAuthKind): void => {
+    invalidateAuthCache();
     for (const entry of [...activeDeviceWsEntries]) {
       if (authKind !== undefined && entry.authKind !== authKind) continue;
       if (deviceId === undefined || entry.deviceId === deviceId) {
@@ -1729,6 +1707,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   };
 
   const revokeCookieConnections = (cookieId: string): void => {
+    invalidateAuthCache();
     for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
       if (ticketVal.cookieId === cookieId) {
         wsTickets.delete(ticketKey);
@@ -1775,6 +1754,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   };
 
   const revokeBrowserSessions = (deviceId?: string, authKind?: DeviceAuthKind): void => {
+    invalidateAuthCache();
     for (const [cookieId, entry] of [...browserSessions.entries()]) {
       if (!entry.deviceId) continue;
       if (authKind !== undefined && authKindForStoredEntry(entry) !== authKind) continue;
@@ -2364,6 +2344,8 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     BROWSER_SESSION_TTL_MS,
     getWsEventsDropped: () => wsEventsDropped,
     incrementWsEventsDropped: () => { wsEventsDropped += 1; },
+    getAuthCacheGeneration: () => authCacheGeneration,
+    invalidateAuthCache,
     authorizeDaemonRpc,
     severRevokedRelayPipes,
     disconnectSseDevice,

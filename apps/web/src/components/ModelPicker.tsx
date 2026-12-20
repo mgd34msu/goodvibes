@@ -1,8 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronRight, Cpu, Search, Sparkles, X } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucide-react';
+import { rankModels, rankProviders, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
+
+export const PINNED_MODELS_STORAGE_KEY = 'gv_pinned_models';
+export const RECENT_MODELS_STORAGE_KEY = 'gv_recent_models';
+const MAX_RECENT_MODELS = 8;
+
+const SUBSCRIPTION_PROVIDER_IDS = new Set([
+  'anthropic',
+  'openai',
+  'github-copilot',
+  'google',
+  'gemini',
+  'claude-code',
+  'codex',
+]);
 
 export interface ProviderCatalogEntry {
   readonly id: string;
@@ -11,6 +26,7 @@ export interface ProviderCatalogEntry {
   readonly defaultModels?: readonly string[] | undefined;
   readonly apiKeyEnv?: string | undefined;
   readonly configured: boolean;
+  readonly subscriptionProvider?: boolean | undefined;
 }
 
 export function resolveProviderDisplayName(entry: Pick<ProviderCatalogEntry, 'id' | 'displayName' | 'name'>): string {
@@ -20,6 +36,26 @@ export function resolveProviderDisplayName(entry: Pick<ProviderCatalogEntry, 'id
       ? entry.name.trim()
       : '';
   return candidate || entry.id;
+}
+
+function loadStoredModelList(key: string): string[] {
+  const raw = safeGetLocalStorage(key);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string' && item.trim() && !seen.has(item.trim())) {
+        seen.add(item.trim());
+        out.push(item.trim());
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 function shouldAutoFocusModelSearch(): boolean {
@@ -62,10 +98,38 @@ export function ModelPicker(props: {
   const [catalogByProvider, setCatalogByProvider] = useState<Record<string, string[]>>({});
   const [discoveredByProvider, setDiscoveredByProvider] = useState<Record<string, string[]>>({});
   const [discovering, setDiscovering] = useState(false);
+  const [pinnedModels, setPinnedModels] = useState<string[]>(() => loadStoredModelList(PINNED_MODELS_STORAGE_KEY));
+  const [recentModels, setRecentModels] = useState<string[]>(() => loadStoredModelList(RECENT_MODELS_STORAGE_KEY));
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const prevClientRef = useRef<GoodVibesClient | null>(client);
   const discoverGenRef = useRef(0);
+
+  const pinnedSet = useMemo(() => new Set(pinnedModels), [pinnedModels]);
+
+  const togglePinModel = useCallback((modelId: string): void => {
+    const trimmed = modelId.trim();
+    if (!trimmed) return;
+    setPinnedModels((prev) => {
+      const next = prev.includes(trimmed)
+        ? prev.filter((id) => id !== trimmed)
+        : [trimmed, ...prev];
+      safeSetLocalStorage(PINNED_MODELS_STORAGE_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, []);
+
+  const recordAndSelectModel = useCallback((modelId: string): void => {
+    const trimmed = modelId.trim();
+    if (!trimmed) return;
+    setRecentModels((prev) => {
+      const next = [trimmed, ...prev.filter((id) => id !== trimmed)].slice(0, MAX_RECENT_MODELS);
+      safeSetLocalStorage(RECENT_MODELS_STORAGE_KEY, JSON.stringify(next));
+      return next;
+    });
+    onSelectModel(trimmed);
+    onClose();
+  }, [onSelectModel, onClose]);
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
@@ -85,6 +149,8 @@ export function ModelPicker(props: {
       setDiscovering(false);
       return undefined;
     }
+    setPinnedModels(loadStoredModelList(PINNED_MODELS_STORAGE_KEY));
+    setRecentModels(loadStoredModelList(RECENT_MODELS_STORAGE_KEY));
     if (!client) return undefined;
     const reqClient = client;
     let cancelled = false;
@@ -107,14 +173,21 @@ export function ModelPicker(props: {
       reqClient.call<{ models: Array<{ id: string; provider: string }>; stale?: boolean }>('models.catalog', {}).catch(() => null),
     ]).then(([provRes, catRes]) => {
       if (cancelled || activeClientRef.current !== reqClient) return;
-      setProviders(provRes.providers ?? []);
+      const list = provRes.providers ?? [];
+      setProviders(list);
       if (catRes) applyCatalogModels(catRes.models);
       const currentProv = currentModel.includes('/') ? currentModel.split('/')[0] : undefined;
-      if (currentProv && provRes.providers?.some((p) => p.id === currentProv)) {
+      if (currentProv && list.some((p) => p.id === currentProv)) {
         setSelectedProviderId(currentProv);
       } else {
-        const firstCfg = provRes.providers?.find((p) => p.configured);
-        setSelectedProviderId(firstCfg?.id ?? provRes.providers?.[0]?.id ?? null);
+        const ranked = rankProviders(
+          list.map((p) => ({
+            ...p,
+            displayName: resolveProviderDisplayName(p),
+            subscriptionProvider: p.subscriptionProvider ?? SUBSCRIPTION_PROVIDER_IDS.has(p.id.toLowerCase()),
+          })),
+        );
+        setSelectedProviderId(ranked[0]?.id ?? null);
       }
       if (!catRes || catRes.stale) {
         const reqGen = ++discoverGenRef.current;
@@ -152,12 +225,16 @@ export function ModelPicker(props: {
           configured: true,
         }]
       : [];
-    const sorted = [...providers].sort(
-      (a, b) => Number(b.configured) - Number(a.configured)
-        || resolveProviderDisplayName(a).localeCompare(resolveProviderDisplayName(b)),
+    const ranked = rankProviders(
+      providers.map((p) => ({
+        ...p,
+        displayName: resolveProviderDisplayName(p),
+        subscriptionProvider: p.subscriptionProvider ?? SUBSCRIPTION_PROVIDER_IDS.has(p.id.toLowerCase()),
+      })),
+      q,
     );
-    return [...synthEntry, ...sorted];
-  }, [providers, catalogByProvider]);
+    return [...synthEntry, ...ranked];
+  }, [providers, catalogByProvider, q]);
 
   const filteredProviders = useMemo(() => {
     if (!q) return allProviders;
@@ -175,22 +252,8 @@ export function ModelPicker(props: {
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default' });
-
-  // Capture-phase Escape so closing ModelPicker NEVER cancels an active turn in App.tsx
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
+  // Route Escape dismissal centrally through `useModalFocusTrap({ onEscape })`
+  useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default', onEscape: onClose });
 
   const configuredProviderIds = useMemo(() => {
     const set = new Set<string>(['multi']);
@@ -200,40 +263,133 @@ export function ModelPicker(props: {
     return set;
   }, [providers]);
 
+  const subscriptionProviderIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of providers) {
+      if (p.subscriptionProvider ?? SUBSCRIPTION_PROVIDER_IDS.has(p.id.toLowerCase())) {
+        set.add(p.id.toLowerCase());
+      }
+    }
+    return set;
+  }, [providers]);
+
   const visibleModels = useMemo(() => {
     if (q) {
-      // Cross-provider strict bare-model-name search: multi-provider synthetic first,
-      // then configured/ready providers before unconfigured providers.
-      const out: string[] = [];
+      // Cross-provider strict bare-model-name search ranked deterministically via `rankModels`:
+      // Multi-provider synthetic first, then Configured > Subscription > Pinned > Recent > Match > Alphabetical.
+      const synthMatches: string[] = [];
       const seen = new Set<string>();
       const synthList = catalogByProvider['multi'] ?? [];
       for (const m of synthList) {
         const qualified = m.includes('/') ? m : `multi/${m}`;
         if (extractBareWebModelName('multi', qualified).toLowerCase().includes(q) && !seen.has(qualified)) {
           seen.add(qualified);
-          out.push(qualified);
+          synthMatches.push(qualified);
         }
       }
+      const candidates: Array<{
+        readonly id: string;
+        readonly name: string;
+        readonly provider: string;
+        readonly configured: boolean;
+        readonly subscriptionProvider: boolean;
+      }> = [];
       for (const p of allProviders) {
         if (p.id === 'multi') continue;
-        const list = [...new Set([...(discoveredByProvider[p.id] ?? []), ...(catalogByProvider[p.id.toLowerCase()] ?? []), ...(p.defaultModels ?? [])])];
+        const pidLower = p.id.toLowerCase();
+        const list = [...new Set([...(discoveredByProvider[p.id] ?? []), ...(catalogByProvider[pidLower] ?? []), ...(p.defaultModels ?? [])])];
         for (const m of list) {
           const qualified = m.includes('/') ? m : `${p.id}/${m}`;
-          if (extractBareWebModelName(p.id, qualified).toLowerCase().includes(q) && !seen.has(qualified)) {
+          const bare = extractBareWebModelName(p.id, qualified);
+          if (bare.toLowerCase().includes(q) && !seen.has(qualified)) {
             seen.add(qualified);
-            out.push(qualified);
+            candidates.push({
+              id: qualified,
+              name: bare,
+              provider: p.id,
+              configured: p.configured,
+              subscriptionProvider: subscriptionProviderIds.has(pidLower),
+            });
           }
         }
       }
+      const rankedCandidates = rankModels(candidates, {
+        query: q,
+        pinnedIds: pinnedSet,
+        recentOrder: recentModels,
+      }).map((c) => c.id);
+      const out = [...synthMatches, ...rankedCandidates];
       if (out.length > 0) return out;
     }
     if (!activeProvider) return [];
+    const pidLower = activeProvider.id.toLowerCase();
     const discovered = discoveredByProvider[activeProvider.id] ?? [];
-    const catalog = catalogByProvider[activeProvider.id.toLowerCase()] ?? [];
-    return [...new Set([...discovered, ...catalog, ...(activeProvider.defaultModels ?? [])])];
-  }, [activeProvider, allProviders, discoveredByProvider, catalogByProvider, q]);
+    const catalog = catalogByProvider[pidLower] ?? [];
+    const rawList = [...new Set([...discovered, ...catalog, ...(activeProvider.defaultModels ?? [])])];
+    return rankModels(
+      rawList.map((m) => {
+        const qualified = m.includes('/') ? m : `${activeProvider.id}/${m}`;
+        return {
+          id: qualified,
+          raw: m,
+          name: extractBareWebModelName(activeProvider.id, qualified),
+          provider: activeProvider.id,
+          configured: activeProvider.configured,
+          subscriptionProvider: subscriptionProviderIds.has(pidLower),
+        };
+      }),
+      {
+        pinnedIds: pinnedSet,
+        recentOrder: recentModels,
+      },
+    ).map((entry) => entry.raw);
+  }, [
+    activeProvider,
+    allProviders,
+    discoveredByProvider,
+    catalogByProvider,
+    pinnedSet,
+    recentModels,
+    subscriptionProviderIds,
+    q,
+  ]);
+
+  const visibleRecentOnly = useMemo(
+    () => recentModels.filter((id) => !pinnedSet.has(id)),
+    [recentModels, pinnedSet],
+  );
 
   if (!open) return null;
+
+  const renderQuickModelRow = (qualified: string, badge?: string) => {
+    const isSelected = currentModel === qualified;
+    const isPinned = pinnedSet.has(qualified);
+    return (
+      <div key={`${badge ?? 'm'}:${qualified}`} className="gv-row" style={{ gap: 4 }}>
+        <button
+          type="button"
+          className={`gv-nav-item ${isSelected ? 'active' : ''}`}
+          style={{ flex: 1, minWidth: 0 }}
+          onClick={() => recordAndSelectModel(qualified)}
+        >
+          <code className="gv-truncate">{qualified}</code>
+          <span className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
+            {badge && <span className="gv-pill">{badge}</span>}
+            {isSelected && <Check size={13} className="gv-text-success" />}
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`gv-icon-btn ${isPinned ? 'active' : ''}`}
+          title={isPinned ? 'Unpin model' : 'Pin model'}
+          aria-label={isPinned ? `Unpin ${qualified}` : `Pin ${qualified}`}
+          onClick={() => togglePinModel(qualified)}
+        >
+          <Pin size={11} />
+        </button>
+      </div>
+    );
+  };
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
@@ -332,27 +488,52 @@ export function ModelPicker(props: {
               )}
             </div>
             <div className="gv-model-list">
+              {!q && pinnedModels.length > 0 && (
+                <div style={{ marginBottom: 6 }}>
+                  <div className="gv-section-label gv-row" style={{ gap: 4, padding: '2px 6px' }}>
+                    <Pin size={11} /> Pinned ({pinnedModels.length})
+                  </div>
+                  {pinnedModels.map((m) => renderQuickModelRow(m, 'pinned'))}
+                </div>
+              )}
+              {!q && visibleRecentOnly.length > 0 && (
+                <div style={{ marginBottom: 6 }}>
+                  <div className="gv-section-label gv-row" style={{ gap: 4, padding: '2px 6px' }}>
+                    <Clock size={11} /> Recent ({visibleRecentOnly.length})
+                  </div>
+                  {visibleRecentOnly.map((m) => renderQuickModelRow(m, 'recent'))}
+                </div>
+              )}
               {visibleModels.map((model) => {
                 const qualified = model.includes('/') ? model : `${activeProvider?.id ?? ''}/${model}`;
                 const modelProvider = qualified.includes('/') ? qualified.split('/')[0]!.toLowerCase() : (activeProvider?.id.toLowerCase() ?? '');
                 const isReady = configuredProviderIds.has(modelProvider);
                 const isSelected = currentModel === qualified || currentModel === model;
+                const isPinned = pinnedSet.has(qualified);
                 return (
-                  <button
-                    key={qualified}
-                    type="button"
-                    className={`gv-nav-item ${isSelected ? 'active' : ''}`}
-                    onClick={() => {
-                      onSelectModel(qualified);
-                      onClose();
-                    }}
-                  >
-                    <code className="gv-truncate">{qualified}</code>
-                    <span className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
-                      {q && isReady && <span className="gv-pill gv-pill-ok">ready</span>}
-                      {isSelected && <Check size={13} className="gv-text-success" />}
-                    </span>
-                  </button>
+                  <div key={qualified} className="gv-row" style={{ gap: 4 }}>
+                    <button
+                      type="button"
+                      className={`gv-nav-item ${isSelected ? 'active' : ''}`}
+                      style={{ flex: 1, minWidth: 0 }}
+                      onClick={() => recordAndSelectModel(qualified)}
+                    >
+                      <code className="gv-truncate">{qualified}</code>
+                      <span className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
+                        {q && isReady && <span className="gv-pill gv-pill-ok">ready</span>}
+                        {isSelected && <Check size={13} className="gv-text-success" />}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`gv-icon-btn ${isPinned ? 'active' : ''}`}
+                      title={isPinned ? 'Unpin model' : 'Pin model'}
+                      aria-label={isPinned ? `Unpin ${qualified}` : `Pin ${qualified}`}
+                      onClick={() => togglePinModel(qualified)}
+                    >
+                      <Pin size={11} />
+                    </button>
+                  </div>
                 );
               })}
               {visibleModels.length === 0 && (
@@ -367,8 +548,7 @@ export function ModelPicker(props: {
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!customModel.trim()) return;
-                onSelectModel(customModel.trim());
-                onClose();
+                recordAndSelectModel(customModel.trim());
               }}
             >
               <input

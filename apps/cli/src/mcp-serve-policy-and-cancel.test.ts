@@ -355,8 +355,8 @@ describe('mcp serve policy and cancel', () => {
         standaloneDaemonOptions: { dataDir },
       });
 
-      // Wait until mcp serve has installed its console diversions
-      await flushMicrotasks();
+      // Wait until mcp serve has loaded lazily and installed its console diversions
+      await waitUntil(() => console.log !== origLog, 'mcp serve console diversion');
       expect(console.log).not.toBe(origLog);
       expect(console.info).not.toBe(origInfo);
       expect(console.debug).not.toBe(origDebug);

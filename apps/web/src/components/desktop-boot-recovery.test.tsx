@@ -1,0 +1,666 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { act, useEffect, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
+import { ConnectionGate } from './Overlays.tsx';
+
+function flushMicrotasks(): Promise<void> {
+  return Promise.resolve().then(() => Promise.resolve()).then(() => Promise.resolve());
+}
+
+interface ListenerRecord {
+  readonly fn: (ev: MiniEvent) => void;
+  readonly capture: boolean;
+}
+
+class MiniEvent {
+  readonly type: string;
+  readonly bubbles: boolean;
+  readonly cancelable: boolean;
+  readonly detail: unknown;
+  defaultPrevented = false;
+  propagationStopped = false;
+  immediatePropagationStopped = false;
+  target: unknown = null;
+  currentTarget: unknown = null;
+
+  constructor(type: string, init?: { bubbles?: boolean; cancelable?: boolean; detail?: unknown }) {
+    this.type = type;
+    this.bubbles = init?.bubbles ?? true;
+    this.cancelable = init?.cancelable ?? true;
+    this.detail = init?.detail;
+  }
+
+  preventDefault(): void {
+    this.defaultPrevented = true;
+  }
+
+  stopPropagation(): void {
+    this.propagationStopped = true;
+  }
+
+  stopImmediatePropagation(): void {
+    this.propagationStopped = true;
+    this.immediatePropagationStopped = true;
+  }
+}
+
+class MiniNode {
+  readonly nodeType: number;
+  readonly nodeName: string;
+  readonly childNodes: MiniNode[] = [];
+  parentNode: MiniNode | null = null;
+  ownerDocument: MiniDocument | null;
+  nodeValue: string | null = null;
+  private readonly listeners = new Map<string, ListenerRecord[]>();
+
+  constructor(nodeType: number, nodeName: string, ownerDocument: MiniDocument | null) {
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = ownerDocument;
+  }
+
+  get parentElement(): MiniElement | null {
+    return this.parentNode instanceof MiniElement ? this.parentNode : null;
+  }
+
+  get firstChild(): MiniNode | null {
+    return this.childNodes[0] ?? null;
+  }
+
+  get lastChild(): MiniNode | null {
+    return this.childNodes[this.childNodes.length - 1] ?? null;
+  }
+
+  get nextSibling(): MiniNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+  }
+
+  get textContent(): string {
+    if (this.nodeType === 3) return this.nodeValue ?? '';
+    return this.childNodes.map((c) => c.textContent).join('');
+  }
+
+  set textContent(v: string) {
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes.length = 0;
+    if (v && this.ownerDocument) this.appendChild(new MiniText(v, this.ownerDocument));
+  }
+
+  appendChild<T extends MiniNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+
+  insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = this.childNodes.indexOf(ref);
+    child.parentNode = this;
+    if (idx === -1) this.childNodes.push(child);
+    else this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+
+  removeChild<T extends MiniNode>(child: T): T {
+    const idx = this.childNodes.indexOf(child);
+    if (idx !== -1) {
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  addEventListener(type: string, fn: (ev: MiniEvent) => void, options?: boolean | { capture?: boolean }): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    const list = this.listeners.get(type) ?? [];
+    if (!list.some((r) => r.fn === fn && r.capture === capture)) list.push({ fn, capture });
+    this.listeners.set(type, list);
+  }
+
+  removeEventListener(type: string, fn: (ev: MiniEvent) => void, options?: boolean | { capture?: boolean }): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.findIndex((r) => r.fn === fn && r.capture === capture);
+    if (idx !== -1) list.splice(idx, 1);
+  }
+
+  invokeListeners(ev: MiniEvent, capture: boolean): void {
+    const list = this.listeners.get(ev.type);
+    if (!list) return;
+    ev.currentTarget = this;
+    for (const rec of [...list]) {
+      if (rec.capture !== capture) continue;
+      rec.fn(ev);
+      if (ev.immediatePropagationStopped) return;
+    }
+  }
+
+  dispatchEvent(ev: MiniEvent): boolean {
+    ev.target = this;
+    const path: MiniNode[] = [];
+    let cur: MiniNode | null = this;
+    while (cur) {
+      path.push(cur);
+      cur = cur.parentNode;
+    }
+    const win = this.ownerDocument?.defaultView ?? null;
+    if (win) {
+      win.invokeListeners(ev, true);
+      if (ev.immediatePropagationStopped || ev.propagationStopped) return !ev.defaultPrevented;
+    }
+    for (let i = path.length - 1; i >= 0; i -= 1) {
+      path[i]!.invokeListeners(ev, true);
+      if (ev.immediatePropagationStopped || ev.propagationStopped) return !ev.defaultPrevented;
+    }
+    for (let i = 0; i < path.length; i += 1) {
+      if (i > 0 && !ev.bubbles) break;
+      path[i]!.invokeListeners(ev, false);
+      if (ev.immediatePropagationStopped || ev.propagationStopped) return !ev.defaultPrevented;
+    }
+    if (win && ev.bubbles) win.invokeListeners(ev, false);
+    return !ev.defaultPrevented;
+  }
+}
+
+class MiniText extends MiniNode {
+  constructor(data: string, doc: MiniDocument) {
+    super(3, '#text', doc);
+    this.nodeValue = data;
+  }
+  get data(): string {
+    return this.nodeValue ?? '';
+  }
+  set data(v: string) {
+    this.nodeValue = v;
+  }
+}
+
+class MiniComment extends MiniNode {
+  constructor(data: string, doc: MiniDocument) {
+    super(8, '#comment', doc);
+    this.nodeValue = data;
+  }
+}
+
+class MiniElement extends MiniNode {
+  readonly tagName: string;
+  readonly namespaceURI: string;
+  readonly style: Record<string, string> = {};
+  readonly attributes = new Map<string, string>();
+  disabled = false;
+  hidden = false;
+  value = '';
+  type = '';
+  placeholder = '';
+
+  constructor(tagName: string, doc: MiniDocument, ns = 'http://www.w3.org/1999/xhtml') {
+    super(1, tagName.toUpperCase(), doc);
+    this.tagName = tagName.toUpperCase();
+    this.namespaceURI = ns;
+  }
+
+  get className(): string {
+    return this.attributes.get('class') ?? '';
+  }
+  set className(v: string) {
+    this.attributes.set('class', v);
+  }
+
+  setAttribute(name: string, value: string): void {
+    const k = name.toLowerCase();
+    this.attributes.set(k, String(value));
+    if (k === 'disabled') this.disabled = true;
+    if (k === 'value') this.value = String(value);
+    if (k === 'type') this.type = String(value);
+    if (k === 'placeholder') this.placeholder = String(value);
+  }
+
+  removeAttribute(name: string): void {
+    const k = name.toLowerCase();
+    this.attributes.delete(k);
+    if (k === 'disabled') this.disabled = false;
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name.toLowerCase()) ?? null;
+  }
+
+  click(): void {
+    if (this.disabled) return;
+    this.dispatchEvent(new MiniEvent('click', { bubbles: true, cancelable: true }));
+  }
+}
+
+class MiniIFrameElement extends MiniElement {}
+
+class MiniWindow {
+  readonly document: MiniDocument;
+  readonly Node = MiniNode;
+  readonly HTMLElement = MiniElement;
+  readonly HTMLIFrameElement = MiniIFrameElement;
+  readonly location = {
+    href: 'tauri://localhost/',
+    origin: 'tauri://localhost',
+    protocol: 'tauri:',
+    host: 'localhost',
+    hostname: 'localhost',
+    pathname: '/',
+    search: '',
+    hash: '#/chat',
+  };
+  readonly __TAURI_INTERNALS__?: {
+    invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+  };
+  private readonly listeners = new Map<string, ListenerRecord[]>();
+
+  constructor(invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>) {
+    this.document = new MiniDocument(this);
+    if (invoke) this.__TAURI_INTERNALS__ = { invoke };
+  }
+
+  addEventListener(type: string, fn: (ev: MiniEvent) => void, options?: boolean | { capture?: boolean }): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    const list = this.listeners.get(type) ?? [];
+    if (!list.some((r) => r.fn === fn && r.capture === capture)) list.push({ fn, capture });
+    this.listeners.set(type, list);
+  }
+
+  removeEventListener(type: string, fn: (ev: MiniEvent) => void, options?: boolean | { capture?: boolean }): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.findIndex((r) => r.fn === fn && r.capture === capture);
+    if (idx !== -1) list.splice(idx, 1);
+  }
+
+  invokeListeners(ev: MiniEvent, capture: boolean): void {
+    const list = this.listeners.get(ev.type);
+    if (!list) return;
+    ev.currentTarget = this;
+    for (const rec of [...list]) {
+      if (rec.capture !== capture) continue;
+      rec.fn(ev);
+      if (ev.immediatePropagationStopped) return;
+    }
+  }
+
+  dispatchEvent(ev: MiniEvent | Event): boolean {
+    const mini = ev instanceof MiniEvent
+      ? ev
+      : new MiniEvent(ev.type, {
+          bubbles: ev.bubbles,
+          cancelable: ev.cancelable,
+          detail: 'detail' in ev ? (ev as CustomEvent<unknown>).detail : undefined,
+        });
+    this.invokeListeners(mini, true);
+    if (!mini.immediatePropagationStopped && !mini.propagationStopped) {
+      this.invokeListeners(mini, false);
+    }
+    return !mini.defaultPrevented;
+  }
+}
+
+class MiniDocument extends MiniNode {
+  readonly documentElement: MiniElement;
+  readonly body: MiniElement;
+  readonly head: MiniElement;
+  readonly defaultView: MiniWindow;
+
+  constructor(win: MiniWindow) {
+    super(9, '#document', null);
+    this.ownerDocument = this;
+    this.defaultView = win;
+    this.documentElement = new MiniElement('html', this);
+    this.head = new MiniElement('head', this);
+    this.body = new MiniElement('body', this);
+    this.appendChild(this.documentElement);
+    this.documentElement.appendChild(this.head);
+    this.documentElement.appendChild(this.body);
+  }
+
+  createElement(tag: string): MiniElement {
+    return new MiniElement(tag, this);
+  }
+
+  createElementNS(ns: string, tag: string): MiniElement {
+    return new MiniElement(tag, this, ns);
+  }
+
+  createTextNode(text: string): MiniText {
+    return new MiniText(text, this);
+  }
+
+  createComment(text: string): MiniComment {
+    return new MiniComment(text, this);
+  }
+}
+
+function findElements(root: MiniNode, predicate: (el: MiniElement) => boolean): MiniElement[] {
+  const out: MiniElement[] = [];
+  const walk = (node: MiniNode): void => {
+    for (const child of node.childNodes) {
+      if (child instanceof MiniElement) {
+        if (predicate(child)) out.push(child);
+        walk(child);
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
+function findButtonByText(root: MiniNode, text: string): MiniElement {
+  const hit = findElements(root, (el) => el.tagName === 'BUTTON' && el.textContent.includes(text))[0];
+  if (!hit) throw new Error(`Button containing "${text}" not found in "${root.textContent}"`);
+  return hit;
+}
+
+function toDomContainer(el: unknown): Element {
+  return el as Element;
+}
+
+const origGlobals = {
+  window: (globalThis as { window?: unknown }).window,
+  document: (globalThis as { document?: unknown }).document,
+  HTMLElement: (globalThis as { HTMLElement?: unknown }).HTMLElement,
+  Node: (globalThis as { Node?: unknown }).Node,
+  Event: (globalThis as { Event?: unknown }).Event,
+  IS_REACT_ACT_ENVIRONMENT: (globalThis as { IS_REACT_ACT_ENVIRONMENT?: unknown }).IS_REACT_ACT_ENVIRONMENT,
+};
+
+function installDom(invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>): {
+  readonly win: MiniWindow;
+  readonly doc: MiniDocument;
+  readonly rootEl: MiniElement;
+} {
+  const win = new MiniWindow(invoke);
+  const doc = win.document;
+  const rootEl = doc.createElement('div');
+  doc.body.appendChild(rootEl);
+  const g = globalThis as Record<string, unknown>;
+  g['window'] = win;
+  g['document'] = doc;
+  g['HTMLElement'] = MiniElement;
+  g['Node'] = MiniNode;
+  g['IS_REACT_ACT_ENVIRONMENT'] = true;
+  return { win, doc, rootEl };
+}
+
+afterEach(() => {
+  const g = globalThis as Record<string, unknown>;
+  for (const [k, v] of Object.entries(origGlobals)) {
+    if (v === undefined) delete g[k];
+    else g[k] = v;
+  }
+});
+
+describe('WL-P1-G4-02: Desktop Boot Recovery panel in ConnectionGate', () => {
+  test('does not render Desktop Boot Recovery panel in non-Tauri browser environments', () => {
+    installDom();
+    const html = renderToStaticMarkup(
+      <ConnectionGate connection="disconnected" lastError="ECONNREFUSED" onReconnect={() => {}} />,
+    );
+    expect(html).not.toContain('Desktop Boot Recovery');
+    expect(html).not.toContain('Restart Local Daemon');
+  });
+
+  test('renders diagnostics, updates on goodvibes:daemon-boot-error, and restarts + reconnects on button click', async () => {
+    const invoked: string[] = [];
+    const reconnects: Array<{ readonly wsUrl: string; readonly token: string }> = [];
+    let restartShouldSucceed = false;
+
+    const { win, doc, rootEl } = installDom(async (cmd) => {
+      invoked.push(cmd);
+      if (cmd === 'get_daemon_boot_diagnostics') {
+        return {
+          logPath: '/home/dev/.goodvibes/v4/logs/desktop-daemon-boot.log',
+          lastError: 'Daemon exited with code 1',
+          tailLines: ['[100] Launching local daemon', '[101] Fatal: SQLite locked'],
+          daemonAlive: false,
+        };
+      }
+      if (cmd === 'restart_local_daemon') {
+        if (!restartShouldSucceed) {
+          return {
+            ok: false,
+            message: 'Restart attempt failed: port 4878 busy',
+            url: null,
+            wsUrl: null,
+            logPath: '/home/dev/.goodvibes/v4/logs/desktop-daemon-boot.log',
+            lastError: 'Port 4878 busy',
+            tailLines: ['[102] Launching local daemon', '[103] Error: EADDRINUSE 127.0.0.1:4878'],
+            daemonAlive: false,
+          };
+        }
+        return {
+          ok: true,
+          message: 'Started goodvibes-daemon (pid 7777)',
+          url: 'http://127.0.0.1:4878',
+          wsUrl: 'ws://127.0.0.1:4878/ws',
+          logPath: '/home/dev/.goodvibes/v4/logs/desktop-daemon-boot.log',
+          lastError: null,
+          tailLines: ['[104] GoodVibes daemon listening on 127.0.0.1:4878'],
+          daemonAlive: true,
+        };
+      }
+      if (cmd === 'discover_daemon') {
+        return {
+          pid: 7777,
+          host: '127.0.0.1',
+          port: 4878,
+          url: 'http://127.0.0.1:4878',
+          wsUrl: 'ws://127.0.0.1:4878/ws',
+          token: 'recovered_tok',
+        };
+      }
+      return null;
+    });
+
+    const root = createRoot(toDomContainer(rootEl));
+    try {
+      await act(async () => {
+        root.render(
+          <ConnectionGate
+            connection="disconnected"
+            lastError="Connection refused"
+            onReconnect={(wsUrl, token) => reconnects.push({ wsUrl, token })}
+          />,
+        );
+        await flushMicrotasks();
+      });
+
+      expect(doc.body.textContent).toContain('Desktop Boot Recovery');
+      expect(doc.body.textContent).toContain('Daemon exited with code 1');
+      expect(doc.body.textContent).toContain('desktop-daemon-boot.log');
+      expect(doc.body.textContent).toContain('[101] Fatal: SQLite locked');
+
+      // Live boot error push updates immediately
+      await act(async () => {
+        win.dispatchEvent(
+          new CustomEvent('goodvibes:daemon-boot-error', {
+            detail: {
+              message: 'Binary missing in PATH',
+              logTail: '[105] Boot error: binary missing',
+            },
+          }),
+        );
+        await flushMicrotasks();
+      });
+      expect(invoked).toContain('get_daemon_boot_diagnostics');
+
+      // Failed restart updates log tail and error without reconnecting
+      const restartBtn = findButtonByText(doc.body, 'Restart Local Daemon');
+      await act(async () => {
+        restartBtn.click();
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).toContain('Port 4878 busy');
+      expect(doc.body.textContent).toContain('[103] Error: EADDRINUSE 127.0.0.1:4878');
+      expect(reconnects).toEqual([]);
+
+      // Successful restart discovers local daemon and triggers reconnect
+      restartShouldSucceed = true;
+      await act(async () => {
+        findButtonByText(doc.body, 'Restart Local Daemon').click();
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).toContain('daemon reachable');
+      expect(doc.body.textContent).toContain('[104] GoodVibes daemon listening on 127.0.0.1:4878');
+      expect(reconnects).toEqual([{ wsUrl: 'ws://127.0.0.1:4878/ws', token: 'recovered_tok' }]);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  test('goodvibes:daemon-ready auto-reconnects when disconnected, but preserves pending blockedExternalNotice', async () => {
+    const reconnects: Array<{ readonly wsUrl: string; readonly token: string }> = [];
+    const { win, rootEl } = installDom(async (cmd) => {
+      if (cmd === 'get_daemon_boot_diagnostics') {
+        return {
+          logPath: '/tmp/desktop-daemon-boot.log',
+          lastError: null,
+          tailLines: [],
+          daemonAlive: false,
+        };
+      }
+      if (cmd === 'discover_daemon') {
+        return {
+          pid: 8888,
+          host: '127.0.0.1',
+          port: 4878,
+          url: 'http://127.0.0.1:4878',
+          wsUrl: 'ws://127.0.0.1:4878/ws',
+          token: 'auto_ready_tok',
+        };
+      }
+      return null;
+    });
+
+    const root = createRoot(toDomContainer(rootEl));
+    try {
+      // Blocked external notice prevents auto-reconnect from wiping the security banner
+      await act(async () => {
+        root.render(
+          <ConnectionGate
+            connection="disconnected"
+            blockedExternalNotice={{ wsUrl: 'wss://evil.example/ws', reason: 'Blocked external URL' }}
+            onReconnect={(wsUrl, token) => reconnects.push({ wsUrl, token })}
+          />,
+        );
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        win.dispatchEvent(
+          new CustomEvent('goodvibes:daemon-ready', {
+            detail: { url: 'http://127.0.0.1:4878', wsUrl: 'ws://127.0.0.1:4878/ws' },
+          }),
+        );
+        await flushMicrotasks();
+      });
+      expect(reconnects).toEqual([]);
+
+      // Without blockedExternalNotice, daemon-ready immediately discovers and reconnects
+      await act(async () => {
+        root.render(
+          <ConnectionGate
+            connection="disconnected"
+            onReconnect={(wsUrl, token) => reconnects.push({ wsUrl, token })}
+          />,
+        );
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        win.dispatchEvent(
+          new CustomEvent('goodvibes:daemon-ready', {
+            detail: { url: 'http://127.0.0.1:4878', wsUrl: 'ws://127.0.0.1:4878/ws' },
+          }),
+        );
+        await flushMicrotasks();
+      });
+      expect(reconnects).toEqual([{ wsUrl: 'ws://127.0.0.1:4878/ws', token: 'auto_ready_tok' }]);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+});
+
+describe('WL-P1-G4-04: Native Menu Event Bridge (open-settings & toggle-inspector)', () => {
+  test('App.tsx wires subscribeDesktopMenuEvents guarded by signedOut and native events update React state cleanly', async () => {
+    const appSrc = readFileSync(join(import.meta.dir, '..', 'App.tsx'), 'utf8');
+    expect(appSrc).toContain('subscribeDesktopMenuEvents');
+    expect(appSrc).toContain('onOpenSettings: () => openSettingsTab()');
+    expect(appSrc).toContain('onToggleInspector: toggleInspector');
+
+    const { win, doc, rootEl } = installDom();
+
+    function MenuBridgeProbe(props: { readonly signedOut: boolean }) {
+      const [settingsOpen, setSettingsOpen] = useState(false);
+      const [inspectorOpen, setInspectorOpen] = useState(false);
+
+      useEffect(() => {
+        if (props.signedOut) return undefined;
+        return subscribeDesktopMenuEvents({
+          onOpenSettings: () => setSettingsOpen(true),
+          onToggleInspector: () => setInspectorOpen((v) => !v),
+        });
+      }, [props.signedOut]);
+
+      return (
+        <div>
+          <span>settings:{settingsOpen ? 'open' : 'closed'}</span>
+          <span>inspector:{inspectorOpen ? 'open' : 'closed'}</span>
+        </div>
+      );
+    }
+
+    const root = createRoot(toDomContainer(rootEl));
+    try {
+      await act(async () => {
+        root.render(<MenuBridgeProbe signedOut={false} />);
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).toContain('settings:closed');
+      expect(doc.body.textContent).toContain('inspector:closed');
+
+      await act(async () => {
+        win.dispatchEvent(new CustomEvent('goodvibes:open-settings'));
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).toContain('settings:open');
+
+      await act(async () => {
+        win.dispatchEvent(new CustomEvent('goodvibes:toggle-inspector'));
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).toContain('inspector:open');
+
+      await act(async () => {
+        win.dispatchEvent(new CustomEvent('goodvibes:toggle-inspector'));
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).toContain('inspector:closed');
+
+      // While signedOut, native menu events are ignored
+      await act(async () => {
+        root.render(<MenuBridgeProbe signedOut />);
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        win.dispatchEvent(new CustomEvent('goodvibes:toggle-inspector'));
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).toContain('inspector:closed');
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+});

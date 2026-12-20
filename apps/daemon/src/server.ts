@@ -69,6 +69,7 @@ import { createDaemonAuthoritySync } from './daemon-authority-sync.ts';
 import {
   canonicalizeWorktreePath,
   createDaemonAutoUpdater,
+  createDaemonBootTimer,
   createDaemonDrivers,
   createDaemonEmbeddingController,
   createDaemonFleetCoordinator,
@@ -80,6 +81,7 @@ import {
   resolveGoodVibesV4Home,
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
+import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import { createDaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -133,6 +135,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const host = options.host ?? '127.0.0.1';
   const requestedPort = options.port ?? 4878;
   const clockNow = options.now ?? Date.now;
+  const bootTimer = createDaemonBootTimer(clockNow);
 
   // Fail-closed OS-native ManagedPolicy load: throws ManagedPolicyError on malformed/unknown-key policy files.
   const managedPolicy: ManagedPolicy | null =
@@ -165,6 +168,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     };
   };
 
+  bootTimer.startPhase('lockMs');
   const dataDir = options.dataDir ?? resolveGoodVibesV4Home();
   const custodyRefusal = verifyHomeCustody(dataDir);
   if (custodyRefusal) {
@@ -183,6 +187,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir);
   }
+  bootTimer.endPhase('lockMs');
 
   const subscriptionFlows = createSubscriptionFlowTracker();
   const daemonShutdownAbort = new AbortController();
@@ -238,11 +243,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
     }
 
+    bootTimer.startPhase('vaultMs');
     const secrets = await EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
     });
+    bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
+    bootTimer.startPhase('sqliteMs');
     const sink = new EventSink(dbPath);
     cleanupRefs.sink = sink;
     // Recover any sessions/outbox rows left stuck from an unclean prior crash (scrubbing split-chunk secrets)
@@ -266,6 +274,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     chmodPrivateFile(`${decisionsDbPath}-wal`);
     chmodPrivateFile(`${decisionsDbPath}-shm`);
     cleanupRefs.decisionLog = decisionLog;
+    bootTimer.endPhase('sqliteMs');
 
     let latestCalibrationRecords: readonly GateCalibrationRecord[] = loadAllActiveCalibrationRecords(dataDir);
     let latestCalibrationEndpoint: string | undefined;
@@ -789,6 +798,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       };
     };
     const notifySettingChanged = (key: string, newValue: unknown): void => {
+      if (key === 'permissions.mode' || key === 'autonomy.level' || key.startsWith('cloudflare.')) {
+        auth.invalidateAuthCache();
+      }
       const subs = settingSubscribers.get(key);
       if (!subs) return;
       for (const cb of [...subs]) {
@@ -1128,6 +1140,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       moduleLifecycleLocks,
       sessionMutationLocks,
       getBoundPort,
+      getBootTiming: bootTimer.snapshot,
+      rpcBudgetMonitor: createDaemonRpcBudgetMonitor({ clockNow }),
       hasOsContainment,
       secretValuesProvider,
       assertDriverAllowedByManagedPolicy,
@@ -1202,6 +1216,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const unsubRuntimeEvents = channelBridge.attachRuntimeEventSubscription();
     cleanupRefs.unsubRuntime = unsubRuntimeEvents;
 
+    bootTimer.startPhase('modulesMs');
     populateOptInCatalog({
       host,
       dataDir,
@@ -1308,6 +1323,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     // Reconnect persisted MCP servers cleanly on startup (reading encrypted headers/env from EncryptedSecretsStore)
     await mcpManager.restoreSavedMcpServers();
+    bootTimer.endPhase('modulesMs');
 
     const hub = new KernelWsHub(sink, registry);
     live.hub = hub;
@@ -1329,7 +1345,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       return out ?? new Response('Bad Request', { status: 400 });
     };
 
+    bootTimer.startPhase('listenMs');
     const server = httpRouter.createBunServer();
+    bootTimer.endPhase('listenMs');
     cleanupRefs.server = server;
     preview.setDaemonServedPort(server.port ?? requestedPort);
 
@@ -1397,6 +1415,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     if (dbPath !== ':memory:') {
       bootRollback.markBootHealthy();
     }
+    const bootTiming = bootTimer.finish();
 
     const stopDaemon = createDaemonStopper({
       options,
@@ -1457,6 +1476,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       autoUpdater,
       cardRedactor: sharedCardRedactor,
       failedBootModules,
+      bootTiming,
       getRelayReachability: () => live.relayReachabilityController,
       dispatchHttp: (req) => localHttpDispatchRef!(req),
       stop: stopDaemon,

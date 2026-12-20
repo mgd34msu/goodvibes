@@ -2,85 +2,54 @@ import type { Database } from 'bun:sqlite';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { resolve } from 'node:path';
 import { z } from 'zod';
-import { PermissionModeSchema, type ModuleContext, type ModuleManifest, type PermissionMode } from '@goodvibes/contracts';
-import { createForgejoModule, ForgejoService } from '@goodvibes/forge-forgejo';
+import {
+  PermissionModeSchema,
+  type GoodVibesModule,
+  type ModuleContext,
+  type ModuleManifest,
+  type PermissionMode,
+} from '@goodvibes/contracts';
 import { GitHubForgeService } from '@goodvibes/forge-github';
-import { createGitLabForgeModule, GitLabForgeService } from '@goodvibes/forge-gitlab';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
-import { createBookmarksModule } from '@goodvibes/mod-bookmarks';
-import { BrowserController, createBrowserModule, isAllowedBrowserSecretKey } from '@goodvibes/mod-browser';
-import { createCalendarModule } from '@goodvibes/mod-calendar';
-import {
-  ChannelManager,
-  createChannelsModule,
-  parseWhatsAppWebhookMessages,
-  verifySlackWebhookSignature,
-  verifyWhatsAppChallenge,
-  verifyWhatsAppWebhookSignature,
-} from '@goodvibes/mod-channels';
-import { createCheckinsModule } from '@goodvibes/mod-checkins';
-import {
-  CiWatchService,
-  createCiWatchModule,
-  isCiWatchValidationError,
-  type CiCheckRun,
-  type CiWatchTarget,
-} from '@goodvibes/mod-ci-watch';
-import {
-  CloudflareService,
-  createCloudflareModule,
-  discoverCloudflaredBinary,
-} from '@goodvibes/mod-cloudflare';
-import { createClusterModule, type ClusterService } from '@goodvibes/mod-cluster';
-import {
-  createContractsModule,
-  type ContractEngine,
-  type ContractRunLauncherFn,
-  type ContractWorktreeProvisioner,
+import type { BrowserController } from '@goodvibes/mod-browser';
+import type { ChannelManager } from '@goodvibes/mod-channels';
+import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-ci-watch';
+import type { CloudflareService } from '@goodvibes/mod-cloudflare';
+import type { ClusterService } from '@goodvibes/mod-cluster';
+import type {
+  ContractEngine,
+  ContractRunLauncherFn,
+  ContractWorktreeProvisioner,
 } from '@goodvibes/mod-contracts';
-import { createEmailModule } from '@goodvibes/mod-email';
-import { createHomeAssistantModule, HomeAssistantClient } from '@goodvibes/mod-homeassistant';
-import { createHooksModule, type HookChainEngine } from '@goodvibes/mod-hooks';
-import { createKnowledgeModule, type KnowledgeGraphStore } from '@goodvibes/mod-knowledge';
-import { createMemoryModule, type MemoryModuleHandle } from '@goodvibes/mod-memory';
-import { createObserveModule, type ObserveService } from '@goodvibes/mod-observe';
-import { createOccasionsModule } from '@goodvibes/mod-occasions';
-import { createOwnerProfileModule, type OwnerProfileStore } from '@goodvibes/mod-owner-profile';
-import { CardMaterialRedactor, createPaymentsModule, type PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
-import { createPeerLinksModule, type PeerLinkRecord, type PeerLinkStore } from '@goodvibes/mod-peer-links';
-import {
-  createPowerModule,
-  type PowerManager,
-  type PowerManagerOptions,
-  type PowerSleepEdgeEvent,
+import type { HookChainEngine } from '@goodvibes/mod-hooks';
+import type { KnowledgeGraphStore } from '@goodvibes/mod-knowledge';
+import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
+import type { ObserveService } from '@goodvibes/mod-observe';
+import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
+import type { CardMaterialRedactor, PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
+import type { PeerLinkRecord, PeerLinkStore } from '@goodvibes/mod-peer-links';
+import type {
+  PowerManager,
+  PowerManagerOptions,
+  PowerSleepEdgeEvent,
 } from '@goodvibes/mod-power';
-import { createRemoteAccessModule, type RemoteAccessService } from '@goodvibes/mod-remote-access';
-import { createSchedulesModule, type ScheduleRecord, type ScheduleRunContext } from '@goodvibes/mod-schedules';
-import { createSkillsModule, SkillRegistry } from '@goodvibes/mod-skills';
-import { createSshModule } from '@goodvibes/mod-ssh';
-import { createTailscaleModule } from '@goodvibes/mod-tailscale';
-import { createTemplatesModule } from '@goodvibes/mod-templates';
-import { createTriggersModule, type TriggerEngine } from '@goodvibes/mod-triggers';
-import { createVoiceModule, VoiceService } from '@goodvibes/mod-voice';
-import { createWatchersModule, type WatcherChange, type WatcherRegistry } from '@goodvibes/mod-watchers';
-import {
-  createWorkflowsModule,
-  type WorkflowEngine,
-  type WorkflowStepRunner,
-  type WorkflowToolRunner,
+import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
+import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
+import type { SkillRegistry } from '@goodvibes/mod-skills';
+import type { TriggerEngine } from '@goodvibes/mod-triggers';
+import type { WatcherChange, WatcherRegistry } from '@goodvibes/mod-watchers';
+import type {
+  WorkflowEngine,
+  WorkflowStepRunner,
+  WorkflowToolRunner,
 } from '@goodvibes/mod-workflows';
 import { classifyCredentialScope, type ExposureTracker, type UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
-import {
-  createOnePasswordModule,
-  OnePasswordService,
-  type OnePasswordSecretRefRegistry,
-} from '@goodvibes/secrets-1password';
+import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
-import { createJiraTrackerModule, JiraTrackerService } from '@goodvibes/tracker-jira';
-import { createLinearTrackerModule, LinearTrackerService } from '@goodvibes/tracker-linear';
 import { isPeerPrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
+import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
 
 const BROWSER_SECRET_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -126,11 +95,14 @@ function resolveAllowedBrowserSecretKey(key: string): string | undefined {
   const trimmed = key.trim();
   const canonical = stripSecretUriPrefixes(trimmed);
   if (
-    !BROWSER_SECRET_KEY_RE.test(canonical)
+    !canonical
+    || /^[a-z][a-z0-9+.-]*:\/\//i.test(canonical)
+    || canonical.includes('://')
+    || /^(?:env|file):/i.test(canonical)
+    || !BROWSER_SECRET_KEY_RE.test(canonical)
     || canonical === '__proto__'
     || canonical === 'constructor'
     || canonical === 'prototype'
-    || !isAllowedBrowserSecretKey(trimmed)
   ) {
     return undefined;
   }
@@ -188,6 +160,28 @@ function resolveAllowedBrowserSecretKey(key: string): string | undefined {
     || normalized.startsWith('ntfy_')
     || normalized.startsWith('copilot_')
     || normalized.startsWith('searxng_')
+    || normalized.startsWith('aws_')
+    || normalized.startsWith('azure_')
+    || normalized.startsWith('gcp_')
+    || normalized.startsWith('google_')
+    || normalized.startsWith('anthropic_')
+    || normalized.startsWith('openai_')
+    || normalized.startsWith('gemini_')
+    || normalized.startsWith('github_')
+    || normalized.startsWith('gitlab_')
+    || normalized.startsWith('forgejo_')
+    || normalized.startsWith('linear_')
+    || normalized.startsWith('jira_')
+    || normalized.startsWith('op_')
+    || normalized.startsWith('stripe_')
+    || normalized.startsWith('slack_')
+    || normalized.startsWith('discord_')
+    || normalized.startsWith('telegram_')
+    || normalized.startsWith('whatsapp_')
+    || normalized.startsWith('elevenlabs_')
+    || normalized.startsWith('deepgram_')
+    || normalized.startsWith('cloudflare_')
+    || normalized.startsWith('tailscale_')
     || /(?:^|[^a-z0-9])(?:api[-_]?key|secret[-_]?key|access[-_]?key|session[-_]?token|bot[-_]?token|app[-_]?token|app[-_]?secret|client[-_]?secret|webhook[-_]?secret|verify[-_]?token|service[-_]?account[-_]?token|auth[-_]?header|signing[-_]?secret|private[-_]?key|relay[-_]?identity|oauth[-_]?token|refresh[-_]?token)(?:$|[^a-z0-9])/.test(normalized)
     || classifyCredentialScope(canonical)?.scope === 'daemon-needed'
     || classifyCredentialScope(canonical.toUpperCase())?.scope === 'daemon-needed'
@@ -496,400 +490,6 @@ function headerCI(headers: Readonly<Record<string, string>> | undefined, name: s
   return '';
 }
 
-const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
-  'mod-memory': {
-    id: 'mod-memory',
-    name: 'Persistent Memory',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Cross-session operator & project memory store with hybrid vector search, temporal validity, usage tracking, and scheduled consolidation',
-    capabilities: [
-      'memory.save', 'memory.get', 'memory.search', 'memory.list', 'memory.delete',
-      'memory.consolidate', 'memory.consolidation.receipts', 'memory.consolidation.decide',
-      'memory.vectorStats', 'memory.reindex', 'memory.usageStats', 'memory.reviewQueue', 'memory.curate',
-    ],
-  },
-  'mod-knowledge': {
-    id: 'mod-knowledge',
-    name: 'Knowledge Graph & Wiki',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Versioned knowledge nodes, vector retrieval, entity aliases, browser history ingestion, and work-plan rows',
-    capabilities: [
-      'knowledge.upsertNode', 'knowledge.link', 'knowledge.search', 'knowledge.getNode', 'knowledge.deleteNode',
-      'knowledge.graph', 'knowledge.packet', 'knowledge.aliases.add', 'knowledge.aliases.list',
-      'knowledge.aliases.resolve', 'knowledge.browserHistory.discover', 'knowledge.browserHistory.ingest',
-      'knowledge.workPlan.list', 'knowledge.workPlan.commit', 'knowledge.vectorStats', 'knowledge.consolidate', 'knowledge.rank',
-    ],
-  },
-  'mod-schedules': {
-    id: 'mod-schedules',
-    name: 'Scheduled Automation',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Cron, one-shot (at), and interval (every) scheduled agent tasks with per-schedule timezones, overlap policies, DST-safe tracking, and dynamic sub-30s ticker dispatch',
-    capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.due', 'schedules.runs', 'schedules.markRun'],
-  },
-  'mod-watchers': {
-    id: 'mod-watchers',
-    name: 'Workspace Watchers',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Native fs.watch file, directory, and glob workspace watchers with async chunked hashing, debouncing, own-write suppression, and standalone event bus emission',
-    capabilities: ['watchers.register', 'watchers.list', 'watchers.poll', 'watchers.pause', 'watchers.resume', 'watchers.remove'],
-  },
-  'mod-triggers': {
-    id: 'mod-triggers',
-    name: 'Event Triggers',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Event-driven trigger rules with jsonpath/regex/jq extractors, stream watchers, and owner-confirmed action grants',
-    capabilities: [
-      'triggers.create', 'triggers.list', 'triggers.evaluate', 'triggers.delete', 'triggers.firings',
-      'triggers.grants.register', 'triggers.grants.list', 'triggers.grants.revoke',
-      'triggers.stream.create', 'triggers.stream.push', 'triggers.stream.flush', 'triggers.stream.remove',
-    ],
-  },
-  'mod-ci-watch': {
-    id: 'mod-ci-watch',
-    name: 'CI Watch',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Persistent multi-forge (GitHub/GitLab/Forgejo) pull request and branch CI monitoring with webhook ingestion, job log excerpts, push auto-minting, hardened repair prompts, and bounded continuation ledgers',
-    capabilities: [
-      'ci.watch.add', 'ci.watch.list', 'ci.watch.check', 'ci.watch.remove',
-      'ci.watch.autoMint', 'ci.watch.ingestWebhook', 'ci.watch.continuations', 'ci.watch.revokeContinuation',
-    ],
-  },
-  'mod-workflows': {
-    id: 'mod-workflows',
-    name: 'DAG Workflows',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'SQLite-persisted resumable parallel DAG workflows with prompt/tool/approval steps, step checkpoints, conditional branching, file-conflict serialization, and per-step retries',
-    capabilities: [
-      'workflows.define', 'workflows.list', 'workflows.run', 'workflows.start',
-      'workflows.approveStep', 'workflows.runs', 'workflows.runDetail', 'workflows.cancel',
-    ],
-  },
-  'mod-browser': {
-    id: 'mod-browser',
-    name: 'Browser Automation',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Managed Chromium, CDP/ref DOM control engine, CardFieldGuard secret containment, failure remediation, and browser history readers',
-    capabilities: [
-      'browser.launch', 'browser.status', 'browser.shutdown', 'browser.open', 'browser.snapshot',
-      'browser.snapshotControls', 'browser.actRef', 'browser.click', 'browser.type', 'browser.screenshot',
-      'browser.evaluate', 'browser.cookies', 'browser.secretFill', 'browser.assessSafety',
-      'browser.remediateFailure', 'browser.history.profiles', 'browser.history.read', 'browser.list', 'browser.close',
-    ],
-  },
-  'mod-skills': {
-    id: 'mod-skills',
-    name: 'Skills Library',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Progressive-disclosure SKILL.md library with multi-root auto-discovery, trigger matching, cache-safe index deltas, secret-literal guard, readiness probes, governance, rollback ledger, and bundles',
-    capabilities: [
-      'skills.discover', 'skills.discoverRoots', 'skills.list', 'skills.read', 'skills.upsert',
-      'skills.governance', 'skills.readiness', 'skills.delete', 'skills.availableIndex',
-      'skills.matchTriggers', 'skills.ledger', 'skills.rollback', 'skills.bundles.record', 'skills.bundles.list',
-    ],
-  },
-  'mod-templates': {
-    id: 'mod-templates',
-    name: 'Prompt Templates',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Scoped prompt & workflow templates with YAML frontmatter, recursive inline composition, and safe variable/positional interpolation',
-    capabilities: ['templates.save', 'templates.list', 'templates.render', 'templates.delete'],
-  },
-  'mod-hooks': {
-    id: 'mod-hooks',
-    name: 'Lifecycle Hooks',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Pre/post tool and turn hook rules supporting effect/event-path matchers, rich JSON decisions, bounded trace logs, and async post-hooks',
-    capabilities: ['hooks.register', 'hooks.list', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
-  },
-  'mod-email': {
-    id: 'mod-email',
-    name: 'Email (IMAP/SMTP/Gmail)',
-    version: '4.0.0',
-    kind: 'channel',
-    description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting and redaction',
-    capabilities: [
-      'email.ingest', 'email.sync', 'email.list', 'email.read', 'email.send', 'email.thread.get',
-      'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.attachments.list',
-      'email.attachments.get', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
-      'email.accounts.sync', 'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
-    ],
-  },
-  'mod-calendar': {
-    id: 'mod-calendar',
-    name: 'Calendar (CalDAV / Google / ICS)',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Multi-account calendar (Google OAuth / Graph / CalDAV), DST-accurate TZID RRULE recurrences, attendee RSVP, ICS subscriptions, and read-time exposure tainting',
-    capabilities: [
-      'calendar.upsert', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
-      'calendar.syncCalDav', 'calendar.caldav.discover', 'calendar.syncGoogle', 'calendar.syncMicrosoftGraph',
-      'calendar.accounts.register', 'calendar.accounts.list', 'calendar.accounts.remove',
-      'calendar.subscriptions.add', 'calendar.subscriptions.list', 'calendar.subscriptions.sync',
-      'calendar.subscriptions.remove', 'calendar.delete',
-    ],
-  },
-  'mod-voice': {
-    id: 'mod-voice',
-    name: 'Voice (STT / TTS / Capture)',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Local microphone push-to-talk with SpeexDSP WASM noise suppression, streaming spoken turns, and OpenAI / ElevenLabs / Deepgram / Google / Azure / Whisper / Piper providers',
-    capabilities: [
-      'voice.providers', 'voice.synthesize', 'voice.transcribe', 'voice.capture.backends',
-      'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.start',
-      'voice.capture.stop', 'voice.capture.cancel', 'voice.spoken.stripMarkdown', 'voice.spoken.start',
-      'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
-    ],
-  },
-  'mod-payments': {
-    id: 'mod-payments',
-    name: 'Payment Containment',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Tokenized payment profiles, isolated encrypted card autofill, zero-tolerance checkout extraction/repricing, purchase windows, and boot recovery',
-    capabilities: [
-      'payments.registerProfile', 'payments.listProfiles', 'payments.checkSpendCap', 'payments.recordPurchase',
-      'payments.budgetStatus', 'payments.addresses.add', 'payments.addresses.list', 'payments.standing.add',
-      'payments.standing.list', 'payments.deleteProfile', 'payments.verifyCheckout', 'payments.card.set',
-      'payments.card.status', 'payments.card.delete', 'payments.card.setSecurityCode', 'payments.checkout.extract',
-      'payments.checkout.reprice', 'payments.checkout.fillCard', 'payments.checkout.submit',
-      'payments.windows.open', 'payments.windows.list', 'payments.windows.approve', 'payments.windows.deny',
-      'payments.windows.cancel', 'payments.windows.journal', 'payments.windows.reply', 'payments.windows.recover',
-    ],
-  },
-  'mod-homeassistant': {
-    id: 'mod-homeassistant',
-    name: 'Home Assistant',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Inspect smart-home entity states and call Home Assistant services',
-    capabilities: ['ha.configure', 'ha.states', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
-  },
-  'mod-bookmarks': {
-    id: 'mod-bookmarks',
-    name: 'Bookmarks',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Tagged research & reference bookmarks with credential-stripped URLs',
-    capabilities: ['bookmarks.save', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
-  },
-  'mod-checkins': {
-    id: 'mod-checkins',
-    name: 'Personal Check-Ins',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Daily operator check-ins, energy tracking, and journal entries',
-    capabilities: ['checkins.record', 'checkins.list', 'checkins.delete'],
-  },
-  'mod-occasions': {
-    id: 'mod-occasions',
-    name: 'Important Dates & Occasions',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Track birthdays, anniversaries, gift history, ambient travel plans, owner-subject attribution, and per-year acks',
-    capabilities: [
-      'occasions.save', 'occasions.edit', 'occasions.classify', 'occasions.list', 'occasions.upcoming',
-      'occasions.sweepDue', 'occasions.ack', 'occasions.gifts.add', 'occasions.gifts.list',
-      'occasions.plans.save', 'occasions.plans.list', 'occasions.plans.delete', 'occasions.delete',
-    ],
-  },
-  'mod-channels': {
-    id: 'mod-channels',
-    name: 'Messaging Channels',
-    version: '4.0.0',
-    kind: 'channel',
-    description: 'Telegram (durable offsets + delegated review + payment replies), Slack Socket Mode, Discord Gateway WS, WhatsApp, ntfy, Home Assistant chat, DLQ, and cross-channel health watcher',
-    capabilities: [
-      'channels.upsertProfile', 'channels.listProfiles', 'channels.removeProfile', 'channels.receiveInbound',
-      'channels.pollTelegram', 'channels.telegram.startPolling', 'channels.telegram.stopPolling', 'channels.send',
-      'channels.dlq.list', 'channels.dlq.replay', 'channels.health.list', 'channels.delegated.list',
-      'channels.delegated.resolve', 'channels.homeassistant.turn', 'channels.slack.startSocket',
-      'channels.slack.stopSocket', 'channels.slack.verifyWebhook', 'channels.discord.startGateway',
-      'channels.discord.stopGateway', 'channels.ntfy.startSubscriber', 'channels.ntfy.stopSubscriber',
-      'channels.whatsapp.verifyChallenge', 'channels.whatsapp.ingestWebhook',
-    ],
-  },
-  'mod-owner-profile': {
-    id: 'mod-owner-profile',
-    name: 'Owner Profile & Export Masking',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Store operator identity, sectioned notes with undo & open/closed disclosure, untrusted-turn write guard, and export masking',
-    capabilities: [
-      'owner.get', 'owner.update', 'owner.notes.add', 'owner.notes.list',
-      'owner.notes.classify', 'owner.undo', 'owner.contextBlock', 'owner.anonymize',
-    ],
-  },
-  'mod-tailscale': {
-    id: 'mod-tailscale',
-    name: 'Tailscale',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Inspect Tailscale tailnet peers and manage guided HTTPS tailscale serve endpoints',
-    capabilities: ['tailscale.status', 'tailscale.peers', 'tailscale.serveEnable', 'tailscale.serveDisable'],
-  },
-  'mod-cloudflare': {
-    id: 'mod-cloudflare',
-    name: 'Cloudflare',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Manage Cloudflare Tunnels, Zero Trust Access (with cryptographic JWT verification), DNS, operational tokens, and contained cloudflared connectors via Cloudflare API v4',
-    capabilities: [
-      'cloudflare.status', 'cloudflare.token.requirements.get', 'cloudflare.token.create',
-      'cloudflare.credentials.verify', 'cloudflare.resources.list', 'cloudflare.provision',
-      'cloudflare.disable', 'cloudflare.worker.verify', 'cloudflare.tunnels.list',
-      'cloudflare.tunnels.create', 'cloudflare.tunnels.delete', 'cloudflare.tunnels.config.get',
-      'cloudflare.tunnels.config.update', 'cloudflare.dns.list', 'cloudflare.dns.upsert',
-      'cloudflare.dns.delete', 'cloudflare.workers.list', 'cloudflare.access.apps.list',
-      'cloudflare.access.apps.create', 'cloudflare.access.apps.update', 'cloudflare.access.apps.delete',
-      'cloudflare.access.policies.list', 'cloudflare.access.policies.create', 'cloudflare.access.policies.update',
-      'cloudflare.access.policies.delete', 'cloudflare.access.jwt.verify', 'cloudflare.connector.status',
-      'cloudflare.connector.start', 'cloudflare.connector.stop',
-    ],
-  },
-  'mod-ssh': {
-    id: 'mod-ssh',
-    name: 'SSH Remote Hosts',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Registry and contained command runner for remote SSH hosts with strict option-injection protection',
-    capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec'],
-  },
-  'mod-peer-links': {
-    id: 'mod-peer-links',
-    name: 'Peer Daemon Links',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Authenticated peer daemon links with linkOrigin tracking, narrowed permission ceilings, and outbound RPC forwarding',
-    capabilities: ['peers.createLink', 'peers.listLinks', 'peers.verifyToken', 'peers.rpc', 'peers.revokeLink', 'peers.setOutboundToken'],
-  },
-  'mod-cluster': {
-    id: 'mod-cluster',
-    name: 'Multi-Node Cluster',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Encrypted multi-node cluster mesh, group key rotation, CRDT authority sync, fail-closed config replication, per-surface elections, and worker job routing',
-    capabilities: [
-      'cluster.registerNode', 'cluster.heartbeat', 'cluster.setDraining', 'cluster.listNodes',
-      'cluster.routeJob', 'cluster.dispatch', 'cluster.removeNode', 'cluster.status',
-      'cluster.group.create', 'cluster.group.admit', 'cluster.group.join', 'cluster.group.forget',
-      'cluster.group.rotateKeys', 'cluster.group.rename', 'cluster.group.leave', 'cluster.group.members',
-      'cluster.authority.mutate', 'cluster.authority.status', 'cluster.config.set', 'cluster.config.get',
-      'cluster.config.snapshot', 'cluster.mesh.listen', 'cluster.mesh.connectPeer', 'cluster.mesh.disconnectPeer',
-      'cluster.mesh.stop', 'cluster.election.status', 'cluster.election.wake', 'cluster.routes',
-    ],
-  },
-  'mod-remote-access': {
-    id: 'mod-remote-access',
-    name: 'Remote Access, E2EE Relay & WebAuthn Step-Up',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Zero-knowledge E2EE relay, Noise-NK secure channel, WebAuthn passkey step-up, multi-offer pairing handoffs, guided HTTPS, and RFC 8291 Web Push',
-    capabilities: [
-      'remote.pairingQr', 'remote.createPairingCode', 'remote.redeemPairingCode', 'remote.listDevices',
-      'remote.renameDevice', 'remote.verifyDeviceToken', 'remote.revokeDevice', 'remote.vapidKey',
-      'remote.registerPush', 'remote.unregisterPush', 'remote.dispatchPush', 'relay.identity.get',
-      'relay.identity.rotate', 'relay.pairing.mint', 'relay.codes.list', 'relay.codes.revoke',
-      'relay.reachability.status', 'relay.reachability.probe', 'stepup.registration.begin',
-      'stepup.registration.complete', 'stepup.credentials.register', 'stepup.credentials.list',
-      'stepup.credentials.remove', 'stepup.challenge.mint', 'stepup.requirement.admit',
-      'pairing.handoff.create', 'pairing.handoff.complete', 'pairing.posture.get', 'pairing.guidedHttps',
-      'pairing.stableHost', 'pairing.authority.snapshot', 'pairing.authority.sync', 'pairing.companion.mint',
-      'pairing.companion.rotate', 'pairing.companion.revoke', 'pairing.companion.list',
-      'pairing.continuation.mint', 'pairing.continuation.redeem',
-    ],
-  },
-  'forge-gitlab': {
-    id: 'forge-gitlab',
-    name: 'GitLab Forge',
-    version: '4.0.0',
-    kind: 'forge',
-    description: 'GitLab merge requests, pipeline status checks, and issues via GitLab REST API v4',
-    capabilities: ['gitlab.mrs.list', 'gitlab.mrs.create', 'gitlab.pipelines.list', 'gitlab.issues.list'],
-  },
-  'forge-forgejo': {
-    id: 'forge-forgejo',
-    name: 'Forgejo / Gitea Forge',
-    version: '4.0.0',
-    kind: 'forge',
-    description: 'Forgejo and Gitea pull requests, commit status checks, and issues via REST API v1',
-    capabilities: ['forgejo.prs.list', 'forgejo.prs.create', 'forgejo.checks.get', 'forgejo.issues.list'],
-  },
-  'tracker-linear': {
-    id: 'tracker-linear',
-    name: 'Linear Issue Tracker',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'List, create, and update Linear issues via the Linear GraphQL API',
-    capabilities: ['linear.issues.list', 'linear.issues.create', 'linear.issues.update'],
-  },
-  'tracker-jira': {
-    id: 'tracker-jira',
-    name: 'Jira Issue Tracker',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Search, create, and transition Jira issues via Jira REST API v3',
-    capabilities: ['jira.issues.search', 'jira.issues.create', 'jira.issues.transition'],
-  },
-  'secrets-1password': {
-    id: 'secrets-1password',
-    name: '1Password Secrets',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: '1Password CLI (op) vault metadata lookup, safe secret-reference verification, and op:// resolver integration (zero plaintext over RPC)',
-    capabilities: ['onepassword.listItems', 'onepassword.verifyRef'],
-  },
-  'mod-contracts': {
-    id: 'mod-contracts',
-    name: 'Work Contracts & Best-of-N',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Durable goal contracts, stakes-tiered autonomous acceptance, Best-of-N selector judging, citation verification, amendments, and execution-proof attestation',
-    capabilities: [
-      'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.updateStatus', 'contracts.run',
-      'contracts.amend', 'contracts.checks.list', 'contracts.proofs.list', 'contracts.tasks.add',
-      'contracts.tasks.update', 'contracts.attempts.add', 'contracts.attempts.pickWinner',
-      'contracts.attempts.judgeBestOfN', 'contracts.verifyAttempt', 'contracts.judgeDeliverable',
-      'contracts.judgeGroup', 'contracts.verifyCitations', 'contracts.verifyExecutionProof',
-    ],
-  },
-  'mod-power': {
-    id: 'mod-power',
-    name: 'Power & Keep-Awake',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'OS sleep inhibition via Linux logind (systemd-inhibit/D-Bus) or macOS caffeinate, sleep-edge monitoring, work-signal refcounting, and remote keep-awake policy',
-    capabilities: [
-      'power.status', 'power.keepAwake.acquire', 'power.keepAwake.release', 'power.keepAwake.list',
-      'power.keepAwake.set', 'power.policy.get', 'power.policy.set', 'power.sleepHistory', 'power.workSignal.set',
-    ],
-  },
-  'mod-observe': {
-    id: 'mod-observe',
-    name: 'Observability, OTLP & Judgment Monitors',
-    version: '4.0.0',
-    kind: 'tool-pack',
-    description: 'Usage/cost ledger, live OTLP metrics/traces exporter, diagnostic support bundles, and System One accuracy/drift/volume monitors',
-    capabilities: [
-      'observe.recordUsage', 'observe.summary', 'observe.exportOtlp', 'observe.otlp.configure',
-      'observe.otlp.status', 'observe.otlp.flush', 'observe.spans.list', 'observe.judgment.accuracy',
-      'observe.judgment.drift', 'observe.judgment.volume', 'observe.judgment.volume.configure', 'support.bundle',
-    ],
-  },
-};
-
 /**
  * Default catalog of opt-in modules that operators can enable/disable live
  * via `modules.setEnabled` in WebUI, Desktop, or CLI.
@@ -1174,7 +774,14 @@ export function createDefaultOptInCatalog(deps: {
     },
     ...(inner.dispose ? { dispose: () => inner.dispose!() } : {}),
   });
-  const sharedCardRedactor = deps.sharedCardRedactor ?? new CardMaterialRedactor();
+  let lazySharedCardRedactor: CardMaterialRedactor | undefined = deps.sharedCardRedactor;
+  const getSharedCardRedactor = async (): Promise<CardMaterialRedactor> => {
+    if (!lazySharedCardRedactor) {
+      const { CardMaterialRedactor } = await import('@goodvibes/mod-payments');
+      lazySharedCardRedactor = new CardMaterialRedactor();
+    }
+    return lazySharedCardRedactor;
+  };
   let activeBrowser: BrowserController | null = null;
   let activePayments: PaymentsRuntimeHandle | null = null;
   let activeOwnerProfile: OwnerProfileStore | null = null;
@@ -1221,50 +828,92 @@ export function createDefaultOptInCatalog(deps: {
     deps.taintLedger?.recordRead(info.sessionId, 'mcp', info.origin, info.content);
   };
 
-  const entry = (id: keyof typeof STATIC_MANIFESTS, create: () => import('@goodvibes/contracts').GoodVibesModule): OptInModuleEntry => ({
-    manifest: STATIC_MANIFESTS[id]!,
-    create,
-  });
+  const createLazyOptInModule = (
+    manifest: ModuleManifest,
+    loader: () => Promise<GoodVibesModule>,
+  ): GoodVibesModule => {
+    let inner: GoodVibesModule | null = null;
+    let disposed = false;
+    return {
+      manifest,
+      setup: async (ctx: ModuleContext) => {
+        const loaded = await loader();
+        if (disposed) {
+          await loaded.dispose?.();
+          return;
+        }
+        inner = loaded;
+        await loaded.setup(ctx);
+      },
+      dispose: async () => {
+        disposed = true;
+        const target = inner;
+        inner = null;
+        await target?.dispose?.();
+      },
+    };
+  };
+
+  const entry = (id: keyof typeof STATIC_MANIFESTS, loader: () => Promise<GoodVibesModule>): OptInModuleEntry => {
+    const manifest = STATIC_MANIFESTS[id]!;
+    return {
+      manifest,
+      create: () => createLazyOptInModule(manifest, loader),
+    };
+  };
 
   return [
     // Intelligence, Browser & Automation
-    entry('mod-memory', () => createMemoryModule(deps.db, {
-      judgmentPort: deps.judgmentPort,
-      isIdle: deps.isIdle,
-      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-      isNonOwnerSession: deps.isNonOwnerSession,
-      getSessionProjectId: deps.getSessionProjectId,
-      getCallerPrincipal: deps.getCallerPrincipal,
-      onUntrustedRead: recordUntrustedModuleRead,
-      ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
-      getExtraSecrets: deps.getExtraSecrets,
-      onReady: deps.onMemoryReady,
-      ...(deps.onConsolidationReceipt ? { onConsolidationReceipt: deps.onConsolidationReceipt } : {}),
-    })),
-    entry('mod-knowledge', () => createKnowledgeModule(deps.db, {
-      judgmentPort: deps.judgmentPort,
-      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-      isNonOwnerSession: deps.isNonOwnerSession,
-      getSessionProjectId: deps.getSessionProjectId,
-      getCallerPrincipal: deps.getCallerPrincipal,
-      onUntrustedRead: recordUntrustedModuleRead,
-      ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
-      getExtraSecrets: deps.getExtraSecrets,
-      onReady: deps.onKnowledgeReady,
-    })),
-    entry('mod-schedules', () => createSchedulesModule(deps.db, {
-      onDue: deps.onScheduleDue,
-      getTimeZone: deps.getTimeZone,
-      isNonOwnerSession: deps.isNonOwnerSession,
-      getExtraSecrets: deps.getExtraSecrets,
-    })),
-    entry('mod-watchers', () => createWatchersModule(deps.db, {
-      onChanges: deps.onWatcherChanges,
-      onReady: deps.onWatchersReady,
-      pollIntervalMs: 10_000,
-      getExtraSecrets: deps.getExtraSecrets,
-    })),
-    entry('mod-triggers', () => {
+    entry('mod-memory', async () => {
+      const { createMemoryModule } = await import('@goodvibes/mod-memory');
+      return createMemoryModule(deps.db, {
+        judgmentPort: deps.judgmentPort,
+        isIdle: deps.isIdle,
+        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        isNonOwnerSession: deps.isNonOwnerSession,
+        getSessionProjectId: deps.getSessionProjectId,
+        getCallerPrincipal: deps.getCallerPrincipal,
+        onUntrustedRead: recordUntrustedModuleRead,
+        ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
+        getExtraSecrets: deps.getExtraSecrets,
+        onReady: deps.onMemoryReady,
+        ...(deps.onConsolidationReceipt ? { onConsolidationReceipt: deps.onConsolidationReceipt } : {}),
+      });
+    }),
+    entry('mod-knowledge', async () => {
+      const { createKnowledgeModule } = await import('@goodvibes/mod-knowledge');
+      return createKnowledgeModule(deps.db, {
+        judgmentPort: deps.judgmentPort,
+        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        isNonOwnerSession: deps.isNonOwnerSession,
+        getSessionProjectId: deps.getSessionProjectId,
+        getCallerPrincipal: deps.getCallerPrincipal,
+        onUntrustedRead: recordUntrustedModuleRead,
+        ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
+        getExtraSecrets: deps.getExtraSecrets,
+        onReady: deps.onKnowledgeReady,
+      });
+    }),
+    entry('mod-schedules', async () => {
+      const { createSchedulesModule } = await import('@goodvibes/mod-schedules');
+      return createSchedulesModule(deps.db, {
+        onDue: deps.onScheduleDue,
+        getTimeZone: deps.getTimeZone,
+        isNonOwnerSession: deps.isNonOwnerSession,
+        getExtraSecrets: deps.getExtraSecrets,
+      });
+    }),
+    entry('mod-watchers', async () => {
+      const { createWatchersModule } = await import('@goodvibes/mod-watchers');
+      return createWatchersModule(deps.db, {
+        onChanges: deps.onWatcherChanges,
+        onReady: deps.onWatchersReady,
+        pollIntervalMs: 10_000,
+        getExtraSecrets: deps.getExtraSecrets,
+      });
+    }),
+    entry('mod-triggers', async () => {
+      const { createTriggersModule } = await import('@goodvibes/mod-triggers');
       const resolveDefaultTriggerCwd = (): string | undefined =>
         (typeof deps.defaultTriggerCwd === 'function' ? deps.defaultTriggerCwd() : deps.defaultTriggerCwd)
         ?? deps.getProjectRoot?.();
@@ -1323,7 +972,8 @@ export function createDefaultOptInCatalog(deps: {
         dispose: async () => { await inner.dispose?.(); },
       };
     }),
-    entry('mod-ci-watch', () => {
+    entry('mod-ci-watch', async () => {
+      const { CiWatchService, createCiWatchModule, isCiWatchValidationError } = await import('@goodvibes/mod-ci-watch');
       let enqueueCiNotify: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void>) | null = null;
       const dispatchCiFailure = async (target: CiWatchTarget, checks?: readonly CiCheckRun[]): Promise<void> => {
         if (enqueueCiNotify) {
@@ -1339,6 +989,7 @@ export function createDefaultOptInCatalog(deps: {
           return githubForge.getChecks(target.owner, target.repo, target.ref);
         }
         if (target.forge === 'gitlab') {
+          const { GitLabForgeService } = await import('@goodvibes/forge-gitlab');
           const gitlab = new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
           const pipelines = await gitlab.listPipelineChecks(`${target.owner}/${target.repo}`, target.ref, { latestOnly: true });
           return pipelines.map((pl) => {
@@ -1352,6 +1003,7 @@ export function createDefaultOptInCatalog(deps: {
           });
         }
         if (target.forge === 'forgejo') {
+          const { ForgejoService } = await import('@goodvibes/forge-forgejo');
           const forgejo = new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
           const checks = await forgejo.getCommitChecks(target.owner, target.repo, target.ref);
           return checks.map((c) => {
@@ -1650,34 +1302,42 @@ export function createDefaultOptInCatalog(deps: {
         },
       };
     }),
-    entry('mod-workflows', () => wrapModuleWithWarmSecrets(createWorkflowsModule(deps.db, deps.workflowStepRunner, {
-      isNonOwnerSession: deps.isNonOwnerSession,
-      getExtraSecrets: deps.getExtraSecrets,
-      resolveParentRunId: deps.resolveWorkflowParentRunId,
-      ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
-      ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
-      autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
-    }))),
-    entry('mod-browser', () => wrapModuleWithWarmSecrets(createBrowserModule(() => new BrowserController(effectiveExposure, fetch, {
-      secretResolver: browserSecretResolver,
-      secretResolverAsync: resolveBrowserSecretAsync,
-      secretValuesProvider: deps.getExtraSecrets,
-      taintLedger: deps.taintLedger,
-      judgmentPort: deps.judgmentPort,
-      cardFieldGuard: sharedCardRedactor,
-      ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
-    }), {
-      isNonOwnerSession: deps.isNonOwnerSession,
-      isKnownSession: deps.isKnownSession,
-      resolveCallerSessionId: deps.resolveCallerSessionId,
-      ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
-      taintLedger: deps.taintLedger,
-      onReady: (b) => {
-        activeBrowser = b;
-        deps.onBrowserReady?.(b);
-      },
-    }))),
-    entry('mod-skills', () => {
+    entry('mod-workflows', async () => {
+      const { createWorkflowsModule } = await import('@goodvibes/mod-workflows');
+      return wrapModuleWithWarmSecrets(createWorkflowsModule(deps.db, deps.workflowStepRunner, {
+        isNonOwnerSession: deps.isNonOwnerSession,
+        getExtraSecrets: deps.getExtraSecrets,
+        resolveParentRunId: deps.resolveWorkflowParentRunId,
+        ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
+        ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
+        autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
+      }));
+    }),
+    entry('mod-browser', async () => {
+      const { BrowserController, createBrowserModule } = await import('@goodvibes/mod-browser');
+      const cardFieldGuard = await getSharedCardRedactor();
+      return wrapModuleWithWarmSecrets(createBrowserModule(() => new BrowserController(effectiveExposure, fetch, {
+        secretResolver: browserSecretResolver,
+        secretResolverAsync: resolveBrowserSecretAsync,
+        secretValuesProvider: deps.getExtraSecrets,
+        taintLedger: deps.taintLedger,
+        judgmentPort: deps.judgmentPort,
+        cardFieldGuard,
+        ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
+      }), {
+        isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
+        ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
+        taintLedger: deps.taintLedger,
+        onReady: (b) => {
+          activeBrowser = b;
+          deps.onBrowserReady?.(b);
+        },
+      }));
+    }),
+    entry('mod-skills', async () => {
+      const { createSkillsModule, SkillRegistry } = await import('@goodvibes/mod-skills');
       const getSortedProjectRoots = (): string[] => {
         const rawRoots = deps.getProjectRoots?.() ?? (() => {
           const single = deps.getProjectRoot?.();
@@ -1721,150 +1381,188 @@ export function createDefaultOptInCatalog(deps: {
         },
       };
     }),
-    entry('mod-templates', () => createTemplatesModule(deps.db, {
-      exposure: effectiveExposure,
-      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-      isNonOwnerSession: deps.isNonOwnerSession,
-      isKnownSession: deps.isKnownSession,
-      resolveCallerSessionId: deps.resolveCallerSessionId,
-      getExtraSecrets: deps.getExtraSecrets,
-    })),
-    entry('mod-hooks', () => wrapModuleWithWarmSecrets(createHooksModule(
-      deps.db,
-      (eng) => {
-        if (eng) {
-          const origDispatchAsync = eng.dispatchAsync.bind(eng);
-          eng.dispatchAsync = (async (...args: Parameters<HookChainEngine['dispatchAsync']>) => {
-            await warmExternalSecrets();
-            return origDispatchAsync(...args);
-          }) as HookChainEngine['dispatchAsync'];
-        }
-        deps.onHooksReady?.(eng);
-      },
-      {
-        isNeverRun: deps.isNeverRun,
-        judgmentPort: deps.judgmentPort,
-        getExtraSecrets: deps.getExtraSecrets,
-        secretStore: resolvedSecretPort,
-        requireOsContainment: deps.requireOsContainment,
-      },
-    ))),
-    // Personal Ops & Channels
-    entry('mod-email', () => wrapModuleWithWarmSecrets(createEmailModule(deps.db, effectiveExposure, undefined, {
-      secretResolver: vaultSecretResolver,
-      secretResolverAsync: resolveSecretAsync,
-      vaultSecretResolverAsync,
-      warmSecrets: warmExternalSecrets,
-      secretStore: resolvedSecretPort,
-      getExtraSecrets: deps.getExtraSecrets,
-      env: process.env,
-      taintLedger: deps.taintLedger,
-      judgmentPort: deps.judgmentPort,
-      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-      isNonOwnerSession: deps.isNonOwnerSession,
-      isKnownSession: deps.isKnownSession,
-      resolveCallerSessionId: deps.resolveCallerSessionId,
-      pollIntervalMs: deps.emailPollIntervalMs ?? 60_000,
-      ...(deps.onEmailTriageNotice ? {
-        onTriageNotice: (notice) => {
-          void Promise.resolve(deps.onEmailTriageNotice?.(notice)).catch(() => {});
-        },
-      } : {}),
-    }))),
-    entry('mod-calendar', () => wrapModuleWithWarmSecrets(createCalendarModule(deps.db, {
-      secretResolver: vaultSecretResolver,
-      secretResolverAsync: resolveSecretAsync,
-      vaultSecretResolverAsync,
-      secretStore: resolvedSecretPort,
-      getExtraSecrets: deps.getExtraSecrets,
-      exposure: effectiveExposure,
-      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-      taintLedger: deps.taintLedger,
-      isNonOwnerSession: deps.isNonOwnerSession,
-      isKnownSession: deps.isKnownSession,
-      resolveCallerSessionId: deps.resolveCallerSessionId,
-    }))),
-    entry('mod-voice', () => wrapModuleWithWarmSecrets(createVoiceModule(
-      () => new VoiceService(
-        fetch,
-        process.env,
-        deps.getExtraSecrets,
-        undefined,
-        undefined,
-        vaultSecretResolver,
-        resolveSecretAsync,
-        vaultSecretResolverAsync,
-        hasVaultKey,
-      ),
-    ))),
-    entry('mod-payments', () => createPaymentsModule(deps.db, {
-      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-      hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
-      isNonOwnerSession: deps.isNonOwnerSession,
-      isKnownSession: deps.isKnownSession,
-      resolveCallerSessionId: deps.resolveCallerSessionId,
-      taintLedger: deps.taintLedger,
-      judgmentPort: deps.judgmentPort,
-      cardSecrets: deps.secretPort,
-      redactor: sharedCardRedactor,
-      browserEngine: () => activeBrowser ?? undefined,
-      resolveEntryTransport: deps.resolveEntryTransport ?? (() => 'remote-unpaired'),
-      getExtraSecrets: deps.getExtraSecrets,
-      onReady: (handle) => {
-        activePayments = handle;
-        deps.onPaymentsReady?.(handle);
-      },
-    })),
-    entry('mod-homeassistant', () => wrapModuleWithWarmSecrets(createHomeAssistantModule(
-      () => new HomeAssistantClient(fetch, process.env, undefined, {
+    entry('mod-templates', async () => {
+      const { createTemplatesModule } = await import('@goodvibes/mod-templates');
+      return createTemplatesModule(deps.db, {
         exposure: effectiveExposure,
-        taintLedger: deps.taintLedger,
+        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
         getExtraSecrets: deps.getExtraSecrets,
+      });
+    }),
+    entry('mod-hooks', async () => {
+      const { createHooksModule } = await import('@goodvibes/mod-hooks');
+      return wrapModuleWithWarmSecrets(createHooksModule(
+        deps.db,
+        (eng) => {
+          if (eng) {
+            const origDispatchAsync = eng.dispatchAsync.bind(eng);
+            eng.dispatchAsync = (async (...args: Parameters<HookChainEngine['dispatchAsync']>) => {
+              await warmExternalSecrets();
+              return origDispatchAsync(...args);
+            }) as HookChainEngine['dispatchAsync'];
+          }
+          deps.onHooksReady?.(eng);
+        },
+        {
+          isNeverRun: deps.isNeverRun,
+          judgmentPort: deps.judgmentPort,
+          getExtraSecrets: deps.getExtraSecrets,
+          secretStore: resolvedSecretPort,
+          requireOsContainment: deps.requireOsContainment,
+        },
+      ));
+    }),
+    // Personal Ops & Channels
+    entry('mod-email', async () => {
+      const { createEmailModule } = await import('@goodvibes/mod-email');
+      return wrapModuleWithWarmSecrets(createEmailModule(deps.db, effectiveExposure, undefined, {
+        secretResolver: vaultSecretResolver,
+        secretResolverAsync: resolveSecretAsync,
+        vaultSecretResolverAsync,
+        warmSecrets: warmExternalSecrets,
+        secretStore: resolvedSecretPort,
+        getExtraSecrets: deps.getExtraSecrets,
+        env: process.env,
+        taintLedger: deps.taintLedger,
+        judgmentPort: deps.judgmentPort,
+        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
+        pollIntervalMs: deps.emailPollIntervalMs ?? 60_000,
+        ...(deps.onEmailTriageNotice ? {
+          onTriageNotice: (notice) => {
+            void Promise.resolve(deps.onEmailTriageNotice?.(notice)).catch(() => {});
+          },
+        } : {}),
+      }));
+    }),
+    entry('mod-calendar', async () => {
+      const { createCalendarModule } = await import('@goodvibes/mod-calendar');
+      return wrapModuleWithWarmSecrets(createCalendarModule(deps.db, {
+        secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
-        db: deps.db,
-      }),
-      {
-        isNonOwnerSession: deps.isNonOwnerSession,
+        getExtraSecrets: deps.getExtraSecrets,
+        exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        taintLedger: deps.taintLedger,
+        isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: deps.isKnownSession,
         resolveCallerSessionId: deps.resolveCallerSessionId,
+      }));
+    }),
+    entry('mod-voice', async () => {
+      const { createVoiceModule, VoiceService } = await import('@goodvibes/mod-voice');
+      return wrapModuleWithWarmSecrets(createVoiceModule(
+        () => new VoiceService(
+          fetch,
+          process.env,
+          deps.getExtraSecrets,
+          undefined,
+          undefined,
+          vaultSecretResolver,
+          resolveSecretAsync,
+          vaultSecretResolverAsync,
+          hasVaultKey,
+        ),
+      ));
+    }),
+    entry('mod-payments', async () => {
+      const { createPaymentsModule } = await import('@goodvibes/mod-payments');
+      const redactor = await getSharedCardRedactor();
+      return createPaymentsModule(deps.db, {
+        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+        isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
+        taintLedger: deps.taintLedger,
+        judgmentPort: deps.judgmentPort,
+        cardSecrets: deps.secretPort,
+        redactor,
+        browserEngine: () => activeBrowser ?? undefined,
+        resolveEntryTransport: deps.resolveEntryTransport ?? (() => 'remote-unpaired'),
+        getExtraSecrets: deps.getExtraSecrets,
+        onReady: (handle) => {
+          activePayments = handle;
+          deps.onPaymentsReady?.(handle);
+        },
+      });
+    }),
+    entry('mod-homeassistant', async () => {
+      const { createHomeAssistantModule, HomeAssistantClient } = await import('@goodvibes/mod-homeassistant');
+      return wrapModuleWithWarmSecrets(createHomeAssistantModule(
+        () => new HomeAssistantClient(fetch, process.env, undefined, {
+          exposure: effectiveExposure,
+          taintLedger: deps.taintLedger,
+          getExtraSecrets: deps.getExtraSecrets,
+          secretResolverAsync: resolveSecretAsync,
+          vaultSecretResolverAsync,
+          secretStore: resolvedSecretPort,
+          db: deps.db,
+        }),
+        {
+          isNonOwnerSession: deps.isNonOwnerSession,
+          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+          isKnownSession: deps.isKnownSession,
+          resolveCallerSessionId: deps.resolveCallerSessionId,
+          exposure: effectiveExposure,
+        },
+      ));
+    }),
+    entry('mod-bookmarks', async () => {
+      const { createBookmarksModule } = await import('@goodvibes/mod-bookmarks');
+      return createBookmarksModule(deps.db, {
         exposure: effectiveExposure,
-      },
-    ))),
-    entry('mod-bookmarks', () => createBookmarksModule(deps.db, {
-      exposure: effectiveExposure,
-      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-      isNonOwnerSession: deps.isNonOwnerSession,
-      isKnownSession: deps.isKnownSession,
-      resolveCallerSessionId: deps.resolveCallerSessionId,
-      getExtraSecrets: deps.getExtraSecrets,
-    })),
-    entry('mod-checkins', () => createCheckinsModule(deps.db, {
-      exposure: effectiveExposure,
-      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-      isNonOwnerSession: deps.isNonOwnerSession,
-      isKnownSession: deps.isKnownSession,
-      resolveCallerSessionId: deps.resolveCallerSessionId,
-      getExtraSecrets: deps.getExtraSecrets,
-    })),
-    entry('mod-occasions', () => createOccasionsModule(deps.db, {
-      getOwnerNames: () => activeOwnerProfile?.ownerNames() ?? [],
-      getTimeZone: deps.getTimeZone,
-      exposure: effectiveExposure,
-      isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-      isNonOwnerSession: deps.isNonOwnerSession,
-      isKnownSession: deps.isKnownSession,
-      resolveCallerSessionId: deps.resolveCallerSessionId,
-      judgmentPort: deps.judgmentPort,
-      getExtraSecrets: deps.getExtraSecrets,
-      ...(deps.onOccasionDue ? {
-        tickerIntervalMs: deps.occasionsTickerIntervalMs ?? 3_600_000,
-        onDue: deps.onOccasionDue,
-      } : {}),
-    })),
-    entry('mod-channels', () => {
+        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
+        getExtraSecrets: deps.getExtraSecrets,
+      });
+    }),
+    entry('mod-checkins', async () => {
+      const { createCheckinsModule } = await import('@goodvibes/mod-checkins');
+      return createCheckinsModule(deps.db, {
+        exposure: effectiveExposure,
+        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
+        getExtraSecrets: deps.getExtraSecrets,
+      });
+    }),
+    entry('mod-occasions', async () => {
+      const { createOccasionsModule } = await import('@goodvibes/mod-occasions');
+      return createOccasionsModule(deps.db, {
+        getOwnerNames: () => activeOwnerProfile?.ownerNames() ?? [],
+        getTimeZone: deps.getTimeZone,
+        exposure: effectiveExposure,
+        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+        isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
+        judgmentPort: deps.judgmentPort,
+        getExtraSecrets: deps.getExtraSecrets,
+        ...(deps.onOccasionDue ? {
+          tickerIntervalMs: deps.occasionsTickerIntervalMs ?? 3_600_000,
+          onDue: deps.onOccasionDue,
+        } : {}),
+      });
+    }),
+    entry('mod-channels', async () => {
+      const {
+        createChannelsModule,
+        parseWhatsAppWebhookMessages,
+        verifySlackWebhookSignature,
+        verifyWhatsAppChallenge,
+        verifyWhatsAppWebhookSignature,
+      } = await import('@goodvibes/mod-channels');
       let enqueueChannelOutbound: ((channelId: string, text: string) => Promise<void>) | null = null;
       const inner = wrapModuleWithWarmSecrets(createChannelsModule(deps.db, effectiveExposure, undefined, {
         secretResolver: vaultSecretResolver,
@@ -2086,34 +1784,41 @@ export function createDefaultOptInCatalog(deps: {
         },
       };
     }),
-    entry('mod-owner-profile', () => createOwnerProfileModule(
-      deps.db,
-      (store) => {
-        activeOwnerProfile = store;
-        deps.onOwnerProfileReady?.(store);
-      },
-      {
-        exposure: effectiveExposure,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-        isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession ?? ((sid) => {
-          try {
-            const row = deps.db.query<{ status: string }, [string]>(
-              'SELECT status FROM sessions WHERE id = ?',
-            ).get(sid);
-            return row !== null && row.status !== 'closed';
-          } catch {
-            return false;
-          }
-        }),
-        resolveCallerSessionId: deps.resolveCallerSessionId ?? (() => requestPrincipalStorage.getStore()?.sessionId),
-        judgmentPort: deps.judgmentPort,
-        getExtraSecrets: deps.getExtraSecrets,
-      },
-    )),
+    entry('mod-owner-profile', async () => {
+      const { createOwnerProfileModule } = await import('@goodvibes/mod-owner-profile');
+      return createOwnerProfileModule(
+        deps.db,
+        (store) => {
+          activeOwnerProfile = store;
+          deps.onOwnerProfileReady?.(store);
+        },
+        {
+          exposure: effectiveExposure,
+          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+          isNonOwnerSession: deps.isNonOwnerSession,
+          isKnownSession: deps.isKnownSession ?? ((sid) => {
+            try {
+              const row = deps.db.query<{ status: string }, [string]>(
+                'SELECT status FROM sessions WHERE id = ?',
+              ).get(sid);
+              return row !== null && row.status !== 'closed';
+            } catch {
+              return false;
+            }
+          }),
+          resolveCallerSessionId: deps.resolveCallerSessionId ?? (() => requestPrincipalStorage.getStore()?.sessionId),
+          judgmentPort: deps.judgmentPort,
+          getExtraSecrets: deps.getExtraSecrets,
+        },
+      );
+    }),
     // Multi-Environment, Remote, Cluster & Extra Forges/Trackers
-    entry('mod-tailscale', () => createTailscaleModule()),
-    entry('mod-cloudflare', () => {
+    entry('mod-tailscale', async () => {
+      const { createTailscaleModule } = await import('@goodvibes/mod-tailscale');
+      return createTailscaleModule();
+    }),
+    entry('mod-cloudflare', async () => {
+      const { CloudflareService, createCloudflareModule, discoverCloudflaredBinary } = await import('@goodvibes/mod-cloudflare');
       const cfSvc = new CloudflareService(fetch, process.env, {
         db: deps.db,
         secretStore: asyncVaultSecretStore,
@@ -2138,17 +1843,21 @@ export function createDefaultOptInCatalog(deps: {
         },
       };
     }),
-    entry('mod-ssh', () => createSshModule(deps.db, undefined, {
-      getExtraSecrets: deps.getExtraSecrets,
-      isNonOwnerSession: deps.isNonOwnerSession,
-      isKnownSession: deps.isKnownSession,
-      resolveCallerSessionId: deps.resolveCallerSessionId,
-      exposure: effectiveExposure,
-      isSessionExposed: (sid: string) => effectiveExposure.isExposed(sid),
-      hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
-      taintLedger: deps.taintLedger,
-    })),
-    entry('mod-peer-links', () => {
+    entry('mod-ssh', async () => {
+      const { createSshModule } = await import('@goodvibes/mod-ssh');
+      return createSshModule(deps.db, undefined, {
+        getExtraSecrets: deps.getExtraSecrets,
+        isNonOwnerSession: deps.isNonOwnerSession,
+        isKnownSession: deps.isKnownSession,
+        resolveCallerSessionId: deps.resolveCallerSessionId,
+        exposure: effectiveExposure,
+        isSessionExposed: (sid: string) => effectiveExposure.isExposed(sid),
+        hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+        taintLedger: deps.taintLedger,
+      });
+    }),
+    entry('mod-peer-links', async () => {
+      const { createPeerLinksModule } = await import('@goodvibes/mod-peer-links');
       let activePeerStore: PeerLinkStore | null = null;
       const inner = createPeerLinksModule(
         deps.db,
@@ -2347,7 +2056,8 @@ export function createDefaultOptInCatalog(deps: {
         },
       };
     }),
-    entry('mod-cluster', () => {
+    entry('mod-cluster', async () => {
+      const { createClusterModule } = await import('@goodvibes/mod-cluster');
       const inner = createClusterModule(deps.db, {
         secretStore: deps.secretPort
           ? {
@@ -2408,7 +2118,8 @@ export function createDefaultOptInCatalog(deps: {
         },
       };
     }),
-    entry('mod-remote-access', () => {
+    entry('mod-remote-access', async () => {
+      const { createRemoteAccessModule } = await import('@goodvibes/mod-remote-access');
       const inner = createRemoteAccessModule(
         deps.db,
         undefined,
@@ -2444,6 +2155,20 @@ export function createDefaultOptInCatalog(deps: {
                 });
                 return;
               }
+              if (reg.method === 'pairing.companion.revoke' || reg.method === 'pairing.companion.rotate') {
+                ctx.registerRpc({
+                  ...reg,
+                  handler: async (input) => {
+                    const res = await reg.handler(input);
+                    const rec = input && typeof input === 'object' ? (input as { readonly id?: unknown }) : undefined;
+                    if (typeof rec?.id === 'string' && rec.id.trim()) {
+                      try { deps.onDeviceRevoked?.(`companion:${rec.id.trim()}`, 'device'); } catch { /* ignore */ }
+                    }
+                    return res;
+                  },
+                });
+                return;
+              }
               ctx.registerRpc(reg);
             },
           });
@@ -2451,55 +2176,68 @@ export function createDefaultOptInCatalog(deps: {
         ...(inner.dispose ? { dispose: () => inner.dispose!() } : {}),
       };
     }),
-    entry('forge-gitlab', () => wrapModuleWithWarmSecrets(createGitLabForgeModule(
-      new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
-      {
-        exposure: effectiveExposure,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-        hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
-        taintLedger: deps.taintLedger,
-        isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
-        resolveCallerSessionId: deps.resolveCallerSessionId,
-      },
-    ))),
-    entry('forge-forgejo', () => wrapModuleWithWarmSecrets(createForgejoModule(
-      new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
-      {
-        exposure: effectiveExposure,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-        hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
-        taintLedger: deps.taintLedger,
-        isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
-        resolveCallerSessionId: deps.resolveCallerSessionId,
-      },
-    ))),
-    entry('tracker-linear', () => wrapModuleWithWarmSecrets(createLinearTrackerModule(
-      new LinearTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
-      {
-        exposure: effectiveExposure,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-        hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
-        taintLedger: deps.taintLedger,
-        isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
-        resolveCallerSessionId: deps.resolveCallerSessionId,
-      },
-    ))),
-    entry('tracker-jira', () => wrapModuleWithWarmSecrets(createJiraTrackerModule(
-      new JiraTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
-      {
-        exposure: effectiveExposure,
-        isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-        hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
-        taintLedger: deps.taintLedger,
-        isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
-        resolveCallerSessionId: deps.resolveCallerSessionId,
-      },
-    ))),
-    entry('secrets-1password', () => {
+    entry('forge-gitlab', async () => {
+      const { createGitLabForgeModule, GitLabForgeService } = await import('@goodvibes/forge-gitlab');
+      return wrapModuleWithWarmSecrets(createGitLabForgeModule(
+        new GitLabForgeService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        {
+          exposure: effectiveExposure,
+          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          taintLedger: deps.taintLedger,
+          isNonOwnerSession: deps.isNonOwnerSession,
+          isKnownSession: deps.isKnownSession,
+          resolveCallerSessionId: deps.resolveCallerSessionId,
+        },
+      ));
+    }),
+    entry('forge-forgejo', async () => {
+      const { createForgejoModule, ForgejoService } = await import('@goodvibes/forge-forgejo');
+      return wrapModuleWithWarmSecrets(createForgejoModule(
+        new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        {
+          exposure: effectiveExposure,
+          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          taintLedger: deps.taintLedger,
+          isNonOwnerSession: deps.isNonOwnerSession,
+          isKnownSession: deps.isKnownSession,
+          resolveCallerSessionId: deps.resolveCallerSessionId,
+        },
+      ));
+    }),
+    entry('tracker-linear', async () => {
+      const { createLinearTrackerModule, LinearTrackerService } = await import('@goodvibes/tracker-linear');
+      return wrapModuleWithWarmSecrets(createLinearTrackerModule(
+        new LinearTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        {
+          exposure: effectiveExposure,
+          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          taintLedger: deps.taintLedger,
+          isNonOwnerSession: deps.isNonOwnerSession,
+          isKnownSession: deps.isKnownSession,
+          resolveCallerSessionId: deps.resolveCallerSessionId,
+        },
+      ));
+    }),
+    entry('tracker-jira', async () => {
+      const { createJiraTrackerModule, JiraTrackerService } = await import('@goodvibes/tracker-jira');
+      return wrapModuleWithWarmSecrets(createJiraTrackerModule(
+        new JiraTrackerService(fetch, process.env, { vaultSecretResolver, hasVaultKey }),
+        {
+          exposure: effectiveExposure,
+          isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
+          hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+          taintLedger: deps.taintLedger,
+          isNonOwnerSession: deps.isNonOwnerSession,
+          isKnownSession: deps.isKnownSession,
+          resolveCallerSessionId: deps.resolveCallerSessionId,
+        },
+      ));
+    }),
+    entry('secrets-1password', async () => {
+      const { createOnePasswordModule, OnePasswordService } = await import('@goodvibes/secrets-1password');
       const inner = createOnePasswordModule(
         new OnePasswordService(undefined, process.env, { vaultSecretResolver, listVaultKeys }),
         deps.secretsStore ? { secretsStore: deps.secretsStore } : undefined,
@@ -2516,7 +2254,8 @@ export function createDefaultOptInCatalog(deps: {
       };
     }),
     // Work Contracts, Power & Observability
-    entry('mod-contracts', () => {
+    entry('mod-contracts', async () => {
+      const { createContractsModule } = await import('@goodvibes/mod-contracts');
       const isCurrentPrincipalAdmin = (): boolean => {
         const caller = requestPrincipalStorage.getStore();
         if (!caller) return true;
@@ -2539,26 +2278,32 @@ export function createDefaultOptInCatalog(deps: {
         onReady: deps.onContractsReady,
       });
     }),
-    entry('mod-power', () => createPowerModule(undefined, deps.onPowerReady, {
-      managerOptions: {
-        ...(deps.powerManagerOptions ?? {}),
-        ...(deps.readSetting ? { readConfig: (key) => deps.readSetting!(key) } : {}),
-        ...(deps.writeSetting ? { writeConfig: (key, value) => deps.writeSetting!(key, value) } : {}),
-        ...(deps.subscribeSetting ? { subscribeConfig: (key, cb) => deps.subscribeSetting!(key, cb) } : {}),
-      },
-      onBeforeSleep: deps.onPowerBeforeSleep,
-      onWake: deps.onPowerWake,
-    })),
-    entry('mod-observe', () => wrapModuleWithWarmSecrets(createObserveModule(
-      deps.db,
-      {
-        getExtraSecrets: deps.getExtraSecrets,
-        decisionLog: deps.decisionLog,
-        getOtlpAuthHeader: () => deps.secretResolver?.('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
-        getOtlpAuthHeaderAsync: () => resolveSecretAsync('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
-        ...(deps.onVolumeAlert ? { onVolumeAlert: deps.onVolumeAlert } : {}),
-      },
-      deps.onObserveReady,
-    ))),
+    entry('mod-power', async () => {
+      const { createPowerModule } = await import('@goodvibes/mod-power');
+      return createPowerModule(undefined, deps.onPowerReady, {
+        managerOptions: {
+          ...(deps.powerManagerOptions ?? {}),
+          ...(deps.readSetting ? { readConfig: (key) => deps.readSetting!(key) } : {}),
+          ...(deps.writeSetting ? { writeConfig: (key, value) => deps.writeSetting!(key, value) } : {}),
+          ...(deps.subscribeSetting ? { subscribeConfig: (key, cb) => deps.subscribeSetting!(key, cb) } : {}),
+        },
+        onBeforeSleep: deps.onPowerBeforeSleep,
+        onWake: deps.onPowerWake,
+      });
+    }),
+    entry('mod-observe', async () => {
+      const { createObserveModule } = await import('@goodvibes/mod-observe');
+      return wrapModuleWithWarmSecrets(createObserveModule(
+        deps.db,
+        {
+          getExtraSecrets: deps.getExtraSecrets,
+          decisionLog: deps.decisionLog,
+          getOtlpAuthHeader: () => deps.secretResolver?.('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
+          getOtlpAuthHeaderAsync: () => resolveSecretAsync('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
+          ...(deps.onVolumeAlert ? { onVolumeAlert: deps.onVolumeAlert } : {}),
+        },
+        deps.onObserveReady,
+      ));
+    }),
   ];
 }

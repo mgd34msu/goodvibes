@@ -600,6 +600,7 @@ export function populateOptInCatalog(deps: {
     },
     onCloudflareReady: (svc) => {
       live.cloudflareService = svc;
+      auth.invalidateAuthCache();
       if (
         svc
         && managedPolicy?.limits?.allowRemoteAccess !== false
@@ -651,6 +652,7 @@ export function populateOptInCatalog(deps: {
       auth.severRevokedRelayPipes('relay-code-revoked');
     },
     onRelayIdentityRotated: () => {
+      auth.invalidateAuthCache();
       if (live.relayReachabilityController) {
         live.relayReachabilityController.stop();
         void reconcileRelayReachability();
@@ -1057,9 +1059,10 @@ export async function registerCoreAndBuiltinModules(deps: {
       capabilities: ['sessions', 'turns', 'queues', 'approvals', 'drivers', 'modules'],
     },
     setup(ctx) {
-      registerSessionRpcs(ctx, daemonCtx);
-      registerProviderRpcs(ctx, daemonCtx);
-      registerSystemRpcs(ctx, daemonCtx);
+      const monitoredCtx = daemonCtx.rpcBudgetMonitor.wrapModuleContext(ctx);
+      registerSessionRpcs(monitoredCtx, daemonCtx);
+      registerProviderRpcs(monitoredCtx, daemonCtx);
+      registerSystemRpcs(monitoredCtx, daemonCtx);
     },
   });
 

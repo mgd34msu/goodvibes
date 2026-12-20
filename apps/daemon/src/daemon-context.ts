@@ -65,6 +65,7 @@ import type {
 import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
+import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
@@ -136,6 +137,7 @@ export interface RunningDaemon {
   readonly autoUpdater: DaemonAutoUpdater;
   readonly cardRedactor: CardMaterialRedactor;
   readonly failedBootModules: ReadonlyMap<string, string>;
+  readonly bootTiming: DaemonBootTiming;
   getRelayReachability(): RelayReachabilityController | null;
   dispatchHttp(req: Request): Promise<Response>;
   stop(): Promise<void>;
@@ -395,6 +397,8 @@ export interface DaemonContext {
 
   // Shared daemon helpers
   readonly getBoundPort: () => number;
+  readonly getBootTiming: () => DaemonBootTiming;
+  readonly rpcBudgetMonitor: DaemonRpcBudgetMonitor;
   readonly hasOsContainment: () => boolean;
   readonly secretValuesProvider: () => readonly string[];
   readonly assertDriverAllowedByManagedPolicy: (driverId: DriverId) => void;

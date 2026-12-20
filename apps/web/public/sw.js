@@ -9,13 +9,14 @@
  *   assets (`/assets/*`, icons, manifest) are cached.
  */
 
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 const SHELL_CACHE = `goodvibes-v4-shell-${CACHE_VERSION}`;
 const ASSET_CACHE = `goodvibes-v4-assets-${CACHE_VERSION}`;
 const ALLOWED_CACHES = new Set([SHELL_CACHE, ASSET_CACHE]);
 const OWN_CACHE_PREFIXES = ['goodvibes-'];
 const MAX_ASSET_ENTRIES = 300;
 const SHELL_NETWORK_WAIT_MS = 1500;
+const HASHED_ASSET_RE = /^\/assets\/.+-[A-Za-z0-9_-]{3,}\.(?:js|mjs|css|woff2|png|svg|webp|jpg|jpeg|wasm|map)$/i;
 
 const NEVER_CACHE_PREFIXES = [
   '/api',
@@ -229,7 +230,35 @@ function networkFirstShell(req) {
   return { response, background };
 }
 
+function isHashedImmutableAsset(url) {
+  const relPath = stripScopeBasePath(url.pathname);
+  return relPath !== null && HASHED_ASSET_RE.test(relPath);
+}
+
+function hasValidAssetMime(url, resp) {
+  if (!resp || !resp.ok) return false;
+  // Never cache or serve an SPA HTML fallback page under a JS/CSS/font/image asset URL across upgrades
+  if (isHtmlResponse(resp)) return false;
+  const relPath = (stripScopeBasePath(url.pathname) || '').toLowerCase();
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  if ((relPath.endsWith('.js') || relPath.endsWith('.mjs')) && contentType) {
+    if (!contentType.includes('javascript') && !contentType.includes('ecmascript')) {
+      return false;
+    }
+  }
+  if (relPath.endsWith('.css') && contentType && !contentType.includes('text/css')) {
+    return false;
+  }
+  return true;
+}
+
+function isAssetResponseValidForRequest(url, resp) {
+  return mayBeCached(resp) && hasValidAssetMime(url, resp);
+}
+
 function cacheFirstAsset(req) {
+  const url = new URL(req.url);
+  const immutable = isHashedImmutableAsset(url);
   let resolveBackground;
   const background = new Promise((resolve) => {
     resolveBackground = resolve;
@@ -240,13 +269,30 @@ function cacheFirstAsset(req) {
       const cache = await caches.open(ASSET_CACHE);
       const cached = await cache.match(req);
       if (cached) {
-        // Refresh in place without deleting first (prevents concurrent miss window / quota eviction loss)
-        const lruCopy = cached.clone();
-        resolveBackground(cache.put(req, lruCopy).catch(() => undefined));
-        return cached;
+        if (!hasValidAssetMime(url, cached)) {
+          await cache.delete(req).catch(() => undefined);
+        } else if (immutable) {
+          // Immutable content-hashed chunks (e.g. lazy JS/CSS/woff2): serve from cache and touch LRU
+          const lruCopy = cached.clone();
+          resolveBackground(cache.put(req, lruCopy).catch(() => undefined));
+          return cached;
+        } else {
+          // Unhashed static assets (manifest, icons): serve cached while revalidating in background
+          resolveBackground(
+            fetch(req)
+              .then((fresh) => {
+                if (isAssetResponseValidForRequest(url, fresh)) {
+                  return cache.put(req, fresh.clone()).then(() => trimAssetCache(cache));
+                }
+                return undefined;
+              })
+              .catch(() => undefined),
+          );
+          return cached;
+        }
       }
       const resp = await fetch(req);
-      if (mayBeCached(resp)) {
+      if (isAssetResponseValidForRequest(url, resp)) {
         const putCopy = resp.clone();
         resolveBackground(
           cache

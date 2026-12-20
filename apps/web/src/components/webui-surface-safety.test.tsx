@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ApprovalRecord, SessionRecord } from '@goodvibes/contracts';
-import { executeAppSlashCommand } from '../App.tsx';
+import { executeAppSlashCommand } from '../app/commands-and-palette.ts';
 import {
   APPROVAL_HOTKEY_GRACE_MS,
   evaluateApprovalHotkey,

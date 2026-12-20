@@ -1,0 +1,248 @@
+import { memo, useMemo, useState } from 'react';
+import { ChevronDown, ChevronRight, MessageSquarePlus, RotateCcw } from 'lucide-react';
+import type { ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine } from '../lib/diff-parser.ts';
+
+const LARGE_DIFF_THRESHOLD = 300;
+const DIFF_WINDOW_SIZE = 160;
+const DIFF_WINDOW_OVERSCAN = 40;
+const DIFF_LINE_HEIGHT_PX = 18;
+
+interface FlatDiffRow {
+  readonly key: string;
+  readonly kind: 'hunk-header' | 'line';
+  readonly hunk?: ParsedDiffHunk | undefined;
+  readonly line?: ParsedDiffLine | undefined;
+}
+
+export interface DiffFileCardProps {
+  readonly file: ParsedDiffFile;
+  readonly collapsed: boolean;
+  readonly diffMode: 'head' | 'unstaged' | 'staged';
+  readonly isStaged: boolean;
+  readonly isUnstaged: boolean;
+  readonly hasSendToChat: boolean;
+  readonly onToggleCollapse: (filePath: string) => void;
+  readonly onStageFile: (filePath: string) => void;
+  readonly onUnstageFile: (filePath: string) => void;
+  readonly onRevertFile: (filePath: string) => void;
+  readonly onStageHunk: (filePath: string, hunk: ParsedDiffHunk) => void;
+  readonly onUnstageHunk: (filePath: string, hunk: ParsedDiffHunk) => void;
+  readonly onRevertHunk: (filePath: string, hunk: ParsedDiffHunk) => void;
+  readonly onSendHunkComment?: ((filePath: string, hunk: ParsedDiffHunk, comment: string) => void) | undefined;
+}
+
+export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps) {
+  const {
+    file,
+    collapsed,
+    diffMode,
+    isStaged,
+    isUnstaged,
+    hasSendToChat,
+    onToggleCollapse,
+    onStageFile,
+    onUnstageFile,
+    onRevertFile,
+    onStageHunk,
+    onUnstageHunk,
+    onRevertHunk,
+    onSendHunkComment,
+  } = props;
+
+  // Keep hunk review comment draft local to this card so typing never re-renders sibling diff files
+  const [commentingHunkId, setCommentingHunkId] = useState<string | null>(null);
+  const [hunkCommentText, setHunkCommentText] = useState('');
+  const [scrollTop, setScrollTop] = useState(0);
+  const [expandedAll, setExpandedAll] = useState(false);
+
+  const flatRows = useMemo<readonly FlatDiffRow[]>(() => {
+    if (file.hunks.length > 0) {
+      const rows: FlatDiffRow[] = [];
+      for (const hunk of file.hunks) {
+        rows.push({ key: `h:${hunk.id}`, kind: 'hunk-header', hunk });
+        for (let i = 0; i < hunk.lines.length; i += 1) {
+          rows.push({ key: `l:${hunk.id}:${i}`, kind: 'line', line: hunk.lines[i] });
+        }
+      }
+      return rows;
+    }
+    return file.lines.map((line, i) => ({ key: `f:${i}`, kind: 'line', line }));
+  }, [file]);
+
+  const shouldVirtualize = !expandedAll && flatRows.length > LARGE_DIFF_THRESHOLD;
+  const visibleStart = shouldVirtualize
+    ? Math.max(0, Math.floor(scrollTop / DIFF_LINE_HEIGHT_PX) - DIFF_WINDOW_OVERSCAN)
+    : 0;
+  const visibleEnd = shouldVirtualize
+    ? Math.min(flatRows.length, visibleStart + DIFF_WINDOW_SIZE)
+    : flatRows.length;
+  const topSpacerPx = shouldVirtualize ? visibleStart * DIFF_LINE_HEIGHT_PX : 0;
+  const bottomSpacerPx = shouldVirtualize ? Math.max(0, (flatRows.length - visibleEnd) * DIFF_LINE_HEIGHT_PX) : 0;
+  const renderedRows = shouldVirtualize ? flatRows.slice(visibleStart, visibleEnd) : flatRows;
+
+  const submitComment = (hunk: ParsedDiffHunk): void => {
+    const trimmed = hunkCommentText.trim();
+    if (!trimmed) return;
+    onSendHunkComment?.(file.path, hunk, trimmed);
+    setCommentingHunkId(null);
+    setHunkCommentText('');
+  };
+
+  return (
+    <div className="gv-diff-file">
+      <div className="gv-diff-file-head">
+        <button
+          type="button"
+          className="gv-diff-file-toggle"
+          onClick={() => onToggleCollapse(file.path)}
+        >
+          {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+          <span className="gv-mono">{file.path}</span>
+        </button>
+        <div className="gv-row">
+          {isStaged && <span className="gv-pill gv-pill-ok" style={{ fontSize: 10 }}>staged</span>}
+          {isUnstaged && <span className="gv-pill" style={{ fontSize: 10 }}>modified</span>}
+          <span className="gv-text-success" style={{ fontSize: 11 }}>+{file.additions}</span>
+          <span className="gv-text-danger" style={{ fontSize: 11 }}>-{file.deletions}</span>
+          <button
+            type="button"
+            className="gv-icon-btn"
+            title="Stage file"
+            onClick={() => onStageFile(file.path)}
+          >
+            +
+          </button>
+          <button
+            type="button"
+            className="gv-icon-btn"
+            title="Unstage file"
+            onClick={() => onUnstageFile(file.path)}
+          >
+            −
+          </button>
+          <button
+            type="button"
+            className="gv-icon-btn"
+            title="Revert file"
+            onClick={() => onRevertFile(file.path)}
+          >
+            <RotateCcw size={11} />
+          </button>
+        </div>
+      </div>
+      {!collapsed && (
+        <div
+          className="gv-diff-body"
+          onScroll={shouldVirtualize ? (e) => setScrollTop(e.currentTarget.scrollTop) : undefined}
+        >
+          {shouldVirtualize && (
+            <div className="gv-row-between gv-muted" style={{ padding: '4px 8px', fontSize: 11, borderBottom: '1px solid var(--line)' }}>
+              <span>Windowed diff ({flatRows.length} lines)</span>
+              <button
+                type="button"
+                className="gv-btn"
+                style={{ fontSize: 10, padding: '1px 6px' }}
+                onClick={() => setExpandedAll(true)}
+              >
+                Show all
+              </button>
+            </div>
+          )}
+          {topSpacerPx > 0 && <div style={{ height: topSpacerPx }} aria-hidden="true" />}
+          {renderedRows.map((row) => {
+            if (row.kind === 'hunk-header' && row.hunk) {
+              const hunk = row.hunk;
+              return (
+                <div key={row.key}>
+                  <div className="gv-diff-line hunk gv-row-between" style={{ paddingRight: 6 }}>
+                    <span>{hunk.header}</span>
+                    <span className="gv-row" style={{ gap: 4 }}>
+                      {diffMode === 'unstaged' && (
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          title="Stage this hunk"
+                          onClick={() => onStageHunk(file.path, hunk)}
+                        >
+                          +
+                        </button>
+                      )}
+                      {diffMode === 'staged' && (
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          title="Unstage this hunk"
+                          onClick={() => onUnstageHunk(file.path, hunk)}
+                        >
+                          −
+                        </button>
+                      )}
+                      {hasSendToChat && (
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          title="Add inline review comment to chat"
+                          onClick={() => {
+                            setCommentingHunkId(commentingHunkId === hunk.id ? null : hunk.id);
+                            setHunkCommentText('');
+                          }}
+                        >
+                          <MessageSquarePlus size={11} />
+                        </button>
+                      )}
+                      {diffMode !== 'staged' && (
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          title="Revert this hunk"
+                          onClick={() => onRevertHunk(file.path, hunk)}
+                        >
+                          <RotateCcw size={11} />
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                  {commentingHunkId === hunk.id && (
+                    <div className="gv-row" style={{ padding: '6px 8px', background: 'var(--bg-elevated, rgba(255,255,255,0.03))' }}>
+                      <input
+                        autoFocus
+                        className="gv-input"
+                        style={{ flex: 1, fontSize: 12 }}
+                        placeholder={`Review comment for ${file.path}:${hunk.newStart}...`}
+                        value={hunkCommentText}
+                        onChange={(e) => setHunkCommentText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            setCommentingHunkId(null);
+                          } else if (e.key === 'Enter' && hunkCommentText.trim()) {
+                            submitComment(hunk);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-accent"
+                        disabled={!hunkCommentText.trim()}
+                        onClick={() => submitComment(hunk)}
+                      >
+                        Send
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            }
+            const line = row.line;
+            if (!line) return null;
+            return (
+              <div key={row.key} className={`gv-diff-line ${line.kind}`}>
+                {line.text || ' '}
+              </div>
+            );
+          })}
+          {bottomSpacerPx > 0 && <div style={{ height: bottomSpacerPx }} aria-hidden="true" />}
+        </div>
+      )}
+    </div>
+  );
+});

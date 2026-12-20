@@ -1,5 +1,12 @@
 #!/usr/bin/env bun
-import { runCli } from './cli.ts';
+import { CLI_VERSION } from './cli/version.ts';
 
-const code = await runCli({ argv: process.argv.slice(2), openAgentPaneByDefault: true });
+const argv = process.argv.slice(2);
+if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v' || argv[0] === '-V' || argv[0] === 'version')) {
+  process.stdout.write(`goodvibes ${CLI_VERSION}\n`);
+  process.exit(0);
+}
+
+const { runCli } = await import('./cli/runner.ts');
+const code = await runCli({ argv, openAgentPaneByDefault: true });
 process.exit(code);

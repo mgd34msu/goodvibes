@@ -1,18 +1,14 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronDown,
-  ChevronRight,
   ExternalLink,
   GitBranch,
   GitCommitHorizontal,
   GitPullRequest,
   History,
-  MessageSquarePlus,
   Monitor,
   Plus,
   Radio,
   RefreshCw,
-  RotateCcw,
   Smartphone,
   Tablet,
   Terminal as TerminalIcon,
@@ -37,9 +33,12 @@ import {
 } from '../lib/preview-tunnel-client.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
-import { BranchCompareDrawer } from './BranchCompareDrawer.tsx';
+import { DiffFileCard } from './DiffFileCard.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
+const BranchCompareDrawer = lazy(() =>
+  import('./BranchCompareDrawer.tsx').then((m) => ({ default: m.BranchCompareDrawer })),
+);
 const XtermTerminal = lazy(() =>
   import('./XtermTerminal.tsx').then((m) => ({ default: m.XtermTerminal })),
 );
@@ -241,8 +240,6 @@ export function InspectorPanels(props: {
   const creatingWorktreeRef = useRef(false);
   const [creatingPr, setCreatingPr] = useState(false);
   const creatingPrRef = useRef(false);
-  const [commentingHunkId, setCommentingHunkId] = useState<string | null>(null);
-  const [hunkCommentText, setHunkCommentText] = useState('');
   const [newBranch, setNewBranch] = useState('');
   const [commitMessage, setCommitMessage] = useState('');
   const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
@@ -579,6 +576,110 @@ export function InspectorPanels(props: {
   }, [activeTab, selectedPluginPanelKey, state.connection, client, hostChangedSinceEffect]);
 
   const parsedDiffFiles = useMemo(() => parseUnifiedDiff(gitDiff), [gitDiff]);
+  const refreshGitRef = useRef(refreshGit);
+  refreshGitRef.current = refreshGit;
+  const onSendToChatRef = useRef(onSendToChat);
+  onSendToChatRef.current = onSendToChat;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+
+  const handleToggleCollapseDiffFile = useCallback((filePath: string) => {
+    setCollapsedFiles((p) => ({ ...p, [filePath]: !p[filePath] }));
+  }, []);
+
+  const handleStageDiffFile = useCallback((filePath: string) => {
+    const reqClient = activeClientRef.current;
+    const reqHostGen = panelHostGenRef.current;
+    const cwd = activeCwdRef.current;
+    void (async () => {
+      try {
+        await reqClient.call('git.stage', { cwd, paths: [filePath] });
+        if (!isCurrentHost(reqClient, reqHostGen)) return;
+        await refreshGitRef.current();
+        if (!isCurrentHost(reqClient, reqHostGen)) return;
+        onNotifyRef.current(`Staged ${filePath}`, 'info');
+      } catch (err) {
+        if (isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
+          onNotifyRef.current(errMsg(err), 'error');
+        }
+      }
+    })();
+  }, []);
+
+  const handleUnstageDiffFile = useCallback((filePath: string) => {
+    const reqClient = activeClientRef.current;
+    const reqHostGen = panelHostGenRef.current;
+    const cwd = activeCwdRef.current;
+    void (async () => {
+      try {
+        await reqClient.call('git.unstage', { cwd, paths: [filePath] });
+        if (!isCurrentHost(reqClient, reqHostGen)) return;
+        await refreshGitRef.current();
+        if (!isCurrentHost(reqClient, reqHostGen)) return;
+        onNotifyRef.current(`Unstaged ${filePath}`, 'info');
+      } catch (err) {
+        if (isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
+          onNotifyRef.current(errMsg(err), 'error');
+        }
+      }
+    })();
+  }, []);
+
+  const handleRequestRevertDiffFile = useCallback((filePath: string) => {
+    const cwd = activeCwdRef.current;
+    if (cwd) setConfirmRevertFilePath({ filePath, cwd });
+  }, []);
+
+  const handleStageDiffHunk = useCallback((filePath: string, hunk: ParsedDiffHunk) => {
+    const reqClient = activeClientRef.current;
+    const reqHostGen = panelHostGenRef.current;
+    const cwd = activeCwdRef.current;
+    void (async () => {
+      try {
+        await reqClient.call('git.stageHunk', { cwd, patch: hunk.patch });
+        if (!isCurrentHost(reqClient, reqHostGen)) return;
+        await refreshGitRef.current();
+        if (!isCurrentHost(reqClient, reqHostGen)) return;
+        onNotifyRef.current(`Staged hunk in ${filePath}`, 'info');
+      } catch (err) {
+        if (isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
+          onNotifyRef.current(errMsg(err), 'error');
+        }
+      }
+    })();
+  }, []);
+
+  const handleUnstageDiffHunk = useCallback((filePath: string, hunk: ParsedDiffHunk) => {
+    const reqClient = activeClientRef.current;
+    const reqHostGen = panelHostGenRef.current;
+    const cwd = activeCwdRef.current;
+    void (async () => {
+      try {
+        await reqClient.call('git.unstageHunk', { cwd, patch: hunk.patch });
+        if (!isCurrentHost(reqClient, reqHostGen)) return;
+        await refreshGitRef.current();
+        if (!isCurrentHost(reqClient, reqHostGen)) return;
+        onNotifyRef.current(`Unstaged hunk in ${filePath}`, 'info');
+      } catch (err) {
+        if (isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
+          onNotifyRef.current(errMsg(err), 'error');
+        }
+      }
+    })();
+  }, []);
+
+  const handleRequestRevertDiffHunk = useCallback((filePath: string, hunk: ParsedDiffHunk) => {
+    const cwd = activeCwdRef.current;
+    if (cwd) setConfirmRevertHunk({ filePath, hunk, cwd });
+  }, []);
+
+  const handleSendHunkComment = useCallback((filePath: string, hunk: ParsedDiffHunk, comment: string) => {
+    const excerpt = hunk.lines.slice(0, 8).map((l) => l.text).join('\n');
+    onSendToChatRef.current?.(
+      `Review comment on \`${filePath}:${hunk.newStart}\` (${hunk.header}):\n\`\`\`diff\n${excerpt}\n\`\`\`\n${comment}`,
+    );
+    onNotifyRef.current(`Sent review comment for ${filePath}:${hunk.newStart}`, 'success');
+  }, []);
   const visibleFleet = showBgServices ? state.fleet : state.fleet.filter((n) => !n.isBackgroundService);
   const checkpoints = activeSessionId ? (state.checkpointsBySession[activeSessionId] ?? []) : [];
   const safePreviews = state.previews.filter((p) => /^https?:\/\//i.test(p.url));
@@ -1111,207 +1212,27 @@ export function InspectorPanels(props: {
                 </div>
               ) : (
                 parsedDiffFiles.map((file) => {
-                  const collapsed = Boolean(collapsedFiles[file.path]);
                   const fileSt = gitStatus?.files.find((f) => f.path === file.path);
                   const isStaged = Boolean(fileSt && fileSt.indexStatus && fileSt.indexStatus !== ' ' && fileSt.indexStatus !== '?');
                   const isUnstaged = Boolean(fileSt && fileSt.worktreeStatus && fileSt.worktreeStatus !== ' ');
                   return (
-                    <div key={file.path} className="gv-diff-file">
-                      <div className="gv-diff-file-head">
-                        <button
-                          type="button"
-                          className="gv-diff-file-toggle"
-                          onClick={() => setCollapsedFiles((p) => ({ ...p, [file.path]: !p[file.path] }))}
-                        >
-                          {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                          <span className="gv-mono">{file.path}</span>
-                        </button>
-                        <div className="gv-row">
-                          {isStaged && <span className="gv-pill gv-pill-ok" style={{ fontSize: 10 }}>staged</span>}
-                          {isUnstaged && <span className="gv-pill" style={{ fontSize: 10 }}>modified</span>}
-                          <span className="gv-text-success" style={{ fontSize: 11 }}>+{file.additions}</span>
-                          <span className="gv-text-danger" style={{ fontSize: 11 }}>-{file.deletions}</span>
-                          <button
-                            type="button"
-                            className="gv-icon-btn"
-                            title="Stage file"
-                            onClick={async () => {
-                              const reqClient = client;
-                              const reqHostGen = panelHostGenRef.current;
-                              try {
-                                await reqClient.call('git.stage', { cwd: activeCwd, paths: [file.path] });
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                await refreshGit();
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                onNotify(`Staged ${file.path}`, 'info');
-                              } catch (err) {
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                notifyRpcErr(err);
-                              }
-                            }}
-                          >
-                            +
-                          </button>
-                          <button
-                            type="button"
-                            className="gv-icon-btn"
-                            title="Unstage file"
-                            onClick={async () => {
-                              const reqClient = client;
-                              const reqHostGen = panelHostGenRef.current;
-                              try {
-                                await reqClient.call('git.unstage', { cwd: activeCwd, paths: [file.path] });
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                await refreshGit();
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                onNotify(`Unstaged ${file.path}`, 'info');
-                              } catch (err) {
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                notifyRpcErr(err);
-                              }
-                            }}
-                          >
-                            −
-                          </button>
-                          <button
-                            type="button"
-                            className="gv-icon-btn"
-                            title="Revert file"
-                            onClick={() => activeCwd && setConfirmRevertFilePath({ filePath: file.path, cwd: activeCwd })}
-                          >
-                            <RotateCcw size={11} />
-                          </button>
-                        </div>
-                      </div>
-                      {!collapsed && (
-                        <div className="gv-diff-body">
-                          {file.hunks.length > 0 ? (
-                            file.hunks.map((hunk) => (
-                              <div key={hunk.id}>
-                                <div className="gv-diff-line hunk gv-row-between" style={{ paddingRight: 6 }}>
-                                  <span>{hunk.header}</span>
-                                  <span className="gv-row" style={{ gap: 4 }}>
-                                    {diffMode === 'unstaged' && (
-                                      <button
-                                        type="button"
-                                        className="gv-icon-btn"
-                                        title="Stage this hunk"
-                                        onClick={async () => {
-                                          const reqClient = client;
-                                          const reqHostGen = panelHostGenRef.current;
-                                          try {
-                                            await reqClient.call('git.stageHunk', { cwd: activeCwd, patch: hunk.patch });
-                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                            await refreshGit();
-                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                            onNotify(`Staged hunk in ${file.path}`, 'info');
-                                          } catch (err) {
-                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                            notifyRpcErr(err);
-                                          }
-                                        }}
-                                      >
-                                        +
-                                      </button>
-                                    )}
-                                    {diffMode === 'staged' && (
-                                      <button
-                                        type="button"
-                                        className="gv-icon-btn"
-                                        title="Unstage this hunk"
-                                        onClick={async () => {
-                                          const reqClient = client;
-                                          const reqHostGen = panelHostGenRef.current;
-                                          try {
-                                            await reqClient.call('git.unstageHunk', { cwd: activeCwd, patch: hunk.patch });
-                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                            await refreshGit();
-                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                            onNotify(`Unstaged hunk in ${file.path}`, 'info');
-                                          } catch (err) {
-                                            if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                            notifyRpcErr(err);
-                                          }
-                                        }}
-                                      >
-                                        −
-                                      </button>
-                                    )}
-                                    {onSendToChat && (
-                                      <button
-                                        type="button"
-                                        className="gv-icon-btn"
-                                        title="Add inline review comment to chat"
-                                        onClick={() => {
-                                          setCommentingHunkId(commentingHunkId === hunk.id ? null : hunk.id);
-                                          setHunkCommentText('');
-                                        }}
-                                      >
-                                        <MessageSquarePlus size={11} />
-                                      </button>
-                                    )}
-                                    {diffMode !== 'staged' && (
-                                      <button
-                                        type="button"
-                                        className="gv-icon-btn"
-                                        title="Revert this hunk"
-                                        onClick={() => activeCwd && setConfirmRevertHunk({ filePath: file.path, hunk, cwd: activeCwd })}
-                                      >
-                                        <RotateCcw size={11} />
-                                      </button>
-                                    )}
-                                  </span>
-                                </div>
-                                {commentingHunkId === hunk.id && (
-                                  <div className="gv-row" style={{ padding: '6px 8px', background: 'var(--bg-elevated, rgba(255,255,255,0.03))' }}>
-                                    <input
-                                      autoFocus
-                                      className="gv-input"
-                                      style={{ flex: 1, fontSize: 12 }}
-                                      placeholder={`Review comment for ${file.path}:${hunk.newStart}...`}
-                                      value={hunkCommentText}
-                                      onChange={(e) => setHunkCommentText(e.target.value)}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Escape') {
-                                          setCommentingHunkId(null);
-                                        } else if (e.key === 'Enter' && hunkCommentText.trim()) {
-                                          const excerpt = hunk.lines.slice(0, 8).map((l) => l.text).join('\n');
-                                          onSendToChat?.(`Review comment on \`${file.path}:${hunk.newStart}\` (${hunk.header}):\n\`\`\`diff\n${excerpt}\n\`\`\`\n${hunkCommentText.trim()}`);
-                                          setCommentingHunkId(null);
-                                          setHunkCommentText('');
-                                          onNotify(`Sent review comment for ${file.path}:${hunk.newStart}`, 'success');
-                                        }
-                                      }}
-                                    />
-                                    <button
-                                      type="button"
-                                      className="gv-btn gv-btn-accent"
-                                      disabled={!hunkCommentText.trim()}
-                                      onClick={() => {
-                                        const excerpt = hunk.lines.slice(0, 8).map((l) => l.text).join('\n');
-                                        onSendToChat?.(`Review comment on \`${file.path}:${hunk.newStart}\` (${hunk.header}):\n\`\`\`diff\n${excerpt}\n\`\`\`\n${hunkCommentText.trim()}`);
-                                        setCommentingHunkId(null);
-                                        setHunkCommentText('');
-                                        onNotify(`Sent review comment for ${file.path}:${hunk.newStart}`, 'success');
-                                      }}
-                                    >
-                                      Send
-                                    </button>
-                                  </div>
-                                )}
-                                {hunk.lines.map((line, i) => (
-                                  <div key={i} className={`gv-diff-line ${line.kind}`}>{line.text || ' '}</div>
-                                ))}
-                              </div>
-                            ))
-                          ) : (
-                            file.lines.map((line, i) => (
-                              <div key={i} className={`gv-diff-line ${line.kind}`}>{line.text || ' '}</div>
-                            ))
-                          )}
-                        </div>
-                      )}
-                    </div>
+                    <DiffFileCard
+                      key={file.path}
+                      file={file}
+                      collapsed={Boolean(collapsedFiles[file.path])}
+                      diffMode={diffMode}
+                      isStaged={isStaged}
+                      isUnstaged={isUnstaged}
+                      hasSendToChat={Boolean(onSendToChat)}
+                      onToggleCollapse={handleToggleCollapseDiffFile}
+                      onStageFile={handleStageDiffFile}
+                      onUnstageFile={handleUnstageDiffFile}
+                      onRevertFile={handleRequestRevertDiffFile}
+                      onStageHunk={handleStageDiffHunk}
+                      onUnstageHunk={handleUnstageDiffHunk}
+                      onRevertHunk={handleRequestRevertDiffHunk}
+                      onSendHunkComment={onSendToChat ? handleSendHunkComment : undefined}
+                    />
                   );
                 })
               )}
@@ -2098,14 +2019,18 @@ export function InspectorPanels(props: {
         }}
       />
 
-      <BranchCompareDrawer
-        open={branchCompareOpen}
-        initialMode="git"
-        onClose={() => setBranchCompareOpen(false)}
-        client={client}
-        activeCwd={activeCwd}
-        onNotify={onNotify}
-      />
+      {branchCompareOpen && (
+        <Suspense fallback={null}>
+          <BranchCompareDrawer
+            open={branchCompareOpen}
+            initialMode="git"
+            onClose={() => setBranchCompareOpen(false)}
+            client={client}
+            activeCwd={activeCwd}
+            onNotify={onNotify}
+          />
+        </Suspense>
+      )}
     </aside>
   );
 }

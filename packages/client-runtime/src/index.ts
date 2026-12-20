@@ -2,6 +2,7 @@ export * from './routes.ts';
 export * from './relay-client.ts';
 export * from './wire-compact.ts';
 export * from './pool.ts';
+export * from './ranking.ts';
 
 export {
   applyEnvelope,
@@ -9,6 +10,7 @@ export {
   applySessionEvent,
   applyShellSnapshot,
   createInitialClientState,
+  type ApplyEventOptions,
   type ClientRuntimeState,
   type ConnectionState,
   type SessionRewindWatermark,
@@ -23,6 +25,7 @@ export {
 
 export type {
   ActiveClientTransport,
+  ClientStateFlushMode,
   ClientTransportMode,
   GoodVibesClientOptions,
   GoodVibesResumeOptions,

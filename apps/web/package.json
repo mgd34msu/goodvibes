@@ -7,8 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4879",
-    "test:e2e": "PW_MISE=\"${HOME}/.local/share/mise/installs/npm-playwright/latest/node_modules\"; PW_BIN=\"playwright\"; [ -x \"${PW_MISE}/.bin/playwright\" ] && PW_BIN=\"${PW_MISE}/.bin/playwright\"; NODE_PATH=\"${NODE_PATH:+$NODE_PATH:}${PW_MISE}\" \"${PW_BIN}\" test -c playwright.config.ts",
-    "test:e2e:phone": "PW_MISE=\"${HOME}/.local/share/mise/installs/npm-playwright/latest/node_modules\"; PW_BIN=\"playwright\"; [ -x \"${PW_MISE}/.bin/playwright\" ] && PW_BIN=\"${PW_MISE}/.bin/playwright\"; NODE_PATH=\"${NODE_PATH:+$NODE_PATH:}${PW_MISE}\" \"${PW_BIN}\" test -c playwright.config.ts --project=phone"
+    "test:e2e": "bunx playwright test -c playwright.config.ts",
+    "test:e2e:phone": "bunx playwright test -c playwright.config.ts --project=phone"
   },
   "dependencies": {
     "@fontsource/geist-mono": "^5.3.1",

@@ -179,3 +179,42 @@ export function isApprovalCardVisibleInViewport(
   }
   return true;
 }
+
+export interface RafVisibilityScheduler {
+  readonly schedule: () => void;
+  readonly cancel: () => void;
+}
+
+/**
+ * Coalesces bursts of `MutationObserver` DOM changes into at most one `requestAnimationFrame`
+ * layout/visibility measurement per frame while still allowing synchronous fail-closed checks
+ * on actual keydown events.
+ */
+export function createRafVisibilityScheduler(onFrame: () => void): RafVisibilityScheduler {
+  let rafId: number | null = null;
+  let scheduled = false;
+
+  const cancel = (): void => {
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+    scheduled = false;
+  };
+
+  const schedule = (): void => {
+    if (scheduled) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      onFrame();
+      return;
+    }
+    scheduled = true;
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      scheduled = false;
+      onFrame();
+    });
+  };
+
+  return { schedule, cancel };
+}

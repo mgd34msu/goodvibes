@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { BookOpen, Brain, ChevronDown, ChevronRight, GitBranch } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
@@ -237,7 +237,7 @@ export async function fetchSessionTurnInjections(
   }
 }
 
-export function MemoryProvenanceChip(props: {
+export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
   readonly client: GoodVibesClient | null;
   readonly enabled: boolean;
   readonly content: string;
@@ -603,4 +603,4 @@ export function MemoryProvenanceChip(props: {
       )}
     </div>
   );
-}
+});

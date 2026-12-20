@@ -9,6 +9,7 @@ import {
   drawList,
   drawTabs,
   finishModal,
+  fitModalPresetHeight,
   inset,
   insetLines,
   NARROW_MODAL_BREAKPOINT,
@@ -21,7 +22,7 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { fitModalHeight, sanitizeModalInput } from './layout.ts';
+import { sanitizeModalInput } from './layout.ts';
 
 // ---------------------------------------------------------------------------
 // 3. Two-Column Changes / Diff Review Modal
@@ -77,15 +78,9 @@ export function measureChangesDiffMaxScroll(input: {
   const hunks = focused?.hunks;
   if (!hunks || hunks.length <= 1) return 0;
 
-  const maxFileHunks = input.files.reduce((max, f) => Math.max(max, f.hunks?.length ?? 0), 0);
-  const commitCount = input.recentCommits?.length ?? 0;
-  const desiredBody = Math.max(
-    14,
-    Math.max(input.files.length + 4, maxFileHunks > 0 ? Math.min(26, maxFileHunks + 8) : commitCount + 7) + 2,
-  );
   const layout = computeModalFrameLayout(input.cols, input.rows, {
     hints: CHANGES_MODAL_HINTS,
-    height: fitModalHeight(input.rows, desiredBody, 2),
+    height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
   });
   const bodyTop = layout.top + 2;
@@ -159,13 +154,6 @@ export function buildChangesModal(input: {
   const focused = input.files[clamped];
   const totalAdded = input.files.reduce((sum, f) => sum + f.added, 0);
   const totalRemoved = input.files.reduce((sum, f) => sum + f.removed, 0);
-  const maxFileHunks = input.files.reduce((max, f) => Math.max(max, f.hunks?.length ?? 0), 0);
-  const commitCount = input.recentCommits?.length ?? 0;
-  // Lock height across all files & draft toggles in this scope so Up/Down and c/g never jump the modal
-  const desiredBody = Math.max(
-    14,
-    Math.max(input.files.length + 4, maxFileHunks > 0 ? Math.min(26, maxFileHunks + 8) : commitCount + 7) + 2,
-  );
   const subLabel = input.files.length > 0
     ? `${input.files.length} file${input.files.length === 1 ? '' : 's'} · +${totalAdded}/-${totalRemoved}`
     : 'clean';
@@ -173,7 +161,7 @@ export function buildChangesModal(input: {
     title: 'Changes & Diff Review',
     sub: subLabel,
     hints: CHANGES_MODAL_HINTS,
-    height: fitModalHeight(input.rows, desiredBody, 2),
+    height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
     tokens,
     isLight: input.isLight,
@@ -351,7 +339,7 @@ export function buildBookmarksModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'Bookmarks & Saved Blocks',
     hints: [['↑↓', 'move'], ['⏎', 'copy'], ['ctrl+d', 'remove'], ['ctrl+u', 'clear'], ['esc', 'close']],
-    height: fitModalHeight(input.rows, Math.max(12, input.items.length + 4)),
+    height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,

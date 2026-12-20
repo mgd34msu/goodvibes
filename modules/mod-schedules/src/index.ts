@@ -1,7 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, MOD_SCHEDULES_DDL, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { MOD_SCHEDULES_MIGRATIONS } from './migrations.ts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { MOD_SCHEDULES_OWNED_TABLES, publishScheduleStatusEvent } from './events.ts';
 
@@ -648,36 +650,9 @@ export class ScheduleStore {
     private readonly db: Database,
     private readonly options?: ScheduleStoreOptions,
   ) {
-    this.db.exec(`
-      ${MOD_SCHEDULES_DDL}
-      CREATE TABLE IF NOT EXISTS mod_schedule_runs (
-        id TEXT PRIMARY KEY,
-        schedule_id TEXT NOT NULL,
-        ran_at INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        note TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched ON mod_schedule_runs(schedule_id, ran_at DESC);
-    `);
-    const existingCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_schedules)').all().map((c) => c.name),
-    );
-    const additions: ReadonlyArray<readonly [string, string]> = [
-      ['project_id', 'TEXT'],
-      ['kind', "TEXT NOT NULL DEFAULT 'cron'"],
-      ['run_at', 'INTEGER'],
-      ['interval_ms', 'INTEGER'],
-      ['anchor_at', 'INTEGER'],
-      ['timezone', 'TEXT'],
-      ['overlap_policy', "TEXT NOT NULL DEFAULT 'skip'"],
-      ['last_fired_utc_ms', 'INTEGER'],
-      ['last_fired_slot_key', 'TEXT'],
-    ];
-    for (const [col, def] of additions) {
-      if (!existingCols.has(col)) {
-        this.db.exec(`ALTER TABLE mod_schedules ADD COLUMN ${col} ${def}`);
-      }
-    }
+    runSchemaMigrations(this.db, 'mod-schedules', MOD_SCHEDULES_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   extraSecrets(): readonly string[] | undefined {

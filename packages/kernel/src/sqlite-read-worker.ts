@@ -1,0 +1,422 @@
+import type {
+  ApprovalRecord,
+  DriverId,
+  EventEnvelope,
+  FleetNodeRecord,
+  MessageRecord,
+  PermissionMode,
+  ProjectRecord,
+  SessionDetailSnapshot,
+  SessionRecord,
+  AutonomyLevel,
+} from '@goodvibes/contracts';
+import { unrefTimer } from '@goodvibes/sandbox';
+
+export const DEFAULT_READ_WORKER_TIMEOUT_MS = 5_000;
+
+export interface SearchSessionsAndMessagesResult {
+  readonly sessions: SessionRecord[];
+  readonly messages: Array<{
+    readonly sessionId: string;
+    readonly sessionTitle: string;
+    readonly message: MessageRecord;
+  }>;
+}
+
+export interface ReadEventsSinceResult {
+  readonly gap: boolean;
+  readonly events: EventEnvelope[];
+}
+
+export interface WorkerShellSnapshotData {
+  readonly cursor: number;
+  readonly permissionMode: PermissionMode;
+  readonly autonomyLevel: AutonomyLevel;
+  readonly defaultDriver: DriverId;
+  readonly providerDrivers: Record<string, DriverId>;
+  readonly projects: ProjectRecord[];
+  readonly sessions: SessionRecord[];
+  readonly approvals: ApprovalRecord[];
+  readonly fleet: FleetNodeRecord[];
+}
+
+export type ReadWorkerRequest =
+  | { readonly kind: 'init'; readonly dbPath: string }
+  | { readonly kind: 'close' }
+  | {
+      readonly kind: 'search';
+      readonly id: number;
+      readonly dbPath: string;
+      readonly query: string;
+      readonly limit: number;
+      readonly fts5Enabled: boolean;
+      readonly timeoutMs: number;
+    }
+  | {
+      readonly kind: 'readEventsSince';
+      readonly id: number;
+      readonly dbPath: string;
+      readonly sinceSeq: number;
+      readonly sessionId?: string | undefined;
+      readonly timeoutMs: number;
+    }
+  | {
+      readonly kind: 'shellSnapshot';
+      readonly id: number;
+      readonly dbPath: string;
+      readonly timeoutMs: number;
+    }
+  | {
+      readonly kind: 'sessionDetail';
+      readonly id: number;
+      readonly dbPath: string;
+      readonly sessionId: string;
+      readonly timeoutMs: number;
+    };
+
+export type ReadWorkerResponse =
+  | {
+      readonly kind: 'search';
+      readonly id: number;
+      readonly ok: true;
+      readonly result: SearchSessionsAndMessagesResult;
+      readonly ftsCorrupt?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'readEventsSince';
+      readonly id: number;
+      readonly ok: true;
+      readonly result: ReadEventsSinceResult;
+    }
+  | {
+      readonly kind: 'shellSnapshot';
+      readonly id: number;
+      readonly ok: true;
+      readonly result: WorkerShellSnapshotData;
+    }
+  | {
+      readonly kind: 'sessionDetail';
+      readonly id: number;
+      readonly ok: true;
+      readonly result: SessionDetailSnapshot | undefined;
+    }
+  | {
+      readonly kind: 'error';
+      readonly id: number;
+      readonly ok: false;
+      readonly error: string;
+      readonly timedOut?: boolean | undefined;
+    };
+
+export class SqliteReadWorkerTimeoutError extends Error {
+  constructor(operation: string, timeoutMs: number) {
+    super(`SQLite read worker timed out during "${operation}" after ${timeoutMs}ms`);
+    this.name = 'SqliteReadWorkerTimeoutError';
+  }
+}
+
+export class SqliteReadWorkerClosedError extends Error {
+  constructor(message = 'SQLite read worker is closed') {
+    super(message);
+    this.name = 'SqliteReadWorkerClosedError';
+  }
+}
+
+const MAX_FTS5_QUERY_CHARS = 2048;
+const MAX_FTS5_QUERY_TOKENS = 32;
+const MAX_FTS5_TOKEN_CHARS = 128;
+
+function stripLoneSurrogatesAndNul(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code === 0) continue;
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      if (i + 1 < input.length) {
+        const next = input.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          out += input[i]! + input[i + 1]!;
+          i += 1;
+          continue;
+        }
+      }
+      continue;
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF) {
+      continue;
+    }
+    out += input[i]!;
+  }
+  return out;
+}
+
+export function isFts5StructuralCorruptionError(err: unknown): boolean {
+  const code = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+    ? (err as { code: string }).code
+    : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    code === 'SQLITE_CORRUPT'
+    || code === 'SQLITE_CORRUPT_VTAB'
+    || code === 'SQLITE_NOTADB'
+    || /no such table\s*:\s*messages_fts/i.test(msg)
+    || /no such module\s*:\s*fts5/i.test(msg)
+    || /vtable constructor failed/i.test(msg)
+    || /database disk image is malformed/i.test(msg)
+    || /malformed inverted index|corrupt/i.test(msg)
+  );
+}
+
+/**
+ * Safely split arbitrary user input into bounded token-based FTS5 prefix `MATCH` terms
+ * (`"foo"* AND "bar"*`), neutralizing FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`, `:`, `^`, `*`, `(`, `)`, `-`, `+`),
+ * stripping NUL bytes and unpaired UTF-16 surrogates, enforcing bounded query/token limits to prevent
+ * synchronous event-loop DoS, and returning `null` when the input contains no indexable unicode61
+ * letter/number tokens or exceeds safe FTS5 bounds (allowing callers to fall back safely).
+ */
+export function buildFts5MatchQuery(rawQuery: string): string | null {
+  const cleaned = stripLoneSurrogatesAndNul(rawQuery).trim();
+  if (!cleaned || cleaned.length > MAX_FTS5_QUERY_CHARS) {
+    return null;
+  }
+  const tokens = cleaned.split(/\s+/).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
+  if (tokens.length === 0 || tokens.length > MAX_FTS5_QUERY_TOKENS) {
+    return null;
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const tok of tokens) {
+    if (tok.length > MAX_FTS5_TOKEN_CHARS) {
+      return null;
+    }
+    const key = tok.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(tok);
+  }
+  return deduped.map((tok) => `"${tok.replaceAll('"', '""')}"*`).join(' AND ');
+}
+
+interface PendingJob {
+  readonly operation: string;
+  readonly resolve: (resp: ReadWorkerResponse) => void;
+  readonly reject: (err: Error) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+function setWorkerRef(worker: Worker, ref: boolean): void {
+  const fnName = ref ? 'ref' : 'unref';
+  const maybeFn: unknown = Reflect.get(worker, fnName);
+  if (typeof maybeFn === 'function') {
+    (maybeFn as () => void).call(worker);
+  }
+}
+
+export interface SqliteReadWorkerOptions {
+  readonly timeoutMs?: number | undefined;
+}
+
+/**
+ * Main-thread client managing a dedicated readonly Bun Worker for WAL SQLite queries.
+ *
+ * Safety invariants:
+ * - Only instantiated for file-backed WAL databases (never `:memory:` or `DELETE` mode).
+ * - Enforces bounded per-query timeout and immediately terminates any wedged worker so
+ *   read snapshots can never pin WAL checkpoints.
+ * - `close()` terminates the worker cleanly and rejects any pending calls before DB close.
+ */
+export class SqliteReadWorkerClient {
+  private worker: Worker | null = null;
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingJob>();
+  private closed = false;
+  private readonly timeoutMs: number;
+
+  constructor(
+    private readonly dbPath: string,
+    opts?: SqliteReadWorkerOptions,
+  ) {
+    const rawTimeout = opts?.timeoutMs ?? DEFAULT_READ_WORKER_TIMEOUT_MS;
+    this.timeoutMs = Number.isFinite(rawTimeout) && rawTimeout >= 50
+      ? Math.floor(rawTimeout)
+      : DEFAULT_READ_WORKER_TIMEOUT_MS;
+  }
+
+  isRunning(): boolean {
+    return !this.closed && this.worker !== null;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  private ensureWorker(): Worker {
+    if (this.closed) {
+      throw new SqliteReadWorkerClosedError();
+    }
+    if (this.worker !== null) {
+      return this.worker;
+    }
+    const worker = new Worker(
+      new URL('./sqlite-read-worker-entry.ts', import.meta.url),
+      { type: 'module' },
+    );
+    worker.onmessage = (ev: MessageEvent): void => {
+      const resp = ev.data as ReadWorkerResponse | undefined;
+      if (!resp || typeof resp !== 'object' || typeof resp.id !== 'number') return;
+      const job = this.pending.get(resp.id);
+      if (!job) return;
+      this.pending.delete(resp.id);
+      clearTimeout(job.timer);
+      if (this.pending.size === 0 && this.worker === worker) {
+        setWorkerRef(worker, false);
+      }
+      if (!resp.ok) {
+        job.reject(
+          resp.timedOut
+            ? new SqliteReadWorkerTimeoutError(job.operation, this.timeoutMs)
+            : new Error(resp.error),
+        );
+        return;
+      }
+      job.resolve(resp);
+    };
+    worker.onerror = (ev: ErrorEvent): void => {
+      const err = new Error(ev.message || 'SQLite read worker crashed');
+      this.resetWorker(err);
+    };
+    setWorkerRef(worker, false);
+    this.worker = worker;
+    worker.postMessage({ kind: 'init', dbPath: this.dbPath } satisfies ReadWorkerRequest);
+    return worker;
+  }
+
+  private resetWorker(reason: Error): void {
+    const active = this.worker;
+    this.worker = null;
+    const jobs = [...this.pending.values()];
+    this.pending.clear();
+    for (const job of jobs) {
+      clearTimeout(job.timer);
+      job.reject(reason);
+    }
+    if (active !== null) {
+      try {
+        active.postMessage({ kind: 'close' } satisfies ReadWorkerRequest);
+      } catch {
+        // ignore postMessage failure on terminating worker
+      }
+      try {
+        active.terminate();
+      } catch {
+        // ignore terminate failure
+      }
+    }
+  }
+
+  private dispatch(
+    operation: string,
+    buildRequest: (id: number) => ReadWorkerRequest,
+  ): Promise<ReadWorkerResponse> {
+    if (this.closed) {
+      return Promise.reject(new SqliteReadWorkerClosedError());
+    }
+    const worker = this.ensureWorker();
+    const id = this.nextId++;
+    const req = buildRequest(id);
+
+    return new Promise<ReadWorkerResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const job = this.pending.get(id);
+        if (!job) return;
+        this.pending.delete(id);
+        const timeoutErr = new SqliteReadWorkerTimeoutError(operation, this.timeoutMs);
+        // Terminate wedged worker immediately so no hung reader pins WAL checkpoints.
+        this.resetWorker(timeoutErr);
+        job.reject(timeoutErr);
+      }, this.timeoutMs);
+      unrefTimer(timer);
+
+      this.pending.set(id, { operation, resolve, reject, timer });
+      setWorkerRef(worker, true);
+      try {
+        worker.postMessage(req);
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        if (this.pending.size === 0 && this.worker === worker) {
+          setWorkerRef(worker, false);
+        }
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async searchSessionsAndMessages(
+    query: string,
+    limit: number,
+    fts5Enabled: boolean,
+  ): Promise<{ readonly result: SearchSessionsAndMessagesResult; readonly ftsCorrupt: boolean }> {
+    const resp = await this.dispatch('searchSessionsAndMessages', (id) => ({
+      kind: 'search',
+      id,
+      dbPath: this.dbPath,
+      query,
+      limit,
+      fts5Enabled,
+      timeoutMs: this.timeoutMs,
+    }));
+    if (resp.kind !== 'search') {
+      throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    }
+    return { result: resp.result, ftsCorrupt: resp.ftsCorrupt === true };
+  }
+
+  async readEventsSince(sinceSeq: number, sessionId?: string): Promise<ReadEventsSinceResult> {
+    const resp = await this.dispatch('readEventsSince', (id) => ({
+      kind: 'readEventsSince',
+      id,
+      dbPath: this.dbPath,
+      sinceSeq,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      timeoutMs: this.timeoutMs,
+    }));
+    if (resp.kind !== 'readEventsSince') {
+      throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    }
+    return resp.result;
+  }
+
+  async getShellSnapshotData(): Promise<WorkerShellSnapshotData> {
+    const resp = await this.dispatch('getShellSnapshot', (id) => ({
+      kind: 'shellSnapshot',
+      id,
+      dbPath: this.dbPath,
+      timeoutMs: this.timeoutMs,
+    }));
+    if (resp.kind !== 'shellSnapshot') {
+      throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    }
+    return resp.result;
+  }
+
+  async getSessionDetail(sessionId: string): Promise<SessionDetailSnapshot | undefined> {
+    const resp = await this.dispatch('getSessionDetail', (id) => ({
+      kind: 'sessionDetail',
+      id,
+      dbPath: this.dbPath,
+      sessionId,
+      timeoutMs: this.timeoutMs,
+    }));
+    if (resp.kind !== 'sessionDetail') {
+      throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    }
+    return resp.result;
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.resetWorker(new SqliteReadWorkerClosedError());
+  }
+}

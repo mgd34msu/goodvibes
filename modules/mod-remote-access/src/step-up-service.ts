@@ -1,6 +1,49 @@
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
+import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
+
+const MOD_STEPUP_V1_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_stepup_credentials (
+    credential_id TEXT PRIMARY KEY,
+    public_key_cose TEXT NOT NULL,
+    algorithm TEXT NOT NULL DEFAULT 'ES256',
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    label TEXT NOT NULL,
+    principal_id TEXT NOT NULL DEFAULT 'owner',
+    device_id TEXT,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS mod_stepup_reg_offers (
+    principal_id TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  );
+`;
+
+const MOD_STEPUP_V1_INDEXES = `
+  CREATE INDEX IF NOT EXISTS idx_stepup_creds_principal ON mod_stepup_credentials(principal_id);
+  CREATE INDEX IF NOT EXISTS idx_stepup_creds_device ON mod_stepup_credentials(device_id);
+`;
+
+const MOD_STEPUP_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+  {
+    version: 1,
+    name: 'mod_remote_access_stepup_v1_baseline',
+    checksumSource: `${MOD_STEPUP_V1_DDL}\n-- additive-v1:principal_id,device_id\n${MOD_STEPUP_V1_INDEXES}`,
+    up(db: Database): void {
+      db.exec(MOD_STEPUP_V1_DDL);
+      const credCols = db.query<{ name: string }, []>('PRAGMA table_info(mod_stepup_credentials)').all();
+      if (!credCols.some((c) => c.name === 'principal_id')) {
+        db.exec("ALTER TABLE mod_stepup_credentials ADD COLUMN principal_id TEXT NOT NULL DEFAULT 'owner';");
+      }
+      if (!credCols.some((c) => c.name === 'device_id')) {
+        db.exec('ALTER TABLE mod_stepup_credentials ADD COLUMN device_id TEXT;');
+      }
+      db.exec(MOD_STEPUP_V1_INDEXES);
+    },
+  },
+];
 import { base64UrlDecode, base64UrlEncode } from './relay-crypto.ts';
 import {
   decodeCosePublicKey,
@@ -201,34 +244,9 @@ export class StepUpService {
     private readonly isStepUpRequired?: (() => boolean) | undefined,
     private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
   ) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_stepup_credentials (
-        credential_id TEXT PRIMARY KEY,
-        public_key_cose TEXT NOT NULL,
-        algorithm TEXT NOT NULL DEFAULT 'ES256',
-        sign_count INTEGER NOT NULL DEFAULT 0,
-        label TEXT NOT NULL,
-        principal_id TEXT NOT NULL DEFAULT 'owner',
-        device_id TEXT,
-        created_at INTEGER NOT NULL,
-        revoked_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS mod_stepup_reg_offers (
-        principal_id TEXT PRIMARY KEY,
-        expires_at INTEGER NOT NULL
-      );
-    `);
-    const credCols = this.db.query<{ name: string }, []>('PRAGMA table_info(mod_stepup_credentials)').all();
-    if (!credCols.some((c) => c.name === 'principal_id')) {
-      this.db.exec("ALTER TABLE mod_stepup_credentials ADD COLUMN principal_id TEXT NOT NULL DEFAULT 'owner';");
-    }
-    if (!credCols.some((c) => c.name === 'device_id')) {
-      this.db.exec('ALTER TABLE mod_stepup_credentials ADD COLUMN device_id TEXT;');
-    }
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_stepup_creds_principal ON mod_stepup_credentials(principal_id);
-      CREATE INDEX IF NOT EXISTS idx_stepup_creds_device ON mod_stepup_credentials(device_id);
-    `);
+    runSchemaMigrations(this.db, 'mod-remote-access-stepup', MOD_STEPUP_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   dispose(): void {

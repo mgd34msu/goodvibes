@@ -193,7 +193,7 @@ const RESERVED_CORE_EXACT_PATHS = new Set<string>([
   '/api/mcp/sse',
   '/api/mcp/messages',
 ]);
-const RESERVED_CORE_PREFIXES = ['/api/pair/', '/api/plugins/channels/', '/mcp/', '/api/mcp/'] as const;
+const RESERVED_CORE_PREFIXES = ['/api/pair/', '/api/backup/', '/api/plugins/channels/', '/api/plugins/panel-html/', '/mcp/', '/api/mcp/'] as const;
 const RESERVED_CORE_PREFIX_SEGMENTS: readonly (readonly string[])[] = RESERVED_CORE_PREFIXES.map((prefix) =>
   prefix.replace(/^\/+|\/+$/g, '').toLowerCase().split('/'),
 );
@@ -1031,6 +1031,8 @@ interface ClientSubState {
   sessionFilter?: string | undefined;
   domainFilter?: ReadonlySet<EventDomain> | undefined;
   subscribed: boolean;
+  replayBuffer?: EventEnvelope[] | undefined;
+  subscribeToken: number;
 }
 
 export interface KernelWsHubMetrics {
@@ -1060,18 +1062,14 @@ export class KernelWsHub {
     private readonly sink: EventSink,
     private readonly registry: ModuleRegistry,
   ) {
-    const matchesClient = (client: ClientSubState, envelope: EventEnvelope, domain: EventDomain): boolean => {
-      if (!client.subscribed) return false;
+    const matchesFilters = (client: ClientSubState, envelope: EventEnvelope, domain: EventDomain): boolean => {
       const boundSessionId = client.adapter.sessionId?.trim() || undefined;
       if (boundSessionId) {
         if (envelope.sessionId !== boundSessionId) return false;
       } else if (client.sessionFilter && envelope.sessionId && envelope.sessionId !== client.sessionFilter) {
         return false;
       }
-      if (client.domainFilter && !client.domainFilter.has(domain)) {
-        return false;
-      }
-      return true;
+      return !client.domainFilter || client.domainFilter.has(domain);
     };
 
     const liveFanout = (envelope: EventEnvelope): void => {
@@ -1080,7 +1078,7 @@ export class KernelWsHub {
       const isStreamDelta = ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta';
       const deltaKind = isStreamDelta ? deltaKindFromEventType(ev.type) : undefined;
       for (const client of this.clients) {
-        if (!matchesClient(client, envelope, domain)) continue;
+        if (!client.subscribed || !matchesFilters(client, envelope, domain)) continue;
         const delivered = this.deliverEvent(client, envelope);
         if (delivered && isStreamDelta && deltaKind !== undefined && typeof ev.offset === 'number') {
           client.liveDeltas.recordRange(ev.sessionId, ev.turnId, ev.assistantMessageId, deltaKind, ev.offset, ev.delta.length);
@@ -1091,6 +1089,11 @@ export class KernelWsHub {
     const durableFanout = (envelope: EventEnvelope): void => {
       const domain = getEventDomain(envelope.event);
       const ev = envelope.event;
+      for (const client of this.clients) {
+        if (client.replayBuffer !== undefined && matchesFilters(client, envelope, domain)) {
+          client.replayBuffer.push(envelope);
+        }
+      }
       if (ev.type === 'turn.started') {
         for (const client of this.clients) {
           client.liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
@@ -1102,7 +1105,7 @@ export class KernelWsHub {
         const offset = ev.offset;
         const length = ev.delta.length;
         for (const client of this.clients) {
-          if (!matchesClient(client, envelope, domain)) continue;
+          if (!client.subscribed || !matchesFilters(client, envelope, domain)) continue;
           if (
             ackEnvelope !== null
             && offset !== undefined
@@ -1119,7 +1122,7 @@ export class KernelWsHub {
         return;
       }
       for (const client of this.clients) {
-        if (!matchesClient(client, envelope, domain)) continue;
+        if (!client.subscribed || !matchesFilters(client, envelope, domain)) continue;
         this.deliverEvent(client, envelope);
       }
       if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
@@ -1150,7 +1153,9 @@ export class KernelWsHub {
   }
 
   private dropClient(client: ClientSubState): void {
+    client.subscribeToken += 1;
     client.subscribed = false;
+    client.replayBuffer = undefined;
     client.assembler.reset();
     client.liveDeltas.clear();
     this.clients.delete(client);
@@ -1223,6 +1228,7 @@ export class KernelWsHub {
       assembler: new WebSocketMessageAssembler(),
       liveDeltas: new ClientLiveDeltaTracker(),
       subscribed: false,
+      subscribeToken: 0,
     };
     this.clients.add(state);
 
@@ -1240,21 +1246,13 @@ export class KernelWsHub {
         assembled = state.assembler.accept(rawJson);
       } catch (err) {
         state.assembler.reset();
-        this.sendFrame(state, {
-          kind: 'error',
-          code: 'INVALID_FRAME',
-          message: err instanceof Error ? err.message : 'Invalid WebSocket chunk frame',
-        });
+        this.sendFrame(state, { kind: 'error', code: 'INVALID_FRAME', message: err instanceof Error ? err.message : 'Invalid WebSocket chunk frame' });
         return;
       }
       if (assembled === undefined) return;
       const parsed = WsClientFrameSchema.safeParse(assembled);
       if (!parsed.success) {
-        this.sendFrame(state, {
-          kind: 'error',
-          code: 'INVALID_PARAMS',
-          message: parsed.error.issues.map((i) => `${i.path.join('.') || 'frame'}: ${i.message}`).join('; '),
-        });
+        this.sendFrame(state, { kind: 'error', code: 'INVALID_PARAMS', message: parsed.error.issues.map((i) => `${i.path.join('.') || 'frame'}: ${i.message}`).join('; ') });
         return;
       }
       const rawAssembled: Record<string, unknown> = assembled && typeof assembled === 'object' && !Array.isArray(assembled)
@@ -1264,7 +1262,9 @@ export class KernelWsHub {
     };
 
     const onClose = (): void => {
+      state.subscribeToken += 1;
       state.subscribed = false;
+      state.replayBuffer = undefined;
       state.assembler.reset();
       state.liveDeltas.clear();
       this.clients.delete(state);
@@ -1273,8 +1273,8 @@ export class KernelWsHub {
     return { onMessage, onClose };
   }
 
-  private buildSnapshotForClient(client: ClientSubState): ShellSnapshot {
-    const snapshot = this.sink.getShellSnapshot();
+  private async buildSnapshotForClientAsync(client: ClientSubState): Promise<ShellSnapshot> {
+    const snapshot = await this.sink.getShellSnapshotAsync();
     const boundSessionId = client.adapter.sessionId?.trim() || undefined;
     if (!boundSessionId) return snapshot;
     const allowedSessions = snapshot.sessions.filter((s) => s.id === boundSessionId);
@@ -1287,6 +1287,23 @@ export class KernelWsHub {
       fleet: snapshot.fleet.filter((f) => f.sessionId === boundSessionId),
       previews: [],
     };
+  }
+
+  private flushReplayBufferAndSubscribe(client: ClientSubState, buffer: EventEnvelope[], minSeqExclusive: number, token: number): void {
+    let maxSeq = minSeqExclusive;
+    let head = 0;
+    while (head < buffer.length) {
+      if (!this.clients.has(client) || client.subscribeToken !== token) return;
+      const env = buffer[head]!;
+      head += 1;
+      if (env.seq <= maxSeq) continue;
+      maxSeq = env.seq;
+      if (!this.deliverEvent(client, env)) return;
+    }
+    if (this.clients.has(client) && client.subscribeToken === token) {
+      client.replayBuffer = undefined;
+      client.subscribed = true;
+    }
   }
 
   private async handleFrame(
@@ -1321,52 +1338,54 @@ export class KernelWsHub {
           return;
         }
         const effectiveSessionFilter = boundSessionId ?? frame.sessionId;
-        // Keep subscribed=false while flushing/reading snapshot or replay so flushStreamingDeltas()
-        // cannot fanout a future seq before replay events are delivered.
+        const token = ++client.subscribeToken;
         client.subscribed = false;
         client.liveDeltas.clear();
         client.sessionFilter = effectiveSessionFilter;
-        client.domainFilter = normalizedDomains
-          ? new Set<EventDomain>(normalizedDomains)
-          : undefined;
-        if (frame.sinceSeq === undefined || frame.sinceSeq === 0) {
-          if (this.sendFrame(client, { kind: 'snapshot', snapshot: this.buildSnapshotForClient(client) }) && this.clients.has(client)) {
-            client.subscribed = true;
-          }
-          return;
-        }
-        const replay = this.sink.readEventsSince(frame.sinceSeq, effectiveSessionFilter);
-        if (replay.gap) {
-          if (!this.sendFrame(client, {
-            kind: 'gap',
-            expectedSeq: frame.sinceSeq + 1,
-            currentSeq: this.sink.getCurrentSeq(),
-          })) {
+        client.domainFilter = normalizedDomains ? new Set<EventDomain>(normalizedDomains) : undefined;
+        // Buffer live durable commits BEFORE awaiting async SQLite replay/snapshot so zero events are missed or duplicated.
+        const buffer: EventEnvelope[] = [];
+        client.replayBuffer = buffer;
+        try {
+          if (frame.sinceSeq === undefined || frame.sinceSeq === 0) {
+            const snapshot = await this.buildSnapshotForClientAsync(client);
+            if (!this.clients.has(client) || client.subscribeToken !== token) return;
+            if (this.sendFrame(client, { kind: 'snapshot', snapshot })) {
+              this.flushReplayBufferAndSubscribe(client, buffer, snapshot.cursor, token);
+            }
             return;
           }
-          if (!this.clients.has(client)) return;
-          if (this.sendFrame(client, { kind: 'snapshot', snapshot: this.buildSnapshotForClient(client) }) && this.clients.has(client)) {
-            client.subscribed = true;
+          const replay = await this.sink.readEventsSinceAsync(frame.sinceSeq, effectiveSessionFilter);
+          if (!this.clients.has(client) || client.subscribeToken !== token) return;
+          if (replay.gap) {
+            if (!this.sendFrame(client, { kind: 'gap', expectedSeq: frame.sinceSeq + 1, currentSeq: this.sink.getCurrentSeq() })) return;
+            const snapshot = await this.buildSnapshotForClientAsync(client);
+            if (!this.clients.has(client) || client.subscribeToken !== token) return;
+            if (this.sendFrame(client, { kind: 'snapshot', snapshot })) {
+              this.flushReplayBufferAndSubscribe(client, buffer, snapshot.cursor, token);
+            }
+            return;
           }
-          return;
+          let maxReplayedSeq = frame.sinceSeq;
+          for (const env of replay.events) {
+            if (!this.clients.has(client) || client.subscribeToken !== token) return;
+            if (env.seq > maxReplayedSeq) maxReplayedSeq = env.seq;
+            if (boundSessionId && env.sessionId !== boundSessionId) continue;
+            if (client.domainFilter && !client.domainFilter.has(getEventDomain(env.event))) continue;
+            if (!this.deliverEvent(client, env)) return;
+          }
+          this.flushReplayBufferAndSubscribe(client, buffer, maxReplayedSeq, token);
+        } finally {
+          if (client.subscribeToken === token && !client.subscribed) client.replayBuffer = undefined;
         }
-        for (const env of replay.events) {
-          if (!this.clients.has(client)) return;
-          if (boundSessionId && env.sessionId !== boundSessionId) {
-            continue;
-          }
-          if (client.domainFilter && !client.domainFilter.has(getEventDomain(env.event))) {
-            continue;
-          }
-          this.deliverEvent(client, env);
-        }
-        if (this.clients.has(client)) client.subscribed = true;
         break;
       }
       case 'unsubscribe':
         if (!frame.sessionId || client.sessionFilter === frame.sessionId) {
+          client.subscribeToken += 1;
           client.sessionFilter = undefined;
           client.domainFilter = undefined;
+          client.replayBuffer = undefined;
           client.liveDeltas.clear();
           client.subscribed = false;
         }

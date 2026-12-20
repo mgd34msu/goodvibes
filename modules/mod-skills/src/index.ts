@@ -14,7 +14,9 @@ import {
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, MOD_SKILLS_DDL } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
 import { classifyCredentialScope } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -1282,32 +1284,11 @@ export class SkillRegistry {
     this.registerTrustedUserDataDir(options?.dataDir);
     this.ledger = new SkillLedger(db);
     if (db) {
-      db.exec(`
-        ${MOD_SKILLS_DDL}
-        CREATE TABLE IF NOT EXISTS mod_skill_bundles (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL,
-          sha256 TEXT NOT NULL,
-          source_url TEXT,
-          installed_at INTEGER NOT NULL
-        );
-      `);
-      this.ensureAdditiveColumns();
+      runSchemaMigrations(db, 'mod-skills', MOD_SKILLS_MIGRATIONS, {
+        allowBaselineChecksumAdoption: true,
+      });
       this.loadFromDb();
     }
-  }
-
-  private ensureAdditiveColumns(): void {
-    if (!this.db) return;
-    const cols = new Set(this.db.query<{ name: string }, []>('PRAGMA table_info(mod_skills)').all().map((c) => c.name));
-    if (!cols.has('root_dir')) this.db.exec('ALTER TABLE mod_skills ADD COLUMN root_dir TEXT');
-    if (!cols.has('source_tier')) this.db.exec('ALTER TABLE mod_skills ADD COLUMN source_tier TEXT');
-    if (!cols.has('enabled')) this.db.exec('ALTER TABLE mod_skills ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1');
-    if (!cols.has('review_state')) this.db.exec("ALTER TABLE mod_skills ADD COLUMN review_state TEXT NOT NULL DEFAULT 'draft'");
-    if (!cols.has('triggers_json')) this.db.exec("ALTER TABLE mod_skills ADD COLUMN triggers_json TEXT NOT NULL DEFAULT '[]'");
-    if (!cols.has('tags_json')) this.db.exec("ALTER TABLE mod_skills ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'");
-    if (!cols.has('requires_env_json')) this.db.exec("ALTER TABLE mod_skills ADD COLUMN requires_env_json TEXT NOT NULL DEFAULT '[]'");
-    if (!cols.has('requires_cmds_json')) this.db.exec("ALTER TABLE mod_skills ADD COLUMN requires_cmds_json TEXT NOT NULL DEFAULT '[]'");
   }
 
   private loadFromDb(): void {

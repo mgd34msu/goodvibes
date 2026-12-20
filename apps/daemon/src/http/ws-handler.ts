@@ -41,6 +41,7 @@ export function createBunWebsocketHandler(
   sessionScopeLookup: SessionScopeLookup,
 ): NonNullable<Parameters<typeof Bun.serve<WsData>>[0]['websocket']> {
   const { sink, registry, live, auth, activePreviewTunnels, activeRemotePowerIds } = daemon;
+  const pendingSubscribeBySocket = new WeakMap<WsData, Promise<void>>();
 
   return {
     maxPayloadLength: 32 * 1024 * 1024,
@@ -637,17 +638,54 @@ export function createBunWebsocketHandler(
           ? (ws.data.transport === 'paired-channel' ? 'paired-channel' : 'remote-unpaired')
           : (ws.data.transport ?? 'remote-unpaired');
       const raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
-      void requestPrincipalStorage.run(livePrincipal, () =>
-        requestTransportStorage.run(transport, () =>
-          requestRpcTransportStorage.run('ws', () =>
-            requestRelayedStorage.run(ws.data.isRelayed === true, () =>
-              requestOriginStorage.run(ws.data.allowedOrigin ?? null, () =>
-                ws.data.handlers?.onMessage(raw) ?? Promise.resolve(),
+      const isSubscribeFrame = raw.includes('"subscribe"') && (() => {
+        try {
+          const parsed = JSON.parse(raw) as { kind?: unknown };
+          return parsed?.kind === 'subscribe';
+        } catch {
+          return false;
+        }
+      })();
+      const runWithContext = (): Promise<void> =>
+        requestPrincipalStorage.run(livePrincipal, () =>
+          requestTransportStorage.run(transport, () =>
+            requestRpcTransportStorage.run('ws', () =>
+              requestRelayedStorage.run(ws.data.isRelayed === true, () =>
+                requestOriginStorage.run(ws.data.allowedOrigin ?? null, () =>
+                  ws.data.handlers?.onMessage(raw) ?? Promise.resolve(),
+                ),
               ),
             ),
           ),
-        ),
-      );
+        );
+      if (isSubscribeFrame) {
+        const prev = pendingSubscribeBySocket.get(ws.data);
+        const next: Promise<void> = (prev ? prev.catch(() => {}) : Promise.resolve())
+          .then(() => {
+            if (live.daemonStopped || sink.isClosed() || !ws.data.handlers) return;
+            return runWithContext();
+          })
+          .catch(() => {
+            // Swallow read-worker / teardown rejections cleanly on shutdown or disconnect
+          })
+          .finally(() => {
+            if (pendingSubscribeBySocket.get(ws.data) === next) {
+              pendingSubscribeBySocket.delete(ws.data);
+            }
+          });
+        pendingSubscribeBySocket.set(ws.data, next);
+      } else {
+        const inflightSubscribe = pendingSubscribeBySocket.get(ws.data);
+        const task = inflightSubscribe
+          ? inflightSubscribe.then(() => {
+              if (live.daemonStopped || sink.isClosed() || !ws.data.handlers) return;
+              return runWithContext();
+            })
+          : runWithContext();
+        void task.catch(() => {
+          // Swallow read-worker / teardown rejections cleanly on shutdown or disconnect
+        });
+      }
     },
     drain(ws) {
       if (ws.data.kind === 'preview-tunnel') {

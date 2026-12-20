@@ -3,7 +3,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, MOD_WORKFLOWS_DDL, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
@@ -390,72 +392,9 @@ export class WorkflowEngine {
     this.getExtraSecrets = options?.getExtraSecrets;
     this.resolveParentRunId = options?.resolveParentRunId;
     if (db) {
-      db.exec(`
-        ${MOD_WORKFLOWS_DDL}
-        CREATE TABLE IF NOT EXISTS mod_workflow_runs (
-          run_id TEXT PRIMARY KEY,
-          workflow_id TEXT NOT NULL,
-          project_id TEXT,
-          caller_session_id TEXT,
-          parent_run_id TEXT,
-          status TEXT NOT NULL,
-          started_at INTEGER NOT NULL,
-          finished_at INTEGER,
-          results_json TEXT NOT NULL,
-          context_json TEXT NOT NULL,
-          pending_approvals_json TEXT,
-          max_concurrency INTEGER,
-          definition_json TEXT
-        );
-        CREATE TABLE IF NOT EXISTS mod_workflow_step_runs (
-          run_id TEXT NOT NULL,
-          step_id TEXT NOT NULL,
-          status TEXT NOT NULL,
-          attempts INTEGER NOT NULL DEFAULT 0,
-          output TEXT,
-          error TEXT,
-          started_at INTEGER,
-          finished_at INTEGER,
-          PRIMARY KEY (run_id, step_id)
-        );
-        CREATE TABLE IF NOT EXISTS mod_workflow_step_checkpoints (
-          run_id TEXT NOT NULL,
-          step_id TEXT NOT NULL,
-          status TEXT NOT NULL,
-          output_json TEXT,
-          updated_at INTEGER NOT NULL,
-          PRIMARY KEY (run_id, step_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_workflow_runs_wf_started ON mod_workflow_runs(workflow_id, started_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_workflow_checkpoints_run ON mod_workflow_step_checkpoints(run_id, updated_at DESC);
-      `);
-      const wfCols = new Set(
-        db.query<{ name: string }, []>('PRAGMA table_info(mod_workflows)').all().map((c) => c.name),
-      );
-      if (!wfCols.has('max_concurrency')) {
-        db.exec('ALTER TABLE mod_workflows ADD COLUMN max_concurrency INTEGER');
-      }
-      const runCols = new Set(
-        db.query<{ name: string }, []>('PRAGMA table_info(mod_workflow_runs)').all().map((c) => c.name),
-      );
-      if (!runCols.has('project_id')) {
-        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN project_id TEXT');
-      }
-      if (!runCols.has('pending_approvals_json')) {
-        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN pending_approvals_json TEXT');
-      }
-      if (!runCols.has('max_concurrency')) {
-        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN max_concurrency INTEGER');
-      }
-      if (!runCols.has('definition_json')) {
-        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN definition_json TEXT');
-      }
-      if (!runCols.has('caller_session_id')) {
-        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN caller_session_id TEXT');
-      }
-      if (!runCols.has('parent_run_id')) {
-        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN parent_run_id TEXT');
-      }
+      runSchemaMigrations(db, 'mod-workflows', MOD_WORKFLOWS_MIGRATIONS, {
+        allowBaselineChecksumAdoption: true,
+      });
 
       this.loadFromDb();
 

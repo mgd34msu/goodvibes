@@ -61,6 +61,8 @@ export type CliCommand =
   | 'browser'
   | 'ci'
   | 'support-bundle'
+  | 'db'
+  | 'backup'
   | 'plugin'
   | 'import-v3'
   | 'completion'
@@ -109,6 +111,8 @@ export const SUBCOMMAND_ALIASES: Readonly<Record<string, CliCommand>> = {
   browser: 'browser',
   ci: 'ci',
   'support-bundle': 'support-bundle',
+  db: 'db',
+  backup: 'backup',
   plugin: 'plugin',
   plugins: 'plugin',
   'import-v3': 'import-v3',
@@ -270,6 +274,20 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
   'support-bundle': [
     'goodvibes support-bundle [export [path]|inspect <path>|import <path>] — Export or inspect redacted diagnostic bundles',
   ].join('\n'),
+  db: [
+    'goodvibes db <salvage> — Offline SQLite database recovery & maintenance',
+    '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] [--allow-foreign-key-violations] [--json]',
+    '  Runs strictly offline (daemon stopped), preserves the original DB as <db>.corrupt.<timestamp>,',
+    '  salvages tables/rows, quarantines process-bound outbox rows, settles in-flight state, and rebuilds FTS5.',
+  ].join('\n'),
+  backup: [
+    'goodvibes backup <export|import|transfer> — Encrypted portable GoodVibes v4 home backups (.gvbackup)',
+    '  goodvibes backup export <outFile.gvbackup> [--data-dir <dir>] [--passphrase-file <path>] [--include-code-indexes] [--json]',
+    '  goodvibes backup import <inFile.gvbackup> [--target <dir>] [--mode migrate|clone] [--force] [--passphrase-file <path>] [--json]',
+    '  goodvibes backup transfer <targetUrl|outFile.gvbackup> [--out <tmpFile.gvbackup>] [--data-dir <dir>] [--mode migrate|clone]',
+    '                            [--force] [--include-code-indexes] [--passphrase-file <path>] [--token-file <path>|--token-stdin] [--json]',
+    '  Passphrase is read ONLY via --passphrase-file, GOODVIBES_BACKUP_PASSPHRASE, or hidden TTY prompt (never argv).',
+  ].join('\n'),
   plugin: [
     'goodvibes plugin <status|reload|bundles|init|validate|sign|verify|trust> — Manage plugins, live reloads, capability bundles, and trust',
     '  goodvibes plugin bundles browse <index-url-or-file>',
@@ -385,6 +403,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     }
     const isPluginCommand = positional[0] === 'plugin' || positional[0] === 'plugins';
     const isPluginInvoke = isPluginCommand && (positional[1] === 'run' || positional[1] === 'invoke');
+    const isDbOrBackupCommand = positional[0] === 'db' || positional[0] === 'backup';
     if (raw === '--help' || raw === '-h') {
       if (isPluginInvoke) {
         positional.push(raw);
@@ -405,9 +424,10 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
       continue;
     }
 
-    // Forward plugin-specific flags directly into subArgs (keep global --json, --output/-o, --cwd, and --standalone handled below)
+    // Forward plugin/db/backup subcommand-specific flags directly into subArgs
+    // (keep global --json, --output/-o, --cwd, and for plugin --standalone handled below)
     if (
-      isPluginCommand
+      (isPluginCommand || isDbOrBackupCommand)
       && raw !== '--json'
       && !raw.startsWith('--json=')
       && raw !== '--output'
@@ -416,8 +436,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
       && !raw.startsWith('-o=')
       && raw !== '--cwd'
       && !raw.startsWith('--cwd=')
-      && raw !== '--standalone'
-      && !raw.startsWith('--standalone=')
+      && (isDbOrBackupCommand || (raw !== '--standalone' && !raw.startsWith('--standalone=')))
     ) {
       positional.push(raw);
       continue;
@@ -889,6 +908,8 @@ export function generateShellCompletion(shell: string): string {
       'complete -c goodvibes -n "__fish_seen_subcommand_from ps fleet" -a "list inspect stop clean wait"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from mcp" -a "list serve import remove repin oauth"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from plugin" -a "status reload panel run unload bundles init validate sign verify trust"',
+      'complete -c goodvibes -n "__fish_seen_subcommand_from db" -a "salvage"',
+      'complete -c goodvibes -n "__fish_seen_subcommand_from backup" -a "export import transfer"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from remote" -a "discover pair"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from relay" -a "serve"',
     ].join('\n') + '\n';
@@ -937,6 +958,8 @@ export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'su
     '  goodvibes ps|fleet [list|inspect|stop|clean|wait] [-w|--wide|--flat|--sort <k>|-q|--all]',
     '  goodvibes modules | secrets [list|set [--stdin]|delete] | config | work [list|show|create]',
     '  goodvibes remote [discover|pair] | pair | relay serve [--port 4880] | support-bundle [export [path]|inspect <path>] | open goodvibes://...',
+    '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] Offline SQLite recovery (daemon stopped)',
+    '  goodvibes backup <export|import|transfer> ...                      Encrypted portable home backups (.gvbackup)',
     '  goodvibes memory | knowledge | skills | hooks | schedules | workflows | channels | tailscale | ssh | cluster | browser | ci',
     '  goodvibes import-v3 [--source <dir>] [--archive-v3] One-way read-only migration from v3 (optional archive to ~/.goodvibes/v3)',
     '  goodvibes completion <bash|zsh|fish>       Print shell completions',

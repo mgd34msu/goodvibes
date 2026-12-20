@@ -82,6 +82,8 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
+import { runDaemonMigrations } from './daemon-migrations.ts';
+import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
 import { createDaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -253,8 +255,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
-    const sink = new EventSink(dbPath);
+    const sink = new EventSink(dbPath, { dataDir });
     cleanupRefs.sink = sink;
+    runDaemonMigrations(sink);
     // Recover any sessions/outbox rows left stuck from an unclean prior crash (scrubbing split-chunk secrets)
     sink.recoverInterruptedWork(secrets.allSecretValuesForRedaction());
     const sharedCardRedactor = new CardMaterialRedactor();
@@ -265,6 +268,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         ? live.activePaymentsHandle.redactor.allLiveSecretValues()
         : []),
     ];
+    sink.setSecretValuesProvider(secretValuesProvider);
+    applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
     const exposure = new ExposureTracker({
       loadAll: () => sink.listExposures(),
       save: (sessionId, entry) => sink.saveExposure(sessionId, entry),
@@ -1323,6 +1328,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const browserSessionSweepTimer = setInterval(auth.sweepExpiredBrowserSessions, browserSessionSweepIntervalMs);
     unrefTimer(browserSessionSweepTimer);
     cleanupRefs.browserSessionSweepTimer = browserSessionSweepTimer;
+    cleanupRefs.idleMaintenanceTimer = startDaemonIdleMaintenanceTimer({ sink, isDaemonIdle, intervalMs: options.idleMaintenanceIntervalMs });
 
     const httpRouter = createDaemonHttpRouter(daemonCtx);
     cleanupRefs.universalHttpMcp = httpRouter.universalHttpMcp;

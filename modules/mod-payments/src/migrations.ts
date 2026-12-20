@@ -1,0 +1,152 @@
+import type { Database } from 'bun:sqlite';
+import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+
+const MOD_PAYMENTS_VAULT_V1_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_payment_profiles (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    brand TEXT NOT NULL,
+    last4 TEXT NOT NULL,
+    exp_month INTEGER NOT NULL,
+    exp_year INTEGER NOT NULL,
+    spend_limit_usd REAL NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_payment_ledger (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    merchant TEXT NOT NULL,
+    amount_usd REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    amount_minor INTEGER,
+    fx_rate_to_usd REAL,
+    note TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_payment_ledger_profile ON mod_payment_ledger(profile_id, created_at DESC);
+  CREATE TABLE IF NOT EXISTS mod_shipping_addresses (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    street TEXT NOT NULL,
+    city TEXT NOT NULL,
+    region TEXT NOT NULL,
+    postal_code TEXT NOT NULL,
+    country TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_standing_merchants (
+    id TEXT PRIMARY KEY,
+    merchant_pattern TEXT NOT NULL,
+    max_amount_usd REAL NOT NULL,
+    profile_id TEXT NOT NULL
+  );
+`;
+
+export const MOD_PAYMENTS_VAULT_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+  {
+    version: 1,
+    name: 'mod_payments_vault_v1_baseline',
+    checksumSource: `${MOD_PAYMENTS_VAULT_V1_DDL}\n-- additive-v1:currency,amount_minor,fx_rate_to_usd`,
+    up(db: Database): void {
+      db.exec(MOD_PAYMENTS_VAULT_V1_DDL);
+      const cols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_payment_ledger)').all().map((c) => c.name),
+      );
+      if (!cols.has('currency')) {
+        db.exec("ALTER TABLE mod_payment_ledger ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD'");
+      }
+      if (!cols.has('amount_minor')) {
+        db.exec('ALTER TABLE mod_payment_ledger ADD COLUMN amount_minor INTEGER');
+      }
+      if (!cols.has('fx_rate_to_usd')) {
+        db.exec('ALTER TABLE mod_payment_ledger ADD COLUMN fx_rate_to_usd REAL');
+      }
+    },
+  },
+];
+
+const MOD_PAYMENTS_CHECKOUT_V1_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_payment_windows (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    merchant_name TEXT NOT NULL,
+    merchant_domain TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    total_minor INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    amount_usd REAL NOT NULL DEFAULT 0,
+    fx_rate_to_usd REAL,
+    verification_id TEXT,
+    shipping_address_id TEXT,
+    standing_rule_id TEXT,
+    exposed_session INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    resolved_at INTEGER,
+    resolution_note TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_payment_windows_session ON mod_payment_windows(session_id, created_at DESC);
+  CREATE TABLE IF NOT EXISTS mod_payment_checkout_journal (
+    id TEXT PRIMARY KEY,
+    window_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_payment_journal_window ON mod_payment_checkout_journal(window_id, created_at ASC);
+  CREATE TABLE IF NOT EXISTS mod_payment_verifications (
+    id TEXT PRIMARY KEY,
+    session_id TEXT,
+    merchant_domain TEXT NOT NULL,
+    merchant_name TEXT NOT NULL,
+    total_minor INTEGER,
+    currency TEXT NOT NULL,
+    item_digest TEXT,
+    approved INTEGER NOT NULL,
+    shipping_address_id TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER
+  );
+`;
+
+const WINDOW_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
+  ['amount_usd', 'REAL NOT NULL DEFAULT 0'],
+  ['fx_rate_to_usd', 'REAL'],
+  ['verification_id', 'TEXT'],
+  ['shipping_address_id', 'TEXT'],
+  ['standing_rule_id', 'TEXT'],
+  ['exposed_session', 'INTEGER NOT NULL DEFAULT 0'],
+];
+
+export const MOD_PAYMENTS_CHECKOUT_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+  {
+    version: 1,
+    name: 'mod_payments_checkout_v1_baseline',
+    checksumSource: `${MOD_PAYMENTS_CHECKOUT_V1_DDL}\n-- additive-v1:mod_payment_windows,mod_payment_verifications`,
+    up(db: Database): void {
+      db.exec(MOD_PAYMENTS_CHECKOUT_V1_DDL);
+      const cols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_payment_windows)').all().map((c) => c.name),
+      );
+      for (const [name, ddl] of WINDOW_ADDITIVE_COLS) {
+        if (!cols.has(name)) db.exec(`ALTER TABLE mod_payment_windows ADD COLUMN ${name} ${ddl}`);
+      }
+      const verCols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_payment_verifications)').all().map((c) => c.name),
+      );
+      if (!verCols.has('consumed_at')) {
+        db.exec('ALTER TABLE mod_payment_verifications ADD COLUMN consumed_at INTEGER');
+      }
+      if (!verCols.has('session_id')) {
+        db.exec('ALTER TABLE mod_payment_verifications ADD COLUMN session_id TEXT');
+      }
+      if (!verCols.has('item_digest')) {
+        db.exec('ALTER TABLE mod_payment_verifications ADD COLUMN item_digest TEXT');
+      }
+    },
+  },
+];

@@ -1,6 +1,38 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
+
+const MOD_CHANNELS_DLQ_V1_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_channel_dlq (
+    id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    original_target TEXT NOT NULL,
+    original_target_hash TEXT,
+    text TEXT NOT NULL,
+    error_reason TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'queued',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_channel_dlq_status ON mod_channel_dlq(status, created_at DESC);
+`;
+
+const MOD_CHANNELS_DLQ_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+  {
+    version: 1,
+    name: 'mod_channels_dlq_v1_baseline',
+    checksumSource: `${MOD_CHANNELS_DLQ_V1_DDL}\n-- additive-v1:original_target_hash`,
+    up(db: Database): void {
+      db.exec(MOD_CHANNELS_DLQ_V1_DDL);
+      const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_dlq)').all().map((c) => c.name));
+      if (!cols.has('original_target_hash')) {
+        db.exec('ALTER TABLE mod_channel_dlq ADD COLUMN original_target_hash TEXT');
+      }
+    },
+  },
+];
 
 export function hashChannelTarget(rawTarget: string): string {
   return createHash('sha256').update(rawTarget).digest('hex');
@@ -27,25 +59,9 @@ export class ChannelDeadLetterStore {
     private readonly db: Database,
     private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
   ) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_channel_dlq (
-        id TEXT PRIMARY KEY,
-        channel_id TEXT NOT NULL,
-        original_target TEXT NOT NULL,
-        original_target_hash TEXT,
-        text TEXT NOT NULL,
-        error_reason TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 1,
-        status TEXT NOT NULL DEFAULT 'queued',
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_channel_dlq_status ON mod_channel_dlq(status, created_at DESC);
-    `);
-    const cols = new Set(this.db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_dlq)').all().map((c) => c.name));
-    if (!cols.has('original_target_hash')) {
-      this.db.exec('ALTER TABLE mod_channel_dlq ADD COLUMN original_target_hash TEXT');
-    }
+    runSchemaMigrations(this.db, 'mod-channels-dlq', MOD_CHANNELS_DLQ_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   enqueue(input: {

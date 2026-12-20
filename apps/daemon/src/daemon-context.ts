@@ -95,6 +95,8 @@ export interface DaemonOptions {
   readonly browserSessionTtlMs?: number | undefined;
   /** Optional periodic expired-cookie / WS-ticket sweep interval in ms (defaults to 60s). */
   readonly browserSessionSweepIntervalMs?: number | undefined;
+  /** Optional periodic idle storage maintenance & event retention interval in ms (defaults to 5m). */
+  readonly idleMaintenanceIntervalMs?: number | undefined;
   /** Optional clock source in epoch ms for browser session / WS ticket expiry (defaults to `Date.now`). */
   readonly now?: (() => number) | undefined;
   /**

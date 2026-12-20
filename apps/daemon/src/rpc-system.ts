@@ -44,6 +44,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.ts';
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
+import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
@@ -74,6 +75,7 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'push.',
   'plugins.',
   'permissions.neverrun',
+  'events.retention.',
 ] as const;
 
 function isAdminOnlySettingKey(key: string): boolean {
@@ -220,7 +222,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () =>
       sanitizeSnapshotForPrincipal(
-        sink.getShellSnapshot(),
+        await sink.getShellSnapshotAsync(),
         requestPrincipalStorage.getStore(),
         buildDefaultExportRedactionContext({
           secretValues: secretValuesProvider(),
@@ -1018,9 +1020,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('promptCache.warming.')) {
         updatePromptCacheWarming();
       }
-      if (p.key === 'routing.tierModels') {
-        updateTierModels();
-      }
+      if (p.key === 'routing.tierModels') updateTierModels();
+      if (p.key.startsWith('events.retention.')) applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
       notifySettingChanged(p.key, undefined);
       syncClusterSetting(p.key, undefined);
       if (p.key === 'permissions.mode') {
@@ -1376,7 +1377,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key === 'power.inhibitMode' && p.value !== 'block' && p.value !== 'delay') {
         throw new Error('power.inhibitMode must be one of block, delay');
       }
+      if (p.key.startsWith('events.retention.')) valueToStore = validateEventRetentionSetting(sink, dataDir, p.key, p.value);
       sink.setSetting(p.key, valueToStore);
+      if (p.key.startsWith('events.retention.')) applyEventRetentionPolicyFromSettings(sink, dataDir, secretValuesProvider);
       if (p.key === 'update.releasesUrl') {
         if (typeof p.value === 'string' && p.value.trim() && autoUpdater.isEnabled()) {
           autoUpdater.start();
@@ -1543,36 +1546,31 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
+  const buildDaemonHealthPayload = () => ({
+    ok: true,
+    version: DAEMON_VERSION,
+    cursor: sink.getCurrentSeq(),
+    managedPolicy: buildManagedPolicySummary(),
+    allowThirdPartyPlugins,
+    vaultKeyStorage: secrets.masterKeyStorageStatus(),
+    dbDiagnostics: buildDaemonDbDiagnostics(sink, secretValuesProvider),
+    ...(failedBootModules.size > 0 ? { failedBootModules: Object.fromEntries(failedBootModules.entries()) } : {}),
+  });
+
   ctx.registerRpc({
     method: 'daemon.status',
     riskClass: 'read',
-    description: 'Inspect daemon status, active managed policy summary, vault key storage status, and plugin posture',
+    description: 'Inspect daemon status, active managed policy summary, vault key storage status, DB diagnostics, and plugin posture',
     inputSchema: z.object({}).optional(),
-    handler: async () => ({
-      ok: true,
-      version: DAEMON_VERSION,
-      cursor: sink.getCurrentSeq(),
-      managedPolicy: buildManagedPolicySummary(),
-      allowThirdPartyPlugins,
-      vaultKeyStorage: secrets.masterKeyStorageStatus(),
-      ...(failedBootModules.size > 0 ? { failedBootModules: Object.fromEntries(failedBootModules.entries()) } : {}),
-    }),
+    handler: async () => buildDaemonHealthPayload(),
   });
 
   ctx.registerRpc({
     method: 'daemon.health',
     riskClass: 'read',
-    description: 'Inspect daemon health along with managed policy summary and vault key storage status',
+    description: 'Inspect daemon health along with managed policy summary, vault key storage status, and DB diagnostics',
     inputSchema: z.object({}).optional(),
-    handler: async () => ({
-      ok: true,
-      version: DAEMON_VERSION,
-      cursor: sink.getCurrentSeq(),
-      managedPolicy: buildManagedPolicySummary(),
-      allowThirdPartyPlugins,
-      vaultKeyStorage: secrets.masterKeyStorageStatus(),
-      ...(failedBootModules.size > 0 ? { failedBootModules: Object.fromEntries(failedBootModules.entries()) } : {}),
-    }),
+    handler: async () => buildDaemonHealthPayload(),
   });
 
   ctx.registerRpc({

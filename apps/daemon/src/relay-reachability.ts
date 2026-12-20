@@ -201,6 +201,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         && (
           contentType.includes('text/event-stream')
           || contentType.includes('application/x-ndjson')
+          || contentType.includes('application/octet-stream')
           || transferEncoding.includes('chunked')
         ),
       );
@@ -384,6 +385,9 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
               return Boolean(svc.relayCodes.isPairingCodeActive(code));
             },
             methodFacts: ({ path }) => {
+              if (path === '/api/backup/export') {
+                return { riskClass: 'admin' };
+              }
               if (path.startsWith('/api/rpc/')) {
                 const methodName = path.slice('/api/rpc/'.length);
                 const meta = registry.listMethods().find((m) => m.method === methodName);
@@ -463,6 +467,18 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                 }
               }
               const pathnameOnly = path.split('?')[0] ?? path;
+              if (pathnameOnly === '/api/backup/import' || pathnameOnly.startsWith('/api/backup/import/')) {
+                return 'Forbidden: backup import is strictly offline and cannot be invoked remotely';
+              }
+              if (pathnameOnly === '/api/backup/export') {
+                if (
+                  resolved.principal.kind !== 'owner'
+                  || resolved.principal.sessionId !== undefined
+                  || resolved.principal.authSource === 'continuation'
+                ) {
+                  return 'Forbidden: backup export requires owner authentication';
+                }
+              }
               const matchedModuleRoute = registry.matchHttpRoute(method, pathnameOnly);
               if (matchedModuleRoute && matchedModuleRoute.auth !== 'public') {
                 if (matchedModuleRoute.auth === 'owner' && resolved.principal.kind !== 'owner') {

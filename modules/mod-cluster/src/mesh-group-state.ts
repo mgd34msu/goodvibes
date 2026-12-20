@@ -1,4 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { MOD_CLUSTER_MESH_MIGRATIONS } from './migrations.ts';
 import {
   authorityDigest,
   authorityEntryKey,
@@ -326,45 +328,9 @@ export abstract class ClusterGroupStateBase {
   }
 
   protected ensureSchema(): void {
-    this.opts.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_cluster_identity (
-        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-        node_id TEXT NOT NULL,
-        label TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_cluster_meta (
-        key TEXT PRIMARY KEY,
-        value_json TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_cluster_authority (
-        entry_key TEXT PRIMARY KEY,
-        entry_json TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_cluster_config_replica (
-        path TEXT PRIMARY KEY,
-        entry_json TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_cluster_config_held (
-        path TEXT PRIMARY KEY,
-        edit_json TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_cluster_secret_revisions (
-        secret_key TEXT PRIMARY KEY,
-        revision INTEGER NOT NULL,
-        origin TEXT NOT NULL DEFAULT ''
-      );
-      CREATE TABLE IF NOT EXISTS mod_cluster_fencing_tokens (
-        surface_id TEXT PRIMARY KEY,
-        highest_token INTEGER NOT NULL
-      );
-    `);
-    const secretRevCols = this.opts.db
-      .query<{ name: string }, []>('PRAGMA table_info(mod_cluster_secret_revisions)')
-      .all();
-    if (!secretRevCols.some((c) => c.name === 'origin')) {
-      this.opts.db.exec("ALTER TABLE mod_cluster_secret_revisions ADD COLUMN origin TEXT NOT NULL DEFAULT ''");
-    }
+    runSchemaMigrations(this.opts.db, 'mod-cluster-mesh', MOD_CLUSTER_MESH_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   protected loadLocalIdentity(requestedId?: string, requestedLabel?: string): { readonly nodeId: string; readonly label: string } {

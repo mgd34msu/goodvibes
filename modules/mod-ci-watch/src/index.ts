@@ -2,6 +2,8 @@ import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { MOD_CI_WATCH_MIGRATIONS } from './migrations.ts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
 import { detectCiPushInCommand, resolveGitPushTarget, type ResolvedGitPushTarget } from './auto-watch.ts';
 import {
@@ -449,68 +451,9 @@ export class CiWatchService {
   }
 
   private ensureSchema(db: Database): void {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_ci_watch_targets (
-        id TEXT PRIMARY KEY,
-        forge TEXT NOT NULL DEFAULT 'github',
-        project_id TEXT,
-        owner TEXT NOT NULL,
-        repo TEXT NOT NULL,
-        ref TEXT NOT NULL,
-        last_status TEXT NOT NULL,
-        failing_checks_json TEXT NOT NULL,
-        last_job_log_excerpt TEXT,
-        contract_id TEXT,
-        pr_number INTEGER,
-        auto_retire INTEGER NOT NULL DEFAULT 1,
-        retired_at INTEGER,
-        policy_revision TEXT NOT NULL DEFAULT 'v1',
-        policy_revoked_at INTEGER,
-        max_repairs INTEGER NOT NULL DEFAULT 3,
-        repair_attempts INTEGER NOT NULL DEFAULT 0,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_ci_continuations (
-        id TEXT PRIMARY KEY,
-        watch_id TEXT NOT NULL,
-        contract_id TEXT,
-        repo TEXT NOT NULL,
-        ref TEXT NOT NULL,
-        failing_checks_json TEXT NOT NULL,
-        session_id TEXT,
-        attempt_number INTEGER NOT NULL,
-        max_attempts INTEGER NOT NULL,
-        policy_revision TEXT NOT NULL,
-        status TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_ci_cont_watch ON mod_ci_continuations(watch_id, created_at);
-      CREATE INDEX IF NOT EXISTS idx_ci_watch_targets_retired ON mod_ci_watch_targets(retired_at, updated_at);
-      CREATE INDEX IF NOT EXISTS idx_ci_watch_targets_lookup ON mod_ci_watch_targets(forge, owner, repo, ref);
-    `);
-
-    const cols = new Set(
-      db.query<{ name: string }, []>('PRAGMA table_info(mod_ci_watch_targets)').all().map((c) => c.name),
-    );
-    const additions: readonly [string, string][] = [
-      ['forge', "TEXT NOT NULL DEFAULT 'github'"],
-      ['project_id', 'TEXT'],
-      ['last_job_log_excerpt', 'TEXT'],
-      ['contract_id', 'TEXT'],
-      ['pr_number', 'INTEGER'],
-      ['auto_retire', 'INTEGER NOT NULL DEFAULT 1'],
-      ['retired_at', 'INTEGER'],
-      ['policy_revision', "TEXT NOT NULL DEFAULT 'v1'"],
-      ['policy_revoked_at', 'INTEGER'],
-      ['max_repairs', 'INTEGER NOT NULL DEFAULT 3'],
-      ['repair_attempts', 'INTEGER NOT NULL DEFAULT 0'],
-    ];
-    for (const [col, def] of additions) {
-      if (!cols.has(col)) {
-        db.exec(`ALTER TABLE mod_ci_watch_targets ADD COLUMN ${col} ${def}`);
-      }
-    }
+    runSchemaMigrations(db, 'mod-ci-watch', MOD_CI_WATCH_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   private pruneRetiredTargets(): void {

@@ -1,7 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { runSchemaMigrations } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
+import { MOD_PAYMENTS_CHECKOUT_MIGRATIONS } from './migrations.ts';
 import { paymentReplyBattery, securityCodeReplyBattery } from './batteries.ts';
 import type { CardMaterialStore } from './card-material.ts';
 import { safeDecodePercent, type CardFieldGuard } from './card-redaction.ts';
@@ -220,83 +222,9 @@ export class PurchaseWindowManager {
     private readonly redactor?: CardFieldGuard,
     private readonly getExtraSecrets?: () => readonly string[],
   ) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_payment_windows (
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        profile_id TEXT NOT NULL,
-        merchant_name TEXT NOT NULL,
-        merchant_domain TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        total_minor INTEGER NOT NULL,
-        currency TEXT NOT NULL,
-        amount_usd REAL NOT NULL DEFAULT 0,
-        fx_rate_to_usd REAL,
-        verification_id TEXT,
-        shipping_address_id TEXT,
-        standing_rule_id TEXT,
-        exposed_session INTEGER NOT NULL DEFAULT 0,
-        state TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL,
-        resolved_at INTEGER,
-        resolution_note TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_payment_windows_session ON mod_payment_windows(session_id, created_at DESC);
-      CREATE TABLE IF NOT EXISTS mod_payment_checkout_journal (
-        id TEXT PRIMARY KEY,
-        window_id TEXT NOT NULL,
-        session_id TEXT NOT NULL,
-        phase TEXT NOT NULL,
-        detail TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_payment_journal_window ON mod_payment_checkout_journal(window_id, created_at ASC);
-      CREATE TABLE IF NOT EXISTS mod_payment_verifications (
-        id TEXT PRIMARY KEY,
-        session_id TEXT,
-        merchant_domain TEXT NOT NULL,
-        merchant_name TEXT NOT NULL,
-        total_minor INTEGER,
-        currency TEXT NOT NULL,
-        item_digest TEXT,
-        approved INTEGER NOT NULL,
-        shipping_address_id TEXT,
-        created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL,
-        consumed_at INTEGER
-      );
-    `);
-    this.ensureWindowColumns();
-  }
-
-  private ensureWindowColumns(): void {
-    const cols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_payment_windows)').all().map((c) => c.name),
-    );
-    const addIfMissing = (name: string, ddl: string): void => {
-      if (!cols.has(name)) {
-        this.db.exec(`ALTER TABLE mod_payment_windows ADD COLUMN ${ddl}`);
-      }
-    };
-    addIfMissing('amount_usd', 'amount_usd REAL NOT NULL DEFAULT 0');
-    addIfMissing('fx_rate_to_usd', 'fx_rate_to_usd REAL');
-    addIfMissing('verification_id', 'verification_id TEXT');
-    addIfMissing('shipping_address_id', 'shipping_address_id TEXT');
-    addIfMissing('standing_rule_id', 'standing_rule_id TEXT');
-    addIfMissing('exposed_session', 'exposed_session INTEGER NOT NULL DEFAULT 0');
-    const verCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_payment_verifications)').all().map((c) => c.name),
-    );
-    if (!verCols.has('consumed_at')) {
-      this.db.exec('ALTER TABLE mod_payment_verifications ADD COLUMN consumed_at INTEGER');
-    }
-    if (!verCols.has('session_id')) {
-      this.db.exec('ALTER TABLE mod_payment_verifications ADD COLUMN session_id TEXT');
-    }
-    if (!verCols.has('item_digest')) {
-      this.db.exec('ALTER TABLE mod_payment_verifications ADD COLUMN item_digest TEXT');
-    }
+    runSchemaMigrations(this.db, 'mod-payments-checkout', MOD_PAYMENTS_CHECKOUT_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   private mapWindow(row: {

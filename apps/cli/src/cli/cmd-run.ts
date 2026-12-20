@@ -22,7 +22,7 @@ import type { IntakeBinding } from '../intake-journal.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 
-const SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES = [
+export const SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES = [
   'permissions.',
   'autonomy.',
   'remote.',
@@ -35,6 +35,7 @@ const SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES = [
   'decision.',
   'modules.',
   'embeddings.',
+  'events.retention.',
   'update.',
   'mcp.',
   'tailscale.',

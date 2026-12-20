@@ -67,6 +67,7 @@ import type {
   SpawnDelegatedSessionRequest,
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
+import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
@@ -161,28 +162,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     deleteSessionProvenance,
   } = daemon;
 
-  sink.db.exec(`
-    CREATE TABLE IF NOT EXISTS daemon_peer_sessions (
-      session_id TEXT PRIMARY KEY,
-      marked_at INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS daemon_workflow_run_sessions (
-      run_id TEXT NOT NULL,
-      session_id TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      PRIMARY KEY (run_id, session_id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_daemon_workflow_run_sessions_run
-      ON daemon_workflow_run_sessions (run_id, created_at ASC);
-    CREATE INDEX IF NOT EXISTS idx_daemon_workflow_run_sessions_session
-      ON daemon_workflow_run_sessions (session_id, created_at DESC);
-    CREATE TABLE IF NOT EXISTS daemon_workflow_run_taint (
-      run_id TEXT PRIMARY KEY,
-      exposed INTEGER NOT NULL DEFAULT 0,
-      peer_exposed INTEGER NOT NULL DEFAULT 0,
-      updated_at INTEGER NOT NULL
-    );
-  `);
+  ensureTurnPipelineSchema(sink.db);
   const peerExposedSessions = new Set<string>(
     sink.db.query<{ session_id: string }, []>('SELECT session_id FROM daemon_peer_sessions').all().map((r) => r.session_id),
   );

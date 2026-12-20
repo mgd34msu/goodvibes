@@ -400,6 +400,7 @@ export function loadPersistedPolicyState(dataDir: string): PersistedPolicyState 
   const db = new Database(dbPath, { readonly: true });
   try {
     db.exec('PRAGMA busy_timeout = 2000;');
+    db.exec('PRAGMA query_only = ON;');
     const hasSettings = Boolean(
       db.query<{ name: string }, []>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
@@ -859,6 +860,7 @@ function readPersistedSnapshotReadOnly(
   try {
     db = new Database(dbPath, { readonly: true });
     db.exec('PRAGMA busy_timeout = 2000;');
+    db.exec('PRAGMA query_only = ON;');
     const settings: Array<{ readonly key: string; readonly value: unknown }> = [];
     const hasSettings = Boolean(
       db.query<{ name: string }, []>(

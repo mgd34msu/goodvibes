@@ -1,11 +1,27 @@
 {
   "extends": "../../tsconfig.base.json",
-  "compilerOptions": { "rootDir": "src", "outDir": "dist" },
-  "include": ["src/**/*.ts"],
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": [
+    "src/**/*.ts"
+  ],
   "references": [
-    { "path": "../../packages/contracts" },
-    { "path": "../../packages/judgment" },
-    { "path": "../../packages/policy" },
-    { "path": "../../packages/redaction" }
+    {
+      "path": "../../packages/contracts"
+    },
+    {
+      "path": "../../packages/judgment"
+    },
+    {
+      "path": "../../packages/kernel"
+    },
+    {
+      "path": "../../packages/policy"
+    },
+    {
+      "path": "../../packages/redaction"
+    }
   ]
 }

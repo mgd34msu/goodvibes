@@ -436,8 +436,8 @@ const SENSITIVE_PATH_PATTERNS: ReadonlyArray<RegExp> = [
   /(?:^|[\s/"'=<>(`;|&:])\.(?:npmrc|netrc|pgpass|pypirc|git-credentials|bash_history|zsh_history|python_history|node_repl_history|psql_history|mysql_history)(?=$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])(?:Library\/(?:Keychains|Cookies|Messages|Mail|Safari)|Library\/Application Support\/(?:Google\/Chrome|Chromium|BraveSoftware|Firefox)|\.(?:config|cache)\/(?:google-chrome|chromium|BraveSoftware|microsoft-edge)|\.(?:cache\/)?mozilla|Google\/Chrome|BraveSoftware|Mozilla\/Firefox)(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])\/etc\/(?:shadow|master\.passwd)(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])(?:goodvibes\.db|daemon\.json|secrets\.enc|secrets\.key)(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /\.(?:pem|key|p12|pfx)(?=$|[\s"';|&><)`*?[\]{}])/i,
+  /(?:^|[\s/"'=<>(`;|&:])(?:goodvibes\.db|decisions\.db|daemon\.json|secrets\.enc|secrets\.key|backups)(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
+  /\.(?:pem|key|p12|pfx|gvbackup)(?=$|[\s"';|&><)`*?[\]{}])/i,
 ];
 
 const SAFE_READ_ONLY_CMD_RE = /^(?:git\s+(?:status|diff|log|show|rev-parse)(?=$|\s)|git\s+branch(?:\s+(?:--list|--show-current|-a|--all|-r|--remotes|-v|-vv))?$|(?:ls|pwd|cat|head|tail|wc|rg|grep|find|which|uname|echo)(?=$|\s))/;
@@ -507,7 +507,7 @@ const SENSITIVE_GLOB_SINGLE_SEGMENTS: readonly string[] = [
   '.ssh', '.aws', '.gnupg', '.env', '.env.local', '.kube', '.docker', '.azure',
   '.npmrc', '.netrc', '.pgpass', '.pypirc', '.git-credentials', '.gitconfig', '.bash_history',
   '.zsh_history', '.python_history', '.node_repl_history', '.psql_history', '.mysql_history',
-  '.password-store', '.yarnrc', '.yarnrc.yml', 'goodvibes.db', 'daemon.json', 'secrets.enc', 'secrets.key',
+  '.password-store', '.yarnrc', '.yarnrc.yml', 'goodvibes.db', 'decisions.db', 'daemon.json', 'secrets.enc', 'secrets.key', 'backups',
 ];
 const SENSITIVE_GLOB_SEGMENT_PAIRS: readonly (readonly string[])[] = [
   ['.git', 'hooks'],
@@ -547,7 +547,7 @@ function extglobSegmentToConservativeGlobs(seg: string): string[] {
   return out;
 }
 
-const SENSITIVE_KEY_EXTENSIONS: readonly string[] = ['pem', 'key', 'p12', 'pfx'];
+const SENSITIVE_KEY_EXTENSIONS: readonly string[] = ['pem', 'key', 'p12', 'pfx', 'gvbackup'];
 
 function segmentMatchesSensitiveGlob(seg: string): boolean {
   for (const globSeg of extglobSegmentToConservativeGlobs(seg)) {

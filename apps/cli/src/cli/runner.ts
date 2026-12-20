@@ -15,11 +15,12 @@ async function handleEarlyCliCommandsLazy(input: {
   readonly parsed: ParsedCliArgs;
   readonly options: CliRunOptions;
   readonly cwd: string;
+  readonly dataDir: string;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<{ readonly kind: 'exit'; readonly exitCode: number } | { readonly kind: 'continue'; readonly parsed: ParsedCliArgs }> {
   let parsed = input.parsed;
-  const { options, cwd, out, errOut } = input;
+  const { options, cwd, dataDir, out, errOut } = input;
 
   if (parsed.command === 'version') {
     out(`goodvibes ${CLI_VERSION}\n`);
@@ -75,6 +76,33 @@ async function handleEarlyCliCommandsLazy(input: {
     }
     out(generateShellCompletion(shell));
     return { kind: 'exit', exitCode: 0 };
+  }
+
+  if (parsed.command === 'db') {
+    const { runDbCommand } = await import('../cli-db-commands.ts');
+    const exitCode = await runDbCommand(parsed.subArgs, {
+      cwd,
+      dataDir,
+      output: parsed.output,
+      out,
+      errOut,
+    });
+    return { kind: 'exit', exitCode };
+  }
+
+  if (parsed.command === 'backup') {
+    const { runBackupCommand } = await import('../cli-backup-commands.ts');
+    const exitCode = await runBackupCommand(parsed.subArgs, {
+      cwd,
+      dataDir,
+      output: parsed.output,
+      out,
+      errOut,
+      isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+      stdin: options.stdin,
+      stdinText: options.stdinText,
+    });
+    return { kind: 'exit', exitCode };
   }
 
   if (parsed.command === 'service') {
@@ -141,7 +169,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   try {
     const cwd = resolve(parsed.cwd ?? options.cwd ?? process.cwd());
 
-    const earlyResult = await handleEarlyCliCommandsLazy({ parsed, options, cwd, out, errOut });
+    const earlyResult = await handleEarlyCliCommandsLazy({ parsed, options, cwd, dataDir, out, errOut });
     if (earlyResult.kind === 'exit') return earlyResult.exitCode;
     parsed = earlyResult.parsed;
 

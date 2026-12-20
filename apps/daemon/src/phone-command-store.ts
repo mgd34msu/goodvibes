@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import type { PhoneCommandResultRecord } from './daemon-context.ts';
+import { ensurePhoneCommandsSchema } from './daemon-migrations.ts';
 
 export type PhoneCommandStatus = 'pending' | 'completed' | 'failed' | 'expired';
 
@@ -94,24 +95,7 @@ export class PhoneCommandStore {
   }
 
   private ensureSchema(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS daemon_phone_commands (
-        command_id TEXT PRIMARY KEY,
-        device_id TEXT NOT NULL,
-        command TEXT NOT NULL,
-        args_json TEXT NOT NULL,
-        issued_at_ms INTEGER NOT NULL,
-        expires_at_ms INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        result_json TEXT,
-        error TEXT,
-        updated_at_ms INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_daemon_phone_commands_device_status
-        ON daemon_phone_commands (device_id, status, issued_at_ms);
-      CREATE INDEX IF NOT EXISTS idx_daemon_phone_commands_expires
-        ON daemon_phone_commands (status, expires_at_ms);
-    `);
+    ensurePhoneCommandsSchema(this.db);
   }
 
   /** Transition overdue `pending` commands to `expired` and cap retained terminal history. */

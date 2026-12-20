@@ -1,3 +1,4 @@
+export * from './salvage.ts';
 export {
   buildFts5MatchQuery,
   EventSink,
@@ -8,7 +9,54 @@ export {
   type OutboxReplayClass,
   type OutboxRow,
   type QueuedMessageWithAttachments,
+  type ReadEventsSinceResult,
+  type SearchSessionsAndMessagesResult,
 } from './event-sink.ts';
+export {
+  computeMigrationChecksum,
+  CORE_MIGRATIONS,
+  ensureSchemaMigrationsTable,
+  getSchemaVersion,
+  listAppliedMigrations,
+  rebuildTableSafely,
+  runSchemaMigrations,
+  SchemaMigrationChecksumError,
+  SchemaMigrationIntegrityError,
+  SchemaVersionAheadError,
+  type AppliedSchemaMigration,
+  type RebuildTableSafelyOptions,
+  type RunSchemaMigrationsOptions,
+  type SchemaMigrationResult,
+  type SchemaMigrationSpec,
+} from './migrations.ts';
+export {
+  DEFAULT_EVENT_RETENTION_MAX_EVENTS,
+  DEFAULT_EVENT_RETENTION_POLICY,
+  EVENT_RETENTION_CHUNK_SIZE,
+  MAX_EVENT_RETENTION_MAX_EVENTS,
+  MIN_EVENT_RETENTION_MAX_EVENTS,
+  normalizeEventRetentionPolicy,
+  readArchivedThroughSeqFromDb,
+  readCurrentSeqFromDb,
+  resolveContainedArchiveDir,
+  runEventRetentionPass,
+  RUNTIME_META_ARCHIVED_THROUGH_SEQ,
+  RUNTIME_META_LAST_EVENT_SEQ,
+  type EventRetentionPassOptions,
+  type EventRetentionPassResult,
+  type EventRetentionPolicy,
+} from './event-retention.ts';
+export {
+  DEFAULT_READ_WORKER_TIMEOUT_MS,
+  isFts5StructuralCorruptionError,
+  SqliteReadWorkerClient,
+  SqliteReadWorkerClosedError,
+  SqliteReadWorkerTimeoutError,
+  type ReadWorkerRequest,
+  type ReadWorkerResponse,
+  type SqliteReadWorkerOptions,
+  type WorkerShellSnapshotData,
+} from './sqlite-read-worker.ts';
 export {
   acquireHomeSingleWriterLock,
   detectFilesystemTypeForPath,

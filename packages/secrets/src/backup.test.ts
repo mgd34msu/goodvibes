@@ -1,0 +1,639 @@
+import { Database } from 'bun:sqlite';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { createCipheriv, randomBytes, scryptSync } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import {
+  CLONE_MODE_HOST_BOUND_TABLES,
+  EncryptedSecretsStore,
+  exportEncryptedHomeBackup,
+  GVBACKUP_FORMAT_VERSION,
+  GVBACKUP_MAGIC,
+  importEncryptedHomeBackup,
+  MemoryKeychainBackend,
+} from './index.ts';
+
+const TEST_KDF_N = 1_024;
+const tempDirs: string[] = [];
+
+function makePrivateTempDir(prefix = 'gv-backup-test-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  chmodSync(dir, 0o700);
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function buildRawTarHeader(opts: {
+  readonly name: string;
+  readonly size: number;
+  readonly typeflag: string;
+  readonly linkname?: string | undefined;
+}): Buffer {
+  const header = Buffer.alloc(512, 0);
+  header.write(opts.name, 0, 100, 'utf8');
+  header.write('0000600\0', 100, 8, 'ascii');
+  header.write('0000000\0', 108, 8, 'ascii');
+  header.write('0000000\0', 116, 8, 'ascii');
+  header.write(`${opts.size.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+  header.write('00000000000\0', 136, 12, 'ascii');
+  header.fill(0x20, 148, 156);
+  header.write(opts.typeflag, 156, 1, 'ascii');
+  if (opts.linkname) {
+    header.write(opts.linkname, 157, 100, 'utf8');
+  }
+  header.write('ustar\0', 257, 6, 'ascii');
+  header.write('00', 263, 2, 'ascii');
+  let sum = 0;
+  for (let i = 0; i < 512; i += 1) sum += header[i] ?? 0;
+  header.write(sum.toString(8).padStart(6, '0'), 148, 6, 'ascii');
+  header[154] = 0;
+  header[155] = 0x20;
+  return header;
+}
+
+function craftEncryptedArchiveFromRawTar(tarBytes: Buffer, passphrase: string): Buffer {
+  const gzipped = gzipSync(tarBytes);
+  const salt = randomBytes(32);
+  const iv = randomBytes(12);
+  const headerObj = {
+    version: GVBACKUP_FORMAT_VERSION,
+    format: 'gvbackup',
+    kdf: {
+      algorithm: 'scrypt',
+      N: TEST_KDF_N,
+      r: 8,
+      p: 1,
+      keyLen: 32,
+      saltB64: salt.toString('base64'),
+    },
+    cipher: {
+      algorithm: 'aes-256-gcm',
+      ivB64: iv.toString('base64'),
+    },
+    compression: 'gzip',
+    createdAt: Date.now(),
+  };
+  const headerJsonBuf = Buffer.from(JSON.stringify(headerObj), 'utf8');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(headerJsonBuf.byteLength, 0);
+  const aad = Buffer.concat([Buffer.from(GVBACKUP_MAGIC, 'ascii'), lenBuf, headerJsonBuf]);
+  const key = scryptSync(passphrase, salt, 32, { N: TEST_KDF_N, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(aad);
+  const ciphertext = Buffer.concat([cipher.update(gzipped), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([aad, ciphertext, tag]);
+}
+
+function seedSampleHome(homeDir: string): {
+  readonly origClusterNodeId: string;
+  readonly rawSecretValue: string;
+  readonly opRefValue: string;
+  readonly internalRefValue: string;
+} {
+  const now = 1_755_000_000_000;
+  const rawSecretValue = 'synthetic-secret-value-zeta-987654321';
+  const opRefValue = 'op://Engineering/SyntheticItem/credential';
+  const internalRefValue = 'secret://PRIMARY_DEMO_SECRET';
+  const origClusterNodeId = '11111111-2222-4333-8444-555555555555';
+
+  // Seed secrets vault (file storage so we can inspect master key bytes too)
+  const store = new EncryptedSecretsStore(homeDir, { keyStorage: 'file' });
+  store.set('PRIMARY_DEMO_SECRET', rawSecretValue, 'daemon-needed');
+  store.set('OP_REF_DEMO', opRefValue, 'daemon-needed');
+  store.set('ALIAS_REF_DEMO', internalRefValue, 'surface-local');
+  store.dispose();
+
+  // Seed goodvibes.db with core tables, outbox, FTS base tables, vec0 shadows, cluster identity & 11 host-bound tables
+  const gdb = new Database(join(homeDir, 'goodvibes.db'));
+  gdb.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE runtime_meta (
+      key TEXT PRIMARY KEY,
+      value_int INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO runtime_meta (key, value_int, updated_at) VALUES ('runtime_epoch', 7, ${now});
+    INSERT INTO runtime_meta (key, value_int, updated_at) VALUES ('messages_fts_backfilled', 1, ${now});
+
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL,
+      active_turn_id TEXT,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO sessions (id, title, status, active_turn_id, updated_at)
+    VALUES ('sess_1', 'Migration Test', 'running', 'turn_9', ${now});
+
+    CREATE TABLE messages (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      delivery_state TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO messages (id, session_id, role, content, delivery_state, updated_at)
+    VALUES ('m1', 'sess_1', 'assistant', 'Portable encrypted backup astrophysics note', 'settled', ${now});
+
+    CREATE TABLE outbox (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      replay_class TEXT NOT NULL,
+      owner_epoch INTEGER,
+      status TEXT NOT NULL,
+      last_error TEXT
+    );
+    INSERT INTO outbox (kind, replay_class, owner_epoch, status) VALUES ('send_payment', 'process_bound', 15, 'running');
+    INSERT INTO outbox (kind, replay_class, owner_epoch, status) VALUES ('sync_ui', 'replay_safe', 15, 'running');
+    INSERT INTO outbox (kind, replay_class, owner_epoch, status) VALUES ('old_job', 'process_bound', 2, 'done');
+
+    CREATE TABLE mod_memories (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      tags_json TEXT NOT NULL
+    );
+    INSERT INTO mod_memories (id, title, content, tags_json)
+    VALUES ('mem_1', 'Backup Memory', 'Cross-platform FTS rebuild verification', '["ops"]');
+
+    CREATE TABLE mod_knowledge_nodes (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      slug TEXT NOT NULL
+    );
+    INSERT INTO mod_knowledge_nodes (id, title, body, slug)
+    VALUES ('kn_1', 'Backup Knowledge', 'Portable sqlite vector shadow stripping', 'backup-kn');
+
+    -- Simulated platform-bound vec0 shadow tables (must be stripped on import for cross-OS portability)
+    CREATE TABLE mod_memory_vec0_chunks (chunk_id INTEGER PRIMARY KEY, blob_data BLOB);
+    INSERT INTO mod_memory_vec0_chunks (chunk_id, blob_data) VALUES (1, X'cafebabe');
+    CREATE TABLE mod_knowledge_vec0_info (key TEXT PRIMARY KEY, value TEXT);
+    INSERT INTO mod_knowledge_vec0_info (key, value) VALUES ('dims', '384');
+
+    CREATE TABLE mod_cluster_identity (
+      singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+      node_id TEXT NOT NULL,
+      label TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO mod_cluster_identity (singleton, node_id, label, created_at)
+    VALUES (1, '${origClusterNodeId}', 'primary-node', ${now});
+  `);
+  for (const tbl of CLONE_MODE_HOST_BOUND_TABLES) {
+    gdb.exec(`
+      CREATE TABLE ${tbl} (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+      INSERT INTO ${tbl} (id, payload) VALUES ('row_${tbl}', 'bound-state');
+    `);
+  }
+  gdb.close();
+
+  // Seed decisions.db
+  const ddb = new Database(join(homeDir, 'decisions.db'));
+  ddb.exec(`
+    CREATE TABLE decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, rule TEXT NOT NULL);
+    INSERT INTO decisions (rule) VALUES ('allow:read_file');
+  `);
+  ddb.close();
+
+  // Seed durable home files & directories
+  writeFileSync(join(homeDir, 'providers.json'), JSON.stringify({ defaultProvider: 'openai' }), { mode: 0o600 });
+  writeFileSync(join(homeDir, 'keybindings.json'), JSON.stringify({ submit: 'Enter' }), { mode: 0o600 });
+  mkdirSync(join(homeDir, 'skills', 'deploy'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(homeDir, 'skills', 'deploy', 'SKILL.md'), '# Deploy Skill\n', { mode: 0o600 });
+  mkdirSync(join(homeDir, 'code-indexes'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(homeDir, 'code-indexes', 'repo.idx'), 'index-blob', { mode: 0o600 });
+
+  // Seed host-local excluded files/dirs that MUST NEVER be exported
+  writeFileSync(join(homeDir, 'daemon.json'), JSON.stringify({ port: 4444 }), { mode: 0o600 });
+  writeFileSync(join(homeDir, 'lifecycle.json'), JSON.stringify({ pid: 12345 }), { mode: 0o600 });
+  mkdirSync(join(homeDir, 'cache'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(homeDir, 'cache', 'temp.bin'), 'cached-junk', { mode: 0o600 });
+  mkdirSync(join(homeDir, 'backups'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(homeDir, 'backups', 'old.gvbackup'), 'nested-backup', { mode: 0o600 });
+
+  return { origClusterNodeId, rawSecretValue, opRefValue, internalRefValue };
+}
+
+describe('Encrypted Home Backup & Import (WL-P4-C2-03/04/BR3/BR4)', () => {
+  test('never leaks plaintext secrets or raw master keys in .gvbackup and round-trips cross-directory with fresh master key', async () => {
+    const srcHome = makePrivateTempDir('gv-bk-src-');
+    const outDir = makePrivateTempDir('gv-bk-out-');
+    const dstMigrate = makePrivateTempDir('gv-bk-migrate-');
+    const outFile = join(outDir, 'home.gvbackup');
+    const passphrase = 'correct-horse-battery-staple-test';
+
+    const seeded = seedSampleHome(srcHome);
+    const srcMasterKeyHex = readFileSync(join(srcHome, 'secrets.key'), 'utf8').trim();
+    const srcMasterKeyRaw = Buffer.from(srcMasterKeyHex, 'hex');
+
+    const exportRes = await exportEncryptedHomeBackup({
+      dataDir: srcHome,
+      outFile,
+      passphrase,
+      secretsStoreOptions: { keyStorage: 'file' },
+      kdfN: TEST_KDF_N,
+    });
+
+    expect(exportRes.secretsExported).toBe(3);
+    expect(exportRes.includedDatabases).toEqual(['goodvibes.db', 'decisions.db']);
+    expect(exportRes.includedFiles).toContain('providers.json');
+    expect(exportRes.includedFiles).toContain('keybindings.json');
+    expect(exportRes.includedFiles).toContain('skills/deploy/SKILL.md');
+    expect(exportRes.includedFiles).not.toContain('code-indexes/repo.idx');
+    expect(exportRes.outboxQuarantined).toBe(1);
+
+    if (process.platform !== 'win32') {
+      expect(statSync(outFile).mode & 0o777).toBe(0o600);
+    }
+
+    // Zero plaintext secret values or raw master key material anywhere in .gvbackup bytes!
+    const archiveBytes = readFileSync(outFile);
+    expect(archiveBytes.subarray(0, 8).toString('ascii')).toBe(GVBACKUP_MAGIC);
+    expect(archiveBytes.includes(Buffer.from(seeded.rawSecretValue, 'utf8'))).toBe(false);
+    expect(archiveBytes.includes(Buffer.from(seeded.opRefValue, 'utf8'))).toBe(false);
+    expect(archiveBytes.includes(Buffer.from(srcMasterKeyHex, 'utf8'))).toBe(false);
+    expect(archiveBytes.includes(srcMasterKeyRaw)).toBe(false);
+
+    // Import in migrate mode into a brand-new directory
+    const importRes = await importEncryptedHomeBackup({
+      inFile: outFile,
+      targetDir: dstMigrate,
+      passphrase,
+      mode: 'migrate',
+      keyStorage: 'file',
+    });
+
+    expect(importRes.secretsImported).toBe(3);
+    expect(importRes.restoredDatabases).toEqual(['goodvibes.db', 'decisions.db']);
+    expect(importRes.droppedVec0Tables).toContain('mod_memory_vec0_chunks');
+    expect(importRes.droppedVec0Tables).toContain('mod_knowledge_vec0_info');
+    expect(importRes.rebuiltFtsTables).toContain('messages_fts');
+    expect(importRes.rebuiltFtsTables).toContain('mod_memories_fts');
+    expect(importRes.rebuiltFtsTables).toContain('mod_knowledge_fts');
+    expect(importRes.clearedHostBoundTables).toEqual([]);
+    expect(importRes.rotatedClusterNodeId).toBeUndefined();
+    expect(importRes.newRuntimeEpoch).toBeGreaterThan(7);
+
+    // Brand-new master key was minted on target!
+    const dstMasterKeyHex = readFileSync(join(dstMigrate, 'secrets.key'), 'utf8').trim();
+    expect(dstMasterKeyHex).not.toBe(srcMasterKeyHex);
+
+    // All secrets decrypt identically under the brand-new target master key (preserving op:// & secret:// refs)
+    const targetStore = await EncryptedSecretsStore.open(dstMigrate, { keyStorage: 'file' });
+    try {
+      expect(targetStore.get('PRIMARY_DEMO_SECRET')).toBe(seeded.rawSecretValue);
+      expect(targetStore.get('OP_REF_DEMO')).toBe(seeded.opRefValue);
+      expect(targetStore.get('ALIAS_REF_DEMO')).toBe(seeded.internalRefValue);
+    } finally {
+      targetStore.dispose();
+    }
+
+    // Excluded host-local files were NOT copied
+    expect(existsSync(join(dstMigrate, 'daemon.json'))).toBe(false);
+    expect(existsSync(join(dstMigrate, 'lifecycle.json'))).toBe(false);
+    expect(existsSync(join(dstMigrate, 'cache'))).toBe(false);
+    expect(existsSync(join(dstMigrate, 'backups'))).toBe(false);
+    expect(existsSync(join(dstMigrate, 'code-indexes'))).toBe(false);
+
+    // Durable files were restored
+    expect(JSON.parse(readFileSync(join(dstMigrate, 'providers.json'), 'utf8'))).toEqual({ defaultProvider: 'openai' });
+    expect(readFileSync(join(dstMigrate, 'skills', 'deploy', 'SKILL.md'), 'utf8')).toBe('# Deploy Skill\n');
+
+    // Verify goodvibes.db state in migrate mode (identity & paired devices preserved, vec0 stripped, FTS5 searchable, outbox quarantined)
+    const gdb = new Database(join(dstMigrate, 'goodvibes.db'));
+    try {
+      expect(gdb.query<{ node_id: string }, []>('SELECT node_id FROM mod_cluster_identity WHERE singleton = 1').get()?.node_id).toBe(
+        seeded.origClusterNodeId,
+      );
+      for (const tbl of CLONE_MODE_HOST_BOUND_TABLES) {
+        const cnt = gdb.query<{ c: number }, []>(`SELECT COUNT(*) AS c FROM "${tbl}"`).get()?.c ?? 0;
+        expect(cnt).toBe(1);
+      }
+      expect(gdb.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE name LIKE '%_vec0%'").all()).toEqual([]);
+      expect(
+        gdb.query<{ message_id: string }, [string]>('SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?').all('astrophysics'),
+      ).toEqual([{ message_id: 'm1' }]);
+      expect(
+        gdb.query<{ id: string }, [string]>('SELECT m.id FROM mod_memories_fts f JOIN mod_memories m ON m.rowid = f.rowid WHERE mod_memories_fts MATCH ?').all('rebuild'),
+      ).toEqual([{ id: 'mem_1' }]);
+      expect(
+        gdb.query<{ id: string }, [string]>('SELECT k.id FROM mod_knowledge_fts f JOIN mod_knowledge_nodes k ON k.rowid = f.rowid WHERE mod_knowledge_fts MATCH ?').all('stripping'),
+      ).toEqual([{ id: 'kn_1' }]);
+
+      const outbox = gdb
+        .query<{ kind: string; status: string; owner_epoch: number | null }, []>('SELECT kind, status, owner_epoch FROM outbox ORDER BY kind ASC')
+        .all();
+      expect(outbox).toEqual([
+        { kind: 'send_payment', status: 'unknown', owner_epoch: null },
+        { kind: 'sync_ui', status: 'pending', owner_epoch: null },
+      ]);
+    } finally {
+      gdb.close();
+    }
+
+    // Verify decisions.db restored
+    const ddb = new Database(join(dstMigrate, 'decisions.db'));
+    try {
+      expect(ddb.query<{ rule: string }, []>('SELECT rule FROM decisions').all()).toEqual([{ rule: 'allow:read_file' }]);
+    } finally {
+      ddb.close();
+    }
+  });
+
+  test('mode="clone" rotates mod_cluster_identity.node_id, clears all 11 host-bound tables, and binds secrets to target OS keychain', async () => {
+    const srcHome = makePrivateTempDir('gv-bk-clone-src-');
+    const outDir = makePrivateTempDir('gv-bk-clone-out-');
+    const dstClone = makePrivateTempDir('gv-bk-clone-dst-');
+    const outFile = join(outDir, 'clone.gvbackup');
+    const passphrase = 'clone-passphrase-test';
+
+    const seeded = seedSampleHome(srcHome);
+    await exportEncryptedHomeBackup({
+      dataDir: srcHome,
+      outFile,
+      passphrase,
+      includeCodeIndexes: true,
+      secretsStoreOptions: { keyStorage: 'file' },
+      kdfN: TEST_KDF_N,
+    });
+
+    const targetKeychain = new MemoryKeychainBackend();
+    const res = await importEncryptedHomeBackup({
+      inFile: outFile,
+      targetDir: dstClone,
+      passphrase,
+      mode: 'clone',
+      keyStorage: 'keychain',
+      secretsStoreOptions: { keychain: targetKeychain },
+    });
+
+    expect(res.mode).toBe('clone');
+    expect(res.rotatedClusterNodeId).toBeDefined();
+    expect(res.rotatedClusterNodeId).not.toBe(seeded.origClusterNodeId);
+    expect(res.clearedHostBoundTables).toEqual([...CLONE_MODE_HOST_BOUND_TABLES]);
+    expect(existsSync(join(dstClone, 'code-indexes', 'repo.idx'))).toBe(true);
+    // Keychain storage was used on target (no plaintext secrets.key written!)
+    expect(existsSync(join(dstClone, 'secrets.key'))).toBe(false);
+    expect(existsSync(join(dstClone, 'secrets.key.meta'))).toBe(true);
+
+    const store = await EncryptedSecretsStore.open(dstClone, {
+      keyStorage: 'keychain',
+      keychain: targetKeychain,
+    });
+    try {
+      expect(store.get('PRIMARY_DEMO_SECRET')).toBe(seeded.rawSecretValue);
+    } finally {
+      store.dispose();
+    }
+
+    const gdb = new Database(join(dstClone, 'goodvibes.db'));
+    try {
+      const nodeId = gdb.query<{ node_id: string }, []>('SELECT node_id FROM mod_cluster_identity WHERE singleton = 1').get()?.node_id;
+      expect(nodeId).toBe(res.rotatedClusterNodeId);
+      expect(nodeId).not.toBe(seeded.origClusterNodeId);
+      for (const tbl of CLONE_MODE_HOST_BOUND_TABLES) {
+        const cnt = gdb.query<{ c: number }, []>(`SELECT COUNT(*) AS c FROM "${tbl}"`).get()?.c ?? -1;
+        expect(cnt).toBe(0);
+      }
+    } finally {
+      gdb.close();
+    }
+  });
+
+  test('fails closed on tampered ciphertext, tampered header AAD, wrong passphrase, tar-slip, symlinks, and non-empty target without force', async () => {
+    const srcHome = makePrivateTempDir('gv-bk-adv-src-');
+    const outDir = makePrivateTempDir('gv-bk-adv-out-');
+    const outFile = join(outDir, 'valid.gvbackup');
+    const passphrase = 'adversarial-passphrase';
+
+    seedSampleHome(srcHome);
+    await exportEncryptedHomeBackup({
+      dataDir: srcHome,
+      outFile,
+      passphrase,
+      secretsStoreOptions: { keyStorage: 'file' },
+      kdfN: TEST_KDF_N,
+    });
+
+    // 1. Wrong passphrase fails closed
+    await expect(
+      importEncryptedHomeBackup({
+        inFile: outFile,
+        targetDir: makePrivateTempDir('gv-bk-wrongpw-'),
+        passphrase: 'totally-wrong-passphrase',
+        mode: 'migrate',
+        keyStorage: 'file',
+      }),
+    ).rejects.toThrow(/authentication failed/i);
+
+    // 2. Tampered ciphertext (1-bit flip) fails closed
+    const validBytes = readFileSync(outFile);
+    const tamperedCipher = Buffer.from(validBytes);
+    const flipIdx = tamperedCipher.byteLength - 20;
+    tamperedCipher[flipIdx] = (tamperedCipher[flipIdx] ?? 0) ^ 0x01;
+    const tamperedCipherPath = join(outDir, 'tampered-cipher.gvbackup');
+    writeFileSync(tamperedCipherPath, tamperedCipher, { mode: 0o600 });
+    await expect(
+      importEncryptedHomeBackup({
+        inFile: tamperedCipherPath,
+        targetDir: makePrivateTempDir('gv-bk-tamper1-'),
+        passphrase,
+        mode: 'migrate',
+        keyStorage: 'file',
+      }),
+    ).rejects.toThrow(/authentication failed/i);
+
+    // 3. Tampered header AAD fails closed
+    const tamperedHeader = Buffer.from(validBytes);
+    const idx = tamperedHeader.indexOf(Buffer.from('"createdAt"', 'utf8'));
+    expect(idx).toBeGreaterThan(12);
+    // Flip a digit in createdAt inside the JSON header (keeps valid JSON while breaking AAD)
+    const colonIdx = tamperedHeader.indexOf(0x3a, idx);
+    tamperedHeader[colonIdx + 2] = tamperedHeader[colonIdx + 2] === 0x30 ? 0x31 : 0x30;
+    const tamperedHeaderPath = join(outDir, 'tampered-header.gvbackup');
+    writeFileSync(tamperedHeaderPath, tamperedHeader, { mode: 0o600 });
+    await expect(
+      importEncryptedHomeBackup({
+        inFile: tamperedHeaderPath,
+        targetDir: makePrivateTempDir('gv-bk-tamper2-'),
+        passphrase,
+        mode: 'migrate',
+        keyStorage: 'file',
+      }),
+    ).rejects.toThrow(/authentication failed/i);
+
+    // 4. Tar-slip (`../evil.txt`) inside validly encrypted archive fails closed
+    const evilPayload = Buffer.from('pwned', 'utf8');
+    const evilPadded = Buffer.concat([evilPayload, Buffer.alloc(512 - evilPayload.byteLength, 0)]);
+    const tarSlipBytes = Buffer.concat([
+      buildRawTarHeader({ name: '../evil.txt', size: evilPayload.byteLength, typeflag: '0' }),
+      evilPadded,
+      Buffer.alloc(1024, 0),
+    ]);
+    const tarSlipPath = join(outDir, 'tar-slip.gvbackup');
+    writeFileSync(tarSlipPath, craftEncryptedArchiveFromRawTar(tarSlipBytes, passphrase), { mode: 0o600 });
+    const slipTarget = makePrivateTempDir('gv-bk-slip-');
+    await expect(
+      importEncryptedHomeBackup({
+        inFile: tarSlipPath,
+        targetDir: slipTarget,
+        passphrase,
+        mode: 'migrate',
+        keyStorage: 'file',
+      }),
+    ).rejects.toThrow(/unsafe path segment/i);
+    expect(existsSync(join(slipTarget, '..', 'evil.txt'))).toBe(false);
+
+    // 5. Symlink entry (`typeflag = '2'`) inside validly encrypted archive fails closed
+    const symlinkTar = Buffer.concat([
+      buildRawTarHeader({ name: 'home/sneaky', size: 0, typeflag: '2', linkname: '/etc/passwd' }),
+      Buffer.alloc(1024, 0),
+    ]);
+    const symlinkArchivePath = join(outDir, 'symlink.gvbackup');
+    writeFileSync(symlinkArchivePath, craftEncryptedArchiveFromRawTar(symlinkTar, passphrase), { mode: 0o600 });
+    await expect(
+      importEncryptedHomeBackup({
+        inFile: symlinkArchivePath,
+        targetDir: makePrivateTempDir('gv-bk-sym-'),
+        passphrase,
+        mode: 'migrate',
+        keyStorage: 'file',
+      }),
+    ).rejects.toThrow(/linkname|disallowed tar entry type/i);
+
+    // 5b. Symlink entry without linkname & hardlink entry fail closed on typeflag
+    const bareSymlinkTar = Buffer.concat([
+      buildRawTarHeader({ name: 'home/bare-sym', size: 0, typeflag: '2' }),
+      Buffer.alloc(1024, 0),
+    ]);
+    const bareSymPath = join(outDir, 'bare-symlink.gvbackup');
+    writeFileSync(bareSymPath, craftEncryptedArchiveFromRawTar(bareSymlinkTar, passphrase), { mode: 0o600 });
+    await expect(
+      importEncryptedHomeBackup({
+        inFile: bareSymPath,
+        targetDir: makePrivateTempDir('gv-bk-baresym-'),
+        passphrase,
+        mode: 'migrate',
+        keyStorage: 'file',
+      }),
+    ).rejects.toThrow(/disallowed tar entry type/i);
+
+    const hardlinkTar = Buffer.concat([
+      buildRawTarHeader({ name: 'home/bare-hard', size: 0, typeflag: '1' }),
+      Buffer.alloc(1024, 0),
+    ]);
+    const hardlinkPath = join(outDir, 'hardlink.gvbackup');
+    writeFileSync(hardlinkPath, craftEncryptedArchiveFromRawTar(hardlinkTar, passphrase), { mode: 0o600 });
+    await expect(
+      importEncryptedHomeBackup({
+        inFile: hardlinkPath,
+        targetDir: makePrivateTempDir('gv-bk-hard-'),
+        passphrase,
+        mode: 'migrate',
+        keyStorage: 'file',
+      }),
+    ).rejects.toThrow(/disallowed tar entry type/i);
+
+    // 6. Non-empty target directory refuses import unless force === true
+    const nonEmptyTarget = makePrivateTempDir('gv-bk-nonempty-');
+    writeFileSync(join(nonEmptyTarget, 'existing.txt'), 'keep-me', { mode: 0o600 });
+    await expect(
+      importEncryptedHomeBackup({
+        inFile: outFile,
+        targetDir: nonEmptyTarget,
+        passphrase,
+        mode: 'migrate',
+        keyStorage: 'file',
+      }),
+    ).rejects.toThrow(/non-empty target directory/i);
+
+    // With force: true, import succeeds cleanly
+    const forcedRes = await importEncryptedHomeBackup({
+      inFile: outFile,
+      targetDir: nonEmptyTarget,
+      passphrase,
+      mode: 'migrate',
+      force: true,
+      keyStorage: 'file',
+    });
+    expect(forcedRes.secretsImported).toBe(3);
+  });
+
+  test('offline export fails closed when owner.writer.sqlite is locked, while online export succeeds with dbSnapshots + allowWithoutLock', async () => {
+    const srcHome = makePrivateTempDir('gv-bk-lock-src-');
+    const outDir = makePrivateTempDir('gv-bk-lock-out-');
+    const dstDir = makePrivateTempDir('gv-bk-lock-dst-');
+    const passphrase = 'lock-check-passphrase';
+
+    seedSampleHome(srcHome);
+
+    // Pre-capture snapshot before holding lock (simulating online daemon VACUUM INTO)
+    const snapPath = join(outDir, 'precaptured.db');
+    const srcDb = new Database(join(srcHome, 'goodvibes.db'));
+    srcDb.exec(`VACUUM INTO '${snapPath.replace(/'/g, "''")}';`);
+    srcDb.close();
+
+    // Hold writer lock
+    const lockDb = new Database(join(srcHome, 'owner.writer.sqlite'));
+    lockDb.exec('PRAGMA journal_mode = MEMORY; BEGIN IMMEDIATE;');
+    try {
+      await expect(
+        exportEncryptedHomeBackup({
+          dataDir: srcHome,
+          outFile: join(outDir, 'offline-should-fail.gvbackup'),
+          passphrase,
+          secretsStoreOptions: { keyStorage: 'file' },
+          kdfN: TEST_KDF_N,
+        }),
+      ).rejects.toThrow(/locked by an active writer/i);
+
+      const onlineOut = join(outDir, 'online-ok.gvbackup');
+      const expRes = await exportEncryptedHomeBackup({
+        dataDir: srcHome,
+        outFile: onlineOut,
+        passphrase,
+        dbSnapshots: { goodvibesDb: snapPath },
+        allowWithoutLock: true,
+        secretsStoreOptions: { keyStorage: 'file' },
+        kdfN: TEST_KDF_N,
+      });
+      expect(expRes.includedDatabases).toContain('goodvibes.db');
+
+      const impRes = await importEncryptedHomeBackup({
+        inFile: onlineOut,
+        targetDir: dstDir,
+        passphrase,
+        mode: 'migrate',
+        keyStorage: 'file',
+      });
+      expect(impRes.restoredDatabases).toContain('goodvibes.db');
+      expect(impRes.secretsImported).toBe(3);
+    } finally {
+      try { lockDb.exec('ROLLBACK;'); } catch { /* ignore */ }
+      lockDb.close();
+    }
+  });
+});

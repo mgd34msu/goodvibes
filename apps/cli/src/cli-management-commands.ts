@@ -43,6 +43,163 @@ import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { confirmDestructiveCliAction, readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 
+export interface DoctorDbDiagnostics {
+  readonly source: 'daemon' | 'offline-readonly' | 'absent';
+  readonly dbPath: string;
+  readonly journalMode: string | null;
+  readonly synchronousMode?: string | null | undefined;
+  readonly filesystemType?: string | null | undefined;
+  readonly runtimeEpoch?: number | null | undefined;
+  readonly checkpointFullfsync?: boolean | undefined;
+  readonly fts5Enabled?: boolean | undefined;
+  readonly readWorkerEnabled?: boolean | undefined;
+  readonly archivedThroughSeq?: number | undefined;
+  readonly quickCheck: string | null;
+  readonly integrityWarning: string | null;
+  readonly healthy: boolean;
+}
+
+/**
+ * Inspect `goodvibes.db` strictly read-only (`{ readonly: true }` + `PRAGMA query_only = ON`)
+ * without ever mutating the database, bumping `runtime_epoch`, or running migrations (`WL-P4-C1-BR1`, `WL-P4-C2-02`).
+ */
+export function readOfflineDbDiagnosticsReadOnly(dataDir: string): DoctorDbDiagnostics {
+  const dbPath = join(dataDir, 'goodvibes.db');
+  if (!existsSync(dbPath)) {
+    return {
+      source: 'absent',
+      dbPath,
+      journalMode: null,
+      quickCheck: null,
+      integrityWarning: null,
+      healthy: true,
+    };
+  }
+  let db: Database | null = null;
+  let journalMode: string | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    db.exec('PRAGMA busy_timeout = 2000;');
+    db.exec('PRAGMA query_only = ON;');
+    const jmRow = db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get();
+    journalMode = jmRow?.journal_mode ? jmRow.journal_mode.toLowerCase() : null;
+
+    const qcRow = db.query<{ quick_check: string }, []>('PRAGMA quick_check(1)').get();
+    const quickCheck = qcRow?.quick_check?.trim() ?? 'unknown';
+    const isOk = quickCheck.toLowerCase() === 'ok';
+    const integrityWarning = isOk ? null : quickCheck;
+
+    let runtimeEpoch: number | null = null;
+    let fts5Enabled: boolean | undefined;
+    try {
+      const hasRuntimeMeta = Boolean(
+        db.query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'runtime_meta'",
+        ).get(),
+      );
+      if (hasRuntimeMeta) {
+        const epochRow = db.query<{ value_int: number }, [string]>(
+          'SELECT value_int FROM runtime_meta WHERE key = ?',
+        ).get('runtime_epoch');
+        if (typeof epochRow?.value_int === 'number' && Number.isFinite(epochRow.value_int)) {
+          runtimeEpoch = epochRow.value_int;
+        }
+      }
+      fts5Enabled = Boolean(
+        db.query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+        ).get(),
+      );
+    } catch {
+      // Ignore secondary metadata read failures on corrupt/legacy DBs
+    }
+
+    return {
+      source: 'offline-readonly',
+      dbPath,
+      journalMode,
+      ...(runtimeEpoch !== null ? { runtimeEpoch } : {}),
+      ...(fts5Enabled !== undefined ? { fts5Enabled } : {}),
+      quickCheck,
+      integrityWarning,
+      healthy: isOk,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      source: 'offline-readonly',
+      dbPath,
+      journalMode,
+      quickCheck: msg,
+      integrityWarning: msg,
+      healthy: false,
+    };
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+async function collectDoctorDbDiagnostics(
+  dataDir: string,
+  discovery: Awaited<ReturnType<typeof readLiveDiscovery>>,
+): Promise<DoctorDbDiagnostics> {
+  const dbPath = join(dataDir, 'goodvibes.db');
+  if (discovery) {
+    const rpcClient = new GoodVibesClient({
+      wsUrl: discovery.wsUrl,
+      token: discovery.token,
+      reconnect: false,
+    });
+    try {
+      await rpcClient.connect();
+      const health = await rpcClient.call<{ readonly dbDiagnostics?: unknown }>('daemon.health', {});
+      const raw = health?.dbDiagnostics;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const rec = raw as Record<string, unknown>;
+        const journalMode = typeof rec['journalMode'] === 'string' ? rec['journalMode'] : null;
+        const synchronousMode = typeof rec['synchronousMode'] === 'string' ? rec['synchronousMode'] : null;
+        const filesystemType = typeof rec['filesystemType'] === 'string' ? rec['filesystemType'] : null;
+        const runtimeEpoch = typeof rec['runtimeEpoch'] === 'number' && Number.isFinite(rec['runtimeEpoch'])
+          ? rec['runtimeEpoch']
+          : null;
+        const checkpointFullfsync = typeof rec['checkpointFullfsync'] === 'boolean' ? rec['checkpointFullfsync'] : undefined;
+        const fts5Enabled = typeof rec['fts5Enabled'] === 'boolean' ? rec['fts5Enabled'] : undefined;
+        const readWorkerEnabled = typeof rec['readWorkerEnabled'] === 'boolean' ? rec['readWorkerEnabled'] : undefined;
+        const archivedThroughSeq = typeof rec['archivedThroughSeq'] === 'number' && Number.isFinite(rec['archivedThroughSeq'])
+          ? rec['archivedThroughSeq']
+          : undefined;
+        const integrityWarning = typeof rec['integrityWarning'] === 'string' && rec['integrityWarning'].trim().length > 0
+          ? rec['integrityWarning'].trim()
+          : null;
+        const quickCheck = typeof rec['quickCheck'] === 'string' && rec['quickCheck'].trim().length > 0
+          ? rec['quickCheck'].trim()
+          : (integrityWarning ?? 'ok');
+        const healthy = integrityWarning === null && quickCheck.toLowerCase() === 'ok';
+        return {
+          source: 'daemon',
+          dbPath,
+          journalMode,
+          ...(synchronousMode !== null ? { synchronousMode } : {}),
+          ...(filesystemType !== null ? { filesystemType } : {}),
+          ...(runtimeEpoch !== null ? { runtimeEpoch } : {}),
+          ...(checkpointFullfsync !== undefined ? { checkpointFullfsync } : {}),
+          ...(fts5Enabled !== undefined ? { fts5Enabled } : {}),
+          ...(readWorkerEnabled !== undefined ? { readWorkerEnabled } : {}),
+          ...(archivedThroughSeq !== undefined ? { archivedThroughSeq } : {}),
+          quickCheck,
+          integrityWarning,
+          healthy,
+        };
+      }
+    } catch {
+      // Fall back to strictly read-only offline probe below
+    } finally {
+      rpcClient.disconnect();
+    }
+  }
+  return readOfflineDbDiagnosticsReadOnly(dataDir);
+}
+
 export async function handleDoctorCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly cwd: string;
@@ -128,6 +285,13 @@ export async function handleDoctorCommand(input: {
   }
 
   const containmentCaps = detectContainmentCapabilities();
+  const shouldCollectDbDiagnostics =
+    parsed.output === 'json'
+    || Boolean(parsed.strict)
+    || (subView !== 'routing' && subView !== 'hooks');
+  const dbDiagnostics = shouldCollectDbDiagnostics
+    ? await collectDoctorDbDiagnostics(dataDir, discovery)
+    : undefined;
   const report = {
     version: CLI_VERSION,
     runtime: `bun ${Bun.version}`,
@@ -156,6 +320,7 @@ export async function handleDoctorCommand(input: {
       available: containmentCaps.available,
       preferredBackend: containmentCaps.preferredBackend,
     },
+    ...(dbDiagnostics ? { dbDiagnostics } : {}),
     ...(subView ? { view: subView } : {}),
   };
   if (parsed.output === 'json') {
@@ -204,6 +369,7 @@ export async function handleDoctorCommand(input: {
           const db = new Database(dbPath, { readonly: true });
           try {
             db.exec('PRAGMA busy_timeout = 2000;');
+            db.exec('PRAGMA query_only = ON;');
             const hasTable = Boolean(
               db.query<{ name: string }, []>(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_hooks'",
@@ -220,17 +386,29 @@ export async function handleDoctorCommand(input: {
     }
     out(`Lifecycle Hooks: ${hookCount} registered hook rule(s) in ${sanitizeDisplayText(dataDir)} (stages: pre-turn, post-turn, pre-tool, post-tool). Manage via \`goodvibes hooks\`.\n`);
   } else {
-    out([
+    const dbLine = !dbDiagnostics || dbDiagnostics.source === 'absent'
+      ? `  Database:  not initialized yet (${sanitizeDisplayText(join(dataDir, 'goodvibes.db'))})`
+      : dbDiagnostics.healthy
+        ? `  Database:  ok (source=${dbDiagnostics.source}, journal=${sanitizeDisplayText(dbDiagnostics.journalMode ?? 'unknown')}${dbDiagnostics.synchronousMode ? `, sync=${sanitizeDisplayText(dbDiagnostics.synchronousMode)}` : ''}${dbDiagnostics.runtimeEpoch !== null && dbDiagnostics.runtimeEpoch !== undefined ? `, epoch=${dbDiagnostics.runtimeEpoch}` : ''})`
+        : `  Database:  INTEGRITY ISSUE (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'check failed')}; source=${dbDiagnostics.source}, journal=${sanitizeDisplayText(dbDiagnostics.journalMode ?? 'unknown')})`;
+    const lines = [
       `GoodVibes Doctor (${report.version})`,
       `  Runtime:   ${report.runtime} (${report.platform})`,
       `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
       `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : 'not running'}`,
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, windowsAppContainer=${report.sandbox.windowsAppContainer}, windowsJob=${report.sandbox.windowsJob}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
-      '',
-    ].join('\n'));
+      dbLine,
+    ];
+    if (dbDiagnostics && (!dbDiagnostics.healthy || dbDiagnostics.integrityWarning !== null)) {
+      lines.push(
+        `  WARNING:   SQLite integrity issue detected (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'unknown')}). Stop the daemon and run \`goodvibes db salvage\` to recover safely.`,
+      );
+    }
+    lines.push('');
+    out(lines.join('\n'));
   }
-  if (parsed.strict && (!report.daemonRunning || !report.sandbox.available)) return 1;
+  if (parsed.strict && (!report.daemonRunning || !report.sandbox.available || (dbDiagnostics !== undefined && !dbDiagnostics.healthy))) return 1;
   return 0;
 }
 

@@ -40,6 +40,7 @@ export interface DaemonCleanupRefs {
   unsubRuntime: (() => void) | null;
   autoUpdater: DaemonAutoUpdater | null;
   browserSessionSweepTimer: ReturnType<typeof setInterval> | null;
+  idleMaintenanceTimer: ReturnType<typeof setInterval> | null;
   calibrationWatcher: FSWatcher | null;
   server: ReturnType<typeof Bun.serve<WsData>> | null;
   mcpClients: Map<string, McpClientEntry> | null;
@@ -70,6 +71,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     unsubRuntime: null,
     autoUpdater: null,
     browserSessionSweepTimer: null,
+    idleMaintenanceTimer: null,
     calibrationWatcher: null,
     server: null,
     mcpClients: null,
@@ -190,6 +192,12 @@ export function createDaemonStopper(deps: {
       try {
         clearInterval(browserSessionSweepTimer);
         cleanupRefs.browserSessionSweepTimer = null;
+      } catch { /* ignore */ }
+      try {
+        if (cleanupRefs.idleMaintenanceTimer) {
+          clearInterval(cleanupRefs.idleMaintenanceTimer);
+          cleanupRefs.idleMaintenanceTimer = null;
+        }
       } catch { /* ignore */ }
       try { auth.browserSessions.clear(); } catch { /* ignore */ }
       try { auth.wsTickets.clear(); } catch { /* ignore */ }
@@ -330,6 +338,12 @@ export async function cleanupFailedStartup(deps: {
     if (cleanupRefs.browserSessionSweepTimer) {
       clearInterval(cleanupRefs.browserSessionSweepTimer);
       cleanupRefs.browserSessionSweepTimer = null;
+    }
+  } catch { /* ignore */ }
+  try {
+    if (cleanupRefs.idleMaintenanceTimer) {
+      clearInterval(cleanupRefs.idleMaintenanceTimer);
+      cleanupRefs.idleMaintenanceTimer = null;
     }
   } catch { /* ignore */ }
   try { cleanupRefs.autoUpdater?.stop(); } catch { /* ignore */ }

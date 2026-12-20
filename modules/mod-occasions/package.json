@@ -3,10 +3,13 @@
   "version": "4.0.0",
   "private": true,
   "type": "module",
-  "exports": { ".": "./src/index.ts" },
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/judgment": "workspace:*",
+    "@goodvibes/kernel": "workspace:*",
     "@goodvibes/policy": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
     "zod": "^3.24.2"

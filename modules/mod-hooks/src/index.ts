@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { MOD_HOOKS_MIGRATIONS } from './migrations.ts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
@@ -497,40 +499,9 @@ export class HookChainEngine {
     this.secretStore = options?.secretStore;
     this.requireOsContainment = options?.requireOsContainment;
     if (db) {
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS mod_hooks (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL,
-          stage TEXT NOT NULL,
-          tool_pattern TEXT NOT NULL,
-          action TEXT NOT NULL,
-          message TEXT NOT NULL,
-          priority INTEGER NOT NULL DEFAULT 100,
-          runner TEXT,
-          command TEXT,
-          url TEXT,
-          async_background INTEGER NOT NULL DEFAULT 0,
-          allow_internal INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS mod_hook_traces (
-          id TEXT PRIMARY KEY,
-          rule_id TEXT NOT NULL,
-          rule_name TEXT NOT NULL,
-          stage TEXT NOT NULL,
-          target TEXT NOT NULL,
-          decision TEXT NOT NULL,
-          duration_ms INTEGER NOT NULL,
-          detail TEXT,
-          created_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_hook_traces_created ON mod_hook_traces(created_at DESC);
-      `);
-      const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_hooks)').all().map((c) => c.name));
-      if (!cols.has('runner')) db.exec('ALTER TABLE mod_hooks ADD COLUMN runner TEXT');
-      if (!cols.has('command')) db.exec('ALTER TABLE mod_hooks ADD COLUMN command TEXT');
-      if (!cols.has('url')) db.exec('ALTER TABLE mod_hooks ADD COLUMN url TEXT');
-      if (!cols.has('async_background')) db.exec('ALTER TABLE mod_hooks ADD COLUMN async_background INTEGER NOT NULL DEFAULT 0');
-      if (!cols.has('allow_internal')) db.exec('ALTER TABLE mod_hooks ADD COLUMN allow_internal INTEGER NOT NULL DEFAULT 0');
+      runSchemaMigrations(db, 'mod-hooks', MOD_HOOKS_MIGRATIONS, {
+        allowBaselineChecksumAdoption: true,
+      });
       this.loadFromDb();
     }
   }

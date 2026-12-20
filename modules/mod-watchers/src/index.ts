@@ -16,8 +16,10 @@ import {
 import { lstat, open, readdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, MOD_WATCHERS_DDL, type SessionEvent, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type SessionEvent, unrefTimer } from '@goodvibes/contracts';
+import { runSchemaMigrations } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
+import { MOD_WATCHERS_MIGRATIONS } from './migrations.ts';
 import { assertSafeWorkspaceDir, assertWithinWorkspace } from '@goodvibes/sandbox';
 
 export type WatcherKind = 'file' | 'directory' | 'glob';
@@ -371,24 +373,9 @@ export class WatcherRegistry {
   }
 
   private ensureSchema(db: Database): void {
-    db.exec(MOD_WATCHERS_DDL);
-    const cols = new Set(
-      db.query<{ name: string }, []>('PRAGMA table_info(mod_watchers)').all().map((c) => c.name),
-    );
-    const additions: readonly [string, string][] = [
-      ['kind', "TEXT NOT NULL DEFAULT 'file'"],
-      ['glob_pattern', 'TEXT'],
-      ['recursive', 'INTEGER NOT NULL DEFAULT 1'],
-      ['debounce_ms', 'INTEGER NOT NULL DEFAULT 100'],
-      ['state', "TEXT NOT NULL DEFAULT 'running'"],
-      ['last_event_at', 'INTEGER'],
-      ['last_error', 'TEXT'],
-    ];
-    for (const [col, def] of additions) {
-      if (!cols.has(col)) {
-        db.exec(`ALTER TABLE mod_watchers ADD COLUMN ${col} ${def}`);
-      }
-    }
+    runSchemaMigrations(db, 'mod-watchers', MOD_WATCHERS_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   private totalKernelWatchCount(): number {

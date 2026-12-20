@@ -35,6 +35,7 @@ import type {
   DaemonLiveServices,
   NarrowSessionCeilingOverrides,
 } from './daemon-context.ts';
+import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 
 export interface DaemonChannelBridge {
@@ -365,16 +366,7 @@ export function createDaemonChannelBridge(deps: {
     let targetSessionId: string | undefined;
     let isNewlyBoundSession = false;
     let wasAlreadyChannelBound = false;
-    sink.db.exec(`
-      CREATE TABLE IF NOT EXISTS channel_session_bindings (
-        channel_id TEXT NOT NULL,
-        session_id TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY (channel_id, session_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_channel_session_bindings_session
-        ON channel_session_bindings (session_id);
-    `);
+    ensureChannelSessionBindingsSchema(sink.db);
     const inboundCaller = requestPrincipalStorage.getStore();
     const canImplicitBindExistingSession =
       opts?.allowAdminImplicitBind === true && !isRestrictedDevicePrincipal(inboundCaller);

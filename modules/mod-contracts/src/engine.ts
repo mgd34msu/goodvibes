@@ -1,6 +1,132 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
+
+const MOD_CONTRACTS_V1_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_contracts (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    criteria_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_contract_tasks (
+    id TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    session_id TEXT,
+    evidence TEXT,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_contract_attempts (
+    id TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    driver_id TEXT NOT NULL,
+    model TEXT,
+    summary TEXT NOT NULL,
+    score REAL,
+    winner INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_contract_checks (
+    id TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    result TEXT NOT NULL,
+    policy_json TEXT NOT NULL,
+    decision_ids_json TEXT NOT NULL,
+    evidence_digest TEXT,
+    receipt_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_contract_amendments (
+    id TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    notes_json TEXT NOT NULL,
+    before_criteria_json TEXT NOT NULL,
+    after_criteria_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_contract_proofs (
+    id TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL,
+    attempt_id TEXT,
+    workspace_root TEXT NOT NULL,
+    artifacts_json TEXT NOT NULL,
+    decision_ids_json TEXT NOT NULL,
+    verified INTEGER NOT NULL,
+    failure_code TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_contract_checks_ctr ON mod_contract_checks(contract_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_contract_proofs_ctr ON mod_contract_proofs(contract_id, created_at DESC);
+`;
+
+const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+  {
+    version: 1,
+    name: 'mod_contracts_v1_baseline',
+    checksumSource: `${MOD_CONTRACTS_V1_DDL}\n-- additive-v1:mod_contracts,mod_contract_attempts,mod_contract_proofs,idx_contract_attempts_session_id`,
+    up(db: Database): void {
+      db.exec(MOD_CONTRACTS_V1_DDL);
+      const cCols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_contracts)').all().map((c) => c.name));
+      const cMigrations: ReadonlyArray<readonly [string, string]> = [
+        ['stakes', "TEXT NOT NULL DEFAULT 'high'"],
+        ['locked', 'INTEGER NOT NULL DEFAULT 0'],
+        ['fix_rounds', 'INTEGER NOT NULL DEFAULT 0'],
+        ['max_fix_rounds', 'INTEGER NOT NULL DEFAULT 3'],
+        ['criteria_structured_json', 'TEXT'],
+        ['expected_artifacts_json', 'TEXT'],
+      ];
+      for (const [col, def] of cMigrations) {
+        if (!cCols.has(col)) db.exec(`ALTER TABLE mod_contracts ADD COLUMN ${col} ${def}`);
+      }
+
+      const aCols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_contract_attempts)').all().map((c) => c.name));
+      const aMigrations: ReadonlyArray<readonly [string, string]> = [
+        ['session_id', 'TEXT'],
+        ['worktree_path', 'TEXT'],
+        ['branch_name', 'TEXT'],
+        ['answer', 'TEXT'],
+        ['diff_stat', 'TEXT'],
+        ['unified_diff', 'TEXT'],
+        ['verification_status', "TEXT NOT NULL DEFAULT 'pending'"],
+        ['decision_id', 'TEXT'],
+        ['verified_head_sha', 'TEXT'],
+      ];
+      for (const [col, def] of aMigrations) {
+        if (!aCols.has(col)) db.exec(`ALTER TABLE mod_contract_attempts ADD COLUMN ${col} ${def}`);
+      }
+
+      const pCols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_contract_proofs)').all().map((c) => c.name));
+      if (!pCols.has('verified_head_sha')) {
+        db.exec('ALTER TABLE mod_contract_proofs ADD COLUMN verified_head_sha TEXT');
+      }
+
+      // Deduplicate any legacy duplicate session_id rows before enforcing atomic uniqueness via partial UNIQUE index
+      db.exec(`
+        UPDATE mod_contract_attempts
+        SET session_id = NULL
+        WHERE session_id IS NOT NULL
+          AND rowid NOT IN (
+            SELECT MIN(rowid) FROM mod_contract_attempts WHERE session_id IS NOT NULL GROUP BY session_id
+          );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_contract_attempts_session_id
+          ON mod_contract_attempts(session_id)
+          WHERE session_id IS NOT NULL;
+      `);
+    },
+  },
+];
 import {
   changedFinalAcceptancePolicy,
   createAcceptancePolicySnapshot,
@@ -72,74 +198,9 @@ export class ContractEngine {
     this.resolveProjectPath = options?.resolveProjectPath;
     this.getSessionProjectId = options?.getSessionProjectId;
     this.requireOsContainment = options?.requireOsContainment;
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_contracts (
-        id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        goal TEXT NOT NULL,
-        criteria_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_contract_tasks (
-        id TEXT PRIMARY KEY,
-        contract_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        depends_on_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        session_id TEXT,
-        evidence TEXT,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_contract_attempts (
-        id TEXT PRIMARY KEY,
-        contract_id TEXT NOT NULL,
-        label TEXT NOT NULL,
-        driver_id TEXT NOT NULL,
-        model TEXT,
-        summary TEXT NOT NULL,
-        score REAL,
-        winner INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_contract_checks (
-        id TEXT PRIMARY KEY,
-        contract_id TEXT NOT NULL,
-        scope TEXT NOT NULL,
-        target_id TEXT NOT NULL,
-        result TEXT NOT NULL,
-        policy_json TEXT NOT NULL,
-        decision_ids_json TEXT NOT NULL,
-        evidence_digest TEXT,
-        receipt_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_contract_amendments (
-        id TEXT PRIMARY KEY,
-        contract_id TEXT NOT NULL,
-        instruction TEXT NOT NULL,
-        notes_json TEXT NOT NULL,
-        before_criteria_json TEXT NOT NULL,
-        after_criteria_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_contract_proofs (
-        id TEXT PRIMARY KEY,
-        contract_id TEXT NOT NULL,
-        attempt_id TEXT,
-        workspace_root TEXT NOT NULL,
-        artifacts_json TEXT NOT NULL,
-        decision_ids_json TEXT NOT NULL,
-        verified INTEGER NOT NULL,
-        failure_code TEXT,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_contract_checks_ctr ON mod_contract_checks(contract_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_contract_proofs_ctr ON mod_contract_proofs(contract_id, created_at DESC);
-    `);
-    this.migrateColumns();
+    runSchemaMigrations(this.db, 'mod-contracts', MOD_CONTRACTS_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
     this.attempts = new ContractAttemptStore(
       this.db,
       this.getSessionProjectId,
@@ -147,61 +208,6 @@ export class ContractEngine {
       this.pendingSessionPatches,
       this.pendingPostTurns,
     );
-  }
-
-  private migrateColumns(): void {
-    const cCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_contracts)').all().map((c) => c.name),
-    );
-    const cMigrations: ReadonlyArray<readonly [string, string]> = [
-      ['stakes', "TEXT NOT NULL DEFAULT 'high'"],
-      ['locked', 'INTEGER NOT NULL DEFAULT 0'],
-      ['fix_rounds', 'INTEGER NOT NULL DEFAULT 0'],
-      ['max_fix_rounds', 'INTEGER NOT NULL DEFAULT 3'],
-      ['criteria_structured_json', 'TEXT'],
-      ['expected_artifacts_json', 'TEXT'],
-    ];
-    for (const [col, def] of cMigrations) {
-      if (!cCols.has(col)) this.db.exec(`ALTER TABLE mod_contracts ADD COLUMN ${col} ${def}`);
-    }
-
-    const aCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_contract_attempts)').all().map((c) => c.name),
-    );
-    const aMigrations: ReadonlyArray<readonly [string, string]> = [
-      ['session_id', 'TEXT'],
-      ['worktree_path', 'TEXT'],
-      ['branch_name', 'TEXT'],
-      ['answer', 'TEXT'],
-      ['diff_stat', 'TEXT'],
-      ['unified_diff', 'TEXT'],
-      ['verification_status', "TEXT NOT NULL DEFAULT 'pending'"],
-      ['decision_id', 'TEXT'],
-      ['verified_head_sha', 'TEXT'],
-    ];
-    for (const [col, def] of aMigrations) {
-      if (!aCols.has(col)) this.db.exec(`ALTER TABLE mod_contract_attempts ADD COLUMN ${col} ${def}`);
-    }
-
-    const pCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_contract_proofs)').all().map((c) => c.name),
-    );
-    if (!pCols.has('verified_head_sha')) {
-      this.db.exec('ALTER TABLE mod_contract_proofs ADD COLUMN verified_head_sha TEXT');
-    }
-
-    // Deduplicate any legacy duplicate session_id rows before enforcing atomic uniqueness via partial UNIQUE index
-    this.db.exec(`
-      UPDATE mod_contract_attempts
-      SET session_id = NULL
-      WHERE session_id IS NOT NULL
-        AND rowid NOT IN (
-          SELECT MIN(rowid) FROM mod_contract_attempts WHERE session_id IS NOT NULL GROUP BY session_id
-        );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_contract_attempts_session_id
-        ON mod_contract_attempts(session_id)
-        WHERE session_id IS NOT NULL;
-    `);
   }
 
   createContract(input: {

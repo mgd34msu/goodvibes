@@ -517,7 +517,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({ query: z.string(), limit: z.number().int().min(1).max(200).optional() }),
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
-      const rawResults = sink.searchSessionsAndMessages(p.query, p.limit ?? 50);
+      const rawResults = await sink.searchSessionsAndMessagesAsync(p.query, p.limit ?? 50);
       const scopedSid = caller?.sessionId;
       const peerStrip = isPeerPrincipal(caller);
       const filteredSessions = scopedSid
@@ -702,9 +702,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      const detail = sink.getSessionDetail(p.sessionId);
-      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
       const principal = requestPrincipalStorage.getStore();
+      const detail = await sink.getSessionDetailAsync(p.sessionId);
+      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
       const forceExportRedaction = principal?.kind === 'device' || p.redactForExport !== false;
       const exportCtx = buildExportRedactionContext();
       const secretVals = exportCtx.secretValues;
@@ -806,9 +806,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({ sessionId: z.string().min(1) }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      const detail = sink.getSessionDetail(p.sessionId);
-      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
       const caller = requestPrincipalStorage.getStore();
+      const detail = await sink.getSessionDetailAsync(p.sessionId);
+      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
       return sanitizeSessionDetailForPrincipal(detail, caller, buildExportRedactionContext());
     },
   });

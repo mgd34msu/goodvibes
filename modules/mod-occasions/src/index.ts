@@ -3,8 +3,61 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_OCCASIONS_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
+
+const MOD_OCCASIONS_V1_DDL = `
+  ${MOD_OCCASIONS_DDL}
+  CREATE TABLE IF NOT EXISTS mod_occasion_plans (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    start_iso TEXT NOT NULL,
+    end_iso TEXT,
+    destination TEXT,
+    notes TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_occasion_acks (
+    occasion_id TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    acked_at INTEGER NOT NULL,
+    note TEXT,
+    PRIMARY KEY (occasion_id, year)
+  );
+  CREATE TABLE IF NOT EXISTS mod_occasion_dispatches (
+    occasion_id TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    stage TEXT NOT NULL,
+    dispatched_at INTEGER NOT NULL,
+    PRIMARY KEY (occasion_id, year, stage)
+  );
+  CREATE TABLE IF NOT EXISTS mod_occasion_gifts (
+    id TEXT PRIMARY KEY,
+    occasion_id TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    item TEXT NOT NULL,
+    price_usd REAL,
+    notes TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_occasion_gifts_occ ON mod_occasion_gifts(occasion_id, year DESC);
+`;
+
+const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+  {
+    version: 1,
+    name: 'mod_occasions_v1_baseline',
+    checksumSource: `${MOD_OCCASIONS_V1_DDL}\n-- additive-v1:action_kind,subject_attribution,recipient_name`,
+    up(db: Database): void {
+      db.exec(MOD_OCCASIONS_V1_DDL);
+      const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_occasions)').all().map((c) => c.name));
+      if (!cols.has('action_kind')) db.exec("ALTER TABLE mod_occasions ADD COLUMN action_kind TEXT NOT NULL DEFAULT 'remember-only'");
+      if (!cols.has('subject_attribution')) db.exec("ALTER TABLE mod_occasions ADD COLUMN subject_attribution TEXT NOT NULL DEFAULT 'unattributed'");
+      if (!cols.has('recipient_name')) db.exec('ALTER TABLE mod_occasions ADD COLUMN recipient_name TEXT');
+    },
+  },
+];
 import { occasionInterestBattery, occasionSubjectBattery } from './batteries.ts';
 
 export * from './batteries.ts';
@@ -222,52 +275,9 @@ export class OccasionStore {
       readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     },
   ) {
-    this.db.exec(`
-      ${MOD_OCCASIONS_DDL}
-      CREATE TABLE IF NOT EXISTS mod_occasion_plans (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        start_iso TEXT NOT NULL,
-        end_iso TEXT,
-        destination TEXT,
-        notes TEXT,
-        created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_occasion_acks (
-        occasion_id TEXT NOT NULL,
-        year INTEGER NOT NULL,
-        acked_at INTEGER NOT NULL,
-        note TEXT,
-        PRIMARY KEY (occasion_id, year)
-      );
-      CREATE TABLE IF NOT EXISTS mod_occasion_dispatches (
-        occasion_id TEXT NOT NULL,
-        year INTEGER NOT NULL,
-        stage TEXT NOT NULL,
-        dispatched_at INTEGER NOT NULL,
-        PRIMARY KEY (occasion_id, year, stage)
-      );
-      CREATE TABLE IF NOT EXISTS mod_occasion_gifts (
-        id TEXT PRIMARY KEY,
-        occasion_id TEXT NOT NULL,
-        year INTEGER NOT NULL,
-        item TEXT NOT NULL,
-        price_usd REAL,
-        notes TEXT,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_occasion_gifts_occ ON mod_occasion_gifts(occasion_id, year DESC);
-    `);
-    this.ensureAdditiveColumns();
-  }
-
-  private ensureAdditiveColumns(): void {
-    const cols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_occasions)').all().map((c) => c.name),
-    );
-    if (!cols.has('action_kind')) this.db.exec("ALTER TABLE mod_occasions ADD COLUMN action_kind TEXT NOT NULL DEFAULT 'remember-only'");
-    if (!cols.has('subject_attribution')) this.db.exec("ALTER TABLE mod_occasions ADD COLUMN subject_attribution TEXT NOT NULL DEFAULT 'unattributed'");
-    if (!cols.has('recipient_name')) this.db.exec('ALTER TABLE mod_occasions ADD COLUMN recipient_name TEXT');
+    runSchemaMigrations(this.db, 'mod-occasions', MOD_OCCASIONS_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   private isExposedSession(sessionId: string): boolean {

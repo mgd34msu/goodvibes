@@ -1,9 +1,50 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { unrefTimer } from '@goodvibes/contracts';
+import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+
+const MOD_EMAIL_V1_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_emails (
+    id TEXT PRIMARY KEY,
+    folder TEXT NOT NULL,
+    from_addr TEXT NOT NULL,
+    to_addr TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    received_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_email_attachments (
+    id TEXT PRIMARY KEY,
+    email_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    content_base64 TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_email_attachments_email ON mod_email_attachments(email_id);
+`;
+const EMAIL_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
+  ['account_id', 'TEXT'], ['thread_id', 'TEXT'], ['message_id', 'TEXT'],
+  ['in_reply_to', 'TEXT'], ['references_hdr', 'TEXT'], ['uid', 'INTEGER'],
+  ['flags_json', 'TEXT'], ['triage_status', 'TEXT'],
+];
+const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
+  version: 1,
+  name: 'mod_email_v1_baseline',
+  checksumSource: `${MOD_EMAIL_V1_DDL}\n-- additive-v1:${EMAIL_ADDITIVE_COLS.map(([c]) => c).join(',')}`,
+  up(db: Database): void {
+    db.exec(MOD_EMAIL_V1_DDL);
+    const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_emails)').all().map((c) => c.name));
+    for (const [col, type] of EMAIL_ADDITIVE_COLS) {
+      if (!cols.has(col)) db.exec(`ALTER TABLE mod_emails ADD COLUMN ${col} ${type}`);
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS idx_emails_thread ON mod_emails(thread_id, received_at ASC)');
+  },
+}];
 import {
   EmailAccountRegistry,
   extractGmailBody,
@@ -93,28 +134,9 @@ export class EmailService {
     private readonly sender?: EmailSenderFn,
     private readonly transport?: EmailTransportOptions,
   ) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_emails (
-        id TEXT PRIMARY KEY,
-        folder TEXT NOT NULL,
-        from_addr TEXT NOT NULL,
-        to_addr TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        body TEXT NOT NULL,
-        received_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_email_attachments (
-        id TEXT PRIMARY KEY,
-        email_id TEXT NOT NULL,
-        filename TEXT NOT NULL,
-        content_type TEXT NOT NULL,
-        size_bytes INTEGER NOT NULL,
-        content_base64 TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_email_attachments_email ON mod_email_attachments(email_id);
-    `);
-    this.ensureAdditiveColumns();
+    runSchemaMigrations(this.db, 'mod-email', MOD_EMAIL_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
     const refResolverAsync = this.transport?.secretResolverAsync ?? this.transport?.vaultSecretResolverAsync;
     this.accounts = new EmailAccountRegistry(
       this.db,
@@ -209,28 +231,6 @@ export class EmailService {
 
   stopAutoSync(): void {
     this.supervisor.stop();
-  }
-
-  private ensureAdditiveColumns(): void {
-    const existing = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_emails)').all().map((c) => c.name),
-    );
-    const additions: Array<[string, string]> = [
-      ['account_id', 'TEXT'],
-      ['thread_id', 'TEXT'],
-      ['message_id', 'TEXT'],
-      ['in_reply_to', 'TEXT'],
-      ['references_hdr', 'TEXT'],
-      ['uid', 'INTEGER'],
-      ['flags_json', 'TEXT'],
-      ['triage_status', 'TEXT'],
-    ];
-    for (const [col, type] of additions) {
-      if (!existing.has(col)) {
-        this.db.exec(`ALTER TABLE mod_emails ADD COLUMN ${col} ${type}`);
-      }
-    }
-    this.db.exec('CREATE INDEX IF NOT EXISTS idx_emails_thread ON mod_emails(thread_id, received_at ASC)');
   }
 
   private mapEmailRow(r: {

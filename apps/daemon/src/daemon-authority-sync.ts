@@ -677,6 +677,11 @@ export function createDaemonAuthoritySync(deps: {
           }
         }
 
+        if (entry.path.startsWith('events.retention.')) {
+          // Host-local event retention & archiveDir paths must never be overwritten via cluster sync.
+          continue;
+        }
+
         let changed = false;
         if (entry.deleted) {
           if (sink.hasSetting(entry.path)) {

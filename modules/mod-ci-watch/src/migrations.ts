@@ -1,0 +1,74 @@
+import type { Database } from 'bun:sqlite';
+import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+
+const MOD_CI_WATCH_V1_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_ci_watch_targets (
+    id TEXT PRIMARY KEY,
+    forge TEXT NOT NULL DEFAULT 'github',
+    project_id TEXT,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    last_status TEXT NOT NULL,
+    failing_checks_json TEXT NOT NULL,
+    last_job_log_excerpt TEXT,
+    contract_id TEXT,
+    pr_number INTEGER,
+    auto_retire INTEGER NOT NULL DEFAULT 1,
+    retired_at INTEGER,
+    policy_revision TEXT NOT NULL DEFAULT 'v1',
+    policy_revoked_at INTEGER,
+    max_repairs INTEGER NOT NULL DEFAULT 3,
+    repair_attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_ci_continuations (
+    id TEXT PRIMARY KEY,
+    watch_id TEXT NOT NULL,
+    contract_id TEXT,
+    repo TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    failing_checks_json TEXT NOT NULL,
+    session_id TEXT,
+    attempt_number INTEGER NOT NULL,
+    max_attempts INTEGER NOT NULL,
+    policy_revision TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_ci_cont_watch ON mod_ci_continuations(watch_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_ci_watch_targets_retired ON mod_ci_watch_targets(retired_at, updated_at);
+  CREATE INDEX IF NOT EXISTS idx_ci_watch_targets_lookup ON mod_ci_watch_targets(forge, owner, repo, ref);
+`;
+
+const CI_WATCH_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
+  ['forge', "TEXT NOT NULL DEFAULT 'github'"],
+  ['project_id', 'TEXT'],
+  ['last_job_log_excerpt', 'TEXT'],
+  ['contract_id', 'TEXT'],
+  ['pr_number', 'INTEGER'],
+  ['auto_retire', 'INTEGER NOT NULL DEFAULT 1'],
+  ['retired_at', 'INTEGER'],
+  ['policy_revision', "TEXT NOT NULL DEFAULT 'v1'"],
+  ['policy_revoked_at', 'INTEGER'],
+  ['max_repairs', 'INTEGER NOT NULL DEFAULT 3'],
+  ['repair_attempts', 'INTEGER NOT NULL DEFAULT 0'],
+];
+
+export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+  {
+    version: 1,
+    name: 'mod_ci_watch_v1_baseline',
+    checksumSource: `${MOD_CI_WATCH_V1_DDL}\n-- additive-v1:${CI_WATCH_ADDITIVE_COLS.map(([c]) => c).join(',')}`,
+    up(db: Database): void {
+      db.exec(MOD_CI_WATCH_V1_DDL);
+      const cols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_ci_watch_targets)').all().map((c) => c.name),
+      );
+      for (const [col, def] of CI_WATCH_ADDITIVE_COLS) {
+        if (!cols.has(col)) db.exec(`ALTER TABLE mod_ci_watch_targets ADD COLUMN ${col} ${def}`);
+      }
+    },
+  },
+];

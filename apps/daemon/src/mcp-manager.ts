@@ -18,6 +18,7 @@ import {
 } from '@goodvibes/tools-core';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
 import type { ActiveMcpToolCallContext, DaemonContext, McpConnectConfig } from './daemon-context.ts';
+import { ensureMcpServersSchema } from './daemon-migrations.ts';
 
 const heldMcpServerLocksStorage = new AsyncLocalStorage<ReadonlySet<string>>();
 
@@ -183,27 +184,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   } = daemon;
 
   // Live MCP client manager + SQLite persistence (`mcp_servers`; headers/env stored encrypted in EncryptedSecretsStore)
-  sink.db.exec(`
-    CREATE TABLE IF NOT EXISTS mcp_servers (
-      id TEXT PRIMARY KEY,
-      transport TEXT NOT NULL,
-      command_json TEXT,
-      url TEXT,
-      cwd TEXT NOT NULL,
-      use_bubblewrap INTEGER NOT NULL DEFAULT 1,
-      boundary TEXT,
-      isolate_network INTEGER NOT NULL DEFAULT 0,
-      expected_digest TEXT,
-      explicit_tools_pin INTEGER NOT NULL DEFAULT 0,
-      updated_at INTEGER NOT NULL
-    );
-  `);
-  const mcpCols = new Set(
-    sink.db.query<{ name: string }, []>('PRAGMA table_info(mcp_servers)').all().map((c) => c.name),
-  );
-  if (!mcpCols.has('boundary')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN boundary TEXT');
-  if (!mcpCols.has('isolate_network')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
-  if (!mcpCols.has('explicit_tools_pin')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN explicit_tools_pin INTEGER NOT NULL DEFAULT 0');
+  ensureMcpServersSchema(sink.db);
 
   const evictExternalDriverSessionsForMcpChange = async (): Promise<void> => {
     live.mcpConfigGeneration += 1;

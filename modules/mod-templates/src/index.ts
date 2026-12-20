@@ -2,7 +2,78 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL } from '@goodvibes/contracts';
+import { rebuildTableSafely, runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
+
+const MOD_TEMPLATES_V2_REBUILD_SQL = `
+  CREATE TABLE mod_templates_migrated (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'global',
+    project_id TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(scope, project_id, name)
+  );
+`;
+
+const MOD_TEMPLATES_V2_INDEX_SQL =
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_mod_templates_scope_project_name ON mod_templates(scope, project_id, name)';
+
+const MOD_TEMPLATES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+  {
+    version: 1,
+    name: 'mod_templates_v1_baseline',
+    checksumSource: `${MOD_TEMPLATES_DDL}\n-- additive-v1:scope,project_id`,
+    up(db: Database): void {
+      db.exec(MOD_TEMPLATES_DDL);
+      const cols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_templates)').all().map((c) => c.name),
+      );
+      if (!cols.has('scope')) {
+        db.exec("ALTER TABLE mod_templates ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'");
+      }
+      if (!cols.has('project_id')) {
+        db.exec("ALTER TABLE mod_templates ADD COLUMN project_id TEXT NOT NULL DEFAULT ''");
+      }
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_templates_v2_composite_unique',
+    disableForeignKeys: true,
+    checksumSource: `${MOD_TEMPLATES_V2_REBUILD_SQL}\n${MOD_TEMPLATES_V2_INDEX_SQL}`,
+    up(db: Database): void {
+      // Self-heal legacy single-column UNIQUE(name) constraint (e.g. from earlier import-v3) so project templates can shadow global templates
+      const indexes = db.query<{ name: string; unique: number }, []>('PRAGMA index_list(mod_templates)').all();
+      let hasLegacyUniqueNameOnly = false;
+      for (const idx of indexes) {
+        if (idx.unique !== 1) continue;
+        const escapedName = idx.name.replace(/"/g, '""');
+        const idxCols = db.query<{ name: string | null }, []>(`PRAGMA index_info("${escapedName}")`).all();
+        if (idxCols.length === 1 && idxCols[0]?.name === 'name') {
+          hasLegacyUniqueNameOnly = true;
+          break;
+        }
+      }
+      if (hasLegacyUniqueNameOnly) {
+        rebuildTableSafely(db, {
+          tableName: 'mod_templates',
+          tempTableName: 'mod_templates_migrated',
+          createTempSql: MOD_TEMPLATES_V2_REBUILD_SQL,
+          copySql: `
+            INSERT INTO mod_templates_migrated (id, name, scope, project_id, body, updated_at)
+              SELECT id, name, COALESCE(NULLIF(scope, ''), 'global'), COALESCE(project_id, ''), body, updated_at
+              FROM mod_templates;
+          `,
+          recreateIndexesSql: MOD_TEMPLATES_V2_INDEX_SQL,
+        });
+        return;
+      }
+      db.exec(MOD_TEMPLATES_V2_INDEX_SQL);
+    },
+  },
+];
 
 export type TemplateScope = 'global' | 'project';
 
@@ -374,64 +445,9 @@ export class TemplateStore {
   }
 
   private ensureSchema(): void {
-    this.db.exec(MOD_TEMPLATES_DDL);
-
-    // Safe additive migration for legacy/pre-migration DBs missing scope or project_id columns
-    const cols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_templates)').all().map((c) => c.name),
-    );
-    if (!cols.has('scope')) {
-      this.db.exec("ALTER TABLE mod_templates ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'");
-    }
-    if (!cols.has('project_id')) {
-      this.db.exec("ALTER TABLE mod_templates ADD COLUMN project_id TEXT NOT NULL DEFAULT ''");
-    }
-
-    // Self-heal legacy single-column UNIQUE(name) constraint (e.g. from earlier import-v3) so project templates can shadow global templates
-    const indexes = this.db.query<{ name: string; unique: number }, []>('PRAGMA index_list(mod_templates)').all();
-    let hasLegacyUniqueNameOnly = false;
-    for (const idx of indexes) {
-      if (idx.unique !== 1) continue;
-      const escapedName = idx.name.replace(/"/g, '""');
-      const idxCols = this.db.query<{ name: string | null }, []>(`PRAGMA index_info("${escapedName}")`).all();
-      if (idxCols.length === 1 && idxCols[0]?.name === 'name') {
-        hasLegacyUniqueNameOnly = true;
-        break;
-      }
-    }
-    if (hasLegacyUniqueNameOnly) {
-      this.db.exec('SAVEPOINT mod_templates_schema_heal');
-      try {
-        this.db.exec(`
-          CREATE TABLE mod_templates_migrated (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            scope TEXT NOT NULL DEFAULT 'global',
-            project_id TEXT NOT NULL DEFAULT '',
-            body TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            UNIQUE(scope, project_id, name)
-          );
-          INSERT INTO mod_templates_migrated (id, name, scope, project_id, body, updated_at)
-            SELECT id, name, COALESCE(NULLIF(scope, ''), 'global'), COALESCE(project_id, ''), body, updated_at
-            FROM mod_templates;
-          DROP TABLE mod_templates;
-          ALTER TABLE mod_templates_migrated RENAME TO mod_templates;
-        `);
-        this.db.exec('RELEASE SAVEPOINT mod_templates_schema_heal');
-      } catch (err) {
-        try {
-          this.db.exec('ROLLBACK TO SAVEPOINT mod_templates_schema_heal; RELEASE SAVEPOINT mod_templates_schema_heal;');
-        } catch {
-          // ignore secondary rollback failure
-        }
-        throw err;
-      }
-    }
-
-    this.db.exec(
-      'CREATE UNIQUE INDEX IF NOT EXISTS idx_mod_templates_scope_project_name ON mod_templates(scope, project_id, name)',
-    );
+    runSchemaMigrations(this.db, 'mod-templates', MOD_TEMPLATES_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   private rowToRecord(r: RawTemplateRow, globalNames: ReadonlySet<string>): TemplateRecord {

@@ -53,6 +53,7 @@ import type {
   DaemonLiveServices,
   DaemonOptions,
 } from './daemon-context.ts';
+import { ensureSessionProvenanceSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 export {
   createDaemonBootTimer,
@@ -499,15 +500,7 @@ export function createSessionProvenanceTracker(deps: {
   // Durably persist trigger-origin provenance, delegated-child status, and delegation depth
   // across daemon restarts so unattended policy profiles, trigger re-entry guards, and
   // MAX_DELEGATE_DEPTH cannot be downgraded or reset by a restart.
-  sink.db.exec(`
-    CREATE TABLE IF NOT EXISTS daemon_session_provenance (
-      session_id TEXT PRIMARY KEY,
-      is_trigger_origin INTEGER NOT NULL DEFAULT 0,
-      is_delegated_child INTEGER NOT NULL DEFAULT 0,
-      delegation_depth INTEGER NOT NULL DEFAULT 0,
-      updated_at INTEGER NOT NULL
-    );
-  `);
+  ensureSessionProvenanceSchema(sink.db);
   for (const row of sink.db.query<{
     session_id: string;
     is_trigger_origin: number;

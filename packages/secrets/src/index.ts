@@ -2635,10 +2635,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   }
 }
 
-export function createSecretsModule(
-  store: EncryptedSecretsStore,
-  options?: { readonly onChange?: ((key: string) => void) | undefined },
-): GoodVibesModule {
+export function createSecretsModule(store: EncryptedSecretsStore, options?: { readonly onChange?: ((key: string) => void) | undefined }): GoodVibesModule {
   return defineModule({
     manifest: {
       id: 'core-secrets',
@@ -2692,3 +2689,5 @@ export function createSecretsModule(
     },
   });
 }
+
+export * from './backup.ts';

@@ -2,7 +2,46 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, PermissionModeSchema, type GoodVibesModule, type PermissionMode } from '@goodvibes/contracts';
+import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
+
+const MOD_PEER_LINKS_V1_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_peer_links (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    url TEXT NOT NULL,
+    link_origin TEXT NOT NULL,
+    mode_ceiling TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    allow_insecure_http INTEGER NOT NULL DEFAULT 0
+  );
+`;
+
+const MOD_PEER_LINKS_V1_INDEXES = `
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_mod_peer_links_token_hash
+    ON mod_peer_links(token_hash);
+  CREATE INDEX IF NOT EXISTS idx_mod_peer_links_active_created
+    ON mod_peer_links(enabled, revoked_at, created_at DESC);
+`;
+
+const MOD_PEER_LINKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+  {
+    version: 1,
+    name: 'mod_peer_links_v1_baseline',
+    checksumSource: `${MOD_PEER_LINKS_V1_DDL}\n-- additive-v1:allow_insecure_http\n${MOD_PEER_LINKS_V1_INDEXES}`,
+    up(db: Database): void {
+      db.exec(MOD_PEER_LINKS_V1_DDL);
+      const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_peer_links)').all();
+      if (!cols.some((c) => c.name === 'allow_insecure_http')) {
+        db.exec('ALTER TABLE mod_peer_links ADD COLUMN allow_insecure_http INTEGER NOT NULL DEFAULT 0;');
+      }
+      db.exec(MOD_PEER_LINKS_V1_INDEXES);
+    },
+  },
+];
 import {
   assertSafeServiceBaseUrl,
   pinnedHttpRequestAnyAddress,
@@ -104,30 +143,9 @@ function mapPeerLinkRow(r: PeerLinkRow): PeerLinkRecord {
 
 export class PeerLinkStore {
   constructor(private readonly db: Database) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_peer_links (
-        id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        url TEXT NOT NULL,
-        link_origin TEXT NOT NULL,
-        mode_ceiling TEXT NOT NULL,
-        token_hash TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        created_at INTEGER NOT NULL,
-        revoked_at INTEGER,
-        allow_insecure_http INTEGER NOT NULL DEFAULT 0
-      );
-    `);
-    const cols = this.db.query<{ name: string }, []>('PRAGMA table_info(mod_peer_links)').all();
-    if (!cols.some((c) => c.name === 'allow_insecure_http')) {
-      this.db.exec('ALTER TABLE mod_peer_links ADD COLUMN allow_insecure_http INTEGER NOT NULL DEFAULT 0;');
-    }
-    this.db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_mod_peer_links_token_hash
-        ON mod_peer_links(token_hash);
-      CREATE INDEX IF NOT EXISTS idx_mod_peer_links_active_created
-        ON mod_peer_links(enabled, revoked_at, created_at DESC);
-    `);
+    runSchemaMigrations(this.db, 'mod-peer-links', MOD_PEER_LINKS_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   private pruneExcessRevokedRows(): void {

@@ -1,7 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, MOD_CALENDAR_EVENTS_DDL } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -1126,11 +1128,9 @@ export class CalendarStore {
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     },
   ) {
-    this.db.exec(`
-      ${MOD_CALENDAR_EVENTS_DDL}
-      CREATE INDEX IF NOT EXISTS idx_calendar_start ON mod_calendar_events(start_ms);
-    `);
-    this.ensureAdditiveColumns();
+    runSchemaMigrations(this.db, 'mod-calendar', MOD_CALENDAR_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
     this.accounts = new CalendarAccountRegistry(
       this.db,
       this.options?.secretStore,
@@ -1187,29 +1187,6 @@ export class CalendarStore {
       }
     }
     return true;
-  }
-
-  private ensureAdditiveColumns(): void {
-    const cols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_calendar_events)').all().map((c) => c.name),
-    );
-    const additions: Array<[string, string]> = [
-      ['rrule', 'TEXT'],
-      ['time_zone', 'TEXT'],
-      ['exdates_json', 'TEXT'],
-      ['rdates_json', 'TEXT'],
-      ['recurrence_id', 'TEXT'],
-      ['organizer', 'TEXT'],
-      ['attendees_json', 'TEXT'],
-      ['etag', 'TEXT'],
-      ['remote_href', 'TEXT'],
-      ['remote_uid', 'TEXT'],
-      ['account_id', 'TEXT'],
-      ['untrusted_external', 'INTEGER DEFAULT 0'],
-    ];
-    for (const [col, def] of additions) {
-      if (!cols.has(col)) this.db.exec(`ALTER TABLE mod_calendar_events ADD COLUMN ${col} ${def}`);
-    }
   }
 
   private static readonly EXTERNAL_SECRET_REF_RE = /^(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;

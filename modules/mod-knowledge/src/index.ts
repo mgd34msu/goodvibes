@@ -4,10 +4,10 @@ import { z } from 'zod';
 import {
   defineModule,
   type GoodVibesModule,
-  MOD_KNOWLEDGE_EDGES_DDL,
-  MOD_KNOWLEDGE_NODES_DDL,
   unrefTimer,
 } from '@goodvibes/contracts';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
@@ -295,77 +295,9 @@ export class KnowledgeGraphStore {
   ) {
     this.provider = options?.embeddingProvider ?? HASHED_EMBEDDING_PROVIDER;
     this.getExtraSecrets = options?.getExtraSecrets;
-    this.db.exec(`
-      ${MOD_KNOWLEDGE_NODES_DDL}
-      ${MOD_KNOWLEDGE_EDGES_DDL}
-      CREATE TABLE IF NOT EXISTS mod_knowledge_vectors (
-        node_id TEXT PRIMARY KEY REFERENCES mod_knowledge_nodes(id) ON DELETE CASCADE,
-        embedding BLOB NOT NULL,
-        space_id TEXT NOT NULL,
-        revision INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_knowledge_aliases (
-        alias_norm TEXT NOT NULL,
-        space TEXT NOT NULL,
-        canonical_node_id TEXT NOT NULL REFERENCES mod_knowledge_nodes(id) ON DELETE CASCADE,
-        alias_display TEXT NOT NULL,
-        confidence REAL NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY (space, alias_norm)
-      );
-      CREATE TABLE IF NOT EXISTS mod_knowledge_work_plan_tasks (
-        space_id TEXT NOT NULL,
-        work_plan_id TEXT NOT NULL,
-        task_id TEXT NOT NULL,
-        record_id TEXT NOT NULL UNIQUE,
-        revision INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        status TEXT,
-        sort_order REAL,
-        written_by TEXT,
-        task_json TEXT,
-        PRIMARY KEY (space_id, work_plan_id, task_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_knowledge_edges_from ON mod_knowledge_edges(from_id);
-      CREATE INDEX IF NOT EXISTS idx_knowledge_edges_to ON mod_knowledge_edges(to_id);
-      CREATE INDEX IF NOT EXISTS idx_knowledge_wp_rev ON mod_knowledge_work_plan_tasks(space_id, work_plan_id, revision);
-      CREATE TABLE IF NOT EXISTS mod_knowledge_work_plan_meta (
-        space_id TEXT NOT NULL,
-        work_plan_id TEXT NOT NULL,
-        last_revision INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (space_id, work_plan_id)
-      );
-      CREATE TABLE IF NOT EXISTS mod_knowledge_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_knowledge_wp_sort ON mod_knowledge_work_plan_tasks(space_id, work_plan_id, sort_order);
-      CREATE INDEX IF NOT EXISTS idx_knowledge_wp_status ON mod_knowledge_work_plan_tasks(space_id, work_plan_id, status, updated_at);
-      CREATE VIRTUAL TABLE IF NOT EXISTS mod_knowledge_fts USING fts5(
-        title,
-        body,
-        slug,
-        content='mod_knowledge_nodes',
-        content_rowid='rowid'
-      );
-      CREATE TRIGGER IF NOT EXISTS mod_knowledge_ai AFTER INSERT ON mod_knowledge_nodes BEGIN
-        INSERT INTO mod_knowledge_fts(rowid, title, body, slug) VALUES (new.rowid, new.title, new.body, new.slug);
-      END;
-      CREATE TRIGGER IF NOT EXISTS mod_knowledge_ad AFTER DELETE ON mod_knowledge_nodes BEGIN
-        INSERT INTO mod_knowledge_fts(mod_knowledge_fts, rowid, title, body, slug) VALUES ('delete', old.rowid, old.title, old.body, old.slug);
-      END;
-      CREATE TRIGGER IF NOT EXISTS mod_knowledge_au AFTER UPDATE ON mod_knowledge_nodes BEGIN
-        INSERT INTO mod_knowledge_fts(mod_knowledge_fts, rowid, title, body, slug) VALUES ('delete', old.rowid, old.title, old.body, old.slug);
-        INSERT INTO mod_knowledge_fts(rowid, title, body, slug) VALUES (new.rowid, new.title, new.body, new.slug);
-      END;
-    `);
-    this.migrateColumns();
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_mod_knowledge_nodes_space ON mod_knowledge_nodes(space, updated_at);
-      CREATE INDEX IF NOT EXISTS idx_mod_knowledge_nodes_updated_at ON mod_knowledge_nodes(updated_at);
-      CREATE INDEX IF NOT EXISTS idx_mod_knowledge_aliases_node ON mod_knowledge_aliases(canonical_node_id);
-    `);
+    runSchemaMigrations(this.db, 'mod-knowledge', MOD_KNOWLEDGE_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
     this.syncFtsIfNeeded();
     this.backend = loadSqliteVecOrFallback(this.db);
     this.ensureVec0Schema(this.activeVectorDims());
@@ -442,21 +374,6 @@ export class KnowledgeGraphStore {
       this.setMeta('fts_synced_version', '1');
     }
     return needsRebuild;
-  }
-
-  private migrateColumns(): void {
-    const cols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_knowledge_nodes)').all().map((c) => c.name),
-    );
-    if (!cols.has('written_by')) {
-      this.db.exec('ALTER TABLE mod_knowledge_nodes ADD COLUMN written_by TEXT');
-    }
-    const wpCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_knowledge_work_plan_tasks)').all().map((c) => c.name),
-    );
-    if (!wpCols.has('written_by')) {
-      this.db.exec('ALTER TABLE mod_knowledge_work_plan_tasks ADD COLUMN written_by TEXT');
-    }
   }
 
   private getMeta(key: string): string | undefined {

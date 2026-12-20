@@ -659,57 +659,138 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             }
           }
 
-          if (sinceSeq <= 0) {
-            const snap = sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), principal);
-            enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
-          } else {
-            const replay = sink.readEventsSince(sinceSeq, sessionFilter);
-            if (replay.gap) {
-              enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: sinceSeq + 1, currentSeq: sink.getCurrentSeq() })}\n\n`);
-              const snap = sanitizeSnapshotForPrincipal(sink.getShellSnapshot(), principal);
-              enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
-            } else {
-              let wroteAny = false;
-              for (const env of replay.events) {
-                if (closed) break;
-                if (sendEvent(env)) wroteAny = true;
+          const MAX_SSE_REPLAY_BUFFER = 10_000;
+          let replaying = true;
+          const bufferedDurable: EventEnvelope[] = [];
+          const bufferedLive: EventEnvelope[] = [];
+
+          // Subscribe and buffer live envelopes BEFORE awaiting async replay/snapshot so
+          // commits landing during the async worker read are never dropped or duplicated.
+          unsubDurable = sink.subscribe((env) => {
+            if (closed) return;
+            if (replaying) {
+              if (bufferedDurable.length >= MAX_SSE_REPLAY_BUFFER) {
+                clientHandle.close();
+                return;
               }
+              bufferedDurable.push(env);
+              return;
+            }
+            sendEvent(env);
+          });
+          unsubLive = sink.subscribeLiveDelta((env) => {
+            if (closed) return;
+            if (replaying) {
+              if (bufferedLive.length >= MAX_SSE_REPLAY_BUFFER) {
+                return;
+              }
+              bufferedLive.push(env);
+              return;
+            }
+            sendEvent(env);
+          });
+
+          void (async () => {
+            try {
+              let maxReplayedSeq = sinceSeq;
+              let wroteAny = false;
+              if (sinceSeq <= 0) {
+                const rawSnap = await sink.getShellSnapshotAsync();
+                if (closed || live.daemonStopped || sink.isClosed()) {
+                  clientHandle.close();
+                  return;
+                }
+                const liveSsePrincipal = revalidateSsePrincipal();
+                if (!liveSsePrincipal) return;
+                const snap = sanitizeSnapshotForPrincipal(rawSnap, liveSsePrincipal);
+                maxReplayedSeq = Math.max(maxReplayedSeq, snap.cursor);
+                enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
+                wroteAny = !closed;
+              } else {
+                const replay = await sink.readEventsSinceAsync(sinceSeq, sessionFilter);
+                if (closed || live.daemonStopped || sink.isClosed()) {
+                  clientHandle.close();
+                  return;
+                }
+                if (replay.gap) {
+                  const rawSnap = await sink.getShellSnapshotAsync();
+                  if (closed || live.daemonStopped || sink.isClosed()) {
+                    clientHandle.close();
+                    return;
+                  }
+                  const liveSsePrincipal = revalidateSsePrincipal();
+                  if (!liveSsePrincipal) return;
+                  const currentSeq = Math.max(rawSnap.cursor, sink.getCurrentSeq());
+                  enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: sinceSeq + 1, currentSeq })}\n\n`);
+                  const snap = sanitizeSnapshotForPrincipal(rawSnap, liveSsePrincipal);
+                  maxReplayedSeq = Math.max(maxReplayedSeq, snap.cursor);
+                  enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${encodeSsePayload(snap)}\n\n`);
+                  wroteAny = !closed;
+                } else {
+                  for (const env of replay.events) {
+                    if (closed) break;
+                    if (env.seq > maxReplayedSeq) maxReplayedSeq = env.seq;
+                    if (sendEvent(env)) wroteAny = true;
+                  }
+                }
+              }
+
+              if (closed) return;
+
+              for (const env of bufferedDurable) {
+                if (closed) break;
+                if (env.seq > maxReplayedSeq) {
+                  maxReplayedSeq = env.seq;
+                  if (sendEvent(env)) wroteAny = true;
+                }
+              }
+              bufferedDurable.length = 0;
+
+              for (const env of bufferedLive) {
+                if (closed) break;
+                if (env.seq === 0 || env.seq > maxReplayedSeq) {
+                  if (sendEvent(env)) wroteAny = true;
+                }
+              }
+              bufferedLive.length = 0;
+
               if (!wroteAny && !closed) {
                 enqueueText(': connected\n\n');
               }
-            }
-          }
+              replaying = false;
 
-          if (closed) return;
-          unsubDurable = sink.subscribe((env) => { sendEvent(env); });
-          unsubLive = sink.subscribeLiveDelta((env) => { sendEvent(env); });
-          keepAlive = setInterval(() => {
-            if (authRes.cookieId) {
-              const entry = auth.browserSessions.get(authRes.cookieId);
-              if (!entry || clockNow() > entry.expiresAt || !auth.revalidateStoredPrincipal(entry)) {
-                if (entry) auth.browserSessions.delete(authRes.cookieId);
-                auth.revokeCookieConnections(authRes.cookieId);
-                clientHandle.close();
-                return;
-              }
-            } else if (!auth.revalidateStoredPrincipal(authRes)) {
+              if (closed) return;
+              keepAlive = setInterval(() => {
+                if (authRes.cookieId) {
+                  const entry = auth.browserSessions.get(authRes.cookieId);
+                  if (!entry || clockNow() > entry.expiresAt || !auth.revalidateStoredPrincipal(entry)) {
+                    if (entry) auth.browserSessions.delete(authRes.cookieId);
+                    auth.revokeCookieConnections(authRes.cookieId);
+                    clientHandle.close();
+                    return;
+                  }
+                } else if (!auth.revalidateStoredPrincipal(authRes)) {
+                  clientHandle.close();
+                  return;
+                }
+                if (ssePresentedRelayCode) {
+                  if (!live.remoteAccessService) {
+                    clientHandle.close();
+                    return;
+                  }
+                  live.remoteAccessService.revokeExpiredPairingRelayCodes();
+                  if (!live.remoteAccessService.relayCodes.isCodeActive(ssePresentedRelayCode)) {
+                    clientHandle.close();
+                    return;
+                  }
+                }
+                enqueueText(': keepalive\n\n');
+              }, 20_000);
+              unrefTimer(keepAlive);
+            } catch {
               clientHandle.close();
-              return;
             }
-            if (ssePresentedRelayCode) {
-              if (!live.remoteAccessService) {
-                clientHandle.close();
-                return;
-              }
-              live.remoteAccessService.revokeExpiredPairingRelayCodes();
-              if (!live.remoteAccessService.relayCodes.isCodeActive(ssePresentedRelayCode)) {
-                clientHandle.close();
-                return;
-              }
-            }
-            enqueueText(': keepalive\n\n');
-          }, 20_000);
-          unrefTimer(keepAlive);
+          })();
         },
         cancel() {
           cleanup();

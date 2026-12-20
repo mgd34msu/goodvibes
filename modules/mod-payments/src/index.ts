@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { composedCheckoutVerificationBattery, MOD_PAYMENTS_OWNED_TABLES } from './batteries.ts';
@@ -83,62 +85,9 @@ export class PaymentVaultStore {
     private readonly getExtraSecrets?: () => readonly string[],
     private readonly redactor?: CardFieldGuard,
   ) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_payment_profiles (
-        id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        brand TEXT NOT NULL,
-        last4 TEXT NOT NULL,
-        exp_month INTEGER NOT NULL,
-        exp_year INTEGER NOT NULL,
-        spend_limit_usd REAL NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_payment_ledger (
-        id TEXT PRIMARY KEY,
-        profile_id TEXT NOT NULL,
-        merchant TEXT NOT NULL,
-        amount_usd REAL NOT NULL,
-        currency TEXT NOT NULL DEFAULT 'USD',
-        amount_minor INTEGER,
-        fx_rate_to_usd REAL,
-        note TEXT,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_payment_ledger_profile ON mod_payment_ledger(profile_id, created_at DESC);
-      CREATE TABLE IF NOT EXISTS mod_shipping_addresses (
-        id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        recipient TEXT NOT NULL,
-        street TEXT NOT NULL,
-        city TEXT NOT NULL,
-        region TEXT NOT NULL,
-        postal_code TEXT NOT NULL,
-        country TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS mod_standing_merchants (
-        id TEXT PRIMARY KEY,
-        merchant_pattern TEXT NOT NULL,
-        max_amount_usd REAL NOT NULL,
-        profile_id TEXT NOT NULL
-      );
-    `);
-    this.ensureLedgerColumns();
-  }
-
-  private ensureLedgerColumns(): void {
-    const cols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(mod_payment_ledger)').all().map((c) => c.name),
-    );
-    if (!cols.has('currency')) {
-      this.db.exec("ALTER TABLE mod_payment_ledger ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD'");
-    }
-    if (!cols.has('amount_minor')) {
-      this.db.exec('ALTER TABLE mod_payment_ledger ADD COLUMN amount_minor INTEGER');
-    }
-    if (!cols.has('fx_rate_to_usd')) {
-      this.db.exec('ALTER TABLE mod_payment_ledger ADD COLUMN fx_rate_to_usd REAL');
-    }
+    runSchemaMigrations(this.db, 'mod-payments-vault', MOD_PAYMENTS_VAULT_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
   }
 
   registerProfile(input: {

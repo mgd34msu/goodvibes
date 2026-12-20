@@ -416,7 +416,8 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
           });
 
           // Wait until the pre-existing approval card is rendered on startup!
-          for (let i = 0; i < 4000 && !resumeOut.includes('Run pre-existing command'); i += 1) {
+          const approvalDeadline = Date.now() + 5_000;
+          while (!resumeOut.includes('Run pre-existing command') && Date.now() < approvalDeadline) {
             await new Promise<void>((r) => setImmediate(r));
           }
           expect(resumeErr).toBe('');

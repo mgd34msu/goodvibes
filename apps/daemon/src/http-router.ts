@@ -12,6 +12,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { createAuthRouteHandlers } from './http/auth-routes.ts';
+import { createBackupRouteHandlers } from './http/backup-routes.ts';
 import {
   canUseLocalSessionBootstrap,
   injectLocalBootstrapMeta,
@@ -81,6 +82,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
   };
 
   const authRoutes = createAuthRouteHandlers(daemon, state);
+  const backupRoutes = createBackupRouteHandlers(daemon);
   const rpcSseWs = createRpcSseWsHandlers(daemon, state);
   const previewRoutes = createPreviewRouteHandlers(daemon, state);
   const webhookRoutes = createWebhookRouteHandlers(daemon);
@@ -301,6 +303,25 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     }
     if (url.pathname === '/api/rpc' && req.method === 'POST') {
       return rpcSseWs.handleRpcPost(req, httpCtx, helpers);
+    }
+    if (url.pathname === '/api/backup/export') {
+      if (req.method !== 'POST') {
+        return withCors(
+          new Response('Method Not Allowed', {
+            status: 405,
+            headers: {
+              ...securityHeaders(),
+              allow: 'POST, OPTIONS',
+              'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+            },
+          }),
+        );
+      }
+      return backupRoutes.handleBackupExport(req, httpCtx, helpers);
+    }
+    if (url.pathname === '/api/backup/import' || url.pathname.startsWith('/api/backup/import/')) {
+      return backupRoutes.handleBackupImportRefusal(helpers);
     }
     if (url.pathname === '/api/preview/tunnel' && req.method === 'GET') {
       return previewRoutes.handlePreviewTunnelUpgrade(req, httpCtx, helpers);

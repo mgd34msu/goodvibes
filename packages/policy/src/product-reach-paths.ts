@@ -425,7 +425,7 @@ export function unwrapSimpleWrappersLinear(seg: string): {
 }
 
 export const SAFE_PRODUCT_READONLY_SUBCMD_RE = /^\s*(?:--version|-v|-V|--help|-h|help)\s*$/;
-export const PRODUCT_HOME_LITERAL_RE = /(?:^|[\s/"'=<>(`;|&:,])\.goodvibes(?:\/|$|[\s"'`;|&<>)\]:,}])|\$GOODVIBES_(?:DAEMON_)?HOME\b|\$\{GOODVIBES_(?:DAEMON_)?HOME\}/i;
+export const PRODUCT_HOME_LITERAL_RE = /(?:^|[\s/"'=<>(`;|&:,])\.goodvibes(?:\/|$|[\s"'`;|&<>)\]:,}])|\$GOODVIBES_(?:DAEMON_)?HOME\b|\$\{GOODVIBES_(?:DAEMON_)?HOME\}|\.gvbackup(?=$|[\s"'`;|&<>)\]:,}/?*[\]{}])/i;
 export const PRODUCT_ENV_MARK_RE = /\bGOODVIBES_[A-Z0-9_]+\b/;
 export const GIT_RUNNING_KEY_PATTERN =
   'core\\.(?:hooksPath|fsmonitor|sshCommand|pager|editor|askPass|gitProxy|alternateRefsCommand|worktree)'
@@ -2266,11 +2266,8 @@ export function normalizeCandidatePath(raw: string, baseDir: string, homeDir: st
 export function pathTouchesOrContainsHome(candidatePath: string, goodvibesHomes: readonly string[], checkAncestry: boolean): boolean {
   const abs = resolve(candidatePath);
   let real = abs;
-  try {
-    real = resolvePathThroughSymlinks(abs);
-  } catch {
-    // keep lexical path
-  }
+  try { real = resolvePathThroughSymlinks(abs); } catch { /* keep lexical path */ }
+  if (/\.gvbackup$/i.test(abs) || /\.gvbackup$/i.test(real)) return true;
   for (const gvHome of goodvibesHomes) {
     for (const target of [abs, real]) {
       const relFromHome = relative(gvHome, target);

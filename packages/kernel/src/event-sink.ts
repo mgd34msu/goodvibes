@@ -6,6 +6,31 @@ import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
 import {
+  CORE_MIGRATIONS,
+  runSchemaMigrations,
+  type RunSchemaMigrationsOptions,
+  type SchemaMigrationResult,
+  type SchemaMigrationSpec,
+} from './migrations.ts';
+import {
+  DEFAULT_EVENT_RETENTION_POLICY,
+  normalizeEventRetentionPolicy,
+  persistLastEventSeqInTx,
+  readArchivedThroughSeqFromDb,
+  readCurrentSeqFromDb,
+  runEventRetentionPass,
+  type EventRetentionPassResult,
+  type EventRetentionPolicy,
+} from './event-retention.ts';
+import {
+  buildFts5MatchQuery,
+  isFts5StructuralCorruptionError,
+  SqliteReadWorkerClient,
+  SqliteReadWorkerTimeoutError,
+  type ReadEventsSinceResult,
+  type SearchSessionsAndMessagesResult,
+} from './sqlite-read-worker.ts';
+import {
   StreamingDeltaCoalescer,
   type PendingStreamingDelta,
   type StreamingDeltaKind,
@@ -34,7 +59,8 @@ import {
   type TurnUsage,
 } from '@goodvibes/contracts';
 
-export type { PendingStreamingDelta };
+export { buildFts5MatchQuery };
+export type { PendingStreamingDelta, ReadEventsSinceResult, SearchSessionsAndMessagesResult };
 
 export type OutboxReplayClass = 'replay_safe' | 'process_bound';
 
@@ -68,6 +94,14 @@ export interface EventSinkOptions {
   readonly platform?: NodeJS.Platform | undefined;
   /** Override `/proc/self/mountinfo` content (primarily for deterministic testing). */
   readonly mountInfoContent?: string | undefined;
+  /** Optional base data directory for event archives (defaults to `dirname(dbPath)` for file-backed DBs). */
+  readonly dataDir?: string | undefined;
+  /** Optional initial event-log retention policy. */
+  readonly retentionPolicy?: Partial<EventRetentionPolicy> | undefined;
+  /** Optional provider returning active secret values to redact from archived event logs. */
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  /** Optional per-query timeout in milliseconds for the WAL read worker (default 5000). */
+  readonly readWorkerTimeoutMs?: number | undefined;
 }
 
 export interface EventSinkDiagnostics {
@@ -86,17 +120,19 @@ export type QueuedMessageWithAttachments = QueuedMessageRecord & {
 
 export type EventSubscriber = (envelope: EventEnvelope) => void;
 
-const MAX_RETAINED_EVENTS = 25_000;
-
 export class EventSink {
   readonly db: Database;
   readonly journalMode: string;
   readonly synchronousMode: 'FULL' | 'NORMAL';
   readonly filesystemType: string | null;
+  private readonly dataDir: string | undefined;
   private readonly checkpointFullfsync: boolean;
   private integrityWarning: string | null = null;
   private runtimeEpoch = 0;
   private fts5Enabled = false;
+  private retentionPolicy: EventRetentionPolicy;
+  private secretValuesProvider: (() => readonly string[]) | undefined;
+  private readonly readWorker: SqliteReadWorkerClient | null;
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly fanoutQueue: EventEnvelope[] = [];
   private fanningOut = false;
@@ -111,6 +147,11 @@ export class EventSink {
     const effectivePlatform = options?.platform ?? process.platform;
     let dbAlreadyExists = false;
     let walSidecarExists = false;
+    this.dataDir = options?.dataDir ?? (dbPath !== ':memory:' ? dirname(dbPath) : undefined);
+    this.secretValuesProvider = options?.secretValuesProvider;
+    this.retentionPolicy = options?.retentionPolicy
+      ? normalizeEventRetentionPolicy(options.retentionPolicy, this.dataDir)
+      : DEFAULT_EVENT_RETENTION_POLICY;
     if (dbPath !== ':memory:') {
       ensurePrivateDir(dirname(dbPath));
       try {
@@ -131,6 +172,9 @@ export class EventSink {
 
     this.db = new Database(dbPath);
     this.db.exec('PRAGMA busy_timeout = 5000;');
+    if (!dbAlreadyExists) {
+      this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+    }
 
     const existingMode = this.db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get()?.journal_mode?.toLowerCase();
     const isExistingWalDb = dbPath !== ':memory:' && (walSidecarExists || (dbAlreadyExists && existingMode === 'wal'));
@@ -164,6 +208,9 @@ export class EventSink {
     this.initSchema();
     this.bumpRuntimeEpoch();
     this.initFts5();
+    this.readWorker = dbPath !== ':memory:' && this.journalMode === 'wal'
+      ? new SqliteReadWorkerClient(dbPath, { timeoutMs: options?.readWorkerTimeoutMs })
+      : null;
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
       chmodPrivateFile(`${dbPath}-wal`);
@@ -296,222 +343,17 @@ export class EventSink {
     }
   }
 
+  /** Run versioned schema migrations for a given namespace (`'core'`, daemon, or module namespaces). */
+  runMigrations(
+    namespace: string,
+    migrations: readonly SchemaMigrationSpec[],
+    opts?: RunSchemaMigrationsOptions,
+  ): SchemaMigrationResult {
+    return runSchemaMigrations(this.db, namespace, migrations, opts);
+  }
+
   private initSchema(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        event_id TEXT NOT NULL UNIQUE,
-        ts INTEGER NOT NULL,
-        session_id TEXT,
-        type TEXT NOT NULL,
-        payload_json TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
-
-      CREATE TABLE IF NOT EXISTS runtime_meta (
-        key TEXT PRIMARY KEY,
-        value_int INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS outbox (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        event_seq INTEGER NOT NULL,
-        kind TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        session_id TEXT,
-        replay_class TEXT NOT NULL DEFAULT 'process_bound',
-        owner_epoch INTEGER,
-        status TEXT NOT NULL DEFAULT 'pending',
-        attempts INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, id);
-
-      CREATE TABLE IF NOT EXISTS idempotency (
-        key TEXT NOT NULL,
-        method TEXT NOT NULL,
-        response_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY (key, method)
-      );
-
-      CREATE TABLE IF NOT EXISTS settings (
-        key TEXT PRIMARY KEY,
-        value_json TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS projects (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        path TEXT NOT NULL UNIQUE,
-        default_branch TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
-        parent_session_id TEXT,
-        title TEXT NOT NULL,
-        driver_id TEXT NOT NULL,
-        model TEXT,
-        worktree_path TEXT,
-        branch_name TEXT,
-        status TEXT NOT NULL,
-        active_turn_id TEXT,
-        last_usage_json TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS messages (
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        turn_id TEXT,
-        role TEXT NOT NULL,
-        content TEXT NOT NULL,
-        thinking TEXT,
-        driver_id TEXT,
-        delivery_state TEXT NOT NULL,
-        tools_json TEXT,
-        attachments_json TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
-      CREATE INDEX IF NOT EXISTS idx_messages_streaming ON messages(id) WHERE delivery_state = 'streaming';
-
-      CREATE TABLE IF NOT EXISTS queued_messages (
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        content TEXT NOT NULL,
-        attachments_json TEXT,
-        position INTEGER NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_queued_session ON queued_messages(session_id, position, created_at);
-
-      CREATE TABLE IF NOT EXISTS approvals (
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        turn_id TEXT NOT NULL,
-        call_id TEXT NOT NULL,
-        tool_name TEXT NOT NULL,
-        risk_class TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        detail TEXT,
-        status TEXT NOT NULL,
-        decision_reason TEXT,
-        created_at INTEGER NOT NULL,
-        resolved_at INTEGER
-      );
-
-      CREATE TABLE IF NOT EXISTS checkpoints (
-        id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        turn_id TEXT,
-        ref_name TEXT NOT NULL,
-        commit_sha TEXT NOT NULL,
-        label TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS fleet_nodes (
-        id TEXT PRIMARY KEY,
-        parent_id TEXT,
-        session_id TEXT,
-        kind TEXT NOT NULL,
-        driver_id TEXT,
-        label TEXT NOT NULL,
-        status TEXT NOT NULL,
-        is_background_service INTEGER NOT NULL DEFAULT 0,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS permission_rules (
-        id TEXT PRIMARY KEY,
-        scope TEXT NOT NULL,
-        session_id TEXT,
-        workspace_root TEXT,
-        tool_name TEXT NOT NULL,
-        command_prefix TEXT,
-        path_prefix TEXT,
-        action TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS session_exposure (
-        session_id TEXT NOT NULL,
-        surface TEXT NOT NULL,
-        origin TEXT NOT NULL,
-        at INTEGER NOT NULL,
-        PRIMARY KEY (session_id, surface, origin)
-      );
-      CREATE INDEX IF NOT EXISTS idx_session_exposure_session ON session_exposure(session_id);
-    `);
-    // Safe additive schema migrations for existing SQLite databases
-    const permCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(permission_rules)').all().map((c) => c.name),
-    );
-    if (!permCols.has('command_prefix')) {
-      this.db.exec('ALTER TABLE permission_rules ADD COLUMN command_prefix TEXT');
-    }
-    if (!permCols.has('path_prefix')) {
-      this.db.exec('ALTER TABLE permission_rules ADD COLUMN path_prefix TEXT');
-    }
-    const sessCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(sessions)').all().map((c) => c.name),
-    );
-    if (!sessCols.has('parent_session_id')) {
-      this.db.exec('ALTER TABLE sessions ADD COLUMN parent_session_id TEXT');
-    }
-    if (!sessCols.has('last_usage_json')) {
-      this.db.exec('ALTER TABLE sessions ADD COLUMN last_usage_json TEXT');
-    }
-    const msgCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(messages)').all().map((c) => c.name),
-    );
-    if (!msgCols.has('attachments_json')) {
-      this.db.exec('ALTER TABLE messages ADD COLUMN attachments_json TEXT');
-    }
-    if (!msgCols.has('thinking')) {
-      this.db.exec('ALTER TABLE messages ADD COLUMN thinking TEXT');
-    }
-    const outboxCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(outbox)').all().map((c) => c.name),
-    );
-    if (!outboxCols.has('next_attempt_at')) {
-      this.db.exec('ALTER TABLE outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0');
-    }
-    if (!outboxCols.has('max_attempts')) {
-      this.db.exec('ALTER TABLE outbox ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 3');
-    }
-    if (!outboxCols.has('last_error')) {
-      this.db.exec('ALTER TABLE outbox ADD COLUMN last_error TEXT');
-    }
-    if (!outboxCols.has('dead_lettered_at')) {
-      this.db.exec('ALTER TABLE outbox ADD COLUMN dead_lettered_at INTEGER');
-    }
-    if (!outboxCols.has('session_id')) {
-      this.db.exec('ALTER TABLE outbox ADD COLUMN session_id TEXT');
-    }
-    if (!outboxCols.has('replay_class')) {
-      this.db.exec("ALTER TABLE outbox ADD COLUMN replay_class TEXT NOT NULL DEFAULT 'process_bound'");
-    }
-    if (!outboxCols.has('owner_epoch')) {
-      this.db.exec('ALTER TABLE outbox ADD COLUMN owner_epoch INTEGER');
-    }
-    this.db.exec('CREATE INDEX IF NOT EXISTS idx_outbox_session_id ON outbox(session_id)');
-
-    const queuedCols = new Set(
-      this.db.query<{ name: string }, []>('PRAGMA table_info(queued_messages)').all().map((c) => c.name),
-    );
-    if (!queuedCols.has('attachments_json')) {
-      this.db.exec('ALTER TABLE queued_messages ADD COLUMN attachments_json TEXT');
-    }
+    runSchemaMigrations(this.db, 'core', CORE_MIGRATIONS);
   }
 
   /**
@@ -836,6 +678,94 @@ export class EventSink {
     return this.closed;
   }
 
+  isReadWorkerEnabled(): boolean {
+    return this.readWorker !== null && !this.closed;
+  }
+
+  setRetentionPolicy(policy: Partial<EventRetentionPolicy>): EventRetentionPolicy {
+    this.retentionPolicy = normalizeEventRetentionPolicy(policy, this.dataDir);
+    return this.retentionPolicy;
+  }
+
+  getRetentionPolicy(): EventRetentionPolicy {
+    return this.retentionPolicy;
+  }
+
+  setSecretValuesProvider(provider: (() => readonly string[]) | undefined): void {
+    this.secretValuesProvider = provider;
+  }
+
+  getArchivedThroughSeq(): number {
+    return readArchivedThroughSeqFromDb(this.db);
+  }
+
+  runEventRetentionPass(opts?: {
+    readonly nowMs?: number | undefined;
+    readonly maxRows?: number | undefined;
+    readonly secretValues?: readonly string[] | undefined;
+  }): EventRetentionPassResult {
+    if (this.closed) {
+      return {
+        prunedCount: 0,
+        archivedCount: 0,
+        archivedThroughSeq: 0,
+        skippedActiveTurnCount: 0,
+      };
+    }
+    return runEventRetentionPass(this.db, this.retentionPolicy, {
+      ...(this.dataDir !== undefined ? { dataDir: this.dataDir } : {}),
+      ...(opts?.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+      ...(opts?.maxRows !== undefined ? { maxRows: opts.maxRows } : {}),
+      ...(this.secretValuesProvider !== undefined ? { secretValuesProvider: this.secretValuesProvider } : {}),
+      ...(opts?.secretValues !== undefined ? { secretValues: opts.secretValues } : {}),
+    });
+  }
+
+  runIdleMaintenance(opts?: {
+    readonly maxVacuumPages?: number | undefined;
+    readonly checkpointMode?: 'PASSIVE' | 'RESTART' | undefined;
+  }): { readonly vacuumedPages: number; readonly walCheckpointed: boolean } {
+    if (this.closed) {
+      return { vacuumedPages: 0, walCheckpointed: false };
+    }
+    try {
+      this.runEventRetentionPass();
+    } catch {
+      // Best-effort retention pass during idle maintenance
+    }
+
+    let vacuumedPages = 0;
+    try {
+      const autoVacuum = this.db.query<{ auto_vacuum: number }, []>('PRAGMA auto_vacuum').get()?.auto_vacuum ?? 0;
+      if (autoVacuum === 2) {
+        const beforeFreelist = this.db.query<{ freelist_count: number }, []>('PRAGMA freelist_count').get()?.freelist_count ?? 0;
+        if (beforeFreelist > 0) {
+          const maxPages = Math.max(1, Math.min(100_000, Math.floor(opts?.maxVacuumPages ?? 256)));
+          this.db.exec(`PRAGMA incremental_vacuum(${maxPages});`);
+          const afterFreelist = this.db.query<{ freelist_count: number }, []>('PRAGMA freelist_count').get()?.freelist_count ?? 0;
+          vacuumedPages = Math.max(0, beforeFreelist - afterFreelist);
+        }
+      }
+    } catch {
+      // Ignore incremental_vacuum failure on read-only/constrained handles
+    }
+
+    let walCheckpointed = false;
+    if (this.journalMode === 'wal') {
+      try {
+        const mode = opts?.checkpointMode === 'RESTART' ? 'RESTART' : 'PASSIVE';
+        const row = this.db.query<{ busy: number; log: number; checkpointed: number }, []>(
+          `PRAGMA wal_checkpoint(${mode})`,
+        ).get();
+        walCheckpointed = row !== null && row !== undefined && row.busy === 0;
+      } catch {
+        walCheckpointed = false;
+      }
+    }
+
+    return { vacuumedPages, walCheckpointed };
+  }
+
   close(): void {
     if (this.closed) return;
     try {
@@ -844,6 +774,7 @@ export class EventSink {
       // Best-effort flush; always clear timer and close DB handle to avoid FD leaks
     } finally {
       this.deltaCoalescer.clearTimers();
+      this.readWorker?.close();
       if (this.journalMode === 'wal') {
         try {
           this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
@@ -880,8 +811,7 @@ export class EventSink {
   }
 
   getCurrentSeq(): number {
-    const row = this.db.query<{ seq: number | null }, []>('SELECT MAX(seq) AS seq FROM events').get();
-    return row?.seq ?? 0;
+    return readCurrentSeqFromDb(this.db);
   }
 
   getOldestRetainedSeq(): number {
@@ -1071,16 +1001,24 @@ export class EventSink {
         }
       }
 
-      // Bounded replay window retention (counter-based so multi-event batches never skip pruning)
-      this.eventsSincePrune += entries.length;
-      if (lastSeq > MAX_RETAINED_EVENTS && this.eventsSincePrune >= 500) {
-        this.eventsSincePrune = 0;
-        this.db.query('DELETE FROM events WHERE seq <= ?').run(lastSeq - MAX_RETAINED_EVENTS);
+      if (lastSeq > 0) {
+        persistLastEventSeqInTx(this.db, lastSeq, now);
       }
+      this.eventsSincePrune += entries.length;
     });
 
     tx();
     onAfterTx?.();
+
+    // Chunked event-log retention runs off the hot commit transaction so active turns and writes stay fast.
+    if (this.eventsSincePrune >= 500) {
+      this.eventsSincePrune = 0;
+      try {
+        this.runEventRetentionPass();
+      } catch {
+        // Best-effort background retention; never interrupt committed event fanout
+      }
+    }
 
     // Deliver committed events in strict monotonic `seq` order even when a subscriber
     // synchronously triggers a nested `commit()` (e.g. `approval.requested` -> `fleet.upserted`).
@@ -2010,8 +1948,15 @@ export class EventSink {
     if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || sinceSeq > current) {
       return { gap: true, events: [] };
     }
+    const archivedThrough = this.getArchivedThroughSeq();
+    if (archivedThrough > 0 && sinceSeq < archivedThrough) {
+      return { gap: true, events: [] };
+    }
     const oldest = this.getOldestRetainedSeq();
     if (oldest > 1 && sinceSeq < oldest - 1) {
+      return { gap: true, events: [] };
+    }
+    if (oldest === 0 && current > 0 && sinceSeq < current) {
       return { gap: true, events: [] };
     }
     const rows = sessionId
@@ -2250,6 +2195,92 @@ export class EventSink {
       checkpoints: this.listCheckpoints(sessionId),
     };
   }
+
+  /**
+   * Off-main-thread WAL async search (falls back cleanly to sync on `:memory:` or non-WAL mounts).
+   * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
+   */
+  async searchSessionsAndMessagesAsync(query: string, limit = 50): Promise<SearchSessionsAndMessagesResult> {
+    this.flushStreamingDeltas();
+    if (!this.readWorker || this.closed) {
+      return this.searchSessionsAndMessages(query, limit);
+    }
+    try {
+      const { result, ftsCorrupt } = await this.readWorker.searchSessionsAndMessages(
+        query,
+        limit,
+        this.fts5Enabled,
+      );
+      if (ftsCorrupt) {
+        this.fts5Enabled = false;
+        this.disableBrokenFts5Triggers();
+      }
+      return result;
+    } catch (err) {
+      if (err instanceof SqliteReadWorkerTimeoutError) throw err;
+      if (this.closed) throw err;
+      return this.searchSessionsAndMessages(query, limit);
+    }
+  }
+
+  /**
+   * Off-main-thread WAL async cursor replay (falls back cleanly to sync on `:memory:` or non-WAL mounts).
+   * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
+   */
+  async readEventsSinceAsync(sinceSeq: number, sessionId?: string): Promise<ReadEventsSinceResult> {
+    this.flushStreamingDeltas();
+    if (!this.readWorker || this.closed) {
+      return this.readEventsSince(sinceSeq, sessionId);
+    }
+    try {
+      return await this.readWorker.readEventsSince(sinceSeq, sessionId);
+    } catch (err) {
+      if (err instanceof SqliteReadWorkerTimeoutError) throw err;
+      if (this.closed) throw err;
+      return this.readEventsSince(sinceSeq, sessionId);
+    }
+  }
+
+  /**
+   * Off-main-thread WAL async shell snapshot (falls back cleanly to sync on `:memory:` or non-WAL mounts).
+   * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
+   */
+  async getShellSnapshotAsync(): Promise<ShellSnapshot> {
+    this.flushStreamingDeltas();
+    if (!this.readWorker || this.closed) {
+      return this.getShellSnapshot();
+    }
+    try {
+      const data = await this.readWorker.getShellSnapshotData();
+      return {
+        ...data,
+        drivers: this.driverStatuses,
+        previews: this.previewTargets,
+      };
+    } catch (err) {
+      if (err instanceof SqliteReadWorkerTimeoutError) throw err;
+      if (this.closed) throw err;
+      return this.getShellSnapshot();
+    }
+  }
+
+  /**
+   * Off-main-thread WAL async session detail lookup (falls back cleanly to sync on `:memory:` or non-WAL mounts).
+   * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
+   */
+  async getSessionDetailAsync(sessionId: string): Promise<SessionDetailSnapshot | undefined> {
+    this.flushStreamingDeltas();
+    if (!this.readWorker || this.closed) {
+      return this.getSessionDetail(sessionId);
+    }
+    try {
+      return await this.readWorker.getSessionDetail(sessionId);
+    } catch (err) {
+      if (err instanceof SqliteReadWorkerTimeoutError) throw err;
+      if (this.closed) throw err;
+      return this.getSessionDetail(sessionId);
+    }
+  }
 }
 
 function rowToSession(r: {
@@ -2296,81 +2327,4 @@ function inferOutboxSessionId(payload: Record<string, unknown>): string | undefi
 
 function normalizeReplayClass(raw: string | null | undefined): OutboxReplayClass {
   return raw === 'replay_safe' ? 'replay_safe' : 'process_bound';
-}
-
-const MAX_FTS5_QUERY_CHARS = 2048;
-const MAX_FTS5_QUERY_TOKENS = 32;
-const MAX_FTS5_TOKEN_CHARS = 128;
-
-function stripLoneSurrogatesAndNul(input: string): string {
-  let out = '';
-  for (let i = 0; i < input.length; i += 1) {
-    const code = input.charCodeAt(i);
-    if (code === 0) continue;
-    if (code >= 0xD800 && code <= 0xDBFF) {
-      if (i + 1 < input.length) {
-        const next = input.charCodeAt(i + 1);
-        if (next >= 0xDC00 && next <= 0xDFFF) {
-          out += input[i]! + input[i + 1]!;
-          i += 1;
-          continue;
-        }
-      }
-      // Drop unpaired high surrogate so UTF-16 -> UTF-8 SQLite FTS5 binding never fails.
-      continue;
-    }
-    if (code >= 0xDC00 && code <= 0xDFFF) {
-      // Drop unpaired low surrogate.
-      continue;
-    }
-    out += input[i]!;
-  }
-  return out;
-}
-
-function isFts5StructuralCorruptionError(err: unknown): boolean {
-  const code = err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
-    ? (err as { code: string }).code
-    : '';
-  const msg = err instanceof Error ? err.message : String(err);
-  return (
-    code === 'SQLITE_CORRUPT'
-    || code === 'SQLITE_CORRUPT_VTAB'
-    || code === 'SQLITE_NOTADB'
-    || /no such table\s*:\s*messages_fts/i.test(msg)
-    || /no such module\s*:\s*fts5/i.test(msg)
-    || /vtable constructor failed/i.test(msg)
-    || /database disk image is malformed/i.test(msg)
-    || /malformed inverted index|corrupt/i.test(msg)
-  );
-}
-
-/**
- * Safely split arbitrary user input into bounded token-based FTS5 prefix `MATCH` terms
- * (`"foo"* AND "bar"*`), neutralizing FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`, `:`, `^`, `*`, `(`, `)`, `-`, `+`),
- * stripping NUL bytes and unpaired UTF-16 surrogates, enforcing bounded query/token limits to prevent
- * synchronous event-loop DoS, and returning `null` when the input contains no indexable unicode61
- * letter/number tokens or exceeds safe FTS5 bounds (allowing callers to fall back safely).
- */
-export function buildFts5MatchQuery(rawQuery: string): string | null {
-  const cleaned = stripLoneSurrogatesAndNul(rawQuery).trim();
-  if (!cleaned || cleaned.length > MAX_FTS5_QUERY_CHARS) {
-    return null;
-  }
-  const tokens = cleaned.split(/\s+/).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
-  if (tokens.length === 0 || tokens.length > MAX_FTS5_QUERY_TOKENS) {
-    return null;
-  }
-  const deduped: string[] = [];
-  const seen = new Set<string>();
-  for (const tok of tokens) {
-    if (tok.length > MAX_FTS5_TOKEN_CHARS) {
-      return null;
-    }
-    const key = tok.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    deduped.push(tok);
-  }
-  return deduped.map((tok) => `"${tok.replaceAll('"', '""')}"*`).join(' AND ');
 }

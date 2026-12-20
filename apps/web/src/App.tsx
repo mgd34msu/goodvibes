@@ -1,142 +1,60 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type {
-  AutonomyLevel,
-  PermissionMode,
-  ReasoningEffort,
-  SessionRecord,
-} from '@goodvibes/contracts';
+import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import type { PluginPromptItem } from './components/Overlays.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
 import {
-  ClientStoreContext,
-  useClientStore,
-  useConnectionState,
-  useDriverState,
-  useFleet,
-  useHasCursor,
-  useLastError,
-  usePendingApprovals,
-  usePermissionState,
-  useProjectList,
-  useSessionList,
+  ClientStoreContext, useClientStore, useConnectionState, useDriverState, useFleet,
+  useHasCursor, useLastError, usePendingApprovals, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
-  consumePairingFragment,
-  sendDesktopNotification,
-  subscribeDesktopMenuEvents,
-  type ResolvedDaemonConnection,
+  consumePairingFragment, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import { dispatchPermissionModeChange } from './lib/permission-mode-guard.ts';
+import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
-import {
-  isMobileViewport,
-  safeGetLocalStorage,
-  safeSetLocalStorage,
-} from './lib/safe-browser.ts';
-import {
-  isStepUpCancelledError,
-  submitConnectionStepUpAssertion,
-} from './lib/step-up-rpc.ts';
-import {
-  normalizeDeepLinkPath,
-  type TabDeepLinkRequest,
-  type WorkSubTab,
-} from './lib/work-deeplink.ts';
-import { AppSidebar } from './app/AppSidebar.tsx';
+import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
+import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
+import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
 import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
+import { performSignOutReset, type SignOutResetHooks } from './app/signout-reset.ts';
+import type { AppPaletteContext, AppSlashCommandContext } from './app/commands-and-palette.ts';
 import {
-  performSignOutReset,
-  type SignOutResetHooks,
-} from './app/signout-reset.ts';
-import type {
-  AppPaletteContext,
-  AppSlashCommandContext,
-} from './app/commands-and-palette.ts';
-import {
-  buildClientRoutes,
-  buildClusterMembershipNodes,
-  normalizeHttpBaseUrl,
-  readHashDestination,
-  resolveClusterPeerEnvironmentId,
-  type Destination,
+  buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl,
+  readHashDestination, resolveClusterPeerEnvironmentId, type Destination,
 } from './app/routes-and-cluster.ts';
-import {
-  useClientPool,
-  type PendingPairInfo,
-} from './app/useClientPool.ts';
-import {
-  useDeepLinks,
-  type ConfirmDenyApprovalState,
-  type PendingApprovalActionState,
-} from './app/useDeepLinks.ts';
-import {
-  performWebAuthnStepUpAssertion,
-  useStepUpQueue,
-  type WebAuthnStepUpRequest,
-} from './app/useStepUpQueue.ts';
+import { useClientPool, type PendingPairInfo } from './app/useClientPool.ts';
+import { useDeepLinks, type ConfirmDenyApprovalState, type PendingApprovalActionState } from './app/useDeepLinks.ts';
+import { performWebAuthnStepUpAssertion, useStepUpQueue, type WebAuthnStepUpRequest } from './app/useStepUpQueue.ts';
 
 export {
-  buildClientRoutes,
-  buildClusterMembershipNodes,
-  normalizeHttpBaseUrl,
-  performSignOutReset,
-  performWebAuthnStepUpAssertion,
-  resolveClusterPeerEnvironmentId,
-  type AppPaletteContext,
-  type AppSlashCommandContext,
-  type SignOutResetHooks,
-  type WebAuthnStepUpRequest,
+  buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl, performSignOutReset,
+  performWebAuthnStepUpAssertion, resolveClusterPeerEnvironmentId,
+  type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks, type WebAuthnStepUpRequest,
 };
 
-const LazyCommandPaletteHost = lazy(() =>
-  import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })),
-);
-const ConfirmDialog = lazy(() =>
-  import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })),
-);
-const ConnectionGate = lazy(() =>
-  import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })),
-);
-const PluginPromptModal = lazy(() =>
-  import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })),
-);
-const ShortcutsModal = lazy(() =>
-  import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })),
-);
-const StepUpVerificationModal = lazy(() =>
-  import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })),
-);
-const LazySignedOutGate = lazy(() =>
-  import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })),
-);
-const ChatView = lazy(() =>
-  import('./components/ChatView.tsx').then((m) => ({ default: m.ChatView })),
-);
-const InspectorPanels = lazy(() =>
-  import('./components/InspectorPanels.tsx').then((m) => ({ default: m.InspectorPanels })),
-);
-const LibraryView = lazy(() =>
-  import('./components/LibraryView.tsx').then((m) => ({ default: m.LibraryView })),
-);
-const PersonalView = lazy(() =>
-  import('./components/PersonalView.tsx').then((m) => ({ default: m.PersonalView })),
-);
-const PlacesView = lazy(() =>
-  import('./components/PlacesView.tsx').then((m) => ({ default: m.PlacesView })),
-);
-const SettingsModal = lazy(() =>
-  import('./components/SettingsModal.tsx').then((m) => ({ default: m.SettingsModal })),
-);
-const WorkView = lazy(() =>
-  import('./components/WorkView.tsx').then((m) => ({ default: m.WorkView })),
-);
+const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ default: m.AppSidebar })));
+const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
+const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
+const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
+const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
+const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
+const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })));
+const LazySignedOutGate = lazy(() => import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })));
+const ChatView = lazy(() => import('./components/ChatView.tsx').then((m) => ({ default: m.ChatView })));
+const InspectorPanels = lazy(() => import('./components/InspectorPanels.tsx').then((m) => ({ default: m.InspectorPanels })));
+const LibraryView = lazy(() => import('./components/LibraryView.tsx').then((m) => ({ default: m.LibraryView })));
+const PersonalView = lazy(() => import('./components/PersonalView.tsx').then((m) => ({ default: m.PersonalView })));
+const PlacesView = lazy(() => import('./components/PlacesView.tsx').then((m) => ({ default: m.PlacesView })));
+const PluginPageView = lazy(() => import('./components/PluginPageView.tsx').then((m) => ({ default: m.PluginPageView })));
+const SettingsModal = lazy(() => import('./components/SettingsModal.tsx').then((m) => ({ default: m.SettingsModal })));
+const WorkView = lazy(() => import('./components/WorkView.tsx').then((m) => ({ default: m.WorkView })));
 
 export function App() {
   const rawClientRef = useRef<GoodVibesClient | null>(null);
@@ -172,7 +90,16 @@ export function App() {
     const saved = safeGetLocalStorage('gv_theme') as UiTheme | null;
     return saved === 'light' || saved === 'auto' ? saved : 'dark';
   });
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('fleet');
+  const {
+    inspectorTab,
+    setInspectorTab,
+    selectedPluginPanelKey,
+    setSelectedPluginPanelKey,
+    activePluginPageKey,
+    setActivePluginPageKey,
+    resetPluginUiState,
+    restorePluginUiState,
+  } = usePluginUiPersistence();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('harnesses');
   const [artifactsOpen, setArtifactsOpen] = useState(false);
@@ -249,6 +176,7 @@ export function App() {
   const onConnectResetUi = useCallback((opts: {
     readonly isInitialBootstrapConnect: boolean;
     readonly nextEpoch: number;
+    readonly envId: string;
   }): void => {
     setConfirmDeleteId(null);
     setConfirmYoloPending(null);
@@ -265,7 +193,12 @@ export function App() {
     setReasoningEffort('medium');
     setRenamingSessionId(null);
     setRenameText('');
-  }, []);
+    if (opts.isInitialBootstrapConnect) {
+      restorePluginUiState(opts.envId);
+    } else {
+      resetPluginUiState();
+    }
+  }, [resetPluginUiState, restorePluginUiState]);
 
   const onReconnectResetUi = useCallback((): void => {
     setConfirmDeleteId(null);
@@ -276,7 +209,8 @@ export function App() {
     setSelectedProjectId('all');
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
-  }, []);
+    resetPluginUiState();
+  }, [resetPluginUiState]);
 
   const onSwitchEnvironmentResetUi = useCallback((): void => {
     setConfirmDeleteId(null);
@@ -289,7 +223,8 @@ export function App() {
     setSelectedProjectId('all');
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
-  }, []);
+    resetPluginUiState();
+  }, [resetPluginUiState]);
 
   const onSignOutResetUi = useCallback((): void => {
     setSettingsOpen(false);
@@ -309,7 +244,8 @@ export function App() {
     setWorkInitialTab(undefined);
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
-  }, []);
+    resetPluginUiState();
+  }, [resetPluginUiState]);
 
   const {
     clientStore,
@@ -317,6 +253,8 @@ export function App() {
     poolRef,
     signedOut,
     activePhoneExecutor,
+    pluginStatuses,
+    pluginWidgets,
     syncClusterRoutesToPool,
     handleReconnect,
     handleReconnectRelay,
@@ -348,6 +286,12 @@ export function App() {
     onReconnectResetUi,
     onSwitchEnvironmentResetUi,
     onSignOutResetUi,
+  });
+
+  usePersistPluginUiState(activeEnvId, signedOut, {
+    inspectorTab,
+    selectedPluginPanelKey,
+    activePluginPageKey,
   });
 
   // Granular slices: App never subscribes to `messagesBySession`, `thinkingByMessage`, `ptyOutputById`, or numeric `cursor`
@@ -528,6 +472,21 @@ export function App() {
     }
   }, []);
 
+  const openPluginPage = useCallback((panelKey?: string) => {
+    const clean = panelKey?.trim() ?? '';
+    if (clean) setActivePluginPageKey(clean);
+    setDestination('plugins');
+    if (isMobileViewport(960)) setSidebarOpen(false);
+    const targetHash = clean ? `#/plugins/${clean}` : '#/plugins';
+    if (window.location.hash !== targetHash) {
+      try {
+        window.history.pushState(null, '', targetHash);
+      } catch {
+        window.location.hash = targetHash;
+      }
+    }
+  }, [setActivePluginPageKey]);
+
   useDeepLinks({
     rawClientRef,
     clientRef,
@@ -545,6 +504,9 @@ export function App() {
     setPlacesInitialTab,
     setWorkInitialTab,
     setFocusApprovalId,
+    onSelectPluginPage: (panelKey) => {
+      if (panelKey) setActivePluginPageKey(panelKey);
+    },
     openInspector,
     openSettingsTab,
     callWithStepUp,
@@ -1044,65 +1006,68 @@ export function App() {
             }}
           />
         )}
-        <AppSidebar
-          sidebarOpen={sidebarOpen}
-          isNarrowViewport={isNarrowViewport}
-          destination={destination}
-          connection={connection}
-          approvalsCount={approvals.length}
-          projects={projects}
-          activeProjectName={activeProject?.name}
-          selectedProjectId={selectedProjectId}
-          onSelectProjectId={setSelectedProjectId}
-          newProjectPath={newProjectPath}
-          onChangeNewProjectPath={setNewProjectPath}
-          onAddProject={handleAddProject}
-          showArchived={showArchived}
-          onToggleShowArchived={() => setShowArchived((v) => !v)}
-          archivedCount={archivedIds.length}
-          showFilterInput={showFilterInput}
-          onToggleShowFilterInput={() => setShowFilterInput((v) => !v)}
-          filterText={filterText}
-          onChangeFilterText={setFilterText}
-          filteredSessions={filteredSessions}
-          activeSessionId={activeSessionId}
-          renamingSessionId={renamingSessionId}
-          renameText={renameText}
-          onChangeRenameText={setRenameText}
-          onStartRename={(id, title) => {
-            setRenamingSessionId(id);
-            setRenameText(title);
-          }}
-          onCommitRename={handleCommitRename}
-          onCancelRename={() => setRenamingSessionId(null)}
-          onSelectSession={(id) => {
-            setActiveSessionId(id);
-            navigate('chat');
-          }}
-          pinnedSet={pinnedSet}
-          archivedSet={archivedSet}
-          onTogglePin={togglePin}
-          onForkSession={handleForkSession}
-          onToggleArchive={toggleArchive}
-          onRequestDeleteSession={setConfirmDeleteId}
-          onToggleSidebar={toggleSidebar}
-          onNewChat={() => void handleNewChat()}
-          onOpenPalette={() => setPaletteOpen(true)}
-          onNavigate={navigate}
-          accountMenuOpen={accountMenuOpen}
-          onToggleAccountMenu={() => setAccountMenuOpen((v) => !v)}
-          onCloseAccountMenu={() => setAccountMenuOpen(false)}
-          accountFooterRef={accountFooterRef}
-          theme={theme}
-          onSelectTheme={handleSelectTheme}
-          onToggleNeonTheme={toggleNeonTheme}
-          poolEnvironments={poolEnvironments}
-          activeEnvId={activeEnvId}
-          onSwitchPoolEnvironment={handleSwitchPoolEnvironment}
-          onOpenSettingsTab={openSettingsTab}
-          onOpenShortcuts={() => setShortcutsOpen(true)}
-          onSignOut={handleSignOut}
-        />
+        <Suspense fallback={<aside className={`gv-sidebar ${sidebarOpen ? '' : 'rail'}`} aria-label="Primary Navigation" />}>
+          <AppSidebar
+            sidebarOpen={sidebarOpen}
+            isNarrowViewport={isNarrowViewport}
+            destination={destination}
+            connection={connection}
+            approvalsCount={approvals.length}
+            projects={projects}
+            activeProjectName={activeProject?.name}
+            selectedProjectId={selectedProjectId}
+            onSelectProjectId={setSelectedProjectId}
+            newProjectPath={newProjectPath}
+            onChangeNewProjectPath={setNewProjectPath}
+            onAddProject={handleAddProject}
+            showArchived={showArchived}
+            onToggleShowArchived={() => setShowArchived((v) => !v)}
+            archivedCount={archivedIds.length}
+            showFilterInput={showFilterInput}
+            onToggleShowFilterInput={() => setShowFilterInput((v) => !v)}
+            filterText={filterText}
+            onChangeFilterText={setFilterText}
+            filteredSessions={filteredSessions}
+            activeSessionId={activeSessionId}
+            renamingSessionId={renamingSessionId}
+            renameText={renameText}
+            onChangeRenameText={setRenameText}
+            onStartRename={(id, title) => {
+              setRenamingSessionId(id);
+              setRenameText(title);
+            }}
+            onCommitRename={handleCommitRename}
+            onCancelRename={() => setRenamingSessionId(null)}
+            onSelectSession={(id) => {
+              setActiveSessionId(id);
+              navigate('chat');
+            }}
+            pinnedSet={pinnedSet}
+            archivedSet={archivedSet}
+            onTogglePin={togglePin}
+            onForkSession={handleForkSession}
+            onToggleArchive={toggleArchive}
+            onRequestDeleteSession={setConfirmDeleteId}
+            onToggleSidebar={toggleSidebar}
+            onNewChat={() => void handleNewChat()}
+            onOpenPalette={() => setPaletteOpen(true)}
+            onNavigate={navigate}
+            accountMenuOpen={accountMenuOpen}
+            onToggleAccountMenu={() => setAccountMenuOpen((v) => !v)}
+            onCloseAccountMenu={() => setAccountMenuOpen(false)}
+            accountFooterRef={accountFooterRef}
+            theme={theme}
+            onSelectTheme={handleSelectTheme}
+            onToggleNeonTheme={toggleNeonTheme}
+            poolEnvironments={poolEnvironments}
+            activeEnvId={activeEnvId}
+            onSwitchPoolEnvironment={handleSwitchPoolEnvironment}
+            onOpenSettingsTab={openSettingsTab}
+            onOpenShortcuts={() => setShortcutsOpen(true)}
+            onSignOut={handleSignOut}
+            pluginWidgets={pluginWidgets}
+          />
+        </Suspense>
 
         <main className="gv-main">
           <AppTopbar
@@ -1114,6 +1079,7 @@ export function App() {
             autonomyLevel={autonomyLevel}
             activeFleetCount={activeFleetCount}
             inspectorOpen={inspectorOpen}
+            pluginStatuses={pluginStatuses}
             onToggleSidebar={toggleSidebar}
             onChangeAutonomy={handleAutonomyChange}
             onOpenPalette={() => setPaletteOpen(true)}
@@ -1275,6 +1241,23 @@ export function App() {
               </ClientStateBridge>
             </Suspense>
           )}
+          {destination === 'plugins' && (
+            <Suspense fallback={<div className="gv-lazy-fallback">Loading Plugins…</div>}>
+              <ClientStateBridge store={clientStore}>
+                {(state) => (
+                  <PluginPageView
+                    key={hostMountKey}
+                    client={clientRef.current}
+                    state={state}
+                    activePluginPageKey={activePluginPageKey}
+                    onSelectPluginPageKey={(nextKey) => openPluginPage(nextKey)}
+                    onOpenPluginSettings={() => openSettingsTab('plugins')}
+                    onNotify={notify}
+                  />
+                )}
+              </ClientStateBridge>
+            </Suspense>
+          )}
         </main>
 
         {inspectorOpen && clientRef.current && (
@@ -1287,6 +1270,12 @@ export function App() {
                   state={state}
                   activeTab={inspectorTab}
                   onSelectTab={setInspectorTab}
+                  initialPluginPanelKey={selectedPluginPanelKey}
+                  onSelectPluginPanelKey={setSelectedPluginPanelKey}
+                  onOpenPluginPage={(key) => {
+                    setInspectorOpen(false);
+                    openPluginPage(key);
+                  }}
                   activeCwd={activeCwd}
                   activeProjectId={activeProject?.id}
                   activeSessionId={activeSessionId}

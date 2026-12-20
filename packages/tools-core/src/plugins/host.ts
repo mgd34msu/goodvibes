@@ -47,6 +47,7 @@ import {
   buildInactivePluginStatus,
   isLiveActive,
   mapBundleStatusToPluginStatus,
+  normalizeAllowedPluginsSet,
 } from './status-mappers.ts';
 import type { PluginTrustTier } from './trust.ts';
 
@@ -57,6 +58,7 @@ export class PluginRuntimeHost {
   private readonly getWorkspaceRootFn?: (() => string) | undefined;
   private readonly allowThirdPartyPlugins: boolean;
   private readonly allowUnverifiedTrusted: boolean;
+  private readonly allowedPluginsSet: ReadonlySet<string> | undefined;
   private readonly requireOsContainmentOption?: boolean | (() => boolean) | undefined;
   private readonly timeoutMs?: number | undefined;
   private readonly uiPromptWaitTimeoutMs?: number | undefined;
@@ -83,6 +85,7 @@ export class PluginRuntimeHost {
     this.getWorkspaceRootFn = options.getWorkspaceRoot;
     this.allowThirdPartyPlugins = options.allowThirdPartyPlugins !== false;
     this.allowUnverifiedTrusted = options.allowUnverifiedTrusted === true;
+    this.allowedPluginsSet = normalizeAllowedPluginsSet(options.allowedPlugins);
     this.requireOsContainmentOption = options.requireOsContainment;
     this.timeoutMs = options.timeoutMs;
     this.uiPromptWaitTimeoutMs = options.uiPromptWaitTimeoutMs;
@@ -93,6 +96,7 @@ export class PluginRuntimeHost {
       trustStorePath: options.trustStorePath,
       allowThirdPartyPlugins: this.allowThirdPartyPlugins,
       allowUnverifiedTrusted: this.allowUnverifiedTrusted,
+      ...(options.allowedPlugins !== undefined ? { allowedPlugins: options.allowedPlugins } : {}),
       callbacks: options.callbacks,
     });
 
@@ -101,6 +105,7 @@ export class PluginRuntimeHost {
       trustStorePath: this.trustStorePath,
       allowThirdPartyPlugins: this.allowThirdPartyPlugins,
       allowUnverifiedTrusted: this.allowUnverifiedTrusted,
+      ...(this.allowedPluginsSet !== undefined ? { allowedPluginsSet: this.allowedPluginsSet } : {}),
       ...(this.workspaceRoot !== undefined ? { workspaceRoot: this.workspaceRoot } : {}),
       ...(this.getWorkspaceRootFn !== undefined ? { getWorkspaceRootFn: this.getWorkspaceRootFn } : {}),
       ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),

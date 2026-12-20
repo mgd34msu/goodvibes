@@ -2,6 +2,14 @@ import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Lang, parse as parseAstGrep, type SgNode } from '@ast-grep/napi';
 import {
+  ALL_PLUGIN_CAPABILITIES,
+  HIGH_RISK_PLUGIN_CAPABILITIES,
+  LIMITED_PLUGIN_CAPABILITIES,
+  PLUGIN_HOOK_STAGES,
+  PLUGIN_PANEL_SLOTS,
+  SAFE_PLUGIN_CAPABILITIES,
+} from '@goodvibes/plugin-sdk';
+import {
   type CapturedPluginDirectorySnapshot,
   readRegularFileNoFollow,
 } from './trust.ts';
@@ -11,6 +19,38 @@ import {
 } from './validators.ts';
 
 const VIRTUAL_PLUGIN_ROOT = '/plugin';
+export const VIRTUAL_PLUGIN_SDK_SPECIFIER = '@goodvibes/plugin-sdk';
+const VIRTUAL_PLUGIN_SDK_NAMESPACE = 'goodvibes-plugin-sdk';
+
+/**
+ * Frozen, immutable, host-supplied virtual module injected into QuickJS-WASM plugin bundles
+ * exclusively for the exact bare specifier `'@goodvibes/plugin-sdk'`.
+ * Built directly from the `@goodvibes/plugin-sdk` runtime constants so zero drift is possible.
+ */
+const VIRTUAL_PLUGIN_SDK_SOURCE = [
+  `export const SAFE_PLUGIN_CAPABILITIES = Object.freeze(${JSON.stringify(SAFE_PLUGIN_CAPABILITIES)});`,
+  `export const LIMITED_PLUGIN_CAPABILITIES = Object.freeze(${JSON.stringify(LIMITED_PLUGIN_CAPABILITIES)});`,
+  `export const HIGH_RISK_PLUGIN_CAPABILITIES = Object.freeze(${JSON.stringify(HIGH_RISK_PLUGIN_CAPABILITIES)});`,
+  `export const ALL_PLUGIN_CAPABILITIES = Object.freeze(${JSON.stringify(ALL_PLUGIN_CAPABILITIES)});`,
+  `export const PLUGIN_HOOK_STAGES = Object.freeze(${JSON.stringify(PLUGIN_HOOK_STAGES)});`,
+  `export const PLUGIN_PANEL_SLOTS = Object.freeze(${JSON.stringify(PLUGIN_PANEL_SLOTS)});`,
+  `export function definePlugin(plugin) {`,
+  `  if (!plugin || typeof plugin.activate !== 'function') {`,
+  `    throw new Error('definePlugin requires an object with an activate(api) function.');`,
+  `  }`,
+  `  return plugin;`,
+  `}`,
+  `Object.freeze(definePlugin);`,
+  `export default Object.freeze({`,
+  `  SAFE_PLUGIN_CAPABILITIES,`,
+  `  LIMITED_PLUGIN_CAPABILITIES,`,
+  `  HIGH_RISK_PLUGIN_CAPABILITIES,`,
+  `  ALL_PLUGIN_CAPABILITIES,`,
+  `  PLUGIN_HOOK_STAGES,`,
+  `  PLUGIN_PANEL_SLOTS,`,
+  `  definePlugin,`,
+  `});`,
+].join('\n');
 
 function escapesRelativePath(rel: string): boolean {
   return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
@@ -312,6 +352,7 @@ export async function bundleLimitedPluginSource(
       });
       const imports = transpiler.scanImports(source);
       for (const imp of imports) {
+        if (imp.path === VIRTUAL_PLUGIN_SDK_SPECIFIER) continue;
         const targetRel = resolveSnapshotRelativeImport(snapshot, relPosix, imp.path);
         const targetVPath = toVirtualPath(targetRel);
         if (!virtualSourceCache.has(targetVPath)) queue.push(targetRel);
@@ -345,6 +386,7 @@ export async function bundleLimitedPluginSource(
       });
       const imports = transpiler.scanImports(source);
       for (const imp of imports) {
+        if (imp.path === VIRTUAL_PLUGIN_SDK_SPECIFIER) continue;
         const target = resolveRelativeImport(rootReal, file, imp.path);
         const targetRel = relative(rootReal, target).split(sep).join('/');
         if (!virtualSourceCache.has(toVirtualPath(targetRel))) queue.push(target);
@@ -383,12 +425,24 @@ export async function bundleLimitedPluginSource(
             if ((args.kind as string) === 'macro') {
               throw new Error(`Sandboxed plugin import macro refused: "${args.path}"`);
             }
+            if (args.path === VIRTUAL_PLUGIN_SDK_SPECIFIER) {
+              return { path: VIRTUAL_PLUGIN_SDK_SPECIFIER, namespace: VIRTUAL_PLUGIN_SDK_NAMESPACE };
+            }
             if (args.path === virtualEntry) {
               return { path: virtualEntry, namespace: 'confined' };
             }
             const importer = args.importer || virtualEntry;
             const resolved = resolveVirtualImport(importer, args.path);
             return { path: resolved, namespace: 'confined' };
+          });
+          build.onLoad({ filter: /.*/, namespace: VIRTUAL_PLUGIN_SDK_NAMESPACE }, (args) => {
+            if (args.path !== VIRTUAL_PLUGIN_SDK_SPECIFIER) {
+              throw new Error(`Refused unexpected virtual plugin SDK path: "${args.path}"`);
+            }
+            return {
+              contents: VIRTUAL_PLUGIN_SDK_SOURCE,
+              loader: 'js',
+            };
           });
           build.onLoad({ filter: /.*/, namespace: 'confined' }, (args) => {
             const contents = virtualSourceCache.get(args.path);

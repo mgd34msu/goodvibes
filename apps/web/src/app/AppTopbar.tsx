@@ -1,3 +1,4 @@
+import { Suspense, lazy } from 'react';
 import {
   FileCode2,
   PanelLeft,
@@ -7,10 +8,14 @@ import {
 } from 'lucide-react';
 import type { ConnectionState } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, ProjectRecord, SessionRecord } from '@goodvibes/contracts';
-import { AutonomySlider } from '../components/AutonomySlider.tsx';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import { isTauriDesktop, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
+import type { PluginStatusEntry } from '../lib/plugin-ui-state.ts';
 import type { Destination } from './routes-and-cluster.ts';
+
+const AutonomySlider = lazy(() =>
+  import('../components/AutonomySlider.tsx').then((m) => ({ default: m.AutonomySlider })),
+);
 
 export interface AppTopbarProps {
   readonly hostMountKey: string;
@@ -21,6 +26,7 @@ export interface AppTopbarProps {
   readonly autonomyLevel: AutonomyLevel;
   readonly activeFleetCount: number;
   readonly inspectorOpen: boolean;
+  readonly pluginStatuses?: readonly PluginStatusEntry[] | undefined;
   readonly onToggleSidebar: () => void;
   readonly onChangeAutonomy: (level: AutonomyLevel) => Promise<void>;
   readonly onOpenPalette: () => void;
@@ -39,6 +45,7 @@ export function AppTopbar(props: AppTopbarProps) {
     autonomyLevel,
     activeFleetCount,
     inspectorOpen,
+    pluginStatuses,
     onToggleSidebar,
     onChangeAutonomy,
     onOpenPalette,
@@ -66,17 +73,33 @@ export function AppTopbar(props: AppTopbarProps) {
         </span>
         {activeProject && <span className="gv-pill gv-topbar-secondary">{activeProject.name}</span>}
         {activeSession?.branchName && <span className="gv-pill gv-topbar-secondary">{activeSession.branchName}</span>}
+        {pluginStatuses && pluginStatuses.length > 0 && (
+          <div className="gv-row" data-plugin-status-slot="true" style={{ gap: 4 }}>
+            {pluginStatuses.map((st) => (
+              <span
+                key={`${st.pluginId}:${st.key}`}
+                className="gv-pill gv-topbar-secondary"
+                data-plugin-status-key={`${st.pluginId}:${st.key}`}
+                title={`${st.pluginId} · ${st.key}: ${st.text}`}
+              >
+                {st.key}: {st.text}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="gv-topbar-group">
-        <AutonomySlider
-          key={hostMountKey}
-          hostEpoch={hostMountKey}
-          value={autonomyLevel}
-          variant="compact"
-          disabled={connection !== 'connected'}
-          onChange={onChangeAutonomy}
-        />
+        <Suspense fallback={<span className="gv-autonomy-badge">{autonomyLevel === 'yolo' ? 'YOLO!' : `Auto: ${autonomyLevel}`}</span>}>
+          <AutonomySlider
+            key={hostMountKey}
+            hostEpoch={hostMountKey}
+            value={autonomyLevel}
+            variant="compact"
+            disabled={connection !== 'connected'}
+            onChange={onChangeAutonomy}
+          />
+        </Suspense>
         <button
           type="button"
           className="gv-icon-btn gv-topbar-secondary"

@@ -16,11 +16,8 @@ import {
   type PairingHandoffPayload,
 } from './handoff-posture.ts';
 import {
-  CompanionTokenManager,
-  expandEffectiveScopeSet,
-  NativeContinuationStore,
-  PairingAuthorityStore,
-  type PairingAuthoritySnapshot,
+  CompanionTokenManager, expandEffectiveScopeSet, MOD_REMOTE_ACCESS_OWNED_TABLES,
+  NativeContinuationStore, PairingAuthorityStore, type PairingAuthoritySnapshot,
 } from './pairing-authority.ts';
 import { RelayCodeStore, type RelayCodeRecord } from './relay-codes.ts';
 import { base64UrlDecode, RelayIdentityStore, type RelaySecretStorePort } from './relay-crypto.ts';
@@ -1879,24 +1876,17 @@ export function createRemoteAccessModule(
       ],
     },
     setup(ctx) {
+      ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_REMOTE_ACCESS_OWNED_TABLES);
       const svc = getService();
       onServiceReady?.(svc);
       if (onDeviceRevoked) {
         unsubRevoked = svc.authority.onRevoked((ev) => {
           for (const deviceId of ev.deviceIds) {
-            try {
-              onDeviceRevoked(deviceId);
-            } catch {
-              /* observer error never aborts cascade revocation disconnects */
-            }
+            try { onDeviceRevoked(deviceId); } catch { /* observer error never aborts cascade revocation disconnects */ }
           }
         });
         unsubCompanionRevoked = svc.companionTokens.onRevoked((ev) => {
-          try {
-            onDeviceRevoked(ev.deviceId);
-          } catch {
-            /* observer error never aborts companion token revocation disconnects */
-          }
+          try { onDeviceRevoked(ev.deviceId); } catch { /* observer error never aborts companion token revocation disconnects */ }
         });
       }
       ctx.registerRpc({

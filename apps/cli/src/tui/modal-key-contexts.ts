@@ -136,6 +136,32 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     ],
   },
   {
+    id: 'modal.plugins',
+    title: 'Plugins Manager',
+    actions: [
+      { id: 'plugins.reload', label: 'Reload all plugins', defaultBindings: ['r'] },
+      { id: 'plugins.unload', label: 'Unload selected plugin', defaultBindings: ['u'] },
+      { id: 'plugins.trust', label: 'Cycle plugin trust tier', defaultBindings: ['t'] },
+      { id: 'plugins.open-panels', label: 'Open Plugin Panels', defaultBindings: ['p'] },
+      { id: 'plugins.refresh', label: 'Refresh plugin status', defaultBindings: ['ctrl+r'] },
+      { id: 'plugins.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
+      { id: 'plugins.close', label: 'Close Plugins', defaultBindings: ['escape'] },
+    ],
+  },
+  {
+    id: 'modal.panels',
+    title: 'Plugin Panels',
+    actions: [
+      { id: 'panels.invoke-action', label: 'Run focused action or edit form', defaultBindings: ['enter'] },
+      { id: 'panels.next-action', label: 'Next action or form field', defaultBindings: ['tab'] },
+      { id: 'panels.prev-action', label: 'Previous action or form field', defaultBindings: ['shift+tab'] },
+      { id: 'panels.scroll-up', label: 'Scroll panel up', defaultBindings: ['pageup'] },
+      { id: 'panels.scroll-down', label: 'Scroll panel down', defaultBindings: ['pagedown'] },
+      { id: 'panels.refresh', label: 'Re-render active panel', defaultBindings: ['ctrl+r'] },
+      { id: 'panels.close', label: 'Close Plugin Panels', defaultBindings: ['escape'] },
+    ],
+  },
+  {
     id: 'modal.bookmarks',
     title: 'Bookmarks & Saved Blocks',
     actions: [

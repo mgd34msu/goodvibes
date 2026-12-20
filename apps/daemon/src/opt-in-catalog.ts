@@ -1,5 +1,4 @@
 import type { Database } from 'bun:sqlite';
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import {
@@ -450,46 +449,6 @@ export function createSecretBackedEnv(
   });
 }
 
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
-}
-
-function verifyForgejoWebhookSignature(secret: string, rawBody: string, headerVal: string): boolean {
-  const clean = headerVal.trim().toLowerCase().replace(/^sha256=/, '');
-  if (!/^[0-9a-f]{64}$/.test(clean)) return false;
-  const expected = createHmac('sha256', secret).update(rawBody).digest('hex');
-  return timingSafeStringEqual(expected, clean);
-}
-
-function mapGitLabStatusToCiCheck(status: string): { readonly status: string; readonly conclusion: string | null } {
-  const lower = status.toLowerCase();
-  if (lower === 'success' || lower === 'passed') return { status: 'completed', conclusion: 'success' };
-  if (lower === 'failed') return { status: 'completed', conclusion: 'failure' };
-  if (lower === 'canceled' || lower === 'cancelled') return { status: 'completed', conclusion: 'cancelled' };
-  if (lower === 'skipped') return { status: 'completed', conclusion: 'skipped' };
-  return { status: 'in_progress', conclusion: null };
-}
-
-function mapForgejoStatusToCiCheck(status: string): { readonly status: string; readonly conclusion: string | null } {
-  const lower = status.toLowerCase();
-  if (lower === 'success') return { status: 'completed', conclusion: 'success' };
-  if (lower === 'failure' || lower === 'error') return { status: 'completed', conclusion: 'failure' };
-  if (lower === 'warning') return { status: 'completed', conclusion: 'neutral' };
-  return { status: 'in_progress', conclusion: null };
-}
-
-function headerCI(headers: Readonly<Record<string, string>> | undefined, name: string): string {
-  if (!headers) return '';
-  const lower = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === lower) return v;
-  }
-  return '';
-}
-
 /**
  * Default catalog of opt-in modules that operators can enable/disable live
  * via `modules.setEnabled` in WebUI, Desktop, or CLI.
@@ -785,8 +744,46 @@ export function createDefaultOptInCatalog(deps: {
   let activeBrowser: BrowserController | null = null;
   let activePayments: PaymentsRuntimeHandle | null = null;
   let activeOwnerProfile: OwnerProfileStore | null = null;
-  let activeChannels: ChannelManager | null = null;
-  let activeCiWatch: CiWatchService | null = null;
+  const resolveEffectiveIsKnownSession = (): ((sessionId: string) => boolean) | undefined => {
+    if (deps.isKnownSession) return deps.isKnownSession;
+    try {
+      const row = deps.db
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
+        )
+        .get();
+      if (!row) return undefined;
+    } catch {
+      return undefined;
+    }
+    return (sid: string): boolean => {
+      try {
+        const row = deps.db
+          .query<{ status: string }, [string]>('SELECT status FROM sessions WHERE id = ?')
+          .get(sid);
+        return row !== null && row.status !== 'closed';
+      } catch {
+        return false;
+      }
+    };
+  };
+  const resolveHomeAssistantBaseUrl = (): string | undefined => {
+    try {
+      const haTable = deps.db
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_homeassistant_config'",
+        )
+        .get();
+      if (!haTable) return undefined;
+      const row = deps.db
+        .query<{ base_url: string }, []>('SELECT base_url FROM mod_homeassistant_config WHERE id = 1')
+        .get();
+      const trimmed = row?.base_url?.trim();
+      return trimmed || undefined;
+    } catch {
+      return undefined;
+    }
+  };
   const browserSecretPort = deps.secretPort
     ? {
         get: (key: string): string | undefined =>
@@ -917,71 +914,21 @@ export function createDefaultOptInCatalog(deps: {
       const resolveDefaultTriggerCwd = (): string | undefined =>
         (typeof deps.defaultTriggerCwd === 'function' ? deps.defaultTriggerCwd() : deps.defaultTriggerCwd)
         ?? deps.getProjectRoot?.();
-      const inner = createTriggersModule(deps.db, deps.onTriggersReady, {
+      return createTriggersModule(deps.db, deps.onTriggersReady, {
         isNeverRun: deps.isNeverRun,
         getExtraSecrets: deps.getExtraSecrets,
         defaultCwd: resolveDefaultTriggerCwd,
         ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
+        ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
       });
-      return {
-        manifest: inner.manifest,
-        setup: async (ctx: ModuleContext) => {
-          const ns = ctx.getStorageNamespace?.();
-          const metaTable = ns?.tableName('bus_cursors');
-          let lastProcessedSeq = 0;
-          if (metaTable) {
-            deps.db.exec(`
-              CREATE TABLE IF NOT EXISTS ${metaTable} (
-                key TEXT PRIMARY KEY,
-                last_seq INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-              );
-            `);
-            try {
-              const row = deps.db
-                .query<{ last_seq: number }, []>(`SELECT last_seq FROM ${metaTable} WHERE key = 'last_seen'`)
-                .get();
-              if (row && typeof row.last_seq === 'number' && Number.isFinite(row.last_seq)) {
-                lastProcessedSeq = row.last_seq;
-              }
-            } catch {
-              // Ignore cursor read errors during startup
-            }
-          }
-          await inner.setup(ctx);
-          ctx.subscribeEvents?.((env) => {
-            if (env.seq > 0 && env.seq <= lastProcessedSeq) {
-              return;
-            }
-            if (env.seq > 0) {
-              lastProcessedSeq = env.seq;
-              if (metaTable) {
-                try {
-                  deps.db.query(
-                    `INSERT INTO ${metaTable} (key, last_seq, updated_at) VALUES ('last_seen', ?, ?)
-                     ON CONFLICT(key) DO UPDATE SET last_seq = excluded.last_seq, updated_at = excluded.updated_at`,
-                  ).run(env.seq, env.ts);
-                } catch {
-                  // Ignore cursor write errors during shutdown
-                }
-              }
-            }
-            deps.onTriggerBusEvent?.(env);
-          }, { domains: ['turn', 'approval', 'checkpoint'] });
-        },
-        dispose: async () => { await inner.dispose?.(); },
-      };
     }),
     entry('mod-ci-watch', async () => {
-      const { CiWatchService, createCiWatchModule, isCiWatchValidationError } = await import('@goodvibes/mod-ci-watch');
-      let enqueueCiNotify: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void>) | null = null;
-      const dispatchCiFailure = async (target: CiWatchTarget, checks?: readonly CiCheckRun[]): Promise<void> => {
-        if (enqueueCiNotify) {
-          await enqueueCiNotify(target, checks);
-          return;
-        }
-        await deps.onCiFailure?.(target, checks);
-      };
+      const {
+        CiWatchService,
+        createCiWatchModule,
+        mapForgejoStatusToCiCheck,
+        mapGitLabStatusToCiCheck,
+      } = await import('@goodvibes/mod-ci-watch');
       const githubForge = deps.githubForge ?? new GitHubForgeService({ secretResolver: deps.secretResolver });
       const multiForgeFetcher = async (target: CiWatchTarget): Promise<readonly CiCheckRun[]> => {
         await warmExternalSecrets();
@@ -1019,7 +966,7 @@ export function createDefaultOptInCatalog(deps: {
         }
         return [];
       };
-      const inner = wrapModuleWithWarmSecrets(createCiWatchModule(
+      return wrapModuleWithWarmSecrets(createCiWatchModule(
         () => new CiWatchService(
           githubForge,
           deps.db,
@@ -1030,277 +977,13 @@ export function createDefaultOptInCatalog(deps: {
         ),
         {
           pollIntervalMs: 60_000,
-          onFailure: dispatchCiFailure,
+          onFailure: deps.onCiFailure,
+          resolveSecretAsync,
+          screenUntrustedContent: deps.screenUntrustedContent,
           getExtraSecrets: deps.getExtraSecrets,
-          onReady: (svc) => {
-            activeCiWatch = svc;
-            deps.onCiWatchReady?.(svc);
-          },
+          onReady: deps.onCiWatchReady,
         },
       ));
-      return {
-        manifest: inner.manifest,
-        setup: async (ctx: ModuleContext) => {
-          await inner.setup(ctx);
-          ctx.registerOutboxHandler?.('ci_watch.notify', async (payload) => {
-            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-            const rec = payload as Record<string, unknown>;
-            const target = rec['target'] as CiWatchTarget | undefined;
-            const checks = Array.isArray(rec['checks']) ? (rec['checks'] as readonly CiCheckRun[]) : undefined;
-            if (target && deps.onCiFailure) {
-              await deps.onCiFailure(target, checks);
-            }
-          }, { replayClass: 'replay_safe' });
-          enqueueCiNotify = async (target, checks) => {
-            if (ctx.enqueueOutbox) {
-              ctx.enqueueOutbox(
-                'ci_watch.notify',
-                { target, ...(checks ? { checks } : {}) },
-                { replayClass: 'replay_safe' },
-              );
-              return;
-            }
-            await deps.onCiFailure?.(target, checks);
-          };
-          ctx.registerHttpRoute?.({
-            method: 'POST',
-            path: '/api/webhooks/gitlab',
-            auth: 'public',
-            description: 'Verified GitLab CI webhook receiver (X-Gitlab-Token)',
-            handler: async (req) => {
-              const expectedToken =
-                (await resolveSecretAsync('GITLAB_WEBHOOK_SECRET'))
-                ?? (await resolveSecretAsync('gitlab.webhookSecret'));
-              if (!expectedToken) {
-                return { status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: 'GitLab webhook secret is not configured' } };
-              }
-              const presentedToken = headerCI(req.headers, 'x-gitlab-token');
-              if (!presentedToken || !timingSafeStringEqual(presentedToken, expectedToken)) {
-                return { status: 401, body: { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid X-Gitlab-Token header' } };
-              }
-              const payload = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-                ? (req.body as Record<string, unknown>)
-                : null;
-              if (!payload) {
-                return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: 'Expected JSON object payload' } };
-              }
-              const project = payload['project'] && typeof payload['project'] === 'object'
-                ? (payload['project'] as Record<string, unknown>)
-                : undefined;
-              const pathWithNs = typeof project?.['path_with_namespace'] === 'string'
-                ? project['path_with_namespace'].trim()
-                : '';
-              const slashIdx = pathWithNs.lastIndexOf('/');
-              const owner = slashIdx > 0 ? pathWithNs.slice(0, slashIdx) : '';
-              const repo = slashIdx > 0 ? pathWithNs.slice(slashIdx + 1) : '';
-              const objAttrs = payload['object_attributes'] && typeof payload['object_attributes'] === 'object'
-                ? (payload['object_attributes'] as Record<string, unknown>)
-                : undefined;
-              const ref = (typeof objAttrs?.['ref'] === 'string' && objAttrs['ref'].trim())
-                || (typeof payload['ref'] === 'string' && payload['ref'].trim())
-                || '';
-              const rawStatus = (typeof objAttrs?.['status'] === 'string' && objAttrs['status'])
-                || (typeof payload['build_status'] === 'string' && payload['build_status'])
-                || 'pending';
-              const rawExcerpt = typeof objAttrs?.['failure_reason'] === 'string'
-                ? objAttrs['failure_reason']
-                : typeof payload['build_failure_reason'] === 'string'
-                  ? payload['build_failure_reason']
-                  : undefined;
-              let safeExcerpt: string | undefined;
-              let excerptHeld = false;
-              if (rawExcerpt && deps.screenUntrustedContent) {
-                const screened = await deps.screenUntrustedContent(`gitlab-webhook:${pathWithNs || 'unknown'}`, rawExcerpt);
-                if (screened.held) {
-                  excerptHeld = true;
-                  safeExcerpt = undefined;
-                } else {
-                  safeExcerpt = screened.text;
-                }
-              } else {
-                safeExcerpt = rawExcerpt;
-              }
-              let matchedCount = 0;
-              let newlyFailingCount = 0;
-              if (activeCiWatch && owner && repo && ref) {
-                const mapped = mapGitLabStatusToCiCheck(rawStatus);
-                const rawCheckName =
-                  (typeof payload['build_name'] === 'string' && payload['build_name'].trim())
-                  || (typeof objAttrs?.['id'] === 'number' ? `gitlab-pipeline-${objAttrs['id']}` : 'gitlab-pipeline');
-                let checkName = rawCheckName;
-                if (deps.screenUntrustedContent) {
-                  const screenedName = await deps.screenUntrustedContent(`gitlab-webhook-name:${pathWithNs || 'unknown'}`, rawCheckName);
-                  if (screenedName.held) {
-                    excerptHeld = true;
-                    checkName = 'gitlab-pipeline';
-                  } else {
-                    checkName = screenedName.text;
-                  }
-                }
-                const isCompleteGitLabPipeline = payload['object_kind'] === 'pipeline';
-                let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
-                try {
-                  ingested = activeCiWatch.ingestWebhookCheckEvent({
-                    forge: 'gitlab',
-                    owner,
-                    repo,
-                    ref,
-                    ...(isCompleteGitLabPipeline ? { complete: true } : {}),
-                    checks: [{
-                      name: checkName,
-                      status: mapped.status,
-                      conclusion: mapped.conclusion,
-                      ...(typeof objAttrs?.['url'] === 'string' ? { detailsUrl: objAttrs['url'] } : {}),
-                      ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
-                    }],
-                  });
-                } catch (err) {
-                  if (isCiWatchValidationError(err)) {
-                    return {
-                      status: 400,
-                      body: { ok: false, code: 'INVALID_WEBHOOK', message: err.message },
-                    };
-                  }
-                  throw err;
-                }
-                matchedCount = ingested.matched.length;
-                newlyFailingCount = ingested.newlyFailing.length;
-                if (!excerptHeld) {
-                  for (const failingTarget of ingested.newlyFailing) {
-                    await dispatchCiFailure(failingTarget, ingested.checks);
-                  }
-                }
-              }
-              return {
-                status: 200,
-                body: { ok: true, forge: 'gitlab', matchedWatches: matchedCount, newlyFailing: newlyFailingCount, quarantined: excerptHeld },
-              };
-            },
-          });
-          ctx.registerHttpRoute?.({
-            method: 'POST',
-            path: '/api/webhooks/forgejo',
-            auth: 'public',
-            description: 'Verified Forgejo/Gitea HMAC-SHA256 webhook receiver',
-            handler: async (req) => {
-              const secret =
-                (await resolveSecretAsync('FORGEJO_WEBHOOK_SECRET'))
-                ?? (await resolveSecretAsync('forgejo.webhookSecret'));
-              if (!secret) {
-                return { status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: 'Forgejo webhook secret is not configured' } };
-              }
-              const sigHeader =
-                headerCI(req.headers, 'x-forgejo-signature')
-                || headerCI(req.headers, 'x-gitea-signature')
-                || headerCI(req.headers, 'x-hub-signature-256');
-              const rawBody = req.rawBody ?? '';
-              if (!sigHeader || !verifyForgejoWebhookSignature(secret, rawBody, sigHeader)) {
-                return { status: 401, body: { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid Forgejo webhook HMAC signature' } };
-              }
-              const payload = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-                ? (req.body as Record<string, unknown>)
-                : null;
-              if (!payload) {
-                return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: 'Expected JSON object payload' } };
-              }
-              const repoObj = payload['repository'] && typeof payload['repository'] === 'object'
-                ? (payload['repository'] as Record<string, unknown>)
-                : undefined;
-              const ownerObj = repoObj?.['owner'] && typeof repoObj['owner'] === 'object'
-                ? (repoObj['owner'] as Record<string, unknown>)
-                : undefined;
-              const fullName = typeof repoObj?.['full_name'] === 'string' ? repoObj['full_name'].trim() : '';
-              const [fullOwner, fullRepo] = fullName.includes('/') ? fullName.split('/', 2) : ['', ''];
-              const owner = (typeof ownerObj?.['login'] === 'string' && ownerObj['login'])
-                || (typeof ownerObj?.['username'] === 'string' && ownerObj['username'])
-                || fullOwner
-                || '';
-              const repo = (typeof repoObj?.['name'] === 'string' && repoObj['name']) || fullRepo || '';
-              const ref =
-                (typeof payload['branch'] === 'string' && payload['branch'].trim())
-                || (typeof payload['sha'] === 'string' && payload['sha'].trim())
-                || (typeof payload['ref'] === 'string' && payload['ref'].replace(/^refs\/heads\//, '').trim())
-                || '';
-              const rawState =
-                (typeof payload['state'] === 'string' && payload['state'])
-                || (typeof payload['status'] === 'string' && payload['status'])
-                || 'pending';
-              const rawExcerpt = typeof payload['description'] === 'string' ? payload['description'] : undefined;
-              let safeExcerpt: string | undefined;
-              let excerptHeld = false;
-              if (rawExcerpt && deps.screenUntrustedContent) {
-                const screened = await deps.screenUntrustedContent(`forgejo-webhook:${owner}/${repo}`, rawExcerpt);
-                if (screened.held) {
-                  excerptHeld = true;
-                  safeExcerpt = undefined;
-                } else {
-                  safeExcerpt = screened.text;
-                }
-              } else {
-                safeExcerpt = rawExcerpt;
-              }
-              let matchedCount = 0;
-              let newlyFailingCount = 0;
-              if (activeCiWatch && owner && repo && ref) {
-                const mapped = mapForgejoStatusToCiCheck(rawState);
-                const rawCheckName =
-                  (typeof payload['context'] === 'string' && payload['context'].trim())
-                  || 'forgejo-status';
-                let checkName = rawCheckName;
-                if (deps.screenUntrustedContent) {
-                  const screenedName = await deps.screenUntrustedContent(`forgejo-webhook-name:${owner}/${repo}`, rawCheckName);
-                  if (screenedName.held) {
-                    excerptHeld = true;
-                    checkName = 'forgejo-status';
-                  } else {
-                    checkName = screenedName.text;
-                  }
-                }
-                let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
-                try {
-                  ingested = activeCiWatch.ingestWebhookCheckEvent({
-                    forge: 'forgejo',
-                    owner,
-                    repo,
-                    ref,
-                    checks: [{
-                      name: checkName,
-                      status: mapped.status,
-                      conclusion: mapped.conclusion,
-                      ...(typeof payload['target_url'] === 'string' ? { detailsUrl: payload['target_url'] } : {}),
-                      ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
-                    }],
-                  });
-                } catch (err) {
-                  if (isCiWatchValidationError(err)) {
-                    return {
-                      status: 400,
-                      body: { ok: false, code: 'INVALID_WEBHOOK', message: err.message },
-                    };
-                  }
-                  throw err;
-                }
-                matchedCount = ingested.matched.length;
-                newlyFailingCount = ingested.newlyFailing.length;
-                if (!excerptHeld) {
-                  for (const failingTarget of ingested.newlyFailing) {
-                    await dispatchCiFailure(failingTarget, ingested.checks);
-                  }
-                }
-              }
-              return {
-                status: 200,
-                body: { ok: true, forge: 'forgejo', matchedWatches: matchedCount, newlyFailing: newlyFailingCount, quarantined: excerptHeld },
-              };
-            },
-          });
-        },
-        dispose: async () => {
-          enqueueCiNotify = null;
-          activeCiWatch = null;
-          await inner.dispose?.();
-        },
-      };
     }),
     entry('mod-workflows', async () => {
       const { createWorkflowsModule } = await import('@goodvibes/mod-workflows');
@@ -1326,7 +1009,7 @@ export function createDefaultOptInCatalog(deps: {
         ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
       }), {
         isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
+        isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         ...(isBrowserNeverRun ? { isNeverRun: isBrowserNeverRun } : {}),
         taintLedger: deps.taintLedger,
@@ -1387,7 +1070,7 @@ export function createDefaultOptInCatalog(deps: {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
+        isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         getExtraSecrets: deps.getExtraSecrets,
       });
@@ -1430,7 +1113,7 @@ export function createDefaultOptInCatalog(deps: {
         judgmentPort: deps.judgmentPort,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
+        isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         pollIntervalMs: deps.emailPollIntervalMs ?? 60_000,
         ...(deps.onEmailTriageNotice ? {
@@ -1452,7 +1135,7 @@ export function createDefaultOptInCatalog(deps: {
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
+        isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
       }));
     }),
@@ -1479,7 +1162,7 @@ export function createDefaultOptInCatalog(deps: {
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
         isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
+        isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
@@ -1505,11 +1188,12 @@ export function createDefaultOptInCatalog(deps: {
           vaultSecretResolverAsync,
           secretStore: resolvedSecretPort,
           db: deps.db,
+          isKnownSession: resolveEffectiveIsKnownSession(),
         }),
         {
           isNonOwnerSession: deps.isNonOwnerSession,
           isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
-          isKnownSession: deps.isKnownSession,
+          isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
           exposure: effectiveExposure,
         },
@@ -1521,7 +1205,7 @@ export function createDefaultOptInCatalog(deps: {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
+        isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         getExtraSecrets: deps.getExtraSecrets,
       });
@@ -1532,7 +1216,7 @@ export function createDefaultOptInCatalog(deps: {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
+        isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         getExtraSecrets: deps.getExtraSecrets,
       });
@@ -1545,7 +1229,7 @@ export function createDefaultOptInCatalog(deps: {
         exposure: effectiveExposure,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
+        isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         judgmentPort: deps.judgmentPort,
         getExtraSecrets: deps.getExtraSecrets,
@@ -1556,19 +1240,14 @@ export function createDefaultOptInCatalog(deps: {
       });
     }),
     entry('mod-channels', async () => {
-      const {
-        createChannelsModule,
-        parseWhatsAppWebhookMessages,
-        verifySlackWebhookSignature,
-        verifyWhatsAppChallenge,
-        verifyWhatsAppWebhookSignature,
-      } = await import('@goodvibes/mod-channels');
-      let enqueueChannelOutbound: ((channelId: string, text: string) => Promise<void>) | null = null;
-      const inner = wrapModuleWithWarmSecrets(createChannelsModule(deps.db, effectiveExposure, undefined, {
+      const { createChannelsModule } = await import('@goodvibes/mod-channels');
+      return wrapModuleWithWarmSecrets(createChannelsModule(deps.db, effectiveExposure, undefined, {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
+        warmSecrets: warmExternalSecrets,
+        resolveHomeAssistantBaseUrl,
         getExtraSecrets: deps.getExtraSecrets,
         onInboundMessage: deps.onChannelInbound,
         onPaymentReplyOffer: async (replyText) => {
@@ -1576,213 +1255,16 @@ export function createDefaultOptInCatalog(deps: {
           const res = await activePayments.windows.offerOwnerReply({ replyText, transport: 'paired-channel' });
           return { handled: res.handled };
         },
-        onHealthAlert: async (alert) => {
-          if (!activeChannels || alert.notifyChannelId === alert.failedChannelId) return;
-          if (enqueueChannelOutbound) {
-            await enqueueChannelOutbound(alert.notifyChannelId, alert.message);
-            return;
-          }
-          await activeChannels.send(alert.notifyChannelId, alert.message, { skipDlq: true }).catch(() => {});
-        },
-        onReady: (mgr) => {
-          activeChannels = mgr;
-          deps.onChannelsReady?.(mgr);
-        },
+        onReady: deps.onChannelsReady,
         ...(deps.onHomeAssistantTurn ? { onHomeAssistantTurn: deps.onHomeAssistantTurn } : {}),
         ...(deps.isHomeAssistantDevicePaired ? { isHomeAssistantDevicePaired: deps.isHomeAssistantDevicePaired } : {}),
         ...(deps.getCallerPrincipal ? { getCallerPrincipal: deps.getCallerPrincipal } : {}),
         taintLedger: deps.taintLedger,
         isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
         isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
+        isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
       }));
-      return {
-        manifest: inner.manifest,
-        setup: async (ctx: ModuleContext) => {
-          await inner.setup(ctx);
-          ctx.registerOutboxHandler?.('channels.outbound', async (payload) => {
-            if (!activeChannels || !payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-            const rec = payload as Record<string, unknown>;
-            const channelId = typeof rec['channelId'] === 'string' ? rec['channelId'].trim() : '';
-            const text = typeof rec['text'] === 'string' ? rec['text'] : '';
-            if (!channelId || !text) return;
-            await warmExternalSecrets();
-            await activeChannels.send(channelId, text, { skipDlq: true, throwOnUndelivered: true });
-          }, { replayClass: 'replay_safe' });
-          enqueueChannelOutbound = async (channelId, text) => {
-            if (ctx.enqueueOutbox) {
-              ctx.enqueueOutbox('channels.outbound', { channelId, text }, { replayClass: 'replay_safe' });
-              return;
-            }
-            if (activeChannels) {
-              await activeChannels.send(channelId, text, { skipDlq: true }).catch(() => {});
-            }
-          };
-          ctx.registerHttpRoute?.({
-            method: 'POST',
-            path: '/api/webhooks/slack',
-            auth: 'public',
-            description: 'Verified Slack Events API webhook receiver (HMAC-SHA256)',
-            handler: async (req) => {
-              const signingSecret =
-                (await resolveSecretAsync('SLACK_SIGNING_SECRET'))
-                ?? (await resolveSecretAsync('slack.signingSecret'));
-              if (!signingSecret) {
-                return { status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: 'SLACK_SIGNING_SECRET is not configured' } };
-              }
-              const ts = headerCI(req.headers, 'x-slack-request-timestamp');
-              const sig = headerCI(req.headers, 'x-slack-signature');
-              const rawBody = req.rawBody ?? '';
-              if (!ts || !sig || !verifySlackWebhookSignature({ signingSecret, timestampSec: ts, rawBody, signatureHeader: sig })) {
-                return { status: 401, body: { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid Slack X-Slack-Signature' } };
-              }
-              const payload = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-                ? (req.body as Record<string, unknown>)
-                : null;
-              if (!payload) {
-                return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: 'Expected JSON object payload' } };
-              }
-              if (payload['type'] === 'url_verification' && typeof payload['challenge'] === 'string') {
-                return { status: 200, body: { challenge: payload['challenge'] } };
-              }
-              const SLACK_WEBHOOK_ALLOWED_SUBTYPES: ReadonlySet<string> = new Set(['file_share', 'thread_broadcast']);
-              let accepted = 0;
-              if (payload['type'] === 'event_callback' && payload['event'] && typeof payload['event'] === 'object' && !Array.isArray(payload['event'])) {
-                const ev = payload['event'] as Record<string, unknown>;
-                const evType = typeof ev['type'] === 'string' ? ev['type'] : '';
-                const text = typeof ev['text'] === 'string' ? ev['text'].trim() : '';
-                const rawSubtype = ev['subtype'];
-                const disallowedSubtype =
-                  rawSubtype !== undefined
-                  && (typeof rawSubtype !== 'string' || !SLACK_WEBHOOK_ALLOWED_SUBTYPES.has(rawSubtype));
-                const isBot = Boolean(ev['bot_id']) || disallowedSubtype;
-                const slackChannel = typeof ev['channel'] === 'string' ? ev['channel'].trim() : '';
-                const sender = typeof ev['user'] === 'string' ? ev['user'].trim() : '';
-                if (!isBot && text && slackChannel && sender && (evType === 'message' || evType === 'app_mention')) {
-                  const clientMsgId = typeof ev['client_msg_id'] === 'string' ? ev['client_msg_id'].trim() : '';
-                  const eventTs = typeof ev['ts'] === 'string' ? ev['ts'].trim() : '';
-                  const eventId = typeof payload['event_id'] === 'string' ? payload['event_id'].trim() : '';
-                  // Prioritize client_msg_id -> (channel, ts) -> event_id so dual `message` + `app_mention`
-                  // deliveries for the same Slack message deduplicate cleanly (matching startSlackSocketMode).
-                  const stableExternalId = clientMsgId
-                    ? `slack_cmsg_${clientMsgId}`
-                    : eventTs
-                      ? `slack_ts_${slackChannel}_${eventTs}`
-                      : eventId
-                        ? `slack_ev_${eventId}`
-                        : undefined;
-                  if (activeChannels) {
-                    const profiles = activeChannels
-                      .listProfiles()
-                      .filter((p) => p.kind === 'slack' && p.enabled && !/^https?:\/\//i.test(p.target.trim()));
-                    const matched = profiles.find((p) => p.target.trim() === slackChannel);
-                    if (matched) {
-                      try {
-                        activeChannels.receiveInbound({
-                          channelId: matched.id,
-                          sender,
-                          content: text,
-                          ...(stableExternalId ? { externalMessageId: stableExternalId } : {}),
-                        });
-                        accepted += 1;
-                      } catch (err) {
-                        if (!(err instanceof Error && /Duplicate inbound channel message/i.test(err.message))) {
-                          throw err;
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-              return { status: 200, body: { ok: true, accepted } };
-            },
-          });
-          ctx.registerHttpRoute?.({
-            method: 'GET',
-            path: '/api/webhooks/whatsapp',
-            auth: 'public',
-            description: 'WhatsApp Cloud API webhook verification challenge',
-            handler: async (req) => {
-              const expectedVerifyToken =
-                (await resolveSecretAsync('WHATSAPP_VERIFY_TOKEN'))
-                ?? (await resolveSecretAsync('whatsapp.verifyToken'));
-              if (!expectedVerifyToken) {
-                return { status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: 'WHATSAPP_VERIFY_TOKEN is not configured' } };
-              }
-              const challenge = verifyWhatsAppChallenge({
-                mode: req.query?.['hub.mode'],
-                token: req.query?.['hub.verify_token'],
-                challenge: req.query?.['hub.challenge'],
-                expectedVerifyToken,
-              });
-              if (!challenge) {
-                return { status: 403, body: { ok: false, code: 'FORBIDDEN', message: 'Invalid WhatsApp webhook verification challenge' } };
-              }
-              return { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' }, body: challenge };
-            },
-          });
-          ctx.registerHttpRoute?.({
-            method: 'POST',
-            path: '/api/webhooks/whatsapp',
-            auth: 'public',
-            description: 'Verified WhatsApp Cloud API HMAC-SHA256 webhook receiver',
-            handler: async (req) => {
-              const appSecret =
-                (await resolveSecretAsync('WHATSAPP_APP_SECRET'))
-                ?? (await resolveSecretAsync('whatsapp.appSecret'));
-              if (!appSecret) {
-                return { status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: 'WHATSAPP_APP_SECRET is not configured' } };
-              }
-              const sig = headerCI(req.headers, 'x-hub-signature-256');
-              const rawBody = req.rawBody ?? '';
-              if (!sig || !verifyWhatsAppWebhookSignature(appSecret, rawBody, sig)) {
-                return { status: 401, body: { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid WhatsApp X-Hub-Signature-256' } };
-              }
-              let accepted = 0;
-              if (activeChannels) {
-                const profiles = activeChannels.listProfiles().filter((p) => p.kind === 'whatsapp' && p.enabled);
-                if (profiles.length > 0) {
-                  for (const prof of profiles) {
-                    try {
-                      const ingested = await activeChannels.ingestWhatsAppWebhookAsync(
-                        prof.id,
-                        rawBody,
-                        sig,
-                        undefined,
-                        { resolvedAppSecret: appSecret },
-                      );
-                      accepted += ingested.length;
-                    } catch (err) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (/signature/i.test(msg)) {
-                        return { status: 401, body: { ok: false, code: 'INVALID_SIGNATURE', message: msg } };
-                      }
-                      if (/json|payload/i.test(msg)) {
-                        return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: msg } };
-                      }
-                      if (/not configured|external secret reference/i.test(msg)) {
-                        return { status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: msg } };
-                      }
-                      // Profile-level filter mismatch or duplicate
-                    }
-                  }
-                } else {
-                  const parsed = parseWhatsAppWebhookMessages(req.body);
-                  accepted = parsed.length;
-                }
-              }
-              return { status: 200, body: { ok: true, accepted } };
-            },
-          });
-        },
-        dispose: async () => {
-          enqueueChannelOutbound = null;
-          activeChannels = null;
-          deps.onChannelsReady?.(null);
-          await inner.dispose?.();
-        },
-      };
     }),
     entry('mod-owner-profile', async () => {
       const { createOwnerProfileModule } = await import('@goodvibes/mod-owner-profile');
@@ -1796,16 +1278,7 @@ export function createDefaultOptInCatalog(deps: {
           exposure: effectiveExposure,
           isSessionExposed: (sid) => effectiveExposure.isExposed(sid),
           isNonOwnerSession: deps.isNonOwnerSession,
-          isKnownSession: deps.isKnownSession ?? ((sid) => {
-            try {
-              const row = deps.db.query<{ status: string }, [string]>(
-                'SELECT status FROM sessions WHERE id = ?',
-              ).get(sid);
-              return row !== null && row.status !== 'closed';
-            } catch {
-              return false;
-            }
-          }),
+          isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId ?? (() => requestPrincipalStorage.getStore()?.sessionId),
           judgmentPort: deps.judgmentPort,
           getExtraSecrets: deps.getExtraSecrets,
@@ -1848,7 +1321,7 @@ export function createDefaultOptInCatalog(deps: {
       return createSshModule(deps.db, undefined, {
         getExtraSecrets: deps.getExtraSecrets,
         isNonOwnerSession: deps.isNonOwnerSession,
-        isKnownSession: deps.isKnownSession,
+        isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         exposure: effectiveExposure,
         isSessionExposed: (sid: string) => effectiveExposure.isExposed(sid),
@@ -2186,7 +1659,7 @@ export function createDefaultOptInCatalog(deps: {
           hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
-          isKnownSession: deps.isKnownSession,
+          isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
         },
       ));
@@ -2201,7 +1674,7 @@ export function createDefaultOptInCatalog(deps: {
           hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
-          isKnownSession: deps.isKnownSession,
+          isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
         },
       ));
@@ -2216,7 +1689,7 @@ export function createDefaultOptInCatalog(deps: {
           hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
-          isKnownSession: deps.isKnownSession,
+          isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
         },
       ));
@@ -2231,7 +1704,7 @@ export function createDefaultOptInCatalog(deps: {
           hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
           taintLedger: deps.taintLedger,
           isNonOwnerSession: deps.isNonOwnerSession,
-          isKnownSession: deps.isKnownSession,
+          isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
         },
       ));

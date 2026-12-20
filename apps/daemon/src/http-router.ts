@@ -308,6 +308,21 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (url.pathname === '/api/preview/http' && req.method === 'GET') {
       return previewRoutes.handlePreviewHttpProxy(req, httpCtx, helpers);
     }
+    if (url.pathname.startsWith('/api/plugins/panel-html/')) {
+      if (req.method !== 'GET') {
+        return withCors(
+          new Response('Method Not Allowed', {
+            status: 405,
+            headers: {
+              allow: 'GET, OPTIONS',
+              'x-content-type-options': 'nosniff',
+              'cache-control': 'no-store',
+            },
+          }),
+        );
+      }
+      return previewRoutes.handlePluginPanelHtml(req, httpCtx, helpers);
+    }
     if (url.pathname === '/api/webhooks/github' && req.method === 'POST') {
       return webhookRoutes.handleGithubWebhook(req, helpers);
     }

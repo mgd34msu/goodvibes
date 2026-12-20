@@ -66,6 +66,7 @@ import {
 import {
   buildActivePluginStatus,
   buildInactivePluginStatus,
+  isBundleAllowedByPolicy,
   isInvalidSelectorIdentifier,
   isLiveActive,
   MAX_PLUGIN_DESCRIPTION_CHARS,
@@ -91,6 +92,7 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly trustStorePath: string;
   readonly allowThirdPartyPlugins: boolean;
   readonly allowUnverifiedTrusted: boolean;
+  readonly allowedPluginsSet?: ReadonlySet<string> | undefined;
   readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
   readonly statuses: Map<string, PluginRuntimeStatus>;
@@ -384,24 +386,40 @@ export async function performPluginReload(
   const trustStore = new PluginTrustStore(ctx.trustStorePath);
 
   // 3. Evaluate each installed plugin bundle
+  const setQuarantinedReceipt = (
+    receipt: InstalledBundleReceipt,
+    reason: string,
+    override?: { readonly id?: string; readonly displayName?: string; readonly version?: string; readonly trustTier?: PluginTrustTier },
+  ): void => {
+    const id = override?.id ?? receipt.id;
+    ctx.statuses.set(
+      id,
+      buildInactivePluginStatus({
+        id,
+        displayName: override?.displayName ?? receipt.name,
+        version: override?.version ?? receipt.version,
+        trustTier: override?.trustTier ?? 'untrusted',
+        state: 'quarantined',
+        reason,
+      }),
+    );
+  };
+
   for (const receipt of installed) {
     if (ctx.isDisposed()) break;
+
+    if (!isBundleAllowedByPolicy(receipt.id, 'plugin', ctx.allowedPluginsSet)) {
+      await deactivateAndUnloadPlugin(ctx, receipt.id);
+      if (ctx.isDisposed()) break;
+      setQuarantinedReceipt(receipt, 'managed_policy_not_allowed');
+      continue;
+    }
 
     const installDir = resolveConfinedInstallDir(ctx.ecosystemDir, receipt.installDir);
     if (!installDir) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
-      ctx.statuses.set(
-        receipt.id,
-        buildInactivePluginStatus({
-          id: receipt.id,
-          displayName: receipt.name,
-          version: receipt.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: 'unsafe_install_dir',
-        }),
-      );
+      setQuarantinedReceipt(receipt, 'unsafe_install_dir');
       continue;
     }
 
@@ -430,17 +448,7 @@ export async function performPluginReload(
     } catch (err) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
-      ctx.statuses.set(
-        receipt.id,
-        buildInactivePluginStatus({
-          id: receipt.id,
-          displayName: receipt.name,
-          version: receipt.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: `snapshot_failed: ${err instanceof Error ? err.message : String(err)}`,
-        }),
-      );
+      setQuarantinedReceipt(receipt, `snapshot_failed: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
 
@@ -448,18 +456,11 @@ export async function performPluginReload(
     if (!manifestRead.ok || manifestRead.manifest.id !== receipt.id) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
-      ctx.statuses.set(
-        receipt.id,
-        buildInactivePluginStatus({
-          id: receipt.id,
-          displayName: receipt.name,
-          version: receipt.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: manifestRead.ok
-            ? `Bundle manifest id "${manifestRead.manifest.id}" does not match installed receipt "${receipt.id}".`
-            : manifestRead.reason,
-        }),
+      setQuarantinedReceipt(
+        receipt,
+        manifestRead.ok
+          ? `Bundle manifest id "${manifestRead.manifest.id}" does not match installed receipt "${receipt.id}".`
+          : manifestRead.reason,
       );
       continue;
     }
@@ -469,17 +470,7 @@ export async function performPluginReload(
     if (!entryRes.ok) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
-      ctx.statuses.set(
-        manifest.id,
-        buildInactivePluginStatus({
-          id: manifest.id,
-          displayName: manifest.name,
-          version: manifest.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: entryRes.reason,
-        }),
-      );
+      setQuarantinedReceipt(receipt, entryRes.reason, { id: manifest.id, displayName: manifest.name, version: manifest.version });
       continue;
     }
     const entryFile = entryRes.entry;
@@ -498,17 +489,7 @@ export async function performPluginReload(
             : resolvedTrust.unappliedTier === 'unbound'
               ? 'trust_unbound'
               : 'untrusted';
-      ctx.statuses.set(
-        manifest.id,
-        buildInactivePluginStatus({
-          id: manifest.id,
-          displayName: manifest.name,
-          version: manifest.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: quarantineReason,
-        }),
-      );
+      setQuarantinedReceipt(receipt, quarantineReason, { id: manifest.id, displayName: manifest.name, version: manifest.version });
       continue;
     }
 
@@ -1281,6 +1262,8 @@ export async function performPluginReload(
               pluginId: manifest.id,
               id: panel.id,
               title: panel.title.slice(0, MAX_PLUGIN_PANEL_TITLE_CHARS),
+              ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
+              ...(panel.description !== undefined ? { description: panel.description } : {}),
               hasActions: panel.hasActions,
               render: async (width, height) => {
                 if (unloadState.unloaded) {

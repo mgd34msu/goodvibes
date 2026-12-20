@@ -1,10 +1,24 @@
+import type { SlashCommandContext } from './commands.ts';
+import {
+  extractPluginPanelsFromList,
+  formatPluginPanelActionResult,
+  formatPluginPanelList,
+  formatRenderedPluginPanel,
+  type RenderedPluginPanelData,
+} from './plugin-command.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 export interface ParsedPluginNotifyEvent {
   readonly pluginId: string;
   readonly kind: string;
+  readonly key?: string | undefined;
   readonly level: string;
   readonly message: string;
+}
+
+export interface ParsedPluginChangedEvent {
+  readonly pluginId?: string | undefined;
+  readonly action?: string | undefined;
 }
 
 export interface ParsedPluginPromptEvent {
@@ -20,14 +34,38 @@ export function parsePluginNotifyEvent(rawEvent: unknown): ParsedPluginNotifyEve
   if (!rawEvent || typeof rawEvent !== 'object' || Array.isArray(rawEvent)) return null;
   const rec = rawEvent as Record<string, unknown>;
   if (rec['type'] !== 'plugin.notify') return null;
+  const kind = typeof rec['kind'] === 'string' && rec['kind'].trim() ? rec['kind'].trim().toLowerCase() : 'notify';
   const message = typeof rec['message'] === 'string' ? rec['message'] : '';
-  if (!message.trim()) return null;
+  const isSlotUpdate = kind === 'status' || kind === 'widget';
+  if (!isSlotUpdate && !message.trim()) return null;
   const pluginId = typeof rec['pluginId'] === 'string' && rec['pluginId'].trim()
     ? rec['pluginId'].trim()
     : 'plugin';
-  const kind = typeof rec['kind'] === 'string' && rec['kind'].trim() ? rec['kind'].trim() : 'notify';
+  const key = typeof rec['key'] === 'string' && rec['key'].trim() ? rec['key'].trim() : undefined;
   const level = typeof rec['level'] === 'string' && rec['level'].trim() ? rec['level'].trim().toLowerCase() : 'info';
-  return { pluginId, kind, level, message };
+  return {
+    pluginId,
+    kind,
+    ...(key !== undefined ? { key } : {}),
+    level,
+    message,
+  };
+}
+
+export function parsePluginChangedEvent(rawEvent: unknown): ParsedPluginChangedEvent | null {
+  if (!rawEvent || typeof rawEvent !== 'object' || Array.isArray(rawEvent)) return null;
+  const rec = rawEvent as Record<string, unknown>;
+  if (rec['type'] !== 'plugin.changed') return null;
+  const pluginId = typeof rec['pluginId'] === 'string' && rec['pluginId'].trim()
+    ? rec['pluginId'].trim()
+    : undefined;
+  const action = typeof rec['action'] === 'string' && rec['action'].trim()
+    ? rec['action'].trim().toLowerCase()
+    : undefined;
+  return {
+    ...(pluginId !== undefined ? { pluginId } : {}),
+    ...(action !== undefined ? { action } : {}),
+  };
 }
 
 export function parsePluginPromptEvent(rawEvent: unknown): ParsedPluginPromptEvent | null {
@@ -102,4 +140,62 @@ export function parsePluginPromptAnswer(
     return { cancelled: false, invalidReason: `Choose 1-${choices.length} or a listed option (or empty to cancel).` };
   }
   return { cancelled: false, value: rawLine };
+}
+
+/** Shared slash-command handler for `/panels` (opens TUI Panels modal when argumentless). */
+export async function runPanelsSlashCommand(args: readonly string[], ctx: SlashCommandContext): Promise<void> {
+  const panelId = args[0]?.trim();
+  const actionId = args[1]?.trim();
+  if (!panelId && ctx.openWorkspaceModal) {
+    await ctx.openWorkspaceModal('panels');
+    return;
+  }
+  const rawCols = typeof process.stdout.columns === 'number' && Number.isFinite(process.stdout.columns)
+    ? process.stdout.columns
+    : 80;
+  const rawRows = typeof process.stdout.rows === 'number' && Number.isFinite(process.stdout.rows)
+    ? process.stdout.rows
+    : 24;
+  const width = Math.max(40, Math.min(200, Math.floor(rawCols)));
+  const height = Math.max(10, Math.min(80, Math.floor(rawRows)));
+
+  if (!panelId) {
+    const res = await ctx.client.call<Record<string, unknown>>('plugins.list', {});
+    ctx.write(formatPluginPanelList(extractPluginPanelsFromList(res), '/panels'));
+    return;
+  }
+  if (!actionId) {
+    const rendered = await ctx.client.call<RenderedPluginPanelData>('plugins.renderPanel', {
+      panelId,
+      width,
+      height,
+    });
+    ctx.write(formatRenderedPluginPanel(rendered, '/panels'));
+    return;
+  }
+  const extraPayloadRaw = args.slice(2).join(' ').trim();
+  let payload: unknown;
+  if (extraPayloadRaw) {
+    try {
+      payload = JSON.parse(extraPayloadRaw);
+    } catch {
+      payload = extraPayloadRaw;
+    }
+  }
+  const invoked = await ctx.client.call<Record<string, unknown>>('plugins.invokePanelAction', {
+    panelId,
+    actionId,
+    ...(payload !== undefined ? { payload } : {}),
+  });
+  ctx.write(formatPluginPanelActionResult(panelId, actionId, invoked));
+  try {
+    const updated = await ctx.client.call<RenderedPluginPanelData>('plugins.renderPanel', {
+      panelId,
+      width,
+      height,
+    });
+    ctx.write(formatRenderedPluginPanel(updated, '/panels'));
+  } catch {
+    // Panel may have been unregistered after invoking the action
+  }
 }

@@ -1,0 +1,767 @@
+import type { RenderedPluginPanelData } from '../../plugin-command.ts';
+import { sanitizeDisplayText } from '../ansi-sanitize.ts';
+import type { SurfaceLayer } from '../cell-grid.ts';
+import {
+  beginModal,
+  clipText,
+  drawList,
+  finishModal,
+  fitModalPresetHeight,
+  inset,
+  insetLines,
+  resolveKitTokens,
+  scrollCountText,
+  searchRow,
+  type InsetLine,
+  type KitHint,
+  type KitRow,
+} from '../surface-kit.ts';
+import type { TuiThemeTokens } from '../themes.ts';
+import { getDisplayWidth, wrapAnsiLine } from '../width.ts';
+
+// ---------------------------------------------------------------------------
+// 1. Plugins Manager Modal (`/plugins`)
+// ---------------------------------------------------------------------------
+
+export interface PluginModalEntry {
+  readonly id: string;
+  readonly name?: string | undefined;
+  readonly version?: string | undefined;
+  readonly state: string;
+  readonly trustTier: 'untrusted' | 'limited' | 'trusted' | string;
+  readonly reason?: string | undefined;
+  readonly toolCount?: number | undefined;
+  readonly commandCount?: number | undefined;
+  readonly panelCount?: number | undefined;
+  readonly hookCount?: number | undefined;
+  readonly providerCount?: number | undefined;
+  readonly channelCount?: number | undefined;
+  readonly capabilities?: readonly string[] | undefined;
+}
+
+export interface PluginBundleSummaryEntry {
+  readonly id: string;
+  readonly version: string;
+  readonly kind: string;
+  readonly trustTier: string;
+  readonly quarantined?: boolean | undefined;
+  readonly description?: string | undefined;
+}
+
+export type PluginManagerListItem =
+  | { readonly entryKind: 'plugin'; readonly plugin: PluginModalEntry }
+  | { readonly entryKind: 'bundle'; readonly bundle: PluginBundleSummaryEntry };
+
+export interface PluginConfirmAction {
+  readonly kind: 'unload' | 'trust';
+  readonly pluginId: string;
+  readonly targetTier?: 'untrusted' | 'limited' | 'trusted' | undefined;
+}
+
+export function filterPluginManagerItems(
+  plugins: readonly PluginModalEntry[],
+  bundles: readonly PluginBundleSummaryEntry[],
+  query: string,
+): PluginManagerListItem[] {
+  const q = sanitizeDisplayText(query).trim().toLowerCase();
+  const matches = (parts: readonly (string | undefined)[]): boolean => {
+    if (!q) return true;
+    return parts.some((p) => (p ? sanitizeDisplayText(p).toLowerCase().includes(q) : false));
+  };
+  const out: PluginManagerListItem[] = [];
+  for (const plugin of plugins) {
+    if (matches([plugin.id, plugin.name, plugin.state, plugin.trustTier, plugin.reason, plugin.version])) {
+      out.push({ entryKind: 'plugin', plugin });
+    }
+  }
+  for (const bundle of bundles) {
+    if (matches([bundle.id, bundle.kind, bundle.trustTier, bundle.version, bundle.description])) {
+      out.push({ entryKind: 'bundle', bundle });
+    }
+  }
+  return out;
+}
+
+function pluginStatusGlyph(state: string, tokens: TuiThemeTokens): { readonly mark: string; readonly fg: string } {
+  const lower = state.toLowerCase();
+  if (lower === 'active' || lower === 'loaded') return { mark: '●', fg: tokens.success };
+  if (lower === 'quarantined') return { mark: '▲', fg: tokens.warning };
+  if (lower === 'error' || lower === 'failed') return { mark: '✕', fg: tokens.error };
+  return { mark: '○', fg: tokens.textFaint };
+}
+
+function trustTierColor(tier: string, tokens: TuiThemeTokens): string {
+  const lower = tier.toLowerCase();
+  if (lower === 'trusted') return tokens.success;
+  if (lower === 'limited') return tokens.brand;
+  return tokens.warning;
+}
+
+export function buildPluginsManagerModal(input: {
+  readonly plugins: readonly PluginModalEntry[];
+  readonly bundles: readonly PluginBundleSummaryEntry[];
+  readonly query: string;
+  readonly selectedIndex: number;
+  readonly confirmAction?: PluginConfirmAction | undefined;
+  readonly statusNotice?: string | undefined;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const filtered = filterPluginManagerItems(input.plugins, input.bundles, input.query);
+  const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
+  const focused = filtered[clamped];
+
+  const activeCount = input.plugins.filter((p) => {
+    const st = p.state.toLowerCase();
+    return st === 'active' || st === 'loaded';
+  }).length;
+
+  const hints: KitHint[] = input.confirmAction
+    ? [['y/⏎', 'confirm'], ['n/esc', 'cancel']]
+    : [
+        ['↑↓', 'move'],
+        ['r', 'reload'],
+        ['u', 'unload'],
+        ['t', 'trust'],
+        ['ctrl+r', 'refresh'],
+        ['p', 'panels'],
+        ['esc', 'close'],
+      ];
+
+  const frame = beginModal(input.cols, input.rows, {
+    title: 'Plugins',
+    sub: `${activeCount}/${input.plugins.length} active · ${input.bundles.length} bundle${input.bundles.length === 1 ? '' : 's'}`,
+    hints,
+    height: fitModalPresetHeight(input.rows, 'workspace'),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+
+  const safeQuery = sanitizeDisplayText(input.query);
+  searchRow(frame, frame.top, safeQuery, 'Filter plugins or bundles by id, tier, or state', `${filtered.length} items`);
+
+  const bodyTop = frame.top + 2;
+  const rows: KitRow[] = [];
+  if (filtered.length === 0) {
+    rows.push({
+      label: input.plugins.length === 0 && input.bundles.length === 0
+        ? 'No plugins or bundles installed. Run `goodvibes plugin init` to create one.'
+        : 'No matching plugins or bundles.',
+      muted: true,
+    });
+  } else {
+    let addedPluginsHeader = false;
+    let addedBundlesHeader = false;
+    filtered.forEach((item, idx) => {
+      if (item.entryKind === 'plugin') {
+        if (!addedPluginsHeader) {
+          rows.push({ header: 'runtime plugins' });
+          addedPluginsHeader = true;
+        }
+        const p = item.plugin;
+        const safeId = sanitizeDisplayText(p.id);
+        const safeVer = p.version ? `@${sanitizeDisplayText(p.version)}` : '';
+        const safeState = sanitizeDisplayText(p.state);
+        const safeTier = sanitizeDisplayText(p.trustTier);
+        const glyph = pluginStatusGlyph(safeState, tokens);
+        rows.push({
+          mark: glyph.mark,
+          markFg: glyph.fg,
+          label: `${safeId}${safeVer}`,
+          desc: safeState,
+          right: safeTier,
+          rightFg: trustTierColor(safeTier, tokens),
+          selected: idx === clamped,
+          hitId: `plugin:${idx}`,
+        });
+      } else {
+        if (!addedBundlesHeader) {
+          rows.push({ header: 'installed bundles' });
+          addedBundlesHeader = true;
+        }
+        const b = item.bundle;
+        const safeId = sanitizeDisplayText(b.id);
+        const safeVer = sanitizeDisplayText(b.version);
+        const safeKind = sanitizeDisplayText(b.kind);
+        const safeTier = sanitizeDisplayText(b.trustTier);
+        rows.push({
+          mark: b.quarantined ? '▲' : '◆',
+          markFg: b.quarantined ? tokens.warning : tokens.info,
+          label: `${safeId}@${safeVer}`,
+          desc: b.quarantined ? `${safeKind} · quarantined` : safeKind,
+          right: safeTier,
+          rightFg: trustTierColor(safeTier, tokens),
+          selected: idx === clamped,
+          hitId: `plugin:${idx}`,
+        });
+      }
+    });
+  }
+
+  const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
+  if (twoCol) {
+    const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.56);
+    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
+    frame.hintRight = scrollCountText(res.above, res.below);
+
+    const detailX = listX1 + 3;
+    const detailW = Math.max(10, frame.r - detailX + 1);
+    const detailH = Math.max(4, frame.bottom - bodyTop + 1);
+    const p = inset(frame.canvas, detailX, bodyTop, detailW, detailH);
+    const lines: InsetLine[] = [];
+
+    if (input.confirmAction) {
+      const targetId = sanitizeDisplayText(input.confirmAction.pluginId);
+      const promptMsg = input.confirmAction.kind === 'unload'
+        ? `Confirm unload plugin "${targetId}"? (y/Enter to unload, n/Esc to cancel)`
+        : `Confirm trust tier "${sanitizeDisplayText(input.confirmAction.targetTier ?? 'limited')}" for "${targetId}"? (y/Enter confirm, n/Esc cancel)`;
+      lines.push({ text: promptMsg, style: { fg: tokens.warning, bold: true } });
+      lines.push({ text: '' });
+    } else if (input.statusNotice) {
+      lines.push({ text: `✓ ${sanitizeDisplayText(input.statusNotice)}`, style: { fg: tokens.success, bold: true } });
+      lines.push({ text: '' });
+    }
+
+    if (focused?.entryKind === 'plugin') {
+      const pl = focused.plugin;
+      const safeName = sanitizeDisplayText(pl.name || pl.id);
+      const safeId = sanitizeDisplayText(pl.id);
+      const safeState = sanitizeDisplayText(pl.state);
+      const safeTier = sanitizeDisplayText(pl.trustTier);
+      lines.push({ text: safeName, style: { fg: tokens.text, bold: true } });
+      lines.push({
+        text: `${safeId}${pl.version ? `@${sanitizeDisplayText(pl.version)}` : ''} · tier: ${safeTier}`,
+        style: { fg: trustTierColor(safeTier, tokens) },
+      });
+      lines.push({ text: `State: ${safeState}`, style: { fg: pluginStatusGlyph(safeState, tokens).fg } });
+      if (pl.reason) {
+        lines.push({ text: `Reason: ${sanitizeDisplayText(pl.reason)}`, style: { fg: tokens.warning } });
+      }
+      lines.push({ text: '' });
+      const counts = [
+        typeof pl.toolCount === 'number' ? `tools:${pl.toolCount}` : '',
+        typeof pl.commandCount === 'number' ? `cmds:${pl.commandCount}` : '',
+        typeof pl.panelCount === 'number' ? `panels:${pl.panelCount}` : '',
+        typeof pl.hookCount === 'number' ? `hooks:${pl.hookCount}` : '',
+        typeof pl.providerCount === 'number' ? `providers:${pl.providerCount}` : '',
+        typeof pl.channelCount === 'number' ? `channels:${pl.channelCount}` : '',
+      ].filter(Boolean);
+      if (counts.length > 0) {
+        lines.push({ text: `Surfaces: ${counts.join(' · ')}`, style: { fg: tokens.textMuted } });
+      }
+      if (pl.capabilities && pl.capabilities.length > 0) {
+        lines.push({
+          text: `Caps: ${pl.capabilities.map((c) => sanitizeDisplayText(c)).join(', ')}`,
+          style: { fg: tokens.textFaint },
+        });
+      }
+      lines.push({ text: '' });
+      lines.push({ text: 'Actions: r reload · u unload · t cycle trust · Ctrl+R refresh · p panels', style: { fg: tokens.textFaint } });
+    } else if (focused?.entryKind === 'bundle') {
+      const b = focused.bundle;
+      const safeId = sanitizeDisplayText(b.id);
+      const safeKind = sanitizeDisplayText(b.kind);
+      const safeTier = sanitizeDisplayText(b.trustTier);
+      lines.push({ text: `${safeId}@${sanitizeDisplayText(b.version)}`, style: { fg: tokens.text, bold: true } });
+      lines.push({ text: `Kind: ${safeKind} · Tier: ${safeTier}`, style: { fg: trustTierColor(safeTier, tokens) } });
+      if (b.quarantined) {
+        lines.push({ text: 'Quarantined: grant limited or verified trusted tier to activate.', style: { fg: tokens.warning } });
+      }
+      if (b.description) {
+        lines.push({ text: '' });
+        lines.push({ text: sanitizeDisplayText(b.description), style: { fg: tokens.textMuted } });
+      }
+      lines.push({ text: '' });
+      lines.push({ text: 'Actions: r reload · t cycle trust · Ctrl+R refresh', style: { fg: tokens.textFaint } });
+    } else {
+      lines.push({ text: 'Sandboxed QuickJS-WASM plugins & capability bundles.', style: { fg: tokens.textMuted } });
+      lines.push({ text: 'Press r to reload, Ctrl+R to refresh, or p to open Plugin Panels.', style: { fg: tokens.textFaint } });
+    }
+    insetLines(frame.canvas, p, p.l, p.top, lines);
+  } else {
+    let curTop = bodyTop;
+    const innerW = Math.max(1, frame.r - frame.l + 1);
+    const banner = input.confirmAction
+      ? `Confirm ${input.confirmAction.kind} "${sanitizeDisplayText(input.confirmAction.pluginId)}"? [y/n]`
+      : input.statusNotice
+        ? sanitizeDisplayText(input.statusNotice)
+        : undefined;
+    if (banner && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(banner, innerW), {
+        fg: input.confirmAction ? tokens.warning : tokens.success,
+        bold: true,
+      });
+      curTop += 1;
+    }
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    frame.hintRight = scrollCountText(res.above, res.below);
+  }
+
+  return finishModal(frame);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Declarative Plugin Panels Modal (`/panels`)
+// ---------------------------------------------------------------------------
+
+export interface PluginPanelModalEntry {
+  readonly pluginId: string;
+  readonly id: string;
+  readonly title: string;
+  readonly hasActions?: boolean | undefined;
+}
+
+export interface PanelInteractiveTarget {
+  readonly kind: 'action' | 'tab' | 'form-field' | 'form-submit';
+  readonly id: string;
+  readonly label: string;
+  readonly fieldIndex?: number | undefined;
+}
+
+export function getPanelKey(entry: PluginPanelModalEntry): string {
+  return entry.pluginId ? `${entry.pluginId}:${entry.id}` : entry.id;
+}
+
+/** Collect all focusable interactive targets (tabs, form fields + submit, actions) in deterministic order. */
+export function extractPanelInteractiveTargets(rendered: RenderedPluginPanelData | null): PanelInteractiveTarget[] {
+  const out: PanelInteractiveTarget[] = [];
+  const s = rendered?.structured;
+  if (!s) return out;
+  if (Array.isArray(s.tabs)) {
+    for (const tab of s.tabs) {
+      out.push({ kind: 'tab', id: tab.id, label: sanitizeDisplayText(tab.label) });
+    }
+  }
+  if (s.form && Array.isArray(s.form.fields) && s.form.fields.length > 0) {
+    s.form.fields.forEach((field, idx) => {
+      out.push({
+        kind: 'form-field',
+        id: field.name,
+        label: sanitizeDisplayText(field.label),
+        fieldIndex: idx,
+      });
+    });
+    out.push({
+      kind: 'form-submit',
+      id: s.form.actionId,
+      label: sanitizeDisplayText(s.form.submitLabel || 'Submit'),
+    });
+  }
+  if (Array.isArray(s.actions)) {
+    for (const act of s.actions) {
+      out.push({ kind: 'action', id: act.id, label: sanitizeDisplayText(act.label) });
+    }
+  }
+  return out;
+}
+
+function wrapSanitizedText(raw: string, maxW: number): string[] {
+  const safe = sanitizeDisplayText(raw);
+  const w = Math.max(4, maxW);
+  if (!safe) return [''];
+  const segs = wrapAnsiLine(safe, w);
+  return segs.length > 0 ? segs : [''];
+}
+
+function buildRenderedPanelContentLines(input: {
+  readonly rendered: RenderedPluginPanelData | null;
+  readonly loading?: boolean | undefined;
+  readonly error?: string | undefined;
+  readonly maxWidth: number;
+  readonly selectedActionIndex: number;
+  readonly activeTabId?: string | undefined;
+  readonly formEditing: boolean;
+  readonly formValues: Readonly<Record<string, string | boolean>>;
+  readonly tokens: TuiThemeTokens;
+}): InsetLine[] {
+  const { rendered, loading, error, maxWidth, selectedActionIndex, activeTabId, formEditing, formValues, tokens } = input;
+  const w = Math.max(6, maxWidth);
+  const lines: InsetLine[] = [];
+
+  if (loading && !rendered) {
+    lines.push({ text: 'Rendering plugin panel…', style: { fg: tokens.textMuted } });
+    return lines;
+  }
+  if (error) {
+    for (const seg of wrapSanitizedText(`Error: ${error}`, w)) {
+      lines.push({ text: seg, style: { fg: tokens.error, bold: true } });
+    }
+    return lines;
+  }
+  if (!rendered) {
+    lines.push({ text: 'Select a panel on the left to inspect its live content.', style: { fg: tokens.textMuted } });
+    return lines;
+  }
+
+  const s = rendered.structured;
+  const titleText = sanitizeDisplayText(s?.title || rendered.title || rendered.id || 'Plugin Panel');
+  lines.push({ text: clipText(titleText, w), style: { fg: tokens.text, bold: true } });
+
+  const targets = extractPanelInteractiveTargets(rendered);
+  const clampedTargetIdx = targets.length > 0 ? Math.max(0, Math.min(targets.length - 1, selectedActionIndex)) : -1;
+  const focusedTarget = clampedTargetIdx >= 0 ? targets[clampedTargetIdx] : undefined;
+
+  let renderedAnyWidget = false;
+
+  // 1. Tabs widget
+  if (s && Array.isArray(s.tabs) && s.tabs.length > 0) {
+    renderedAnyWidget = true;
+    const activeId = activeTabId ?? s.tabs.find((t) => t.active)?.id ?? s.tabs[0]?.id;
+    const tabTokens = s.tabs.map((tab) => {
+      const label = sanitizeDisplayText(tab.label);
+      const isFocused = focusedTarget?.kind === 'tab' && focusedTarget.id === tab.id;
+      const isActive = tab.id === activeId;
+      if (isFocused) return `▸[${label}]`;
+      return isActive ? `[${label}]` : ` ${label} `;
+    });
+    for (const seg of wrapAnsiLine(tabTokens.join(' '), w)) {
+      lines.push({ text: seg, style: { fg: tokens.brand, bold: true } });
+    }
+    lines.push({ text: '' });
+  }
+
+  // 2. Summary text
+  if (s && typeof s.text === 'string' && s.text.length > 0) {
+    renderedAnyWidget = true;
+    for (const seg of wrapSanitizedText(s.text, w)) {
+      lines.push({ text: seg, style: { fg: tokens.text } });
+    }
+    lines.push({ text: '' });
+  }
+
+  // 3. Metrics widget
+  if (s && Array.isArray(s.metrics) && s.metrics.length > 0) {
+    renderedAnyWidget = true;
+    lines.push({ text: '✦ metrics', style: { fg: tokens.primary, bold: true } });
+    for (const m of s.metrics) {
+      const label = sanitizeDisplayText(m.label);
+      const val = sanitizeDisplayText(m.value);
+      const toneColor = m.tone === 'good'
+        ? tokens.success
+        : m.tone === 'warn'
+          ? tokens.warning
+          : m.tone === 'bad'
+            ? tokens.error
+            : tokens.text;
+      lines.push({ text: clipText(`  ${label}: ${val}`, w), style: { fg: toneColor, bold: m.tone !== undefined && m.tone !== 'default' } });
+    }
+    lines.push({ text: '' });
+  }
+
+  // 4. Progress widget
+  if (s && Array.isArray(s.progress) && s.progress.length > 0) {
+    renderedAnyWidget = true;
+    lines.push({ text: '✦ progress', style: { fg: tokens.primary, bold: true } });
+    const barWidth = Math.max(6, Math.min(18, Math.floor(w * 0.3)));
+    for (const pr of s.progress) {
+      const safeMax = Number.isFinite(pr.max) && pr.max > 0 ? pr.max : 100;
+      const safeVal = Number.isFinite(pr.value) ? Math.max(0, Math.min(safeMax, pr.value)) : 0;
+      const ratio = safeVal / safeMax;
+      const filled = Math.round(ratio * barWidth);
+      const bar = `${'█'.repeat(filled)}${'░'.repeat(Math.max(0, barWidth - filled))}`;
+      const pct = Math.round(ratio * 100);
+      const label = sanitizeDisplayText(pr.label);
+      lines.push({ text: clipText(`  ${label}  ${bar}  ${pct}% (${safeVal}/${safeMax})`, w), style: { fg: tokens.info } });
+    }
+    lines.push({ text: '' });
+  }
+
+  // 5. Table widget
+  if (s && s.table && Array.isArray(s.table.columns) && s.table.columns.length > 0) {
+    renderedAnyWidget = true;
+    const cols = s.table.columns.map((c) => sanitizeDisplayText(c));
+    const colCount = cols.length;
+    const sepWidth = Math.max(0, (colCount - 1) * 3);
+    const colMaxW = Math.max(4, Math.floor((w - 2 - sepWidth) / colCount));
+    const colWidths = cols.map((c, idx) => {
+      let best = Math.min(colMaxW, Math.max(3, getDisplayWidth(c)));
+      for (const row of s.table!.rows.slice(0, 50)) {
+        const cell = sanitizeDisplayText(row[idx] ?? '');
+        best = Math.max(best, Math.min(colMaxW, getDisplayWidth(cell)));
+      }
+      return best;
+    });
+    const padCell = (text: string, width: number): string => {
+      const clipped = clipText(text, width);
+      const dw = getDisplayWidth(clipped);
+      return dw < width ? `${clipped}${' '.repeat(width - dw)}` : clipped;
+    };
+    const headerRow = cols.map((c, i) => padCell(c, colWidths[i] ?? 4)).join(' │ ');
+    const ruleRow = colWidths.map((cw) => '─'.repeat(cw)).join('─┼─');
+    lines.push({ text: clipText(`  ${headerRow}`, w), style: { fg: tokens.brand, bold: true } });
+    lines.push({ text: clipText(`  ${ruleRow}`, w), style: { fg: tokens.textFaint } });
+    for (const row of s.table.rows) {
+      const formatted = colWidths.map((cw, i) => padCell(sanitizeDisplayText(row[i] ?? ''), cw)).join(' │ ');
+      lines.push({ text: clipText(`  ${formatted}`, w), style: { fg: tokens.text } });
+    }
+    lines.push({ text: '' });
+  }
+
+  // 6. Markdown widget
+  if (s && typeof s.markdown === 'string' && s.markdown.trim().length > 0) {
+    renderedAnyWidget = true;
+    let inFence = false;
+    for (const rawLine of s.markdown.replace(/\r\n?/g, '\n').split('\n')) {
+      const cleanLine = sanitizeDisplayText(rawLine);
+      if (cleanLine.trimStart().startsWith('```')) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) {
+        lines.push({ text: clipText(`  │ ${cleanLine}`, w), style: { fg: tokens.info } });
+      } else if (/^#{1,3}\s+/.test(cleanLine)) {
+        const heading = cleanLine.replace(/^#{1,3}\s+/, '');
+        for (const seg of wrapAnsiLine(heading, w)) {
+          lines.push({ text: seg, style: { fg: tokens.brand, bold: true } });
+        }
+      } else if (/^\s*[-*]\s+/.test(cleanLine)) {
+        const bullet = `  • ${cleanLine.replace(/^\s*[-*]\s+/, '')}`;
+        for (const seg of wrapAnsiLine(bullet, w)) {
+          lines.push({ text: seg, style: { fg: tokens.textMuted } });
+        }
+      } else {
+        for (const seg of wrapAnsiLine(cleanLine, w)) {
+          lines.push({ text: seg, style: { fg: tokens.text } });
+        }
+      }
+    }
+    lines.push({ text: '' });
+  }
+
+  // 7. Sections widget
+  if (s && Array.isArray(s.sections) && s.sections.length > 0) {
+    renderedAnyWidget = true;
+    for (const sec of s.sections) {
+      if (sec.heading && sec.heading.trim()) {
+        lines.push({ text: clipText(`✦ ${sanitizeDisplayText(sec.heading.trim())}`, w), style: { fg: tokens.primary, bold: true } });
+      }
+      for (const rawPara of sec.body.replace(/\r\n?/g, '\n').split('\n')) {
+        for (const seg of wrapSanitizedText(rawPara, Math.max(4, w - 2))) {
+          lines.push({ text: `  ${seg}`, style: { fg: tokens.textMuted } });
+        }
+      }
+      lines.push({ text: '' });
+    }
+  }
+
+  // 8. Form widget
+  if (s && s.form && Array.isArray(s.form.fields) && s.form.fields.length > 0) {
+    renderedAnyWidget = true;
+    lines.push({ text: '✦ form', style: { fg: tokens.primary, bold: true } });
+    s.form.fields.forEach((field) => {
+      const isFocused = focusedTarget?.kind === 'form-field' && focusedTarget.id === field.name;
+      const prefix = isFocused ? '▸ ' : '  ';
+      const label = sanitizeDisplayText(field.label);
+      const rawVal = Object.hasOwn(formValues, field.name) ? formValues[field.name] : field.defaultValue;
+      let valDisplay: string;
+      if (field.kind === 'toggle') {
+        valDisplay = Boolean(rawVal) ? '[✓ on]' : '[○ off]';
+      } else if (field.kind === 'select') {
+        const chosen = typeof rawVal === 'string' && rawVal ? rawVal : (field.options?.[0] ?? '');
+        valDisplay = `‹ ${sanitizeDisplayText(chosen)} ›`;
+      } else {
+        const textVal = typeof rawVal === 'string' ? sanitizeDisplayText(rawVal) : '';
+        const placeholder = field.placeholder ? sanitizeDisplayText(field.placeholder) : 'enter text';
+        valDisplay = textVal
+          ? `${textVal}${isFocused && formEditing ? '▏' : ''}`
+          : isFocused && formEditing
+            ? '▏'
+            : `(${placeholder})`;
+      }
+      lines.push({
+        text: clipText(`${prefix}${label}: ${valDisplay}`, w),
+        style: { fg: isFocused ? tokens.brand : tokens.text, bold: isFocused },
+      });
+    });
+    const submitFocused = focusedTarget?.kind === 'form-submit';
+    const submitLabel = sanitizeDisplayText(s.form.submitLabel || 'Submit');
+    lines.push({
+      text: clipText(`${submitFocused ? '▸ ' : '  '}[ ${submitLabel} ]`, w),
+      style: { fg: submitFocused ? tokens.success : tokens.brand, bold: submitFocused },
+    });
+    lines.push({ text: '' });
+  }
+
+  // 9. Actions widget
+  if (s && Array.isArray(s.actions) && s.actions.length > 0) {
+    renderedAnyWidget = true;
+    lines.push({ text: '✦ actions', style: { fg: tokens.primary, bold: true } });
+    s.actions.forEach((act, idx) => {
+      const isFocused = focusedTarget?.kind === 'action' && focusedTarget.id === act.id;
+      const label = sanitizeDisplayText(act.label);
+      const fgColor = act.style === 'danger'
+        ? tokens.error
+        : act.style === 'primary'
+          ? tokens.brand
+          : isFocused
+            ? tokens.text
+            : tokens.textMuted;
+      lines.push({
+        text: clipText(`${isFocused ? '▸ ' : '  '}${idx + 1}. [${label}]`, w),
+        style: { fg: fgColor, bold: isFocused || act.style === 'primary' },
+      });
+    });
+    lines.push({ text: '' });
+  }
+
+  // 10. Sandboxed uiHtml notice (never render raw HTML in terminal)
+  if (s && typeof s.uiHtml === 'string' && s.uiHtml.trim().length > 0) {
+    renderedAnyWidget = true;
+    lines.push({
+      text: clipText('[Sandboxed HTML widget available in WebUI/Desktop view]', w),
+      style: { fg: tokens.textFaint },
+    });
+  }
+
+  // 11. Raw plain-text fallback
+  if (!renderedAnyWidget && typeof rendered.content === 'string' && rendered.content.length > 0) {
+    for (const rawLine of rendered.content.replace(/\r\n?/g, '\n').split('\n')) {
+      for (const seg of wrapSanitizedText(rawLine, w)) {
+        lines.push({ text: seg, style: { fg: tokens.text } });
+      }
+    }
+  } else if (!renderedAnyWidget) {
+    lines.push({ text: '(empty panel)', style: { fg: tokens.textFaint } });
+  }
+
+  return lines;
+}
+
+export function buildPanelsModal(input: {
+  readonly panels: readonly PluginPanelModalEntry[];
+  readonly selectedPanelIndex: number;
+  readonly renderedPanel: RenderedPluginPanelData | null;
+  readonly loading?: boolean | undefined;
+  readonly error?: string | undefined;
+  readonly scrollOffset: number;
+  readonly selectedActionIndex: number;
+  readonly activeTabId?: string | undefined;
+  readonly formEditing?: boolean | undefined;
+  readonly formValues?: Readonly<Record<string, string | boolean>> | undefined;
+  readonly statusNotice?: string | undefined;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const clampedPanelIdx = input.panels.length > 0
+    ? Math.max(0, Math.min(input.panels.length - 1, input.selectedPanelIndex))
+    : 0;
+  const activePanel = input.panels[clampedPanelIdx];
+  const formEditing = Boolean(input.formEditing);
+
+  const hints: KitHint[] = formEditing
+    ? [['⏎', 'done'], ['esc', 'cancel edit']]
+    : [
+        ['↑↓', 'panel'],
+        ['tab', 'action/field'],
+        ['⏎', 'run'],
+        ['pgup/dn', 'scroll'],
+        ['ctrl+r', 'refresh'],
+        ['esc', 'close'],
+      ];
+
+  const frame = beginModal(input.cols, input.rows, {
+    title: 'Plugin Panels',
+    sub: `${input.panels.length} panel${input.panels.length === 1 ? '' : 's'}`,
+    hints,
+    height: fitModalPresetHeight(input.rows, 'workspace'),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+
+  const bodyTop = frame.top;
+  const innerW = Math.max(1, frame.r - frame.l + 1);
+  const twoCol = !frame.canvas.compact && innerW >= 72;
+
+  const panelRows: KitRow[] = input.panels.length === 0
+    ? [{ label: 'No plugin panels registered.', muted: true }]
+    : input.panels.map((panel, idx) => ({
+        mark: panel.hasActions ? '⚡' : '◈',
+        markFg: panel.hasActions ? tokens.brand : tokens.info,
+        label: sanitizeDisplayText(panel.title || panel.id),
+        desc: sanitizeDisplayText(panel.pluginId),
+        selected: idx === clampedPanelIdx,
+        hitId: `panel:${idx}`,
+      }));
+
+  if (twoCol) {
+    const listW = Math.max(22, Math.min(34, Math.floor(innerW * 0.34)));
+    const listX1 = frame.l + listW - 1;
+    drawList(frame.canvas, { rows: panelRows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
+
+    const detailX = listX1 + 3;
+    const detailW = Math.max(10, frame.r - detailX + 1);
+    const detailH = Math.max(4, frame.bottom - bodyTop + 1);
+    const p = inset(frame.canvas, detailX, bodyTop, detailW, detailH);
+    const contentW = Math.max(6, p.r - p.l + 1);
+    const allLines: InsetLine[] = [];
+    if (input.statusNotice) {
+      allLines.push({ text: clipText(`✓ ${sanitizeDisplayText(input.statusNotice)}`, contentW), style: { fg: tokens.success, bold: true } });
+      allLines.push({ text: '' });
+    }
+    allLines.push(
+      ...buildRenderedPanelContentLines({
+        rendered: input.renderedPanel,
+        loading: input.loading,
+        error: input.error,
+        maxWidth: contentW,
+        selectedActionIndex: input.selectedActionIndex,
+        activeTabId: input.activeTabId,
+        formEditing,
+        formValues: input.formValues ?? {},
+        tokens,
+      }),
+    );
+
+    const visibleRows = Math.max(1, p.bottom - p.top + 1);
+    const maxScroll = Math.max(0, allLines.length - visibleRows);
+    const clampedScroll = Math.max(0, Math.min(maxScroll, Math.floor(input.scrollOffset)));
+    const slice = allLines.slice(clampedScroll, clampedScroll + visibleRows);
+    insetLines(frame.canvas, p, p.l, p.top, slice);
+    frame.hintRight = scrollCountText(clampedScroll, Math.max(0, allLines.length - clampedScroll - visibleRows));
+  } else {
+    let curTop = bodyTop;
+    if (activePanel && curTop <= frame.bottom) {
+      const headerLabel = `Panel ${clampedPanelIdx + 1}/${input.panels.length}: ${sanitizeDisplayText(activePanel.title || activePanel.id)}`;
+      frame.canvas.put(frame.l, curTop, clipText(headerLabel, innerW), { fg: tokens.brand, bold: true });
+      curTop += 1;
+    }
+    if (input.statusNotice && curTop <= frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(sanitizeDisplayText(input.statusNotice), innerW), { fg: tokens.success, bold: true });
+      curTop += 1;
+    }
+    const allLines = input.panels.length === 0
+      ? [{ text: 'No plugin panels registered.', style: { fg: tokens.textMuted } }]
+      : buildRenderedPanelContentLines({
+          rendered: input.renderedPanel,
+          loading: input.loading,
+          error: input.error,
+          maxWidth: innerW,
+          selectedActionIndex: input.selectedActionIndex,
+          activeTabId: input.activeTabId,
+          formEditing,
+          formValues: input.formValues ?? {},
+          tokens,
+        });
+    const visibleRows = Math.max(1, frame.bottom - curTop + 1);
+    const maxScroll = Math.max(0, allLines.length - visibleRows);
+    const clampedScroll = Math.max(0, Math.min(maxScroll, Math.floor(input.scrollOffset)));
+    const slice = allLines.slice(clampedScroll, clampedScroll + visibleRows);
+    slice.forEach((line, idx) => {
+      const y = curTop + idx;
+      if (y <= frame.bottom) {
+        frame.canvas.put(frame.l, y, clipText(line.text, innerW), line.style);
+      }
+    });
+    frame.hintRight = scrollCountText(clampedScroll, Math.max(0, allLines.length - clampedScroll - visibleRows));
+  }
+
+  return finishModal(frame);
+}

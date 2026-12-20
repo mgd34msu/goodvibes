@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { PLUGIN_HOOK_STAGES, type PluginHookStage } from '@goodvibes/plugin-sdk';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 import {
   createBundleCapabilityGuard,
@@ -12,6 +13,7 @@ import {
   type BundleManifestV1,
   type InstalledBundleReceipt,
 } from './bundles.ts';
+import { isBundleAllowedByPolicy, normalizeAllowedPluginsSet } from './status-mappers.ts';
 import {
   capturePluginDirectorySnapshot,
   MAX_MANIFEST_BYTES,
@@ -22,19 +24,7 @@ import {
   type PluginTrustTier,
 } from './trust.ts';
 
-export const PLUGIN_HOOK_STAGES = [
-  'pre-tool',
-  'post-tool',
-  'pre-turn',
-  'post-turn',
-  'pre-session',
-  'post-session',
-  'pre-compact',
-  'post-compact',
-  'on-error',
-] as const;
-
-export type PluginHookStage = (typeof PLUGIN_HOOK_STAGES)[number];
+export { PLUGIN_HOOK_STAGES, type PluginHookStage };
 
 const PLUGIN_HOOK_STAGE_SET = new Set<string>(PLUGIN_HOOK_STAGES);
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -553,6 +543,7 @@ export interface BundleActivationLoaderOptions {
   readonly trustStorePath: string;
   readonly allowThirdPartyPlugins?: boolean | undefined;
   readonly allowUnverifiedTrusted?: boolean | undefined;
+  readonly allowedPlugins?: readonly string[] | undefined;
   readonly callbacks?: BundleActivationCallbacks | undefined;
 }
 
@@ -1079,6 +1070,7 @@ export class BundleActivationLoader {
   private readonly trustStorePath: string;
   private readonly allowThirdPartyPlugins: boolean;
   private readonly allowUnverifiedTrusted: boolean;
+  private readonly allowedPluginsSet: ReadonlySet<string> | undefined;
   private readonly callbacks: BundleActivationCallbacks;
 
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
@@ -1091,6 +1083,7 @@ export class BundleActivationLoader {
     this.trustStorePath = options.trustStorePath;
     this.allowThirdPartyPlugins = options.allowThirdPartyPlugins !== false;
     this.allowUnverifiedTrusted = options.allowUnverifiedTrusted === true;
+    this.allowedPluginsSet = normalizeAllowedPluginsSet(options.allowedPlugins);
     this.callbacks = options.callbacks ?? {};
   }
 
@@ -1212,21 +1205,25 @@ export class BundleActivationLoader {
       if (this.disposed) break;
       const key = bundleMapKey(receipt.kind, receipt.id);
 
+      const setQuarantined = (reason: string): void => {
+        this.statuses.set(key, {
+          id: receipt.id, name: receipt.id, displayName: receipt.name, kind: receipt.kind,
+          version: receipt.version, trustTier: 'untrusted', state: 'quarantined', reason, hooks: [],
+        });
+      };
+
+      if (!isBundleAllowedByPolicy(receipt.id, receipt.kind, this.allowedPluginsSet)) {
+        await this.deactivateKeyIfActive(key);
+        if (this.disposed) break;
+        setQuarantined('managed_policy_not_allowed');
+        continue;
+      }
+
       const installDir = resolveConfinedInstallDir(this.ecosystemDir, receipt.installDir);
       if (!installDir) {
         await this.deactivateKeyIfActive(key);
         if (this.disposed) break;
-        this.statuses.set(key, {
-          id: receipt.id,
-          name: receipt.id,
-          displayName: receipt.name,
-          kind: receipt.kind,
-          version: receipt.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: 'unsafe_install_dir',
-          hooks: [],
-        });
+        setQuarantined('unsafe_install_dir');
         continue;
       }
 

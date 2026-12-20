@@ -375,6 +375,8 @@ export function createPeerLinksModule(
       capabilities: ['peers.createLink', 'peers.listLinks', 'peers.verifyToken', 'peers.rpc', 'peers.revokeLink'],
     },
     setup(ctx) {
+      const ns = ctx.getStorageNamespace?.();
+      ns?.registerOwnedTables(['mod_peer_links']);
       onStoreReady?.(getStore());
       ctx.registerRpc({
         method: 'peers.rpc',

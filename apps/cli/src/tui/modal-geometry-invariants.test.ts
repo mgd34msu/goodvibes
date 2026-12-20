@@ -22,7 +22,9 @@ import {
   buildModelWorkspaceModal,
   buildModulesModal,
   buildOnboardingWizardModal,
+  buildPanelsModal,
   buildPermissionsModal,
+  buildPluginsManagerModal,
   buildProvidersModal,
   buildResourceInspectorModal,
   buildSessionPickerModal,
@@ -521,9 +523,155 @@ describe('WL-P1-G2-04: Zero-jitter ModalSizePreset & 16-modal geometry invariant
         { stateLabel: 'topic-safety', build: (cols, rows) => buildOnboardingWizardModal({ topic: 'safety', fields: [], selectedIndex: 0, cols, rows }) },
       ],
     },
+    {
+      name: 'plugins',
+      states: [
+        {
+          stateLabel: 'empty',
+          build: (cols, rows) => buildPluginsManagerModal({ plugins: [], bundles: [], query: '', selectedIndex: 0, cols, rows }),
+        },
+        {
+          stateLabel: 'populated+bundles+notice',
+          build: (cols, rows) => buildPluginsManagerModal({
+            plugins: [
+              { id: 'acme-plugin', name: 'Acme 日本語 🚀', version: '1.2.0', state: 'active', trustTier: 'limited', toolCount: 2, commandCount: 1, panelCount: 1, capabilities: ['register.tool', 'register.panel'] },
+              { id: 'quarantined-ext', name: 'Quarantined Ext', version: '0.1.0', state: 'quarantined', trustTier: 'untrusted', reason: 'Awaiting operator trust' },
+            ],
+            bundles: [
+              { id: 'skill-pack', version: '2.0.0', kind: 'skill', trustTier: 'limited', quarantined: false, description: 'Bundle 日本語 🚀' },
+            ],
+            query: '',
+            selectedIndex: 0,
+            statusNotice: 'Reloaded 1 plugin ✓',
+            cols,
+            rows,
+          }),
+        },
+        {
+          stateLabel: 'confirm-unload',
+          build: (cols, rows) => buildPluginsManagerModal({
+            plugins: [
+              { id: 'acme-plugin', name: 'Acme 日本語 🚀', version: '1.2.0', state: 'active', trustTier: 'limited' },
+            ],
+            bundles: [],
+            query: '',
+            selectedIndex: 0,
+            confirmAction: { kind: 'unload', pluginId: 'acme-plugin' },
+            cols,
+            rows,
+          }),
+        },
+      ],
+    },
+    {
+      name: 'panels',
+      states: [
+        {
+          stateLabel: 'empty',
+          build: (cols, rows) => buildPanelsModal({
+            panels: [],
+            selectedPanelIndex: 0,
+            renderedPanel: null,
+            scrollOffset: 0,
+            selectedActionIndex: 0,
+            cols,
+            rows,
+          }),
+        },
+        {
+          stateLabel: 'all-declarative-widgets',
+          build: (cols, rows) => buildPanelsModal({
+            panels: [
+              { pluginId: 'acme', id: 'dash', title: 'Dashboard 日本語 🚀', hasActions: true },
+              { pluginId: 'acme', id: 'logs', title: 'Logs', hasActions: false },
+            ],
+            selectedPanelIndex: 0,
+            renderedPanel: {
+              pluginId: 'acme',
+              id: 'dash',
+              title: 'Dashboard 日本語 🚀',
+              hasActions: true,
+              structured: {
+                title: 'Telemetry Overview 🚀',
+                tabs: [
+                  { id: 'overview', label: 'Overview', active: true },
+                  { id: 'details', label: 'Details 日本語', active: false },
+                ],
+                text: 'Live plugin metrics and controls 日本語.',
+                metrics: [
+                  { label: 'Latency', value: '42ms', tone: 'good' },
+                  { label: 'Errors', value: '3', tone: 'warn' },
+                  { label: 'Dropped', value: '1', tone: 'bad' },
+                ],
+                progress: [
+                  { label: 'Sync 日本語', value: 75, max: 100 },
+                ],
+                table: {
+                  columns: ['Job', 'State', 'Notes'],
+                  rows: [
+                    ['build-1', 'ok', 'Clean 🚀'],
+                    ['build-2', 'warn', '日本語 row'],
+                  ],
+                },
+                markdown: '# Heading\n- Bullet item 🚀\n```\nconst ok = true;\n```',
+                sections: [
+                  { heading: 'Summary', body: 'All sandboxed checks nominal.' },
+                ],
+                form: {
+                  actionId: 'save-cfg',
+                  submitLabel: 'Apply',
+                  fields: [
+                    { name: 'env', label: 'Target', kind: 'select', options: ['staging', 'prod'], defaultValue: 'staging' },
+                    { name: 'note', label: 'Note', kind: 'text', placeholder: 'optional', defaultValue: 'hi' },
+                    { name: 'dry', label: 'Dry Run', kind: 'toggle', defaultValue: true },
+                  ],
+                },
+                actions: [
+                  { id: 'refresh', label: 'Refresh', style: 'primary' },
+                  { id: 'reset', label: 'Reset', style: 'danger' },
+                ],
+                uiHtml: '<p>ignored in TUI</p>',
+              },
+            },
+            scrollOffset: 0,
+            selectedActionIndex: 0,
+            formValues: { env: 'staging', note: 'hi', dry: true },
+            cols,
+            rows,
+          }),
+        },
+        {
+          stateLabel: 'scrolled+form-editing+notice',
+          build: (cols, rows) => buildPanelsModal({
+            panels: [{ pluginId: 'acme', id: 'dash', title: 'Dashboard', hasActions: true }],
+            selectedPanelIndex: 0,
+            renderedPanel: {
+              pluginId: 'acme',
+              id: 'dash',
+              title: 'Dashboard',
+              structured: {
+                title: 'Dashboard',
+                form: {
+                  actionId: 'save',
+                  fields: [{ name: 'note', label: 'Note', kind: 'text', defaultValue: 'editing' }],
+                },
+                actions: [{ id: 'ping', label: 'Ping', style: 'primary' }],
+              },
+            },
+            scrollOffset: 2,
+            selectedActionIndex: 0,
+            formEditing: true,
+            formValues: { note: 'editing 日本語' },
+            statusNotice: 'Action "ping" succeeded ✓',
+            cols,
+            rows,
+          }),
+        },
+      ],
+    },
   ];
 
-  test('all 19 modal views across 6 terminal sizes maintain 0 height/y jitter, strict bounds, and wide-char safety', () => {
+  test('all 21 modal views across 6 terminal sizes maintain 0 height/y jitter, strict bounds, and wide-char safety', () => {
     for (const [cols, rows] of TERMINAL_SIZES) {
       for (const scenario of scenarios) {
         let baselineH: number | undefined;
@@ -543,10 +691,80 @@ describe('WL-P1-G2-04: Zero-jitter ModalSizePreset & 16-modal geometry invariant
       }
     }
   });
+
+  test('WL-P3-B3-BR2: plugins and panels modals strip ANSI/OSC/DCS escape injection from all untrusted fields', () => {
+    const evil = '\x1b[31mRED\x1b[0m\x1b]8;;https://evil.example\x07LINK\x1b]8;;\x07\x1b]52;c;SGVsbG8=\x07\x1bP+q\x1b\\';
+    const pluginsLayer = buildPluginsManagerModal({
+      plugins: [
+        {
+          id: `plug-${evil}`,
+          name: `Name ${evil}`,
+          version: `1.0-${evil}`,
+          state: `active-${evil}`,
+          trustTier: `limited-${evil}`,
+          reason: `Reason ${evil}`,
+          capabilities: [`cap-${evil}`],
+        },
+      ],
+      bundles: [
+        {
+          id: `bundle-${evil}`,
+          version: `0.1-${evil}`,
+          kind: `skill-${evil}`,
+          trustTier: 'untrusted',
+          description: `Desc ${evil}`,
+        },
+      ],
+      query: '',
+      selectedIndex: 0,
+      statusNotice: `Notice ${evil}`,
+      cols: 120,
+      rows: 36,
+    });
+    const panelsLayer = buildPanelsModal({
+      panels: [{ pluginId: `p-${evil}`, id: `id-${evil}`, title: `Title ${evil}`, hasActions: true }],
+      selectedPanelIndex: 0,
+      renderedPanel: {
+        pluginId: `p-${evil}`,
+        id: `id-${evil}`,
+        title: `Title ${evil}`,
+        structured: {
+          title: `Panel ${evil}`,
+          tabs: [{ id: 't1', label: `Tab ${evil}`, active: true }],
+          text: `Body ${evil}`,
+          metrics: [{ label: `M ${evil}`, value: `V ${evil}`, tone: 'good' }],
+          progress: [{ label: `P ${evil}`, value: 50, max: 100 }],
+          table: { columns: [`C ${evil}`], rows: [[`Cell ${evil}`]] },
+          markdown: `# MD ${evil}\n- Item ${evil}`,
+          sections: [{ heading: `H ${evil}`, body: `Sec ${evil}` }],
+          form: {
+            actionId: 'save',
+            submitLabel: `Sub ${evil}`,
+            fields: [{ name: 'f1', label: `Fld ${evil}`, kind: 'text', defaultValue: `Val ${evil}` }],
+          },
+          actions: [{ id: 'a1', label: `Act ${evil}`, style: 'primary' }],
+        },
+      },
+      scrollOffset: 0,
+      selectedActionIndex: 0,
+      statusNotice: `PanelNotice ${evil}`,
+      cols: 120,
+      rows: 40,
+    });
+
+    for (const [name, layer] of [['plugins', pluginsLayer], ['panels', panelsLayer]] as const) {
+      const plain = layerToPlainText(layer);
+      expect(plain, `${name}: must not contain raw ESC`).not.toContain('\x1b');
+      expect(plain, `${name}: must not contain BEL`).not.toContain('\x07');
+      expect(plain, `${name}: must not leak OSC 52 payload`).not.toContain('SGVsbG8=');
+      expect(plain, `${name}: must not leak OSC 8 URL`).not.toContain('evil.example');
+      expect(plain, `${name}: preserves safe visible text`).toContain('RED');
+    }
+  });
 });
 
 describe('WL-P1-G2-02 + BR1: Declarative modal KeyContexts & dynamic shortcuts help', () => {
-  test('all 17 modal contexts are registered with zero default conflicts', () => {
+  test('all 19 modal contexts are registered with zero default conflicts', () => {
     const kb = new KeybindingsManager();
     const ids = kb.getRegisteredContextIds();
     expect(ids).toContain('global');
@@ -561,6 +779,8 @@ describe('WL-P1-G2-02 + BR1: Declarative modal KeyContexts & dynamic shortcuts h
       'modal.approval',
       'modal.sessions',
       'modal.modules',
+      'modal.plugins',
+      'modal.panels',
       'modal.bookmarks',
       'modal.compaction',
       'modal.context',

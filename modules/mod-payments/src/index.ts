@@ -5,7 +5,7 @@ import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contr
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
-import { composedCheckoutVerificationBattery } from './batteries.ts';
+import { composedCheckoutVerificationBattery, MOD_PAYMENTS_OWNED_TABLES } from './batteries.ts';
 import { BrowserCheckoutDriver } from './browser-checkout-driver.ts';
 import { CardMaterialStore, type CardSecretPort } from './card-material.ts';
 import { CardMaterialRedactor, type CardFieldGuard } from './card-redaction.ts';
@@ -721,12 +721,10 @@ export function createPaymentsModule(
       ],
     },
     setup(ctx) {
-      const currencyCodeSchema = z
-        .string()
+      ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_PAYMENTS_OWNED_TABLES);
+      const currencyCodeSchema = z.string()
         .transform((s) => stripInvisibleFormatChars(s).trim().toUpperCase())
-        .refine((s) => ISO_4217_CURRENCY_RE.test(s), {
-          message: 'Invalid currency code: expected a 3-letter ISO-4217 code (e.g. USD, EUR, JPY).',
-        });
+        .refine((s) => ISO_4217_CURRENCY_RE.test(s), { message: 'Invalid currency code: expected a 3-letter ISO-4217 code (e.g. USD, EUR, JPY).' });
       const hasSessionsTable = (): boolean => {
         try {
           const row = db.query<{ name: string }, []>(

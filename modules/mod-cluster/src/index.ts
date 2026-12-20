@@ -664,6 +664,17 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
       capabilities: CLUSTER_CAPABILITIES,
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables([
+        'mod_cluster_nodes',
+        'mod_cluster_identity',
+        'mod_cluster_meta',
+        'mod_cluster_authority',
+        'mod_cluster_config_replica',
+        'mod_cluster_config_held',
+        'mod_cluster_secret_revisions',
+        'mod_cluster_fencing_tokens',
+      ]);
       getService();
 
       // Worker routing & job dispatch RPCs

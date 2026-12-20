@@ -579,6 +579,8 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
       disposed = false;
       generation += 1;
       const gen = generation;
+      const ns = ctx.getStorageNamespace?.();
+      ns?.registerOwnedTables(['mod_ssh_hosts']);
       const activeService = getService();
       const assertActive = (): SshService => {
         if (disposed || gen !== generation || !service) {

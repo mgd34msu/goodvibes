@@ -13,7 +13,7 @@ function writeRestrictedExportFile(dest: string, content: string): void {
     closeSync(fd);
   }
 }
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   type AutonomyLevel,
@@ -170,25 +170,53 @@ export async function handleDoctorCommand(input: {
       '',
     ].join('\n'));
   } else if (subView === 'hooks') {
-    const dbPath = join(dataDir, 'goodvibes.db');
     let hookCount = 0;
-    if (existsSync(dbPath)) {
+    let connectedLiveDaemon = false;
+    if (discovery) {
+      const rpcClient = new GoodVibesClient({
+        wsUrl: discovery.wsUrl,
+        token: discovery.token,
+        reconnect: false,
+      });
       try {
-        const db = new Database(dbPath, { readonly: true });
+        await rpcClient.connect();
+        connectedLiveDaemon = true;
+        const res = await rpcClient.call<{
+          readonly rules?: readonly unknown[];
+          readonly hooks?: readonly unknown[];
+        }>('hooks.list', {});
+        hookCount = Array.isArray(res?.rules)
+          ? res.rules.length
+          : Array.isArray(res?.hooks)
+            ? res.hooks.length
+            : 0;
+      } catch {
+        // If live daemon responded with an error (e.g. mod-hooks not enabled), keep hookCount = 0
+        // without opening raw SQLite while the daemon owns the DB.
+      } finally {
+        rpcClient.disconnect();
+      }
+    }
+    if (!connectedLiveDaemon) {
+      const dbPath = join(dataDir, 'goodvibes.db');
+      if (existsSync(dbPath)) {
         try {
-          db.exec('PRAGMA busy_timeout = 2000;');
-          const hasTable = Boolean(
-            db.query<{ name: string }, []>(
-              "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_hooks'",
-            ).get(),
-          );
-          if (hasTable) {
-            const rows = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_hooks').get();
-            hookCount = rows?.c ?? 0;
-          }
-        } catch { /* mod_hooks table not enabled yet */ }
-        finally { db.close(); }
-      } catch { /* ignore */ }
+          const db = new Database(dbPath, { readonly: true });
+          try {
+            db.exec('PRAGMA busy_timeout = 2000;');
+            const hasTable = Boolean(
+              db.query<{ name: string }, []>(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_hooks'",
+              ).get(),
+            );
+            if (hasTable) {
+              const rows = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_hooks').get();
+              hookCount = rows?.c ?? 0;
+            }
+          } catch { /* mod_hooks table not enabled yet */ }
+          finally { db.close(); }
+        } catch { /* ignore */ }
+      }
     }
     out(`Lifecycle Hooks: ${hookCount} registered hook rule(s) in ${sanitizeDisplayText(dataDir)} (stages: pre-turn, post-turn, pre-tool, post-tool). Manage via \`goodvibes hooks\`.\n`);
   } else {

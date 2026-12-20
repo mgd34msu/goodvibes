@@ -949,6 +949,7 @@ export interface CompositorHeaderState {
   readonly throbberText?: string | undefined;
   readonly throbberElapsedMs?: number | undefined;
   readonly failoverNote?: string | undefined;
+  readonly pluginStatuses?: ReadonlyArray<{ readonly key: string; readonly text: string }> | undefined;
 }
 
 export interface FooterHitTarget {
@@ -1004,6 +1005,7 @@ export interface CompositorRenderState {
   readonly queued: readonly QueuedMessageRecord[];
   readonly fleetPaneOpen: boolean;
   readonly fleetNodes: readonly FleetNodeRecord[];
+  readonly pluginWidgets?: ReadonlyArray<{ readonly id: string; readonly content: string }> | undefined;
   readonly modal?: CompositorModalState | null | undefined;
   readonly search?: CompositorSearchState | undefined;
   readonly slashCompletions?: SlashCompletionOverlayState | undefined;
@@ -1396,7 +1398,8 @@ export function buildScreenFrame(
       approvalHeaderVisible && approvalTruncationVisible && approvalActionsVisible;
   }
 
-  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0);
+  const pluginWidgetRowsCount = state.pluginWidgets ? Math.min(2, state.pluginWidgets.length) : 0;
+  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + pluginWidgetRowsCount;
   const footerPreRows: string[] = [];
 
   if (state.fleetPaneOpen) {
@@ -1463,6 +1466,14 @@ export function buildScreenFrame(
     footerPreRows.push(
       fitDisplayWidth(`   ${fg(tokens.accent)}▸ Queued (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),
     );
+  }
+
+  if (state.pluginWidgets && state.pluginWidgets.length > 0) {
+    for (const w of state.pluginWidgets.slice(0, 2)) {
+      const safeId = truncateDisplay(sanitizeDisplayText(w.id), 20);
+      const safeContent = truncateDisplay(sanitizeDisplayText(w.content), Math.max(12, cols - 10 - safeId.length));
+      footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.info)}◈ ${safeId}:${rst} ${fg(tokens.textMuted)}${safeContent}${rst}`, cols));
+    }
   }
 
   // Live Throbber Row directly above composer when a turn is active (`main:throbber.ts`)
@@ -1569,6 +1580,9 @@ export function buildScreenFrame(
   }
   if (state.header.statusMessage) {
     leftParts.push(`${fg(tokens.warning)}${truncateDisplay(singleLine(state.header.statusMessage), Math.max(16, Math.floor(cols * 0.42)))}${rst}`);
+  }
+  for (const ps of (state.header.pluginStatuses ?? []).slice(0, 2)) {
+    leftParts.push(`${fg(tokens.accent)}${truncateDisplay(sanitizeDisplayText(ps.text), 24)}${rst}`);
   }
 
   const safeBranch = state.header.gitBranch ? sanitizeDisplayText(state.header.gitBranch) : '';

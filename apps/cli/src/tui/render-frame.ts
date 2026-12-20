@@ -14,7 +14,9 @@ import {
   buildModelWorkspaceModal,
   buildModulesModal,
   buildOnboardingWizardModal,
+  buildPanelsModal,
   buildPermissionsModal,
+  buildPluginsManagerModal,
   buildProvidersModal,
   buildResourceInspectorModal,
   buildSessionPickerModal,
@@ -193,6 +195,10 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}`;
     case 'modules':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
+    case 'plugins':
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.targetTier ?? ''}` : ''}|${wm.statusNotice ?? ''}`;
+    case 'panels':
+      return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
     case 'setup': {
       const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
       const fields = wm.fieldsByTopic[topic] ?? [];
@@ -476,6 +482,41 @@ function buildWorkspaceModalLayerUncached(
     });
     return { kind: 'surface', title: 'Opt-In Modules', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
+  if (wm.kind === 'plugins') {
+    const layer = buildPluginsManagerModal({
+      cols,
+      rows,
+      plugins: wm.plugins,
+      bundles: wm.bundles,
+      query: wm.query,
+      selectedIndex: wm.selectedIndex,
+      ...(wm.confirmAction ? { confirmAction: wm.confirmAction } : {}),
+      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      isLight,
+      tokens,
+    });
+    return { kind: 'surface', title: 'Plugins', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'panels') {
+    const layer = buildPanelsModal({
+      cols,
+      rows,
+      panels: wm.panels,
+      selectedPanelIndex: wm.selectedPanelIndex,
+      renderedPanel: wm.renderedPanel,
+      loading: wm.loading,
+      ...(wm.error ? { error: wm.error } : {}),
+      scrollOffset: wm.scrollOffset,
+      selectedActionIndex: wm.selectedActionIndex,
+      ...(wm.activeTabId ? { activeTabId: wm.activeTabId } : {}),
+      formEditing: wm.formEditing,
+      formValues: wm.formValues,
+      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      isLight,
+      tokens,
+    });
+    return { kind: 'surface', title: 'Plugin Panels', query: '', items: [], selectedIndex: wm.selectedPanelIndex, surfaceLayer: layer };
+  }
   const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
   const fields = wm.fieldsByTopic[topic] ?? [];
   const layer = buildOnboardingWizardModal({
@@ -582,6 +623,13 @@ export function renderTuiFrame(s: TuiSessionState): void {
       ? `[plugin:${sanitizeDisplayText(activePluginPrompt.pluginId)}] Prompt awaiting reply (${s.pendingPluginPrompts.length} pending): ${sanitizeDisplayText(activePluginPrompt.prompt).slice(0, 80)}`
       : undefined);
 
+  const pluginStatuses = s.pluginStatusItems.size > 0
+    ? [...s.pluginStatusItems.entries()].map(([key, text]) => ({ key, text }))
+    : undefined;
+  const pluginWidgets = s.pluginWidgets.size > 0
+    ? [...s.pluginWidgets.entries()].map(([id, content]) => ({ id, content }))
+    : undefined;
+
   const frame = s.compositor.render({
     header: {
       driverId: cur.driverId,
@@ -597,6 +645,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       queuedCount: queued.length,
       turnRunning: isTurnRunning(s),
       statusMessage: effectiveStatusMessage,
+      ...(pluginStatuses ? { pluginStatuses } : {}),
       sessionTitle: cur.title,
       version: s.deps.cliVersion,
       where: st.connection === 'connected' ? 'daemon connected' : 'this computer',
@@ -625,6 +674,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     queued,
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),
+    ...(pluginWidgets ? { pluginWidgets } : {}),
     modal: s.modal,
     search: s.search,
     slashCompletions,

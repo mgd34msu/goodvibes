@@ -777,10 +777,21 @@ export interface ModuleHttpRouteRegistration {
 /** Strict SQLite identifier pattern for module storage suffixes and sanitized module IDs. */
 export const MODULE_STORAGE_IDENTIFIER_PATTERN = /^[a-z][a-z0-9_]{0,47}$/;
 
+/** Strict SQLite table name pattern for owned module tables (`mod_*`). */
+export const MODULE_STORAGE_TABLE_PATTERN = /^mod_[a-z][a-z0-9_]{0,60}$/;
+
+export interface ModuleMigrationSpec {
+  readonly version: number;
+  readonly name: string;
+  readonly upSql: string;
+}
+
 export interface ModuleStorageNamespace {
   readonly moduleId: string;
   readonly tablePrefix: string;
   readonly tableName: (suffix: string) => string;
+  readonly ownedTables: () => readonly string[];
+  readonly registerOwnedTables: (tables: readonly string[]) => readonly string[];
 }
 
 export interface ModuleOutboxEnqueueOptions {

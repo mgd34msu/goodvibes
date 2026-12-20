@@ -1,0 +1,370 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import type { ModuleContext } from '@goodvibes/contracts';
+import type { CiCheckRun, CiWatchService, CiWatchTarget } from './index.ts';
+
+export const MOD_CI_WATCH_OWNED_TABLES = [
+  'mod_ci_watch_targets',
+  'mod_ci_continuations',
+] as const;
+
+export type CiUntrustedContentScreener = (
+  origin: string,
+  rawText: string,
+) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function headerCI(headers: Readonly<Record<string, string>> | undefined, name: string): string {
+  if (!headers) return '';
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return '';
+}
+
+export function verifyForgejoWebhookSignature(secret: string, rawBody: string, headerVal: string): boolean {
+  const clean = headerVal.trim().toLowerCase().replace(/^sha256=/, '');
+  if (!/^[0-9a-f]{64}$/.test(clean)) return false;
+  const expected = createHmac('sha256', secret).update(rawBody).digest('hex');
+  return timingSafeStringEqual(expected, clean);
+}
+
+export function mapGitLabStatusToCiCheck(status: string): { readonly status: string; readonly conclusion: string | null } {
+  const lower = status.toLowerCase();
+  if (lower === 'success' || lower === 'passed') return { status: 'completed', conclusion: 'success' };
+  if (lower === 'failed') return { status: 'completed', conclusion: 'failure' };
+  if (lower === 'canceled' || lower === 'cancelled') return { status: 'completed', conclusion: 'cancelled' };
+  if (lower === 'skipped') return { status: 'completed', conclusion: 'skipped' };
+  return { status: 'in_progress', conclusion: null };
+}
+
+export function mapForgejoStatusToCiCheck(status: string): { readonly status: string; readonly conclusion: string | null } {
+  const lower = status.toLowerCase();
+  if (lower === 'success') return { status: 'completed', conclusion: 'success' };
+  if (lower === 'failure' || lower === 'error') return { status: 'completed', conclusion: 'failure' };
+  if (lower === 'warning') return { status: 'completed', conclusion: 'neutral' };
+  return { status: 'in_progress', conclusion: null };
+}
+
+export function publishCiWatchFleetEvent(ctx: ModuleContext, target: CiWatchTarget): void {
+  try {
+    const status =
+      target.lastStatus === 'failing'
+        ? 'error'
+        : target.lastStatus === 'passing'
+          ? 'done'
+          : 'running';
+    ctx.publishEvent?.({
+      type: 'fleet.upserted',
+      node: {
+        id: `svc_ci_watch_${target.id}`,
+        kind: 'background-service',
+        label: `CI watch ${target.owner}/${target.repo}@${target.ref} (${target.lastStatus})`,
+        status,
+        isBackgroundService: true,
+        updatedAt: Date.now(),
+      },
+    });
+  } catch {
+    // Ignore publish errors during teardown or minimal test contexts
+  }
+}
+
+export interface CiWatchAbiHandlerOptions {
+  readonly getActiveService: () => CiWatchService | null;
+  readonly isActive: () => boolean;
+  readonly isValidationError: (err: unknown) => err is Error;
+  readonly onFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
+  readonly directDispatchFailure: (target: CiWatchTarget, checks: readonly CiCheckRun[]) => void;
+  readonly resolveSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+  readonly screenUntrustedContent?: CiUntrustedContentScreener | undefined;
+}
+
+export function registerCiWatchAbiHandlers(
+  ctx: ModuleContext,
+  opts: CiWatchAbiHandlerOptions,
+): (target: CiWatchTarget, checks: readonly CiCheckRun[]) => void {
+  ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_CI_WATCH_OWNED_TABLES);
+
+  ctx.registerOutboxHandler?.('ci_watch.notify', async (payload) => {
+    if (!isRecord(payload)) return;
+    const target = payload['target'] as CiWatchTarget | undefined;
+    const checks = Array.isArray(payload['checks']) ? (payload['checks'] as readonly CiCheckRun[]) : undefined;
+    if (target && opts.onFailure) {
+      await opts.onFailure(target, checks);
+    }
+  }, { replayClass: 'replay_safe' });
+
+  const dispatchFailure = (target: CiWatchTarget, checks: readonly CiCheckRun[]): void => {
+    if (!opts.isActive()) return;
+    if (ctx.enqueueOutbox && opts.onFailure) {
+      ctx.enqueueOutbox(
+        'ci_watch.notify',
+        { target, checks },
+        { replayClass: 'replay_safe' },
+      );
+      return;
+    }
+    opts.directDispatchFailure(target, checks);
+  };
+
+  ctx.registerHttpRoute?.({
+    method: 'POST',
+    path: '/api/webhooks/gitlab',
+    auth: 'public',
+    description: 'Verified GitLab CI webhook receiver (X-Gitlab-Token)',
+    handler: async (req) => {
+      const expectedToken =
+        (await opts.resolveSecretAsync?.('GITLAB_WEBHOOK_SECRET'))
+        ?? (await opts.resolveSecretAsync?.('gitlab.webhookSecret'));
+      if (!expectedToken) {
+        return {
+          status: 503,
+          body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: 'GitLab webhook secret is not configured' },
+        };
+      }
+      const presentedToken = headerCI(req.headers, 'x-gitlab-token');
+      if (!presentedToken || !timingSafeStringEqual(presentedToken, expectedToken)) {
+        return {
+          status: 401,
+          body: { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid X-Gitlab-Token header' },
+        };
+      }
+      const payload = isRecord(req.body) ? req.body : null;
+      if (!payload) {
+        return {
+          status: 400,
+          body: { ok: false, code: 'INVALID_WEBHOOK', message: 'Expected JSON object payload' },
+        };
+      }
+      const project = isRecord(payload['project']) ? payload['project'] : undefined;
+      const pathWithNs = typeof project?.['path_with_namespace'] === 'string'
+        ? project['path_with_namespace'].trim()
+        : '';
+      const slashIdx = pathWithNs.lastIndexOf('/');
+      const owner = slashIdx > 0 ? pathWithNs.slice(0, slashIdx) : '';
+      const repo = slashIdx > 0 ? pathWithNs.slice(slashIdx + 1) : '';
+      const objAttrs = isRecord(payload['object_attributes']) ? payload['object_attributes'] : undefined;
+      const ref = (typeof objAttrs?.['ref'] === 'string' && objAttrs['ref'].trim())
+        || (typeof payload['ref'] === 'string' && payload['ref'].trim())
+        || '';
+      const rawStatus = (typeof objAttrs?.['status'] === 'string' && objAttrs['status'])
+        || (typeof payload['build_status'] === 'string' && payload['build_status'])
+        || 'pending';
+      const rawExcerpt = typeof objAttrs?.['failure_reason'] === 'string'
+        ? objAttrs['failure_reason']
+        : typeof payload['build_failure_reason'] === 'string'
+          ? payload['build_failure_reason']
+          : undefined;
+      let safeExcerpt: string | undefined;
+      let excerptHeld = false;
+      if (rawExcerpt && opts.screenUntrustedContent) {
+        const screened = await opts.screenUntrustedContent(`gitlab-webhook:${pathWithNs || 'unknown'}`, rawExcerpt);
+        if (screened.held) {
+          excerptHeld = true;
+          safeExcerpt = undefined;
+        } else {
+          safeExcerpt = screened.text;
+        }
+      } else {
+        safeExcerpt = rawExcerpt;
+      }
+      let matchedCount = 0;
+      let newlyFailingCount = 0;
+      const svc = opts.getActiveService();
+      if (svc && owner && repo && ref) {
+        const mapped = mapGitLabStatusToCiCheck(rawStatus);
+        const rawCheckName =
+          (typeof payload['build_name'] === 'string' && payload['build_name'].trim())
+          || (typeof objAttrs?.['id'] === 'number' ? `gitlab-pipeline-${objAttrs['id']}` : 'gitlab-pipeline');
+        let checkName = rawCheckName;
+        if (opts.screenUntrustedContent) {
+          const screenedName = await opts.screenUntrustedContent(`gitlab-webhook-name:${pathWithNs || 'unknown'}`, rawCheckName);
+          if (screenedName.held) {
+            excerptHeld = true;
+            checkName = 'gitlab-pipeline';
+          } else {
+            checkName = screenedName.text;
+          }
+        }
+        const isCompleteGitLabPipeline = payload['object_kind'] === 'pipeline';
+        let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
+        try {
+          ingested = svc.ingestWebhookCheckEvent({
+            forge: 'gitlab',
+            owner,
+            repo,
+            ref,
+            ...(isCompleteGitLabPipeline ? { complete: true } : {}),
+            checks: [{
+              name: checkName,
+              status: mapped.status,
+              conclusion: mapped.conclusion,
+              ...(typeof objAttrs?.['url'] === 'string' ? { detailsUrl: objAttrs['url'] } : {}),
+              ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
+            }],
+          });
+        } catch (err) {
+          if (opts.isValidationError(err)) {
+            return {
+              status: 400,
+              body: { ok: false, code: 'INVALID_WEBHOOK', message: err.message },
+            };
+          }
+          throw err;
+        }
+        matchedCount = ingested.matched.length;
+        newlyFailingCount = ingested.newlyFailing.length;
+        for (const matchedTarget of ingested.matched) {
+          if (opts.isActive()) publishCiWatchFleetEvent(ctx, matchedTarget);
+        }
+        if (!excerptHeld) {
+          for (const failingTarget of ingested.newlyFailing) {
+            dispatchFailure(failingTarget, ingested.checks);
+          }
+        }
+      }
+      return {
+        status: 200,
+        body: { ok: true, forge: 'gitlab', matchedWatches: matchedCount, newlyFailing: newlyFailingCount, quarantined: excerptHeld },
+      };
+    },
+  });
+
+  ctx.registerHttpRoute?.({
+    method: 'POST',
+    path: '/api/webhooks/forgejo',
+    auth: 'public',
+    description: 'Verified Forgejo/Gitea HMAC-SHA256 webhook receiver',
+    handler: async (req) => {
+      const secret =
+        (await opts.resolveSecretAsync?.('FORGEJO_WEBHOOK_SECRET'))
+        ?? (await opts.resolveSecretAsync?.('forgejo.webhookSecret'));
+      if (!secret) {
+        return {
+          status: 503,
+          body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: 'Forgejo webhook secret is not configured' },
+        };
+      }
+      const sigHeader =
+        headerCI(req.headers, 'x-forgejo-signature')
+        || headerCI(req.headers, 'x-gitea-signature')
+        || headerCI(req.headers, 'x-hub-signature-256');
+      const rawBody = req.rawBody ?? '';
+      if (!sigHeader || !verifyForgejoWebhookSignature(secret, rawBody, sigHeader)) {
+        return {
+          status: 401,
+          body: { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid Forgejo webhook HMAC signature' },
+        };
+      }
+      const payload = isRecord(req.body) ? req.body : null;
+      if (!payload) {
+        return {
+          status: 400,
+          body: { ok: false, code: 'INVALID_WEBHOOK', message: 'Expected JSON object payload' },
+        };
+      }
+      const repoObj = isRecord(payload['repository']) ? payload['repository'] : undefined;
+      const ownerObj = repoObj && isRecord(repoObj['owner']) ? repoObj['owner'] : undefined;
+      const fullName = typeof repoObj?.['full_name'] === 'string' ? repoObj['full_name'].trim() : '';
+      const [fullOwner, fullRepo] = fullName.includes('/') ? fullName.split('/', 2) : ['', ''];
+      const owner = (typeof ownerObj?.['login'] === 'string' && ownerObj['login'])
+        || (typeof ownerObj?.['username'] === 'string' && ownerObj['username'])
+        || fullOwner
+        || '';
+      const repo = (typeof repoObj?.['name'] === 'string' && repoObj['name']) || fullRepo || '';
+      const ref =
+        (typeof payload['branch'] === 'string' && payload['branch'].trim())
+        || (typeof payload['sha'] === 'string' && payload['sha'].trim())
+        || (typeof payload['ref'] === 'string' && payload['ref'].replace(/^refs\/heads\//, '').trim())
+        || '';
+      const rawState =
+        (typeof payload['state'] === 'string' && payload['state'])
+        || (typeof payload['status'] === 'string' && payload['status'])
+        || 'pending';
+      const rawExcerpt = typeof payload['description'] === 'string' ? payload['description'] : undefined;
+      let safeExcerpt: string | undefined;
+      let excerptHeld = false;
+      if (rawExcerpt && opts.screenUntrustedContent) {
+        const screened = await opts.screenUntrustedContent(`forgejo-webhook:${owner}/${repo}`, rawExcerpt);
+        if (screened.held) {
+          excerptHeld = true;
+          safeExcerpt = undefined;
+        } else {
+          safeExcerpt = screened.text;
+        }
+      } else {
+        safeExcerpt = rawExcerpt;
+      }
+      let matchedCount = 0;
+      let newlyFailingCount = 0;
+      const svc = opts.getActiveService();
+      if (svc && owner && repo && ref) {
+        const mapped = mapForgejoStatusToCiCheck(rawState);
+        const rawCheckName =
+          (typeof payload['context'] === 'string' && payload['context'].trim())
+          || 'forgejo-status';
+        let checkName = rawCheckName;
+        if (opts.screenUntrustedContent) {
+          const screenedName = await opts.screenUntrustedContent(`forgejo-webhook-name:${owner}/${repo}`, rawCheckName);
+          if (screenedName.held) {
+            excerptHeld = true;
+            checkName = 'forgejo-status';
+          } else {
+            checkName = screenedName.text;
+          }
+        }
+        let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
+        try {
+          ingested = svc.ingestWebhookCheckEvent({
+            forge: 'forgejo',
+            owner,
+            repo,
+            ref,
+            checks: [{
+              name: checkName,
+              status: mapped.status,
+              conclusion: mapped.conclusion,
+              ...(typeof payload['target_url'] === 'string' ? { detailsUrl: payload['target_url'] } : {}),
+              ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
+            }],
+          });
+        } catch (err) {
+          if (opts.isValidationError(err)) {
+            return {
+              status: 400,
+              body: { ok: false, code: 'INVALID_WEBHOOK', message: err.message },
+            };
+          }
+          throw err;
+        }
+        matchedCount = ingested.matched.length;
+        newlyFailingCount = ingested.newlyFailing.length;
+        for (const matchedTarget of ingested.matched) {
+          if (opts.isActive()) publishCiWatchFleetEvent(ctx, matchedTarget);
+        }
+        if (!excerptHeld) {
+          for (const failingTarget of ingested.newlyFailing) {
+            dispatchFailure(failingTarget, ingested.checks);
+          }
+        }
+      }
+      return {
+        status: 200,
+        body: { ok: true, forge: 'forgejo', matchedWatches: matchedCount, newlyFailing: newlyFailingCount, quarantined: excerptHeld },
+      };
+    },
+  });
+
+  return dispatchFailure;
+}

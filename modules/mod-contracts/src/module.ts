@@ -143,6 +143,11 @@ export function createContractsModule(
       ],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables([
+        'mod_contracts', 'mod_contract_tasks', 'mod_contract_attempts',
+        'mod_contract_checks', 'mod_contract_amendments', 'mod_contract_proofs',
+      ]);
       disposed = false;
       generation += 1;
       const gen = generation;

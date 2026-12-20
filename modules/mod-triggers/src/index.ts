@@ -1,24 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type EventEnvelope, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { setupTriggerBusSubscriber } from './bus-subscriber.ts';
 import {
-  extractValue,
-  matchesCondition,
-  MAX_TRIGGER_PAYLOAD_CHARS,
-  numericOf,
-  observationHash,
-  redactPayloadForExtraction,
-  stableText,
-  storedObservation,
-  textHash,
-  toObservation,
-  validateExtractorSpec,
-  type ExtractorSpec,
-  type TriggerObservation,
-  type TriggerRuleOperator,
-  type TriggerValue,
+  extractValue, matchesCondition, MAX_TRIGGER_PAYLOAD_CHARS, numericOf,
+  observationHash, redactPayloadForExtraction, stableText, storedObservation,
+  textHash, toObservation, validateExtractorSpec,
+  type ExtractorSpec, type TriggerObservation, type TriggerRuleOperator, type TriggerValue,
 } from './extract.ts';
 import {
   createActionGrant,
@@ -1347,9 +1337,12 @@ export function createTriggersModule(
   options?: TriggerEngineOptions & {
     readonly onPromptTrigger?: ((outcome: TriggerEvaluationOutcome, context: PromptTriggerDispatchContext) => Promise<void> | void) | undefined;
     readonly onStormCapped?: ((outcome: TriggerEvaluationOutcome) => void) | undefined;
+    readonly onBusEvent?: ((env: EventEnvelope) => void) | undefined;
+    readonly busCursorDb?: Database | undefined;
   },
 ): GoodVibesModule {
   let engine: TriggerEngine | null = null;
+  let unsubBus: (() => void) | null = null;
   let disposed = false;
   let generation = 0;
   const dispatchPromptOutcomes = async (
@@ -1427,6 +1420,8 @@ export function createTriggersModule(
       disposed = false;
       generation += 1;
       const gen = generation;
+      unsubBus?.();
+      unsubBus = setupTriggerBusSubscriber(ctx, options?.busCursorDb ?? db, options?.onBusEvent);
       engine?.dispose();
       engine = new TriggerEngine(db, options);
       const activeEngine = engine;
@@ -1612,6 +1607,8 @@ export function createTriggersModule(
     dispose() {
       disposed = true;
       generation += 1;
+      unsubBus?.();
+      unsubBus = null;
       engine?.dispose();
       engine = null;
       onEngineReady?.(null);

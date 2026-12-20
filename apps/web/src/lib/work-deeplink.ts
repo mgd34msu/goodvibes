@@ -23,6 +23,27 @@ export function normalizeDeepLinkPath(rawHash: string): string {
   return rawHash.replace(/^\/?(?:#\/?)?/, '').trim();
 }
 
+/**
+ * Parse a plugin page deep link (`#/plugins/<pluginId>:<panelId>`) and return the
+ * normalized `<pluginId>:<panelId>` key, or `undefined` when not targeting a specific panel.
+ */
+export function parsePluginPageDeepLink(rawHash: string): string | undefined {
+  const clean = normalizeDeepLinkPath(rawHash).split('?')[0]?.trim() ?? '';
+  if (!clean.startsWith('plugins/')) return undefined;
+  const rawKey = clean.slice('plugins/'.length).trim();
+  if (!rawKey) return undefined;
+  let decoded = rawKey;
+  try {
+    decoded = decodeURIComponent(rawKey).trim();
+  } catch {
+    return undefined;
+  }
+  if (!decoded || decoded.length > 260 || /[\s\x00-\x1f\x7f]/.test(decoded) || !decoded.includes(':')) {
+    return undefined;
+  }
+  return decoded;
+}
+
 export function parseWorkApprovalParams(params: URLSearchParams): {
   readonly initialTab?: WorkSubTab;
   readonly pendingApproval?: PendingApprovalDeepLink;

@@ -1454,6 +1454,8 @@ export function createHooksModule(
       capabilities: ['hooks.register', 'hooks.list', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables(['mod_hooks', 'mod_hook_traces']);
       const eng = getEngine();
       onEngineReady?.(eng);
       ctx.registerRpc({
@@ -1519,12 +1521,8 @@ export function createHooksModule(
           eventPath: z.string().optional(),
         }),
         handler: async (p) => eng.dispatchAsync(p.stage, p.toolName, {
-          cwd: p.cwd,
-          sessionId: p.sessionId,
-          summary: p.summary,
-          input: p.input,
-          effectClass: p.effectClass,
-          eventPath: p.eventPath,
+          cwd: p.cwd, sessionId: p.sessionId, summary: p.summary,
+          input: p.input, effectClass: p.effectClass, eventPath: p.eventPath,
         }),
       });
       ctx.registerRpc({

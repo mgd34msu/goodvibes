@@ -39,8 +39,8 @@ import {
   type PluginHookRunResult,
   type PluginHookStage,
   type PluginPanelActionResult,
-  type PluginPanelRenderedOutput,
   type PluginPanelRenderResult,
+  type PluginPanelSlot,
   type PluginRuntimeChannelRegistration,
   type PluginRuntimeCommandRegistration,
   type PluginRuntimeEventSubscription,
@@ -53,7 +53,6 @@ import {
   type PluginRuntimeUiNotification,
   type PluginRuntimeUiPromptRequest,
   type PluginRuntimeVirtualModelRegistration,
-  type PluginStructuredPanelContent,
   type PluginTrustTier,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
@@ -182,7 +181,15 @@ export interface DaemonPluginSurfacesSnapshot {
   readonly virtualModels: readonly { readonly pluginId: string; readonly id: string; readonly displayName?: string | undefined; readonly providerName?: string | undefined }[];
   readonly gatewayMethods: readonly { readonly pluginId: string; readonly id: string; readonly method: string; readonly access: string }[];
   readonly channels: readonly { readonly pluginId: string; readonly id: string; readonly surface: string; readonly webhookPath: string }[];
-  readonly panels: readonly { readonly pluginId: string; readonly id: string; readonly title: string; readonly hasActions: boolean }[];
+  readonly panels: readonly {
+    readonly pluginId: string;
+    readonly id: string;
+    readonly title: string;
+    readonly slot?: PluginPanelSlot | undefined;
+    readonly description?: string | undefined;
+    readonly hasActions: boolean;
+    readonly hasUiHtml?: boolean | undefined;
+  }[];
   readonly events: readonly { readonly pluginId: string; readonly eventName: string }[];
   readonly uiNotifications: readonly PluginRuntimeUiNotification[];
   readonly skillBundles: readonly { readonly id: string; readonly trustTier: string; readonly skillCount: number }[];
@@ -273,6 +280,7 @@ export interface DaemonPluginHostOptions {
   readonly dataDir: string;
   readonly tools: ToolRegistry;
   readonly allowThirdPartyPlugins: boolean;
+  readonly allowedPlugins?: readonly string[] | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly getWorkspaceRoot?: (() => string | undefined) | undefined;
   readonly allowUnverifiedTrusted?: boolean | undefined;
@@ -295,33 +303,6 @@ const MAX_RETAINED_LOGS = 200;
 const MAX_RETAINED_UI_NOTIFICATIONS = 100;
 const MAX_PENDING_UI_PROMPTS_PER_PLUGIN = 4;
 const MAX_PENDING_UI_PROMPTS_GLOBAL = 32;
-
-function redactStructuredPanelContent(
-  structured: PluginStructuredPanelContent,
-  secretValues?: readonly string[],
-): PluginStructuredPanelContent {
-  return {
-    ...(structured.title !== undefined ? { title: redactLocalText(structured.title, secretValues) } : {}),
-    ...(structured.text !== undefined ? { text: redactLocalText(structured.text, secretValues) } : {}),
-    ...(structured.sections !== undefined
-      ? {
-          sections: structured.sections.map((sec) => ({
-            ...(sec.heading !== undefined ? { heading: redactLocalText(sec.heading, secretValues) } : {}),
-            body: redactLocalText(sec.body, secretValues),
-          })),
-        }
-      : {}),
-    ...(structured.actions !== undefined
-      ? {
-          actions: structured.actions.map((act) => ({
-            id: act.id,
-            label: redactLocalText(act.label, secretValues),
-            ...(act.style !== undefined ? { style: act.style } : {}),
-          })),
-        }
-      : {}),
-  };
-}
 
 const RESERVED_PROVIDER_IDS: ReadonlySet<string> = new Set([
   ...RESERVED_BUILTIN_PROVIDER_IDS,
@@ -424,6 +405,7 @@ export class DaemonPluginHost {
   private readonly gatewayMethods = new Map<string, PluginRuntimeGatewayMethodRegistration>();
   private readonly channelPlugins = new Map<string, PluginRuntimeChannelRegistration>();
   private readonly panels = new Map<string, PluginRuntimePanelRegistration>();
+  private readonly panelHasUiHtml = new Map<string, boolean>();
   private readonly eventSubscriptions = new Map<string, Set<PluginRuntimeEventSubscription>>();
   private readonly uiNotifications: PluginRuntimeUiNotification[] = [];
   private readonly pendingUiPrompts = new Map<string, {
@@ -606,6 +588,7 @@ export class DaemonPluginHost {
       ...(options.workspaceRoot !== undefined ? { workspaceRoot: options.workspaceRoot } : {}),
       getWorkspaceRoot: () => this.resolveActiveWorkspaceRoot(),
       allowThirdPartyPlugins: options.allowThirdPartyPlugins,
+      ...(options.allowedPlugins !== undefined ? { allowedPlugins: options.allowedPlugins } : {}),
       requireOsContainment: () => this.isOsContainmentRequired(),
       ...(options.allowUnverifiedTrusted !== undefined
         ? { allowUnverifiedTrusted: options.allowUnverifiedTrusted }
@@ -748,10 +731,12 @@ export class DaemonPluginHost {
             }
           }
           this.panels.set(`${panel.pluginId}:${lowerPanelId}`, panel);
+          this.panelHasUiHtml.delete(`${panel.pluginId}:${lowerPanelId}`);
         },
         unregisterPanel: (id, pluginId) => {
           const lowerPanelId = id.trim().toLowerCase();
           this.panels.delete(`${pluginId}:${lowerPanelId}`);
+          this.panelHasUiHtml.delete(`${pluginId}:${lowerPanelId}`);
           if (lowerPanelId !== id) {
             this.panels.delete(`${pluginId}:${id}`);
           }
@@ -2010,7 +1995,7 @@ export class DaemonPluginHost {
     return undefined;
   }
 
-  /** Render a plugin-registered panel by panel id (or `pluginId:panelId`), returning both text and optional structured content. */
+  /** Render a plugin-registered panel by panel id (or `pluginId:panelId`), returning text and all structured widget content. */
   async renderPanel(
     panelId: string,
     width = 80,
@@ -2019,34 +2004,28 @@ export class DaemonPluginHost {
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
-    const found = this.findRegisteredPanel(panelId);
-    if (!found) {
-      throw new Error(`Unknown plugin panel "${panelId}".`);
-    }
-    const safeW = Math.max(10, Math.min(400, Math.floor(Number.isFinite(width) ? width : 80)));
-    const safeH = Math.max(4, Math.min(200, Math.floor(Number.isFinite(height) ? height : 24)));
-    let rawRendered: PluginPanelRenderedOutput;
     try {
-      rawRendered = found.renderStructured
-        ? await found.renderStructured(safeW, safeH)
-        : { content: await found.render(safeW, safeH) };
+      const rendered = await this.host.renderPanel(panelId, width, height);
+      const hasHtml = Boolean(rendered.structured?.uiHtml && rendered.structured.uiHtml.trim().length > 0);
+      this.panelHasUiHtml.set(`${rendered.pluginId}:${rendered.id.trim().toLowerCase()}`, hasHtml);
+      return rendered;
     } catch (err) {
       throw this.redactThrownError(err);
     }
-    const secretVals = this.secretValuesProvider?.();
-    const safeStructured = rawRendered.structured
-      ? redactStructuredPanelContent(rawRendered.structured, secretVals)
-      : undefined;
-    return {
-      pluginId: found.pluginId,
-      id: found.id,
-      title: redactLocalText(found.title, secretVals),
-      content: redactLocalText(rawRendered.content, secretVals),
-      ...(safeStructured !== undefined ? { structured: safeStructured } : {}),
-      hasActions: Boolean(found.onAction || found.hasActions || (safeStructured?.actions && safeStructured.actions.length > 0)),
-      width: safeW,
-      height: safeH,
-    };
+  }
+
+  /** Detect whether a registered panel currently renders `structured.uiHtml` (cached per panel registration). */
+  async detectPanelHasUiHtml(pluginId: string, panelId: string): Promise<boolean> {
+    if (this.disposed) return false;
+    const key = `${pluginId}:${panelId.trim().toLowerCase()}`;
+    const cached = this.panelHasUiHtml.get(key);
+    if (cached !== undefined) return cached;
+    try {
+      const rendered = await this.renderPanel(`${pluginId}:${panelId}`);
+      return Boolean(rendered.structured?.uiHtml && rendered.structured.uiHtml.trim().length > 0);
+    } catch {
+      return false;
+    }
   }
 
   /** Invoke an interactive action on a plugin-registered panel using 3-tier selector precedence and secret redaction. */
@@ -2298,12 +2277,20 @@ export class DaemonPluginHost {
         surface: c.surface,
         webhookPath: c.webhookPath,
       })),
-      panels: [...this.panels.values()].map((p) => ({
-        pluginId: p.pluginId,
-        id: p.id,
-        title: redactLocalText(p.title, this.secretValuesProvider?.()),
-        hasActions: Boolean(p.onAction || p.hasActions),
-      })),
+      panels: [...this.panels.values()].map((p) => {
+        const key = `${p.pluginId}:${p.id.trim().toLowerCase()}`;
+        const secretVals = this.secretValuesProvider?.();
+        const hasUiHtml = this.panelHasUiHtml.get(key) === true;
+        return {
+          pluginId: p.pluginId,
+          id: p.id,
+          title: redactLocalText(p.title, secretVals),
+          ...(p.slot !== undefined ? { slot: p.slot } : {}),
+          ...(p.description !== undefined ? { description: redactLocalText(p.description, secretVals) } : {}),
+          hasActions: Boolean(p.onAction || p.hasActions),
+          ...(hasUiHtml ? { hasUiHtml: true } : {}),
+        };
+      }),
       events: [...this.eventSubscriptions.values()].flatMap((set) =>
         [...set].map((s) => ({ pluginId: s.pluginId, eventName: s.eventName })),
       ),
@@ -2459,6 +2446,7 @@ export class DaemonPluginHost {
     this.gatewayMethods.clear();
     this.channelPlugins.clear();
     this.panels.clear();
+    this.panelHasUiHtml.clear();
     this.eventSubscriptions.clear();
     this.activatedSkillBundles.clear();
     this.skillBundleSkillIds.clear();

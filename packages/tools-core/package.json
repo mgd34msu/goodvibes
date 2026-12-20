@@ -12,6 +12,7 @@
     "@ast-grep/napi": "0.42.1",
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/judgment": "workspace:*",
+    "@goodvibes/plugin-sdk": "workspace:*",
     "@goodvibes/policy": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",

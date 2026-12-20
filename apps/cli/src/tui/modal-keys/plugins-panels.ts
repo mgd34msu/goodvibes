@@ -1,0 +1,804 @@
+import { join } from 'node:path';
+import { listInstalledBundles, PluginTrustStore, type PluginTrustTier } from '@goodvibes/tools-core';
+import {
+  extractPluginPanelsFromList,
+  formatPluginPanelActionResult,
+  summarizePluginsReloadResponse,
+  type RenderedPluginPanelData,
+} from '../../plugin-command.ts';
+import {
+  formatPluginNotifyLine,
+  formatPluginPromptLines,
+  parsePluginChangedEvent,
+  parsePluginNotifyEvent,
+  parsePluginPromptEvent,
+} from '../../plugin-ui-events.ts';
+import { sanitizeDisplayText } from '../ansi-sanitize.ts';
+import {
+  extractPanelInteractiveTargets,
+  filterPluginManagerItems,
+  getPanelKey,
+  type PluginBundleSummaryEntry,
+  type PluginModalEntry,
+  type PluginPanelModalEntry,
+} from '../modals/plugins-panels.ts';
+import {
+  appendTextToTranscript,
+  type ActiveWorkspaceModal,
+  type TuiSessionActions,
+  type TuiSessionState,
+} from '../tui-state.ts';
+import { deleteLastCodePoint } from '../width.ts';
+import type { ModalKeyEvent, ModalNav } from './loaders.ts';
+
+const MAX_PLUGIN_STATUS_SLOTS = 16;
+const MAX_PLUGIN_WIDGET_SLOTS = 8;
+
+function parsePluginsStatusPayload(res: Record<string, unknown> | null | undefined): PluginModalEntry[] {
+  const rawPlugins = res && Array.isArray(res['plugins']) ? (res['plugins'] as unknown[]) : [];
+  const surfaces = res && typeof res['surfaces'] === 'object' && res['surfaces'] !== null
+    ? (res['surfaces'] as Record<string, unknown>)
+    : undefined;
+  const countByPlugin = (field: string): Map<string, number> => {
+    const counts = new Map<string, number>();
+    const arr = surfaces && Array.isArray(surfaces[field]) ? (surfaces[field] as unknown[]) : [];
+    for (const item of arr) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const pid = (item as Record<string, unknown>)['pluginId'];
+      if (typeof pid === 'string' && pid.trim()) {
+        counts.set(pid.trim(), (counts.get(pid.trim()) ?? 0) + 1);
+      }
+    }
+    return counts;
+  };
+  const toolCounts = countByPlugin('tools');
+  const cmdCounts = countByPlugin('commands');
+  const panelCounts = countByPlugin('panels');
+  const hookCounts = countByPlugin('hooks');
+  const providerCounts = countByPlugin('providers');
+  const channelCounts = countByPlugin('channels');
+
+  const out: PluginModalEntry[] = [];
+  for (const item of rawPlugins) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec['id'] === 'string' && rec['id'].trim()
+      ? rec['id'].trim()
+      : typeof rec['name'] === 'string' && rec['name'].trim()
+        ? rec['name'].trim()
+        : '';
+    if (!id) continue;
+    const name = typeof rec['name'] === 'string' && rec['name'].trim() ? rec['name'].trim() : id;
+    const version = typeof rec['version'] === 'string' && rec['version'].trim() ? rec['version'].trim() : undefined;
+    const state = typeof rec['state'] === 'string' && rec['state'].trim()
+      ? rec['state'].trim()
+      : typeof rec['status'] === 'string' && rec['status'].trim()
+        ? rec['status'].trim()
+        : 'loaded';
+    const trustTier = typeof rec['trustTier'] === 'string' && rec['trustTier'].trim()
+      ? rec['trustTier'].trim()
+      : 'untrusted';
+    const reason = typeof rec['reason'] === 'string' && rec['reason'].trim() ? rec['reason'].trim() : undefined;
+    const capabilities = Array.isArray(rec['capabilities'])
+      ? rec['capabilities'].filter((c): c is string => typeof c === 'string')
+      : undefined;
+    out.push({
+      id,
+      name,
+      ...(version ? { version } : {}),
+      state,
+      trustTier,
+      ...(reason ? { reason } : {}),
+      toolCount: toolCounts.get(id) ?? 0,
+      commandCount: cmdCounts.get(id) ?? 0,
+      panelCount: panelCounts.get(id) ?? 0,
+      hookCount: hookCounts.get(id) ?? 0,
+      providerCount: providerCounts.get(id) ?? 0,
+      channelCount: channelCounts.get(id) ?? 0,
+      ...(capabilities ? { capabilities } : {}),
+    });
+  }
+  return out;
+}
+
+function loadLocalBundleSummaries(tui: TuiSessionState): PluginBundleSummaryEntry[] {
+  if (tui.deps.sshActive) return [];
+  try {
+    return listInstalledBundles(join(tui.dataDir, 'ecosystem')).map((b) => ({
+      id: b.id,
+      version: b.version,
+      kind: b.kind,
+      trustTier: b.trustTier,
+      quarantined: b.quarantined,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function refreshPluginCommandsLive(
+  tui: TuiSessionState,
+  renderNow: () => void,
+): Promise<void> {
+  const hostGen = tui.hostGen;
+  try {
+    const res = await tui.client
+      .call<{
+        readonly commands?: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }>;
+      }>('plugins.list', {});
+    if (tui.closed || tui.hostGen !== hostGen) return;
+    tui.pluginCommands = Array.isArray(res?.commands)
+      ? res.commands
+          .filter((c): c is { readonly name: string; readonly pluginId?: string; readonly description?: string } => typeof c?.name === 'string' && c.name.trim().length > 0)
+          .map((c) => ({
+            name: c.name.trim().replace(/^\/+/, ''),
+            summary: typeof c.description === 'string' && c.description.trim()
+              ? c.description.trim()
+              : (c.pluginId ? `Plugin command (${c.pluginId})` : 'Plugin command'),
+            ...(c.pluginId ? { pluginId: c.pluginId } : {}),
+          }))
+      : [];
+    renderNow();
+  } catch {
+    if (!tui.closed && tui.hostGen === hostGen) {
+      tui.pluginCommands = [];
+      renderNow();
+    }
+  }
+}
+
+export async function loadPluginsAndBundles(tui: TuiSessionState): Promise<{
+  readonly plugins: PluginModalEntry[];
+  readonly bundles: PluginBundleSummaryEntry[];
+}> {
+  const statusRes = await tui.client
+    .call<Record<string, unknown>>('plugins.status', {})
+    .catch(() => tui.client.call<Record<string, unknown>>('plugins.list', {}).catch(() => null));
+  return {
+    plugins: parsePluginsStatusPayload(statusRes),
+    bundles: loadLocalBundleSummaries(tui),
+  };
+}
+
+export async function loadPanelsList(tui: TuiSessionState): Promise<PluginPanelModalEntry[]> {
+  try {
+    const res = await tui.client.call<{
+      readonly panels?: ReadonlyArray<{
+        readonly pluginId?: string;
+        readonly panelId?: string;
+        readonly id?: string;
+        readonly title?: string;
+        readonly hasActions?: boolean;
+      }>;
+    }>('plugins.listPanels', {});
+    if (Array.isArray(res?.panels)) {
+      const out: PluginPanelModalEntry[] = [];
+      for (const p of res.panels) {
+        const id = (p.panelId ?? p.id ?? '').trim();
+        if (!id) continue;
+        const pluginId = (p.pluginId ?? '').trim();
+        const bareId = pluginId && id.startsWith(`${pluginId}:`) ? id.slice(pluginId.length + 1) : id;
+        out.push({
+          pluginId,
+          id: bareId,
+          title: (p.title ?? bareId).trim() || bareId,
+          hasActions: Boolean(p.hasActions),
+        });
+      }
+      return out;
+    }
+  } catch {
+    // Fall back to `plugins.list` when daemon does not expose `plugins.listPanels`
+  }
+  const listRes = await tui.client.call<Record<string, unknown>>('plugins.list', {}).catch(() => null);
+  return extractPluginPanelsFromList(listRes);
+}
+
+function seedPanelFormValues(rendered: RenderedPluginPanelData | null): Record<string, string | boolean> {
+  const values: Record<string, string | boolean> = {};
+  const fields = rendered?.structured?.form?.fields;
+  if (!Array.isArray(fields)) return values;
+  for (const field of fields) {
+    if (field.defaultValue !== undefined) {
+      values[field.name] = field.defaultValue;
+    } else if (field.kind === 'toggle') {
+      values[field.name] = false;
+    } else if (field.kind === 'select') {
+      values[field.name] = field.options?.[0] ?? '';
+    } else {
+      values[field.name] = '';
+    }
+  }
+  return values;
+}
+
+export function renderSelectedPluginPanel(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }>,
+  preserveFormValues = false,
+): void {
+  const panel = wm.panels[wm.selectedPanelIndex];
+  if (!panel) {
+    wm.renderedPanel = null;
+    wm.loading = false;
+    wm.error = undefined;
+    actions.renderNow();
+    return;
+  }
+  const hostGen = tui.hostGen;
+  const panelKey = getPanelKey(panel);
+  const size = tui.getSize();
+  const width = Math.max(40, Math.min(200, Math.floor(size.cols * 0.6)));
+  const height = Math.max(10, Math.min(80, Math.floor(size.rows * 0.7)));
+  wm.loading = true;
+  wm.error = undefined;
+  actions.renderNow();
+  void tui.client
+    .call<RenderedPluginPanelData>('plugins.renderPanel', { panelId: panelKey, width, height })
+    .then((rendered) => {
+      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      const curPanel = wm.panels[wm.selectedPanelIndex];
+      if (!curPanel || getPanelKey(curPanel) !== panelKey) return;
+      wm.renderedPanel = rendered;
+      wm.loading = false;
+      wm.error = undefined;
+      if (!preserveFormValues) {
+        wm.formValues = seedPanelFormValues(rendered);
+        wm.scrollOffset = 0;
+        wm.selectedActionIndex = 0;
+        wm.formEditing = false;
+        wm.activeTabId = rendered.structured?.tabs?.find((t) => t.active)?.id ?? rendered.structured?.tabs?.[0]?.id;
+      } else {
+        const seeded = seedPanelFormValues(rendered);
+        for (const [k, v] of Object.entries(seeded)) {
+          if (!Object.hasOwn(wm.formValues, k)) wm.formValues[k] = v;
+        }
+      }
+      actions.renderNow();
+    })
+    .catch((err) => {
+      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      wm.loading = false;
+      wm.error = sanitizeDisplayText(err instanceof Error ? err.message : String(err));
+      actions.renderNow();
+    });
+}
+
+export async function openPluginsWorkspaceModal(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  isStaleOpen: () => boolean,
+): Promise<void> {
+  const data = await loadPluginsAndBundles(tui);
+  if (isStaleOpen()) return;
+  tui.activeWorkspaceModal = {
+    kind: 'plugins',
+    plugins: [...data.plugins],
+    bundles: [...data.bundles],
+    query: '',
+    selectedIndex: 0,
+  };
+  actions.renderNow();
+}
+
+export async function openPanelsWorkspaceModal(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  isStaleOpen: () => boolean,
+): Promise<void> {
+  const panels = await loadPanelsList(tui);
+  if (isStaleOpen()) return;
+  const wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }> = {
+    kind: 'panels',
+    panels,
+    selectedPanelIndex: 0,
+    renderedPanel: null,
+    loading: panels.length > 0,
+    scrollOffset: 0,
+    selectedActionIndex: 0,
+    formEditing: false,
+    formValues: {},
+  };
+  tui.activeWorkspaceModal = wm;
+  actions.renderNow();
+  if (panels.length > 0) {
+    renderSelectedPluginPanel(tui, actions, wm);
+  }
+}
+
+export async function refreshActivePluginModal(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+): Promise<void> {
+  const hostGen = tui.hostGen;
+  const wm = tui.activeWorkspaceModal;
+  if (!wm || tui.closed) return;
+  if (wm.kind === 'plugins') {
+    const data = await loadPluginsAndBundles(tui);
+    if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+    wm.plugins = [...data.plugins];
+    wm.bundles = [...data.bundles];
+    const items = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query);
+    if (items.length === 0) wm.selectedIndex = 0;
+    else if (wm.selectedIndex >= items.length) wm.selectedIndex = items.length - 1;
+    actions.renderNow();
+    return;
+  }
+  if (wm.kind === 'panels') {
+    const prevSelected = wm.panels[wm.selectedPanelIndex];
+    const prevKey = prevSelected ? getPanelKey(prevSelected) : undefined;
+    const panels = await loadPanelsList(tui);
+    if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+    wm.panels = panels;
+    if (panels.length === 0) {
+      wm.selectedPanelIndex = 0;
+      wm.renderedPanel = null;
+      wm.loading = false;
+      actions.renderNow();
+      return;
+    }
+    const nextIdx = prevKey ? panels.findIndex((p) => getPanelKey(p) === prevKey) : -1;
+    wm.selectedPanelIndex = nextIdx >= 0 ? nextIdx : Math.min(wm.selectedPanelIndex, panels.length - 1);
+    renderSelectedPluginPanel(tui, actions, wm, nextIdx >= 0);
+  }
+}
+
+function nextSafeTrustTier(currentTier: string): PluginTrustTier {
+  const lower = currentTier.toLowerCase();
+  return lower === 'untrusted' ? 'limited' : 'untrusted';
+}
+
+export function handlePluginsModalKey(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }>,
+  ev: ModalKeyEvent,
+  nav: ModalNav,
+): void {
+  const items = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query);
+  const clamped = items.length > 0 ? Math.max(0, Math.min(items.length - 1, wm.selectedIndex)) : 0;
+  const focused = items[clamped];
+
+  if (wm.confirmAction) {
+    const pending = wm.confirmAction;
+    if (ev.name === 'return' || ev.name === 'enter' || (!ev.ctrl && !ev.alt && ev.char?.toLowerCase() === 'y')) {
+      wm.confirmAction = undefined;
+      const hostGen = tui.hostGen;
+      if (pending.kind === 'unload') {
+        wm.statusNotice = `Unloading "${sanitizeDisplayText(pending.pluginId)}"…`;
+        actions.renderNow();
+        void tui.client
+          .call<Record<string, unknown>>('plugins.unload', { id: pending.pluginId })
+          .then(async () => {
+            if (tui.closed || tui.hostGen !== hostGen) return;
+            await actions.refreshPluginCommands?.();
+            if (tui.activeWorkspaceModal === wm) {
+              wm.statusNotice = `Unloaded "${sanitizeDisplayText(pending.pluginId)}"`;
+              await refreshActivePluginModal(tui, actions);
+            }
+          })
+          .catch((err) => {
+            if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+            wm.statusNotice = `Unload failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+            actions.renderNow();
+          });
+      } else {
+        const nextTier: PluginTrustTier = pending.targetTier ?? 'limited';
+        try {
+          const trustStore = new PluginTrustStore(join(tui.dataDir, 'plugin-trust.json'));
+          trustStore.setTrust(pending.pluginId, nextTier, { grantedBy: 'operator' });
+          wm.statusNotice = `Set trust "${sanitizeDisplayText(pending.pluginId)}" -> ${nextTier}; reloading…`;
+          actions.renderNow();
+          void tui.client
+            .call<Record<string, unknown>>('plugins.reload', {})
+            .then(async () => {
+              if (tui.closed || tui.hostGen !== hostGen) return;
+              await actions.refreshPluginCommands?.();
+              if (tui.activeWorkspaceModal === wm) {
+                wm.statusNotice = `Trust "${sanitizeDisplayText(pending.pluginId)}" -> ${nextTier} (reloaded)`;
+                await refreshActivePluginModal(tui, actions);
+              }
+            })
+            .catch((err) => {
+              if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+              wm.statusNotice = `Reload after trust failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+              actions.renderNow();
+            });
+        } catch (err) {
+          wm.statusNotice = `Trust update failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+          actions.renderNow();
+        }
+      }
+      return;
+    }
+    if (!ev.ctrl && !ev.alt && ev.char?.toLowerCase() === 'n') {
+      wm.confirmAction = undefined;
+      wm.statusNotice = 'Cancelled';
+      actions.renderNow();
+    }
+    return;
+  }
+
+  if (nav === 'move-up' || ev.name === 'up') {
+    if (items.length > 0) wm.selectedIndex = (clamped - 1 + items.length) % items.length;
+    actions.renderNow();
+    return;
+  }
+  if (nav === 'move-down' || ev.name === 'down') {
+    if (items.length > 0) wm.selectedIndex = (clamped + 1) % items.length;
+    actions.renderNow();
+    return;
+  }
+  if (ev.ctrl && ev.name === 'r') {
+    wm.statusNotice = 'Refreshing plugins…';
+    actions.renderNow();
+    void refreshActivePluginModal(tui, actions).then(() => {
+      if (!tui.closed && tui.activeWorkspaceModal === wm) {
+        wm.statusNotice = 'Refreshed plugins';
+        actions.renderNow();
+      }
+    });
+    return;
+  }
+  if (ev.ctrl && ev.name === 'u') {
+    wm.query = '';
+    wm.selectedIndex = 0;
+    actions.renderNow();
+    return;
+  }
+  if (wm.query.length === 0 && !ev.ctrl && !ev.alt && ev.char) {
+    const ch = ev.char.toLowerCase();
+    if (ch === 'r') {
+      const hostGen = tui.hostGen;
+      wm.statusNotice = 'Reloading plugins…';
+      actions.renderNow();
+      void tui.client
+        .call<Record<string, unknown>>('plugins.reload', {})
+        .then(async (res) => {
+          if (tui.closed || tui.hostGen !== hostGen) return;
+          const summary = summarizePluginsReloadResponse(res);
+          await actions.refreshPluginCommands?.();
+          if (tui.activeWorkspaceModal === wm) {
+            wm.statusNotice = `Reloaded ${summary.count ?? 0} plugin(s)${summary.failedCount > 0 ? ` (${summary.failedCount} failed)` : ''}`;
+            await refreshActivePluginModal(tui, actions);
+          }
+        })
+        .catch((err) => {
+          if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+          wm.statusNotice = `Reload failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+          actions.renderNow();
+        });
+      return;
+    }
+    if (ch === 'u') {
+      if (focused?.entryKind === 'plugin') {
+        wm.confirmAction = { kind: 'unload', pluginId: focused.plugin.id };
+      } else {
+        wm.statusNotice = 'Select a runtime plugin to unload';
+      }
+      actions.renderNow();
+      return;
+    }
+    if (ch === 't') {
+      if (focused) {
+        const targetId = focused.entryKind === 'plugin' ? focused.plugin.id : focused.bundle.id;
+        const curTier = focused.entryKind === 'plugin' ? focused.plugin.trustTier : focused.bundle.trustTier;
+        wm.confirmAction = { kind: 'trust', pluginId: targetId, targetTier: nextSafeTrustTier(curTier) };
+      } else {
+        wm.statusNotice = 'Select a plugin or bundle to update trust tier';
+      }
+      actions.renderNow();
+      return;
+    }
+    if (ch === 'p') {
+      void actions.openWorkspaceModal('panels');
+      return;
+    }
+  }
+  if (ev.name === 'backspace') {
+    wm.query = deleteLastCodePoint(wm.query);
+    wm.selectedIndex = 0;
+    actions.renderNow();
+    return;
+  }
+  if (ev.char && !ev.ctrl && !ev.alt) {
+    wm.query += ev.char;
+    wm.selectedIndex = 0;
+    actions.renderNow();
+  }
+}
+
+function invokePanelActionAndRefresh(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }>,
+  panelKey: string,
+  actionId: string,
+  payload?: unknown,
+): void {
+  const hostGen = tui.hostGen;
+  wm.statusNotice = `Running "${sanitizeDisplayText(actionId)}"…`;
+  actions.renderNow();
+  void tui.client
+    .call<Record<string, unknown>>('plugins.invokePanelAction', {
+      panelId: panelKey,
+      actionId,
+      ...(payload !== undefined ? { payload } : {}),
+    })
+    .then((res) => {
+      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      wm.statusNotice = formatPluginPanelActionResult(panelKey, actionId, res).trim();
+      renderSelectedPluginPanel(tui, actions, wm, true);
+    })
+    .catch((err) => {
+      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      wm.statusNotice = `Action failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+      actions.renderNow();
+    });
+}
+
+export function handlePanelsModalKey(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }>,
+  ev: ModalKeyEvent,
+  nav: ModalNav,
+): void {
+  const targets = extractPanelInteractiveTargets(wm.renderedPanel);
+  const clampedTargetIdx = targets.length > 0
+    ? Math.max(0, Math.min(targets.length - 1, wm.selectedActionIndex))
+    : 0;
+  const focusedTarget = targets[clampedTargetIdx];
+
+  if (wm.formEditing) {
+    if (ev.name === 'return' || ev.name === 'enter') {
+      wm.formEditing = false;
+      actions.renderNow();
+      return;
+    }
+    if (focusedTarget?.kind === 'form-field') {
+      const cur = typeof wm.formValues[focusedTarget.id] === 'string'
+        ? (wm.formValues[focusedTarget.id] as string)
+        : '';
+      if (ev.name === 'backspace') {
+        wm.formValues[focusedTarget.id] = deleteLastCodePoint(cur);
+        actions.renderNow();
+        return;
+      }
+      if (ev.char && !ev.ctrl && !ev.alt) {
+        wm.formValues[focusedTarget.id] = cur + ev.char;
+        actions.renderNow();
+      }
+    }
+    return;
+  }
+
+  if (nav === 'move-up' || ev.name === 'up') {
+    if (wm.panels.length > 1) {
+      wm.selectedPanelIndex = (wm.selectedPanelIndex - 1 + wm.panels.length) % wm.panels.length;
+      renderSelectedPluginPanel(tui, actions, wm);
+    } else if (wm.scrollOffset > 0) {
+      wm.scrollOffset -= 1;
+      actions.renderNow();
+    }
+    return;
+  }
+  if (nav === 'move-down' || ev.name === 'down') {
+    if (wm.panels.length > 1) {
+      wm.selectedPanelIndex = (wm.selectedPanelIndex + 1) % wm.panels.length;
+      renderSelectedPluginPanel(tui, actions, wm);
+    } else {
+      wm.scrollOffset += 1;
+      actions.renderNow();
+    }
+    return;
+  }
+  if (ev.name === 'pageup') {
+    wm.scrollOffset = Math.max(0, wm.scrollOffset - 6);
+    actions.renderNow();
+    return;
+  }
+  if (ev.name === 'pagedown') {
+    wm.scrollOffset += 6;
+    actions.renderNow();
+    return;
+  }
+  if (ev.name === 'tab') {
+    if (targets.length > 0) {
+      wm.selectedActionIndex = ev.shift
+        ? (clampedTargetIdx - 1 + targets.length) % targets.length
+        : (clampedTargetIdx + 1) % targets.length;
+      actions.renderNow();
+    }
+    return;
+  }
+  if (ev.ctrl && ev.name === 'r') {
+    renderSelectedPluginPanel(tui, actions, wm, true);
+    return;
+  }
+
+  const activePanel = wm.panels[wm.selectedPanelIndex];
+  const panelKey = activePanel ? getPanelKey(activePanel) : undefined;
+  const formFields = wm.renderedPanel?.structured?.form?.fields ?? [];
+
+  if (ev.name === 'left' || ev.name === 'right') {
+    if (focusedTarget?.kind === 'form-field' && focusedTarget.fieldIndex !== undefined) {
+      const field = formFields[focusedTarget.fieldIndex];
+      if (field?.kind === 'select' && field.options && field.options.length > 0) {
+        const cur = String(wm.formValues[field.name] ?? field.options[0] ?? '');
+        const idx = Math.max(0, field.options.indexOf(cur));
+        const delta = ev.name === 'left' ? -1 : 1;
+        wm.formValues[field.name] = field.options[(idx + delta + field.options.length) % field.options.length]!;
+        actions.renderNow();
+        return;
+      }
+      if (field?.kind === 'toggle') {
+        wm.formValues[field.name] = !Boolean(wm.formValues[field.name]);
+        actions.renderNow();
+        return;
+      }
+    }
+    wm.scrollOffset = Math.max(0, wm.scrollOffset + (ev.name === 'left' ? -2 : 2));
+    actions.renderNow();
+    return;
+  }
+
+  if (ev.name === 'space' && focusedTarget?.kind === 'form-field' && focusedTarget.fieldIndex !== undefined) {
+    const field = formFields[focusedTarget.fieldIndex];
+    if (field?.kind === 'toggle') {
+      wm.formValues[field.name] = !Boolean(wm.formValues[field.name]);
+      actions.renderNow();
+    } else if (field?.kind === 'select' && field.options && field.options.length > 0) {
+      const cur = String(wm.formValues[field.name] ?? field.options[0] ?? '');
+      const idx = Math.max(0, field.options.indexOf(cur));
+      wm.formValues[field.name] = field.options[(idx + 1) % field.options.length]!;
+      actions.renderNow();
+    }
+    return;
+  }
+
+  if (ev.name === 'return' || ev.name === 'enter') {
+    if (!focusedTarget || !panelKey) return;
+    if (focusedTarget.kind === 'form-field' && focusedTarget.fieldIndex !== undefined) {
+      const field = formFields[focusedTarget.fieldIndex];
+      if (field?.kind === 'toggle') {
+        wm.formValues[field.name] = !Boolean(wm.formValues[field.name]);
+      } else if (field?.kind === 'select' && field.options && field.options.length > 0) {
+        const cur = String(wm.formValues[field.name] ?? field.options[0] ?? '');
+        const idx = Math.max(0, field.options.indexOf(cur));
+        wm.formValues[field.name] = field.options[(idx + 1) % field.options.length]!;
+      } else {
+        wm.formEditing = true;
+      }
+      actions.renderNow();
+      return;
+    }
+    if (focusedTarget.kind === 'tab') {
+      wm.activeTabId = focusedTarget.id;
+      invokePanelActionAndRefresh(tui, actions, wm, panelKey, focusedTarget.id, { tabId: focusedTarget.id });
+      return;
+    }
+    if (focusedTarget.kind === 'form-submit') {
+      invokePanelActionAndRefresh(tui, actions, wm, panelKey, focusedTarget.id, { ...wm.formValues });
+      return;
+    }
+    if (focusedTarget.kind === 'action') {
+      invokePanelActionAndRefresh(tui, actions, wm, panelKey, focusedTarget.id);
+    }
+    return;
+  }
+
+  if (!ev.ctrl && !ev.alt && ev.char && /^[1-9]$/.test(ev.char) && panelKey) {
+    const idx = Number.parseInt(ev.char, 10) - 1;
+    const action = wm.renderedPanel?.structured?.actions?.[idx];
+    if (action) {
+      invokePanelActionAndRefresh(tui, actions, wm, panelKey, action.id);
+    }
+  }
+}
+
+export function handlePluginsPanelsMouseHit(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  hitId: string,
+): boolean {
+  if (hitId.startsWith('plugin:') && tui.activeWorkspaceModal?.kind === 'plugins') {
+    const idx = Number.parseInt(hitId.slice('plugin:'.length), 10);
+    if (Number.isFinite(idx) && idx >= 0) {
+      tui.activeWorkspaceModal.selectedIndex = idx;
+      actions.renderNow();
+    }
+    return true;
+  }
+  if (hitId.startsWith('panel:') && tui.activeWorkspaceModal?.kind === 'panels') {
+    const idx = Number.parseInt(hitId.slice('panel:'.length), 10);
+    if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.panels.length) {
+      tui.activeWorkspaceModal.selectedPanelIndex = idx;
+      renderSelectedPluginPanel(tui, actions, tui.activeWorkspaceModal);
+    }
+    return true;
+  }
+  return false;
+}
+
+function setBoundedMapSlot(map: Map<string, string>, key: string, value: string, maxSize: number): void {
+  const safe = sanitizeDisplayText(value).trim();
+  if (!safe) {
+    map.delete(key);
+    return;
+  }
+  if (!map.has(key) && map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, safe);
+}
+
+/**
+ * Handle `plugin.changed`, `plugin.notify` (including `kind: 'status'` and `kind: 'widget'`),
+ * and `plugin.prompt` daemon broadcast events.
+ */
+export function handlePluginDaemonEvent(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  rawEvent: unknown,
+): boolean {
+  const pluginChanged = parsePluginChangedEvent(rawEvent);
+  if (pluginChanged) {
+    if (pluginChanged.action === 'unloaded') {
+      if (pluginChanged.pluginId) {
+        const prefix = `${pluginChanged.pluginId}:`;
+        for (const k of [...tui.pluginStatusItems.keys()]) {
+          if (k.startsWith(prefix)) tui.pluginStatusItems.delete(k);
+        }
+        for (const k of [...tui.pluginWidgets.keys()]) {
+          if (k.startsWith(prefix)) tui.pluginWidgets.delete(k);
+        }
+      } else {
+        tui.pluginStatusItems.clear();
+        tui.pluginWidgets.clear();
+      }
+    }
+    void actions.refreshPluginCommands?.();
+    void refreshActivePluginModal(tui, actions);
+    actions.renderNow();
+    return true;
+  }
+
+  const pluginNotify = parsePluginNotifyEvent(rawEvent);
+  if (pluginNotify) {
+    if (pluginNotify.kind === 'status') {
+      const slotKey = `${pluginNotify.pluginId}:${pluginNotify.key ?? 'default'}`;
+      setBoundedMapSlot(tui.pluginStatusItems, slotKey, pluginNotify.message, MAX_PLUGIN_STATUS_SLOTS);
+      actions.renderNow();
+      return true;
+    }
+    if (pluginNotify.kind === 'widget') {
+      const slotKey = `${pluginNotify.pluginId}:${pluginNotify.key ?? 'widget'}`;
+      setBoundedMapSlot(tui.pluginWidgets, slotKey, pluginNotify.message, MAX_PLUGIN_WIDGET_SLOTS);
+      actions.renderNow();
+      return true;
+    }
+    const line = formatPluginNotifyLine(pluginNotify);
+    appendTextToTranscript(tui, line, pluginNotify.level === 'error');
+    actions.setTransientStatus(line);
+    actions.renderNow();
+    return true;
+  }
+
+  const pluginPrompt = parsePluginPromptEvent(rawEvent);
+  if (pluginPrompt) {
+    if (!tui.pendingPluginPrompts.some((p) => p.promptId === pluginPrompt.promptId)) {
+      tui.pendingPluginPrompts.push(pluginPrompt);
+      if (tui.pendingPluginPrompts.length === 1) {
+        appendTextToTranscript(tui, formatPluginPromptLines(pluginPrompt));
+        actions.setTransientStatus(`Plugin "${pluginPrompt.pluginId}" awaiting input (type answer or /cancel)`);
+        actions.renderNow();
+      }
+    }
+    return true;
+  }
+
+  return false;
+}

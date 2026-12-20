@@ -15,32 +15,44 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, posix, relative, resolve, sep } from 'node:path';
+import {
+  ALL_PLUGIN_CAPABILITIES,
+  HIGH_RISK_PLUGIN_CAPABILITIES,
+  LIMITED_PLUGIN_CAPABILITIES,
+  SAFE_PLUGIN_CAPABILITIES,
+  type PluginCapability,
+  type PluginManifest,
+  type PluginTrustTier,
+} from '@goodvibes/plugin-sdk';
 
 /**
  * Deny-by-default plugin capability model, content-bound trust store (`plugin-trust.json`),
  * and Ed25519 manifest + code-digest signing/verification, lifted from
  * `main@0793f5bee:platform/runtime/plugins/{types,manifest,trust}.ts`.
+ *
+ * Trust-tier invariant: `untrusted` plugins and bundles are strictly quarantined by
+ * `PluginRuntimeHost` and `BundleActivationLoader` and are NEVER activated until an
+ * operator explicitly grants `limited` or verified `trusted` trust.
  */
 
-export const SAFE_CAPABILITIES = ['register.panel', 'filesystem.read'] as const;
-export const LIMITED_ONLY_CAPABILITIES = [
-  'register.command',
-  'register.tool',
-  'register.provider',
-  'register.hook',
-  'register.gateway',
-  'register.channel',
-] as const;
-export const HIGH_RISK_CAPABILITIES = ['filesystem.write', 'network.outbound', 'shell.exec', 'events:read'] as const;
+export {
+  ALL_PLUGIN_CAPABILITIES,
+  HIGH_RISK_PLUGIN_CAPABILITIES,
+  LIMITED_PLUGIN_CAPABILITIES,
+  SAFE_PLUGIN_CAPABILITIES,
+  type PluginCapability,
+  type PluginManifest,
+  type PluginTrustTier,
+};
 
-export const ALL_CAPABILITIES = [
-  ...SAFE_CAPABILITIES,
-  ...LIMITED_ONLY_CAPABILITIES,
-  ...HIGH_RISK_CAPABILITIES,
-] as const;
-
-export type PluginCapability = (typeof ALL_CAPABILITIES)[number];
-export type PluginTrustTier = 'untrusted' | 'limited' | 'trusted';
+/** Alias for `SAFE_PLUGIN_CAPABILITIES` (single source of truth in `@goodvibes/plugin-sdk`). */
+export const SAFE_CAPABILITIES = SAFE_PLUGIN_CAPABILITIES;
+/** Alias for `LIMITED_PLUGIN_CAPABILITIES` (single source of truth in `@goodvibes/plugin-sdk`). */
+export const LIMITED_ONLY_CAPABILITIES = LIMITED_PLUGIN_CAPABILITIES;
+/** Alias for `HIGH_RISK_PLUGIN_CAPABILITIES` (single source of truth in `@goodvibes/plugin-sdk`). */
+export const HIGH_RISK_CAPABILITIES = HIGH_RISK_PLUGIN_CAPABILITIES;
+/** Alias for `ALL_PLUGIN_CAPABILITIES` (single source of truth in `@goodvibes/plugin-sdk`). */
+export const ALL_CAPABILITIES = ALL_PLUGIN_CAPABILITIES;
 
 const ALL_CAP_SET = new Set<string>(ALL_CAPABILITIES);
 const SAFE_CAP_SET = new Set<string>(SAFE_CAPABILITIES);
@@ -96,18 +108,6 @@ export function readRegularFileNoFollow(filePath: string, maxBytes?: number): Bu
   }
 }
 
-export interface PluginManifest {
-  readonly name: string;
-  readonly version: string;
-  readonly description: string;
-  readonly author?: string | undefined;
-  readonly main?: string | undefined;
-  readonly capabilities?: readonly PluginCapability[] | undefined;
-  readonly minRuntimeVersion?: string | undefined;
-  readonly codeDigests?: Readonly<Record<string, string>> | undefined;
-  readonly signature?: string | undefined;
-}
-
 export interface CapabilityResolution {
   readonly tier: PluginTrustTier;
   readonly granted: readonly PluginCapability[];
@@ -136,6 +136,14 @@ export function isHighRiskCapability(cap: PluginCapability): boolean {
   return HIGH_RISK_CAP_SET.has(cap);
 }
 
+/**
+ * Resolve declared capabilities against a trust tier.
+ *
+ * Note: `PluginRuntimeHost` and `BundleActivationLoader` strictly quarantine `untrusted`
+ * bundles before activation and never start them until explicitly granted `limited` or
+ * verified `trusted`. At low-level sandbox/manifest resolution time, `untrusted` only maps
+ * to `SAFE_PLUGIN_CAPABILITIES` and withholds all limited/high-risk capabilities.
+ */
 export function resolveCapabilityManifest(
   declared: readonly PluginCapability[] | undefined,
   tier: PluginTrustTier,
@@ -545,13 +553,20 @@ function canonicalizeObject(value: unknown): unknown {
   return out;
 }
 
-export function canonicalManifestSignPayload(manifest: PluginManifest | Readonly<Record<string, unknown>>): Buffer {
+export function canonicalJsonBuffer(
+  value: Readonly<Record<string, unknown>>,
+  omitKeys?: ReadonlySet<string>,
+): Buffer {
   const unsigned: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const [k, v] of Object.entries(manifest)) {
-    if (k === 'signature') continue;
+  for (const [k, v] of Object.entries(value)) {
+    if (omitKeys?.has(k)) continue;
     unsigned[k] = v;
   }
   return Buffer.from(JSON.stringify(canonicalizeObject(unsigned)), 'utf8');
+}
+
+export function canonicalManifestSignPayload(manifest: PluginManifest | Readonly<Record<string, unknown>>): Buffer {
+  return canonicalJsonBuffer(manifest as Readonly<Record<string, unknown>>, new Set(['signature']));
 }
 
 export function computePublicKeyFingerprint(publicKeyPem: string): string {

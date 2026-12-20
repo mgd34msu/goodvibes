@@ -9,8 +9,18 @@
 // Capabilities, Trust Tiers, Risk Classes, and Manifests
 // ---------------------------------------------------------------------------
 
+/**
+ * Baseline low-risk capabilities (`register.panel`, `filesystem.read`).
+ *
+ * Note on trust tiers: `untrusted` plugins and bundles are strictly quarantined by
+ * `PluginRuntimeHost` and `BundleActivationLoader` and are NEVER activated until an
+ * operator explicitly grants `limited` or verified `trusted` trust. These baseline
+ * capabilities represent the lowest-risk subset granted once activated (or when
+ * exercising the low-level QuickJS sandbox harness directly).
+ */
 export const SAFE_PLUGIN_CAPABILITIES = ['register.panel', 'filesystem.read'] as const;
 
+/** Capabilities available at the `limited` (and `trusted`) trust tiers. */
 export const LIMITED_PLUGIN_CAPABILITIES = [
   'register.command',
   'register.tool',
@@ -20,6 +30,7 @@ export const LIMITED_PLUGIN_CAPABILITIES = [
   'register.channel',
 ] as const;
 
+/** High-risk capabilities restricted strictly to verified `trusted` plugins. */
 export const HIGH_RISK_PLUGIN_CAPABILITIES = [
   'filesystem.write',
   'network.outbound',
@@ -34,6 +45,13 @@ export const ALL_PLUGIN_CAPABILITIES = [
 ] as const;
 
 export type PluginCapability = (typeof ALL_PLUGIN_CAPABILITIES)[number];
+/**
+ * Trust tier assigned to a plugin or bundle in `plugin-trust.json`.
+ * - `'untrusted'`: Strictly quarantined by `PluginRuntimeHost` and `BundleActivationLoader`;
+ *   never executed until explicitly granted `'limited'` or verified `'trusted'`.
+ * - `'limited'`: Runs inside an isolated QuickJS-WASM sandbox with safe + limited capabilities.
+ * - `'trusted'`: Ed25519-verified (or operator-approved) tier permitting high-risk capabilities.
+ */
 export type PluginTrustTier = 'untrusted' | 'limited' | 'trusted';
 export type PluginRiskClass = 'read' | 'write' | 'exec' | 'network' | 'admin';
 export type BundleKind = 'plugin' | 'skill' | 'hook-pack' | 'policy-pack';
@@ -283,8 +301,11 @@ export interface PluginChannelPluginSpec {
 }
 
 // ---------------------------------------------------------------------------
-// Interactive Structured Panels
+// Interactive Structured Panels & Declarative UI Widgets
 // ---------------------------------------------------------------------------
+
+export const PLUGIN_PANEL_SLOTS = ['inspector', 'page', 'work', 'places'] as const;
+export type PluginPanelSlot = (typeof PLUGIN_PANEL_SLOTS)[number];
 
 export interface PluginPanelSection {
   readonly heading?: string | undefined;
@@ -299,11 +320,64 @@ export interface PluginPanelAction {
   readonly style?: PluginPanelActionStyle | undefined;
 }
 
+export type PluginPanelMetricTone = 'default' | 'good' | 'warn' | 'bad';
+
+export interface PluginPanelMetric {
+  readonly label: string;
+  readonly value: string;
+  readonly tone?: PluginPanelMetricTone | undefined;
+}
+
+export interface PluginPanelTable {
+  readonly columns: readonly string[];
+  readonly rows: readonly (readonly string[])[];
+}
+
+export interface PluginPanelProgress {
+  readonly label: string;
+  readonly value: number;
+  readonly max: number;
+}
+
+export type PluginPanelFormFieldKind = 'text' | 'select' | 'toggle';
+
+export interface PluginPanelFormField {
+  readonly name: string;
+  readonly label: string;
+  readonly kind: PluginPanelFormFieldKind;
+  readonly placeholder?: string | undefined;
+  readonly options?: readonly string[] | undefined;
+  readonly defaultValue?: string | boolean | undefined;
+}
+
+export interface PluginPanelForm {
+  readonly actionId: string;
+  readonly submitLabel?: string | undefined;
+  readonly fields: readonly PluginPanelFormField[];
+}
+
+export interface PluginPanelTab {
+  readonly id: string;
+  readonly label: string;
+  readonly active?: boolean | undefined;
+}
+
 export interface PluginStructuredPanelContent {
   readonly title?: string | undefined;
   readonly text?: string | undefined;
   readonly sections?: readonly PluginPanelSection[] | undefined;
   readonly actions?: readonly PluginPanelAction[] | undefined;
+  readonly metrics?: readonly PluginPanelMetric[] | undefined;
+  readonly table?: PluginPanelTable | undefined;
+  readonly markdown?: string | undefined;
+  readonly progress?: readonly PluginPanelProgress[] | undefined;
+  readonly form?: PluginPanelForm | undefined;
+  readonly tabs?: readonly PluginPanelTab[] | undefined;
+  /**
+   * Optional bounded HTML fragment (<= 128 KiB), served ONLY via the daemon
+   * opaque-origin sandboxed route and NEVER rendered raw in the parent DOM.
+   */
+  readonly uiHtml?: string | undefined;
 }
 
 export type PluginPanelRenderValue = string | PluginStructuredPanelContent;
@@ -311,6 +385,11 @@ export type PluginPanelRenderValue = string | PluginStructuredPanelContent;
 export interface PluginPanelSpec {
   readonly id: string;
   readonly title: string;
+  /** Target UI surface slot (defaults to `'inspector'`). */
+  readonly slot?: PluginPanelSlot | undefined;
+  /** Alias for `slot` when targeting a top-level page/surface slot. */
+  readonly pageSlot?: PluginPanelSlot | undefined;
+  readonly description?: string | undefined;
   render(width: number, height: number): PluginPanelRenderValue | Promise<PluginPanelRenderValue>;
   onAction?(actionId: string, payload?: unknown): unknown | Promise<unknown>;
 }

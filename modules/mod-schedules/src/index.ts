@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_SCHEDULES_DDL, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import { MOD_SCHEDULES_OWNED_TABLES, publishScheduleStatusEvent } from './events.ts';
 
 export type ScheduleKind = 'cron' | 'at' | 'every';
 export type ScheduleOverlapPolicy = 'skip' | 'queue' | 'allow';
@@ -1672,6 +1673,7 @@ export function createSchedulesModule(
       disposed = false;
       setupGeneration += 1;
       const gen = setupGeneration;
+      ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_SCHEDULES_OWNED_TABLES);
       const activeStore = getStore();
       const assertActive = (): ScheduleStore => {
         if (disposed || gen !== setupGeneration || !store) {
@@ -1681,8 +1683,18 @@ export function createSchedulesModule(
       };
       if (ticker) { ticker.stop(); ticker = null; }
       if (options?.onDue) {
+        const onDueCb = options.onDue;
         ticker = new ScheduleTicker(activeStore, {
-          onDue: options.onDue,
+          onDue: async (schedule, runCtx) => {
+            if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'running', options.getExtraSecrets?.());
+            try {
+              await onDueCb(schedule, runCtx);
+              if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'done', options.getExtraSecrets?.());
+            } catch (err) {
+              if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'error', options.getExtraSecrets?.());
+              throw err;
+            }
+          },
           getTimeZone: options.getTimeZone,
           maxTickIntervalMs: options.tickIntervalMs,
           maxConcurrentRuns: options.maxConcurrentRuns,
@@ -1800,7 +1812,12 @@ export function createSchedulesModule(
         riskClass: 'admin',
         description: 'Record last execution timestamp for a schedule',
         inputSchema: z.object({ id: z.string().min(1), atMs: z.number().int().positive().max(MAX_SCHEDULE_EPOCH_MS).optional() }),
-        handler: async (p) => ({ updated: assertActive().markRun(p.id, p.atMs, 'dispatched', undefined, options?.getTimeZone?.()) }),
+        handler: async (p) => {
+          const s = assertActive();
+          const updated = s.markRun(p.id, p.atMs, 'dispatched', undefined, options?.getTimeZone?.());
+          if (updated && !disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, { id: p.id, name: p.id }, 'done', options?.getExtraSecrets?.());
+          return { updated };
+        },
       });
     },
     dispose() {

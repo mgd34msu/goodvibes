@@ -33,6 +33,12 @@ import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import {
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
+  type DecisionFallbackEntry,
+  type DriverUsageEntry,
+  type ModuleEntry,
+  type NeverRunEntry,
+  type PolicyRuleEntry,
+  type ProviderEntry,
   type SettingsSection,
 } from './settings-sections.ts';
 
@@ -40,6 +46,9 @@ export type { SettingsSection };
 
 const DiagnosticsPanel = lazy(() =>
   import('./DiagnosticsPanel.tsx').then((m) => ({ default: m.DiagnosticsPanel })),
+);
+const PluginsManagerTab = lazy(() =>
+  import('./PluginsManagerTab.tsx').then((m) => ({ default: m.PluginsManagerTab })),
 );
 
 export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
@@ -66,52 +75,6 @@ export function validateOAuthAuthorizationUrl(rawUrl: string): string | null {
   } catch {
     return null;
   }
-}
-
-interface ModuleEntry {
-  readonly id: string;
-  readonly name: string;
-  readonly description: string;
-  readonly kind: string;
-  readonly enabled: boolean;
-  readonly builtIn: boolean;
-}
-
-interface ProviderEntry {
-  readonly id: string;
-  readonly displayName?: string | undefined;
-  readonly name?: string | undefined;
-  readonly defaultModels?: readonly string[] | undefined;
-  readonly apiKeyEnv?: string | undefined;
-  readonly configured: boolean;
-}
-
-interface PolicyRuleEntry {
-  readonly id: string;
-  readonly scope: string;
-  readonly toolName: string;
-  readonly action: string;
-  readonly commandPrefix?: string | undefined;
-  readonly pathPrefix?: string | undefined;
-}
-
-interface NeverRunEntry {
-  readonly id: string;
-  readonly pattern: string;
-  readonly label?: string | undefined;
-  readonly builtIn?: boolean | undefined;
-}
-
-interface DriverUsageEntry {
-  readonly driverId: string;
-  readonly available: boolean;
-  readonly plan?: string | undefined;
-  readonly windows: ReadonlyArray<{ readonly label: string; readonly usedPct?: number | undefined; readonly resetsAt?: string | undefined }>;
-}
-
-interface DecisionFallbackEntry {
-  readonly baseUrl: string;
-  readonly model?: string | undefined;
 }
 
 export function SettingsModal(props: {
@@ -471,6 +434,7 @@ export function SettingsModal(props: {
               ['voice', 'Voice (TTS / STT)', Volume2],
               ['remote', 'Remote & QR Pairing', QrCode],
               ['modules', `Modules (${modules.length})`, Puzzle],
+              ['plugins', 'Plugins & Bundles', Puzzle],
               ['appearance', 'Appearance & Theme', Palette],
               ['diagnostics', 'Diagnostics & Health', Activity],
               ['migration', 'v3 Import & System', Upload],
@@ -1603,6 +1567,17 @@ export function SettingsModal(props: {
                   </div>
                 ))}
               </div>
+            )}
+
+            {section === 'plugins' && (
+              <Suspense fallback={<div className="gv-lazy-fallback">Loading Plugins Manager…</div>}>
+                <PluginsManagerTab
+                  client={client}
+                  connected={state.connection === 'connected'}
+                  callWithStepUp={callWithStepUp}
+                  onNotify={onNotify}
+                />
+              </Suspense>
             )}
 
             {section === 'diagnostics' && (

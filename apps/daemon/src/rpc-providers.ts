@@ -56,6 +56,11 @@ import {
   runWithMcpServerLock,
   valueContainsMcpSecretRef,
 } from './mcp-manager.ts';
+import {
+  emitPluginChangedEvent,
+  registerPluginAdminRpcs,
+  sanitizeRenderedPanelForRpc,
+} from './rpc-plugin-admin.ts';
 
 const mcpOAuthFlowMeta = new WeakMap<
   PendingMcpOAuthFlow,
@@ -1008,14 +1013,24 @@ export function registerProviderRpcs(
     handler: async () => {
       const caller = assertPluginSurfaceCaller('list plugin panels');
       const redactionCtx = isRestrictedDevicePrincipal(caller) ? buildDefaultExportRedactionContext() : undefined;
-      return {
-        panels: pluginHost.getSurfaces().panels.map((panel) => ({
-          pluginId: panel.pluginId,
-          panelId: panel.id,
-          title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
-          hasActions: panel.hasActions,
-        })),
-      };
+      const rawPanels = pluginHost.getSurfaces().panels;
+      const panels = await Promise.all(
+        rawPanels.map(async (panel) => {
+          const hasUiHtml = panel.hasUiHtml === true || await pluginHost.detectPanelHasUiHtml(panel.pluginId, panel.id);
+          return {
+            pluginId: panel.pluginId,
+            panelId: panel.id,
+            title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
+            hasActions: panel.hasActions,
+            ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
+            ...(panel.description !== undefined
+              ? { description: redactionCtx ? redactExportText(panel.description, redactionCtx) : panel.description }
+              : {}),
+            ...(hasUiHtml ? { hasUiHtml: true } : {}),
+          };
+        }),
+      );
+      return { panels };
     },
   });
 
@@ -1026,6 +1041,7 @@ export function registerProviderRpcs(
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const plugins = await pluginHost.reload();
+      emitPluginChangedEvent(daemon, 'reload');
       return { ok: true, allowThirdPartyPlugins, activeVmCount: pluginHost.activeVmCount, plugins, commands: pluginHost.listCommands(), surfaces: pluginHost.getSurfaces() };
     },
   });
@@ -1037,9 +1053,12 @@ export function registerProviderRpcs(
     inputSchema: z.object({ id: z.string().min(1).optional() }).optional(),
     handler: async (p) => {
       const res = await pluginHost.unload(p?.id);
+      emitPluginChangedEvent(daemon, 'unload', p?.id);
       return { ok: true, unloaded: res.unloaded, activeVmCount: pluginHost.activeVmCount, plugins: res.statuses };
     },
   });
+
+  registerPluginAdminRpcs(ctx, daemon);
 
   ctx.registerRpc({
     method: 'plugins.invokeCommand',
@@ -1087,7 +1106,7 @@ export function registerProviderRpcs(
     handler: async (p) => {
       assertPluginSurfaceCaller('render plugin panels');
       const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24);
-      return { ok: true, ...rendered };
+      return sanitizeRenderedPanelForRpc(rendered);
     },
   });
 

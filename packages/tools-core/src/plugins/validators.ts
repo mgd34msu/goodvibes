@@ -1,10 +1,45 @@
 import { RISK_CLASSES, type RiskClass } from '@goodvibes/contracts';
+import {
+  PLUGIN_PANEL_SLOTS,
+  type PluginPanelAction,
+  type PluginPanelActionStyle,
+  type PluginPanelForm,
+  type PluginPanelFormField,
+  type PluginPanelFormFieldKind,
+  type PluginPanelMetric,
+  type PluginPanelMetricTone,
+  type PluginPanelProgress,
+  type PluginPanelRenderValue,
+  type PluginPanelSection,
+  type PluginPanelSlot,
+  type PluginPanelTab,
+  type PluginPanelTable,
+  type PluginStructuredPanelContent,
+} from '@goodvibes/plugin-sdk';
 import type { JsonSchemaObject } from '../json-schema.ts';
 import type {
   CapturedPluginDirectorySnapshot,
   PluginCapability,
   PluginTrustTier,
 } from './trust.ts';
+
+export {
+  PLUGIN_PANEL_SLOTS,
+  type PluginPanelAction,
+  type PluginPanelActionStyle,
+  type PluginPanelForm,
+  type PluginPanelFormField,
+  type PluginPanelFormFieldKind,
+  type PluginPanelMetric,
+  type PluginPanelMetricTone,
+  type PluginPanelProgress,
+  type PluginPanelRenderValue,
+  type PluginPanelSection,
+  type PluginPanelSlot,
+  type PluginPanelTab,
+  type PluginPanelTable,
+  type PluginStructuredPanelContent,
+};
 
 export const MAX_LIMITED_PLUGIN_FILE_BYTES = 2 * 1024 * 1024;
 export const LIMITED_PLUGIN_MEMORY_BYTES = 64 * 1024 * 1024;
@@ -32,6 +67,18 @@ export const MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS = 30_000;
 export const DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS = 10_000;
 export const MAX_PANEL_SECTIONS = 64;
 export const MAX_PANEL_ACTIONS = 32;
+export const MAX_PANEL_METRICS = 32;
+export const MAX_PANEL_TABLE_COLUMNS = 16;
+export const MAX_PANEL_TABLE_ROWS = 200;
+export const MAX_PANEL_MARKDOWN_BYTES = 64 * 1024;
+export const MAX_PANEL_PROGRESS = 16;
+export const MAX_PANEL_FORM_FIELDS = 24;
+export const MAX_PANEL_FORM_FIELD_OPTIONS = 64;
+export const MAX_PANEL_TABS = 16;
+export const MAX_PANEL_UI_HTML_BYTES = 128 * 1024;
+export const MAX_PANEL_DESCRIPTION_CHARS = 512;
+export const MAX_PANEL_LABEL_CHARS = 256;
+export const MAX_PANEL_CELL_CHARS = 1_024;
 export const MAX_REFUSAL_REGISTRY_ENTRIES = 64;
 export const MAX_SANDBOX_REGISTRATIONS_PER_SURFACE = 64;
 export const MAX_SANDBOX_EVENT_SUBSCRIPTIONS = 128;
@@ -165,6 +212,9 @@ export const ALLOWED_PLUGIN_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', 
 export const VALID_GATEWAY_ACCESS = new Set(['public', 'authenticated', 'operator', 'internal']);
 export const VALID_GATEWAY_TRANSPORTS = new Set(['internal', 'http', 'ws', 'ipc']);
 export const VALID_PANEL_ACTION_STYLES = new Set<string>(['default', 'primary', 'danger']);
+export const VALID_PANEL_SLOTS = new Set<string>(PLUGIN_PANEL_SLOTS);
+export const VALID_PANEL_METRIC_TONES = new Set<string>(['default', 'good', 'warn', 'bad']);
+export const VALID_PANEL_FORM_FIELD_KINDS = new Set<string>(['text', 'select', 'toggle']);
 export const VALID_HOOK_ACTIONS = new Set<string>(['allow', 'deny', 'warn', 'log']);
 
 function matchesBuiltinModelFamily(bareLower: string): boolean {
@@ -529,31 +579,38 @@ export interface BridgedPluginHook {
   unregister(): void;
 }
 
-export interface PluginPanelSection {
-  readonly heading?: string | undefined;
-  readonly body: string;
-}
-
-export type PluginPanelActionStyle = 'default' | 'primary' | 'danger';
-
-export interface PluginPanelAction {
-  readonly id: string;
-  readonly label: string;
-  readonly style?: PluginPanelActionStyle | undefined;
-}
-
-export interface PluginStructuredPanelContent {
-  readonly title?: string | undefined;
-  readonly text?: string | undefined;
-  readonly sections?: readonly PluginPanelSection[] | undefined;
-  readonly actions?: readonly PluginPanelAction[] | undefined;
-}
-
-export type PluginPanelRenderValue = string | PluginStructuredPanelContent;
-
 export interface PluginPanelRenderedOutput {
   readonly content: string;
   readonly structured?: PluginStructuredPanelContent | undefined;
+}
+
+export function normalizePanelSlot(raw: unknown): PluginPanelSlot | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return VALID_PANEL_SLOTS.has(trimmed) ? (trimmed as PluginPanelSlot) : undefined;
+}
+
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input;
+  const buf = Buffer.from(input, 'utf8');
+  let end = maxBytes;
+  // Back off UTF-8 continuation bytes (10xxxxxx) so we never split a multibyte char
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+export function sanitizePanelMarkdown(raw: string): string {
+  const cleaned = raw
+    .replace(/\u0000/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/<\s*(script|iframe|object|embed|style|link|meta|base)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
+    .replace(/<\s*(script|iframe|object|embed|style|link|meta|base)\b[^>]*\/?>/gi, '')
+    .replace(/\]\(\s*(?:javascript|vbscript|data\s*:\s*text\/html)\s*:[^)]*\)/gi, '](#)');
+  return truncateUtf8Bytes(cleaned, MAX_PANEL_MARKDOWN_BYTES);
 }
 
 export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOutput {
@@ -607,16 +664,182 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
       }
     }
 
+    let metrics: PluginPanelMetric[] | undefined;
+    if (Array.isArray(rec['metrics'])) {
+      metrics = [];
+      for (const item of (rec['metrics'] as unknown[]).slice(0, MAX_PANEL_METRICS * 4)) {
+        if (metrics.length >= MAX_PANEL_METRICS) break;
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const mRec = item as Record<string, unknown>;
+        const label = typeof mRec['label'] === 'string' ? mRec['label'].trim().slice(0, MAX_PANEL_LABEL_CHARS) : '';
+        const value = typeof mRec['value'] === 'string' ? mRec['value'].slice(0, MAX_PANEL_CELL_CHARS) : '';
+        if (!label) continue;
+        const rawTone = typeof mRec['tone'] === 'string' ? mRec['tone'].trim() : undefined;
+        const tone: PluginPanelMetricTone | undefined =
+          rawTone && VALID_PANEL_METRIC_TONES.has(rawTone) ? (rawTone as PluginPanelMetricTone) : undefined;
+        metrics.push({
+          label,
+          value,
+          ...(tone !== undefined ? { tone } : {}),
+        });
+      }
+    }
+
+    let table: PluginPanelTable | undefined;
+    if (rec['table'] && typeof rec['table'] === 'object' && !Array.isArray(rec['table'])) {
+      const tRec = rec['table'] as Record<string, unknown>;
+      if (Array.isArray(tRec['columns'])) {
+        const columns: string[] = [];
+        for (const col of (tRec['columns'] as unknown[]).slice(0, MAX_PANEL_TABLE_COLUMNS * 4)) {
+          if (columns.length >= MAX_PANEL_TABLE_COLUMNS) break;
+          if (typeof col === 'string') {
+            columns.push(col.slice(0, MAX_PANEL_LABEL_CHARS));
+          }
+        }
+        if (columns.length > 0) {
+          const rows: (readonly string[])[] = [];
+          if (Array.isArray(tRec['rows'])) {
+            for (const rawRow of (tRec['rows'] as unknown[]).slice(0, MAX_PANEL_TABLE_ROWS * 4)) {
+              if (rows.length >= MAX_PANEL_TABLE_ROWS) break;
+              if (!Array.isArray(rawRow)) continue;
+              const cells: string[] = [];
+              for (let c = 0; c < columns.length; c += 1) {
+                const rawCell = rawRow[c];
+                cells.push(typeof rawCell === 'string' ? rawCell.slice(0, MAX_PANEL_CELL_CHARS) : rawCell == null ? '' : String(rawCell).slice(0, MAX_PANEL_CELL_CHARS));
+              }
+              rows.push(cells);
+            }
+          }
+          table = { columns, rows };
+        }
+      }
+    }
+
+    const markdown = typeof rec['markdown'] === 'string' ? sanitizePanelMarkdown(rec['markdown']) : undefined;
+
+    let progress: PluginPanelProgress[] | undefined;
+    if (Array.isArray(rec['progress'])) {
+      progress = [];
+      for (const item of (rec['progress'] as unknown[]).slice(0, MAX_PANEL_PROGRESS * 4)) {
+        if (progress.length >= MAX_PANEL_PROGRESS) break;
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const pRec = item as Record<string, unknown>;
+        const label = typeof pRec['label'] === 'string' ? pRec['label'].trim().slice(0, MAX_PANEL_LABEL_CHARS) : '';
+        const rawVal = pRec['value'];
+        const rawMax = pRec['max'];
+        if (!label || typeof rawVal !== 'number' || !Number.isFinite(rawVal) || typeof rawMax !== 'number' || !Number.isFinite(rawMax) || rawMax <= 0) {
+          continue;
+        }
+        const value = Math.max(0, Math.min(rawMax, rawVal));
+        progress.push({ label, value, max: rawMax });
+      }
+    }
+
+    let form: PluginPanelForm | undefined;
+    if (rec['form'] && typeof rec['form'] === 'object' && !Array.isArray(rec['form'])) {
+      const fRec = rec['form'] as Record<string, unknown>;
+      const actionId = typeof fRec['actionId'] === 'string' ? fRec['actionId'].trim().slice(0, MAX_SANDBOX_SELECTOR_ID_CHARS) : '';
+      if (actionId && Array.isArray(fRec['fields'])) {
+        const submitLabel =
+          typeof fRec['submitLabel'] === 'string' && fRec['submitLabel'].trim().length > 0
+            ? fRec['submitLabel'].trim().slice(0, MAX_PANEL_LABEL_CHARS)
+            : undefined;
+        const fields: PluginPanelFormField[] = [];
+        for (const item of (fRec['fields'] as unknown[]).slice(0, MAX_PANEL_FORM_FIELDS * 4)) {
+          if (fields.length >= MAX_PANEL_FORM_FIELDS) break;
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+          const fld = item as Record<string, unknown>;
+          const name = typeof fld['name'] === 'string' ? fld['name'].trim().slice(0, MAX_SANDBOX_SELECTOR_ID_CHARS) : '';
+          const label = typeof fld['label'] === 'string' ? fld['label'].trim().slice(0, MAX_PANEL_LABEL_CHARS) : '';
+          const rawKind = typeof fld['kind'] === 'string' ? fld['kind'].trim() : '';
+          if (!name || !label || !VALID_PANEL_FORM_FIELD_KINDS.has(rawKind)) continue;
+          const kind = rawKind as PluginPanelFormFieldKind;
+          const placeholder =
+            typeof fld['placeholder'] === 'string' ? fld['placeholder'].slice(0, MAX_PANEL_LABEL_CHARS) : undefined;
+          let options: string[] | undefined;
+          if (kind === 'select' && Array.isArray(fld['options'])) {
+            options = [];
+            for (const opt of (fld['options'] as unknown[]).slice(0, MAX_PANEL_FORM_FIELD_OPTIONS * 4)) {
+              if (options.length >= MAX_PANEL_FORM_FIELD_OPTIONS) break;
+              if (typeof opt === 'string') options.push(opt.slice(0, MAX_PANEL_LABEL_CHARS));
+            }
+          }
+          let defaultValue: string | boolean | undefined;
+          if (kind === 'toggle' && typeof fld['defaultValue'] === 'boolean') {
+            defaultValue = fld['defaultValue'];
+          } else if (kind !== 'toggle' && typeof fld['defaultValue'] === 'string') {
+            defaultValue = fld['defaultValue'].slice(0, MAX_PANEL_CELL_CHARS);
+          }
+          fields.push({
+            name,
+            label,
+            kind,
+            ...(placeholder !== undefined ? { placeholder } : {}),
+            ...(options !== undefined ? { options } : {}),
+            ...(defaultValue !== undefined ? { defaultValue } : {}),
+          });
+        }
+        form = {
+          actionId,
+          ...(submitLabel !== undefined ? { submitLabel } : {}),
+          fields,
+        };
+      }
+    }
+
+    let tabs: PluginPanelTab[] | undefined;
+    if (Array.isArray(rec['tabs'])) {
+      tabs = [];
+      for (const item of (rec['tabs'] as unknown[]).slice(0, MAX_PANEL_TABS * 4)) {
+        if (tabs.length >= MAX_PANEL_TABS) break;
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const tabRec = item as Record<string, unknown>;
+        const id = typeof tabRec['id'] === 'string' ? tabRec['id'].trim().slice(0, MAX_SANDBOX_SELECTOR_ID_CHARS) : '';
+        const label = typeof tabRec['label'] === 'string' ? tabRec['label'].trim().slice(0, MAX_PANEL_LABEL_CHARS) : '';
+        if (!id || !label) continue;
+        const active = typeof tabRec['active'] === 'boolean' ? tabRec['active'] : undefined;
+        tabs.push({
+          id,
+          label,
+          ...(active !== undefined ? { active } : {}),
+        });
+      }
+    }
+
+    const uiHtml =
+      typeof rec['uiHtml'] === 'string'
+        ? truncateUtf8Bytes(rec['uiHtml'].replace(/\u0000/g, ''), MAX_PANEL_UI_HTML_BYTES)
+        : undefined;
+
     const structured: PluginStructuredPanelContent = {
       ...(title !== undefined ? { title } : {}),
       ...(text !== undefined ? { text } : {}),
       ...(sections !== undefined ? { sections } : {}),
       ...(actions !== undefined ? { actions } : {}),
+      ...(metrics !== undefined ? { metrics } : {}),
+      ...(table !== undefined ? { table } : {}),
+      ...(markdown !== undefined ? { markdown } : {}),
+      ...(progress !== undefined ? { progress } : {}),
+      ...(form !== undefined ? { form } : {}),
+      ...(tabs !== undefined ? { tabs } : {}),
+      ...(uiHtml !== undefined ? { uiHtml } : {}),
     };
 
     const parts: string[] = [];
     if (title && title.trim().length > 0) parts.push(title);
     if (text && text.length > 0) parts.push(text);
+    if (markdown && markdown.length > 0) parts.push(markdown);
+    if (metrics && metrics.length > 0) {
+      parts.push(metrics.map((m) => `${m.label}: ${m.value}`).join(' | '));
+    }
+    if (progress && progress.length > 0) {
+      parts.push(progress.map((p) => `${p.label}: ${p.value}/${p.max}`).join('\n'));
+    }
+    if (table && table.columns.length > 0) {
+      const header = table.columns.join(' | ');
+      const body = table.rows.slice(0, 20).map((r) => r.join(' | '));
+      parts.push([header, ...body].join('\n'));
+    }
     if (sections && sections.length > 0) {
       for (const sec of sections) {
         if (sec.heading) {
@@ -637,6 +860,8 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
 export interface BridgedPluginPanel {
   readonly id: string;
   readonly title: string;
+  readonly slot?: PluginPanelSlot | undefined;
+  readonly description?: string | undefined;
   readonly hasActions: boolean;
   render(width: number, height: number): Promise<string>;
   renderStructured(width: number, height: number): Promise<PluginPanelRenderedOutput>;

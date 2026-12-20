@@ -803,6 +803,13 @@ export function createObserveModule(
       ],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables([
+        'mod_usage_ledger',
+        'mod_observe_spans',
+        'mod_observe_otlp_config',
+        'mod_observe_volume_budgets',
+      ]);
       disposed = false;
       generation += 1;
       const gen = generation;

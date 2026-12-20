@@ -1849,6 +1849,12 @@ export function createKnowledgeModule(
       ],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables([
+        'mod_knowledge_nodes', 'mod_knowledge_edges', 'mod_knowledge_vectors',
+        'mod_knowledge_aliases', 'mod_knowledge_work_plan_tasks', 'mod_knowledge_work_plan_meta',
+        'mod_knowledge_meta', 'mod_knowledge_fts', 'mod_knowledge_vec0', 'mod_turn_injections',
+      ]);
       disposed = false;
       generation += 1;
       const gen = generation;

@@ -16,6 +16,7 @@ import type {
   WorkspaceModalKind,
   WorkspaceModalOptions,
 } from '../commands.ts';
+import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent } from '../plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import { sanitizeStyledAnsi, stripAllAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
@@ -48,6 +49,10 @@ import type {
   OnboardingTopic,
   PermissionRuleEntry,
   PermissionsTab,
+  PluginBundleSummaryEntry,
+  PluginConfirmAction,
+  PluginModalEntry,
+  PluginPanelModalEntry,
   ProviderFilterTab,
   ProviderModalEntry,
   ProviderOAuthModalState,
@@ -237,6 +242,29 @@ export type ActiveWorkspaceModal =
       modules: ModuleModalEntry[];
       query: string;
       selectedIndex: number;
+      statusNotice?: string | undefined;
+    }
+  | {
+      readonly kind: 'plugins';
+      plugins: PluginModalEntry[];
+      bundles: PluginBundleSummaryEntry[];
+      query: string;
+      selectedIndex: number;
+      confirmAction?: PluginConfirmAction | undefined;
+      statusNotice?: string | undefined;
+    }
+  | {
+      readonly kind: 'panels';
+      panels: PluginPanelModalEntry[];
+      selectedPanelIndex: number;
+      renderedPanel: RenderedPluginPanelData | null;
+      loading: boolean;
+      error?: string | undefined;
+      scrollOffset: number;
+      selectedActionIndex: number;
+      activeTabId?: string | undefined;
+      formEditing: boolean;
+      formValues: Record<string, string | boolean>;
       statusNotice?: string | undefined;
     };
 
@@ -494,6 +522,8 @@ export interface TuiSessionState {
     readonly expiresAt: number;
   } | null;
   readonly pendingPluginPrompts: ParsedPluginPromptEvent[];
+  readonly pluginStatusItems: Map<string, string>;
+  readonly pluginWidgets: Map<string, string>;
 }
 
 export interface TuiSessionActions {
@@ -505,6 +535,7 @@ export interface TuiSessionActions {
   readonly cancelSubscriptionAuth: (cancelRemote?: boolean) => void;
   readonly closeModal: (picked: PickerItem | null) => void;
   readonly openWorkspaceModal: (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void>;
+  readonly refreshPluginCommands?: (() => Promise<void>) | undefined;
   readonly openShortcutsModal: () => void;
   readonly openApprovalDetailModal: (approval: ApprovalRecord) => void;
   readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;
@@ -787,6 +818,8 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     shownApprovalAt: 0,
     pendingApprovalScopeConfirm: null,
     pendingPluginPrompts: [],
+    pluginStatusItems: new Map(),
+    pluginWidgets: new Map(),
   };
 
   hydrateSessionFolds(state, state.activeSessionId);

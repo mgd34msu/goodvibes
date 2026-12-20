@@ -963,4 +963,158 @@ describe('ModuleRegistry expanded ModuleContext ABI', () => {
       sink.close();
     }
   });
+
+  test('registerOwnedTables and ownedTables enforce mod_* naming, atomic collision checks, cleanup release, and post-unregister rejection', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const registry = new ModuleRegistry(sink);
+      let nsA: ModuleStorageNamespace | undefined;
+      let nsB: ModuleStorageNamespace | undefined;
+
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-alpha'),
+          setup(ctx) {
+            nsA = ctx.getStorageNamespace?.();
+            expect(nsA?.ownedTables()).toEqual([]);
+            expect(Object.isFrozen(nsA?.ownedTables())).toBe(true);
+
+            const first = nsA?.registerOwnedTables(['mod_alpha_items', 'mod_shared']);
+            expect(first).toEqual(['mod_alpha_items', 'mod_shared']);
+            expect(Object.isFrozen(first)).toBe(true);
+
+            // Idempotent re-claim by the same module preserves existing order without duplicates
+            const second = nsA?.registerOwnedTables(['mod_shared', 'mod_alpha_meta']);
+            expect(second).toEqual(['mod_alpha_items', 'mod_shared', 'mod_alpha_meta']);
+            expect(Object.isFrozen(second)).toBe(true);
+          },
+        }),
+      );
+
+      expect(nsA?.ownedTables()).toEqual(['mod_alpha_items', 'mod_shared', 'mod_alpha_meta']);
+      expect(Object.isFrozen(nsA?.ownedTables())).toBe(true);
+
+      // Direct helper supports registerOwnedTables / ownedTables with frozen snapshots
+      const standalone = buildModuleStorageNamespace('mod-standalone');
+      expect(standalone.ownedTables()).toEqual([]);
+      const standaloneTables = standalone.registerOwnedTables(['mod_standalone_one', 'mod_standalone_two']);
+      expect(standaloneTables).toEqual(['mod_standalone_one', 'mod_standalone_two']);
+      expect(Object.isFrozen(standaloneTables)).toBe(true);
+      expect(standalone.ownedTables()).toEqual(['mod_standalone_one', 'mod_standalone_two']);
+      expect(() => standalone.registerOwnedTables(['bad_name'])).toThrow('Invalid module storage table name');
+      expect(standalone.ownedTables()).toEqual(['mod_standalone_one', 'mod_standalone_two']);
+
+      // Invalid table names fail closed without mutating existing ownedTables()
+      const invalidTableNames = [
+        '',
+        'items',
+        'mod_',
+        'mod_1digit',
+        'mod__double',
+        'MOD_UPPER',
+        'mod_UpperCase',
+        'mod_with space',
+        'mod_with-hyphen',
+        'mod_with.dot',
+        'mod_tbl; DROP TABLE sessions;--',
+        'mod_tbl" OR "1"="1',
+        "mod_tbl' UNION SELECT 1--",
+        `mod_${'a'.repeat(62)}`,
+      ];
+      for (const bad of invalidTableNames) {
+        expect(() => nsA!.registerOwnedTables([bad])).toThrow('Invalid module storage table name');
+      }
+      // Valid entry paired with an invalid entry must not partially mutate ownership
+      expect(() => nsA!.registerOwnedTables(['mod_alpha_uncommitted', 'not_mod_prefixed'])).toThrow(
+        'Invalid module storage table name',
+      );
+      expect(nsA?.ownedTables()).toEqual(['mod_alpha_items', 'mod_shared', 'mod_alpha_meta']);
+
+      // Cross-module collision fails closed atomically without claiming earlier entries in the batch
+      await expect(
+        registry.register(
+          defineModule({
+            manifest: makeManifest('mod-beta'),
+            setup(ctx) {
+              const ns = ctx.getStorageNamespace?.();
+              ns?.registerOwnedTables(['mod_beta_private', 'mod_shared']);
+            },
+          }),
+        ),
+      ).rejects.toThrow('Duplicate module storage table "mod_shared" requested by "mod-beta" (already owned by "mod-alpha")');
+
+      expect(registry.has('mod-beta')).toBe(false);
+      // mod_alpha's ownership state remains completely intact
+      expect(nsA?.ownedTables()).toEqual(['mod_alpha_items', 'mod_shared', 'mod_alpha_meta']);
+
+      // mod_beta_private was NOT leaked as claimed by the failed registration
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-gamma'),
+          setup(ctx) {
+            const ns = ctx.getStorageNamespace?.();
+            expect(ns?.registerOwnedTables(['mod_beta_private'])).toEqual(['mod_beta_private']);
+          },
+        }),
+      );
+      expect(registry.has('mod-gamma')).toBe(true);
+      await registry.unregister('mod-gamma');
+
+      // Calling registerOwnedTables on a valid table after module A registers fails only for conflicting module
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-beta'),
+          setup(ctx) {
+            nsB = ctx.getStorageNamespace?.();
+            nsB?.registerOwnedTables(['mod_beta_ok']);
+          },
+        }),
+      );
+      expect(() => nsB!.registerOwnedTables(['mod_alpha_uncommitted', 'mod_shared'])).toThrow(
+        'Duplicate module storage table "mod_shared"',
+      );
+      expect(nsB?.ownedTables()).toEqual(['mod_beta_ok']);
+      // Verify mod_alpha_uncommitted was never claimed when the batch failed
+      expect(nsA?.registerOwnedTables(['mod_alpha_uncommitted'])).toEqual([
+        'mod_alpha_items',
+        'mod_shared',
+        'mod_alpha_meta',
+        'mod_alpha_uncommitted',
+      ]);
+
+      // Unregistering Module A releases all of its owned tables so Module B can claim them cleanly
+      const unregistered = await registry.unregister('mod-alpha');
+      expect(unregistered).toBe(true);
+
+      // Captured ModuleStorageNamespace refuses zombie registerOwnedTables calls after unregister
+      expect(() => nsA!.registerOwnedTables(['mod_alpha_zombie'])).toThrow(
+        'Module "mod-alpha" is no longer active; cannot call getStorageNamespace.registerOwnedTables',
+      );
+      expect(Object.isFrozen(nsA!.ownedTables())).toBe(true);
+
+      expect(nsB?.registerOwnedTables(['mod_shared', 'mod_alpha_items', 'mod_alpha_meta'])).toEqual([
+        'mod_beta_ok',
+        'mod_shared',
+        'mod_alpha_items',
+        'mod_alpha_meta',
+      ]);
+
+      // Unregistering releases owned tables even when dispose() throws
+      await registry.register(
+        defineModule({
+          manifest: makeManifest('mod-throwing-storage'),
+          setup(ctx) {
+            ctx.getStorageNamespace?.().registerOwnedTables(['mod_throwing_storage_tbl']);
+          },
+          dispose() {
+            throw new Error('storage dispose exploded');
+          },
+        }),
+      );
+      await expect(registry.unregister('mod-throwing-storage')).rejects.toThrow('storage dispose exploded');
+      expect(nsB?.registerOwnedTables(['mod_throwing_storage_tbl'])).toContain('mod_throwing_storage_tbl');
+    } finally {
+      sink.close();
+    }
+  });
 });

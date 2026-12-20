@@ -80,6 +80,20 @@ export {
 } from './modals/session-modules.ts';
 
 export {
+  type PluginModalEntry,
+  type PluginBundleSummaryEntry,
+  type PluginManagerListItem,
+  type PluginConfirmAction,
+  filterPluginManagerItems,
+  buildPluginsManagerModal,
+  type PluginPanelModalEntry,
+  type PanelInteractiveTarget,
+  getPanelKey,
+  extractPanelInteractiveTargets,
+  buildPanelsModal,
+} from './modals/plugins-panels.ts';
+
+export {
   ONBOARDING_TOPICS,
   type OnboardingTopic,
   type OnboardingFieldKind,

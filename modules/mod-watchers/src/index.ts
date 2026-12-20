@@ -1986,6 +1986,8 @@ export function createWatchersModule(
       disposed = false;
       generation += 1;
       const gen = generation;
+      const ns = ctx.getStorageNamespace?.();
+      ns?.registerOwnedTables(['mod_watchers']);
       if (poller) { clearInterval(poller); poller = null; }
       if (unsubscribeEvents) { unsubscribeEvents(); unsubscribeEvents = null; }
       reconciling = false;

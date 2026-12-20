@@ -51,6 +51,11 @@ import {
 } from '../lib/client-store.ts';
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
+import {
+  BUILTIN_SLASH_SUGGESTIONS,
+  mergeSlashSuggestions,
+  usePluginSlashSuggestions,
+} from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -97,30 +102,6 @@ export interface ComposerAttachment {
   readonly dataBase64?: string | undefined;
   readonly textPreview: string;
 }
-
-interface SlashCommandSuggestion {
-  readonly command: string;
-  readonly description: string;
-}
-
-const SLASH_SUGGESTIONS: readonly SlashCommandSuggestion[] = [
-  { command: '/new', description: 'Start a new chat session' },
-  { command: '/autonomy ', description: 'Set autonomy slider (off, low, medium, high, max, yolo)' },
-  { command: '/model ', description: 'Set active model (e.g. anthropic/claude-sonnet-4)' },
-  { command: '/mode ', description: 'Switch permission mode (ask, jev-decides, plan, just-vibes, yolo)' },
-  { command: '/diff', description: 'Open Diff & Git inspector' },
-  { command: '/git', description: 'Open Git & Diff multibuffer' },
-  { command: '/terminal', description: 'Open Integrated Terminal (PTY)' },
-  { command: '/preview', description: 'Open Live Preview panel' },
-  { command: '/fleet', description: 'Open Agent Fleet cockpit' },
-  { command: '/work', description: 'Navigate to Work & Contracts' },
-  { command: '/library', description: 'Navigate to Library (Memory, Knowledge, Skills)' },
-  { command: '/personal', description: 'Navigate to Personal Ops' },
-  { command: '/places', description: 'Navigate to Places & Phone Node' },
-  { command: '/fork', description: 'Fork current session into a new branch' },
-  { command: '/export', description: 'Export session as redacted Markdown' },
-  { command: '/settings', description: 'Open Settings modal (or use Ctrl+K for all actions)' },
-];
 
 export async function retryFailedTurn(params: {
   readonly client: Pick<GoodVibesClient, 'call' | 'loadSessionDetail'>;
@@ -828,12 +809,18 @@ export function ChatView(props: {
     return () => window.removeEventListener('keydown', onApprovalKey);
   }, [client, hotkeyApproval, onNotify]);
 
+  const pluginSlashSuggestions = usePluginSlashSuggestions(client, connection);
+  const allSlashSuggestions = useMemo(
+    () => mergeSlashSuggestions(BUILTIN_SLASH_SUGGESTIONS, pluginSlashSuggestions),
+    [pluginSlashSuggestions],
+  );
+
   const slashMatches = useMemo(() => {
     const trimmed = composer.trimStart();
     if (!trimmed.startsWith('/') || trimmed.includes('\n')) return [];
     const lower = trimmed.toLowerCase();
-    return SLASH_SUGGESTIONS.filter((s) => s.command.startsWith(lower)).slice(0, 7);
-  }, [composer]);
+    return allSlashSuggestions.filter((s) => s.command.toLowerCase().startsWith(lower)).slice(0, 8);
+  }, [allSlashSuggestions, composer]);
 
   useEffect(() => {
     setSlashIndex(0);

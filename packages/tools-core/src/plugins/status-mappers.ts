@@ -26,6 +26,35 @@ export function isInvalidSelectorIdentifier(value: string): boolean {
   );
 }
 
+/**
+ * Normalize an optional managed-policy plugin allowlist into a lowercased set.
+ * Returns `undefined` when no allowlist is configured (all plugins eligible).
+ * Returns an empty set when configured as `[]` (no plugins allowed).
+ */
+export function normalizeAllowedPluginsSet(
+  allowedPlugins: readonly string[] | undefined,
+): ReadonlySet<string> | undefined {
+  if (allowedPlugins === undefined) return undefined;
+  const set = new Set<string>();
+  for (const raw of allowedPlugins) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed.length > 0) set.add(trimmed);
+  }
+  return set;
+}
+
+export function isBundleAllowedByPolicy(
+  id: string,
+  kind: string,
+  allowedSet: ReadonlySet<string> | undefined,
+): boolean {
+  if (allowedSet === undefined) return true;
+  const lowerId = id.trim().toLowerCase();
+  const lowerKind = kind.trim().toLowerCase();
+  return allowedSet.has(lowerId) || allowedSet.has(`${lowerKind}:${lowerId}`);
+}
+
 export function isLiveActive(active: ActivePluginRecord): boolean {
   return !active.unloadState.unloaded && !active.instance.disposed;
 }

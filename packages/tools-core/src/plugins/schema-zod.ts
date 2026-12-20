@@ -11,6 +11,7 @@ import type {
   PluginHostFetchInit,
   PluginHostFetchResponse,
   PluginPanelRenderedOutput,
+  PluginPanelSlot,
   PluginStructuredPanelContent,
   SandboxedPluginInstance,
 } from './sandbox-worker.ts';
@@ -257,6 +258,8 @@ export interface PluginRuntimePanelRegistration {
   readonly pluginId: string;
   readonly id: string;
   readonly title: string;
+  readonly slot?: PluginPanelSlot | undefined;
+  readonly description?: string | undefined;
   readonly hasActions?: boolean | undefined;
   render(width: number, height: number): Promise<string>;
   renderStructured?(width: number, height: number): Promise<PluginPanelRenderedOutput>;
@@ -267,6 +270,8 @@ export interface PluginPanelRenderResult {
   readonly pluginId: string;
   readonly id: string;
   readonly title: string;
+  readonly slot?: PluginPanelSlot | undefined;
+  readonly description?: string | undefined;
   readonly content: string;
   readonly structured?: PluginStructuredPanelContent | undefined;
   readonly hasActions: boolean;
@@ -357,6 +362,8 @@ export interface PluginRuntimeHostOptions {
   readonly getWorkspaceRoot?: (() => string) | undefined;
   readonly allowThirdPartyPlugins?: boolean | undefined;
   readonly allowUnverifiedTrusted?: boolean | undefined;
+  /** Optional managed-policy allowlist of permitted plugin/bundle IDs (refuses all unlisted IDs when configured). */
+  readonly allowedPlugins?: readonly string[] | undefined;
   /** Require OS sandbox containment fail-closed for plugin `api.exec` and plugin/hook-pack command hooks. */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly timeoutMs?: number | undefined;

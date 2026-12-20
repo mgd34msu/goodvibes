@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
+import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { parseUnifiedDiff, type ParsedDiffHunk } from '../lib/diff-parser.ts';
 import {
@@ -35,9 +36,17 @@ import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+import type {
+  PluginPanelDescriptor,
+  PluginPanelSlot,
+  RenderedPluginPanel,
+} from './PluginPanelRenderer.tsx';
 
 const BranchCompareDrawer = lazy(() =>
   import('./BranchCompareDrawer.tsx').then((m) => ({ default: m.BranchCompareDrawer })),
+);
+const PluginPanelRenderer = lazy(() =>
+  import('./PluginPanelRenderer.tsx').then((m) => ({ default: m.PluginPanelRenderer })),
 );
 const XtermTerminal = lazy(() =>
   import('./XtermTerminal.tsx').then((m) => ({ default: m.XtermTerminal })),
@@ -45,114 +54,50 @@ const XtermTerminal = lazy(() =>
 
 export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview' | 'plugins';
 
-interface PluginPanelDescriptor {
+const VALID_PANEL_SLOTS = new Set<string>(['inspector', 'page', 'work', 'places']);
+
+function normalizeInspectorPanelSlot(raw: string | undefined): PluginPanelSlot | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  return VALID_PANEL_SLOTS.has(trimmed) ? (trimmed as PluginPanelSlot) : undefined;
+}
+
+interface RawPluginPanelEntry {
   readonly pluginId: string;
-  readonly id: string;
+  readonly panelId?: string | undefined;
+  readonly id?: string | undefined;
   readonly title: string;
+  readonly slot?: string | undefined;
+  readonly pageSlot?: string | undefined;
+  readonly description?: string | undefined;
+  readonly hasActions?: boolean | undefined;
+  readonly hasUiHtml?: boolean | undefined;
+}
+
+function mapPluginPanelDescriptor(p: RawPluginPanelEntry): PluginPanelDescriptor {
+  const slot = normalizeInspectorPanelSlot(p.slot ?? p.pageSlot);
+  const pageSlot = normalizeInspectorPanelSlot(p.pageSlot);
+  return {
+    pluginId: p.pluginId,
+    id: p.panelId ?? p.id ?? '',
+    title: p.title,
+    ...(slot ? { slot } : {}),
+    ...(pageSlot ? { pageSlot } : {}),
+    ...(p.description ? { description: p.description } : {}),
+    ...(p.hasActions !== undefined ? { hasActions: p.hasActions } : {}),
+    ...(p.hasUiHtml !== undefined ? { hasUiHtml: p.hasUiHtml } : {}),
+  };
 }
 
 async function fetchPluginPanels(reqClient: GoodVibesClient): Promise<readonly PluginPanelDescriptor[]> {
   try {
-    const res = await reqClient.call<{ readonly panels?: readonly { readonly pluginId: string; readonly panelId?: string | undefined; readonly id?: string | undefined; readonly title: string }[] | undefined }>('plugins.listPanels', {});
-    return (Array.isArray(res?.panels) ? res.panels : []).map((p) => ({ pluginId: p.pluginId, id: p.panelId ?? p.id ?? '', title: p.title }));
+    const res = await reqClient.call<{ readonly panels?: readonly RawPluginPanelEntry[] | undefined }>('plugins.listPanels', {});
+    return (Array.isArray(res?.panels) ? res.panels : []).map(mapPluginPanelDescriptor);
   } catch (err) {
     if (!isRpcNotFound(err)) throw err;
-    const legacy = await reqClient.call<{ readonly surfaces?: { readonly panels?: readonly PluginPanelDescriptor[] | undefined } | undefined }>('plugins.list', {});
-    return Array.isArray(legacy?.surfaces?.panels) ? legacy.surfaces.panels : [];
+    const legacy = await reqClient.call<{ readonly surfaces?: { readonly panels?: readonly RawPluginPanelEntry[] | undefined } | undefined }>('plugins.list', {});
+    return (Array.isArray(legacy?.surfaces?.panels) ? legacy.surfaces.panels : []).map(mapPluginPanelDescriptor);
   }
-}
-
-export interface PluginPanelSection {
-  readonly heading?: string | undefined;
-  readonly body: string;
-}
-
-export interface PluginPanelAction {
-  readonly id: string;
-  readonly label: string;
-  readonly style?: 'primary' | 'secondary' | 'danger' | 'default' | string | undefined;
-}
-
-export interface StructuredPluginPanelContent {
-  readonly title?: string | undefined;
-  readonly text?: string | undefined;
-  readonly sections?: readonly PluginPanelSection[] | undefined;
-  readonly actions?: readonly PluginPanelAction[] | undefined;
-}
-
-export interface RenderedPluginPanel {
-  readonly pluginId: string;
-  readonly id: string;
-  readonly title: string;
-  readonly content?: string | StructuredPluginPanelContent | undefined;
-  readonly structured?: StructuredPluginPanelContent | undefined;
-  readonly text?: string | undefined;
-  readonly sections?: readonly PluginPanelSection[] | undefined;
-  readonly actions?: readonly PluginPanelAction[] | undefined;
-}
-
-export interface NormalizedStructuredPluginPanel {
-  readonly title?: string | undefined;
-  readonly text?: string | undefined;
-  readonly sections: readonly PluginPanelSection[];
-  readonly actions: readonly PluginPanelAction[];
-}
-
-export function extractStructuredPluginPanel(
-  panel: RenderedPluginPanel,
-): NormalizedStructuredPluginPanel | null {
-  let candidate: StructuredPluginPanelContent | null = null;
-  if (panel.structured && typeof panel.structured === 'object' && !Array.isArray(panel.structured)) {
-    candidate = panel.structured;
-  } else if (panel.content && typeof panel.content === 'object' && !Array.isArray(panel.content)) {
-    candidate = panel.content;
-  } else if (
-    panel.sections !== undefined
-    || panel.actions !== undefined
-    || panel.text !== undefined
-  ) {
-    candidate = {
-      title: panel.title,
-      text: panel.text,
-      sections: panel.sections,
-      actions: panel.actions,
-    };
-  }
-  if (!candidate) return null;
-
-  const title = typeof candidate.title === 'string' && candidate.title.trim()
-    ? candidate.title.trim()
-    : undefined;
-  const text = typeof candidate.text === 'string' ? candidate.text : undefined;
-  const sections: PluginPanelSection[] = [];
-  if (Array.isArray(candidate.sections)) {
-    for (const raw of candidate.sections) {
-      if (!raw || typeof raw !== 'object') continue;
-      const body = typeof raw.body === 'string' ? raw.body : '';
-      const heading = typeof raw.heading === 'string' && raw.heading.trim() ? raw.heading.trim() : undefined;
-      if (heading || body) {
-        sections.push({ ...(heading ? { heading } : {}), body });
-      }
-    }
-  }
-  const actions: PluginPanelAction[] = [];
-  if (Array.isArray(candidate.actions)) {
-    for (const raw of candidate.actions) {
-      if (!raw || typeof raw !== 'object') continue;
-      const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-      const label = typeof raw.label === 'string' ? raw.label.trim() : '';
-      if (!id || !label) continue;
-      const style = typeof raw.style === 'string' && raw.style.trim() ? raw.style.trim().toLowerCase() : undefined;
-      actions.push({ id, label, ...(style ? { style } : {}) });
-    }
-  }
-
-  return {
-    ...(title ? { title } : {}),
-    ...(text !== undefined ? { text } : {}),
-    sections,
-    actions,
-  };
 }
 
 interface GitStatusView {
@@ -202,6 +147,9 @@ export function InspectorPanels(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSelectSession?: (sessionId: string) => void;
   readonly onSendToChat?: (text: string) => void;
+  readonly initialPluginPanelKey?: string | undefined;
+  readonly onSelectPluginPanelKey?: ((key: string) => void) | undefined;
+  readonly onOpenPluginPage?: ((panelKey: string) => void) | undefined;
 }) {
   const {
     client,
@@ -215,6 +163,9 @@ export function InspectorPanels(props: {
     onNotify,
     onSelectSession,
     onSendToChat,
+    initialPluginPanelKey,
+    onSelectPluginPanelKey,
+    onOpenPluginPage,
   } = props;
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -287,7 +238,15 @@ export function InspectorPanels(props: {
 
   // Plugin Panels state
   const [pluginPanels, setPluginPanels] = useState<readonly PluginPanelDescriptor[]>([]);
-  const [selectedPluginPanelKey, setSelectedPluginPanelKey] = useState<string>('');
+  const [selectedPluginPanelKey, setSelectedPluginPanelKey] = useState<string>(() => initialPluginPanelKey ?? '');
+  const selectedPluginPanelKeyRef = useRef(selectedPluginPanelKey);
+  selectedPluginPanelKeyRef.current = selectedPluginPanelKey;
+  const onSelectPluginPanelKeyRef = useRef(onSelectPluginPanelKey);
+  onSelectPluginPanelKeyRef.current = onSelectPluginPanelKey;
+  const selectPluginPanel = useCallback((nextKey: string): void => {
+    setSelectedPluginPanelKey(nextKey);
+    onSelectPluginPanelKeyRef.current?.(nextKey);
+  }, []);
   const [renderedPluginPanel, setRenderedPluginPanel] = useState<RenderedPluginPanel | null>(null);
   const [pluginPanelError, setPluginPanelError] = useState<string | null>(null);
   const [pluginPanelLoading, setPluginPanelLoading] = useState(false);
@@ -485,25 +444,50 @@ export function InspectorPanels(props: {
         .catch(() => {});
     }
     if (activeTab === 'plugins') {
-      void fetchPluginPanels(client)
-        .then((panels) => {
-          if (cancelled) return;
-          setPluginPanels(panels);
-          setSelectedPluginPanelKey((prev) => {
-            if (prev && panels.some((p) => `${p.pluginId}:${p.id}` === prev)) return prev;
-            const first = panels[0];
-            return first ? `${first.pluginId}:${first.id}` : '';
+      const refreshPluginPanelsList = (): void => {
+        void fetchPluginPanels(client)
+          .then((panels) => {
+            if (cancelled) return;
+            setPluginPanels(panels);
+            const prev = selectedPluginPanelKeyRef.current;
+            const preferred = prev && panels.some((p) => `${p.pluginId}:${p.id}` === prev)
+              ? prev
+              : (initialPluginPanelKey && panels.some((p) => `${p.pluginId}:${p.id}` === initialPluginPanelKey)
+                ? initialPluginPanelKey
+                : (panels[0] ? `${panels[0].pluginId}:${panels[0].id}` : ''));
+            if (preferred !== prev) {
+              selectPluginPanel(preferred);
+            } else if (preferred) {
+              void loadPluginPanel(preferred);
+            } else {
+              pluginPanelGenRef.current += 1;
+              setRenderedPluginPanel(null);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) setPluginPanels([]);
           });
-        })
-        .catch(() => {
-          if (!cancelled) setPluginPanels([]);
-        });
+      };
+      refreshPluginPanelsList();
+      const unsubPluginChanged = typeof client.subscribeEvents === 'function'
+        ? client.subscribeEvents((env) => {
+            const rawEv = (env as { event?: Record<string, unknown> })?.event;
+            if (rawEv && rawEv['type'] === 'plugin.changed') {
+              refreshPluginPanelsList();
+            }
+          })
+        : undefined;
+      return () => {
+        cancelled = true;
+        gitReqGenRef.current += 1;
+        unsubPluginChanged?.();
+      };
     }
     return () => {
       cancelled = true;
       gitReqGenRef.current += 1;
     };
-  }, [activeTab, activeCwd, state.connection, client]);
+  }, [activeTab, activeCwd, state.connection, client, initialPluginPanelKey, selectPluginPanel]);
 
   const loadPluginPanel = async (panelKey: string): Promise<void> => {
     const reqClient = client;
@@ -534,7 +518,7 @@ export function InspectorPanels(props: {
     }
   };
 
-  const invokePluginPanelAction = async (panelKey: string, actionId: string): Promise<void> => {
+  const invokePluginPanelAction = async (panelKey: string, actionId: string, payload?: unknown): Promise<void> => {
     if (!panelKey || !actionId || invokingPluginActionId !== null) return;
     const reqClient = client;
     const reqHostGen = panelHostGenRef.current;
@@ -548,6 +532,7 @@ export function InspectorPanels(props: {
       }>('plugins.invokePanelAction', {
         panelId: panelKey,
         actionId,
+        ...(payload !== undefined ? { payload } : {}),
       });
       if (activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen || pluginPanelGenRef.current !== reqPanelGen) {
         return;
@@ -1711,7 +1696,7 @@ export function InspectorPanels(props: {
                     const nextKey = selectedPluginPanelKey && panels.some((p) => `${p.pluginId}:${p.id}` === selectedPluginPanelKey)
                       ? selectedPluginPanelKey
                       : (panels[0] ? `${panels[0].pluginId}:${panels[0].id}` : '');
-                    setSelectedPluginPanelKey(nextKey);
+                    selectPluginPanel(nextKey);
                     if (nextKey) {
                       void loadPluginPanel(nextKey);
                     } else {
@@ -1732,13 +1717,13 @@ export function InspectorPanels(props: {
               </div>
             ) : (
               <>
-                <div className="gv-row">
+                <div className="gv-row" style={{ gap: 6 }}>
                   <select
                     className="gv-select"
                     style={{ flex: 1 }}
                     aria-label="Select plugin panel"
                     value={selectedPluginPanelKey}
-                    onChange={(e) => setSelectedPluginPanelKey(e.target.value)}
+                    onChange={(e) => selectPluginPanel(e.target.value)}
                   >
                     {pluginPanels.map((p) => {
                       const key = `${p.pluginId}:${p.id}`;
@@ -1749,6 +1734,16 @@ export function InspectorPanels(props: {
                       );
                     })}
                   </select>
+                  {onOpenPluginPage && selectedPluginPanelKey && (
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      title="Open panel in full page view"
+                      onClick={() => onOpenPluginPage(selectedPluginPanelKey)}
+                    >
+                      <ExternalLink size={12} /> Full Page
+                    </button>
+                  )}
                 </div>
                 {pluginPanelLoading && (
                   <div className="gv-card gv-muted">Rendering plugin panel…</div>
@@ -1758,109 +1753,17 @@ export function InspectorPanels(props: {
                     {pluginPanelError}
                   </div>
                 )}
-                {renderedPluginPanel && !pluginPanelLoading && (() => {
-                  const structured = extractStructuredPluginPanel(renderedPluginPanel);
-                  const qualifiedPanelId = `${renderedPluginPanel.pluginId}:${renderedPluginPanel.id}`;
-                  const panelTitle = structured?.title ?? renderedPluginPanel.title;
-                  const fallbackContent = typeof renderedPluginPanel.content === 'string'
-                    ? renderedPluginPanel.content
-                    : '';
-                  return (
-                    <div
-                      className="gv-card"
-                      data-plugin-panel-id={qualifiedPanelId}
-                      data-plugin-panel-mode={structured ? 'structured' : 'text'}
-                    >
-                      <div className="gv-row-between" style={{ marginBottom: 6 }}>
-                        <strong>{panelTitle}</strong>
-                        <span className="gv-pill">{renderedPluginPanel.pluginId}</span>
-                      </div>
-                      {structured ? (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                          {structured.text && (
-                            <div
-                              className="gv-plugin-panel-text"
-                              style={{ fontSize: 12, whiteSpace: 'pre-wrap', lineHeight: 1.45 }}
-                            >
-                              {structured.text}
-                            </div>
-                          )}
-                          {structured.sections.map((sec, idx) => (
-                            <div
-                              key={`${sec.heading ?? 'section'}-${idx}`}
-                              data-plugin-panel-section={idx}
-                              style={{
-                                padding: 8,
-                                borderRadius: 6,
-                                background: 'var(--bg-subtle, rgba(255,255,255,0.03))',
-                                border: '1px solid var(--border-subtle, rgba(255,255,255,0.08))',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: 4,
-                              }}
-                            >
-                              {sec.heading && (
-                                <strong style={{ fontSize: 12 }}>{sec.heading}</strong>
-                              )}
-                              {sec.body && (
-                                <pre
-                                  className="gv-code"
-                                  style={{ maxHeight: 240, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap', margin: 0 }}
-                                >
-                                  {sec.body}
-                                </pre>
-                              )}
-                            </div>
-                          ))}
-                          {!structured.text && structured.sections.length === 0 && fallbackContent && (
-                            <pre className="gv-code" style={{ maxHeight: 420, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap' }}>
-                              {fallbackContent}
-                            </pre>
-                          )}
-                          {structured.actions.length > 0 && (
-                            <div className="gv-row-wrap" data-plugin-panel-actions={structured.actions.length} style={{ gap: 6, paddingTop: 4 }}>
-                              {structured.actions.map((act) => {
-                                const isDanger = act.style === 'danger' || act.style === 'destructive';
-                                const btnClass = act.style === 'primary' || act.style === 'accent'
-                                  ? 'gv-btn gv-btn-accent'
-                                  : isDanger
-                                    ? 'gv-btn gv-btn-danger'
-                                    : 'gv-btn';
-                                const busy = invokingPluginActionId === act.id;
-                                return (
-                                  <button
-                                    key={act.id}
-                                    type="button"
-                                    className={btnClass}
-                                    data-plugin-panel-action={act.id}
-                                    disabled={invokingPluginActionId !== null}
-                                    onClick={() => {
-                                      if (isDanger) {
-                                        setConfirmPluginAction({
-                                          panelId: qualifiedPanelId,
-                                          actionId: act.id,
-                                          label: act.label,
-                                        });
-                                      } else {
-                                        void invokePluginPanelAction(qualifiedPanelId, act.id);
-                                      }
-                                    }}
-                                  >
-                                    {busy ? `${act.label}…` : act.label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <pre className="gv-code" style={{ maxHeight: 420, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap' }}>
-                          {fallbackContent}
-                        </pre>
-                      )}
-                    </div>
-                  );
-                })()}
+                {renderedPluginPanel && !pluginPanelLoading && (
+                  <Suspense fallback={<div className="gv-card gv-muted">Loading plugin renderer…</div>}>
+                    <PluginPanelRenderer
+                      panel={renderedPluginPanel}
+                      httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
+                      invokingActionId={invokingPluginActionId}
+                      onInvokeAction={invokePluginPanelAction}
+                      onRequestDangerAction={setConfirmPluginAction}
+                    />
+                  </Suspense>
+                )}
               </>
             )}
           </>

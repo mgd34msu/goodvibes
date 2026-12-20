@@ -44,6 +44,16 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
   if (cmd === '/preview') { ctx.openInspector('preview'); return true; }
   if (cmd === '/fleet') { ctx.openInspector('fleet'); return true; }
   if (cmd === '/plugins') { ctx.openInspector('plugins'); return true; }
+  if (cmd === '/reload' && invokeRpc) {
+    const reloaded = await invokeRpc<{
+      readonly activeVmCount?: number | undefined;
+      readonly plugins?: readonly unknown[] | undefined;
+    }>('plugins.reload', {});
+    const vmCount = typeof reloaded?.activeVmCount === 'number' ? reloaded.activeVmCount : 0;
+    const pluginCount = Array.isArray(reloaded?.plugins) ? reloaded.plugins.length : 0;
+    ctx.notify(`Reloaded plugins (${pluginCount} loaded, ${vmCount} active VMs)`, 'success');
+    return true;
+  }
   if (cmd === '/autonomy') {
     if (!arg) {
       ctx.openSettingsTab('permissions');
@@ -172,6 +182,7 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     { id: 'go-library', label: 'Go to Library (Memory, Knowledge, Skills)', group: 'Navigate', run: () => ctx.navigate('library') },
     { id: 'go-personal', label: 'Go to Personal Ops (Email, Calendar, Payments)', group: 'Navigate', run: () => ctx.navigate('personal') },
     { id: 'go-places', label: 'Go to Places & Infrastructure (MCP, Channels, Secrets)', group: 'Navigate', run: () => ctx.navigate('places') },
+    { id: 'go-plugins-page', label: 'Go to Plugin Pages', group: 'Navigate', run: () => ctx.navigate('plugins') },
     { id: 'go-phone', label: 'Go to Mobile / Phone Node (Web Push & Capabilities)', group: 'Navigate', run: ctx.openPhoneNode },
     { id: 'open-diff', label: 'Open Diff & Git Multibuffer', group: 'Cockpit', run: () => ctx.openInspector('git') },
     { id: 'open-term', label: 'Open Integrated Terminal (PTY)', group: 'Cockpit', run: () => ctx.openInspector('terminal') },
@@ -184,6 +195,7 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     { id: 'set-voice', label: 'Settings: Voice (TTS / STT)', group: 'Modals', run: () => ctx.openSettingsTab('voice') },
     { id: 'set-remote', label: 'Settings: Remote Pairing & QR Code', group: 'Modals', run: () => ctx.openSettingsTab('remote') },
     { id: 'set-modules', label: 'Settings: Enable / Disable Modules', group: 'Modals', run: () => ctx.openSettingsTab('modules') },
+    { id: 'set-plugins', label: 'Settings: Plugins, Bundles & Trust', group: 'Modals', run: () => ctx.openSettingsTab('plugins') },
     { id: 'set-appearance', label: 'Settings: Theme & Density', group: 'Modals', run: () => ctx.openSettingsTab('appearance') },
     { id: 'set-migration', label: 'Settings: Import from GoodVibes v3', group: 'Modals', run: () => ctx.openSettingsTab('migration') },
     { id: 'open-shortcuts', label: 'Show Keyboard Shortcuts', group: 'App', shortcut: '?', run: ctx.openShortcuts },

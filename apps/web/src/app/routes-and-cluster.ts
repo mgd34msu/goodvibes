@@ -16,12 +16,13 @@ import {
 } from '../lib/desktop-bridge.ts';
 import { normalizeDeepLinkPath } from '../lib/work-deeplink.ts';
 
-export type Destination = 'chat' | 'work' | 'library' | 'personal' | 'places';
+export type Destination = 'chat' | 'work' | 'library' | 'personal' | 'places' | 'plugins';
 
 export function readHashDestination(): Destination {
   const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
-  const hash = normalizeDeepLinkPath(rawHash).split('?')[0];
+  const hash = normalizeDeepLinkPath(rawHash).split('?')[0] ?? '';
   if (hash === 'phone') return 'places';
+  if (hash === 'plugins' || hash.startsWith('plugins/')) return 'plugins';
   if (hash === 'work' || hash === 'library' || hash === 'personal' || hash === 'places') return hash;
   return 'chat';
 }

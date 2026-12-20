@@ -330,6 +330,72 @@ export function redactStructuredPanelContent(
           })),
         }
       : {}),
+    ...(structured.metrics !== undefined
+      ? {
+          metrics: structured.metrics.map((metric) => ({
+            label: redactLocalText(metric.label, secretValues),
+            value: redactLocalText(metric.value, secretValues),
+            ...(metric.tone !== undefined ? { tone: metric.tone } : {}),
+          })),
+        }
+      : {}),
+    ...(structured.table !== undefined
+      ? {
+          table: {
+            columns: structured.table.columns.map((c) => redactLocalText(c, secretValues)),
+            rows: structured.table.rows.map((row) => row.map((cell) => redactLocalText(cell, secretValues))),
+          },
+        }
+      : {}),
+    ...(structured.markdown !== undefined ? { markdown: redactLocalText(structured.markdown, secretValues) } : {}),
+    ...(structured.progress !== undefined
+      ? {
+          progress: structured.progress.map((item) => ({
+            label: redactLocalText(item.label, secretValues),
+            value: item.value,
+            max: item.max,
+          })),
+        }
+      : {}),
+    ...(structured.form !== undefined
+      ? {
+          form: {
+            actionId: structured.form.actionId,
+            ...(structured.form.submitLabel !== undefined
+              ? { submitLabel: redactLocalText(structured.form.submitLabel, secretValues) }
+              : {}),
+            fields: structured.form.fields.map((field) => ({
+              name: field.name,
+              label: redactLocalText(field.label, secretValues),
+              kind: field.kind,
+              ...(field.placeholder !== undefined
+                ? { placeholder: redactLocalText(field.placeholder, secretValues) }
+                : {}),
+              ...(field.options !== undefined
+                ? { options: field.options.map((opt) => redactLocalText(opt, secretValues)) }
+                : {}),
+              ...(field.defaultValue !== undefined
+                ? {
+                    defaultValue:
+                      typeof field.defaultValue === 'string'
+                        ? redactLocalText(field.defaultValue, secretValues)
+                        : field.defaultValue,
+                  }
+                : {}),
+            })),
+          },
+        }
+      : {}),
+    ...(structured.tabs !== undefined
+      ? {
+          tabs: structured.tabs.map((tab) => ({
+            id: tab.id,
+            label: redactLocalText(tab.label, secretValues),
+            ...(tab.active !== undefined ? { active: tab.active } : {}),
+          })),
+        }
+      : {}),
+    ...(structured.uiHtml !== undefined ? { uiHtml: redactLocalText(structured.uiHtml, secretValues) } : {}),
   };
 }
 

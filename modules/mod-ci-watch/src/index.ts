@@ -4,10 +4,26 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
 import { detectCiPushInCommand, resolveGitPushTarget, type ResolvedGitPushTarget } from './auto-watch.ts';
+import {
+  mapForgejoStatusToCiCheck,
+  mapGitLabStatusToCiCheck,
+  MOD_CI_WATCH_OWNED_TABLES,
+  publishCiWatchFleetEvent,
+  registerCiWatchAbiHandlers,
+  verifyForgejoWebhookSignature,
+  type CiUntrustedContentScreener,
+} from './abi-routes.ts';
 import { buildCiRepairPrompt, sanitizeAndRedactLogText, type CiRepairBrief } from './repair-prompt.ts';
 
 export * from './auto-watch.ts';
 export * from './repair-prompt.ts';
+export {
+  mapForgejoStatusToCiCheck,
+  mapGitLabStatusToCiCheck,
+  MOD_CI_WATCH_OWNED_TABLES,
+  verifyForgejoWebhookSignature,
+  type CiUntrustedContentScreener,
+};
 
 export type CiForgeKind = 'github' | 'gitlab' | 'forgejo';
 
@@ -1233,6 +1249,8 @@ export function createCiWatchModule(
     readonly pollIntervalMs?: number | undefined;
     readonly onReady?: ((svc: CiWatchService | null) => void) | undefined;
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
+    readonly resolveSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
+    readonly screenUntrustedContent?: CiUntrustedContentScreener | undefined;
   },
 ): GoodVibesModule {
   let service: CiWatchService | null = typeof serviceOrFactory === 'function' ? null : serviceOrFactory;
@@ -1278,9 +1296,22 @@ export function createCiWatchModule(
         return svc;
       };
       options?.onReady?.(svc);
-      const dispatchModuleFailure = (target: CiWatchTarget, checks: readonly CiCheckRun[]): void => {
+      const directDispatchFailure = (target: CiWatchTarget, checks: readonly CiCheckRun[]): void => {
         if (!options?.onFailure || svc.hasOnFailureCallback()) return;
         invokeOnFailure(options.onFailure, target, checks, () => !disposed && gen === generation);
+      };
+      const dispatchAbiFailure = registerCiWatchAbiHandlers(ctx, {
+        getActiveService: () => (!disposed && gen === generation ? svc : null),
+        isActive: () => !disposed && gen === generation,
+        isValidationError: isCiWatchValidationError,
+        onFailure: options?.onFailure,
+        directDispatchFailure,
+        resolveSecretAsync: options?.resolveSecretAsync,
+        screenUntrustedContent: options?.screenUntrustedContent,
+      });
+      const dispatchModuleFailure = (target: CiWatchTarget, checks: readonly CiCheckRun[]): void => {
+        if (!options?.onFailure || svc.hasOnFailureCallback()) return;
+        dispatchAbiFailure(target, checks);
       };
       if (poller) { clearInterval(poller); poller = null; }
       if (options?.pollIntervalMs !== undefined) {
@@ -1302,6 +1333,7 @@ export function createCiWatchModule(
                 inFlightChecks.add(targetToCheck.id);
                 void svc.check(targetToCheck.id).then(({ target, checks, newlyFailing }) => {
                   if (disposed || gen !== generation) return;
+                  publishCiWatchFleetEvent(ctx, target);
                   if (newlyFailing) {
                     dispatchModuleFailure(target, checks);
                   }
@@ -1350,8 +1382,9 @@ export function createCiWatchModule(
         inputSchema: z.object({ id: z.string().min(1).max(128) }),
         handler: async (p) => {
           const result = await assertActive().check(p.id);
-          if (!disposed && gen === generation && result.newlyFailing) {
-            dispatchModuleFailure(result.target, result.checks);
+          if (!disposed && gen === generation) {
+            publishCiWatchFleetEvent(ctx, result.target);
+            if (result.newlyFailing) dispatchModuleFailure(result.target, result.checks);
           }
           return { target: result.target, checks: result.checks };
         },
@@ -1401,6 +1434,9 @@ export function createCiWatchModule(
         handler: async (p) => {
           const active = assertActive();
           const result = active.ingestWebhookCheckEvent(p);
+          if (!disposed && gen === generation) {
+            for (const target of result.matched) publishCiWatchFleetEvent(ctx, target);
+          }
           if (result.newlyFailing.length > 0) {
             for (const target of result.newlyFailing) {
               if (disposed || gen !== generation) break;

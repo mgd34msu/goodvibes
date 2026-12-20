@@ -324,7 +324,12 @@ export class HomeAssistantClient {
   private configTableReady = false;
   private disposed = false;
   private generation = 0;
+  private fallbackIsKnownSession?: ((sessionId: string) => boolean) | undefined;
   private readonly inFlightControllers = new Set<AbortController>();
+
+  setFallbackSessionVerifier(fn?: (sessionId: string) => boolean): void {
+    this.fallbackIsKnownSession = fn;
+  }
 
   constructor(
     private readonly fetchImpl: HaFetchLike = fetch,
@@ -381,8 +386,9 @@ export class HomeAssistantClient {
   }
 
   private isAllowedRecordSession(sessionId: string): boolean {
-    if (this.options?.isKnownSession) {
-      return Boolean(this.options.isKnownSession(sessionId));
+    const verifier = this.options?.isKnownSession ?? this.fallbackIsKnownSession;
+    if (verifier) {
+      return Boolean(verifier(sessionId));
     }
     if (this.hasSessionsTable()) {
       return this.isKnownSessionInDb(sessionId);
@@ -921,6 +927,7 @@ export function createHomeAssistantModule(
       throw new Error('mod-homeassistant module has been disposed');
     }
     if (!client) client = typeof clientOrFactory === 'function' ? clientOrFactory() : clientOrFactory;
+    client.setFallbackSessionVerifier(options?.isKnownSession);
     return client;
   };
   return defineModule({
@@ -933,6 +940,8 @@ export function createHomeAssistantModule(
       capabilities: ['ha.configure', 'ha.states', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables(['mod_homeassistant_config']);
       disposed = false;
       generation += 1;
       const gen = generation;

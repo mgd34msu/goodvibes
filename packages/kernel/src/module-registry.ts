@@ -10,7 +10,6 @@ import type {
   ModuleManifest,
   ModuleOutboxHandler,
   ModuleOutboxHandlerOptions,
-  ModuleStorageNamespace,
   ModuleToolRegistration,
   OutboxReplayClass,
   RiskClass,
@@ -24,12 +23,16 @@ import {
   MODULE_HTTP_AUTH_MODES,
   MODULE_HTTP_METHODS,
   MODULE_HTTP_SCOPE_PATTERN,
-  MODULE_STORAGE_IDENTIFIER_PATTERN,
   OUTBOX_REPLAY_CLASSES,
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import type { EventSink } from './event-sink.ts';
+import {
+  buildModuleStorageNamespace,
+  claimModuleStorageNamespace,
+  createModuleStorageOwnershipRegistry,
+} from './module-storage-namespace.ts';
 import {
   buildDeltaAckEnvelope,
   ClientLiveDeltaTracker,
@@ -164,7 +167,6 @@ interface InternalHttpRouteEntry {
   readonly hasParams: boolean;
 }
 
-const MODULE_ID_SAFE_RAW_PATTERN = /^[a-zA-Z0-9._-]+$/;
 const ROUTE_PARAM_NAME_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const ROUTE_INVALID_CHAR_PATTERN = /[\u0000-\u001f\u007f\s?#\\%*]/;
 const LOOKUP_INVALID_CHAR_PATTERN = /[\u0000-\u001f\u007f\s\\]/;
@@ -220,34 +222,7 @@ const RESERVED_CORE_PROBE_PATHS = [
   '/api/mcp/messages',
 ] as const;
 
-export function buildModuleStorageNamespace(moduleId: string): ModuleStorageNamespace {
-  if (typeof moduleId !== 'string' || !MODULE_ID_SAFE_RAW_PATTERN.test(moduleId)) {
-    throw new Error(`Invalid module ID for storage namespace: ${String(moduleId)}`);
-  }
-  const sanitized = moduleId
-    .toLowerCase()
-    .replace(/[.-]+/g, '_')
-    .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  if (!MODULE_STORAGE_IDENTIFIER_PATTERN.test(sanitized)) {
-    throw new Error(
-      `Invalid sanitized module storage ID "${sanitized}" for module "${moduleId}": must match ${MODULE_STORAGE_IDENTIFIER_PATTERN.source}`,
-    );
-  }
-  const tablePrefix = sanitized.startsWith('mod_') ? `${sanitized}_` : `mod_${sanitized}_`;
-  return Object.freeze({
-    moduleId,
-    tablePrefix,
-    tableName: (suffix: string): string => {
-      if (typeof suffix !== 'string' || !MODULE_STORAGE_IDENTIFIER_PATTERN.test(suffix)) {
-        throw new Error(
-          `Invalid storage table suffix "${String(suffix)}": must match ${MODULE_STORAGE_IDENTIFIER_PATTERN.source}`,
-        );
-      }
-      return `${tablePrefix}${suffix}`;
-    },
-  });
-}
+export { buildModuleStorageNamespace };
 
 function isReservedCorePath(normalizedPath: string): boolean {
   const lower = normalizedPath.toLowerCase();
@@ -425,7 +400,7 @@ export class ModuleRegistry {
   private readonly rpcMethods = new Map<string, RpcMethodRegistration>();
   private readonly outboxHandlers = new Map<string, RegisteredOutboxHandler>();
   private readonly moduleHttpRoutes = new Map<string, InternalHttpRouteEntry>();
-  private readonly storagePrefixOwners = new Map<string, string>();
+  private readonly storageOwnership = createModuleStorageOwnershipRegistry();
   private readonly inFlightIdempotent = new Map<string, Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }>>();
   private readonly rpcLatency = new RpcLatencyTracker();
   private readonly sink: EventSink;
@@ -495,6 +470,7 @@ export class ModuleRegistry {
     const ownedEventUnsubs = new Set<() => void>();
     const ownedOutboxKinds: string[] = [];
     const ownedHttpRouteKeys: string[] = [];
+    const ownedStorageTables: string[] = [];
     let ownedStoragePrefix: string | undefined;
     let active = true;
 
@@ -553,11 +529,17 @@ export class ModuleRegistry {
       ownedHttpRouteKeys.length = 0;
 
       if (ownedStoragePrefix !== undefined) {
-        if (this.storagePrefixOwners.get(ownedStoragePrefix) === id) {
-          this.storagePrefixOwners.delete(ownedStoragePrefix);
+        if (this.storageOwnership.prefixOwners.get(ownedStoragePrefix) === id) {
+          this.storageOwnership.prefixOwners.delete(ownedStoragePrefix);
         }
         ownedStoragePrefix = undefined;
       }
+      for (const table of ownedStorageTables) {
+        if (this.storageOwnership.tableOwners.get(table) === id) {
+          this.storageOwnership.tableOwners.delete(table);
+        }
+      }
+      ownedStorageTables.length = 0;
     };
 
     const run = Promise.resolve().then(async () => {
@@ -727,27 +709,18 @@ export class ModuleRegistry {
             });
             ownedHttpRouteKeys.push(canonicalKey);
           },
-          getStorageNamespace: () => {
-            assertActive('getStorageNamespace');
-            const ns = buildModuleStorageNamespace(id);
-            const existingOwner = this.storagePrefixOwners.get(ns.tablePrefix);
-            if (existingOwner !== undefined && existingOwner !== id) {
-              throw new Error(
-                `Duplicate storage namespace prefix "${ns.tablePrefix}" (already owned by module "${existingOwner}")`,
-              );
-            }
-            for (const [registeredPrefix, ownerId] of this.storagePrefixOwners.entries()) {
-              if (ownerId === id) continue;
-              if (registeredPrefix.startsWith(ns.tablePrefix) || ns.tablePrefix.startsWith(registeredPrefix)) {
-                throw new Error(
-                  `Overlapping storage namespace prefix "${ns.tablePrefix}" conflicts with "${registeredPrefix}" (owned by module "${ownerId}")`,
-                );
-              }
-            }
-            this.storagePrefixOwners.set(ns.tablePrefix, id);
-            ownedStoragePrefix = ns.tablePrefix;
-            return ns;
-          },
+          getStorageNamespace: () =>
+            claimModuleStorageNamespace(
+              this.storageOwnership,
+              id,
+              assertActive,
+              (prefix) => {
+                ownedStoragePrefix = prefix;
+              },
+              (table) => {
+                ownedStorageTables.push(table);
+              },
+            ),
         });
         this.modules.set(id, mod);
         this.moduleCleanups.set(id, cleanup);

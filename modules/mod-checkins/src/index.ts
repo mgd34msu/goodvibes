@@ -195,6 +195,8 @@ export function createCheckinsModule(
       capabilities: ['checkins.record', 'checkins.list', 'checkins.delete'],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables(['mod_checkins']);
       disposed = false;
       generation += 1;
       const gen = generation;

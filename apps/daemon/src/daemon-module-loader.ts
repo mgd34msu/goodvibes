@@ -70,6 +70,7 @@ import type {
 } from './daemon-context.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
@@ -81,6 +82,37 @@ export const REMOTE_ACCESS_OPT_IN_MODULES: ReadonlySet<string> = new Set([
   'mod-tailscale',
   'mod-peer-links',
 ]);
+
+export function assertManagedPolicyAllowsOptInModule(
+  moduleId: string,
+  managedPolicy: ManagedPolicy | null,
+  allowThirdPartyPlugins: boolean,
+  thirdPartyOptInIds: ReadonlySet<string>,
+): void {
+  if (moduleId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) {
+    throw new Error(
+      `Managed policy (${managedPolicy.organization}) prohibits local browser automation; cannot enable "${moduleId}".`,
+    );
+  }
+  if (REMOTE_ACCESS_OPT_IN_MODULES.has(moduleId) && managedPolicy?.limits?.allowRemoteAccess === false) {
+    throw new Error(
+      `Managed policy (${managedPolicy.organization}) prohibits remote access; cannot enable "${moduleId}".`,
+    );
+  }
+  if (thirdPartyOptInIds.has(moduleId)) {
+    if (!allowThirdPartyPlugins) {
+      throw new Error(
+        `Managed policy (${managedPolicy!.organization}) prohibits third-party plugins; cannot enable "${moduleId}".`,
+      );
+    }
+    const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+    if (!isPluginAllowedByAllowlist(moduleId, allowedPlugins)) {
+      throw new Error(
+        `Managed policy (${managedPolicy!.organization}) plugins.allowed allowlist prohibits "${moduleId}".`,
+      );
+    }
+  }
+}
 
 export function createContractWorktreeTools(deps: {
   readonly dataDir: string;
@@ -1350,13 +1382,14 @@ export async function autoLoadEnabledOptInModules(deps: {
     secretValuesProvider,
   } = deps;
 
+  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
   // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices,
   // skipping any module prohibited by active OS-native ManagedPolicy; per-module fault boundary prevents a
   // single broken module from aborting daemon boot or blocking sibling modules)
   for (const modId of getEnabledModules()) {
     if (modId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) continue;
     if (REMOTE_ACCESS_OPT_IN_MODULES.has(modId) && managedPolicy?.limits?.allowRemoteAccess === false) continue;
-    if (!allowThirdPartyPlugins && thirdPartyOptInIds.has(modId)) continue;
+    if (thirdPartyOptInIds.has(modId) && (!allowThirdPartyPlugins || !isPluginAllowedByAllowlist(modId, allowedPlugins))) continue;
     const entry = optInMap.get(modId);
     if (entry && !registry.has(modId)) {
       const mod = createContainedOptInModule(entry);

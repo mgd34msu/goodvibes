@@ -2580,6 +2580,12 @@ export function createCalendarModule(
       ],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables([
+        'mod_calendar_events',
+        'mod_calendar_accounts',
+        'mod_calendar_subscriptions',
+      ]);
       disposed = false;
       generation += 1;
       const gen = generation;

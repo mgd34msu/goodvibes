@@ -98,12 +98,12 @@ import type {
   RunningDaemon,
 } from './daemon-context.ts';
 import {
+  assertManagedPolicyAllowsOptInModule,
   autoLoadEnabledOptInModules,
   createContainedOptInModuleFactory,
   createContractWorktreeTools,
   populateOptInCatalog,
   registerCoreAndBuiltinModules,
-  REMOTE_ACCESS_OPT_IN_MODULES,
 } from './daemon-module-loader.ts';
 import {
   cleanupFailedStartup,
@@ -117,6 +117,7 @@ import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
+import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 
 export {
@@ -653,10 +654,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       return process.cwd();
     };
 
+    const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
     const pluginHost = new DaemonPluginHost({
       dataDir,
       tools,
       allowThirdPartyPlugins,
+      ...(allowedPlugins !== undefined ? { allowedPlugins } : {}),
       getWorkspaceRoot: resolvePrimaryWorkspaceRoot,
       getSkillsRegistry: () => live.skillsRegistry,
       getPolicyGate: () => policy,
@@ -909,21 +912,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : [];
     };
     const assertModuleAllowedByManagedPolicy = (moduleId: string): void => {
-      if (moduleId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) {
-        throw new Error(
-          `Managed policy (${managedPolicy.organization}) prohibits local browser automation; cannot enable "${moduleId}".`,
-        );
-      }
-      if (REMOTE_ACCESS_OPT_IN_MODULES.has(moduleId) && managedPolicy?.limits?.allowRemoteAccess === false) {
-        throw new Error(
-          `Managed policy (${managedPolicy.organization}) prohibits remote access; cannot enable "${moduleId}".`,
-        );
-      }
-      if (!allowThirdPartyPlugins && thirdPartyOptInIds.has(moduleId)) {
-        throw new Error(
-          `Managed policy (${managedPolicy!.organization}) prohibits third-party plugins; cannot enable "${moduleId}".`,
-        );
-      }
+      assertManagedPolicyAllowsOptInModule(moduleId, managedPolicy, allowThirdPartyPlugins, thirdPartyOptInIds);
     };
     const createContainedOptInModule = createContainedOptInModuleFactory(containment);
 

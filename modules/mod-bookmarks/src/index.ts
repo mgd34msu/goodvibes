@@ -1230,6 +1230,8 @@ export function createBookmarksModule(
       capabilities: ['bookmarks.save', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables(['mod_bookmarks']);
       disposed = false;
       generation += 1;
       const gen = generation;

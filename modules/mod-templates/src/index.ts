@@ -656,6 +656,8 @@ export function createTemplatesModule(
       disposed = false;
       generation += 1;
       const gen = generation;
+      const ns = ctx.getStorageNamespace?.();
+      ns?.registerOwnedTables(['mod_templates']);
       const activeStore = getStore();
       const assertActive = (): TemplateStore => {
         if (disposed || gen !== generation || !store) {

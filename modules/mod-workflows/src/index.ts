@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_WORKFLOWS_DDL, unrefTimer } from '@goodvibes/contracts';
+import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 
@@ -2352,6 +2353,7 @@ export function createWorkflowsModule(
       disposed = false;
       generation += 1;
       const gen = generation;
+      ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_WORKFLOWS_OWNED_TABLES);
       const eng = getEngine();
       const assertActive = (): WorkflowEngine => {
         if (disposed || gen !== generation || !engine) {
@@ -2415,14 +2417,11 @@ export function createWorkflowsModule(
           maxConcurrency: z.number().int().min(1).max(16).optional(),
         }),
         handler: async (p) => {
-          const active = assertActive();
-          const record = await active.run(p.workflowId, defaultRunner, {
-            projectId: p.projectId,
-            inputs: p.inputs,
-            maxConcurrency: p.maxConcurrency,
-            toolRunner: options?.toolRunner,
+          const record = await assertActive().run(p.workflowId, defaultRunner, {
+            projectId: p.projectId, inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
           });
           assertActive();
+          publishWorkflowRunEvent(ctx, record);
           return record;
         },
       });
@@ -2437,13 +2436,11 @@ export function createWorkflowsModule(
           maxConcurrency: z.number().int().min(1).max(16).optional(),
         }),
         handler: async (p) => {
-          const active = assertActive();
-          return active.start(p.workflowId, defaultRunner, {
-            projectId: p.projectId,
-            inputs: p.inputs,
-            maxConcurrency: p.maxConcurrency,
-            toolRunner: options?.toolRunner,
+          const started = assertActive().start(p.workflowId, defaultRunner, {
+            projectId: p.projectId, inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
           });
+          publishWorkflowRunEvent(ctx, { runId: started.runId, workflowId: p.workflowId, status: started.status });
+          return started;
         },
       });
       ctx.registerRpc({
@@ -2458,11 +2455,9 @@ export function createWorkflowsModule(
           note: z.string().optional(),
         }),
         handler: async (p) => {
-          const active = assertActive();
-          const record = await active.approveStep(p, defaultRunner, {
-            toolRunner: options?.toolRunner,
-          });
+          const record = await assertActive().approveStep(p, defaultRunner, { toolRunner: options?.toolRunner });
           assertActive();
+          publishWorkflowRunEvent(ctx, record);
           return record;
         },
       });
@@ -2489,7 +2484,11 @@ export function createWorkflowsModule(
         riskClass: 'write',
         description: 'Cancel an in-flight, paused, or interrupted workflow run',
         inputSchema: z.object({ runId: z.string().min(1) }),
-        handler: async (p) => ({ cancelled: assertActive().cancelRun(p.runId) }),
+        handler: async (p) => {
+          const cancelled = assertActive().cancelRun(p.runId);
+          if (cancelled) publishWorkflowRunEvent(ctx, { runId: p.runId, workflowId: p.runId, status: 'cancelled' });
+          return { cancelled };
+        },
       });
       ctx.registerTool?.({
         name: 'workflows_run',
@@ -2532,6 +2531,7 @@ export function createWorkflowsModule(
             toolRunner: options?.toolRunner,
           });
           assertActive();
+          publishWorkflowRunEvent(ctx, run);
           return {
             output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)`,
             detail: run.runId,

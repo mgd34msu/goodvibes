@@ -39,6 +39,11 @@ import {
   mapRpcMcpServerEntry,
 } from './modal-key-handlers.ts';
 import {
+  openPanelsWorkspaceModal,
+  openPluginsWorkspaceModal,
+  refreshPluginCommandsLive,
+} from './modal-keys/plugins-panels.ts';
+import {
   filterProviderModalEntries,
   resolveModelWorkspaceView,
   type CompactionHistoryEntry,
@@ -134,34 +139,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       .catch(() => {});
   };
 
-  const refreshPluginCommands = async (): Promise<void> => {
-    const hostGen = tui.hostGen;
-    try {
-      const res = await tui.client
-        .call<{
-          readonly commands?: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }>;
-        }>('plugins.list', {});
-      if (tui.closed || tui.hostGen !== hostGen) return;
-      const next = Array.isArray(res?.commands)
-        ? res.commands
-            .filter((c): c is { readonly name: string; readonly pluginId?: string; readonly description?: string } => typeof c?.name === 'string' && c.name.trim().length > 0)
-            .map((c) => ({
-              name: c.name.trim().replace(/^\/+/, ''),
-              summary: typeof c.description === 'string' && c.description.trim()
-                ? c.description.trim()
-                : (c.pluginId ? `Plugin command (${c.pluginId})` : 'Plugin command'),
-              ...(c.pluginId ? { pluginId: c.pluginId } : {}),
-            }))
-        : [];
-      tui.pluginCommands = next;
-      renderNow();
-    } catch {
-      if (!tui.closed && tui.hostGen === hostGen) {
-        tui.pluginCommands = [];
-        renderNow();
-      }
-    }
-  };
+  const refreshPluginCommands = (): Promise<void> => refreshPluginCommandsLive(tui, renderNow);
 
   const refreshAutonomyFallback = (): void => {
     const hostGen = tui.hostGen;
@@ -748,6 +726,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'changes',
     'mcp',
     'modules',
+    'plugins',
     'checkpoints',
     'worktrees',
     'memory',
@@ -887,6 +866,16 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         selectedIndex: 0,
       };
       renderNow();
+      return;
+    }
+
+    if (kind === 'plugins') {
+      await openPluginsWorkspaceModal(tui, actions, isStaleOpen);
+      return;
+    }
+
+    if (kind === 'panels') {
+      await openPanelsWorkspaceModal(tui, actions, isStaleOpen);
       return;
     }
 
@@ -1876,9 +1865,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.approvalPasteGuard.suspended = false;
       tui.approvalPasteGuard.hintShown = false;
       tui.pendingYoloConfirmUntil = 0;
-      // Clear host-scoped prompts, plugin slash completions, overrides, and live streaming state.
+      // Clear host-scoped prompts, plugin slash completions, status/widgets, overrides, and live streaming state.
       tui.pendingPluginPrompts.length = 0;
       tui.pluginCommands = [];
+      tui.pluginStatusItems.clear();
+      tui.pluginWidgets.clear();
       tui.activeModeOverride = undefined;
       tui.explicitAutonomyOverride = undefined;
       tui.workTreeFocus.leaveFocus();
@@ -1962,6 +1953,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:sessions', label: 'Switch Session (/sessions)', category: 'Modal', detail: 'Resume or switch active chat' },
       { id: '__modal:theme', label: 'Choose Terminal Theme (/theme)', category: 'Modal', detail: 'Auto, 14 bundled, and custom themes with live preview' },
       { id: '__modal:modules', label: 'Toggle Opt-In Modules (/modules)', category: 'Modal', detail: 'Enable or disable live modules' },
+      { id: '__modal:plugins', label: 'Plugins Manager (/plugins)', category: 'Modal', detail: 'Inspect, reload, unload, and trust sandboxed plugins' },
+      { id: '__modal:panels', label: 'Plugin Panels (/panels)', category: 'Modal', detail: 'Render interactive declarative plugin UI panels' },
       { id: '__modal:fleet', label: 'Toggle Fleet & Autonomy Cockpit', category: 'Modal', detail: 'Active subagents, harnesses, approvals' },
       { id: '__modal:setup', label: 'Onboarding Wizard (/setup)', category: 'Modal', detail: 'Configure providers, harness, autonomy, and theme' },
       { id: '__modal:shortcuts', label: 'Keyboard Shortcuts (/help)', category: 'Help', detail: 'View navigation, Work Tree, and Emacs Kill Ring keys' },
@@ -1988,6 +1981,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:theme') { await openWorkspaceModal('theme'); return; }
     if (picked.id === '__modal:sessions') { await openWorkspaceModal('sessions'); return; }
     if (picked.id === '__modal:modules') { await openWorkspaceModal('modules'); return; }
+    if (picked.id === '__modal:plugins') { await openWorkspaceModal('plugins'); return; }
+    if (picked.id === '__modal:panels') { await openWorkspaceModal('panels'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }
     if (picked.id === '__modal:bookmarks') { await openWorkspaceModal('bookmarks'); return; }
@@ -2313,6 +2308,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     cancelSubscriptionAuth: cancelActiveOAuthIfAny,
     closeModal,
     openWorkspaceModal,
+    refreshPluginCommands,
     openShortcutsModal,
     openApprovalDetailModal,
     applyAutonomyLevel,

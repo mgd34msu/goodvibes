@@ -28,7 +28,6 @@ import {
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import {
-  isHighRiskCapability,
   isPluginCapability,
   PLUGIN_NAME_RE,
   PluginTrustStore,
@@ -38,6 +37,22 @@ import {
   resolveCapabilityManifest,
 } from './trust.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+import type { PinnedBundleSource } from './signed-catalog.ts';
+export {
+  computeEd25519SpkiFingerprint,
+  parseMarketplaceIndex,
+  signMarketplaceIndexV2,
+  verifyMarketplaceIndexV2,
+  type GovernedMarketplaceIndex,
+  type GovernedMarketplaceIndexV1,
+  type GovernedMarketplaceIndexV2,
+  type ParseMarketplaceIndexOptions,
+  type PinnedBundleSource,
+  type PinnedMarketplaceIndexEntry,
+  type SignMarketplaceIndexV2Input,
+  type VerifyMarketplaceIndexV2Options,
+  type VerifyMarketplaceIndexV2Result,
+} from './signed-catalog.ts';
 
 /**
  * Signed/SHA-256 pinned capability bundles, safe USTAR tar unpacker, quarantine planner,
@@ -76,13 +91,6 @@ export interface BundleManifestV1 {
   readonly entry?: string | undefined;
   readonly main?: string | undefined;
   readonly capabilities: BundleCapabilities;
-}
-
-export interface PinnedBundleSource {
-  readonly kind: 'file' | 'url' | 'git';
-  readonly location: string;
-  readonly sha256: string;
-  readonly ref?: string | undefined;
 }
 
 export class BundlePinRefusal extends Error {
@@ -1204,108 +1212,6 @@ export function uninstallBundle(
     }
   }
   return true;
-}
-
-export interface PinnedMarketplaceIndexEntry {
-  readonly id: string;
-  readonly name: string;
-  readonly version: string;
-  readonly kind: BundleKind;
-  readonly description: string;
-  readonly source: PinnedBundleSource;
-  readonly capabilities: {
-    readonly runtime: readonly PluginCapability[];
-    readonly toolCount: number;
-    readonly hookCount: number;
-    readonly configDomainCount: number;
-    readonly channelCount: number;
-    readonly highRisk: boolean;
-  };
-}
-
-export interface GovernedMarketplaceIndex {
-  readonly version: 1;
-  readonly bundles: readonly PinnedMarketplaceIndexEntry[];
-}
-
-/**
- * Governed marketplace index parser: structurally requires 64-hex `source.sha256` AND
- * full capability summary on every entry; rejects any entry missing them.
- */
-export function parseMarketplaceIndex(raw: unknown): GovernedMarketplaceIndex {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('Marketplace index must be a JSON object.');
-  }
-  const rec = raw as Record<string, unknown>;
-  if (rec['version'] !== 1 || !Array.isArray(rec['bundles'])) {
-    throw new Error('Marketplace index must have version=1 and a bundles array.');
-  }
-  const bundles: PinnedMarketplaceIndexEntry[] = [];
-  for (const [idx, entry] of (rec['bundles'] as unknown[]).entries()) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      throw new Error(`Marketplace bundle entry #${idx} must be an object.`);
-    }
-    const e = entry as Record<string, unknown>;
-    const id = typeof e['id'] === 'string' ? e['id'].trim() : '';
-    const name = typeof e['name'] === 'string' ? sanitizeDisplayText(e['name'].trim()) : '';
-    const version = typeof e['version'] === 'string' ? e['version'].trim() : '';
-    const kind = typeof e['kind'] === 'string' ? e['kind'].trim() : '';
-    const description = typeof e['description'] === 'string' ? sanitizeDisplayText(e['description'].trim()) : '';
-    if (!PLUGIN_NAME_RE.test(id) || !name || !version || !ALLOWED_BUNDLE_KINDS.has(kind)) {
-      throw new Error(`Marketplace entry #${idx} ("${id}") missing required metadata.`);
-    }
-    const src = e['source'] as Record<string, unknown> | undefined;
-    const srcKind = src && typeof src['kind'] === 'string' ? src['kind'] : '';
-    const srcLoc = src && typeof src['location'] === 'string' ? src['location'].trim() : '';
-    const srcSha = src && typeof src['sha256'] === 'string' ? src['sha256'].trim().toLowerCase() : '';
-    if (!['file', 'url', 'git'].includes(srcKind) || !srcLoc || !SHA256_HEX_RE.test(srcSha)) {
-      throw new Error(`Marketplace entry "${id}" missing valid source or 64-hex sha256 pin.`);
-    }
-    const caps = e['capabilities'] as Record<string, unknown> | undefined;
-    if (!caps || !Array.isArray(caps['runtime'])) {
-      throw new Error(`Marketplace entry "${id}" missing capabilities summary.`);
-    }
-    const runtime: PluginCapability[] = [];
-    for (const r of caps['runtime'] as unknown[]) {
-      if (typeof r !== 'string' || !isPluginCapability(r)) {
-        throw new Error(`Marketplace entry "${id}" declares unknown runtime capability "${String(r)}".`);
-      }
-      runtime.push(r);
-    }
-    const toolCount = typeof caps['toolCount'] === 'number' && Number.isInteger(caps['toolCount']) && caps['toolCount'] >= 0 ? caps['toolCount'] : -1;
-    const hookCount = typeof caps['hookCount'] === 'number' && Number.isInteger(caps['hookCount']) && caps['hookCount'] >= 0 ? caps['hookCount'] : -1;
-    const configDomainCount = typeof caps['configDomainCount'] === 'number' && Number.isInteger(caps['configDomainCount']) && caps['configDomainCount'] >= 0 ? caps['configDomainCount'] : -1;
-    const channelCount = typeof caps['channelCount'] === 'number' && Number.isInteger(caps['channelCount']) && caps['channelCount'] >= 0 ? caps['channelCount'] : -1;
-    if (toolCount < 0 || hookCount < 0 || configDomainCount < 0 || channelCount < 0 || typeof caps['highRisk'] !== 'boolean') {
-      throw new Error(`Marketplace entry "${id}" has incomplete capability summary counts.`);
-    }
-    const actualHighRisk = runtime.some(isHighRiskCapability);
-    if (actualHighRisk && !caps['highRisk']) {
-      throw new Error(`Marketplace entry "${id}" claims highRisk=false despite declaring high-risk runtime capabilities.`);
-    }
-    bundles.push({
-      id,
-      name,
-      version,
-      kind: kind as BundleKind,
-      description,
-      source: {
-        kind: srcKind as 'file' | 'url' | 'git',
-        location: srcLoc,
-        sha256: srcSha,
-        ...(typeof src?.['ref'] === 'string' ? { ref: src['ref'] } : {}),
-      },
-      capabilities: {
-        runtime,
-        toolCount,
-        hookCount,
-        configDomainCount,
-        channelCount,
-        highRisk: caps['highRisk'] || actualHighRisk,
-      },
-    });
-  }
-  return { version: 1, bundles };
 }
 
 /**

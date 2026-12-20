@@ -1,0 +1,629 @@
+import { generateKeyPairSync } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { createInitialClientState, GoodVibesClient, type ClientRuntimeState } from '@goodvibes/client-runtime';
+import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
+import { startDaemon } from '@goodvibes/daemon';
+import { EventSink } from '@goodvibes/kernel';
+import { loadLimitedPluginInSandbox } from '@goodvibes/tools-core';
+import { runCli } from './cli.ts';
+import { parseCliArgs } from './cli-args.ts';
+import { handleDoctorCommand } from './cli-management-commands.ts';
+import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
+import type { RenderedPluginPanelData } from './plugin-command.ts';
+import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
+import type { FullScreenTuiDeps } from './tui/tui-state.ts';
+import { resolveTuiTheme } from './tui/themes.ts';
+
+const tmpDirs: string[] = [];
+
+function makeTmp(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  tmpDirs.push(d);
+  return d;
+}
+
+afterEach(() => {
+  while (tmpDirs.length > 0) {
+    rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+async function execPluginCli(
+  argv: string[],
+  cwd: string,
+  dataDir: string,
+): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
+  let stdout = '';
+  let stderr = '';
+  const code = await runCli({
+    argv,
+    cwd,
+    stdout: (s) => { stdout += s; },
+    stderr: (s) => { stderr += s; },
+    standaloneDaemonOptions: { dataDir, dbPath: ':memory:', writeDiscoveryFile: false },
+  });
+  return { code, stdout, stderr };
+}
+
+async function flushMicrotasks(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function collectFilesRecursive(root: string): { readonly files: string[]; readonly hasNodeModules: boolean; readonly hasSymlink: boolean } {
+  const files: string[] = [];
+  let hasNodeModules = false;
+  let hasSymlink = false;
+  const walk = (dir: string, prefix = ''): void => {
+    for (const entry of readdirSync(dir)) {
+      if (entry === 'node_modules') hasNodeModules = true;
+      const full = join(dir, entry);
+      const rel = prefix ? `${prefix}/${entry}` : entry;
+      const lst = lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        hasSymlink = true;
+        continue;
+      }
+      if (lst.isDirectory()) {
+        walk(full, rel);
+      } else {
+        files.push(rel);
+      }
+    }
+  };
+  walk(root);
+  return { files: files.sort(), hasNodeModules, hasSymlink };
+}
+
+class StubTuiClient extends GoodVibesClient {
+  private readonly stubState: ClientRuntimeState;
+  private readonly stubEventListeners = new Set<(env: EventEnvelope) => void>();
+  private readonly stubStateListeners = new Set<(st: ClientRuntimeState) => void>();
+  private readonly onCall: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  private eventSeq = 0;
+
+  constructor(
+    session: SessionRecord,
+    onCall: (method: string, params: Record<string, unknown>) => Promise<unknown>,
+  ) {
+    super({ wsUrl: 'ws://127.0.0.1:1/ws', token: 'stub', reconnect: false });
+    this.stubState = {
+      ...createInitialClientState(),
+      connection: 'connected',
+      sessions: [session],
+    };
+    this.onCall = onCall;
+  }
+
+  override getState(): ClientRuntimeState {
+    return this.stubState;
+  }
+
+  override subscribeEvents(listener: (env: EventEnvelope) => void): () => void {
+    this.stubEventListeners.add(listener);
+    return () => {
+      this.stubEventListeners.delete(listener);
+    };
+  }
+
+  override subscribeState(listener: (st: ClientRuntimeState) => void): () => void {
+    this.stubStateListeners.add(listener);
+    return () => {
+      this.stubStateListeners.delete(listener);
+    };
+  }
+
+  override async call<R = unknown>(method: string, params: Record<string, unknown> = {}): Promise<R> {
+    return (await this.onCall(method, params)) as R;
+  }
+
+  emitSyntheticEvent(rawEvent: Record<string, unknown>): void {
+    this.eventSeq += 1;
+    const envelope: EventEnvelope = {
+      seq: this.eventSeq,
+      eventId: `ev-${this.eventSeq}`,
+      ts: Date.now(),
+      event: rawEvent as EventEnvelope['event'],
+    };
+    for (const listener of this.stubEventListeners) {
+      listener(envelope);
+    }
+  }
+}
+
+describe('WL-P3-B1-03: plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
+  test('E2E: init -> third-party local dep -> build -> validate -> sign -> verify -> QuickJS load', async () => {
+    const work = makeTmp('gv-p3-b1-e2e-');
+    const dataDir = makeTmp('gv-p3-b1-home-');
+
+    // 1. plugin init uses real runtime @goodvibes/plugin-sdk import and accurate untrusted quarantine docs
+    const initRes = await execPluginCli(
+      ['plugin', 'init', '--id', 'bundle-demo', '--kind', 'plugin', '--out', 'bundle-demo', '--json'],
+      work,
+      dataDir,
+    );
+    expect(initRes.code).toBe(0);
+    const srcDir = join(work, 'bundle-demo');
+    const initSource = readFileSync(join(srcDir, 'index.ts'), 'utf8');
+    expect(initSource).toContain("from '@goodvibes/plugin-sdk'");
+    expect(initSource).toContain('definePlugin');
+    expect(initSource).not.toContain('function definePlugin');
+    expect(initSource).not.toContain('untrusted: register.panel');
+    expect(initSource.toLowerCase()).toContain('quarantined');
+
+    // Starter template passes `plugin validate <dir>` out of the box!
+    const initValidate = await execPluginCli(['plugin', 'validate', 'bundle-demo', '--json'], work, dataDir);
+    expect(initValidate.code).toBe(0);
+
+    // 2. Add a local third-party npm dependency in node_modules and import it from index.ts
+    const depDir = join(srcDir, 'node_modules', 'tiny-banner');
+    mkdirSync(depDir, { recursive: true });
+    writeFileSync(
+      join(depDir, 'package.json'),
+      JSON.stringify({ name: 'tiny-banner', version: '1.0.0', type: 'module', main: 'index.js' }),
+      'utf8',
+    );
+    writeFileSync(
+      join(depDir, 'index.js'),
+      `export function formatBanner(label) { return '<<' + String(label).toUpperCase() + '>>'; }\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(srcDir, 'index.ts'),
+      [
+        `import { definePlugin, type PluginAPI } from '@goodvibes/plugin-sdk';`,
+        `import { formatBanner } from 'tiny-banner';`,
+        ``,
+        `const plugin = definePlugin({`,
+        `  name: 'bundle-demo',`,
+        `  version: '0.1.0',`,
+        `  description: 'E2E pre-bundled dependency plugin',`,
+        `  activate(api: PluginAPI) {`,
+        `    api.registerCommand('banner', 'Render a banner', async (args, ctx) => {`,
+        `      const out = formatBanner(args || 'hello');`,
+        `      ctx.print(out);`,
+        `      return out;`,
+        `    });`,
+        `    api.registerPanel({`,
+        `      id: 'hero',`,
+        `      title: 'Hero Panel',`,
+        `      render() {`,
+        `        return { title: 'Hero', text: formatBanner('quickjs') };`,
+        `      },`,
+        `    });`,
+        `  },`,
+        `});`,
+        `export const activate = plugin.activate;`,
+        `export default plugin;`,
+        ``,
+      ].join('\n'),
+      'utf8',
+    );
+
+    // Unbuilt source with bare third-party import MUST fail `validate` and `sign`!
+    const rawValidate = await execPluginCli(['plugin', 'validate', 'bundle-demo', '--json'], work, dataDir);
+    expect(rawValidate.code).toBe(1);
+    expect(JSON.parse(rawValidate.stdout).error).toContain('tiny-banner');
+
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    writeFileSync(join(work, 'priv.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }).toString());
+    writeFileSync(join(work, 'pub.pem'), publicKey.export({ type: 'spki', format: 'pem' }).toString());
+
+    const rawSign = await execPluginCli(['plugin', 'sign', '--dir', 'bundle-demo', '--key', 'priv.pem', '--json'], work, dataDir);
+    expect(rawSign.code).toBe(1);
+    expect(JSON.parse(rawSign.stdout).error).toContain('tiny-banner');
+
+    // 3. `plugin build` (and `pack` alias) bundles third-party dep cleanly with ZERO node_modules/symlinks
+    const outDir = join(work, 'bundle-demo-dist');
+    const buildRes = await execPluginCli(
+      ['plugin', 'build', 'bundle-demo', '--out', 'bundle-demo-dist', '--json'],
+      work,
+      dataDir,
+    );
+    expect(buildRes.code).toBe(0);
+    const builtPayload = JSON.parse(buildRes.stdout);
+    expect(builtPayload.ok).toBe(true);
+    expect(builtPayload.entry).toBe('index.js');
+
+    const tree = collectFilesRecursive(outDir);
+    expect(tree.hasNodeModules).toBe(false);
+    expect(tree.hasSymlink).toBe(false);
+    expect(tree.files).toEqual(['goodvibes-bundle.json', 'index.js', 'manifest.json']);
+    const bundledCode = readFileSync(join(outDir, 'index.js'), 'utf8');
+    expect(bundledCode).toContain('@goodvibes/plugin-sdk');
+    expect(bundledCode).not.toContain("from 'tiny-banner'");
+    expect(bundledCode).not.toContain('from "tiny-banner"');
+
+    // Also verify `pack` alias works cleanly
+    const packOut = join(work, 'bundle-demo-pack');
+    const packRes = await execPluginCli(
+      ['plugin', 'pack', 'bundle-demo', '--out', 'bundle-demo-pack', '--json'],
+      work,
+      dataDir,
+    );
+    expect(packRes.code).toBe(0);
+    expect(existsSync(join(packOut, 'index.js'))).toBe(true);
+
+    // 4. `validate` -> `sign` -> `verify` on built output
+    const valBuilt = await execPluginCli(['plugin', 'validate', 'bundle-demo-dist', '--json'], work, dataDir);
+    expect(valBuilt.code).toBe(0);
+    const signBuilt = await execPluginCli(['plugin', 'sign', '--dir', 'bundle-demo-dist', '--key', 'priv.pem', '--json'], work, dataDir);
+    expect(signBuilt.code).toBe(0);
+    const verifyBuilt = await execPluginCli(
+      ['plugin', 'verify', '--dir', 'bundle-demo-dist', '--pubkey', 'pub.pem', '--require-code-digests', '--json'],
+      work,
+      dataDir,
+    );
+    expect(verifyBuilt.code).toBe(0);
+
+    // 5. Real QuickJS-WASM sandbox load of the built, signed, verified output!
+    const sandboxed = await loadLimitedPluginInSandbox({
+      pluginId: 'bundle-demo',
+      pluginDir: outDir,
+      entry: 'index.js',
+      trustTier: 'limited',
+      declaredCapabilities: ['register.command', 'register.panel'],
+    });
+    try {
+      expect(sandboxed.commands.map((c) => c.name)).toContain('banner');
+      const printed: string[] = [];
+      const cmd = sandboxed.commands.find((c) => c.name === 'banner')!;
+      const cmdRes = await cmd.execute('goodvibes', (line) => printed.push(line));
+      expect(cmdRes).toBe('<<GOODVIBES>>');
+      expect(printed).toEqual(['<<GOODVIBES>>']);
+
+      const panel = sandboxed.panels.find((p) => p.id === 'hero')!;
+      expect(panel).toBeDefined();
+      const rendered = await panel.renderStructured(80, 24);
+      expect(rendered.structured?.text).toBe('<<QUICKJS>>');
+    } finally {
+      await sandboxed.deactivate();
+      sandboxed.dispose();
+    }
+  });
+
+  test('validate and sign reject import macros and >2MiB / >8MiB snapshot byte limits', async () => {
+    const work = makeTmp('gv-p3-b1-neg-');
+    const dataDir = makeTmp('gv-p3-b1-neg-home-');
+    const { privateKey } = generateKeyPairSync('ed25519');
+    writeFileSync(join(work, 'priv.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }).toString());
+
+    // 1. Import macro refusal at validate & sign time
+    expect((await execPluginCli(['plugin', 'init', '--id', 'macro-plug', '--out', 'macro-plug', '--json'], work, dataDir)).code).toBe(0);
+    writeFileSync(join(work, 'macro-plug', 'helper.ts'), 'export function x() { return 1; }\n', 'utf8');
+    writeFileSync(
+      join(work, 'macro-plug', 'index.ts'),
+      `import { x } from './helper.ts' with { type: 'macro' };\nexport const activate = () => x();\n`,
+      'utf8',
+    );
+    const valMacro = await execPluginCli(['plugin', 'validate', 'macro-plug', '--json'], work, dataDir);
+    expect(valMacro.code).toBe(1);
+    expect(JSON.parse(valMacro.stdout).error.toLowerCase()).toContain('macro');
+
+    const signMacro = await execPluginCli(['plugin', 'sign', '--dir', 'macro-plug', '--key', 'priv.pem', '--json'], work, dataDir);
+    expect(signMacro.code).toBe(1);
+    expect(JSON.parse(signMacro.stdout).error.toLowerCase()).toContain('macro');
+
+    // 2. Single file > 2 MiB refusal
+    expect((await execPluginCli(['plugin', 'init', '--id', 'big-file', '--out', 'big-file', '--json'], work, dataDir)).code).toBe(0);
+    writeFileSync(join(work, 'big-file', 'blob.txt'), 'A'.repeat(2 * 1024 * 1024 + 16), 'utf8');
+    const valBigFile = await execPluginCli(['plugin', 'validate', 'big-file', '--json'], work, dataDir);
+    expect(valBigFile.code).toBe(1);
+    expect(JSON.parse(valBigFile.stdout).error).toContain('2 MiB');
+
+    // 3. Total captured > 8 MiB across multiple < 2 MiB files refusal
+    expect((await execPluginCli(['plugin', 'init', '--id', 'big-total', '--out', 'big-total', '--json'], work, dataDir)).code).toBe(0);
+    const chunk = 'B'.repeat(1_800_000);
+    for (let i = 0; i < 5; i += 1) {
+      writeFileSync(join(work, 'big-total', `part-${i}.txt`), chunk, 'utf8');
+    }
+    const valBigTotal = await execPluginCli(['plugin', 'validate', 'big-total', '--json'], work, dataDir);
+    expect(valBigTotal.code).toBe(1);
+    expect(JSON.parse(valBigTotal.stdout).error).toContain('8 MiB');
+  });
+});
+
+describe('WL-P3-B2-04 (CLI Half): doctor hooks queries live daemon RPC first, SQLite fallback only when stopped', () => {
+  test('queries live daemon hooks.list RPC when daemon is running and falls back to offline readonly SQLite when stopped', async () => {
+    const dataDir = makeTmp('gv-p3-doctor-hooks-');
+    const dbPath = join(dataDir, 'goodvibes.db');
+
+    // Seed offline DB with 1 row, then start a live daemon that registers 2 hooks via RPC
+    const daemon = await startDaemon({
+      dataDir,
+      dbPath,
+      port: 0,
+      writeDiscoveryFile: true,
+    });
+    try {
+      const rpcClient = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token, reconnect: false });
+      await rpcClient.connect();
+      try {
+        await rpcClient.call('modules.setEnabled', { moduleId: 'mod-hooks', enabled: true });
+        await rpcClient.call('hooks.register', {
+          name: 'live-hook-1',
+          stage: 'pre-tool',
+          toolPattern: 'exec',
+          action: 'warn',
+          message: 'hook 1',
+        });
+        await rpcClient.call('hooks.register', {
+          name: 'live-hook-2',
+          stage: 'post-tool',
+          toolPattern: 'read',
+          action: 'allow',
+          message: 'hook 2',
+        });
+      } finally {
+        rpcClient.disconnect();
+      }
+
+      let liveOut = '';
+      let liveErr = '';
+      const liveCode = await handleDoctorCommand({
+        parsed: parseCliArgs(['doctor', 'hooks'], false, dataDir),
+        cwd: dataDir,
+        dataDir,
+        out: (s) => { liveOut += s; },
+        errOut: (s) => { liveErr += s; },
+      });
+      expect(liveCode).toBe(0);
+      expect(liveErr).toBe('');
+      expect(liveOut).toContain('Lifecycle Hooks: 2 registered hook rule(s)');
+    } finally {
+      await daemon.stop();
+    }
+
+    // Now daemon is stopped (discovery file removed): offline fallback reads SQLite read-only
+    const offlineDir = makeTmp('gv-p3-doctor-offline-');
+    const offlineDb = join(offlineDir, 'goodvibes.db');
+    const sink = new EventSink(offlineDb);
+    try {
+      sink.db.exec('CREATE TABLE IF NOT EXISTS mod_hooks (id TEXT PRIMARY KEY, stage TEXT NOT NULL);');
+      sink.db.query('INSERT INTO mod_hooks (id, stage) VALUES (?, ?)').run('off-1', 'pre-turn');
+    } finally {
+      sink.close();
+    }
+    let offOut = '';
+    const offCode = await handleDoctorCommand({
+      parsed: parseCliArgs(['doctor', 'hooks'], false, offlineDir),
+      cwd: offlineDir,
+      dataDir: offlineDir,
+      out: (s) => { offOut += s; },
+      errOut: () => {},
+    });
+    expect(offCode).toBe(0);
+    expect(offOut).toContain('Lifecycle Hooks: 1 registered hook rule(s)');
+  });
+});
+
+describe('WL-P3-B3-02/03/04/BR2/BR4/BR5: TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget slots', () => {
+  test('interactive /plugins & /panels modals, plugin.changed live refresh, and setStatus/setWidget host-switch clearing', async () => {
+    const dir = makeTmp('gv-p3-tui-plugins-');
+    const sess: SessionRecord = {
+      id: 'sess-p3',
+      projectId: 'proj-p3',
+      title: 'P3 TUI Test',
+      driverId: 'native',
+      status: 'idle',
+      activeTurnId: null,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    let reloadCount = 0;
+    let actionInvocations: Array<{ readonly panelId: string; readonly actionId: string; readonly payload?: unknown }> = [];
+    let activePlugins = [
+      { id: 'acme', name: 'Acme Plugin', version: '1.0.0', state: 'active', trustTier: 'limited', capabilities: ['register.panel', 'register.command'] },
+    ];
+    let pluginCommands = [{ name: 'acme-ping', pluginId: 'acme', description: 'Ping acme' }];
+    let renderedPanelState: RenderedPluginPanelData = {
+      pluginId: 'acme',
+      id: 'dash',
+      title: 'Acme Dashboard',
+      hasActions: true,
+      structured: {
+        title: 'Acme Dashboard',
+        tabs: [
+          { id: 'overview', label: 'Overview', active: true },
+          { id: 'metrics', label: 'Metrics', active: false },
+        ],
+        text: 'Initial panel body',
+        metrics: [{ label: 'Health', value: '99.9%', tone: 'good' }],
+        progress: [{ label: 'Build', value: 40, max: 100 }],
+        table: { columns: ['Key', 'Val'], rows: [['mode', 'sandbox']] },
+        markdown: '## Live Notes\n- Ready',
+        sections: [{ heading: 'Info', body: 'Sandboxed panel' }],
+        form: {
+          actionId: 'save-settings',
+          submitLabel: 'Save',
+          fields: [{ name: 'env', label: 'Env', kind: 'text', defaultValue: 'dev' }],
+        },
+        actions: [{ id: 'refresh-data', label: 'Refresh Now', style: 'primary' }],
+      },
+    };
+
+    const client = new StubTuiClient(sess, async (method, params) => {
+      if (method === 'plugins.status' || method === 'plugins.list') {
+        return {
+          plugins: activePlugins,
+          commands: pluginCommands,
+          surfaces: {
+            panels: [{ pluginId: 'acme', id: 'dash', title: 'Acme Dashboard', hasActions: true }],
+            commands: pluginCommands,
+            tools: [],
+            hooks: [],
+            providers: [],
+            channels: [],
+          },
+        };
+      }
+      if (method === 'plugins.listPanels') {
+        return {
+          panels: [{ pluginId: 'acme', panelId: 'acme:dash', title: 'Acme Dashboard', hasActions: true }],
+        };
+      }
+      if (method === 'plugins.renderPanel') {
+        return renderedPanelState;
+      }
+      if (method === 'plugins.invokePanelAction') {
+        actionInvocations.push({
+          panelId: String(params['panelId'] ?? ''),
+          actionId: String(params['actionId'] ?? ''),
+          ...(params['payload'] !== undefined ? { payload: params['payload'] } : {}),
+        });
+        renderedPanelState = {
+          ...renderedPanelState,
+          structured: {
+            ...renderedPanelState.structured,
+            text: `Action ${String(params['actionId'] ?? '')} executed`,
+          },
+        };
+        return { ok: true, message: 'Action completed' };
+      }
+      if (method === 'plugins.reload') {
+        reloadCount += 1;
+        return { ok: true, plugins: activePlugins };
+      }
+      if (method === 'plugins.unload') {
+        const target = String(params['id'] ?? '');
+        activePlugins = activePlugins.filter((p) => p.id !== target);
+        return { ok: true, unloaded: [target], plugins: activePlugins };
+      }
+      if (method === 'autonomy.get') return { level: 'medium', fallbackActive: false };
+      if (method === 'git.status') return { files: [] };
+      return {};
+    });
+
+    const commands = createBuiltinSlashCommands();
+    const slashMap = buildSlashCommandMap(commands);
+    expect(slashMap.has('plugins')).toBe(true);
+    expect(slashMap.has('panels')).toBe(true);
+
+    let ctrl!: FullScreenTuiController;
+    let capturedHooks!: Parameters<FullScreenTuiDeps['executeLine']>[1];
+    const runProm = runFullScreenTuiSession({
+      client,
+      cwd: dir,
+      dataDir: dir,
+      cliVersion: '4.0.0-test',
+      initialSession: sess,
+      initialAgentPaneOpen: false,
+      initialThemeId: 'goodvibes-dark',
+      initialModeOverride: undefined,
+      noColor: true,
+      quiet: true,
+      verbose: false,
+      toolCount: 4,
+      initialHistory: [],
+      commands,
+      slashMap,
+      getEffectiveTheme: () => resolveTuiTheme('goodvibes-dark', { NO_COLOR: '1' }),
+      executeLine: async (line, hooks) => {
+        capturedHooks = hooks;
+        if (line.trim() === '/plugins') {
+          await hooks.openWorkspaceModal?.('plugins');
+        }
+      },
+      writeStdout: () => {},
+      getSize: () => ({ cols: 110, rows: 34 }),
+      subscribeStdin: () => () => {},
+      onReadyController: (c) => { ctrl = c; },
+    });
+    await flushMicrotasks();
+
+    const frameText = (): string =>
+      ctrl.getLastFrame()!.grid.cells.map((row) => row.map((c) => c.char).join('')).join('\n');
+
+    // 1. Emit api.ui.setStatus & api.ui.setWidget (including ANSI escape injection attempt!)
+    client.emitSyntheticEvent({
+      type: 'plugin.notify',
+      pluginId: 'acme',
+      kind: 'status',
+      key: 'sync',
+      message: '\x1b[31mSYNC-OK\x1b[0m',
+    });
+    client.emitSyntheticEvent({
+      type: 'plugin.notify',
+      pluginId: 'acme',
+      kind: 'widget',
+      key: 'ticker',
+      message: '\x1b]8;;https://evil.test\x07LIVE-WIDGET\x1b]8;;\x07',
+    });
+    await flushMicrotasks();
+    const withSlots = frameText();
+    expect(withSlots).toContain('SYNC-OK');
+    expect(withSlots).toContain('LIVE-WIDGET');
+    expect(withSlots).not.toContain('evil.test');
+
+    // 2. Open Plugins Manager modal, reload with `r`, verify live refresh on `plugin.changed`
+    await ctrl.openWorkspaceModal('plugins');
+    await flushMicrotasks();
+    expect(frameText()).toContain('Acme Plugin');
+    expect(frameText()).toContain('limited');
+
+    ctrl.feedInput('r');
+    await flushMicrotasks();
+    expect(reloadCount).toBe(1);
+
+    // Emit plugin.changed with an added plugin & command -> both modal and pluginCommands refresh!
+    activePlugins = [
+      ...activePlugins,
+      { id: 'beta-plug', name: 'Beta Live', version: '2.0.0', state: 'active', trustTier: 'limited', capabilities: ['register.command'] },
+    ];
+    pluginCommands = [...pluginCommands, { name: 'beta-go', pluginId: 'beta-plug', description: 'Run beta' }];
+    client.emitSyntheticEvent({ type: 'plugin.changed', pluginId: 'beta-plug', action: 'reloaded' });
+    await flushMicrotasks();
+    expect(frameText()).toContain('beta-plug');
+
+    // 3. Switch to Panels modal via `p`, verify all declarative widgets render, invoke action via `1`
+    ctrl.feedInput('p');
+    await flushMicrotasks();
+    const panelsFrame = frameText();
+    expect(panelsFrame).toContain('Acme Dashboard');
+    expect(panelsFrame).toContain('Health: 99.9%');
+    expect(panelsFrame).toContain('Build');
+    expect(panelsFrame).toContain('sandbox');
+    expect(panelsFrame).toContain('Live Notes');
+
+    // Scroll down with PageDown to verify form & actions render cleanly
+    ctrl.feedInput('\x1b[6~');
+    ctrl.feedInput('\x1b[6~');
+    await flushMicrotasks();
+    const scrolledPanelsFrame = frameText();
+    expect(scrolledPanelsFrame).toContain('Save');
+    expect(scrolledPanelsFrame).toContain('Refresh Now');
+
+    ctrl.feedInput('1');
+    await flushMicrotasks();
+    expect(actionInvocations.length).toBe(1);
+    expect(actionInvocations[0]?.actionId).toBe('refresh-data');
+    // Scroll back up with PageUp to verify refreshed panel text
+    ctrl.feedInput('\x1b[5~');
+    ctrl.feedInput('\x1b[5~');
+    await flushMicrotasks();
+    expect(frameText()).toContain('Action refresh-data executed');
+
+    // Close modal with Esc
+    ctrl.feedInput('\x1b');
+    await flushMicrotasks();
+
+    // 4. Trigger `/plugins` via composer to capture hooks, then invoke resetHostState (hostGen bump)
+    // and confirm BOTH status bar & widget slot are cleared!
+    ctrl.feedInput('/plugins\r');
+    await flushMicrotasks();
+    expect(capturedHooks).toBeDefined();
+    capturedHooks.resetHostState?.();
+    await flushMicrotasks();
+    const afterHostSwitch = frameText();
+    expect(afterHostSwitch).not.toContain('SYNC-OK');
+    expect(afterHostSwitch).not.toContain('LIVE-WIDGET');
+
+    ctrl.exit();
+    await runProm;
+  });
+});

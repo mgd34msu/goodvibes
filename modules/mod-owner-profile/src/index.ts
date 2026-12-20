@@ -921,6 +921,8 @@ export function createOwnerProfileModule(
       capabilities: ['owner.get', 'owner.update', 'owner.notes.add', 'owner.notes.list', 'owner.notes.classify', 'owner.undo', 'owner.contextBlock', 'owner.anonymize'],
     },
     setup(ctx) {
+      const ns = ctx.getStorageNamespace?.();
+      ns?.registerOwnedTables(['mod_owner_profile', 'mod_owner_profile_notes']);
       onStoreReady?.(getStore());
       ctx.registerRpc({
         method: 'owner.get',

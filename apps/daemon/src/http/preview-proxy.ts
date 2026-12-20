@@ -1,7 +1,12 @@
 import { unrefTimer } from '@goodvibes/contracts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '@goodvibes/mod-remote-access';
+import { redactExportText } from '@goodvibes/redaction';
 import {
+  buildDefaultExportRedactionContext,
+  isPeerPrincipal,
   isRelayedHttpRequest,
+  isRestrictedDevicePrincipal,
+  isSessionScopedPrincipal,
   relayStepUpVerifiedStorage,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
@@ -12,6 +17,9 @@ import {
 import type { HttpRequestContext } from './loopback-uid.ts';
 import type { HttpRequestHelpers, HttpRouterState } from './shared.ts';
 
+export const PLUGIN_PANEL_HTML_SANDBOX_CSP =
+  "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://tauri.localhost https://tauri.localhost tauri://localhost";
+
 export interface PreviewRouteHandlers {
   readonly handlePreviewTunnelUpgrade: (
     req: Request,
@@ -19,6 +27,11 @@ export interface PreviewRouteHandlers {
     helpers: HttpRequestHelpers,
   ) => Promise<Response | undefined>;
   readonly handlePreviewHttpProxy: (
+    req: Request,
+    httpCtx: HttpRequestContext,
+    helpers: HttpRequestHelpers,
+  ) => Promise<Response>;
+  readonly handlePluginPanelHtml: (
     req: Request,
     httpCtx: HttpRequestContext,
     helpers: HttpRequestHelpers,
@@ -365,8 +378,143 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     }
   };
 
+  const handlePluginPanelHtml: PreviewRouteHandlers['handlePluginPanelHtml'] = async (req, _httpCtx, helpers) => {
+    const { url, withCors, isAllowedForRequest } = helpers;
+    const withPanelHtmlSandbox = (resp: Response): Response => {
+      const out = withCors(resp);
+      out.headers.set('Content-Security-Policy', PLUGIN_PANEL_HTML_SANDBOX_CSP);
+      out.headers.set('X-Content-Type-Options', 'nosniff');
+      out.headers.set('Cache-Control', 'no-store');
+      out.headers.set('Referrer-Policy', 'no-referrer');
+      return out;
+    };
+
+    const syncAuthRes = auth.resolveRequestAuth(req);
+    const needsAsyncCfAuth =
+      !syncAuthRes
+      && !auth.hasExplicitBearerAuth(req.headers)
+      && req.headers.has('cf-access-jwt-assertion');
+    const authRes = needsAsyncCfAuth ? await auth.resolveRequestAuthAsync(req) : syncAuthRes;
+    if (!authRes) {
+      return withPanelHtmlSandbox(new Response('Unauthorized', { status: 401 }));
+    }
+    if (!isAllowedForRequest(authRes.viaCookie, true)) {
+      return withPanelHtmlSandbox(new Response('Forbidden Origin', { status: 403 }));
+    }
+    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
+    if (badRelayCode) {
+      return withPanelHtmlSandbox(badRelayCode);
+    }
+
+    const principal = authRes.principal;
+    if (isPeerPrincipal(principal) || isSessionScopedPrincipal(principal)) {
+      return withPanelHtmlSandbox(
+        Response.json(
+          { ok: false, code: 'FORBIDDEN', message: 'Peer-link and single-session principals cannot access plugin panel HTML.' },
+          { status: 403 },
+        ),
+      );
+    }
+    if (principal.kind === 'device') {
+      const hasReadScope =
+        principal.scopes.includes('admin')
+        || principal.scopes.includes('session:read')
+        || principal.scopes.includes('*');
+      if (!hasReadScope) {
+        return withPanelHtmlSandbox(
+          Response.json(
+            { ok: false, code: 'FORBIDDEN', message: 'Paired device lacks "session:read" scope required for plugin panel HTML.' },
+            { status: 403 },
+          ),
+        );
+      }
+    }
+
+    const prefix = '/api/plugins/panel-html/';
+    const remainder = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : '';
+    const rawParts = remainder.split('/');
+    if (rawParts.length !== 2 || !rawParts[0] || !rawParts[1]) {
+      return withPanelHtmlSandbox(
+        Response.json(
+          { ok: false, code: 'INVALID_PANEL_ROUTE', message: 'Expected /api/plugins/panel-html/:pluginId/:panelId' },
+          { status: 400 },
+        ),
+      );
+    }
+    let pluginId: string;
+    let panelId: string;
+    try {
+      pluginId = decodeURIComponent(rawParts[0]).trim();
+      panelId = decodeURIComponent(rawParts[1]).trim();
+    } catch {
+      return withPanelHtmlSandbox(
+        Response.json(
+          { ok: false, code: 'INVALID_PANEL_ROUTE', message: 'Invalid URI encoding in plugin panel HTML route.' },
+          { status: 400 },
+        ),
+      );
+    }
+    if (
+      !pluginId
+      || !panelId
+      || /[\s:/\x00-\x1f\x7f]/.test(pluginId)
+      || /[\s:/\x00-\x1f\x7f]/.test(panelId)
+    ) {
+      return withPanelHtmlSandbox(
+        Response.json(
+          { ok: false, code: 'INVALID_PANEL_ID', message: 'Invalid pluginId or panelId.' },
+          { status: 400 },
+        ),
+      );
+    }
+
+    let rendered: Awaited<ReturnType<typeof daemon.pluginHost.renderPanel>>;
+    try {
+      rendered = await daemon.pluginHost.renderPanel(`${pluginId}:${panelId}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/Unknown plugin panel/i.test(msg)) {
+        return withPanelHtmlSandbox(
+          Response.json(
+            { ok: false, code: 'NOT_FOUND', message: `Plugin panel "${pluginId}:${panelId}" not found.` },
+            { status: 404 },
+          ),
+        );
+      }
+      return withPanelHtmlSandbox(
+        Response.json(
+          { ok: false, code: 'PANEL_RENDER_ERROR', message: msg },
+          { status: 500 },
+        ),
+      );
+    }
+
+    const rawUiHtml = rendered.structured?.uiHtml;
+    if (typeof rawUiHtml !== 'string' || rawUiHtml.trim().length === 0) {
+      return withPanelHtmlSandbox(
+        Response.json(
+          { ok: false, code: 'NOT_FOUND', message: `Plugin panel "${pluginId}:${panelId}" does not provide uiHtml.` },
+          { status: 404 },
+        ),
+      );
+    }
+
+    const safeHtml = isRestrictedDevicePrincipal(principal)
+      ? redactExportText(rawUiHtml, buildDefaultExportRedactionContext())
+      : rawUiHtml;
+    return withPanelHtmlSandbox(
+      new Response(safeHtml, {
+        status: 200,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+        },
+      }),
+    );
+  };
+
   return {
     handlePreviewTunnelUpgrade,
     handlePreviewHttpProxy,
+    handlePluginPanelHtml,
   };
 }

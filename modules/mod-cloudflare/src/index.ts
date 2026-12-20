@@ -304,6 +304,8 @@ export function createCloudflareModule(
       ],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables(['mod_cloudflare_state', 'mod_cloudflare_tunnels']);
       disposed = false;
       // Control-plane status, token & provisioning RPCs (all `riskClass: 'admin'`)
       ctx.registerRpc({

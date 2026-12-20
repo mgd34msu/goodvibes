@@ -128,9 +128,16 @@ export async function renderPluginPanel(
     pluginId: found.pluginId,
     id: found.id,
     title: redactLocalText(found.title, extraSecrets),
+    ...(found.slot !== undefined ? { slot: found.slot } : {}),
+    ...(found.description !== undefined ? { description: redactLocalText(found.description, extraSecrets) } : {}),
     content: redactLocalText(rawRendered.content, extraSecrets),
     ...(safeStructured !== undefined ? { structured: safeStructured } : {}),
-    hasActions: Boolean(found.onAction || found.hasActions || (safeStructured?.actions && safeStructured.actions.length > 0)),
+    hasActions: Boolean(
+      found.onAction
+      || found.hasActions
+      || (safeStructured?.actions && safeStructured.actions.length > 0)
+      || safeStructured?.form !== undefined,
+    ),
     width: safeW,
     height: safeH,
   };

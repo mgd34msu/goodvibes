@@ -2261,17 +2261,19 @@ describe('mod-channels', () => {
     }
   });
 
-  test('receiveInbound scrubs labeled CVVs and dotted/separated PANs uniformly across all channels while preserving benign numbers/IPv4, and Home Assistant channel falls back to mod_homeassistant_config.base_url', async () => {
+  test('receiveInbound scrubs labeled CVVs and dotted/separated PANs uniformly across all channels while preserving benign numbers/IPv4, and Home Assistant channel uses injected resolveHomeAssistantBaseUrl', async () => {
     const db = new Database(':memory:');
     const exposure = new ExposureTracker();
     const receivedByCallback: Array<{ channelId: string; content: string }> = [];
     const sentHaRequests: Array<{ url: string; body: string }> = [];
+    let configuredHaBaseUrl: string | undefined;
 
     const mgr = new ChannelManager(db, exposure, undefined, {
       onInboundMessage: (msg) => {
         receivedByCallback.push({ channelId: msg.channelId, content: msg.content });
       },
       secretResolver: (key) => (key === 'HOME_ASSISTANT_TOKEN' ? 'ha-token-r31' : undefined),
+      resolveHomeAssistantBaseUrl: () => configuredHaBaseUrl,
       fetchImpl: (async (input, init) => {
         sentHaRequests.push({
           url: typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url,
@@ -2349,7 +2351,7 @@ describe('mod-channels', () => {
       expect(cbJoined).not.toContain('7391');
       expect(cbJoined).not.toContain(synthDottedPan);
 
-      // P3-2: Home Assistant channel send falls back to mod_homeassistant_config.base_url written by ha.configure
+      // P3-2: Home Assistant channel send falls back to injected resolveHomeAssistantBaseUrl
       mgr.upsertProfile({
         id: 'ch_ha_r31',
         kind: 'homeassistant',
@@ -2357,21 +2359,11 @@ describe('mod-channels', () => {
         target: 'persistent_notification',
       });
 
-      // Before mod_homeassistant_config exists and with no HOME_ASSISTANT_URL env/secret, send fails clearly
+      // Before HA base URL is configured and with no HOME_ASSISTANT_URL env/secret, send fails clearly
       await expect(mgr.send('ch_ha_r31', 'Ping before configure')).rejects.toThrow(/HOME_ASSISTANT_URL|ha\.configure/i);
 
-      // Simulate ha.configure persisting base_url into mod_homeassistant_config
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS mod_homeassistant_config (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          base_url TEXT NOT NULL,
-          updated_at INTEGER NOT NULL
-        );
-      `);
-      db.query('INSERT INTO mod_homeassistant_config (id, base_url, updated_at) VALUES (1, ?, ?)').run(
-        'https://ha.example.test:8123',
-        Date.now(),
-      );
+      // Simulate ha.configure providing a persisted base_url via resolveHomeAssistantBaseUrl
+      configuredHaBaseUrl = 'https://ha.example.test:8123';
 
       const deliveredRes = await mgr.send('ch_ha_r31', 'Doorbell rang');
       expect(deliveredRes.delivered).toBe(true);
@@ -2606,22 +2598,12 @@ describe('mod-channels', () => {
     const db3 = new Database(':memory:');
     try {
       clearHaEnv();
-      // Case 1: Stale process.env.HOME_ASSISTANT_URL + persisted mod_homeassistant_config.base_url + vault token
+      // Case 1: Stale process.env.HOME_ASSISTANT_URL + injected HA base URL + vault token
       // MUST post to persisted URL (NEVER stale process.env URL)!
       process.env['HOME_ASSISTANT_URL'] = 'https://old-ha.example';
-      db1.exec(`
-        CREATE TABLE IF NOT EXISTS mod_homeassistant_config (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          base_url TEXT NOT NULL,
-          updated_at INTEGER NOT NULL
-        );
-      `);
-      db1.query('INSERT INTO mod_homeassistant_config (id, base_url, updated_at) VALUES (1, ?, ?)').run(
-        'https://new-ha.example',
-        Date.now(),
-      );
       const mgr1 = new ChannelManager(db1, new ExposureTracker(), undefined, {
         secretResolver: (key) => (key === 'HOME_ASSISTANT_TOKEN' ? 'new-token' : undefined),
+        resolveHomeAssistantBaseUrl: () => 'https://new-ha.example',
         fetchImpl: fakeFetch,
       });
       mgr1.upsertProfile({ id: 'ch_ha_r34_1', kind: 'homeassistant', label: 'HA Persisted', target: 'persistent_notification' });
@@ -2632,7 +2614,7 @@ describe('mod-channels', () => {
       ]);
       mgr1.dispose();
 
-      // Case 2: Vault has HOME_ASSISTANT_TOKEN with NO persisted mod_homeassistant_config and NO vault URL,
+      // Case 2: Vault has HOME_ASSISTANT_TOKEN with NO persisted HA base URL and NO vault URL,
       // while stale process.env.HOME_ASSISTANT_URL is set -> MUST fail closed without sending vault token to env URL!
       requests.length = 0;
       const mgr2 = new ChannelManager(db2, new ExposureTracker(), undefined, {

@@ -19,6 +19,7 @@ import { isMobileViewport } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import {
   normalizeDeepLinkPath,
+  parsePluginPageDeepLink,
   parseWorkApprovalParams,
   type PendingApprovalDeepLink,
   type TabDeepLinkRequest,
@@ -57,6 +58,7 @@ export interface UseDeepLinksParams {
   readonly setPlacesInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<'mcp' | 'phone'> | undefined>>;
   readonly setWorkInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<WorkSubTab> | undefined>>;
   readonly setFocusApprovalId: Dispatch<SetStateAction<string | undefined>>;
+  readonly onSelectPluginPage?: ((panelKey: string | undefined) => void) | undefined;
   readonly openInspector: (tab?: InspectorTab) => void;
   readonly openSettingsTab: (tab?: SettingsSection) => void;
   readonly callWithStepUp: <TResult = unknown>(
@@ -84,6 +86,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
     setPlacesInitialTab,
     setWorkInitialTab,
     setFocusApprovalId,
+    onSelectPluginPage,
     openInspector,
     openSettingsTab,
     callWithStepUp,
@@ -218,6 +221,13 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
         if (isMobileViewport(960)) setSidebarOpen(false);
         return;
       }
+      if (clean === 'plugins' || clean.startsWith('plugins/')) {
+        const panelKey = parsePluginPageDeepLink(clean);
+        onSelectPluginPage?.(panelKey);
+        setDestination('plugins');
+        if (isMobileViewport(960)) setSidebarOpen(false);
+        return;
+      }
       if (clean === 'library' || clean === 'personal' || clean === 'places') {
         if (clean === 'places') setPlacesInitialTab(undefined);
         setDestination(clean);
@@ -337,6 +347,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
     deepLinkSeqRef,
     hostEpochRef,
     notify,
+    onSelectPluginPage,
     openInspector,
     openSettingsTab,
     poolRef,

@@ -2097,6 +2097,11 @@ export function createMemoryModule(
       ],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables([
+        'mod_memories', 'mod_memory_consolidation_runs', 'mod_memory_consolidation_proposals',
+        'mod_memory_vectors', 'mod_memory_meta', 'mod_memories_fts', 'mod_memory_vec0',
+      ]);
       disposed = false;
       generation += 1;
       const gen = generation;

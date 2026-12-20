@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, type RefObject } from 'react';
+import { Suspense, lazy, memo, useState, type RefObject } from 'react';
 import {
   Archive,
   BookOpen,
@@ -21,6 +21,7 @@ import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/clien
 import type { SessionRecord } from '@goodvibes/contracts';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
+import type { PluginWidgetEntry } from '../lib/plugin-ui-state.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 const AppAccountMenu = lazy(() =>
@@ -79,6 +80,7 @@ export interface AppSidebarProps {
   readonly onOpenSettingsTab: (tab?: SettingsSection) => void;
   readonly onOpenShortcuts: () => void;
   readonly onSignOut: () => void;
+  readonly pluginWidgets?: readonly PluginWidgetEntry[] | undefined;
 }
 
 interface SidebarSessionRowProps {
@@ -257,7 +259,9 @@ export function AppSidebar(props: AppSidebarProps) {
     onOpenSettingsTab,
     onOpenShortcuts,
     onSignOut,
+    pluginWidgets,
   } = props;
+  const [widgetsCollapsed, setWidgetsCollapsed] = useState(false);
 
   if (!sidebarOpen && isNarrowViewport) {
     return null;
@@ -418,6 +422,39 @@ export function AppSidebar(props: AppSidebarProps) {
               />
             ))}
           </div>
+
+          {pluginWidgets && pluginWidgets.length > 0 && (
+            <section
+              className="gv-card"
+              data-plugin-widget-slot="true"
+              aria-label="Plugin Widgets"
+              style={{ margin: '6px 8px', padding: 8, gap: 6 }}
+            >
+              <button
+                type="button"
+                className="gv-row-between"
+                style={{ width: '100%', background: 'none', border: 0, color: 'inherit', padding: 0, cursor: 'pointer', fontSize: 11 }}
+                aria-expanded={!widgetsCollapsed}
+                onClick={() => setWidgetsCollapsed((v) => !v)}
+              >
+                <strong>Plugin Widgets ({pluginWidgets.length})</strong>
+                <span className="gv-muted">{widgetsCollapsed ? 'Show' : 'Hide'}</span>
+              </button>
+              {!widgetsCollapsed && pluginWidgets.map((w) => (
+                <div
+                  key={`${w.pluginId}:${w.id}`}
+                  data-plugin-widget-id={`${w.pluginId}:${w.id}`}
+                  style={{ fontSize: 11, borderTop: '1px solid var(--line)', paddingTop: 4 }}
+                >
+                  <div className="gv-row-between">
+                    <strong>{w.id}</strong>
+                    <span className="gv-muted">{w.pluginId}</span>
+                  </div>
+                  <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{w.content}</div>
+                </div>
+              ))}
+            </section>
+          )}
         </>
       ) : (
         <>

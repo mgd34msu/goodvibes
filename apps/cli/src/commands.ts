@@ -25,13 +25,10 @@ import {
   type CliHostSwitchResult,
 } from './cli-hosts.ts';
 import {
-  extractPluginPanelsFromList,
-  formatPluginPanelActionResult,
-  formatPluginPanelList,
-  formatRenderedPluginPanel,
+  runPluginsSlashCommand,
   summarizePluginsReloadResponse,
-  type RenderedPluginPanelData,
 } from './plugin-command.ts';
+import { runPanelsSlashCommand } from './plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
@@ -110,6 +107,8 @@ export type WorkspaceModalKind =
   | 'theme'
   | 'sessions'
   | 'modules'
+  | 'plugins'
+  | 'panels'
   | 'help'
   | ResourceInspectorModalKind;
 
@@ -1879,66 +1878,21 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       },
     }),
     defineCommand({
+      name: 'plugins',
+      aliases: ['plugin'],
+      category: 'modules',
+      summary: 'Open interactive Plugins Manager modal or manage runtime plugins',
+      usage: '/plugins [status|reload|unload <id>]',
+      complete: (a) => (a.length <= 1 ? ['status', 'reload', 'unload'] : []),
+      run: (args, ctx) => runPluginsSlashCommand(args, ctx),
+    }),
+    defineCommand({
       name: 'panels',
       aliases: ['panel'],
       category: 'modules',
-      summary: 'List, render, or invoke actions on registered plugin UI panels',
+      summary: 'Open interactive Plugin Panels modal, or render/invoke a specific panel',
       usage: '/panels [panelId] [actionId]',
-      async run(args, ctx) {
-        const panelId = args[0]?.trim();
-        const actionId = args[1]?.trim();
-        const rawCols = typeof process.stdout.columns === 'number' && Number.isFinite(process.stdout.columns)
-          ? process.stdout.columns
-          : 80;
-        const rawRows = typeof process.stdout.rows === 'number' && Number.isFinite(process.stdout.rows)
-          ? process.stdout.rows
-          : 24;
-        const width = Math.max(40, Math.min(200, Math.floor(rawCols)));
-        const height = Math.max(10, Math.min(80, Math.floor(rawRows)));
-
-        if (!panelId) {
-          const res = await ctx.client.call<Record<string, unknown>>('plugins.list', {});
-          const panels = extractPluginPanelsFromList(res);
-          ctx.write(formatPluginPanelList(panels, '/panels'));
-          return;
-        }
-
-        if (!actionId) {
-          const rendered = await ctx.client.call<RenderedPluginPanelData>('plugins.renderPanel', {
-            panelId,
-            width,
-            height,
-          });
-          ctx.write(formatRenderedPluginPanel(rendered, '/panels'));
-          return;
-        }
-
-        const extraPayloadRaw = args.slice(2).join(' ').trim();
-        let payload: unknown;
-        if (extraPayloadRaw) {
-          try {
-            payload = JSON.parse(extraPayloadRaw);
-          } catch {
-            payload = extraPayloadRaw;
-          }
-        }
-        const invoked = await ctx.client.call<Record<string, unknown>>('plugins.invokePanelAction', {
-          panelId,
-          actionId,
-          ...(payload !== undefined ? { payload } : {}),
-        });
-        ctx.write(formatPluginPanelActionResult(panelId, actionId, invoked));
-        try {
-          const updated = await ctx.client.call<RenderedPluginPanelData>('plugins.renderPanel', {
-            panelId,
-            width,
-            height,
-          });
-          ctx.write(formatRenderedPluginPanel(updated, '/panels'));
-        } catch {
-          // Panel may have been unregistered after invoking the action
-        }
-      },
+      run: (args, ctx) => runPanelsSlashCommand(args, ctx),
     }),
     defineCommand({
       name: 'hosts',

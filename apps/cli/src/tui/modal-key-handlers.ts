@@ -26,6 +26,10 @@ import {
   handleProvidersModalKey,
 } from './modal-keys/mcp-models-providers.ts';
 import {
+  handlePanelsModalKey,
+  handlePluginsModalKey,
+} from './modal-keys/plugins-panels.ts';
+import {
   activateSettingsEntry,
   handleAutonomyModalKey,
   handleModulesModalKey,
@@ -131,6 +135,23 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'plugins' && wm.confirmAction && !(ev.ctrl && ev.name === 'c')) {
+      wm.confirmAction = undefined;
+      wm.statusNotice = 'Cancelled';
+      actions.renderNow();
+      return;
+    }
+    if (wm.kind === 'plugins' && wm.query.length > 0 && !(ev.ctrl && ev.name === 'c')) {
+      wm.query = '';
+      wm.selectedIndex = 0;
+      actions.renderNow();
+      return;
+    }
+    if (wm.kind === 'panels' && wm.formEditing && !(ev.ctrl && ev.name === 'c')) {
+      wm.formEditing = false;
+      actions.renderNow();
+      return;
+    }
     if (wm.kind === 'theme') {
       actions.setThemeId(wm.originalThemeId);
     }
@@ -153,6 +174,12 @@ export function handleWorkspaceModalKey(
       return;
     case 'modules':
       handleModulesModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'plugins':
+      handlePluginsModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'panels':
+      handlePanelsModalKey(tui, actions, wm, ev, nav);
       return;
     case 'context':
       handleContextModalKey(tui, actions, wm, ev, nav);

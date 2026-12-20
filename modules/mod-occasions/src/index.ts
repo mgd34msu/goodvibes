@@ -955,6 +955,14 @@ export function createOccasionsModule(
       ],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables([
+        'mod_occasions',
+        'mod_occasion_plans',
+        'mod_occasion_acks',
+        'mod_occasion_dispatches',
+        'mod_occasion_gifts',
+      ]);
       disposed = false;
       generation += 1;
       const gen = generation;

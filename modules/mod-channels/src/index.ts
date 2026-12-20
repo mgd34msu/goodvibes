@@ -5,43 +5,27 @@ import { defineModule, type GoodVibesModule, MOD_CHANNEL_PROFILES_DDL, unrefTime
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
-  assertSafePublicHttpUrl,
-  assertSafePublicHttpsUrl,
-  assertSafeServiceBaseUrl,
-  isCloudMetadataHost,
-  isRestrictedHost,
-  pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
-  resolveSafePublicDestination,
-  resolveSafeServiceDestination,
+  assertSafePublicHttpUrl, assertSafePublicHttpsUrl, assertSafeServiceBaseUrl,
+  isCloudMetadataHost, isRestrictedHost, pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict, resolveSafePublicDestination, resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { registerChannelsAbiHandlers } from './abi-routes.ts';
+export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
 import {
-  ChannelDeadLetterStore,
-  ChannelHealthWatcher,
-  InboundMessageDedup,
-  hashChannelTarget,
+  ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget,
   type ChannelHealthAnnouncement,
 } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import {
-  containsSensitivePaymentMaterial,
-  DelegatedTelegramReviewQueue,
-  DurableChannelOffsetStore,
-  scrubLabeledPaymentMaterial,
-  type DelegatedReviewRecord,
-  type DelegatedReviewState,
+  containsSensitivePaymentMaterial, DelegatedTelegramReviewQueue, DurableChannelOffsetStore,
+  scrubLabeledPaymentMaterial, type DelegatedReviewRecord, type DelegatedReviewState,
 } from './telegram-delegated.ts';
 import {
-  normalizeWhatsAppPhone,
-  NtfySubscriber,
-  parseWhatsAppWebhookMessages,
-  publishNtfy,
-  sendWhatsAppMessage,
-  verifyWhatsAppChallenge,
-  verifyWhatsAppWebhookSignature,
+  normalizeWhatsAppPhone, NtfySubscriber, parseWhatsAppWebhookMessages, publishNtfy,
+  sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature,
   WHATSAPP_WEBHOOK_MAX_AGE_MS,
   WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS,
 } from './whatsapp-ntfy.ts';
@@ -327,6 +311,7 @@ export class ChannelManager {
       readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
       readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string; readonly authority: 'owner-typed' | 'untrusted-spoken' }) => Promise<string> | string) | undefined;
       readonly isHomeAssistantDevicePaired?: ((deviceId: string) => boolean) | undefined;
+      readonly resolveHomeAssistantBaseUrl?: (() => string | undefined) | undefined;
       readonly taintLedger?: UntrustedContentLedger | undefined;
       readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -1735,17 +1720,7 @@ export class ChannelManager {
         });
         deliveryResult = recordOk(res.delivered, res.delivered ? undefined : 'ntfy publish error');
       } else if (profile.kind === 'homeassistant') {
-        let persistedHaUrl: string | undefined;
-        const haTable = this.db.query<{ name: string }, []>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_homeassistant_config'",
-        ).get();
-        if (haTable) {
-          const row = this.db.query<{ base_url: string }, []>(
-            'SELECT base_url FROM mod_homeassistant_config WHERE id = 1',
-          ).get();
-          const trimmed = row?.base_url?.trim();
-          if (trimmed) persistedHaUrl = trimmed;
-        }
+        const persistedHaUrl = this.options?.resolveHomeAssistantBaseUrl?.()?.trim() || undefined;
         const haUrlKeys = ['HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL'] as const;
         const haTokenKeys = [
           'HOME_ASSISTANT_TOKEN',
@@ -1991,6 +1966,8 @@ export function createChannelsModule(
     readonly onHealthAlert?: ((alert: ChannelHealthAnnouncement) => Promise<void> | void) | undefined;
     readonly onHomeAssistantTurn?: ((ctx: { readonly conversationId: string; readonly deviceId: string; readonly area?: string | undefined; readonly text: string; readonly authority: 'owner-typed' | 'untrusted-spoken' }) => Promise<string> | string) | undefined;
     readonly isHomeAssistantDevicePaired?: ((deviceId: string) => boolean) | undefined;
+    readonly resolveHomeAssistantBaseUrl?: (() => string | undefined) | undefined;
+    readonly warmSecrets?: (() => Promise<void>) | undefined;
     readonly getCallerPrincipal?: (() => { readonly kind: 'owner' | 'device'; readonly deviceId?: string | undefined } | undefined) | undefined;
     readonly onReady?: ((manager: ChannelManager | null) => void) | undefined;
     readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -2002,9 +1979,19 @@ export function createChannelsModule(
 ): GoodVibesModule {
   let manager: ChannelManager | null = null;
   let disposed = true;
+  let enqueueChannelOutbound: ((channelId: string, text: string) => Promise<void>) | null = null;
   const getManager = (): ChannelManager => {
     if (disposed) throw new Error('mod-channels module has been disposed');
-    if (!manager) manager = new ChannelManager(db, exposure, outbound, options);
+    if (!manager) {
+      manager = new ChannelManager(db, exposure, outbound, {
+        ...options,
+        onHealthAlert: options?.onHealthAlert ?? (async (alert) => {
+          if (disposed || alert.notifyChannelId === alert.failedChannelId) return;
+          if (enqueueChannelOutbound) { await enqueueChannelOutbound(alert.notifyChannelId, alert.message); return; }
+          await manager?.send(alert.notifyChannelId, alert.message, { skipDlq: true }).catch(() => {});
+        }),
+      });
+    }
     return manager;
   };
   return defineModule({
@@ -2027,6 +2014,11 @@ export function createChannelsModule(
     },
     setup(ctx) {
       disposed = false;
+      enqueueChannelOutbound = registerChannelsAbiHandlers(ctx, {
+        getActiveManager: () => (!disposed ? getManager() : null),
+        resolveSecretAsync: options?.secretResolverAsync,
+        warmSecrets: options?.warmSecrets,
+      });
       options?.onReady?.(getManager());
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
         const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
@@ -2431,6 +2423,7 @@ export function createChannelsModule(
     },
     dispose() {
       disposed = true;
+      enqueueChannelOutbound = null;
       options?.onReady?.(null);
       manager?.dispose();
       manager = null;

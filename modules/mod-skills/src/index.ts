@@ -15,6 +15,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_SKILLS_DDL } from '@goodvibes/contracts';
+import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
 import { classifyCredentialScope } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -2280,8 +2281,10 @@ export function createSkillsModule(
       ],
     },
     setup(ctx) {
+      ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_SKILLS_OWNED_TABLES);
       const reg = getRegistry();
       reg.registerTrustedUserDataDir(options?.dataDir);
+      const emitCatalog = (action: string): void => { publishSkillsCatalogEvent(ctx, action, reg.list({ onlyEnabled: true }).length); };
       ctx.registerRpc({
         method: 'skills.discover',
         riskClass: 'admin',
@@ -2301,7 +2304,7 @@ export function createSkillsModule(
             || (p?.extraRoots && p.extraRoots.length > 0),
           );
           if (p?.rootDir && !hasExplicitAutoOpts) {
-            return { skills: reg.discoverInRoot(p.rootDir) };
+            const skills = reg.discoverInRoot(p.rootDir); emitCatalog('discover'); return { skills };
           }
           const hasLiveProjectRoots = typeof options?.getProjectRoots === 'function';
           const projectRoot = p?.projectRoot ?? (p?.projectRoots || hasLiveProjectRoots ? undefined : options?.projectRoot);
@@ -2309,15 +2312,12 @@ export function createSkillsModule(
           const dataDir = p?.dataDir ?? options?.dataDir;
           const extraRoots = p?.extraRoots;
           const roots = discoverRoots({ projectRoot, projectRoots, dataDir, extraRoots });
-          if (p?.rootDir) {
-            const explicitResolved = resolve(p.rootDir);
-            const combined: SkillDiscoveryRoot[] = [
-              { dir: explicitResolved, tier: 'workspace' },
-              ...roots.filter((r) => r.dir !== explicitResolved),
-            ];
-            return { skills: reg.discoverInRoots(combined) };
-          }
-          return { skills: reg.discoverInRoots(roots) };
+          const explicitResolved = p?.rootDir ? resolve(p.rootDir) : undefined;
+          const skills = explicitResolved
+            ? reg.discoverInRoots([{ dir: explicitResolved, tier: 'workspace' }, ...roots.filter((r) => r.dir !== explicitResolved)])
+            : reg.discoverInRoots(roots);
+          emitCatalog('discover');
+          return { skills };
         },
       });
       ctx.registerRpc({
@@ -2330,7 +2330,7 @@ export function createSkillsModule(
             tier: z.enum(['workspace', 'user', 'builtin']),
           })).min(1),
         }),
-        handler: async (p) => ({ skills: reg.discoverInRoots(p.roots) }),
+        handler: async (p) => { const skills = reg.discoverInRoots(p.roots); emitCatalog('discoverRoots'); return { skills }; },
       });
       ctx.registerRpc({
         method: 'skills.list',
@@ -2400,7 +2400,7 @@ export function createSkillsModule(
           body: z.string().min(1),
           enabled: z.boolean().optional(),
         }),
-        handler: async (p) => reg.upsertSkill({ ...p, reviewState: 'draft' }),
+        handler: async (p) => { const res = reg.upsertSkill({ ...p, reviewState: 'draft' }); emitCatalog('upsert'); return res; },
       });
       ctx.registerRpc({
         method: 'skills.governance',
@@ -2411,7 +2411,7 @@ export function createSkillsModule(
           enabled: z.boolean().optional(),
           reviewState: z.enum(['draft', 'approved', 'rejected']).optional(),
         }),
-        handler: async (p) => reg.setGovernance(p.id, { enabled: p.enabled, reviewState: p.reviewState }),
+        handler: async (p) => { const res = reg.setGovernance(p.id, { enabled: p.enabled, reviewState: p.reviewState }); emitCatalog('governance'); return res; },
       });
       ctx.registerRpc({
         method: 'skills.readiness',
@@ -2425,7 +2425,7 @@ export function createSkillsModule(
         riskClass: 'admin',
         description: 'Delete a DB-backed skill by ID',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ deleted: reg.deleteSkill(p.id) }),
+        handler: async (p) => { const deleted = reg.deleteSkill(p.id); if (deleted) emitCatalog('delete'); return { deleted }; },
       });
       ctx.registerRpc({
         method: 'skills.ledger',
@@ -2453,7 +2453,7 @@ export function createSkillsModule(
           actor: z.string().min(1).optional(),
           reason: z.string().max(500).optional(),
         }),
-        handler: async (p) => reg.rollbackSkill(p.entryId, { actor: p.actor, reason: p.reason }),
+        handler: async (p) => { const res = reg.rollbackSkill(p.entryId, { actor: p.actor, reason: p.reason }); emitCatalog('rollback'); return res; },
       });
       ctx.registerRpc({
         method: 'skills.bundles.record',

@@ -232,3 +232,13 @@ export const paymentsDecisionBatteries = [
 ] as const;
 
 registerDecisionBatteries(paymentsDecisionBatteries);
+
+export const MOD_PAYMENTS_OWNED_TABLES = [
+  'mod_payment_profiles',
+  'mod_payment_ledger',
+  'mod_shipping_addresses',
+  'mod_standing_merchants',
+  'mod_payment_windows',
+  'mod_payment_checkout_journal',
+  'mod_payment_verifications',
+] as const;

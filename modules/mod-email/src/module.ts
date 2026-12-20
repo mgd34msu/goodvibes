@@ -46,6 +46,14 @@ export function createEmailModule(
       ],
     },
     setup(ctx) {
+      const storageNs = ctx.getStorageNamespace?.();
+      storageNs?.registerOwnedTables([
+        'mod_emails',
+        'mod_email_attachments',
+        'mod_email_accounts',
+        'mod_email_cursors',
+        'mod_email_expectations',
+      ]);
       disposed = false;
       getService();
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {

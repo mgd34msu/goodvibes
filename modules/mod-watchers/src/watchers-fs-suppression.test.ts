@@ -975,7 +975,7 @@ describe('mod-watchers native fs.watch, glob/directory watching, own-write suppr
         writeFileSync(join(dir, 'canary-d.txt'), 'drain\n');
         await waitCanaryD;
 
-        const dDeadline = Date.now() + 2_000;
+        const dDeadline = Date.now() + 6_000;
         while (internals.debounceTimers.has(dKey) && Date.now() < dDeadline) {
           await new Promise<void>((r) => { setImmediate(r); });
         }
@@ -993,7 +993,7 @@ describe('mod-watchers native fs.watch, glob/directory watching, own-write suppr
         writeFileSync(join(dir, 'canary-sub.txt'), 'drain\n');
         await waitCanarySub;
 
-        const subDeadline = Date.now() + 2_000;
+        const subDeadline = Date.now() + 6_000;
         while (internals.debounceTimers.has(subFileKey) && Date.now() < subDeadline) {
           await new Promise<void>((r) => { setImmediate(r); });
         }

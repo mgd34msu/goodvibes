@@ -6,6 +6,7 @@ export type SettingsSection =
   | 'voice'
   | 'remote'
   | 'modules'
+  | 'plugins'
   | 'diagnostics'
   | 'migration';
 
@@ -34,6 +35,10 @@ export const SETTINGS_SECTION_META: Readonly<Record<SettingsSection, { readonly 
     title: 'Modules',
     subtitle: 'Enable or disable opt-in GoodVibes platform extensions.',
   },
+  plugins: {
+    title: 'Plugins & Bundles',
+    subtitle: 'Manage sandboxed plugins, capability bundles, content-bound trust tiers, and signed catalogs.',
+  },
   appearance: {
     title: 'Appearance & Theme',
     subtitle: 'Switch between Light, Dark, Auto, and GoodVibes Neon themes or adjust density.',
@@ -59,7 +64,54 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   { section: 'voice', title: 'Voice TTS & STT Settings', keywords: 'voice speech audio tts stt microphone whisper elevenlabs synthesize transcribe' },
   { section: 'remote', title: 'Remote Pairing & QR Code', keywords: 'remote pair qr code mobile phone device token handoff' },
   { section: 'modules', title: 'Opt-In Platform Modules', keywords: 'module enable disable email calendar browser schedules triggers watchers contracts' },
+  { section: 'plugins', title: 'Sandboxed Plugins, Bundles, Trust & Signed Catalog', keywords: 'plugin bundle trust tier verify reload unload catalog marketplace quickjs sandbox' },
   { section: 'appearance', title: 'Theme, Density & Motion', keywords: 'theme dark light neon auto density compact comfortable reduced motion appearance' },
   { section: 'diagnostics', title: 'Daemon Diagnostics, Transport Metrics & Provider Health', keywords: 'diagnostics health status metrics latency p95 boot timing websocket sse transport provider holds' },
   { section: 'migration', title: 'GoodVibes v3 Import & Desktop Diagnostics', keywords: 'import v3 migration desktop tauri state dir diagnostics' },
 ];
+
+export interface ModuleEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly kind: string;
+  readonly enabled: boolean;
+  readonly builtIn: boolean;
+}
+
+export interface ProviderEntry {
+  readonly id: string;
+  readonly displayName?: string | undefined;
+  readonly name?: string | undefined;
+  readonly defaultModels?: readonly string[] | undefined;
+  readonly apiKeyEnv?: string | undefined;
+  readonly configured: boolean;
+}
+
+export interface PolicyRuleEntry {
+  readonly id: string;
+  readonly scope: string;
+  readonly toolName: string;
+  readonly action: string;
+  readonly commandPrefix?: string | undefined;
+  readonly pathPrefix?: string | undefined;
+}
+
+export interface NeverRunEntry {
+  readonly id: string;
+  readonly pattern: string;
+  readonly label?: string | undefined;
+  readonly builtIn?: boolean | undefined;
+}
+
+export interface DriverUsageEntry {
+  readonly driverId: string;
+  readonly available: boolean;
+  readonly plan?: string | undefined;
+  readonly windows: ReadonlyArray<{ readonly label: string; readonly usedPct?: number | undefined; readonly resetsAt?: string | undefined }>;
+}
+
+export interface DecisionFallbackEntry {
+  readonly baseUrl: string;
+  readonly model?: string | undefined;
+}

@@ -1,4 +1,5 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
 import { safeRemoveSessionStorage } from '../lib/safe-browser.ts';
 import { clearCachedStepUpWsTickets } from '../lib/step-up-rpc.ts';
 
@@ -28,6 +29,7 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   safeRemoveSessionStorage('gv_env_label');
   clearCachedStepUpWsTickets();
   safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
+  clearPluginUiState();
 
   const clientsToLogout: GoodVibesClient[] = [];
   const seen = new Set<GoodVibesClient>();

@@ -14,6 +14,7 @@ import {
 } from './trust.ts';
 import {
   MAX_CHANNEL_WEBHOOK_BODY_BYTES,
+  MAX_PANEL_DESCRIPTION_CHARS,
   MAX_SANDBOX_DESCRIPTION_CHARS,
   MAX_SANDBOX_EVENT_DEPTH,
   MAX_SANDBOX_EVENT_NAME_CHARS,
@@ -23,6 +24,7 @@ import {
   MAX_SANDBOX_REGISTRATIONS_PER_SURFACE,
   MAX_SANDBOX_SELECTOR_ID_CHARS,
   PLUGIN_COMMAND_NAME_RE,
+  PLUGIN_PANEL_SLOTS,
   PLUGIN_TOOL_NAME_RE,
   VALID_GATEWAY_ACCESS,
   VALID_GATEWAY_TRANSPORTS,
@@ -31,6 +33,7 @@ import {
   isInvalidPluginSelectorIdentifier,
   isPluginEventSubscriptionAllowed,
   normalizePanelRenderOutput,
+  normalizePanelSlot,
   normalizePluginCommandName,
   validatePluginChannelWebhookPath,
   validatePluginProviderRegistration,
@@ -47,6 +50,7 @@ import {
   type BridgedPluginVirtualModel,
   type LoadLimitedPluginOptions,
   type PluginPanelRenderedOutput,
+  type PluginPanelSlot,
   type SandboxedPluginInstance,
 } from './validators.ts';
 
@@ -816,6 +820,42 @@ export async function loadLimitedPluginInSandbox(
     } finally {
       titleH.dispose();
     }
+    let panelSlot: PluginPanelSlot | undefined;
+    const slotH = ctx.getProp(specH, 'slot');
+    const pageSlotH = ctx.getProp(specH, 'pageSlot');
+    try {
+      const slotKind = ctx.typeof(slotH);
+      const pageSlotKind = ctx.typeof(pageSlotH);
+      const chosenH =
+        slotKind !== 'undefined' && !ctx.sameValue(slotH, ctx.null)
+          ? slotH
+          : pageSlotKind !== 'undefined' && !ctx.sameValue(pageSlotH, ctx.null)
+            ? pageSlotH
+            : undefined;
+      if (chosenH) {
+        const rawSlot = vm.readTrimmedString(chosenH);
+        const normalized = normalizePanelSlot(rawSlot);
+        if (!normalized) {
+          return vm.returnSafeError(
+            `registerPanel slot "${rawSlot.slice(0, 64)}" is invalid: must be one of ${PLUGIN_PANEL_SLOTS.join(', ')}`,
+          );
+        }
+        panelSlot = normalized;
+      }
+    } finally {
+      slotH.dispose();
+      pageSlotH.dispose();
+    }
+    let description: string | undefined;
+    const descH = ctx.getProp(specH, 'description');
+    try {
+      const rawDesc = vm.readTrimmedString(descH);
+      if (rawDesc) {
+        description = rawDesc.slice(0, MAX_PANEL_DESCRIPTION_CHARS);
+      }
+    } finally {
+      descH.dispose();
+    }
     let retained: QuickJSHandle;
     let retainedOnAction: QuickJSHandle | undefined;
     let renderH: QuickJSHandle | undefined;
@@ -857,6 +897,8 @@ export async function loadLimitedPluginInSandbox(
     const panel: BridgedPluginPanel = {
       id,
       title,
+      ...(panelSlot !== undefined ? { slot: panelSlot } : {}),
+      ...(description !== undefined ? { description } : {}),
       hasActions: retainedOnAction !== undefined,
       render: async (w, h) => {
         const rendered = await renderStructured(w, h);

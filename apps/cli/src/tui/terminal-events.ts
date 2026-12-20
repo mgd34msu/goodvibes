@@ -4,11 +4,9 @@ import {
 } from '@goodvibes/contracts';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import {
-  formatPluginNotifyLine,
-  formatPluginPromptLines,
-  parsePluginNotifyEvent,
-  parsePluginPromptEvent,
-} from '../plugin-ui-events.ts';
+  handlePluginDaemonEvent,
+  handlePluginsPanelsMouseHit,
+} from './modal-keys/plugins-panels.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { trackPasteFloodGuard } from './composer.ts';
@@ -245,6 +243,8 @@ export function handleTerminalEvent(
               tui.activeWorkspaceModal.selectedIndex = idx;
               toggleModuleEntry(tui, actions, tui.activeWorkspaceModal, target);
             }
+          } else if (handlePluginsPanelsMouseHit(tui, actions, hit.id)) {
+            return;
           } else if (tui.activeWorkspaceModal?.kind === 'model') {
             if (hit.id === 'tab:back') {
               tui.activeWorkspaceModal.selectedProvider = null;
@@ -1360,27 +1360,7 @@ export function handleDaemonEvent(
   const env = tui.deltaDedup.process(rawEnv);
   if (!env) return;
 
-  const pluginNotify = parsePluginNotifyEvent(env.event);
-  if (pluginNotify) {
-    const line = formatPluginNotifyLine(pluginNotify);
-    appendTextToTranscript(tui, line, pluginNotify.level === 'error');
-    actions.setTransientStatus(line);
-    actions.renderNow();
-    return;
-  }
-
-  const pluginPrompt = parsePluginPromptEvent(env.event);
-  if (pluginPrompt) {
-    if (!tui.pendingPluginPrompts.some((p) => p.promptId === pluginPrompt.promptId)) {
-      tui.pendingPluginPrompts.push(pluginPrompt);
-      if (tui.pendingPluginPrompts.length === 1) {
-        appendTextToTranscript(tui, formatPluginPromptLines(pluginPrompt));
-        actions.setTransientStatus(`Plugin "${pluginPrompt.pluginId}" awaiting input (type answer or /cancel)`);
-        actions.renderNow();
-      }
-    }
-    return;
-  }
+  if (handlePluginDaemonEvent(tui, actions, env.event)) return;
 
   if (env.event.type === 'settings.updated') {
     tui.sawSettingsUpdate = true;

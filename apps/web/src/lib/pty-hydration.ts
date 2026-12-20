@@ -27,9 +27,11 @@ const TERMINAL_DEVICE_QUERY_RE = new RegExp(
     // Request Terminal Parameters (DECREQTPARM)
     '(?:\\u001b\\[|\\u009b)[01]?x',
     // OSC palette / dynamic color queries (OSC 4, 10..19 with '?')
-    '(?:\\u001b\\]|\\u009d)(?:4|1[0-9]);[^\\u0007\\u001b\\u009c]*\\?(?:\\u0007|\\u001b\\\\|\\u009c)',
+    // Exclude 8-bit C1 control introducers (\u009d, \u0090) alongside BEL/ESC/ST to prevent
+    // quadratic backtracking on repeated unterminated C1 sequences.
+    '(?:\\u001b\\]|\\u009d)(?:4|1[0-9]);[^\\u0007\\u001b\\u009c\\u009d\\u0090]*\\?(?:\\u0007|\\u001b\\\\|\\u009c)',
     // DCS DECRQSS / XTGETTCAP queries
-    '(?:\\u001bP|\\u0090)[$+][qQ][^\\u001b\\u009c]*(?:\\u001b\\\\|\\u009c)',
+    '(?:\\u001bP|\\u0090)[$+][qQ][^\\u001b\\u009c\\u0090\\u009d]*(?:\\u001b\\\\|\\u009c)',
   ].join('|'),
   'g',
 );

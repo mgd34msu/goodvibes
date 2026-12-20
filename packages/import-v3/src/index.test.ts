@@ -743,4 +743,74 @@ describe('import-v3', () => {
       rmSync(gvHomeDir, { recursive: true, force: true });
     }
   });
+
+  test('importFromV3 rejects active v4 data directories (activeDataDir and sink.db dir) and their ancestors as imported projects, allow rules, and watchers', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-v3-active-v4-'));
+    const v3Dir = join(root, 'legacy-v3');
+    const customParent = join(root, 'custom-root');
+    const activeDataDir = join(customParent, 'live-v4-data');
+    const activeSubdir = join(activeDataDir, 'nested');
+    const dbParent = join(root, 'db-root');
+    const dbDir = join(dbParent, 'db-data');
+    const safeProject = join(root, 'safe-project');
+    mkdirSync(join(v3Dir, 'shared'), { recursive: true });
+    mkdirSync(activeSubdir, { recursive: true });
+    mkdirSync(dbDir, { recursive: true });
+    mkdirSync(safeProject, { recursive: true });
+
+    const sink = new EventSink(join(dbDir, 'goodvibes.db'));
+    try {
+      writeFileSync(
+        join(v3Dir, 'shared', 'projects.json'),
+        JSON.stringify([
+          { id: 'p_active', name: 'Active V4', rootPath: activeDataDir },
+          { id: 'p_active_sub', name: 'Active V4 Sub', rootPath: activeSubdir },
+          { id: 'p_active_anc', name: 'Active V4 Ancestor', rootPath: customParent },
+          { id: 'p_db_dir', name: 'DB Dir', rootPath: dbDir },
+          { id: 'p_db_anc', name: 'DB Ancestor', rootPath: dbParent },
+          { id: 'p_safe', name: 'Safe Project', rootPath: safeProject },
+        ]),
+        'utf8',
+      );
+      writeFileSync(
+        join(v3Dir, 'shared', 'permission-rules.json'),
+        JSON.stringify([
+          { id: 'r_active_ws', scope: 'workspace', workspaceRoot: activeDataDir, toolName: 'file.write', action: 'allow' },
+          { id: 'r_db_anc_ws', scope: 'workspace', workspaceRoot: dbParent, toolName: 'file.write', action: 'allow' },
+          { id: 'r_active_prefix', scope: 'global', pathPrefix: activeSubdir, toolName: 'file.read', action: 'allow' },
+          { id: 'r_safe', scope: 'workspace', workspaceRoot: safeProject, toolName: 'file.read', action: 'allow' },
+        ]),
+        'utf8',
+      );
+      writeFileSync(
+        join(v3Dir, 'shared', 'watchers.json'),
+        JSON.stringify([
+          { id: 'w_active', name: 'Watch Active V4', workspaceRoot: activeDataDir, path: join(activeDataDir, 'secrets.enc'), command: 'echo hi' },
+          { id: 'w_db_anc', name: 'Watch DB Anc', workspaceRoot: dbParent, path: join(dbDir, 'goodvibes.db'), command: 'echo hi' },
+          { id: 'w_safe', name: 'Watch Safe', workspaceRoot: safeProject, path: join(safeProject, 'src'), command: 'echo hi' },
+        ]),
+        'utf8',
+      );
+
+      const beforeTree = snapshotTree(v3Dir);
+      const report = importFromV3({ sourceDir: v3Dir, sink, activeDataDir });
+
+      // Only the unrelated safe project, rule, and watcher are imported
+      expect(report.projectsImported).toBe(1);
+      expect(sink.listProjects().map((p) => p.path)).toEqual([safeProject]);
+      expect(report.permissionRulesImported).toBe(1);
+      expect(sink.listPermissionRules().map((r) => r.workspaceRoot)).toEqual([safeProject]);
+      expect(report.watchersImported).toBe(1);
+      const watcherRows = sink.db
+        .query<{ workspace_root: string; path: string }, []>('SELECT workspace_root, path FROM mod_watchers')
+        .all();
+      expect(watcherRows).toEqual([{ workspace_root: safeProject, path: 'src' }]);
+
+      // v3 source directory remains strictly read-only and untouched
+      expect(snapshotTree(v3Dir)).toEqual(beforeTree);
+    } finally {
+      sink.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

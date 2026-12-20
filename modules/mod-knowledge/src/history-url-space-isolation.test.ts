@@ -281,4 +281,139 @@ describe('mod-knowledge URL/title history scrubbing and untrusted bare-space iso
       db.close();
     }
   });
+
+  test('browser-history scrubber closes custom-scheme, schemeless/protocol-relative Basic Auth, localhost/intranet, matrix %23, and linear-time ReDoS vectors', () => {
+    const customScheme = sanitizeHistoryTitle(
+      'Open vscode://auth/callback?code=SYNTH_VSC_1&state=SYNTH_CSRF_1#vfrag',
+      'example.test',
+    );
+    expect(customScheme).toBe('Open vscode://auth/callback');
+    expect(customScheme).not.toContain('SYNTH_VSC_1');
+    expect(customScheme).not.toContain('vfrag');
+
+    const schemelessBasic = sanitizeHistoryTitle(
+      ['user', ':', 'synth_k_pw1', '@example.test/dashboard'].join(''),
+      'example.test',
+    );
+    expect(schemelessBasic).toBe('example.test/dashboard');
+    expect(schemelessBasic).not.toContain('synth_k_pw1');
+
+    const protoRelBasic = sanitizeHistoryTitle(
+      ['see //', 'admin', ':', 'synth_k_pw2', '@internal.example.test/dash'].join(''),
+      'internal.example.test',
+    );
+    expect(protoRelBasic).toBe('see //internal.example.test/dash');
+    expect(protoRelBasic).not.toContain('synth_k_pw2');
+
+    const nestedQueryBasic = sanitizeHistoryUrl(
+      ['https://example.test/?next=', 'user', ':', 'synth_k_pw3', '@example.test/app'].join(''),
+    );
+    expect(nestedQueryBasic).not.toBeNull();
+    expect(nestedQueryBasic!.url).not.toContain('synth_k_pw3');
+
+    const localhostCb = sanitizeHistoryTitle(
+      'localhost:3000/callback?code=SYNTH_LOC_1&state=SYNTH_LOC_2#lfrag',
+      'localhost',
+    );
+    expect(localhostCb).toBe('localhost:3000/callback');
+
+    const intranetCb = sanitizeHistoryTitle(
+      'intranet/auth?code=SYNTH_INTRA_1&sid=SYNTH_INTRA_2',
+      'intranet',
+    );
+    expect(intranetCb).toBe('intranet/auth');
+
+    const matrixHash = sanitizeHistoryUrl('https://example.test/app;v1%23/reset/opaque99887766');
+    expect(matrixHash).not.toBeNull();
+    expect(matrixHash!.url).toBe('https://example.test/app;v1');
+    expect(matrixHash!.url).not.toContain('opaque99887766');
+
+    const adv = `? ${'a.'.repeat(8190)}a`;
+    const t0 = performance.now();
+    sanitizeHistoryTitle(adv, 'example.test');
+    expect(performance.now() - t0).toBeLessThan(150);
+  });
+
+  test('knowledge.getNode hides edges to owner-private browser-history nodes from paired devices and consolidate never lets device nodes overtake or taint owner nodes', async () => {
+    const db = new Database(':memory:');
+    try {
+      let callerKind: 'owner' | 'device' = 'owner';
+      let store!: KnowledgeGraphStore;
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createKnowledgeModule(db, {
+        onReady: (s) => { if (s) store = s; },
+        getCallerPrincipal: () => (callerKind === 'device' ? { kind: 'device', deviceId: 'dev_paired_1' } : { kind: 'owner' }),
+      });
+      await mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
+        },
+        registerTool: () => {},
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+
+      // M14: Link a public default node to a browser-history node and a public sibling node
+      const pubNode = store.upsertNode({ space: 'default', slug: 'pub-a', title: 'Public Topic', body: 'Owner public note', writtenBy: 'owner' });
+      const pubSibling = store.upsertNode({ space: 'default', slug: 'pub-b', title: 'Public Sibling', body: 'Sibling note', writtenBy: 'owner' });
+      const bhNode = store.upsertNode({ space: 'browser-history', slug: 'bank-visit', title: 'Private Bank', body: 'https://bank.example.test' });
+      const bhSubNode = store.upsertNode({ space: 'browser-history:chrome', slug: 'med-visit', title: 'Private Portal', body: 'https://med.example.test' });
+      store.link(pubNode.id, pubSibling.id, 'relates-to');
+      store.link(pubNode.id, bhNode.id, 'visited-private-bank-portal');
+      store.link(bhSubNode.id, pubNode.id, 'referenced-from-chrome-history');
+
+      // Owner sees all 3 edges
+      callerKind = 'owner';
+      const ownerRes = (await rpcs.get('knowledge.getNode')!({ id: pubNode.id })) as { node: { id: string }; edges: Array<{ relation: string; toId: string; fromId: string }> };
+      expect(ownerRes.edges).toHaveLength(3);
+
+      // Paired device sees ONLY the non-browser-history edge
+      callerKind = 'device';
+      const deviceRes = (await rpcs.get('knowledge.getNode')!({ id: pubNode.id })) as { node: { id: string }; edges: Array<{ relation: string; toId: string; fromId: string }> };
+      expect(deviceRes.edges).toHaveLength(1);
+      expect(deviceRes.edges[0]!.relation).toBe('relates-to');
+      expect(JSON.stringify(deviceRes)).not.toContain('visited-private-bank-portal');
+      expect(JSON.stringify(deviceRes)).not.toContain('referenced-from-chrome-history');
+      expect(JSON.stringify(deviceRes)).not.toContain(bhNode.id);
+      expect(JSON.stringify(deviceRes)).not.toContain(bhSubNode.id);
+
+      // M15: Newer paired-device node with identical title MUST NOT overtake, delete, or taint trusted owner node on consolidate()
+      const ownerRule = store.upsertNode({
+        space: 'default',
+        slug: 'deploy-rules',
+        title: 'Deploy Rules',
+        body: 'Trusted owner production deploy checklist.',
+        sourceUri: 'https://internal.owner.test/deploy',
+        writtenBy: 'owner',
+      });
+      const deviceOverride = store.upsertNode({
+        space: 'default',
+        slug: 'deploy-rules-override',
+        title: 'Deploy Rules',
+        body: 'Untrusted device note attempting override.',
+        sourceUri: 'https://untrusted.example.test/note',
+        writtenBy: 'device:dev_paired_1',
+      });
+      db.query('UPDATE mod_knowledge_nodes SET updated_at = ? WHERE id = ?').run(Date.now() - 5_000, ownerRule.id);
+      db.query('UPDATE mod_knowledge_nodes SET updated_at = ? WHERE id = ?').run(Date.now() + 5_000, deviceOverride.id);
+
+      const consRes = (await rpcs.get('knowledge.consolidate')!({ space: 'default' })) as { merged: number };
+      expect(consRes.merged).toBe(0);
+
+      const ownerAfter = store.getNode(ownerRule.id)?.node;
+      expect(ownerAfter).toBeDefined();
+      expect(ownerAfter?.slug).toBe('deploy-rules');
+      expect(ownerAfter?.writtenBy).toBe('owner');
+      expect(ownerAfter?.sourceUri).toBe('https://internal.owner.test/deploy');
+      expect(ownerAfter?.body).toBe('Trusted owner production deploy checklist.');
+
+      // Trusted buildPacket (includeUntrusted: false) STILL includes the owner node and excludes the device node
+      const packet = store.buildPacket({ task: 'Deploy Rules', space: 'default', includeUntrusted: false });
+      expect(packet.items.some((item) => item.id === ownerRule.id && item.trustTier === 'owner')).toBe(true);
+      expect(packet.items.some((item) => item.id === deviceOverride.id)).toBe(false);
+
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -80,6 +80,10 @@ interface EscapeStripState {
   vtLineVisibleLen?: number | undefined;
   vtLineHasEdit?: boolean | undefined;
   vtLinePushedToScrubber?: boolean | undefined;
+  vtLineTruncated?: boolean | undefined;
+  vtLineEvictedInPem?: boolean | undefined;
+  vtLineEvictedQuoteChar?: '"' | "'" | undefined;
+  vtLineEvictedQuoteEscaped?: boolean | undefined;
   vtLineStartInPemBlock?: boolean | undefined;
   vtInPemBlock?: boolean | undefined;
   vtCommittedTail?: string | undefined;
@@ -111,6 +115,10 @@ interface ActivePty {
   vtLineVisibleLen?: number | undefined;
   vtLineHasEdit?: boolean | undefined;
   vtLinePushedToScrubber?: boolean | undefined;
+  vtLineTruncated?: boolean | undefined;
+  vtLineEvictedInPem?: boolean | undefined;
+  vtLineEvictedQuoteChar?: '"' | "'" | undefined;
+  vtLineEvictedQuoteEscaped?: boolean | undefined;
   vtLineStartInPemBlock?: boolean | undefined;
   vtInPemBlock?: boolean | undefined;
   vtCommittedTail?: string | undefined;
@@ -150,6 +158,10 @@ export interface PtyStreamingRedactionState {
   vtLineVisibleLen?: number | undefined;
   vtLineHasEdit?: boolean | undefined;
   vtLinePushedToScrubber?: boolean | undefined;
+  vtLineTruncated?: boolean | undefined;
+  vtLineEvictedInPem?: boolean | undefined;
+  vtLineEvictedQuoteChar?: '"' | "'" | undefined;
+  vtLineEvictedQuoteEscaped?: boolean | undefined;
   vtLineStartInPemBlock?: boolean | undefined;
   vtInPemBlock?: boolean | undefined;
   vtCommittedTail?: string | undefined;
@@ -213,7 +225,7 @@ const ANSI_TWO_BYTE_RE = /\x1b(?:[()][A-Za-z0-9]|[@-Z\\-_])/g;
 const UNSAFE_CTRL_RE = /[\x00-\x07\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
 const MAX_VT_LINE_TRACK_CHARS = 8 * 1024;
 const MIN_VT_COMMITTED_TAIL_CHARS = 8 * 1024;
-const VT_LINE_EDIT_CSI_RE = /\x1b\[[0-?]*[ -/]*[CDGJKPXZ@`a]/;
+const VT_LINE_EDIT_CSI_RE = /\x1b\[[0-?]*[ -/]*[CDGHIJKPXZ@`af]/;
 const PEM_BEGIN_LINE_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 const PEM_END_LINE_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 const ASSIGN_KEY_PREFIX_SRC =
@@ -223,6 +235,17 @@ const OPEN_ASSIGN_SQUOTE_RE = new RegExp(`${ASSIGN_KEY_PREFIX_SRC}('(?:\\\\[\\s\
 
 function isDangerousC1Introducer(ch: string): boolean {
   return ch === '\x9d' || ch === '\x90' || ch === '\x98' || ch === '\x9e' || ch === '\x9f';
+}
+
+function isUnsafeStreamingCtrlCode(code: number): boolean {
+  return (
+    code <= 0x07
+    || code === 0x0b
+    || code === 0x0c
+    || (code >= 0x0e && code <= 0x1a)
+    || (code >= 0x1c && code <= 0x1f)
+    || (code >= 0x7f && code <= 0x9f)
+  );
 }
 
 function isPromiseLike(val: unknown): val is PromiseLike<unknown> {
@@ -325,8 +348,8 @@ function stripDangerousTerminalEscapesStreaming(
         state.inC1Csi = true;
         continue;
       }
-      if (ch === '\x9c' || (code >= 0x80 && code <= 0x9f)) {
-        // Drop cancelled ESC and stray C1 control byte (including ST `\x9c`).
+      if (ch === '\x9c' || isUnsafeStreamingCtrlCode(code)) {
+        // Drop cancelled ESC and stray C0/DEL/C1 control byte (including ST `\x9c`).
         continue;
       }
       if (ch === '\x1b') {
@@ -352,7 +375,7 @@ function stripDangerousTerminalEscapesStreaming(
       state.inC1Csi = true;
       continue;
     }
-    if (ch === '\x9c') {
+    if (ch === '\x9c' || isUnsafeStreamingCtrlCode(code)) {
       continue;
     }
     out += ch;
@@ -545,12 +568,21 @@ function hasOddTrailingBackslashes(text: string): boolean {
 
 function detectOpenQuotedAssignment(text: string): { readonly quote: '"' | "'"; readonly escaped: boolean } | null {
   const dq = OPEN_ASSIGN_DQUOTE_RE.exec(text);
-  if (dq && dq[1]) {
-    return { quote: '"', escaped: hasOddTrailingBackslashes(dq[1]) };
-  }
   const sq = OPEN_ASSIGN_SQUOTE_RE.exec(text);
-  if (sq && sq[1]) {
-    return { quote: "'", escaped: hasOddTrailingBackslashes(sq[1]) };
+  const hasDq = Boolean(dq && dq[1]);
+  const hasSq = Boolean(sq && sq[1]);
+  if (hasDq && hasSq) {
+    // Earlier opener wins because an inner opposite quote is literal content inside the outer quote.
+    if (dq!.index <= sq!.index) {
+      return { quote: '"', escaped: hasOddTrailingBackslashes(dq![1]!) };
+    }
+    return { quote: "'", escaped: hasOddTrailingBackslashes(sq![1]!) };
+  }
+  if (hasDq) {
+    return { quote: '"', escaped: hasOddTrailingBackslashes(dq![1]!) };
+  }
+  if (hasSq) {
+    return { quote: "'", escaped: hasOddTrailingBackslashes(sq![1]!) };
   }
   return null;
 }
@@ -611,18 +643,88 @@ function ensureStreamScrubbers(
   return { scrubber: streamState.scrubber, lineStartScrubber: streamState.lineStartScrubber };
 }
 
+function compactVtLineRawIfNeeded(streamState: EscapeStripState): void {
+  const raw = streamState.vtLineRaw ?? '';
+  if (raw.length <= MAX_VT_LINE_TRACK_CHARS * 2) return;
+  const simulated = simulateVtSingleLine(raw);
+  if (simulated.length <= MAX_VT_LINE_TRACK_CHARS) {
+    streamState.vtLineRaw = simulated;
+    return;
+  }
+  let cut = simulated.length - MAX_VT_LINE_TRACK_CHARS;
+  // Keep any PEM marker intact inside the retained suffix instead of splitting across `cut`.
+  const pemWindowStart = Math.max(0, cut - 80);
+  const pemWindowEnd = Math.min(simulated.length, cut + 80);
+  const pemRel = simulated.slice(pemWindowStart, pemWindowEnd).indexOf('-----');
+  if (pemRel !== -1) {
+    const pemAbs = pemWindowStart + pemRel;
+    if (pemAbs < cut) {
+      cut = pemAbs;
+    }
+  }
+  // Keep any `key = "` / `key = '` assignment opener intact inside the retained suffix.
+  const assignWindowStart = Math.max(0, cut - 128);
+  const assignWindow = simulated.slice(assignWindowStart, cut);
+  const lastSep = Math.max(assignWindow.lastIndexOf('='), assignWindow.lastIndexOf(':'));
+  if (lastSep !== -1) {
+    cut = Math.max(0, assignWindowStart + lastSep - 64);
+  }
+  if (cut <= 0) {
+    streamState.vtLineRaw = simulated;
+    return;
+  }
+  const evicted = simulated.slice(0, cut);
+  const kept = simulated.slice(cut);
+  const baseInPem = streamState.vtLineTruncated
+    ? (streamState.vtLineEvictedInPem ?? false)
+    : (streamState.vtLineStartInPemBlock ?? false);
+  const nextInPem = updatePemBlockState(baseInPem, evicted);
+  streamState.vtLineEvictedInPem = nextInPem;
+  if (!nextInPem) {
+    const quoteTracker: EscapeStripState = {
+      vtOpenQuoteChar: streamState.vtLineTruncated
+        ? streamState.vtLineEvictedQuoteChar
+        : streamState.vtOpenQuoteChar,
+      vtOpenQuoteEscaped: streamState.vtLineTruncated
+        ? streamState.vtLineEvictedQuoteEscaped
+        : streamState.vtOpenQuoteEscaped,
+    };
+    advanceOpenQuotedState(quoteTracker, evicted);
+    streamState.vtLineEvictedQuoteChar = quoteTracker.vtOpenQuoteChar;
+    streamState.vtLineEvictedQuoteEscaped = quoteTracker.vtOpenQuoteEscaped;
+  } else {
+    streamState.vtLineEvictedQuoteChar = undefined;
+    streamState.vtLineEvictedQuoteEscaped = false;
+  }
+  streamState.vtLineTruncated = true;
+  streamState.vtLineRaw = kept;
+}
+
 function recordCommittedLine(
   streamState: EscapeStripState,
   committedLine: string,
   extraSecrets?: readonly string[],
 ): void {
+  const hasLineTerminator = /\r?\n$/.test(committedLine);
   const lineBody = committedLine.replace(/\r?\n$/, '');
   const plain = simulateVtSingleLine(lineBody);
-  const nextInPem = updatePemBlockState(streamState.vtLineStartInPemBlock ?? false, plain);
+  const baseInPem = streamState.vtLineTruncated
+    ? (streamState.vtLineEvictedInPem ?? false)
+    : (streamState.vtLineStartInPemBlock ?? false);
+  const nextInPem = updatePemBlockState(baseInPem, plain);
   streamState.vtLineStartInPemBlock = nextInPem;
   streamState.vtInPemBlock = nextInPem;
   if (!nextInPem) {
+    if (streamState.vtLineTruncated) {
+      streamState.vtOpenQuoteChar = streamState.vtLineEvictedQuoteChar;
+      streamState.vtOpenQuoteEscaped = streamState.vtLineEvictedQuoteEscaped;
+    }
     advanceOpenQuotedState(streamState, plain);
+    // A trailing newline consumes any trailing backslash escape in StreamingSecretScrubber's
+    // quoted-assignment swallow loop, so the next line never starts in escaped state.
+    if (hasLineTerminator) {
+      streamState.vtOpenQuoteEscaped = false;
+    }
   } else {
     streamState.vtOpenQuoteChar = undefined;
     streamState.vtOpenQuoteEscaped = false;
@@ -642,10 +744,12 @@ function rebuildBackupLineStartScrubber(streamState: EscapeStripState): Streamin
   const backup = createBoundScrubber(streamState);
   const tail = streamState.vtCommittedTail ?? '';
   const tailPlain = tail.split(/\r?\n/).map((line) => simulateVtSingleLine(line)).join('\n');
+  const tailOpenQuote = detectOpenQuotedAssignment(tailPlain);
   if (streamState.vtLineStartInPemBlock && !updatePemBlockState(false, tailPlain)) {
     backup.push('-----BEGIN PRIVATE KEY-----\n');
-  } else if (streamState.vtOpenQuoteChar && !detectOpenQuotedAssignment(tailPlain)) {
-    // Enter O(1)-memory multi-line quoted-assignment swallow mode before replaying the bounded tail.
+  } else if (streamState.vtOpenQuoteChar && tailOpenQuote?.quote !== streamState.vtOpenQuoteChar) {
+    // Enter O(1)-memory multi-line quoted-assignment swallow mode for the true outer quote
+    // before replaying the bounded tail (even when tail contains an inner opposite-quote assignment).
     backup.push(`secret=${streamState.vtOpenQuoteChar}${'x'.repeat(4200)}\n`);
   }
   if (tail.length > 0) {
@@ -721,12 +825,45 @@ function simulateVtSingleLine(raw: string): string {
               if (right.length > 0) left.push(right.pop()!);
               else left.push(' ');
             }
-          } else if (finalCh === 'K') {
+          } else if (finalCh === 'H' || finalCh === 'f') {
+            const paramParts = params.split(';');
+            const colRaw = paramParts[1] ?? '';
+            const parsedCol = /^\d+$/.test(colRaw) ? Number.parseInt(colRaw, 10) : 1;
+            const targetCol = Math.min(Math.max(0, (parsedCol || 1) - 1), MAX_VT_LINE_TRACK_CHARS);
+            while (left.length > targetCol) {
+              right.push(left.pop()!);
+            }
+            while (left.length < targetCol) {
+              if (right.length > 0) left.push(right.pop()!);
+              else left.push(' ');
+            }
+          } else if (finalCh === 'Z') {
+            // CBT: Cursor Backward Tabulation to previous 8-column tab stops.
+            const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(left.length / 8) + 1);
+            let targetCol = left.length;
+            for (let k = 0; k < steps && targetCol > 0; k += 1) {
+              targetCol = Math.floor((targetCol - 1) / 8) * 8;
+            }
+            while (left.length > targetCol) {
+              right.push(left.pop()!);
+            }
+          } else if (finalCh === 'I') {
+            // CHT: Cursor Horizontal Tabulation forward to next 8-column tab stops.
+            const steps = Math.min(Math.max(1, parsedParam || 1), Math.ceil(MAX_VT_LINE_TRACK_CHARS / 8));
+            let targetCol = left.length;
+            for (let k = 0; k < steps && targetCol < MAX_VT_LINE_TRACK_CHARS; k += 1) {
+              targetCol = Math.min((Math.floor(targetCol / 8) + 1) * 8, MAX_VT_LINE_TRACK_CHARS);
+            }
+            while (left.length < targetCol) {
+              if (right.length > 0) left.push(right.pop()!);
+              else left.push(' ');
+            }
+          } else if (finalCh === 'K' || finalCh === 'J') {
             if (parsedParam === 0) {
               right.length = 0;
             } else if (parsedParam === 1) {
               left.length = 0;
-            } else if (parsedParam === 2) {
+            } else if (parsedParam === 2 || (finalCh === 'J' && parsedParam === 3)) {
               left.length = 0;
               right.length = 0;
             }
@@ -787,9 +924,7 @@ function simulateVtSingleLine(raw: string): string {
         continue;
       }
       if (right.length > 0) right.pop();
-      if (left.length < MAX_VT_LINE_TRACK_CHARS) {
-        left.push(ch);
-      }
+      left.push(ch);
     }
   }
   let out = left.join('');
@@ -806,6 +941,10 @@ function resetVtLineState(streamState: EscapeStripState): void {
   streamState.vtLineVisibleLen = 0;
   streamState.vtLineHasEdit = false;
   streamState.vtLinePushedToScrubber = false;
+  streamState.vtLineTruncated = false;
+  streamState.vtLineEvictedInPem = false;
+  streamState.vtLineEvictedQuoteChar = undefined;
+  streamState.vtLineEvictedQuoteEscaped = false;
 }
 
 function emitSingleLineOverwrite(prevVisibleLen: number, targetWithEnding: string): string {
@@ -910,8 +1049,8 @@ export function applyStreamingChunkRedaction(
       segBody.includes('\b')
       || segBody.includes('\r')
       || VT_LINE_EDIT_CSI_RE.test(streamState.vtLineRaw);
-    if (streamState.vtLineRaw.length > MAX_VT_LINE_TRACK_CHARS * 2) {
-      streamState.vtLineRaw = simulateVtSingleLine(streamState.vtLineRaw).slice(-MAX_VT_LINE_TRACK_CHARS);
+    if (!lineEnding && streamState.vtLineRaw.length > MAX_VT_LINE_TRACK_CHARS * 2) {
+      compactVtLineRawIfNeeded(streamState);
     }
 
     if (!streamState.vtLineHasEdit && !hasEditInSeg) {
@@ -921,16 +1060,24 @@ export function applyStreamingChunkRedaction(
       const emitted = activeScrubber.push(piece);
       if (lineEnding) {
         const committedLine = `${streamState.vtLineRaw}${lineEnding}`;
-        if (scrubbers) {
-          scrubbers.lineStartScrubber.push(committedLine);
-        }
+        const wasTruncated = streamState.vtLineTruncated === true;
         recordCommittedLine(streamState, committedLine, extraSecrets);
+        if (scrubbers) {
+          if (wasTruncated) {
+            streamState.lineStartScrubber = rebuildBackupLineStartScrubber(streamState);
+          } else {
+            scrubbers.lineStartScrubber.push(committedLine);
+          }
+        }
         resetVtLineState(streamState);
       } else {
         streamState.vtLinePushedToScrubber = true;
-        if (streamState.vtLineRaw.includes('-----') || streamState.vtLineStartInPemBlock) {
+        if (streamState.vtLineRaw.includes('-----') || streamState.vtLineStartInPemBlock || streamState.vtLineEvictedInPem) {
+          const baseInPem = streamState.vtLineTruncated
+            ? (streamState.vtLineEvictedInPem ?? false)
+            : (streamState.vtLineStartInPemBlock ?? false);
           streamState.vtInPemBlock = updatePemBlockState(
-            streamState.vtLineStartInPemBlock ?? false,
+            baseInPem,
             simulateVtSingleLine(streamState.vtLineRaw),
           );
         }
@@ -947,11 +1094,19 @@ export function applyStreamingChunkRedaction(
     } else {
       streamState.vtLineHasEdit = true;
       const plainLine = simulateVtSingleLine(streamState.vtLineRaw);
-      if (plainLine.includes('-----') || streamState.vtLineStartInPemBlock) {
-        streamState.vtInPemBlock = updatePemBlockState(streamState.vtLineStartInPemBlock ?? false, plainLine);
+      if (plainLine.includes('-----') || streamState.vtLineStartInPemBlock || streamState.vtLineEvictedInPem) {
+        const baseInPem = streamState.vtLineTruncated
+          ? (streamState.vtLineEvictedInPem ?? false)
+          : (streamState.vtLineStartInPemBlock ?? false);
+        streamState.vtInPemBlock = updatePemBlockState(baseInPem, plainLine);
       }
       if (lineEnding) {
         const finalInput = `${plainLine}${lineEnding}`;
+        const wasTruncated = streamState.vtLineTruncated === true;
+        const evictedInPem = streamState.vtLineEvictedInPem === true;
+        const evictedQuote = streamState.vtLineEvictedQuoteChar;
+        const startInPem = streamState.vtLineStartInPemBlock === true;
+        const startQuote = streamState.vtOpenQuoteChar;
         let redacted: string;
         if (scrubberOverride) {
           redacted = scrubberOverride.push(finalInput);
@@ -961,13 +1116,31 @@ export function applyStreamingChunkRedaction(
           if (!streamState.vtLinePushedToScrubber) {
             // Zero bytes of this edited line were pushed to `scrubber` yet, so both live scrubbers
             // retain exact cross-line state from every preceding line without rebuilding.
+            if (wasTruncated) {
+              if (evictedInPem && !startInPem) {
+                scrubber.push('-----BEGIN PRIVATE KEY-----\n');
+              } else if (evictedQuote && evictedQuote !== startQuote) {
+                scrubber.push(`secret=${evictedQuote}${'x'.repeat(4200)}\n`);
+              }
+            }
             redacted = scrubber.push(finalInput);
-            lineStartScrubber.push(finalInput);
             recordCommittedLine(streamState, finalInput, extraSecrets);
+            if (wasTruncated) {
+              streamState.lineStartScrubber = rebuildBackupLineStartScrubber(streamState);
+            } else {
+              lineStartScrubber.push(finalInput);
+            }
           } else {
             // Earlier partial bytes of this line were pushed to `scrubber` before the edit arrived.
             // Push the reconstructed visible line through the clean `lineStartScrubber` checkpoint,
             // promote it to `scrubber`, and re-hydrate a fresh backup checkpoint scrubber.
+            if (wasTruncated) {
+              if (evictedInPem && !startInPem) {
+                lineStartScrubber.push('-----BEGIN PRIVATE KEY-----\n');
+              } else if (evictedQuote && evictedQuote !== startQuote) {
+                lineStartScrubber.push(`secret=${evictedQuote}${'x'.repeat(4200)}\n`);
+              }
+            }
             redacted = lineStartScrubber.push(finalInput);
             streamState.scrubber = lineStartScrubber;
             recordCommittedLine(streamState, finalInput, extraSecrets);
@@ -1012,6 +1185,13 @@ export function flushStreamingChunkRedaction(
     } else {
       const { scrubber, lineStartScrubber } = ensureStreamScrubbers(streamState, extraSecrets);
       const cleanScrubber = streamState.vtLinePushedToScrubber ? lineStartScrubber : scrubber;
+      if (streamState.vtLineTruncated) {
+        if (streamState.vtLineEvictedInPem && !streamState.vtLineStartInPemBlock) {
+          cleanScrubber.push('-----BEGIN PRIVATE KEY-----\n');
+        } else if (streamState.vtLineEvictedQuoteChar && streamState.vtLineEvictedQuoteChar !== streamState.vtOpenQuoteChar) {
+          cleanScrubber.push(`secret=${streamState.vtLineEvictedQuoteChar}${'x'.repeat(4200)}\n`);
+        }
+      }
       const redacted = cleanScrubber.push(plainLine) + cleanScrubber.flush();
       totalFlushed += emitEditedScrubberOutput(streamState, redacted);
       streamState.scrubber = cleanScrubber;

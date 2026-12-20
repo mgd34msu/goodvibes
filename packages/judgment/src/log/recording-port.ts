@@ -239,13 +239,48 @@ function assertLogCurrent(check: (() => void) | undefined): void {
   catch { throw new JudgmentError('rejected', FAILURE_MESSAGES.rejected); }
 }
 
-/** Object-spread semantics, but the admitted assertion accessor is read only once. */
-function captureRequest<Q extends Questions>(request: JudgmentRequest<Q>, check: (() => void) | undefined, inputBinding: JudgmentRequest<Q>['inputBinding']): JudgmentRequest<Q> {
+const CAPTURED_OVERWRITTEN_KEYS = new Set<PropertyKey>([
+  'state',
+  'questions',
+  'sharedContext',
+  'withoutSharedContext',
+  'context',
+  'model',
+]);
+
+/** Object-spread semantics, reading each admitted request accessor at most once. */
+function captureRequest<Q extends Questions>(
+  request: JudgmentRequest<Q>,
+  captured: {
+    readonly assertLogCurrent: (() => void) | undefined;
+    readonly inputBinding: JudgmentRequest<Q>['inputBinding'];
+    readonly captureResult: JudgmentRequest<Q>['captureResult'];
+    readonly conclude: JudgmentRequest<Q>['conclude'];
+    readonly signal: AbortSignal | undefined;
+  },
+): JudgmentRequest<Q> {
   const entries: [PropertyKey, unknown][] = [];
+  let hasSignal = false;
   for (const key of Reflect.ownKeys(request)) {
-    if (Object.prototype.propertyIsEnumerable.call(request, key)) {
-      entries.push([key, key === 'assertLogCurrent' ? check : key === 'inputBinding' ? inputBinding : Reflect.get(request, key)]);
+    if (!Object.prototype.propertyIsEnumerable.call(request, key)) continue;
+    if (CAPTURED_OVERWRITTEN_KEYS.has(key)) continue;
+    if (key === 'assertLogCurrent') {
+      entries.push([key, captured.assertLogCurrent]);
+    } else if (key === 'inputBinding') {
+      entries.push([key, captured.inputBinding]);
+    } else if (key === 'captureResult') {
+      entries.push([key, captured.captureResult]);
+    } else if (key === 'conclude') {
+      entries.push([key, captured.conclude]);
+    } else if (key === 'signal') {
+      hasSignal = true;
+      entries.push([key, captured.signal]);
+    } else {
+      entries.push([key, Reflect.get(request, key)]);
     }
+  }
+  if (!hasSignal && captured.signal !== undefined) {
+    entries.push(['signal', captured.signal]);
   }
   return Object.fromEntries(entries) as unknown as JudgmentRequest<Q>;
 }
@@ -370,7 +405,18 @@ export function withDecisionLog(inner: JudgmentPort, log: DecisionLog, options: 
         requestedModel = identifier(request.model ?? inner.model, true);
         if (requestedModel === undefined) throw new JudgmentError('invalid-request', FAILURE_MESSAGES['invalid-request']);
         checkCancellation(signal);
-        const original = await inner.ask(Object.freeze({ ...captureRequest(request, logAssertion, inputBinding), ...input, context: call.context, model: requestedModel }));
+        const original = await inner.ask(Object.freeze({
+          ...captureRequest(request, {
+            assertLogCurrent: logAssertion,
+            inputBinding,
+            captureResult: resultCapture,
+            conclude,
+            signal,
+          }),
+          ...input,
+          context: call.context,
+          model: requestedModel,
+        }));
         originalResult = original;
         checkCancellation(signal);
         // An owned strict scope must see every original field before the

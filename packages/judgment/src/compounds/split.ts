@@ -25,12 +25,14 @@ export async function splitCompound(
   request: string,
   options: CallOptions = {},
 ): Promise<SplitResult> {
+  options.signal?.throwIfAborted();
   const run = await detector.run(port, request as EntryType, { pattern: 'compound-split', ...options });
   const reading = run.readings.multiple;
   if (reading.verdict !== 'yes') {
     run.recordAction(reading.verdict === 'no' ? 'whole' : 'uncertain');
     return { parts: [request], reading, uncertain: reading.verdict === 'uncertain' };
   }
+  options.signal?.throwIfAborted();
   const parts = await split(request);
   run.recordAction(`split:${parts.length}`);
   return { parts: parts.length > 0 ? parts : [request], reading, uncertain: false };

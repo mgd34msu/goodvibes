@@ -76,6 +76,8 @@ export interface WorkflowRunRecord {
   readonly runId: string;
   readonly workflowId: string;
   readonly projectId?: string | undefined;
+  readonly callerSessionId?: string | undefined;
+  readonly parentRunId?: string | undefined;
   readonly status: WorkflowRunStatus;
   readonly startedAt: number;
   readonly finishedAt: number;
@@ -107,6 +109,10 @@ interface WorkflowExecutionFrame {
   readonly depth: number;
   readonly ancestors: ReadonlySet<string>;
   readonly parentSignal?: AbortSignal | undefined;
+  readonly runId?: string | undefined;
+  readonly parentRunId?: string | undefined;
+  readonly ancestorRunIds?: readonly string[] | undefined;
+  readonly callerSessionId?: string | undefined;
 }
 
 const workflowCallStack = new AsyncLocalStorage<WorkflowExecutionFrame>();
@@ -223,6 +229,9 @@ export interface WorkflowStepRunContext {
   readonly runId: string;
   readonly workflowId: string;
   readonly projectId?: string | undefined;
+  readonly callerSessionId?: string | undefined;
+  readonly parentRunId?: string | undefined;
+  readonly ancestorRunIds?: readonly string[] | undefined;
   readonly priorOutputs: Readonly<Record<string, string>>;
   readonly inputs?: Readonly<Record<string, string>> | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -242,6 +251,8 @@ export type WorkflowToolRunner = (
 
 export interface WorkflowRunOptions {
   readonly projectId?: string | undefined;
+  readonly callerSessionId?: string | undefined;
+  readonly parentRunId?: string | undefined;
   readonly inputs?: Readonly<Record<string, string>> | undefined;
   readonly maxConcurrency?: number | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -320,6 +331,8 @@ interface RawWorkflowRunRow {
   readonly run_id: string;
   readonly workflow_id: string;
   readonly project_id: string | null;
+  readonly caller_session_id: string | null;
+  readonly parent_run_id: string | null;
   readonly status: string;
   readonly started_at: number;
   readonly finished_at: number | null;
@@ -382,6 +395,8 @@ export class WorkflowEngine {
           run_id TEXT PRIMARY KEY,
           workflow_id TEXT NOT NULL,
           project_id TEXT,
+          caller_session_id TEXT,
+          parent_run_id TEXT,
           status TEXT NOT NULL,
           started_at INTEGER NOT NULL,
           finished_at INTEGER,
@@ -433,6 +448,12 @@ export class WorkflowEngine {
       }
       if (!runCols.has('definition_json')) {
         db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN definition_json TEXT');
+      }
+      if (!runCols.has('caller_session_id')) {
+        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN caller_session_id TEXT');
+      }
+      if (!runCols.has('parent_run_id')) {
+        db.exec('ALTER TABLE mod_workflow_runs ADD COLUMN parent_run_id TEXT');
       }
 
       this.loadFromDb();
@@ -789,6 +810,8 @@ export class WorkflowEngine {
       runId: r.run_id,
       workflowId: r.workflow_id,
       ...(r.project_id !== null && r.project_id !== '' ? { projectId: r.project_id } : {}),
+      ...(r.caller_session_id !== null && r.caller_session_id !== '' ? { callerSessionId: r.caller_session_id } : {}),
+      ...(r.parent_run_id !== null && r.parent_run_id !== '' ? { parentRunId: r.parent_run_id } : {}),
       status: r.status as WorkflowRunStatus,
       startedAt: r.started_at,
       finishedAt: r.finished_at ?? r.started_at,
@@ -851,6 +874,8 @@ export class WorkflowEngine {
       runId: existing.runId,
       workflowId: existing.workflowId,
       ...(existing.projectId !== undefined ? { projectId: existing.projectId } : {}),
+      ...(existing.callerSessionId !== undefined ? { callerSessionId: existing.callerSessionId } : {}),
+      ...(existing.parentRunId !== undefined ? { parentRunId: existing.parentRunId } : {}),
       status: 'cancelled',
       startedAt: existing.startedAt,
       finishedAt: now,
@@ -952,12 +977,22 @@ export class WorkflowEngine {
       this.runs[idx] = record;
     } else {
       this.runs.unshift(record);
-      if (this.runs.length > MAX_RETAINED_RUNS) {
-        const dropped = this.runs.splice(MAX_RETAINED_RUNS);
-        for (const d of dropped) {
-          this.runDefinitions.delete(d.runId);
+    }
+    // Bound only terminal runs in memory; NEVER evict active ('running' | 'waiting_approval' | 'interrupted') runs or their immutable definition snapshots
+    let terminalSeen = 0;
+    for (let i = 0; i < this.runs.length; ) {
+      const entry = this.runs[i]!;
+      if (isTerminalWorkflowRunStatus(entry.status)) {
+        terminalSeen += 1;
+        if (terminalSeen > MAX_RETAINED_RUNS) {
+          this.runs.splice(i, 1);
+          if (!this.activeRunPromises.has(entry.runId) && !this.activeControllers.has(entry.runId)) {
+            this.runDefinitions.delete(entry.runId);
+          }
+          continue;
         }
       }
+      i += 1;
     }
   }
 
@@ -977,11 +1012,13 @@ export class WorkflowEngine {
         : null;
       this.db.query(`
         INSERT INTO mod_workflow_runs (
-          run_id, workflow_id, project_id, status, started_at, finished_at, results_json, context_json, pending_approvals_json, max_concurrency, definition_json
+          run_id, workflow_id, project_id, caller_session_id, parent_run_id, status, started_at, finished_at, results_json, context_json, pending_approvals_json, max_concurrency, definition_json
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET
           project_id = COALESCE(excluded.project_id, mod_workflow_runs.project_id),
+          caller_session_id = COALESCE(mod_workflow_runs.caller_session_id, excluded.caller_session_id),
+          parent_run_id = COALESCE(mod_workflow_runs.parent_run_id, excluded.parent_run_id),
           status = excluded.status,
           finished_at = excluded.finished_at,
           results_json = excluded.results_json,
@@ -992,6 +1029,8 @@ export class WorkflowEngine {
         record.runId,
         record.workflowId,
         record.projectId ?? null,
+        record.callerSessionId ?? null,
+        record.parentRunId ?? null,
         record.status,
         record.startedAt,
         isActive ? null : record.finishedAt,
@@ -1001,21 +1040,28 @@ export class WorkflowEngine {
         maxConcurrency ?? null,
         definitionJson,
       );
-      // Bound retained runs per workflow and cascade-delete orphaned step & checkpoint rows
+      // Bound ONLY terminal retained runs per workflow and cascade-delete their orphaned step & checkpoint rows;
+      // NEVER prune active ('running', 'waiting_approval', 'interrupted') runs or evict their immutable snapshots.
       const pruned = this.db.query<{ run_id: string }, [string, string, number]>(`
         SELECT run_id FROM mod_workflow_runs
         WHERE workflow_id = ?
+          AND status IN ('completed', 'failed', 'cancelled')
           AND run_id NOT IN (
-            SELECT run_id FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?
+            SELECT run_id FROM mod_workflow_runs
+            WHERE workflow_id = ?
+              AND status IN ('completed', 'failed', 'cancelled')
+            ORDER BY started_at DESC, rowid DESC LIMIT ?
           )
       `).all(record.workflowId, record.workflowId, MAX_RETAINED_RUNS);
       if (pruned.length > 0) {
         const tx = this.db.transaction(() => {
           for (const p of pruned) {
-            this.runDefinitions.delete(p.run_id);
+            if (!this.activeRunPromises.has(p.run_id) && !this.activeControllers.has(p.run_id)) {
+              this.runDefinitions.delete(p.run_id);
+            }
             this.db!.query('DELETE FROM mod_workflow_step_checkpoints WHERE run_id = ?').run(p.run_id);
             this.db!.query('DELETE FROM mod_workflow_step_runs WHERE run_id = ?').run(p.run_id);
-            this.db!.query('DELETE FROM mod_workflow_runs WHERE run_id = ?').run(p.run_id);
+            this.db!.query("DELETE FROM mod_workflow_runs WHERE run_id = ? AND status IN ('completed', 'failed', 'cancelled')").run(p.run_id);
           }
         });
         tx();
@@ -1082,7 +1128,53 @@ export class WorkflowEngine {
     }
   }
 
-  private assertExecutionAllowed(workflowId: string): WorkflowExecutionFrame {
+  private collectAncestorRunIds(parentRunId: string | undefined, frameAncestors?: readonly string[]): readonly string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (id: string | undefined): void => {
+      const trimmed = id?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      out.push(trimmed);
+    };
+    for (const id of frameAncestors ?? []) {
+      add(id);
+    }
+    if (parentRunId) {
+      const chain: string[] = [];
+      let cur: string | undefined = parentRunId.trim() || undefined;
+      let hops = 0;
+      const visited = new Set<string>();
+      while (cur && !visited.has(cur) && hops < this.maxRecursionDepth + 4) {
+        visited.add(cur);
+        chain.push(cur);
+        hops += 1;
+        let nextParent: string | undefined;
+        if (this.db) {
+          try {
+            const row = this.db.query<{ parent_run_id: string | null }, [string]>(
+              'SELECT parent_run_id FROM mod_workflow_runs WHERE run_id = ?',
+            ).get(cur);
+            nextParent = row?.parent_run_id?.trim() || undefined;
+          } catch {
+            nextParent = undefined;
+          }
+        } else {
+          nextParent = this.runs.find((r) => r.runId === cur)?.parentRunId?.trim() || undefined;
+        }
+        cur = nextParent;
+      }
+      for (let i = chain.length - 1; i >= 0; i -= 1) {
+        add(chain[i]);
+      }
+    }
+    return out;
+  }
+
+  private assertExecutionAllowed(
+    workflowId: string,
+    opts?: { readonly callerSessionId?: string | undefined; readonly parentRunId?: string | undefined },
+  ): WorkflowExecutionFrame {
     if (this.activeRunPromises.size >= this.maxConcurrentRuns) {
       throw new Error(
         `Maximum concurrent workflow runs (${this.maxConcurrentRuns}) reached; wait for an active run to finish`,
@@ -1102,10 +1194,19 @@ export class WorkflowEngine {
     }
     const nextAncestors = new Set<string>(parentFrame?.ancestors ?? []);
     nextAncestors.add(workflowId);
+    const effectiveParentRunId = opts?.parentRunId?.trim() || parentFrame?.runId?.trim() || undefined;
+    const effectiveCallerSessionId = opts?.callerSessionId?.trim() || parentFrame?.callerSessionId?.trim() || undefined;
+    const inheritedRunAncestors = this.collectAncestorRunIds(
+      effectiveParentRunId,
+      parentFrame?.ancestorRunIds,
+    );
     return {
       depth: nextDepth,
       ancestors: nextAncestors,
       ...(parentFrame?.parentSignal ? { parentSignal: parentFrame.parentSignal } : {}),
+      ...(effectiveParentRunId ? { parentRunId: effectiveParentRunId } : {}),
+      ...(inheritedRunAncestors.length > 0 ? { ancestorRunIds: inheritedRunAncestors } : {}),
+      ...(effectiveCallerSessionId ? { callerSessionId: effectiveCallerSessionId } : {}),
     };
   }
 
@@ -1126,7 +1227,10 @@ export class WorkflowEngine {
     this.loadFromDb();
     const liveDef = this.defs.get(workflowId);
     if (!liveDef) throw new Error(`Unknown workflow: ${workflowId}`);
-    const frame = this.assertExecutionAllowed(liveDef.id);
+    const frame = this.assertExecutionAllowed(liveDef.id, {
+      callerSessionId: opts?.callerSessionId,
+      parentRunId: opts?.parentRunId,
+    });
     const def = snapshotWorkflowDefinition(liveDef);
     const ordered = sortWorkflowSteps(def.steps);
     const runId = `wfrun_${randomUUID().slice(0, 10)}`;
@@ -1146,6 +1250,8 @@ export class WorkflowEngine {
       runId,
       workflowId,
       ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
+      ...(frame.callerSessionId !== undefined ? { callerSessionId: frame.callerSessionId } : {}),
+      ...(frame.parentRunId !== undefined ? { parentRunId: frame.parentRunId } : {}),
       status: 'running',
       startedAt,
       finishedAt: startedAt,
@@ -1196,10 +1302,17 @@ export class WorkflowEngine {
       if (parentSignal.aborted) controller.abort(parentSignal.reason);
       else parentSignal.addEventListener('abort', onParentAbort, { once: true });
     }
+    const effectiveCallerSessionId = opts?.callerSessionId?.trim() || executionFrame?.callerSessionId?.trim() || undefined;
+    const effectiveParentRunId = opts?.parentRunId?.trim() || executionFrame?.parentRunId?.trim() || undefined;
+    const effectiveAncestorRunIds = this.collectAncestorRunIds(effectiveParentRunId, executionFrame?.ancestorRunIds);
     const stepFrame: WorkflowExecutionFrame = {
       depth: executionFrame?.depth ?? 1,
       ancestors: executionFrame?.ancestors ?? new Set<string>([def.id]),
       parentSignal: controller.signal,
+      runId,
+      ...(effectiveParentRunId ? { parentRunId: effectiveParentRunId } : {}),
+      ...(effectiveAncestorRunIds.length > 0 ? { ancestorRunIds: effectiveAncestorRunIds } : {}),
+      ...(effectiveCallerSessionId ? { callerSessionId: effectiveCallerSessionId } : {}),
     };
     this.activeControllers.set(runId, controller);
 
@@ -1290,6 +1403,9 @@ export class WorkflowEngine {
               runId,
               workflowId: def.id,
               ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
+              ...(effectiveCallerSessionId !== undefined ? { callerSessionId: effectiveCallerSessionId } : {}),
+              ...(effectiveParentRunId !== undefined ? { parentRunId: effectiveParentRunId } : {}),
+              ...(effectiveAncestorRunIds.length > 0 ? { ancestorRunIds: effectiveAncestorRunIds } : {}),
               priorOutputs: { ...outputs },
               ...(opts?.inputs ? { inputs: opts.inputs } : {}),
               signal: controller.signal,
@@ -1466,6 +1582,8 @@ export class WorkflowEngine {
                   runId,
                   workflowId: def.id,
                   ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
+                  ...(effectiveCallerSessionId !== undefined ? { callerSessionId: effectiveCallerSessionId } : {}),
+                  ...(effectiveParentRunId !== undefined ? { parentRunId: effectiveParentRunId } : {}),
                   status: 'running',
                   startedAt,
                   finishedAt: startedAt,
@@ -1616,6 +1734,8 @@ export class WorkflowEngine {
       runId,
       workflowId: def.id,
       ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
+      ...(effectiveCallerSessionId !== undefined ? { callerSessionId: effectiveCallerSessionId } : {}),
+      ...(effectiveParentRunId !== undefined ? { parentRunId: effectiveParentRunId } : {}),
       status: finalStatus,
       startedAt,
       finishedAt: Date.now(),
@@ -1723,7 +1843,12 @@ export class WorkflowEngine {
     if (!targetStep || targetStep.status !== 'waiting_approval') {
       throw new Error(`Step "${input.stepId}" is not awaiting approval on run "${input.runId}"`);
     }
-    const frame = this.assertExecutionAllowed(existing.workflowId);
+    const effectiveCallerSessionId = opts?.callerSessionId ?? existing.callerSessionId;
+    const effectiveParentRunId = opts?.parentRunId ?? existing.parentRunId;
+    const frame = this.assertExecutionAllowed(existing.workflowId, {
+      callerSessionId: effectiveCallerSessionId,
+      parentRunId: effectiveParentRunId,
+    });
 
     const stepDef = ordered.find((s) => s.id === input.stepId);
     const declaredChoices = stepDef?.choices?.filter((c) => c.trim().length > 0);
@@ -1792,6 +1917,8 @@ export class WorkflowEngine {
     const mergedOpts: WorkflowRunOptions = {
       ...opts,
       ...(existing.projectId !== undefined ? { projectId: opts?.projectId ?? existing.projectId } : {}),
+      ...(effectiveCallerSessionId !== undefined ? { callerSessionId: effectiveCallerSessionId } : {}),
+      ...(effectiveParentRunId !== undefined ? { parentRunId: effectiveParentRunId } : {}),
       ...(existing.inputs !== undefined ? { inputs: opts?.inputs ?? existing.inputs } : {}),
       ...(runRow?.max_concurrency ? { maxConcurrency: opts?.maxConcurrency ?? runRow.max_concurrency } : {}),
     };
@@ -1800,6 +1927,8 @@ export class WorkflowEngine {
       runId: existing.runId,
       workflowId: existing.workflowId,
       ...(mergedOpts.projectId !== undefined ? { projectId: mergedOpts.projectId } : {}),
+      ...(mergedOpts.callerSessionId !== undefined ? { callerSessionId: mergedOpts.callerSessionId } : {}),
+      ...(mergedOpts.parentRunId !== undefined ? { parentRunId: mergedOpts.parentRunId } : {}),
       status: 'running',
       startedAt: existing.startedAt,
       finishedAt: existing.startedAt,
@@ -1849,7 +1978,12 @@ export class WorkflowEngine {
     if (existing.status !== 'interrupted') {
       throw new Error(`Workflow run "${runId}" is not interrupted (status: ${existing.status})`);
     }
-    const frame = this.assertExecutionAllowed(existing.workflowId);
+    const effectiveCallerSessionId = opts?.callerSessionId ?? existing.callerSessionId;
+    const effectiveParentRunId = opts?.parentRunId ?? existing.parentRunId;
+    const frame = this.assertExecutionAllowed(existing.workflowId, {
+      callerSessionId: effectiveCallerSessionId,
+      parentRunId: effectiveParentRunId,
+    });
     const def = this.resolveRunDefinition(existing.runId, existing.workflowId);
     if (!def) throw new Error(`Unknown workflow: ${existing.workflowId}`);
     const ordered = sortWorkflowSteps(def.steps);
@@ -1872,6 +2006,8 @@ export class WorkflowEngine {
     const mergedOpts: WorkflowRunOptions = {
       ...opts,
       ...(existing.projectId !== undefined ? { projectId: opts?.projectId ?? existing.projectId } : {}),
+      ...(effectiveCallerSessionId !== undefined ? { callerSessionId: effectiveCallerSessionId } : {}),
+      ...(effectiveParentRunId !== undefined ? { parentRunId: effectiveParentRunId } : {}),
       ...(existing.inputs !== undefined ? { inputs: opts?.inputs ?? existing.inputs } : {}),
       ...(runRow?.max_concurrency ? { maxConcurrency: opts?.maxConcurrency ?? runRow.max_concurrency } : {}),
     };
@@ -1893,6 +2029,8 @@ export class WorkflowEngine {
       runId: existing.runId,
       workflowId: existing.workflowId,
       ...(mergedOpts.projectId !== undefined ? { projectId: mergedOpts.projectId } : {}),
+      ...(mergedOpts.callerSessionId !== undefined ? { callerSessionId: mergedOpts.callerSessionId } : {}),
+      ...(mergedOpts.parentRunId !== undefined ? { parentRunId: mergedOpts.parentRunId } : {}),
       status: 'running',
       startedAt: existing.startedAt,
       finishedAt: existing.startedAt,
@@ -2234,6 +2372,7 @@ export function createWorkflowsModule(
           const parsed = i as { workflowId: string; projectId?: string; inputs?: Record<string, string> };
           const run = await active.run(parsed.workflowId, defaultRunner, {
             projectId: parsed.projectId,
+            ...(toolCtx?.sessionId ? { callerSessionId: toolCtx.sessionId } : {}),
             inputs: parsed.inputs,
             toolRunner: options?.toolRunner,
           });

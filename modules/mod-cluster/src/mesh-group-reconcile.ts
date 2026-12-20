@@ -25,7 +25,12 @@ import {
   type ConfigReplicaState,
   type SealedConfigSecretBundle,
 } from './config-replication.ts';
-import { isValidElectionMessage, type ElectionMessage } from './election.ts';
+import {
+  isSurfaceId,
+  isValidElectionMessage,
+  MAX_CATCHUP_FENCING_TOKEN,
+  type ElectionMessage,
+} from './election.ts';
 import {
   isValidEd25519PublicPem,
   isValidX25519PublicPem,
@@ -398,6 +403,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
     }
     const memberEntry = this.findActiveMemberEntry(peerId);
     if (!memberEntry) return;
+    this.fencingSyncEligiblePeers.add(peerId);
     const agreementPublicPem =
       typeof memberEntry.state.agreementPublicPem === 'string' ? memberEntry.state.agreementPublicPem : '';
     const activeKey = this.keyring.getCurrentKey();
@@ -425,6 +431,14 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         : {}),
     });
     this.broadcastSignedAuthorityDelta(delta, peerId);
+    const fencingTokens = this.collectCurrentFencingTokens();
+    if (activeKey && !activeKey.revoked && Object.keys(fencingTokens).length > 0) {
+      try {
+        this.broadcastEnvelope('election.fencing.sync', { fencingTokens }, peerId);
+      } catch {
+        // isolate non-fatal fencing sync envelope errors
+      }
+    }
     if (this.synced && Object.keys(this.configState.entries).length > 0) {
       this.sendConfigSnapshot(peerId);
     }
@@ -1111,6 +1125,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       this.pendingPeerChallenges.delete(peerId);
       this.pendingOutboundClientChallenges.delete(peerId);
       this.pendingConfigSnapshotPeers.delete(peerId);
+      this.fencingSyncEligiblePeers.delete(peerId);
       this.transport?.revokePeerAuth?.(peerId);
     }
     if (forcedRotationDelta) {
@@ -1130,6 +1145,8 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       !this.isMemberRevoked(this.nodeId)
     ) {
       this.initElection();
+    } else if (authorityChanged && this.election) {
+      this.election.refreshPeerVersions();
     }
 
     if (!this.disposed && this.material && this.authority && !this.isMemberRevoked(this.nodeId)) {
@@ -1774,6 +1791,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       | { readonly secretKey: string; readonly value: string; readonly revision: number; readonly origin: string }
       | null
       | undefined;
+    let validatedFencingSync: Record<string, number> | undefined;
 
     switch (env.kind) {
       case 'election': {
@@ -1787,6 +1805,51 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
           this.lastRejectionReason = `Rejected election frame with spoofed nodeId "${env.payload.nodeId}" (expected "${env.senderId}")`;
           return;
         }
+        break;
+      }
+      case 'election.fencing.sync': {
+        const rawSync = env.payload as Record<string, unknown> | null | undefined;
+        if (!rawSync || typeof rawSync !== 'object' || Array.isArray(rawSync)) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = 'Rejected malformed election.fencing.sync payload';
+          return;
+        }
+        for (const key of Object.getOwnPropertyNames(rawSync)) {
+          if (key !== 'fencingTokens') {
+            this.rejectedFrames += 1;
+            this.lastRejectionReason = `Unexpected property "${key}" on election.fencing.sync payload`;
+            return;
+          }
+        }
+        const rawTokens = rawSync.fencingTokens;
+        if (!rawTokens || typeof rawTokens !== 'object' || Array.isArray(rawTokens)) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = 'Malformed fencingTokens in election.fencing.sync payload';
+          return;
+        }
+        const entries = Object.entries(rawTokens as Record<string, unknown>);
+        if (entries.length > 256) {
+          this.rejectedFrames += 1;
+          this.lastRejectionReason = 'Oversized fencingTokens map in election.fencing.sync payload';
+          return;
+        }
+        const parsedTokens: Record<string, number> = {};
+        for (const [surfaceId, rawToken] of entries) {
+          if (
+            !isSurfaceId(surfaceId) ||
+            isPrototypeAuthorityKey(surfaceId) ||
+            typeof rawToken !== 'number' ||
+            !Number.isSafeInteger(rawToken) ||
+            rawToken < 1 ||
+            rawToken > MAX_CATCHUP_FENCING_TOKEN
+          ) {
+            this.rejectedFrames += 1;
+            this.lastRejectionReason = `Invalid fencingToken entry "${surfaceId}" in election.fencing.sync payload`;
+            return;
+          }
+          parsedTokens[surfaceId] = rawToken;
+        }
+        validatedFencingSync = parsedTokens;
         break;
       }
       case 'config.delta': {
@@ -1954,6 +2017,14 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
             applyFailed = true;
             this.rejectedFrames += 1;
             this.lastRejectionReason = err instanceof Error ? err.message : 'Election message dispatch failed';
+          }
+          break;
+        }
+        case 'election.fencing.sync': {
+          if (validatedFencingSync && this.fencingSyncEligiblePeers.delete(env.senderId)) {
+            for (const [surfaceId, token] of Object.entries(validatedFencingSync)) {
+              this.election?.syncFencingToken(surfaceId, token, { onlyWhenNotHolding: true });
+            }
           }
           break;
         }

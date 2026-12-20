@@ -595,4 +595,215 @@ describe('fleet', () => {
       sink.close();
     }
   });
+
+  test('enforces killed/interrupted tombstone and non-steerable invariants across fleet.register/upsertNode and refuses setAttention on terminal nodes', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      let steerCalls = 0;
+      const fleet = new FleetCoordinator(sink, {
+        onKillNode: () => {},
+        onInterruptNode: () => {},
+        onSteerNode: async () => {
+          steerCalls += 1;
+          return true;
+        },
+        onResumeNode: async () => true,
+        onPauseNode: () => {},
+      });
+      const unsub = sink.subscribe((env) => {
+        if (env.event.type === 'fleet.upserted' || env.event.type === 'fleet.removed') {
+          fleet.syncFromEvent(env.event);
+        }
+      });
+      try {
+        const mod = createFleetModule(fleet);
+        const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+        mod.setup({
+          registerRpc: (def) => {
+            rpcs.set(def.method, async (input) => await def.handler(def.inputSchema.parse(input)));
+          },
+          registerTool: () => {},
+          publishEvent: (event, sessionId) => ({ seq: 0, eventId: 'test', ts: Date.now(), event, ...(sessionId ? { sessionId } : {}) }),
+        });
+
+        // Create session node + sibling subagent bound to S1
+        const sess = fleet.upsertNode({
+          id: 'session:S1',
+          sessionId: 'S1',
+          label: 'Owner Session',
+          kind: 'session',
+          state: 'running',
+        });
+        const sub = fleet.upsertNode({
+          id: 'sub_S1',
+          sessionId: 'S1',
+          label: 'Child Subagent',
+          kind: 'subagent',
+          state: 'running',
+        });
+
+        // fleet.register cannot create new session nodes or target engine-managed session:/turn_ prefixes
+        await expect(
+          rpcs.get('fleet.register')!({ label: 'Spoof Session', kind: 'session', sessionId: 'S1', state: 'running' }),
+        ).rejects.toThrow(/engine-managed/i);
+        await expect(
+          rpcs.get('fleet.register')!({ id: 'session:S2', label: 'Spoof', kind: 'subagent', sessionId: 'S2', state: 'running' }),
+        ).rejects.toThrow(/reserved engine-managed prefix/i);
+        await expect(
+          rpcs.get('fleet.register')!({ id: 'turn_123', label: 'Spoof Turn', kind: 'subagent', sessionId: 'S2', state: 'running' }),
+        ).rejects.toThrow(/reserved engine-managed prefix/i);
+
+        // Operator kills session:S1
+        fleet.killNode(sess.id);
+        expect(fleet.isSessionTerminated('S1')).toBe(true);
+
+        // Existing sibling subagent bound to killed S1 immediately becomes non-steerable
+        expect(fleet.getProcessNode(sub.id)?.capabilities.steerable).toBe(false);
+        await expect(fleet.steerNodeAsync(sub.id, 'bypass')).rejects.toThrow(/terminated session|not steerable/i);
+        expect(() => fleet.steerNode(sub.id, 'bypass')).toThrow(/terminated session|not steerable/i);
+        expect(steerCalls).toBe(0);
+
+        // setAttention on already-terminal killed/done nodes MUST NOT stamp needsAttention
+        fleet.setAttention(sess.id, { reason: 'approval', detail: 'rm -rf /' });
+        expect(fleet.getProcessNode(sess.id)?.needsAttention).toBeUndefined();
+        fleet.finishNode(sub.id, 'done');
+        fleet.setAttention(sub.id, { reason: 'approval', detail: 'approve me' });
+        expect(fleet.getProcessNode(sub.id)?.needsAttention).toBeUndefined();
+
+        // Registering a fresh subagent or upserting session/subagent for terminated S1 MUST fail (both before & after clean)
+        await expect(
+          rpcs.get('fleet.register')!({ label: 'Revive Sub', kind: 'subagent', sessionId: 'S1', state: 'running' }),
+        ).rejects.toThrow(/terminated session/i);
+        expect(() =>
+          fleet.upsertNode({ id: 'session:S1', kind: 'session', sessionId: 'S1', label: 'Revive', state: 'running' }),
+        ).toThrow(/terminated session/i);
+
+        fleet.cleanFinishedNodes();
+        expect(fleet.isSessionTerminated('S1')).toBe(true);
+
+        await expect(
+          rpcs.get('fleet.register')!({ id: 'fresh_sub', label: 'Revive After Clean', kind: 'subagent', sessionId: 'S1', state: 'running' }),
+        ).rejects.toThrow(/terminated session/i);
+        expect(() =>
+          fleet.upsertNode({ id: 'session:S1', kind: 'session', sessionId: 'S1', label: 'Revive After Clean', state: 'running' }),
+        ).toThrow(/terminated session/i);
+        expect(fleet.isSessionTerminated('S1')).toBe(true);
+      } finally {
+        unsub();
+      }
+    } finally {
+      sink.close();
+    }
+  });
+
+  test('redacts inline/vault secrets in recordActivity and filters/redacts fleet reads by principal tier', async () => {
+    const sink = new EventSink(':memory:');
+    try {
+      const vaultToken = 'custom-vault-secret-xyz987';
+      const ghToken = `${'ghp'}_${'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'}`;
+      const fleet = new FleetCoordinator(sink, {
+        redactText: (t) => t.replaceAll(vaultToken, '[REDACTED_VAULT]'),
+      });
+
+      const sessNode = fleet.upsertNode({
+        id: 'session:S_A',
+        sessionId: 'S_A',
+        label: `Owner session /Users/alice ${vaultToken}`,
+        kind: 'session',
+        state: 'running',
+      });
+      fleet.recordActivity(sessNode.id, {
+        kind: 'tool',
+        toolName: 'exec',
+        text: `curl -H "Authorization: Bearer supersecretbearer1234" ${ghToken} ${vaultToken} /Users/alice`,
+      });
+      fleet.setAttention(sessNode.id, {
+        reason: 'approval',
+        detail: `Run secret command with ${vaultToken} for alice@example.com`,
+      });
+      fleet.recordUsage(sessNode.id, { inputTokens: 100, outputTokens: 50, costUsd: 0.01, costSource: 'provider' });
+
+      // Host /proc observed process + background service + other session
+      fleet.syncObservedExternalProcesses([
+        { pid: 4242, driverId: 'codex', command: 'codex', label: 'Observed Codex (/Users/alice)' },
+      ]);
+      fleet.upsertNode({
+        id: 'svc_heartbeat',
+        label: 'Daemon heartbeat',
+        kind: 'background-service',
+        isBackgroundService: true,
+        state: 'idle',
+      });
+      const otherSess = fleet.upsertNode({
+        id: 'session:S_B',
+        sessionId: 'S_B',
+        label: 'Other Session',
+        kind: 'session',
+        state: 'running',
+      });
+      fleet.recordUsage(otherSess.id, { inputTokens: 500, outputTokens: 200, costUsd: 0.05, costSource: 'provider' });
+
+      // 1. Direct recordActivity/setAttention/upsertNode scrubbed secrets before persistence/projection
+      const ownerNode = fleet.getProcessNode(sessNode.id)!;
+      expect(ownerNode.label).not.toContain(vaultToken);
+      expect(ownerNode.activity?.text).not.toContain(vaultToken);
+      expect(ownerNode.activity?.text).not.toContain(ghToken);
+      expect(ownerNode.activity?.text).not.toContain('supersecretbearer1234');
+      expect(ownerNode.needsAttention?.detail).not.toContain(vaultToken);
+
+      // 2. Peer principal filtering: hides obs_*, svc_*, background services, approval details, and applies export redaction
+      const exportRedact = (t: string): string =>
+        t.replaceAll('/Users/alice', '[HOME]').replaceAll('alice@example.com', '[EMAIL]');
+      let activeFilter: {
+        readonly isPeer?: boolean;
+        readonly hideApprovalDetails?: boolean;
+        readonly sessionId?: string;
+        readonly redactText?: (t: string) => string;
+      } = {
+        isPeer: true,
+        hideApprovalDetails: true,
+        redactText: exportRedact,
+      };
+      const mod = createFleetModule(fleet, { resolveReadFilter: () => activeFilter });
+      const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+      mod.setup({
+        registerRpc: (def) => {
+          rpcs.set(def.method, async (input) => await def.handler(def.inputSchema.parse(input)));
+        },
+        registerTool: () => {},
+        publishEvent: (event, sessionId) => ({ seq: 0, eventId: 'test', ts: Date.now(), event, ...(sessionId ? { sessionId } : {}) }),
+      });
+
+      const peerList = (await rpcs.get('fleet.list')!({ includeBackground: true })) as { nodes: Array<{ id: string; label: string }> };
+      expect(peerList.nodes.map((n) => n.id).sort()).toEqual(['session:S_A', 'session:S_B']);
+      expect(peerList.nodes.some((n) => n.id.startsWith('obs_') || n.id.startsWith('svc_'))).toBe(false);
+      expect(JSON.stringify(peerList)).not.toContain('/Users/alice');
+
+      const peerInspect = (await rpcs.get('fleet.inspect')!({ includeBackground: true })) as {
+        nodes: Array<{ id: string; needsAttention?: unknown; observedPid?: number; activity?: { text: string } }>;
+        aggregate: { usage: { inputTokens: number } };
+      };
+      expect(peerInspect.nodes.map((n) => n.id).sort()).toEqual(['session:S_A', 'session:S_B']);
+      expect(peerInspect.nodes.every((n) => n.needsAttention === undefined && n.observedPid === undefined)).toBe(true);
+      expect(JSON.stringify(peerInspect)).not.toContain('/Users/alice');
+      expect(JSON.stringify(peerInspect)).not.toContain('alice@example.com');
+
+      // 3. Session-scoped non-admin principal: only sees S_A, recomputes aggregate strictly from S_A, and hides approval details
+      activeFilter = {
+        hideApprovalDetails: true,
+        sessionId: 'S_A',
+        redactText: exportRedact,
+      };
+      const scopedInspect = (await rpcs.get('fleet.inspect')!({ includeBackground: true })) as {
+        nodes: Array<{ id: string; needsAttention?: unknown }>;
+        aggregate: { usage: { inputTokens: number }; costUsd: number | null };
+      };
+      expect(scopedInspect.nodes.map((n) => n.id)).toEqual(['session:S_A']);
+      expect(scopedInspect.nodes[0]?.needsAttention).toBeUndefined();
+      expect(scopedInspect.aggregate.usage.inputTokens).toBe(100);
+      expect(scopedInspect.aggregate.costUsd).toBe(0.01);
+    } finally {
+      sink.close();
+    }
+  });
 });

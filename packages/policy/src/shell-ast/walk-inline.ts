@@ -181,8 +181,8 @@ export function handleInlineInterpreter(
                                 lang: 'julia',
                                 shortChars: new Set(['e', 'E']),
                                 longFlags: new Set(['--eval', '--print']),
-                                otherValueShorts: new Set(['p', 't', 'O']),
-                                otherValueLongs: new Set(['--project', '--procs', '--threads']),
+                                otherValueShorts: new Set(['p', 't', 'O', 'H', 'J', 'C', 'g']),
+                                otherValueLongs: new Set(['--project', '--procs', '--threads', '--home', '--sysimage', '--cpu-target']),
                                 preloadShorts: new Set(['L']),
                                 preloadLongs: new Set(['--load']),
                               }
@@ -191,7 +191,7 @@ export function handleInlineInterpreter(
                                   lang: 'groovy',
                                   shortChars: new Set(['e']),
                                   longFlags: new Set<string>(),
-                                  otherValueShorts: new Set(['c', 'd', 'l']),
+                                  otherValueShorts: new Set(['c', 'd', 'l', 'D']),
                                   otherValueLongs: new Set(['--encoding', '--classpath']),
                                 }
                               : isElixirProg
@@ -216,7 +216,7 @@ export function handleInlineInterpreter(
                                         lang: 'scheme',
                                         shortChars: new Set(['c']),
                                         longFlags: new Set<string>(),
-                                        otherValueShorts: new Set(['e', 's', 'L']),
+                                        otherValueShorts: new Set(['e', 's', 'L', 'C', 'x']),
                                         otherValueLongs: new Set(['--use-srfi']),
                                         preloadShorts: new Set(['l']),
                                       }
@@ -225,7 +225,7 @@ export function handleInlineInterpreter(
                                           lang: 'racket',
                                           shortChars: new Set(['e']),
                                           longFlags: new Set(['--eval']),
-                                          otherValueShorts: new Set(['l']),
+                                          otherValueShorts: new Set(['l', 'S', 'X', 'G', 'A', 'C', 'I', 'p', 'u']),
                                           otherValueLongs: new Set<string>(),
                                           preloadShorts: new Set(['f', 't', 'r']),
                                           preloadLongs: new Set(['--load', '--require']),
@@ -336,6 +336,35 @@ export function handleInlineInterpreter(
       }
     };
 
+    const inspectPhpDefineWord = (valWord: ShellWord): void => {
+      if (valWord.built) {
+        noteUnread(`php -d uses dynamic ini directive "${valWord.value}"`);
+      }
+      const eq = valWord.value.indexOf('=');
+      if (eq <= 0) return;
+      const key = valWord.value.slice(0, eq).trim().toLowerCase();
+      const rawVal = valWord.value.slice(eq + 1).trim();
+      const unquoted =
+        (rawVal.startsWith('"') && rawVal.endsWith('"')) || (rawVal.startsWith("'") && rawVal.endsWith("'"))
+          ? rawVal.slice(1, -1)
+          : rawVal;
+      if (key === 'auto_prepend_file' || key === 'auto_append_file') {
+        if (unquoted.length > 0 && unquoted.toLowerCase() !== 'none') {
+          inspectScriptFile(
+            { raw: unquoted, value: unquoted, built: valWord.built, substitutions: valWord.substitutions },
+            interpState,
+            depth,
+            false,
+            interpPiped,
+            false,
+            'php',
+          );
+        }
+      } else if (key === 'extension' || key === 'zend_extension') {
+        noteUnread(`php -d ${key} loads external extension "${unquoted}"`);
+      }
+    };
+
     try {
     for (let ci = 0; ci < rest.length; ci += 1) {
       const w = rest[ci]!;
@@ -380,31 +409,57 @@ export function handleInlineInterpreter(
         continue;
       }
       if (isPwshProg) {
-        const pwshOpt = /^--?([A-Za-z]+)(?:[=:]|$)/.exec(w.value)?.[1]?.toLowerCase();
-        const isPwshCodeFlag =
+        const pwshOpt = /^--?([A-Za-z?]+)(?:[=:]|$)/.exec(w.value)?.[1]?.toLowerCase();
+        const sepIdx = w.value.search(/[=:]/);
+        const isPwshCommand =
+          pwshOpt !== undefined && (pwshOpt === 'c' || (pwshOpt.length >= 2 && 'command'.startsWith(pwshOpt)));
+        const isPwshEncoded =
           pwshOpt !== undefined
-          && (
-            pwshOpt === 'ec'
-            || 'command'.startsWith(pwshOpt)
-            || 'encodedcommand'.startsWith(pwshOpt)
-          );
-        if (isPwshCodeFlag) {
+          && (pwshOpt === 'e' || pwshOpt === 'ec' || (pwshOpt.length >= 2 && 'encodedcommand'.startsWith(pwshOpt)));
+        if (isPwshCommand) {
           sawInlineCode = true;
-          const sepIdx = w.value.search(/[=:]/);
+          const cmdParts: string[] = [];
           if (sepIdx > 0) {
-            const code = w.value.slice(sepIdx + 1);
             if (w.built) noteUnread(`${prog} ${w.value.slice(0, sepIdx)} executes dynamic code`);
-            if (code.trim()) visitor?.onCode?.({ language: 'powershell', code });
+            cmdParts.push(w.value.slice(sepIdx + 1));
+          }
+          for (let pj = ci + 1; pj < rest.length; pj += 1) {
+            const pw = rest[pj]!;
+            if (pw.built) noteUnread(`${prog} ${w.value} executes dynamic code`);
+            cmdParts.push(pw.value);
+          }
+          const joined = cmdParts.join(' ').trim();
+          if (joined) visitor?.onCode?.({ language: 'powershell', code: joined });
+          break;
+        }
+        if (isPwshEncoded) {
+          sawInlineCode = true;
+          let encVal = '';
+          if (sepIdx > 0) {
+            if (w.built) noteUnread(`${prog} ${w.value.slice(0, sepIdx)} executes dynamic code`);
+            encVal = w.value.slice(sepIdx + 1);
           } else if (ci + 1 < rest.length) {
             const codeWord = rest[ci + 1]!;
             if (codeWord.built) noteUnread(`${prog} ${w.value} executes dynamic code`);
-            if (codeWord.value.trim()) visitor?.onCode?.({ language: 'powershell', code: codeWord.value });
+            encVal = codeWord.value;
             ci += 1;
+          }
+          if (encVal.trim()) {
+            visitor?.onCode?.({ language: 'powershell', code: encVal });
+            if (/^[A-Za-z0-9+/=]+$/.test(encVal.trim()) && encVal.trim().length >= 4) {
+              try {
+                const decoded = Buffer.from(encVal.trim(), 'base64').toString('utf16le').replace(/\0/g, '').trim();
+                if (decoded && decoded !== encVal.trim()) {
+                  visitor?.onCode?.({ language: 'powershell', code: decoded });
+                }
+              } catch {
+                // keep raw encoded command
+              }
+            }
           }
           continue;
         }
-        if (pwshOpt !== undefined && 'file'.startsWith(pwshOpt)) {
-          const sepIdx = w.value.search(/[=:]/);
+        if (pwshOpt !== undefined && (pwshOpt === 'f' || (pwshOpt.length >= 2 && 'file'.startsWith(pwshOpt)))) {
           if (sepIdx > 0) {
             const rawSep = w.raw.search(/[=:]/);
             const fileVal = w.value.slice(sepIdx + 1);
@@ -424,27 +479,126 @@ export function handleInlineInterpreter(
             );
           } else if (ci + 1 < rest.length) {
             inspectScriptFile(rest[ci + 1]!, interpState, depth, false, interpPiped, false, 'powershell');
+          }
+          sawInlineCode = true;
+          break;
+        }
+        const isPwshWorkingDir =
+          pwshOpt !== undefined
+          && (pwshOpt === 'wd' || (pwshOpt.length >= 2 && 'workingdirectory'.startsWith(pwshOpt)));
+        if (isPwshWorkingDir) {
+          if (sepIdx > 0) {
+            const rawSep = w.raw.search(/[=:]/);
+            applyDirectoryChange(
+              interpState,
+              {
+                raw: rawSep >= 0 ? w.raw.slice(rawSep + 1) : w.value.slice(sepIdx + 1),
+                value: w.value.slice(sepIdx + 1),
+                built: w.built,
+                substitutions: w.substitutions,
+              },
+              true,
+            );
+          } else if (ci + 1 < rest.length) {
+            applyDirectoryChange(interpState, rest[ci + 1]!);
+            ci += 1;
+          } else {
+            interpState.cwdOpaque = true;
+          }
+          continue;
+        }
+        const isPwshValueOpt =
+          pwshOpt !== undefined
+          && (
+            pwshOpt === 'ep'
+            || (pwshOpt.length >= 2 && 'executionpolicy'.startsWith(pwshOpt))
+            || (pwshOpt.length >= 2 && 'configurationname'.startsWith(pwshOpt))
+            || (pwshOpt.length >= 2 && 'custompipename'.startsWith(pwshOpt))
+            || (pwshOpt.length >= 2 && 'inputformat'.startsWith(pwshOpt))
+            || (pwshOpt.length >= 2 && 'outputformat'.startsWith(pwshOpt))
+            || (pwshOpt.length >= 2 && 'settingsfile'.startsWith(pwshOpt))
+            || (pwshOpt.length >= 2 && 'windowstyle'.startsWith(pwshOpt))
+          );
+        if (isPwshValueOpt) {
+          if (sepIdx < 0 && ci + 1 < rest.length) ci += 1;
+          continue;
+        }
+        const isPwshBoolOpt =
+          pwshOpt !== undefined
+          && (
+            pwshOpt === 'nop' || pwshOpt === 'noni' || pwshOpt === 'nol' || pwshOpt === 'noe'
+            || pwshOpt === 'sta' || pwshOpt === 'mta' || pwshOpt === 'l' || pwshOpt === 'v'
+            || pwshOpt === 'h' || pwshOpt === '?' || pwshOpt === 'i'
+            || 'noprofile'.startsWith(pwshOpt)
+            || 'noninteractive'.startsWith(pwshOpt)
+            || 'nologo'.startsWith(pwshOpt)
+            || 'noexit'.startsWith(pwshOpt)
+            || 'login'.startsWith(pwshOpt)
+            || 'version'.startsWith(pwshOpt)
+            || 'help'.startsWith(pwshOpt)
+            || 'interactive'.startsWith(pwshOpt)
+          );
+        if (!isPwshBoolOpt && sepIdx < 0) {
+          lastWasUnlistedLongFlag = true;
+        }
+        continue;
+      }
+      if (isErlProg) {
+        if (w.value === '-eval' || w.value === '-s' || w.value === '-run') {
+          sawInlineCode = true;
+          if (ci + 1 < rest.length) {
+            const codeWord = rest[ci + 1]!;
+            if (codeWord.built) noteUnread(`erl ${w.value} executes dynamic code`);
+            if (codeWord.value.trim()) visitor?.onCode?.({ language: 'erlang', code: codeWord.value });
             ci += 1;
           }
           continue;
         }
-      }
-      if (isErlProg && (w.value === '-eval' || w.value === '-s' || w.value === '-run')) {
-        sawInlineCode = true;
-        if (ci + 1 < rest.length) {
-          const codeWord = rest[ci + 1]!;
-          if (codeWord.built) noteUnread(`erl ${w.value} executes dynamic code`);
-          if (codeWord.value.trim()) visitor?.onCode?.({ language: 'erlang', code: codeWord.value });
-          ci += 1;
+        if (w.value === '-pa' || w.value === '-pz') {
+          while (ci + 1 < rest.length && !rest[ci + 1]!.value.startsWith('-')) {
+            ci += 1;
+          }
+          continue;
         }
+        if (w.value === '-env') {
+          ci += Math.min(2, rest.length - 1 - ci);
+          continue;
+        }
+        const ERL_SINGLE_VALUE_FLAGS = new Set([
+          '-config', '-configfd', '-args_file', '-boot', '-boot_var', '-name', '-sname',
+          '-setcookie', '-home', '-id', '-remsh', '-proto_dist', '-epmd_port', '-mode',
+        ]);
+        if (ERL_SINGLE_VALUE_FLAGS.has(w.value)) {
+          if (ci + 1 < rest.length) ci += 1;
+          continue;
+        }
+        if (!w.value.startsWith('--')) {
+          lastWasUnlistedLongFlag = true;
+          continue;
+        }
+      }
+      if (isGroovyProg && (w.value === '-cp' || w.value === '-classpath')) {
+        if (ci + 1 < rest.length) ci += 1;
         continue;
       }
       if (w.value.startsWith('--')) {
         const eq = w.value.indexOf('=');
-        const flagName = eq > 0 ? w.value.slice(0, eq) : w.value;
+        const rawFlagName = eq > 0 ? w.value.slice(0, eq) : w.value;
+        const flagName = isNodeProg ? rawFlagName.replace(/_/g, '-') : rawFlagName;
         if (inlineCodeSpec.longFlags.has(flagName)) {
           sawInlineCode = true;
-          if (eq > 0) {
+          if (isElixirProg && flagName === '--rpc-eval') {
+            // `elixir --rpc-eval <node> <code>` or `--rpc-eval=<node> <code>`: <code> is the 2nd arg after `--rpc-eval`!
+            const codeWord = eq > 0 ? rest[ci + 1] : rest[ci + 2];
+            if (codeWord) {
+              if (codeWord.built) noteUnread(`elixir ${flagName} executes dynamic code`);
+              if (codeWord.value.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code: codeWord.value });
+              ci += eq > 0 ? 1 : 2;
+            } else {
+              noteUnread(`elixir ${flagName} missing code argument`);
+              if (eq < 0 && ci + 1 < rest.length) ci += 1;
+            }
+          } else if (eq > 0) {
             const code = w.value.slice(eq + 1);
             if (w.built) noteUnread(`${prog} ${flagName} executes dynamic code`);
             if (code.trim()) visitor?.onCode?.({ language: inlineCodeSpec.lang, code });
@@ -466,6 +620,21 @@ export function handleInlineInterpreter(
           } else if (ci + 1 < rest.length) {
             inspectPreloadWord(flagName, rest[ci + 1]!);
             ci += 1;
+          }
+        } else if (isPhpProg && (flagName === '--define' || flagName === '--php-ini' || flagName === '--zend-extension')) {
+          const valWord: ShellWord | undefined = eq > 0
+            ? {
+                raw: w.raw.indexOf('=') >= 0 ? w.raw.slice(w.raw.indexOf('=') + 1) : w.value.slice(eq + 1),
+                value: w.value.slice(eq + 1),
+                built: w.built,
+                substitutions: w.substitutions,
+              }
+            : rest[ci + 1];
+          if (eq < 0 && valWord) ci += 1;
+          if (flagName === '--define') {
+            if (valWord) inspectPhpDefineWord(valWord);
+          } else {
+            noteUnread(`php ${flagName} loads external config or native extension "${valWord?.value ?? ''}"`);
           }
         } else if (isPhpProg && (flagName === '--file' || flagName === '--process-file')) {
           if (flagName === '--process-file') sawInlineCode = true;
@@ -537,6 +706,19 @@ export function handleInlineInterpreter(
             }
             break;
           }
+          if (isPhpProg && (ch === 'd' || ch === 'z' || ch === 'c')) {
+            const attached = w.value.slice(k + 1);
+            const valWord: ShellWord | undefined = attached.length > 0
+              ? { raw: w.raw.slice(k + 1), value: attached, built: w.built, substitutions: w.substitutions }
+              : rest[ci + 1];
+            if (attached.length === 0 && valWord) ci += 1;
+            if (ch === 'd') {
+              if (valWord) inspectPhpDefineWord(valWord);
+            } else {
+              noteUnread(`php -${ch} loads external config or native extension "${valWord?.value ?? ''}"`);
+            }
+            break;
+          }
           if (isPhpProg && (ch === 'f' || ch === 'F')) {
             if (ch === 'F') sawInlineCode = true;
             const attached = w.value.slice(k + 1);
@@ -598,6 +780,12 @@ export function handleInlineInterpreter(
             }
             break;
           }
+          if (
+            k + 1 === w.value.length
+            && (isGroovyProg || isJuliaProg || isGuileProg || isRacketProg)
+          ) {
+            lastWasUnlistedLongFlag = true;
+          }
         }
       }
     }
@@ -624,7 +812,7 @@ export function handleInlineInterpreter(
             || w.value === '--version'
             || w.value === '-h'
             || w.value === '--help'
-            || (!isPythonProg && w.value === '-v')
+            || (!isPythonProg && !isErlProg && w.value === '-v')
           ),
       );
     const inspectStdinCode = (label: string): void => {
@@ -658,6 +846,52 @@ export function handleInlineInterpreter(
     if (firstPositionalIdx >= 0 && firstPositionalIdx < rest.length) {
       const firstPos = rest[firstPositionalIdx]!;
       if (prog === 'deno') {
+        const inspectDenoTargetWord = (target: ShellWord, label: string): void => {
+          if (target.value === '-') {
+            if (!sawInlineCode) inspectStdinCode(label);
+            return;
+          }
+          if (/^data:/i.test(target.value) || /^file:\/\//i.test(target.value)) {
+            inspectPreloadWord(`${label} target`, target);
+            return;
+          }
+          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target.value)) {
+            noteUnread(`${label} executes remote or package specifier "${target.value}"`);
+            return;
+          }
+          inspectScriptFile(target, interpState, depth, false, interpPiped, false, 'javascript');
+        };
+        const handleDenoFlag = (dw: ShellWord, di: number): number | null => {
+          if (dw.value === '--preload') {
+            if (di + 1 < rest.length) {
+              inspectPreloadWord('--preload', rest[di + 1]!);
+              return di + 1;
+            }
+            return di;
+          }
+          if (dw.value.startsWith('--preload=')) {
+            const rawEq = dw.raw.indexOf('=');
+            inspectPreloadWord('--preload', {
+              raw: rawEq >= 0 ? dw.raw.slice(rawEq + 1) : dw.value.slice('--preload='.length),
+              value: dw.value.slice('--preload='.length),
+              built: dw.built,
+              substitutions: dw.substitutions,
+            });
+            return di;
+          }
+          if (
+            dw.value === '-c'
+            || dw.value === '--config'
+            || dw.value === '--import-map'
+            || dw.value.startsWith('--config=')
+            || dw.value.startsWith('--import-map=')
+          ) {
+            const flagLabel = dw.value.includes('=') ? dw.value.slice(0, dw.value.indexOf('=')) : dw.value;
+            noteUnread(`deno ${flagLabel} loads external config or import map`);
+            return !dw.value.includes('=') && di + 1 < rest.length ? di + 1 : di;
+          }
+          return null;
+        };
         if (firstPos.value === 'eval') {
           for (let di = firstPositionalIdx + 1; di < rest.length; di += 1) {
             const dw = rest[di]!;
@@ -668,6 +902,11 @@ export function handleInlineInterpreter(
                 if (codeWord.value.trim()) visitor?.onCode?.({ language: 'javascript', code: codeWord.value });
               }
               break;
+            }
+            const handledDi = handleDenoFlag(dw, di);
+            if (handledDi !== null) {
+              di = handledDi;
+              continue;
             }
             if (dw.value.startsWith('-')) {
               if (!dw.value.includes('=') && inlineCodeSpec.otherValueLongs.has(dw.value) && di + 1 < rest.length) {
@@ -686,6 +925,11 @@ export function handleInlineInterpreter(
             if (dw.value === '--') {
               runTarget = rest[di + 1];
               break;
+            }
+            const handledDi = handleDenoFlag(dw, di);
+            if (handledDi !== null) {
+              di = handledDi;
+              continue;
             }
             if (dw.value === '--cwd' && di + 1 < rest.length) {
               applyDirectoryChange(interpState, rest[di + 1]!);
@@ -715,21 +959,24 @@ export function handleInlineInterpreter(
             runTarget = dw;
             break;
           }
-          if (runTarget && runTarget.value === '-') {
-            if (!sawInlineCode) inspectStdinCode('deno run');
-          } else if (runTarget && !runTarget.value.includes(':')) {
-            inspectScriptFile(runTarget, interpState, depth, false, interpPiped, false, 'javascript');
+          if (runTarget) {
+            inspectDenoTargetWord(runTarget, 'deno run');
           }
         } else if (!sawInlineCode && firstPos.value === '-') {
           inspectStdinCode(prog);
         } else if (
           !sawInlineCode
-          && firstPos.value !== '-'
           && firstPos.value !== 'repl'
-          && !firstPos.value.includes(':')
-          && (firstPos.built || firstPos.value.includes('/') || /\.[cm]?[jt]sx?$/.test(firstPos.value))
+          && (
+            firstPos.built
+            || /^data:/i.test(firstPos.value)
+            || /^file:\/\//i.test(firstPos.value)
+            || /^(?:https?|npm|jsr):/i.test(firstPos.value)
+            || firstPos.value.includes('/')
+            || /\.[cm]?[jt]sx?$/.test(firstPos.value)
+          )
         ) {
-          inspectScriptFile(firstPos, interpState, depth, false, interpPiped, false, 'javascript');
+          inspectDenoTargetWord(firstPos, 'deno');
         }
       } else if (prog === 'bun') {
         const BUN_SUBCOMMANDS = new Set([

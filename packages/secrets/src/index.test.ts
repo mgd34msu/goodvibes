@@ -12,6 +12,7 @@ import {
   MemoryKeychainBackend,
   SecretStoreUnreadableError,
   type AsyncOsKeychainBackend,
+  type OsKeychainBackend,
 } from './index.ts';
 
 describe('@goodvibes/secrets', () => {
@@ -723,6 +724,110 @@ describe('@goodvibes/secrets', () => {
       opened.dispose();
       syncStore.dispose();
       reopened.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('extracts private/symmetric JSON key blobs, JWK private fields, custom auth headers, and trimmed secrets for redaction', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-json-redact-'));
+    try {
+      const store = new EncryptedSecretsStore(dir, { keyStorage: 'file' });
+      const x25519Priv = ['x25519', 'pkcs8', 'priv', 'b64url', '1111'].join('_');
+      const ed25519Priv = ['ed25519', 'pkcs8', 'priv', 'b64url', '2222'].join('_');
+      const groupKey = ['cluster', 'epoch', 'sym', 'key', '3333'].join('_');
+      const joinVerifier = ['cluster', 'join', 'verifier', '4444'].join('_');
+      const jwkPrivD = ['jwk', 'private', 'scalar', 'd', '5555'].join('_');
+      const jwkPubX = ['jwk', 'public', 'coord', 'x', '5555'].join('_');
+      const vapidPriv = ['vapid', 'private', 'key', 'material', '6666'].join('_');
+      const vapidPub = ['vapid', 'public', 'key', 'material', '6666'].join('_');
+      const awsSecret = ['aws', 'secret', 'access', 'val', '7777'].join('_');
+      const customAuth = ['custom', 'xauth', 'header', 'val', '8888'].join('_');
+      const openaiKey = ['vendor', 'openai', 'key', 'val', '9999'].join('_');
+      const bearerTok = ['custom', 'header', 'bearer', 'tok', '1234'].join('_');
+      const paddedSecret = ['padded', 'newline', 'secret', '5678'].join('_');
+
+      store.set('GOODVIBES_RELAY_IDENTITY', JSON.stringify({
+        x25519Pkcs8Base64Url: x25519Priv,
+        ed25519Pkcs8Base64Url: ed25519Priv,
+        publicKeyBase64Url: vapidPub,
+      }));
+      store.set('GOODVIBES_CLUSTER_GROUP_MATERIAL', JSON.stringify({
+        joinVerifier,
+        keyEpochs: [{ epoch: 1, keyBase64Url: groupKey }],
+      }));
+      store.set('push.vapid.keypair', JSON.stringify({
+        privateKeyPem: vapidPriv,
+        publicKeyPem: vapidPub,
+        jwk: { kty: 'EC', crv: 'P-256', x: jwkPubX, d: jwkPrivD },
+      }));
+      store.set('mcp.srv.env', JSON.stringify({
+        AWS_SECRET_ACCESS_KEY: awsSecret,
+        OPENAI_KEY: openaiKey,
+        PUBLIC_KEY: vapidPub,
+      }));
+      store.set('mcp.srv.headers', JSON.stringify({
+        'X-Auth': customAuth,
+        'X-Custom-Header': `Bearer ${bearerTok}`,
+      }));
+      store.set('CUSTOM_PADDED_SECRET', `  ${paddedSecret}\n`);
+
+      const vals = store.allSecretValuesForRedaction();
+      expect(vals).toContain(x25519Priv);
+      expect(vals).toContain(ed25519Priv);
+      expect(vals).toContain(groupKey);
+      expect(vals).toContain(joinVerifier);
+      expect(vals).toContain(jwkPrivD);
+      expect(vals).toContain(vapidPriv);
+      expect(vals).toContain(awsSecret);
+      expect(vals).toContain(customAuth);
+      expect(vals).toContain(openaiKey);
+      expect(vals).toContain(bearerTok);
+      expect(vals).toContain(paddedSecret);
+      // Public keys must not be extracted as unconstrained secret needles
+      expect(vals).not.toContain(jwkPubX);
+      expect(vals).not.toContain(vapidPub);
+      store.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('keychain-backed store in auto mode refuses silent downgrade to plaintext secrets.key when secrets.key.meta disappears and keychain becomes unavailable', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-auto-nodowngrade-'));
+    try {
+      let available = true;
+      let storedKey: Buffer | null = null;
+      const keychain: OsKeychainBackend = {
+        name: 'test-keychain',
+        isAvailable: () => available,
+        getMasterKey: () => (storedKey ? Buffer.from(storedKey) : null),
+        setMasterKey: (key: Buffer) => {
+          storedKey = Buffer.from(key);
+        },
+        deleteMasterKey: () => {
+          storedKey = null;
+          return true;
+        },
+      };
+
+      const store = new EncryptedSecretsStore(dir, { keychain });
+      store.set('OPENAI_API_KEY', ['initial', 'val', '111'].join('_'));
+      expect(store.masterKeyStorageStatus()).toEqual({
+        storage: 'keychain',
+        backend: 'test-keychain',
+        hardened: true,
+      });
+      expect(existsSync(join(dir, 'secrets.key'))).toBe(false);
+      expect(existsSync(join(dir, 'secrets.key.meta'))).toBe(true);
+
+      // Remove secrets.key.meta while keychain becomes unavailable
+      rmSync(join(dir, 'secrets.key.meta'));
+      available = false;
+
+      expect(() => store.set('ANTHROPIC_API_KEY', ['second', 'val', '222'].join('_'))).toThrow(SecretStoreUnreadableError);
+      expect(existsSync(join(dir, 'secrets.key'))).toBe(false);
+      store.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

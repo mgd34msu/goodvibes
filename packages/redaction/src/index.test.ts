@@ -852,4 +852,23 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     expect(redactLocalText('api_key=[REDACTED]realSecretValue999 next')).toBe('api_key=[REDACTED] next');
     expect(redactLocalText('api_key=pre[REDACTED]post next')).toBe('api_key=[REDACTED] next');
   });
+
+  test('redacts Luhn-valid payment cards even when adjacent expiry, CVV, item, or sibling card digits appear in the same digit run', () => {
+    const visaSpaced = ['4111', '1111', '1111', '1111'].join(' ');
+    const visaDashed = ['4111', '1111', '1111', '1111'].join('-');
+    const visaCompact = ['4111', '1111', '1111', '1111'].join('');
+    const amexSpaced = ['3782', '822463', '10005'].join(' ');
+    const nonLuhnSpaced = ['4111', '1111', '1111', '1112'].join(' ');
+
+    expect(redactLocalText(`${visaSpaced} 12/28`)).toBe('[REDACTED_CARD] 12/28');
+    expect(redactLocalText(`${visaSpaced} 742`)).toBe('[REDACTED_CARD] 742');
+    expect(redactLocalText(`${visaDashed} 08/29 742`)).toBe('[REDACTED_CARD] 08/29 742');
+    expect(redactLocalText(`${visaCompact} 12/28 742`)).toBe('[REDACTED_CARD] 12/28 742');
+    expect(redactLocalText(`Card 1 ${visaSpaced}`)).toBe('Card 1 [REDACTED_CARD]');
+    expect(redactLocalText(`${visaSpaced} ${amexSpaced}`)).toBe('[REDACTED_CARD] [REDACTED_CARD]');
+
+    // Non-card long numeric IDs and non-Luhn runs remain untouched
+    expect(redactLocalText('order 123456789012345678901234 ok')).toBe('order 123456789012345678901234 ok');
+    expect(redactLocalText(`${nonLuhnSpaced} 12/28`)).toBe(`${nonLuhnSpaced} 12/28`);
+  });
 });

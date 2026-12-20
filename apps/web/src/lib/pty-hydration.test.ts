@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { PtyStreamWriter, type PtyWriteTarget } from './pty-hydration.ts';
+import { PtyStreamWriter, stripTerminalDeviceQueries, type PtyWriteTarget } from './pty-hydration.ts';
 
 class RecordingTerminal implements PtyWriteTarget {
   public resets = 0;
@@ -84,5 +84,20 @@ describe('PtyStreamWriter hydration, offset deduplication, and reconnect recover
     ]);
     expect(writer.getLastWrittenOffset()).toBe(c1.length + c2.length + c3.length);
     expect(term.output()).toBe(`${redactedSnapshot}${c3}`);
+  });
+
+  test('stripTerminalDeviceQueries handles pathological unterminated 8-bit C1 OSC/DCS sequences in linear time', () => {
+    // Valid 7-bit and 8-bit device queries are stripped cleanly
+    expect(stripTerminalDeviceQueries('a\u009d4;0;?\u009cb\u0090$qm\u009cc')).toBe('abc');
+    expect(stripTerminalDeviceQueries('x\u001b]10;?\u0007y\u001bP+q6b62\u001b\\z')).toBe('xyz');
+
+    // Pathological repeated unterminated 8-bit C1 OSC and DCS prefixes must NOT trigger quadratic backtracking
+    const badOsc = '\u009d4;'.repeat(40_000);
+    const badDcs = '\u0090$q'.repeat(40_000);
+    const t0 = performance.now();
+    expect(stripTerminalDeviceQueries(badOsc)).toBe(badOsc);
+    expect(stripTerminalDeviceQueries(badDcs)).toBe(badDcs);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(250);
   });
 });

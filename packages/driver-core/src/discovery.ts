@@ -233,6 +233,7 @@ export function isPausedAntigravityArgv(
   if (base === 'env') {
     let i = idx + 1;
     let nextCwd = cwd;
+    let nextEnv: Readonly<Record<string, string | undefined>> = env;
     while (i < argv.length) {
       const tok = argv[i]!.trim();
       if (!tok) {
@@ -243,11 +244,11 @@ export function isPausedAntigravityArgv(
         i += 1;
         break;
       }
-      if (tok === '-S' || tok === '--split-string') {
+      if (tok === '--split-string') {
         const splitArg = argv[i + 1];
         if (typeof splitArg === 'string') {
           const splitTokens = splitSimpleShellWords(splitArg);
-          if (isPausedAntigravityArgv([...splitTokens, ...argv.slice(i + 2)], env, nextCwd, depth + 1)) {
+          if (isPausedAntigravityArgv([...splitTokens, ...argv.slice(i + 2)], nextEnv, nextCwd, depth + 1)) {
             return true;
           }
         }
@@ -256,13 +257,13 @@ export function isPausedAntigravityArgv(
       }
       if (tok.startsWith('--split-string=')) {
         const splitTokens = splitSimpleShellWords(tok.slice('--split-string='.length));
-        if (isPausedAntigravityArgv([...splitTokens, ...argv.slice(i + 1)], env, nextCwd, depth + 1)) {
+        if (isPausedAntigravityArgv([...splitTokens, ...argv.slice(i + 1)], nextEnv, nextCwd, depth + 1)) {
           return true;
         }
         i += 1;
         continue;
       }
-      if (tok === '-C' || tok === '--chdir') {
+      if (tok === '--chdir') {
         const dirArg = argv[i + 1]?.trim();
         if (dirArg) nextCwd = nextCwd ? resolve(nextCwd, dirArg) : resolve(dirArg);
         i += 2;
@@ -274,22 +275,95 @@ export function isPausedAntigravityArgv(
         i += 1;
         continue;
       }
-      if (tok === '-u' || tok === '--unset' || tok === '-P' || tok === '-a' || tok === '--argv0') {
-        i += 2;
-        continue;
-      }
-      if (tok.startsWith('-')) {
+      if (tok === '--ignore-environment') {
+        nextEnv = {};
         i += 1;
         continue;
       }
+      if (tok === '--unset' || tok === '--argv0') {
+        const argVal = argv[i + 1]?.trim();
+        if (tok === '--unset' && argVal === 'PATH') {
+          const copy = { ...nextEnv };
+          delete copy['PATH'];
+          nextEnv = copy;
+        }
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith('--unset=')) {
+        if (tok.slice('--unset='.length).trim() === 'PATH') {
+          const copy = { ...nextEnv };
+          delete copy['PATH'];
+          nextEnv = copy;
+        }
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith('--')) {
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith('-') && tok.length > 1) {
+        let advance = 1;
+        for (let c = 1; c < tok.length; c += 1) {
+          const ch = tok[c]!;
+          if (ch === 'i') {
+            nextEnv = {};
+            continue;
+          }
+          if (ch === 'S') {
+            const attached = c + 1 < tok.length ? tok.slice(c + 1) : undefined;
+            const splitArg = attached !== undefined ? attached : argv[i + 1];
+            const restOffset = attached !== undefined ? i + 1 : i + 2;
+            if (typeof splitArg === 'string') {
+              const splitTokens = splitSimpleShellWords(splitArg);
+              if (isPausedAntigravityArgv([...splitTokens, ...argv.slice(restOffset)], nextEnv, nextCwd, depth + 1)) {
+                return true;
+              }
+            }
+            if (attached === undefined) advance = 2;
+            break;
+          }
+          if (ch === 'C') {
+            const attached = c + 1 < tok.length ? tok.slice(c + 1) : undefined;
+            const dirArg = (attached !== undefined ? attached : argv[i + 1])?.trim();
+            if (dirArg) nextCwd = nextCwd ? resolve(nextCwd, dirArg) : resolve(dirArg);
+            if (attached === undefined) advance = 2;
+            break;
+          }
+          if (ch === 'P') {
+            const attached = c + 1 < tok.length ? tok.slice(c + 1) : undefined;
+            const altPath = (attached !== undefined ? attached : argv[i + 1])?.trim();
+            if (altPath) nextEnv = { ...nextEnv, PATH: altPath };
+            if (attached === undefined) advance = 2;
+            break;
+          }
+          if (ch === 'u' || ch === 'a') {
+            const attached = c + 1 < tok.length ? tok.slice(c + 1) : undefined;
+            const argVal = (attached !== undefined ? attached : argv[i + 1])?.trim();
+            if (ch === 'u' && argVal === 'PATH') {
+              const copy = { ...nextEnv };
+              delete copy['PATH'];
+              nextEnv = copy;
+            }
+            if (attached === undefined) advance = 2;
+            break;
+          }
+        }
+        i += advance;
+        continue;
+      }
       if (ENV_ASSIGNMENT_RE.test(tok)) {
+        if (tok.startsWith('PATH=')) {
+          nextEnv = { ...nextEnv, PATH: tok.slice('PATH='.length) };
+        }
         i += 1;
         continue;
       }
       break;
     }
     if (i < argv.length) {
-      return isPausedAntigravityArgv(argv.slice(i), env, nextCwd, depth + 1);
+      return isPausedAntigravityArgv(argv.slice(i), nextEnv, nextCwd, depth + 1);
     }
     return false;
   }
@@ -345,18 +419,49 @@ export function isPausedAntigravityArgv(
   }
 
   if (SHELL_WRAPPER_NAMES.has(base)) {
-    for (let i = idx + 1; i < argv.length - 1; i += 1) {
+    let i = idx + 1;
+    let scriptIdx = -1;
+    while (i < argv.length) {
       const tok = argv[i]!.trim();
-      if (tok === '--') break;
-      if (/^-[a-zA-Z]*c$/.test(tok)) {
-        const script = argv[i + 1] ?? '';
-        for (const segment of script.split(/[;&|\n]+/)) {
-          const words = splitSimpleShellWords(segment.trim());
-          if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
-            return true;
+      if (tok === '--' || tok === '-') break;
+      if (tok === '-o' || tok === '+o') {
+        i += 2;
+        continue;
+      }
+      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(tok)) {
+        let j = i + 1;
+        while (j < argv.length) {
+          const t2 = argv[j]!.trim();
+          if (t2 === '--' || t2 === '-') {
+            j += 1;
+            break;
           }
+          if (t2 === '-o' || t2 === '+o') {
+            j += 2;
+            continue;
+          }
+          if (/^[-+][a-zA-Z]+$/.test(t2)) {
+            j += 1;
+            continue;
+          }
+          break;
         }
+        scriptIdx = j;
         break;
+      }
+      if (/^[-+][a-zA-Z]+$/.test(tok) || tok.startsWith('--')) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (scriptIdx !== -1 && scriptIdx < argv.length) {
+      const script = argv[scriptIdx] ?? '';
+      for (const segment of script.split(/[;&|\n]+/)) {
+        const words = splitSimpleShellWords(segment.trim());
+        if (words.length > 0 && isPausedAntigravityArgv(words, env, cwd, depth + 1)) {
+          return true;
+        }
       }
     }
   }

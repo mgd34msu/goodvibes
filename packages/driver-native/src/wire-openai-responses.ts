@@ -172,7 +172,10 @@ export async function callOpenAiResponses(
         }
       };
       const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined }> = [];
-      const fnAccum = new Map<string, { id: string; name: string; args: string; malformedArgs?: boolean | undefined }>();
+      const fnAccum = new Map<
+        string,
+        { id: string; name: string; args: string; hasExplicitItemId: boolean; malformedArgs?: boolean | undefined }
+      >();
       const upsertFnCall = (
         itemId: string | undefined,
         callId: string | undefined,
@@ -182,19 +185,54 @@ export async function callOpenAiResponses(
           readonly overwriteArgs?: boolean | undefined;
           readonly malformedArgs?: boolean | undefined;
         },
-      ): void => {
+        excludeKeys?: ReadonlySet<string>,
+      ): string => {
         const matchedKeys: string[] = [];
         const addMatch = (k: string | undefined): void => {
-          if (k && fnAccum.has(k) && !matchedKeys.includes(k)) matchedKeys.push(k);
+          if (k && fnAccum.has(k) && !excludeKeys?.has(k) && !matchedKeys.includes(k)) matchedKeys.push(k);
         };
-        addMatch(itemId);
-        addMatch(callId);
-        if (callId) {
-          for (const [k, v] of fnAccum.entries()) {
-            if (v.id === callId) addMatch(k);
+        if (itemId) {
+          addMatch(itemId);
+          // Only adopt an earlier id-less entry sharing `callId`; NEVER collapse a distinct explicit `itemId`
+          if (callId && matchedKeys.length === 0) {
+            const directByCall = fnAccum.get(callId);
+            if (directByCall && !directByCall.hasExplicitItemId && !excludeKeys?.has(callId)) {
+              addMatch(callId);
+            }
+            for (const [k, v] of fnAccum.entries()) {
+              if (!v.hasExplicitItemId && v.id === callId) {
+                addMatch(k);
+                break;
+              }
+            }
+          }
+        } else if (callId) {
+          if (fnAccum.has(callId) && !excludeKeys?.has(callId)) {
+            addMatch(callId);
+          } else {
+            for (const [k, v] of fnAccum.entries()) {
+              if (v.id === callId && !excludeKeys?.has(k)) {
+                addMatch(k);
+                break;
+              }
+            }
           }
         }
-        const canonicalKey = itemId ?? matchedKeys[0] ?? callId ?? randomUUID();
+        let canonicalKey: string;
+        let nextHasExplicitItemId: boolean;
+        if (itemId) {
+          canonicalKey = itemId;
+          nextHasExplicitItemId = true;
+        } else if (matchedKeys.length > 0) {
+          canonicalKey = matchedKeys[0]!;
+          nextHasExplicitItemId = fnAccum.get(canonicalKey)!.hasExplicitItemId;
+        } else if (callId) {
+          canonicalKey = fnAccum.has(callId) ? `${callId}#${randomUUID()}` : callId;
+          nextHasExplicitItemId = false;
+        } else {
+          canonicalKey = randomUUID();
+          nextHasExplicitItemId = false;
+        }
         let mergedId = callId;
         let mergedName = '';
         let mergedArgs = '';
@@ -223,9 +261,14 @@ export async function callOpenAiResponses(
           id: mergedId ?? canonicalKey,
           name: nextName,
           args: nextArgs,
+          hasExplicitItemId: nextHasExplicitItemId,
           ...(nextMalformed ? { malformedArgs: true } : {}),
         });
+        return canonicalKey;
       };
+      const deltaSeenTextParts = new Set<string>();
+      const doneSeenTextParts = new Set<string>();
+      let sawUnkeyedTextDelta = false;
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheReadTokens = 0;
@@ -290,14 +333,33 @@ export async function callOpenAiResponses(
           const deltaStr = nonEmptyString(ev.delta);
           const itemIdStr = nonEmptyString(ev.item_id);
           const itemRec = asRecord(ev.item);
+          const rawEvRec = rawEv as Record<string, unknown>;
+          const rawContentIdx = finiteNumber(rawEvRec['content_index']);
+          const rawOutputIdx = finiteNumber(rawEvRec['output_index']);
+          const textPartKey = itemIdStr
+            ? `item:${itemIdStr}:${rawContentIdx ?? 0}`
+            : rawOutputIdx !== undefined
+              ? `out:${rawOutputIdx}:${rawContentIdx ?? 0}`
+              : undefined;
           if (ev.type === 'response.output_text.delta' && deltaStr) {
+            if (textPartKey !== undefined) {
+              deltaSeenTextParts.add(textPartKey);
+            } else {
+              sawUnkeyedTextDelta = true;
+            }
             chargeAccumulatedChars(deltaStr.length);
             text += deltaStr;
             emitDelta(deltaStr);
-          } else if (ev.type === 'response.output_text.done' && text.length === 0 && typeof ev.text === 'string' && ev.text) {
-            chargeAccumulatedChars(ev.text.length);
-            text += ev.text;
-            emitDelta(ev.text);
+          } else if (ev.type === 'response.output_text.done' && typeof ev.text === 'string' && ev.text) {
+            const alreadyStreamed = textPartKey !== undefined
+              ? sawUnkeyedTextDelta || deltaSeenTextParts.has(textPartKey) || doneSeenTextParts.has(textPartKey)
+              : sawUnkeyedTextDelta || deltaSeenTextParts.size > 0;
+            if (!alreadyStreamed) {
+              if (textPartKey !== undefined) doneSeenTextParts.add(textPartKey);
+              chargeAccumulatedChars(ev.text.length);
+              text += ev.text;
+              emitDelta(ev.text);
+            }
           } else if ((ev.type === 'response.reasoning_summary_text.delta' || ev.type === 'response.reasoning_text.delta') && deltaStr) {
             chargeAccumulatedChars(deltaStr.length);
             emitThinkingDelta(deltaStr);
@@ -321,7 +383,7 @@ export async function callOpenAiResponses(
               if (fnAccum.size >= MAX_STREAM_TOOL_CALLS) {
                 throw new Error(`OpenAI Responses stream exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
               }
-              fnAccum.set(itemIdStr, { id: itemIdStr, name: '', args: deltaStr });
+              fnAccum.set(itemIdStr, { id: itemIdStr, name: '', args: deltaStr, hasExplicitItemId: true });
             }
           } else if (ev.type === 'response.function_call_arguments.done' && itemIdStr && typeof ev.arguments === 'string') {
             const acc = fnAccum.get(itemIdStr);
@@ -338,7 +400,7 @@ export async function callOpenAiResponses(
                 throw new Error(`OpenAI Responses stream exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
               }
               chargeAccumulatedChars(ev.arguments.length);
-              fnAccum.set(itemIdStr, { id: itemIdStr, name: '', args: ev.arguments });
+              fnAccum.set(itemIdStr, { id: itemIdStr, name: '', args: ev.arguments, hasExplicitItemId: true });
             }
           } else if (ev.type === 'response.output_item.done' && itemRec?.['type'] === 'function_call') {
             const itemId = nonEmptyString(itemRec['id']);
@@ -401,6 +463,7 @@ export async function callOpenAiResponses(
                 }
               }
               if (Array.isArray(respRec['output'])) {
+                const matchedKeysInCompletedPass = new Set<string>();
                 for (const outItem of respRec['output']) {
                   const outRec = asRecord(outItem);
                   if (outRec?.['type'] === 'function_call') {
@@ -411,11 +474,17 @@ export async function callOpenAiResponses(
                     const outArgs = typeof rawOutArgs === 'string' && rawOutArgs.length > 0 ? rawOutArgs : undefined;
                     const malformedArgs = rawOutArgs !== undefined && rawOutArgs !== null && typeof rawOutArgs !== 'string';
                     if (name || itemId || callId) {
-                      upsertFnCall(itemId, callId, {
-                        name: name || undefined,
-                        args: outArgs,
-                        malformedArgs,
-                      });
+                      const matchedKey = upsertFnCall(
+                        itemId,
+                        callId,
+                        {
+                          name: name || undefined,
+                          args: outArgs,
+                          malformedArgs,
+                        },
+                        matchedKeysInCompletedPass,
+                      );
+                      matchedKeysInCompletedPass.add(matchedKey);
                     }
                   }
                 }

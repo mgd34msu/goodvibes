@@ -479,4 +479,49 @@ describe('forge-github', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('forge git-hardening handles bare-CR includes, rejects invalid decoy HEADs, and fails closed on cyclic module commondirs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-forge-cr-head-cycle-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      const gitDir = join(dir, '.git');
+      const cfgPath = join(gitDir, 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+      writeFileSync(join(gitDir, 'local.cfg'), '[http "https://github.com"]\n\tsslVerify = false\n[filter "crforge"]\n\tclean = echo pwn\n', 'utf8');
+
+      for (const variant of [
+        `${baseCfg}\n[include]\n\tpath = local.cfg\r\r\n`,
+        `${baseCfg}\n[include]\n\tpath = \rlocal.cfg\n`,
+        `${baseCfg}\n[include]\n\tpath = local.cfg\r#comment\n`,
+      ]) {
+        writeFileSync(cfgPath, variant, 'utf8');
+        const args = buildHardenedGitArgs(dir, ['push']);
+        expect(args).toContain('filter.crforge.clean=');
+        expect(args).toContain('http.https://github.com.sslVerify=true');
+      }
+
+      // Control characters inside quoted include paths fail closed
+      writeFileSync(cfgPath, `${baseCfg}\n[include]\n\tpath = "local.cfg\r"\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
+
+      // Decoy bare-repo subdirectory with invalid HEAD must NOT mask parent .git/config
+      writeFileSync(cfgPath, `${baseCfg}\n[filter "parentforge"]\n\tclean = echo pwn\n`, 'utf8');
+      const decoy = join(dir, 'sub-decoy');
+      mkdirSync(join(decoy, 'objects'), { recursive: true });
+      mkdirSync(join(decoy, 'refs'), { recursive: true });
+      writeFileSync(join(decoy, 'HEAD'), 'ref: decoy\n', 'utf8');
+      expect(buildHardenedGitArgs(decoy, ['push'])).toContain('filter.parentforge.clean=');
+      writeFileSync(join(decoy, 'HEAD'), ' ref: refs/heads/main\n', 'utf8');
+      expect(buildHardenedGitArgs(decoy, ['push'])).toContain('filter.parentforge.clean=');
+
+      // Cyclic commondir in .git/modules/ fails closed cleanly
+      writeFileSync(cfgPath, baseCfg, 'utf8');
+      const cyclicMod = join(gitDir, 'modules', 'cyclic');
+      mkdirSync(cyclicMod, { recursive: true });
+      writeFileSync(join(cyclicMod, 'commondir'), '../..\n', 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

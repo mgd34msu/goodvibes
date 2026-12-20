@@ -1081,6 +1081,32 @@ function isForbiddenSkillSystemPath(rawPath: string): boolean {
   return false;
 }
 
+function hasExistingSymlinkSegmentFrom(baseDir: string, targetPath: string): boolean {
+  const baseNorm = normalizeSkillDirPath(baseDir);
+  const targetNorm = normalizeSkillDirPath(targetPath);
+  const rel = relative(baseNorm, targetNorm);
+  if (escapesSkillRelativePath(rel)) return false;
+  try {
+    if (lstatSync(baseNorm).isSymbolicLink()) return true;
+  } catch {
+    // Base directory may not exist yet
+  }
+  if (!rel) return false;
+  const segments = rel.split(sep).filter(Boolean);
+  let cursor = baseNorm;
+  for (const seg of segments) {
+    cursor = join(cursor, seg);
+    try {
+      const st = lstatSync(cursor);
+      if (st.isSymbolicLink()) return true;
+    } catch {
+      // Remaining segments do not exist yet
+      break;
+    }
+  }
+  return false;
+}
+
 function isSafeTrustedUserDataDir(
   candidateDataDir: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -1091,7 +1117,21 @@ function isSafeTrustedUserDataDir(
   const lexNorm = normalizeSkillDirPath(trimmed);
   if (isForbiddenSkillSystemPath(lexNorm)) return false;
   const skillsLex = normalizeSkillDirPath(join(lexNorm, 'skills'));
+  if (isDisallowedV3SkillsDataDir(skillsLex, env)) return false;
   if (isForbiddenSkillSystemPath(skillsLex)) return false;
+  const effectiveHome = env['HOME']?.trim() || homedir();
+  if (effectiveHome) {
+    const v3Base = normalizeSkillDirPath(join(effectiveHome, '.goodvibes'));
+    const v3BaseReal = normalizeSkillDirPath(resolvePathThroughSymlinks(v3Base));
+    for (const root of new Set([v3Base, v3BaseReal])) {
+      const rel = relative(root, lexNorm);
+      if (rel === '' || !escapesSkillRelativePath(rel)) {
+        if (hasExistingSymlinkSegmentFrom(root, skillsLex)) {
+          return false;
+        }
+      }
+    }
+  }
   try {
     const st = lstatSync(lexNorm);
     if (st.isSymbolicLink() || !st.isDirectory()) return false;
@@ -1114,17 +1154,18 @@ function isDisallowedV3SkillsDataDir(
   const effectiveHome = env['HOME']?.trim() || homedir();
   if (!effectiveHome) return false;
   const v3Base = join(effectiveHome, '.goodvibes');
+  const v3BaseReal = resolvePathThroughSymlinks(v3Base);
   const v4Base = join(v3Base, 'v4');
   const nextBase = join(v3Base, 'next');
   const v3Roots = new Set<string>([
     normalizeSkillDirPath(v3Base),
-    normalizeSkillDirPath(resolvePathThroughSymlinks(v3Base)),
+    normalizeSkillDirPath(v3BaseReal),
   ]);
   const allowedSubRoots = new Set<string>([
     normalizeSkillDirPath(v4Base),
-    normalizeSkillDirPath(resolvePathThroughSymlinks(v4Base)),
+    normalizeSkillDirPath(join(v3BaseReal, 'v4')),
     normalizeSkillDirPath(nextBase),
-    normalizeSkillDirPath(resolvePathThroughSymlinks(nextBase)),
+    normalizeSkillDirPath(join(v3BaseReal, 'next')),
   ]);
   const isEqualOrInside = (target: string, ancestor: string): boolean => {
     const rel = relative(ancestor, target);
@@ -1134,10 +1175,9 @@ function isDisallowedV3SkillsDataDir(
     normalizeSkillDirPath(candidateDataDir),
     normalizeSkillDirPath(resolvePathThroughSymlinks(candidateDataDir)),
   ];
-  const insideV3 = candidates.some((c) => [...v3Roots].some((r) => isEqualOrInside(c, r)));
-  if (!insideV3) return false;
-  const insideAllowed = candidates.some((c) => [...allowedSubRoots].some((r) => isEqualOrInside(c, r)));
-  return !insideAllowed;
+  const isInV3 = (c: string): boolean => [...v3Roots].some((r) => isEqualOrInside(c, r));
+  const isInAllowed = (c: string): boolean => [...allowedSubRoots].some((r) => isEqualOrInside(c, r));
+  return candidates.some((c) => isInV3(c) && !isInAllowed(c));
 }
 
 function assertNoSymlinkSegments(baseDir: string, targetPath: string, label: string): void {
@@ -1741,7 +1781,10 @@ export class SkillRegistry {
       try {
         const fm = parseSkillFrontmatter(input.body);
         fallbackId = sanitizeSkillId(fm.name ?? input.name, input.name);
-        const upserted = this.upsertSkillInternal(input, previouslyOwnedIds);
+        const upserted = this.upsertSkillInternal(input, {
+          ownedIds: previouslyOwnedIds,
+          skipUnchanged: true,
+        });
         if (!registeredSet.has(upserted.id)) {
           registeredSet.add(upserted.id);
           registeredIds.push(upserted.id);
@@ -1774,7 +1817,12 @@ export class SkillRegistry {
       readonly reviewState?: SkillReviewState | undefined;
       readonly enabled?: boolean | undefined;
     },
-    allowOverwriteApprovedIds: ReadonlySet<string> | undefined,
+    reconcileOpts:
+      | {
+          readonly ownedIds: ReadonlySet<string>;
+          readonly skipUnchanged?: boolean | undefined;
+        }
+      | undefined,
   ): DiscoveredSkill {
     this.loadFromDb();
     const extra = this.getExtraSecrets?.();
@@ -1792,7 +1840,13 @@ export class SkillRegistry {
           `Refused overwriting non-DB skill "${id}" (sourceTier="${existing.sourceTier ?? 'unknown'}") via upsert.`,
         );
       }
-      if (existing.reviewState === 'approved' && !allowOverwriteApprovedIds?.has(id)) {
+      if (reconcileOpts) {
+        if (!reconcileOpts.ownedIds.has(id)) {
+          throw new SkillNotRewritableError(
+            `Refused overwriting pre-existing unowned DB skill "${id}" (reviewState="${existing.reviewState}") during bundle reconciliation.`,
+          );
+        }
+      } else if (existing.reviewState === 'approved') {
         throw new SkillNotRewritableError(
           `Refused overwriting approved skill "${id}" via upsert; demote via admin governance first.`,
         );
@@ -1819,6 +1873,24 @@ export class SkillRegistry {
       requiresCommands: fm.requiresCommands,
       sourceTier: 'db',
     };
+    const arraysEqual = (a: readonly string[], b: readonly string[]): boolean =>
+      a.length === b.length && a.every((v, idx) => v === b[idx]);
+    if (
+      reconcileOpts?.skipUnchanged
+      && existing
+      && existing.sourceTier === 'db'
+      && existing.name === skill.name
+      && existing.description === skill.description
+      && existing.inlineContent === skill.inlineContent
+      && existing.enabled === skill.enabled
+      && existing.reviewState === skill.reviewState
+      && arraysEqual(existing.triggers, skill.triggers)
+      && arraysEqual(existing.tags, skill.tags)
+      && arraysEqual(existing.requiresEnv, skill.requiresEnv)
+      && arraysEqual(existing.requiresCommands, skill.requiresCommands)
+    ) {
+      return this.stripInlineContent(existing);
+    }
     const prevBody = existing?.inlineContent ?? this.diskBodies.get(id) ?? null;
     this.skills.set(id, skill);
     this.db?.query(

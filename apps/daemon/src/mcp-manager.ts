@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import type { DriverId, PermissionMode } from '@goodvibes/contracts';
 import type { DriverMcpServerSpec, DriverSession } from '@goodvibes/driver-core';
@@ -6,6 +7,7 @@ import { isUnresolvedSecretRefValue, type EncryptedSecretsStore } from '@goodvib
 import {
   containsSecretReference,
   createMcpAutonomousElicitationHandler,
+  mcpElicitationGateToolName,
   McpHttpClient,
   mcpOAuthSecretKey,
   McpStdioPluginClient,
@@ -16,6 +18,29 @@ import {
 } from '@goodvibes/tools-core';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
 import type { ActiveMcpToolCallContext, DaemonContext, McpConnectConfig } from './daemon-context.ts';
+
+const heldMcpServerLocksStorage = new AsyncLocalStorage<ReadonlySet<string>>();
+
+/**
+ * Acquire `mcpServerLocks` for `serverId`, re-entering immediately if the current async
+ * execution context already holds the lock for that exact `serverId` (preventing lock-gap
+ * TOCTOU windows such as `mcp.repin` -> `connectAndPersistMcpServer`).
+ */
+export async function runWithMcpServerLock<T>(
+  locks: Map<string, Promise<void>>,
+  serverId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const held = heldMcpServerLocksStorage.getStore();
+  if (held?.has(serverId)) {
+    return fn();
+  }
+  return withKeyedLock(locks, serverId, () => {
+    const nextHeld = new Set<string>(held ?? []);
+    nextHeld.add(serverId);
+    return heldMcpServerLocksStorage.run(nextHeld, fn);
+  });
+}
 
 const MCP_SECRET_REF_VALUE_RE = /(?:^|\s)(?:op|secret|goodvibes):\/\//i;
 const PLAIN_HTTP_URL_RE = /^https?:\/\//i;
@@ -243,7 +268,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             sessionId: activeCall.sessionId,
             turnId: sess.activeTurnId ?? `elicit_${String(req.requestId)}`,
             callId: `elicit_${req.serverName}_${String(req.requestId)}_${Date.now().toString(36)}`,
-            toolName: `mcp:${req.serverName}:elicitation`,
+            toolName: mcpElicitationGateToolName(req.serverName),
             riskClass: 'admin',
             summary: `MCP elicitation from ${req.serverName}: ${req.message.slice(0, 200)}`,
             workspaceRoot: activeCall.workspaceRoot,
@@ -275,7 +300,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   const connectAndPersistMcpServer = async (
     cfg: McpConnectConfig,
   ): Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }> =>
-    withKeyedLock(mcpServerLocks, cfg.id, async () => {
+    runWithMcpServerLock(mcpServerLocks, cfg.id, async () => {
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }

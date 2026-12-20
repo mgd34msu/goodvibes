@@ -209,7 +209,7 @@ export function parseStepUpChallenge(raw: unknown): StepUpChallengeData | undefi
 }
 
 const STEP_UP_MESSAGE_RE =
-  /STEP_UP_REQUIRED|\b428\b|step[- ]?up (?:verification |challenge )?(?:required|failed|was not found|binding)|passkey step[- ]?up|x-goodvibes-stepup-assertion|no active passkey registered/i;
+  /STEP_UP_REQUIRED|\b(?:http\s+428|status(?:\s+code)?[:\s]+428|precondition required)\b|\(428\)|step[- ]?up (?:verification |challenge )?(?:required|failed|was not found|binding)|passkey step[- ]?up|x-goodvibes-stepup-assertion|no active passkey registered/i;
 
 /**
  * Detect whether an RPC error or daemon response requires WebAuthn passkey step-up (`STEP_UP_REQUIRED` / `428` / `refusalCode` / `stepUpChallenge`).

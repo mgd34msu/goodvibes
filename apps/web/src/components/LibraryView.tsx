@@ -15,7 +15,14 @@ type LibraryTab = 'memory' | 'knowledge' | 'skills' | 'templates' | 'bookmarks';
 interface MemoryItem { readonly id: string; readonly scope: string; readonly title: string; readonly content: string; readonly tags: readonly string[] }
 interface KnowledgeNode { readonly id: string; readonly title: string; readonly body: string; readonly revision: number }
 interface SkillItem { readonly id: string; readonly name: string; readonly description: string; readonly path: string }
-interface TemplateItem { readonly id: string; readonly name: string; readonly body: string; readonly variables: readonly string[] }
+interface TemplateItem {
+  readonly id: string;
+  readonly name: string;
+  readonly scope?: 'global' | 'project' | undefined;
+  readonly projectId?: string | undefined;
+  readonly body: string;
+  readonly variables: readonly string[];
+}
 interface BookmarkItem { readonly id: string; readonly title: string; readonly url: string; readonly tags: readonly string[] }
 
 const TAB_MODULE: Record<LibraryTab, string> = {
@@ -527,7 +534,10 @@ export function LibraryView(props: {
                 {templates.map((t) => (
                   <div key={t.id} className="gv-card">
                     <div className="gv-row-between">
-                      <strong>{t.name}</strong>
+                      <div className="gv-row" style={{ gap: 6, minWidth: 0 }}>
+                        <strong className="gv-truncate">{t.name}</strong>
+                        {t.scope === 'project' && <span className="gv-pill">project</span>}
+                      </div>
                       <div className="gv-row">
                         <button
                           type="button"
@@ -668,12 +678,14 @@ export function LibraryView(props: {
                     if (!reqClient || renderingTplRef.current) return;
                     const reqHostGen = hostGenRef.current;
                     const tplId = renderModalTpl.id;
+                    const tplProjectId = renderModalTpl.projectId?.trim() || undefined;
                     renderingTplRef.current = true;
                     setRenderingTpl(true);
                     try {
                       const res = await reqClient.call<{ rendered: string }>('templates.render', {
                         nameOrId: tplId,
                         values: renderVars,
+                        ...(tplProjectId ? { projectId: tplProjectId } : {}),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setRenderModalTpl(null);

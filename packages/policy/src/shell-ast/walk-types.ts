@@ -66,6 +66,8 @@ export interface WrapperSpec {
   readonly multiValueFlags?: Readonly<Record<string, number>> | undefined;
   /** Known-safe boolean long options (`--flag`, no `=val`). Any unrecognized/abbreviated `--...` option fails closed. */
   readonly boolLongFlags?: ReadonlySet<string> | undefined;
+  /** Known-safe boolean short options (`-x`). When set, any unrecognized short option fails closed. */
+  readonly boolShortFlags?: ReadonlySet<string> | undefined;
   /** Known-safe long options that take an optional `=value` (`--flag` or `--flag=val`, e.g. `xargs --replace[=STR]`). */
   readonly optionalLongFlags?: ReadonlySet<string> | undefined;
   /** Short flags whose optional argument is attached-only (e.g. GNU `xargs -i`/`-e`/`-l`, `watch -d`): remainder of token is the value, not more clustered flags. */
@@ -88,6 +90,7 @@ export type ParallelOptionMatch =
 
 export interface DirStackEntry {
   readonly cwd: string;
+  readonly logicalCwd?: string | undefined;
   readonly opaque: boolean;
 }
 
@@ -98,6 +101,8 @@ export interface StoredFunction {
 
 export interface WalkState {
   cwd: string;
+  /** Logical shell PWD tracked for Bash default `cd -L` symlink divergence detection. */
+  logicalCwd: string;
   cwdOpaque: boolean;
   dirStack: DirStackEntry[];
   cdpathSet: boolean;
@@ -110,6 +115,8 @@ export interface WalkState {
   exitedEarly: boolean;
   /** Monotonic counter incremented on EVERY state mutation (defeats net-zero `cd a && false && cd b` tricks). */
   mutations: number;
+  /** Monotonic counter incremented whenever exported/tracked env vars or BASH_ENV change (invalidates `visitedScripts` cache without poisoning `didStateChange`). */
+  envRevision: number;
   /** Monotonic counter incremented whenever `cd`/`pushd`/`popd`/`dirs`/`unset` function bindings change (defeats net-zero `cd() { :; } && false && unset -f cd;`). */
   cwdFnMutations: number;
   /** Monotonic per-function mutation counter (defeats net-zero create+unset on arbitrary functions `f`). */
@@ -120,6 +127,10 @@ export interface WalkState {
   /** Functions mutated on the RHS of `&&` (possibly nested inside `{ ... }` / `g()` / `eval` / `source`); flushed into `opaqueFunctions` at `;`/`\n`/`||`. */
   pendingConditionalFns: Set<string>;
   aliases: Map<string, string>;
+  /** Alternative alias bodies merged from conditional branches so all branch alias expansions are inspected. */
+  aliasAlternatives: Map<string, Set<string>>;
+  /** Aliases defined/modified conditionally or dynamically. */
+  opaqueAliases: Set<string>;
   /** True if bare `exec < ...` / `exec <<< ...` redirected stdin for the rest of the current shell. */
   stdinRedirected: boolean;
   /** True if `shopt -s lastpipe` (or dynamic `shopt`) ran in this shell so final pipeline stage may mutate parent state. */
@@ -214,7 +225,7 @@ export interface WalkContext {
   ): void;
   inspectWordsForSubstitutions(words: readonly ShellWord[], state: WalkState, depth: number): void;
   applyEnvAssignments(assignments: readonly ShellWord[], state: WalkState, depth?: number, exportAssigned?: boolean): void;
-  applyDirectoryChange(state: WalkState, target: ShellWord, isInlineFlagValue?: boolean, honorCdpath?: boolean): void;
+  applyDirectoryChange(state: WalkState, target: ShellWord, isInlineFlagValue?: boolean, honorCdpath?: boolean, physical?: boolean): void;
   recordWriteWord(word: ShellWord | undefined, state: WalkState): void;
   recordWriteRedirects(redirects: readonly ShellRedirect[], state: WalkState): void;
   recordFileWritingProgram(prog: string, rest: readonly ShellWord[], state: WalkState): void;
@@ -228,20 +239,28 @@ export interface WalkContext {
 
 export const cloneWalkState = (state: WalkState): WalkState => ({
   cwd: state.cwd,
+  logicalCwd: state.logicalCwd,
   cwdOpaque: state.cwdOpaque,
-  dirStack: state.dirStack.map((e) => ({ cwd: e.cwd, opaque: e.opaque })),
+  dirStack: state.dirStack.map((e) => ({
+    cwd: e.cwd,
+    ...(e.logicalCwd !== undefined ? { logicalCwd: e.logicalCwd } : {}),
+    opaque: e.opaque,
+  })),
   cdpathSet: state.cdpathSet,
   homeMutated: state.homeMutated,
   cwdBuiltinsOpaque: state.cwdBuiltinsOpaque,
   exportedFunctions: state.exportedFunctions,
   exitedEarly: state.exitedEarly,
   mutations: state.mutations,
+  envRevision: state.envRevision,
   cwdFnMutations: state.cwdFnMutations,
   fnMutationSeq: new Map(state.fnMutationSeq),
   functions: new Map(state.functions),
   opaqueFunctions: new Set(state.opaqueFunctions),
   pendingConditionalFns: new Set(state.pendingConditionalFns),
   aliases: new Map(state.aliases),
+  aliasAlternatives: new Map(Array.from(state.aliasAlternatives.entries(), ([k, v]) => [k, new Set(v)])),
+  opaqueAliases: new Set(state.opaqueAliases),
   stdinRedirected: state.stdinRedirected,
   lastpipeEnabled: state.lastpipeEnabled,
   pathMutated: state.pathMutated,
@@ -274,6 +293,7 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
   }
   return {
     cwd: state.cwd,
+    logicalCwd: state.logicalCwd,
     cwdOpaque: state.cwdOpaque || state.exportedFunctions,
     dirStack: [],
     cdpathSet: state.cdpathSet,
@@ -282,12 +302,15 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     exportedFunctions: state.exportedFunctions,
     exitedEarly: false,
     mutations: state.mutations,
+    envRevision: state.envRevision,
     cwdFnMutations: state.cwdFnMutations,
     fnMutationSeq: new Map(),
     functions: new Map(),
     opaqueFunctions: new Set(),
     pendingConditionalFns: new Set(),
     aliases: new Map(),
+    aliasAlternatives: new Map(),
+    opaqueAliases: new Set(),
     stdinRedirected: state.stdinRedirected,
     lastpipeEnabled: false,
     pathMutated: state.pathMutated,
@@ -414,6 +437,35 @@ export const mergeConservativeBranchFlags = (parent: WalkState, branch: WalkStat
       parent.varTrackingOverflowed = true;
     }
   }
+  for (const [aliasName, aliasBody] of branch.aliases) {
+    const existing = parent.aliases.get(aliasName);
+    if (existing === undefined) {
+      parent.aliases.set(aliasName, aliasBody);
+      parent.opaqueAliases.add(aliasName);
+    } else if (existing !== aliasBody) {
+      let alts = parent.aliasAlternatives.get(aliasName);
+      if (!alts) {
+        alts = new Set<string>();
+        parent.aliasAlternatives.set(aliasName, alts);
+      }
+      if (alts.size < 8) alts.add(existing);
+      if (alts.size < 8) alts.add(aliasBody);
+      parent.opaqueAliases.add(aliasName);
+    }
+  }
+  for (const [aliasName, branchAlts] of branch.aliasAlternatives) {
+    let alts = parent.aliasAlternatives.get(aliasName);
+    if (!alts) {
+      alts = new Set<string>();
+      parent.aliasAlternatives.set(aliasName, alts);
+    }
+    for (const alt of branchAlts) {
+      if (alts.size < 8) alts.add(alt);
+    }
+    parent.opaqueAliases.add(aliasName);
+  }
+  for (const oa of branch.opaqueAliases) parent.opaqueAliases.add(oa);
+  if (branch.envRevision > parent.envRevision) parent.envRevision = branch.envRevision;
   mergeFilesystemWrites(parent, branch);
 };
 
@@ -482,3 +534,84 @@ export const SAFE_SHELL_BUILTINS_FOR_PATH = new Set([
   'read', 'mapfile', 'readarray', 'let', 'trap', 'return', 'exit', 'break', 'continue', 'wait',
   'echo', 'printf', 'test', '[', '[[', 'true', 'false',
 ]);
+
+/** POSIX/GNU `find` predicates & options that consume 1 following argument token. */
+export const FIND_ONE_ARG_PREDICATES: ReadonlySet<string> = new Set([
+  '-name', '-iname', '-lname', '-ilname', '-path', '-ipath', '-wholename', '-iwholename',
+  '-regex', '-iregex', '-regextype', '-type', '-xtype', '-perm', '-user', '-uid', '-group', '-gid',
+  '-size', '-links', '-inum', '-samefile', '-newer', '-anewer', '-cnewer',
+  '-atime', '-ctime', '-mtime', '-amin', '-cmin', '-mmin', '-used',
+  '-maxdepth', '-mindepth', '-fstype', '-printf', '-context', '-D', '-files0-from',
+  '-fprint', '-fprint0', '-fls',
+]);
+
+/** GNU `find` predicates that consume 2 following argument tokens (`-fprintf <file> <format>`). */
+export const FIND_TWO_ARG_PREDICATES: ReadonlySet<string> = new Set(['-fprintf']);
+
+export const isFindOneArgPredicate = (flag: string): boolean =>
+  FIND_ONE_ARG_PREDICATES.has(flag) || /^-newer[aBcm][aBcmt]$/.test(flag);
+
+/** Split a `socat` dual-address spec (`ADDR1!!ADDR2`) respecting socat single/double quotes and backslash escapes. */
+export const splitSocatDualAddresses = (rawAddr: string): string[] => {
+  const parts: string[] = [];
+  let start = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let ci = 0; ci < rawAddr.length; ci += 1) {
+    const ch = rawAddr[ci]!;
+    if (ch === '\\' && ci + 1 < rawAddr.length) { ci += 1; continue; }
+    if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
+    if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (!inSingle && !inDouble && ch === '!' && rawAddr[ci + 1] === '!') {
+      parts.push(rawAddr.slice(start, ci));
+      ci += 1;
+      start = ci + 1;
+    }
+  }
+  parts.push(rawAddr.slice(start));
+  return parts;
+};
+
+/** Split a `socat` address parameter from trailing `,opt1,opt2` options at the first unquoted comma. */
+export const splitSocatAddressParamAndOptions = (rawParam: string): { readonly param: string; readonly options: string } => {
+  let inSingle = false;
+  let inDouble = false;
+  for (let ci = 0; ci < rawParam.length; ci += 1) {
+    const ch = rawParam[ci]!;
+    if (ch === '\\' && ci + 1 < rawParam.length) { ci += 1; continue; }
+    if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
+    if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (ch === ',' && !inSingle && !inDouble) {
+      return { param: rawParam.slice(0, ci), options: rawParam.slice(ci + 1) };
+    }
+  }
+  return { param: rawParam, options: '' };
+};
+
+/**
+ * Unquote a `socat` address parameter (matching socat `nestlex()`):
+ * strips unescaped outer/paired `"..."` / `'...'` quotes and decodes `\` escapes.
+ */
+export const unquoteSocatArg = (raw: string): string => {
+  let out = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (ch === '\\' && i + 1 < raw.length) {
+      out += raw[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+};

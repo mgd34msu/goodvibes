@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { parse as parseGraphQL, print as printGraphQL, buildSchema, validate as validateGraphQL } from 'graphql';
+import {
+  parse as parseGraphQL,
+  print as printGraphQL,
+  buildASTSchema,
+  validate as validateGraphQL,
+  type DocumentNode,
+  type SelectionSetNode,
+} from 'graphql';
 import { z } from 'zod';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -20,6 +27,12 @@ import { resolveToolContainment, type CoreToolDefinition } from '../index.ts';
 
 export type ReplRuntime = 'javascript' | 'typescript' | 'python' | 'sql' | 'graphql';
 export const MAX_REPL_SCRIPT_BYTES = 120_000;
+export const MAX_GRAPHQL_TOKENS = 2_048;
+export const MAX_GRAPHQL_SCHEMA_TOKENS = 4_096;
+const MAX_GRAPHQL_DEPTH = 32;
+const MAX_GRAPHQL_SELECTIONS = 256;
+const MAX_GRAPHQL_FRAGMENT_SPREADS = 64;
+const MAX_GRAPHQL_VALIDATION_ERRORS = 50;
 export const REPL_HISTORY_LIMIT = 200;
 export const REPL_HISTORY_PAGE = 20;
 export const MAX_REPL_SESSIONS = 128;
@@ -597,12 +610,53 @@ function extractPathCandidatesFromBindings(
   return out;
 }
 
+function checkGraphqlComplexity(doc: DocumentNode): string | undefined {
+  let totalSelections = 0;
+  let totalFragmentSpreads = 0;
+  const stack: Array<{ readonly set: SelectionSetNode; readonly depth: number }> = [];
+
+  for (const def of doc.definitions) {
+    if (
+      (def.kind === 'OperationDefinition' || def.kind === 'FragmentDefinition')
+      && def.selectionSet
+    ) {
+      stack.push({ set: def.selectionSet, depth: 1 });
+    }
+  }
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.depth > MAX_GRAPHQL_DEPTH) {
+      return `GraphQL error: selection nesting depth exceeds maximum (${MAX_GRAPHQL_DEPTH}).`;
+    }
+    for (const sel of frame.set.selections) {
+      totalSelections += 1;
+      if (totalSelections > MAX_GRAPHQL_SELECTIONS) {
+        return `GraphQL error: selection count exceeds maximum (${MAX_GRAPHQL_SELECTIONS}).`;
+      }
+      if (sel.kind === 'FragmentSpread') {
+        totalFragmentSpreads += 1;
+        if (totalFragmentSpreads > MAX_GRAPHQL_FRAGMENT_SPREADS) {
+          return `GraphQL error: fragment spread count exceeds maximum (${MAX_GRAPHQL_FRAGMENT_SPREADS}).`;
+        }
+      } else if (sel.selectionSet) {
+        stack.push({ set: sel.selectionSet, depth: frame.depth + 1 });
+      }
+    }
+  }
+  return undefined;
+}
+
 function evalGraphqlInProcess(
   expression: string,
   bindings: Record<string, unknown>,
 ): { readonly ok: boolean; readonly output: string; readonly error?: string | undefined } {
   try {
-    const doc = parseGraphQL(expression);
+    const doc = parseGraphQL(expression, { maxTokens: MAX_GRAPHQL_TOKENS });
+    const complexityError = checkGraphqlComplexity(doc);
+    if (complexityError) {
+      return { ok: false, output: '', error: complexityError };
+    }
     const normalized = printGraphQL(doc);
     const operations: Array<{ readonly operation: string; readonly name?: string | undefined; readonly variables: string[] }> = [];
     const fragments: string[] = [];
@@ -619,8 +673,9 @@ function evalGraphqlInProcess(
     }
     const schemaSdl = typeof bindings['schema'] === 'string' ? bindings['schema'] : undefined;
     if (schemaSdl) {
-      const schema = buildSchema(schemaSdl);
-      const errs = validateGraphQL(schema, doc);
+      const schemaDoc = parseGraphQL(schemaSdl, { maxTokens: MAX_GRAPHQL_SCHEMA_TOKENS });
+      const schema = buildASTSchema(schemaDoc);
+      const errs = validateGraphQL(schema, doc, undefined, { maxErrors: MAX_GRAPHQL_VALIDATION_ERRORS });
       const payload = {
         normalized,
         operations,
@@ -665,6 +720,9 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
   }
 
   if (req.runtime === 'graphql') {
+    if (req.signal?.aborted) {
+      return { ok: false, output: '', error: 'REPL graphql aborted.' };
+    }
     const schemaBytes = typeof bindings['schema'] === 'string' ? Buffer.byteLength(bindings['schema'], 'utf8') : 0;
     const exprBytes = Buffer.byteLength(req.expression, 'utf8');
     if (exprBytes + schemaBytes > MAX_REPL_SCRIPT_BYTES) {

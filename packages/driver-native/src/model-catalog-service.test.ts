@@ -356,19 +356,19 @@ describe('ModelCatalogService (models.dev + live provider refresh + disk TTL cac
     });
     const res = await svc.refresh({ force: true });
     // Free synthetic pool across openrouter + groq (both configured -> available: true!)
-    const freePool = res.models.find((m) => m.id === 'multi/gpt-oss-120b');
+    const freePool = res.models.find((m) => m.id === 'multi/gpt-oss-120b-free');
     expect(freePool).toBeDefined();
     expect(freePool!.pricingTier).toBe('free');
     expect(freePool!.available).toBe(true);
     expect(freePool!.bareModelName).toBe('gpt-oss-120b');
     expect(freePool!.synthetic?.configuredBackendCount).toBe(2);
-    expect(svc.resolveSyntheticBackends('multi/gpt-oss-120b')).toEqual([
+    expect(svc.resolveSyntheticBackends('multi/gpt-oss-120b-free')).toEqual([
       'groq/openai/gpt-oss-120b',
       'openrouter/openai/gpt-oss-120b',
     ]);
 
     // Paid synthetic pool across openrouter (configured) + deepseek/sambanova/nvidia (unconfigured -> available: false until >=2 configured)
-    const paidPool = res.models.find((m) => m.id === 'multi/deepseek-r1');
+    const paidPool = res.models.find((m) => m.id === 'multi/deepseek-r1-paid');
     expect(paidPool).toBeDefined();
     expect(paidPool!.pricingTier).toBe('paid');
     expect(paidPool!.available).toBe(false);

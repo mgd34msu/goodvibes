@@ -11,7 +11,7 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import { startDaemon, type DaemonOptions, type RunningDaemon } from '@goodvibes/daemon';
-import { EventSink, HomeLockBusyError } from '@goodvibes/kernel';
+import { EventSink } from '@goodvibes/kernel';
 import {
   loadManagedPolicy,
   parseManagedPolicyObject,
@@ -838,7 +838,6 @@ const SSH_CLIENT_READONLY_FILES = [
   'secrets.key',
   'secrets.key.meta',
   'secrets.key.dpapi',
-  'mcp-servers.json',
   'mcp-tool-pins.json',
   'managed-policy.json',
 ] as const;
@@ -872,6 +871,8 @@ function readPersistedSnapshotReadOnly(
     if (hasSettings) {
       const rows = db.query<{ key: string; value_json: string }, []>('SELECT key, value_json FROM settings').all();
       for (const row of rows) {
+        // Never auto-load local opt-in modules inside an isolated --ssh embedded daemon
+        if (row.key === 'modules.enabled') continue;
         const isPolicySetting =
           row.key === 'permissions.neverRun'
           || row.key.startsWith('permissions.')
@@ -969,14 +970,6 @@ function copyReadOnlySshClientFiles(sourceDataDir: string, targetDataDir: string
   }
 }
 
-function isHomeLockBusyError(err: unknown): boolean {
-  if (err instanceof HomeLockBusyError) return true;
-  if (err && typeof err === 'object' && 'code' in err) {
-    return (err as { code?: unknown }).code === 'HOME_LOCK_BUSY';
-  }
-  return false;
-}
-
 export interface BootstrappedDaemonConnection {
   readonly wsUrl: string;
   readonly token: string;
@@ -1017,54 +1010,42 @@ export async function bootstrapDaemonConnection(input: {
     wsUrl = embeddedDaemon.wsUrl;
     token = embeddedDaemon.token;
   } else if (sshTarget) {
-    // Isolated embedded daemon for --ssh so tool registry overrides never mutate a shared daemon.
-    // When a local daemon already owns the home lock on `dataDir`, fall back cleanly to an isolated
-    // ephemeral SSH client dataDir seeded read-only with credentials/settings instead of crashing
-    // with HomeLockBusyError.
+    // ALWAYS isolate --ssh inside a fresh ephemeral dataDir seeded read-only with credentials and
+    // policy/settings (never copying `ecosystem/` local plugins, `mcp-servers.json`, `mcp_servers`
+    // rows, or `modules.enabled`). This guarantees an --ssh embedded daemon NEVER auto-spawns
+    // persisted local stdio MCP servers, NEVER loads local plugins, NEVER auto-loads local opt-in
+    // modules, and never contends for a running local daemon's home lock.
+    const sshSourceDir = standaloneDaemonOptions?.dataDir ?? dataDir;
+    ephemeralStandaloneDir = mkdtempSync(join(tmpdir(), 'gv-ssh-client-'));
+    chmodSync(ephemeralStandaloneDir, 0o700);
     try {
+      copyReadOnlySshClientFiles(sshSourceDir, ephemeralStandaloneDir);
+      const snapshot = readPersistedSnapshotReadOnly(sshSourceDir, standaloneDaemonOptions?.dbPath);
+      const ephemeralDbPath = join(ephemeralStandaloneDir, 'goodvibes.db');
+      if (snapshot.settings.length > 0 || snapshot.rules.length > 0) {
+        const seedSink = new EventSink(ephemeralDbPath);
+        try {
+          for (const s of snapshot.settings) {
+            seedSink.setSetting(s.key, s.value);
+          }
+          for (const r of snapshot.rules) {
+            seedSink.savePermissionRule(r);
+          }
+        } finally {
+          seedSink.close();
+        }
+        try { chmodSync(ephemeralDbPath, 0o600); } catch { /* ignore */ }
+      }
       embeddedDaemon = await startDaemon({
         port: 0,
-        dataDir,
         writeDiscoveryFile: false,
         ...standaloneDaemonOptions,
+        dataDir: ephemeralStandaloneDir,
+        dbPath: ephemeralDbPath,
       });
-    } catch (err) {
-      if (!isHomeLockBusyError(err)) throw err;
-      ephemeralStandaloneDir = mkdtempSync(join(tmpdir(), 'gv-ssh-client-'));
-      chmodSync(ephemeralStandaloneDir, 0o700);
-      try {
-        copyReadOnlySshClientFiles(dataDir, ephemeralStandaloneDir);
-        const snapshot = readPersistedSnapshotReadOnly(dataDir, standaloneDaemonOptions?.dbPath);
-        // Always seed an isolated ephemeral SQLite DB inside `ephemeralStandaloneDir` BEFORE
-        // `startDaemon()` constructs `PolicyGate` and `NativeAgentDriver`. NEVER pass the locked
-        // live `dbPath` to `startDaemon()` without holding its lock, and never defer seeding
-        // until after startup (which would drop persisted `permissions.neverRun` rules).
-        const ephemeralDbPath = join(ephemeralStandaloneDir, 'goodvibes.db');
-        if (snapshot.settings.length > 0 || snapshot.rules.length > 0) {
-          const seedSink = new EventSink(ephemeralDbPath);
-          try {
-            for (const s of snapshot.settings) {
-              seedSink.setSetting(s.key, s.value);
-            }
-            for (const r of snapshot.rules) {
-              seedSink.savePermissionRule(r);
-            }
-          } finally {
-            seedSink.close();
-          }
-          try { chmodSync(ephemeralDbPath, 0o600); } catch { /* ignore */ }
-        }
-        embeddedDaemon = await startDaemon({
-          port: 0,
-          writeDiscoveryFile: false,
-          ...standaloneDaemonOptions,
-          dataDir: ephemeralStandaloneDir,
-          dbPath: ephemeralDbPath,
-        });
-      } catch (startErr) {
-        rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
-        throw startErr;
-      }
+    } catch (startErr) {
+      rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
+      throw startErr;
     }
     wsUrl = embeddedDaemon.wsUrl;
     token = embeddedDaemon.token;

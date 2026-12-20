@@ -4,6 +4,7 @@ export {
   expandShellBraces,
   extractArithmeticExprsFromWord,
   extractEmbeddedSubstitutions,
+  extractNamedFdRedirectParts,
   findAnsiCQuoteClose,
   findArithmeticParenClose,
   findBacktickClose,

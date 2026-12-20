@@ -707,7 +707,7 @@ export async function registerMcpOAuthClient(
   const echoedUris = Array.isArray(json['redirect_uris'])
     ? json['redirect_uris'].filter((x): x is string => typeof x === 'string')
     : [];
-  for (const reqUri of params.redirectUris) {
+  for (const reqUri of safeRedirectUris) {
     if (!echoedUris.includes(reqUri)) {
       throw new Error(`Dynamic client registration did not echo requested redirect_uri "${reqUri}"`);
     }
@@ -758,6 +758,55 @@ function applyClientAuth(
   }
 }
 
+const SAFE_OAUTH_TOKEN_RE = /^[\x21-\x7e]+$/;
+
+function parseValidatedOAuthTokenFields(
+  json: Readonly<Record<string, unknown>>,
+  fallbackTokenType = 'Bearer',
+): {
+  readonly accessToken: string;
+  readonly tokenType: string;
+  readonly refreshToken?: string | undefined;
+  readonly expiresIn?: number | undefined;
+  readonly scope?: string | undefined;
+} {
+  const accessToken = typeof json['access_token'] === 'string' ? json['access_token'] : '';
+  if (!accessToken) {
+    throw new Error('OAuth token response missing access_token');
+  }
+  if (!SAFE_OAUTH_TOKEN_RE.test(accessToken)) {
+    throw new Error('OAuth token response contains invalid characters in access_token');
+  }
+  const rawTokenType = json['token_type'];
+  let tokenType = fallbackTokenType;
+  if (rawTokenType !== undefined) {
+    if (typeof rawTokenType !== 'string' || !/^bearer$/i.test(rawTokenType.trim())) {
+      throw new Error(`Unsupported OAuth token_type "${String(rawTokenType)}" (expected Bearer)`);
+    }
+    tokenType = 'Bearer';
+  }
+  let refreshToken: string | undefined;
+  if (typeof json['refresh_token'] === 'string' && json['refresh_token'].length > 0) {
+    if (!SAFE_OAUTH_TOKEN_RE.test(json['refresh_token'])) {
+      throw new Error('OAuth token response contains invalid characters in refresh_token');
+    }
+    refreshToken = json['refresh_token'];
+  }
+  const expiresIn = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in'])
+    ? json['expires_in']
+    : undefined;
+  const scope = typeof json['scope'] === 'string' && json['scope'].trim().length > 0
+    ? json['scope']
+    : undefined;
+  return {
+    accessToken,
+    tokenType,
+    ...(refreshToken !== undefined ? { refreshToken } : {}),
+    ...(expiresIn !== undefined ? { expiresIn } : {}),
+    ...(scope !== undefined ? { scope } : {}),
+  };
+}
+
 export async function exchangeMcpOAuthCode(
   params: {
     readonly asMetadata: AuthorizationServerMetadata;
@@ -791,15 +840,13 @@ export async function exchangeMcpOAuthCode(
   if (status !== 200) {
     throw new Error(`OAuth token exchange failed with HTTP ${status}: ${formatSafeOAuthError(json)}`);
   }
-  const accessToken = typeof json['access_token'] === 'string' ? json['access_token'] : '';
-  if (!accessToken) throw new Error('OAuth token response missing access_token');
-  const expiresIn = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in']) ? json['expires_in'] : undefined;
+  const validated = parseValidatedOAuthTokenFields(json, 'Bearer');
   return {
-    accessToken,
-    tokenType: typeof json['token_type'] === 'string' ? json['token_type'] : 'Bearer',
-    ...(typeof json['refresh_token'] === 'string' ? { refreshToken: json['refresh_token'] } : {}),
-    ...(expiresIn !== undefined ? { expiresAt: Date.now() + expiresIn * 1_000 } : {}),
-    ...(typeof json['scope'] === 'string' ? { scope: json['scope'] } : {}),
+    accessToken: validated.accessToken,
+    tokenType: validated.tokenType,
+    ...(validated.refreshToken !== undefined ? { refreshToken: validated.refreshToken } : {}),
+    ...(validated.expiresIn !== undefined ? { expiresAt: Date.now() + validated.expiresIn * 1_000 } : {}),
+    ...(validated.scope !== undefined ? { scope: validated.scope } : {}),
     resource,
     issuer: params.asMetadata.issuer,
     clientId: params.registration.clientId,
@@ -879,6 +926,7 @@ export async function refreshMcpOAuthTokens(
   const existing = inFlightMcpRefreshes.get(key);
   if (existing) {
     const updated = await existing;
+    await opts?.saveToken?.(updated);
     return updated;
   }
 
@@ -896,6 +944,9 @@ export async function refreshMcpOAuthTokens(
         }
       }
       const active = latest && latest.refreshToken && oauthTokenMatchesServerUrl(latest.resource, serverUrl) ? latest : token;
+      if (active.clientSecretExpiresAt !== undefined && active.clientSecretExpiresAt > 0 && Date.now() >= active.clientSecretExpiresAt * 1_000) {
+        throw new Error('MCP OAuth client_secret has expired; re-registration is required.');
+      }
 
       const headers: Record<string, string> = { 'Content-Type': 'application/x-www-form-urlencoded' };
       const form = new URLSearchParams({
@@ -915,17 +966,15 @@ export async function refreshMcpOAuthTokens(
       if (status !== 200) {
         throw new Error(`OAuth token refresh failed with HTTP ${status}: ${formatSafeOAuthError(json)}`);
       }
-      const accessToken = typeof json['access_token'] === 'string' ? json['access_token'] : '';
-      if (!accessToken) throw new Error('OAuth refresh response missing access_token');
-      const expiresIn = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in']) ? json['expires_in'] : undefined;
+      const validated = parseValidatedOAuthTokenFields(json, active.tokenType);
       const { expiresAt: _oldExp, ...rest } = active;
       const updated: McpOAuthTokenRecord = {
         ...rest,
-        accessToken,
-        tokenType: typeof json['token_type'] === 'string' ? json['token_type'] : active.tokenType,
-        refreshToken: typeof json['refresh_token'] === 'string' ? json['refresh_token'] : active.refreshToken,
-        ...(expiresIn !== undefined ? { expiresAt: Date.now() + expiresIn * 1_000 } : {}),
-        ...(typeof json['scope'] === 'string' ? { scope: json['scope'] } : {}),
+        accessToken: validated.accessToken,
+        tokenType: validated.tokenType,
+        refreshToken: validated.refreshToken ?? active.refreshToken,
+        ...(validated.expiresIn !== undefined ? { expiresAt: Date.now() + validated.expiresIn * 1_000 } : {}),
+        ...(validated.scope !== undefined ? { scope: validated.scope } : {}),
       };
       // Persist rotated tokens BEFORE releasing the exclusive file lock
       await opts?.saveToken?.(updated);

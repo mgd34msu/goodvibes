@@ -118,11 +118,20 @@ export const DANGEROUS_INJECTION_ENV_KEYS: ReadonlySet<string> = new Set([
   'BUN_BE_BUN',
   'HOSTALIASES',
   'CARGO_BUILD_RUSTC_WRAPPER',
+  'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER',
+  'CARGO_BUILD_RUSTC',
+  'CARGO_BUILD_RUSTDOC',
   'CARGO_ENCODED_RUSTFLAGS',
+  'CARGO_ENCODED_RUSTDOCFLAGS',
+  'CARGO_HOME',
   'RUSTC',
   'RUSTC_WRAPPER',
+  'RUSTC_WORKSPACE_WRAPPER',
+  'RUSTDOC',
   'RUSTFLAGS',
+  'RUSTDOCFLAGS',
   'GOFLAGS',
+  'GOENV',
   'GOCACHEPROG',
   'JAVA_TOOL_OPTIONS',
   '_JAVA_OPTIONS',
@@ -189,8 +198,29 @@ export const DANGEROUS_INJECTION_ENV_KEYS: ReadonlySet<string> = new Set([
   'SUDO_ASKPASS',
   'OPENSSL_CONF',
   'OPENSSL_ENGINES',
+  'OPENSSL_MODULES',
+  'PHPRC',
+  'PHP_INI_SCAN_DIR',
+  'AWKPATH',
+  'AWKLIBPATH',
+  'GEM_PATH',
+  'GEM_HOME',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
   'R_PROFILE',
   'R_PROFILE_USER',
+]);
+
+/**
+ * TLS CA override variables stripped from sandboxed child process environments in
+ * `buildSanitizedEnv` unless explicitly permitted via `allowDangerousEnvKeys`.
+ * Kept separate from `DANGEROUS_INJECTION_ENV_KEYS` so external CLI harness sanitizers
+ * that explicitly forward enterprise Linux CA bundles via `stripDynamicLinkerEnv` are
+ * not silently broken.
+ */
+const SANDBOX_TLS_OVERRIDE_ENV_KEYS: ReadonlySet<string> = new Set([
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
 ]);
 
 function isDangerousEnvKey(key: string): boolean {
@@ -340,7 +370,57 @@ function resolveRealOrParent(p: string, hops = 0): string {
     current = nextCandidate;
   }
 
-  return current;
+  // Canonicalize the deepest existing prefix via `realpathSync` so OS-level canonical casing
+  // (e.g. macOS APFS `/ETC` -> `/private/etc`, `/Users/alice/.GoodVibes` -> `/Users/alice/.goodvibes`)
+  // and firmlink/mount targets are applied even after `..` traversal or when trailing segments do not exist yet.
+  const missingTail: string[] = [];
+  let probe = current;
+  while (true) {
+    try {
+      const canonicalPrefix = realpathSync(probe);
+      return missingTail.length > 0 ? join(canonicalPrefix, ...missingTail) : canonicalPrefix;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return current;
+      }
+    }
+    const parent = dirname(probe);
+    if (parent === probe) {
+      return current;
+    }
+    const base = probe.slice(parent.endsWith('/') || parent.endsWith('\\') ? parent.length : parent.length + 1);
+    if (base) missingTail.unshift(base);
+    probe = parent;
+  }
+}
+
+function isCaseInsensitivePlatform(): boolean {
+  return process.platform === 'darwin' || process.platform === 'win32';
+}
+
+function normalizePathForCompare(p: string, caseInsensitive = isCaseInsensitivePlatform()): string {
+  const norm = p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
+  return caseInsensitive ? norm.toLowerCase() : norm;
+}
+
+function isPathEqual(a: string, b: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  return normalizePathForCompare(a, caseInsensitive) === normalizePathForCompare(b, caseInsensitive);
+}
+
+function isPathAtOrInside(candidate: string, ancestor: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  const candNorm = normalizePathForCompare(candidate, caseInsensitive);
+  const ancNorm = normalizePathForCompare(ancestor, caseInsensitive);
+  if (candNorm === ancNorm) return true;
+  return !escapesRelative(relative(ancNorm, candNorm));
+}
+
+function isPathStrictlyInside(candidate: string, ancestor: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  const candNorm = normalizePathForCompare(candidate, caseInsensitive);
+  const ancNorm = normalizePathForCompare(ancestor, caseInsensitive);
+  if (candNorm === ancNorm) return false;
+  const rel = relative(ancNorm, candNorm);
+  return rel !== '' && !escapesRelative(rel);
 }
 
 function escapesRelative(rel: string): boolean {
@@ -420,6 +500,19 @@ export const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
   '/private/var/root/',
 ];
 
+const FORBIDDEN_SYSTEM_ROOTS_LOWER: ReadonlySet<string> = new Set(
+  [...FORBIDDEN_SYSTEM_ROOTS].map((p) => p.toLowerCase()),
+);
+
+const FORBIDDEN_SYSTEM_PREFIXES_LOWER: readonly string[] = FORBIDDEN_SYSTEM_PREFIXES.map((p) => p.toLowerCase());
+
+function matchesForbiddenSystemPath(candidate: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  const norm = normalizePathForCompare(candidate, caseInsensitive);
+  const roots = caseInsensitive ? FORBIDDEN_SYSTEM_ROOTS_LOWER : FORBIDDEN_SYSTEM_ROOTS;
+  const prefixes = caseInsensitive ? FORBIDDEN_SYSTEM_PREFIXES_LOWER : FORBIDDEN_SYSTEM_PREFIXES;
+  return roots.has(norm) || prefixes.some((prefix) => norm.startsWith(prefix));
+}
+
 /** Return canonical GoodVibes product home roots (`~/.goodvibes`, `~/.goodvibes/v3`, `~/.goodvibes/v4`, `~/.goodvibes/next`, and custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME`) resolved through symlinks. */
 export function listGoodVibesProductHomes(
   homeDir?: string,
@@ -462,11 +555,8 @@ export function listV4GoodVibesWorktreeRoots(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const home = homeDir ?? env['HOME'] ?? homedir();
-  const normalizeDir = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, '') : p);
-  const isEqualOrInside = (candidate: string, ancestor: string): boolean => {
-    const rel = relative(normalizeDir(ancestor), normalizeDir(candidate));
-    return rel === '' || !escapesRelative(rel);
-  };
+  const isEqualOrInside = (candidate: string, ancestor: string): boolean =>
+    isPathAtOrInside(candidate, ancestor);
   const v3Bases = new Set<string>();
   const v4Bases = new Set<string>();
   const roots = new Set<string>();
@@ -504,6 +594,22 @@ export function listV4GoodVibesWorktreeRoots(
   return [...roots];
 }
 
+function isV4GoodVibesWorktreePathImpl(
+  rawPath: string,
+  homeDir: string | undefined,
+  env: NodeJS.ProcessEnv,
+  caseInsensitive: boolean,
+): boolean {
+  const abs = resolve(rawPath);
+  const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+  const real = resolveRealOrParent(rawPath);
+  const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
+  const wtRoots = listV4GoodVibesWorktreeRoots(homeDir, env).flatMap((r) => macPathVariants(r));
+  const insideAnyRoot = (candidate: string): boolean =>
+    wtRoots.some((wtRoot) => isPathStrictlyInside(candidate, wtRoot, caseInsensitive));
+  return insideAnyRoot(absNorm) && insideAnyRoot(realNorm);
+}
+
 /**
  * Return true ONLY when both the lexical and symlink-resolved forms of `rawPath`
  * sit strictly inside a v4 GoodVibes worktree root (`~/.goodvibes/v4/worktrees/<id>`).
@@ -514,18 +620,7 @@ export function isV4GoodVibesWorktreePath(
   homeDir?: string,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  const abs = resolve(rawPath);
-  const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
-  const real = resolveRealOrParent(rawPath);
-  const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
-  const wtRoots = listV4GoodVibesWorktreeRoots(homeDir, env).flatMap((r) => macPathVariants(r));
-  const insideAnyRoot = (candidate: string): boolean =>
-    wtRoots.some((wtRoot) => {
-      const wNorm = wtRoot.length > 1 ? wtRoot.replace(/\/+$/, '') : wtRoot;
-      const rel = relative(wNorm, candidate);
-      return rel !== '' && !escapesRelative(rel);
-    });
-  return insideAnyRoot(absNorm) && insideAnyRoot(realNorm);
+  return isV4GoodVibesWorktreePathImpl(rawPath, homeDir, env, isCaseInsensitivePlatform());
 }
 
 /**
@@ -545,7 +640,7 @@ export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'pat
   for (const prodHome of listGoodVibesProductHomes()) {
     const pNorm = prodHome.length > 1 ? prodHome.replace(/\/+$/, '') : prodHome;
     for (const norm of candidates) {
-      if (norm === pNorm || !escapesRelative(relative(pNorm, norm))) {
+      if (isPathAtOrInside(norm, pNorm)) {
         throw new Error(`Refused access to GoodVibes product home "${pNorm}" via ${label}`);
       }
     }
@@ -557,16 +652,17 @@ export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'pat
  * and shared world-writable temp roots (`/tmp`, `/private/tmp`, `/var/tmp`, `/private/var/tmp`, `/dev/shm`)
  * so no sandbox backend can overmount host system or shared temp paths.
  */
-function assertNotForbiddenSystemCwd(rawPath: string, label = 'working directory'): string {
+function assertNotForbiddenSystemCwd(
+  rawPath: string,
+  label = 'working directory',
+  caseInsensitive = isCaseInsensitivePlatform(),
+): string {
   const abs = resolve(rawPath);
   const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
   const real = resolveRealOrParent(rawPath);
   const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
   for (const candidate of [absNorm, realNorm]) {
-    if (
-      FORBIDDEN_SYSTEM_ROOTS.has(candidate)
-      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
-    ) {
+    if (matchesForbiddenSystemPath(candidate, caseInsensitive)) {
       throw new Error(`Refused to use system root "${candidate}" as ${label}`);
     }
   }
@@ -593,22 +689,21 @@ export function assertWithinWorkspace(workspaceRoot: string, targetPath: string)
   const lexicalRoot = resolve(workspaceRoot);
   const root = resolveRealOrParent(workspaceRoot);
   const lexicalFull = isAbsolute(targetPath) ? resolve(targetPath) : resolve(root, targetPath);
-  const lexEscapesReal = escapesRelative(relative(root, lexicalFull));
-  const lexEscapesLex = escapesRelative(relative(lexicalRoot, lexicalFull));
+  const lexEscapesReal = !isPathAtOrInside(lexicalFull, root);
+  const lexEscapesLex = !isPathAtOrInside(lexicalFull, lexicalRoot);
   if (lexEscapesReal && lexEscapesLex) {
     throw new Error(`Path "${targetPath}" escapes workspace root "${root}"`);
   }
   // Resolve symlinks component-by-component BEFORE `..` collapses them!
   const rawFull = isAbsolute(targetPath) ? targetPath : joinRawPath(root, targetPath);
   const realFull = resolveRealOrParent(rawFull);
-  const realRel = relative(root, realFull);
-  if (escapesRelative(realRel)) {
+  if (!isPathAtOrInside(realFull, root)) {
     throw new Error(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
   }
-  if (lexicalRoot !== root && !isAbsolute(targetPath)) {
+  if (!isPathEqual(lexicalRoot, root) && !isAbsolute(targetPath)) {
     const rawLexFull = joinRawPath(lexicalRoot, targetPath);
     const realLexFull = resolveRealOrParent(rawLexFull);
-    if (escapesRelative(relative(root, realLexFull))) {
+    if (!isPathAtOrInside(realLexFull, root)) {
       throw new Error(`Path "${targetPath}" escapes workspace root "${root}" via symlink`);
     }
     assertNotGoodVibesProductHome(realLexFull, `target "${targetPath}"`);
@@ -747,13 +842,15 @@ export function buildSanitizedEnv(
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(baseEnv)) {
     if (v === undefined) continue;
-    if (isDangerousEnvKey(k)) continue;
+    const upper = k.toUpperCase();
+    if (isDangerousEnvKey(k) || SANDBOX_TLS_OVERRIDE_ENV_KEYS.has(upper)) continue;
     if (!allow.has(k) && SECRET_ENV_PATTERN.test(k)) continue;
     out[k] = v;
   }
   if (overrides) {
     for (const [k, v] of Object.entries(overrides)) {
-      if (isDangerousEnvKey(k) && !allowDangerous.has(k.toUpperCase())) continue;
+      const upper = k.toUpperCase();
+      if ((isDangerousEnvKey(k) || SANDBOX_TLS_OVERRIDE_ENV_KEYS.has(upper)) && !allowDangerous.has(upper)) continue;
       if (v === undefined) delete out[k];
       else out[k] = v;
     }
@@ -1183,15 +1280,29 @@ const SEATBELT_ALLOWED_HOME_TOOLCHAINS: readonly string[] = [
 ];
 
 /**
- * Home subpaths that toolchains legitimately need read access to (e.g. Cargo config)
- * but MUST be write-denied across Seatbelt, bwrap, and Landlock so a command running
- * with `cwd = $HOME` cannot plant persistent host code-execution hooks (`rustc-wrapper`,
- * `target.*.runner`, `target.*.linker`).
+ * Home subpaths that toolchains legitimately need read/exec access to (e.g. Cargo config,
+ * `$HOME` toolchain & `$PATH` bin directories) but MUST be write-denied across Seatbelt,
+ * bwrap, and Landlock so a command running with `cwd = $HOME` cannot plant persistent
+ * host code-execution hooks (`rustc-wrapper`, `target.*.runner`, `~/.bun/bin/*`, `~/bin/*`, etc.).
  */
-const SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS: readonly string[] = [
-  '.cargo/config.toml',
-  '.cargo/config',
+const SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES: ReadonlyArray<{ readonly sub: string; readonly kind: 'file' | 'dir' }> = [
+  { sub: '.cargo/config.toml', kind: 'file' },
+  { sub: '.cargo/config', kind: 'file' },
+  { sub: '.bun', kind: 'dir' },
+  { sub: '.cargo/bin', kind: 'dir' },
+  { sub: '.rustup', kind: 'dir' },
+  { sub: '.nvm', kind: 'dir' },
+  { sub: '.fnm', kind: 'dir' },
+  { sub: '.volta', kind: 'dir' },
+  { sub: '.asdf', kind: 'dir' },
+  { sub: '.local/share/mise', kind: 'dir' },
+  { sub: '.local/bin', kind: 'dir' },
+  { sub: '.pyenv', kind: 'dir' },
+  { sub: '.rbenv', kind: 'dir' },
+  { sub: 'bin', kind: 'dir' },
 ];
+
+const SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS: readonly string[] = SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES.map((e) => e.sub);
 
 function escapeSbplString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -1217,9 +1328,13 @@ const PROTECTED_COVER_ROOTS: ReadonlySet<string> = new Set([
   '/private/var',
 ]);
 
-function isProtectedCoverRoot(candidate: string): boolean {
-  const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
-  return PROTECTED_COVER_ROOTS.has(norm);
+const PROTECTED_COVER_ROOTS_LOWER: ReadonlySet<string> = new Set(
+  [...PROTECTED_COVER_ROOTS].map((p) => p.toLowerCase()),
+);
+
+function isProtectedCoverRoot(candidate: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
+  const norm = normalizePathForCompare(candidate, caseInsensitive);
+  return (caseInsensitive ? PROTECTED_COVER_ROOTS_LOWER : PROTECTED_COVER_ROOTS).has(norm);
 }
 
 function pathEntryLstat(p: string): ReturnType<typeof lstatSync> | null {
@@ -1232,9 +1347,9 @@ function pathEntryLstat(p: string): ReturnType<typeof lstatSync> | null {
 
 function macPathVariants(pathStr: string): string[] {
   const variants = new Set<string>([pathStr]);
-  if (pathStr.startsWith('/private/')) {
+  if (/^\/private\//i.test(pathStr)) {
     variants.add(pathStr.slice('/private'.length));
-  } else if (pathStr === '/tmp' || pathStr.startsWith('/tmp/') || pathStr === '/var' || pathStr.startsWith('/var/') || pathStr === '/etc' || pathStr.startsWith('/etc/')) {
+  } else if (/^\/(?:tmp|var|etc)(?:\/|$)/i.test(pathStr)) {
     variants.add(`/private${pathStr}`);
   }
   return [...variants];
@@ -1376,9 +1491,10 @@ function collectRelocatedSensitiveEnvPaths(
 }
 
 /**
- * Collect relocated execution-persistence config paths (e.g. `$CARGO_HOME/config.toml`,
- * `$CARGO_HOME/config`) that remain readable by toolchains but must be write-denied
- * across Seatbelt, `bwrap`, and Landlock.
+ * Collect relocated execution-persistence config and executable toolchain paths (e.g.
+ * `$CARGO_HOME/config.toml`, `$CARGO_HOME/config`, `$CARGO_HOME/bin`, `$RUSTUP_HOME`,
+ * `$BUN_INSTALL`, `$GOBIN`, `$NVM_DIR`, `$VOLTA_HOME`, `$PYENV_ROOT`, `$RBENV_ROOT`)
+ * that remain readable by toolchains but must be write-denied across Seatbelt, `bwrap`, and Landlock.
  */
 function collectRelocatedWriteDeniedEnvPaths(
   homeDir: string | undefined,
@@ -1389,30 +1505,57 @@ function collectRelocatedWriteDeniedEnvPaths(
   const isHomeOrAncestor = (candidate: string): boolean => {
     for (const h of [lexHome, realHome]) {
       if (!h) continue;
-      if (candidate === h || !escapesRelative(relative(candidate, h))) return true;
+      if (isPathAtOrInside(h, candidate)) return true;
     }
     return false;
   };
-  const rawCargo = env['CARGO_HOME']?.trim();
-  if (!rawCargo) return [];
-  let expanded = rawCargo;
-  if (rawCargo === '~' && homeDir) {
-    expanded = homeDir;
-  } else if (rawCargo.startsWith('~/') && homeDir) {
-    expanded = join(homeDir, rawCargo.slice(2));
-  }
-  if (!isAbsolute(expanded)) return [];
-  const abs = resolve(expanded);
-  const cargoHome = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
-  if (isProtectedCoverRoot(cargoHome) || isHomeOrAncestor(cargoHome)) return [];
-  const entries: RelocatedSensitiveEntry[] = [];
-  for (const cfg of ['config.toml', 'config'] as const) {
-    const target = join(cargoHome, cfg);
-    if (!isProtectedCoverRoot(target) && !isHomeOrAncestor(target)) {
-      entries.push({ path: target, kind: 'file' });
+  const resolveEnvTarget = (raw: string | undefined): string | null => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return null;
+    let expanded = trimmed;
+    if (trimmed === '~' && homeDir) {
+      expanded = homeDir;
+    } else if (trimmed.startsWith('~/') && homeDir) {
+      expanded = join(homeDir, trimmed.slice(2));
     }
+    if (!isAbsolute(expanded)) return null;
+    const abs = resolve(expanded);
+    const norm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+    if (isProtectedCoverRoot(norm) || isHomeOrAncestor(norm)) return null;
+    return norm;
+  };
+
+  const map = new Map<string, 'file' | 'dir'>();
+  const add = (target: string | null, kind: 'file' | 'dir'): void => {
+    if (!target) return;
+    if (isProtectedCoverRoot(target) || isHomeOrAncestor(target)) return;
+    const prev = map.get(target);
+    if (!prev || (prev === 'file' && kind === 'dir')) {
+      map.set(target, kind);
+    }
+  };
+
+  const cargoHome = resolveEnvTarget(env['CARGO_HOME']);
+  if (cargoHome) {
+    add(join(cargoHome, 'config.toml'), 'file');
+    add(join(cargoHome, 'config'), 'file');
+    add(join(cargoHome, 'bin'), 'dir');
   }
-  return entries;
+  for (const dirVar of [
+    'RUSTUP_HOME',
+    'BUN_INSTALL',
+    'GOBIN',
+    'NVM_DIR',
+    'FNM_DIR',
+    'VOLTA_HOME',
+    'ASDF_DATA_DIR',
+    'MISE_DATA_DIR',
+    'PYENV_ROOT',
+    'RBENV_ROOT',
+  ] as const) {
+    add(resolveEnvTarget(env[dirVar]), 'dir');
+  }
+  return [...map.entries()].map(([path, kind]) => ({ path, kind }));
 }
 
 /**
@@ -1434,7 +1577,7 @@ export function buildSeatbeltProfile(
     readonly extraRoFiles?: readonly string[] | undefined;
   },
 ): string {
-  const realCwd = assertNotForbiddenSystemCwd(cwd, 'Seatbelt working directory');
+  const realCwd = assertNotForbiddenSystemCwd(cwd, 'Seatbelt working directory', true);
   const lexicalCwd = resolve(cwd);
   const cwdVariants = [...new Set([...macPathVariants(lexicalCwd), ...macPathVariants(realCwd)])];
   const lexicalHome = homeDir ? resolve(homeDir) : '';
@@ -1443,7 +1586,7 @@ export function buildSeatbeltProfile(
   const effectivePrivateTmpDir = privateTmpDir?.trim()
     ? privateTmpDir.trim()
     : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
-  const safePrivateTmpReal = assertNotForbiddenSystemCwd(effectivePrivateTmpDir, 'Seatbelt private temp directory');
+  const safePrivateTmpReal = assertNotForbiddenSystemCwd(effectivePrivateTmpDir, 'Seatbelt private temp directory', true);
   const tmpVariants = [...new Set([
     ...macPathVariants(resolve(effectivePrivateTmpDir)),
     ...macPathVariants(safePrivateTmpReal),
@@ -1467,26 +1610,27 @@ export function buildSeatbeltProfile(
     ...productHomeTargets,
     ...nonProductDeniedTargets,
   ];
+  // macOS APFS/HFS+ is case-insensitive by default; enforce case-insensitive path checks in Seatbelt.
   const isSystemRoAllowable = (candidate: string): boolean => {
-    const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+    const norm = normalizePathForCompare(candidate, true);
     return (
       norm === '/opt'
       || norm.startsWith('/opt/')
       || norm === '/nix'
       || norm.startsWith('/nix/')
-      || norm === '/Applications'
-      || norm.startsWith('/Applications/')
+      || norm === '/applications'
+      || norm.startsWith('/applications/')
     );
   };
   const isOtherUserHome = (candidate: string): boolean => {
-    const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
-    if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-      return !realHome || escapesRelative(relative(realHome, norm));
+    const norm = normalizePathForCompare(candidate, true);
+    if (norm.startsWith('/home/') || norm.startsWith('/users/')) {
+      return !realHome || !isPathAtOrInside(candidate, realHome, true);
     }
     return false;
   };
   const isForbiddenSystemTarget = (candidate: string, allowSystemRo: boolean): boolean => {
-    const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+    const norm = normalizePathForCompare(candidate, true);
     if (
       norm === '/'
       || norm === '/tmp'
@@ -1504,15 +1648,12 @@ export function buildSeatbeltProfile(
     if (isSystemRoAllowable(norm)) {
       return !allowSystemRo;
     }
-    return (
-      FORBIDDEN_SYSTEM_ROOTS.has(norm)
-      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
-    );
+    return matchesForbiddenSystemPath(candidate, true);
   };
   const filterExtraBind = (rawPath: string, allowSystemRo: boolean): string[] => {
     const abs = resolve(rawPath);
     const real = resolveRealOrParent(rawPath);
-    if (real === '/' || (realHome && (real === realHome || !escapesRelative(relative(real, realHome))))) return [];
+    if (real === '/' || (realHome && isPathAtOrInside(realHome, real, true))) return [];
     if (isForbiddenSystemTarget(abs, allowSystemRo) || isForbiddenSystemTarget(real, allowSystemRo)) return [];
     const expandedDeniedTargets = (allowSystemRo ? deniedHomeTargets : [...deniedHomeTargets, ...writeOnlyDeniedTargets]).flatMap((d) => {
       const list = [d];
@@ -1524,7 +1665,14 @@ export function buildSeatbeltProfile(
       }
       return list;
     });
-    if (expandedDeniedTargets.some((d) => !escapesRelative(relative(d, real)) || !escapesRelative(relative(real, d)))) {
+    if (
+      expandedDeniedTargets.some((d) =>
+        isPathAtOrInside(real, d, true)
+        || isPathAtOrInside(d, real, true)
+        || isPathAtOrInside(abs, d, true)
+        || isPathAtOrInside(d, abs, true),
+      )
+    ) {
       return [];
     }
     return [...new Set([...macPathVariants(abs), ...macPathVariants(real)])];
@@ -1548,16 +1696,16 @@ export function buildSeatbeltProfile(
       (extra?.extraRoFiles ?? []).flatMap((rawPath) => {
         const abs = resolve(rawPath);
         const real = resolveRealOrParent(rawPath);
-        const isOwnRuntime = Boolean(ownExecPath && (abs === ownExecPath || real === ownExecReal));
+        const isOwnRuntime = Boolean(ownExecPath && (isPathEqual(abs, ownExecPath, true) || isPathEqual(real, ownExecReal, true)));
         if (!isOwnRuntime && (isForbiddenSystemTarget(abs, true) || isForbiddenSystemTarget(real, true))) {
           return [];
         }
         if (
           expandedDeniedForFiles.some((d) =>
-            !escapesRelative(relative(d, abs))
-            || !escapesRelative(relative(abs, d))
-            || !escapesRelative(relative(d, real))
-            || !escapesRelative(relative(real, d)),
+            isPathAtOrInside(abs, d, true)
+            || isPathAtOrInside(d, abs, true)
+            || isPathAtOrInside(real, d, true)
+            || isPathAtOrInside(d, real, true),
           )
         ) {
           return [];
@@ -1614,8 +1762,8 @@ export function buildSeatbeltProfile(
     ? [...new Set([...macPathVariants(resolve(homeDir)), ...macPathVariants(realHome)])]
     : [];
   const isHomeAncestor = (candidate: string): boolean =>
-    homeVariants.some((hv) => candidate === hv || !escapesRelative(relative(candidate, hv)));
-  const isGoodVibesWorktree = isV4GoodVibesWorktreePath(cwd, homeDir);
+    homeVariants.some((hv) => isPathAtOrInside(hv, candidate, true));
+  const isGoodVibesWorktree = isV4GoodVibesWorktreePathImpl(cwd, homeDir, process.env, true);
 
   const expandDenyTargets = (rawTargets: readonly string[]): string[] => {
     const out: string[] = [];
@@ -1624,13 +1772,13 @@ export function buildSeatbeltProfile(
       let resolvedVariants: string[] = [];
       try {
         resolvedVariants = macPathVariants(resolveRealOrParent(rawTarget)).filter(
-          (t) => !isProtectedCoverRoot(t) && !isHomeAncestor(t),
+          (t) => !isProtectedCoverRoot(t, true) && !isHomeAncestor(t),
         );
       } catch {
         // Keep lexical variants only
       }
       for (const target of new Set([...lexicalVariants, ...resolvedVariants])) {
-        if (isProtectedCoverRoot(target) || isHomeAncestor(target)) continue;
+        if (isProtectedCoverRoot(target, true) || isHomeAncestor(target)) continue;
         out.push(target);
       }
     }
@@ -1695,19 +1843,16 @@ export function buildSeatbeltProfile(
   // any denied target (including resolved symlink/relocated targets and `/var`/`/private/var` aliases).
   const writableAllowRoots = [...new Set([...cwdVariants, ...tmpVariants, ...extraRwVariants])];
   const isStrictlyInsideWritableAllowRoot = (candidate: string): boolean =>
-    writableAllowRoots.some((root) => {
-      const rel = relative(root, candidate);
-      return rel !== '' && !escapesRelative(rel);
-    });
+    writableAllowRoots.some((root) => isPathStrictlyInside(candidate, root, true));
   const ancestorUnlinkDenyRules: string[] = [];
   const emittedAncestorUnlinkTargets = new Set<string>();
   const allDeniedWriteTargets = [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets];
   for (const deniedTarget of allDeniedWriteTargets) {
     if (!isStrictlyInsideWritableAllowRoot(deniedTarget)) continue;
     let cur = dirname(deniedTarget);
-    while (cur && !isProtectedCoverRoot(cur) && isStrictlyInsideWritableAllowRoot(cur)) {
+    while (cur && !isProtectedCoverRoot(cur, true) && isStrictlyInsideWritableAllowRoot(cur)) {
       for (const variant of macPathVariants(cur)) {
-        if (isProtectedCoverRoot(variant) || emittedAncestorUnlinkTargets.has(variant)) continue;
+        if (isProtectedCoverRoot(variant, true) || emittedAncestorUnlinkTargets.has(variant)) continue;
         emittedAncestorUnlinkTargets.add(variant);
         ancestorUnlinkDenyRules.push(`(deny file-write-unlink (literal "${escapeSbplString(variant)}"))`);
       }
@@ -1718,11 +1863,11 @@ export function buildSeatbeltProfile(
   }
 
   const cwdIsAtOrAboveHome = homeVariants.length > 0 && cwdVariants.some((cv) =>
-    homeVariants.some((hv) => cv === hv || !escapesRelative(relative(cv, hv))),
+    homeVariants.some((hv) => isPathAtOrInside(hv, cv, true)),
   );
   const homeMaskReadDenyRules = !cwdIsAtOrAboveHome && homeVariants.length > 0
     ? homeVariants
-      .filter((hv) => !isProtectedCoverRoot(hv))
+      .filter((hv) => !isProtectedCoverRoot(hv, true))
       .map((hv) => `(deny file-read* (subpath "${escapeSbplString(hv)}"))`)
     : [];
 
@@ -1950,6 +2095,18 @@ export function buildLandlockWrappedCommand(
     const realRo = resolveRealOrParent(rawRo);
     if (isSafeLandlockExtra(absRo, false) && isSafeLandlockExtra(realRo, false)) {
       roSet.add(realRo);
+    }
+  }
+  // Keep existing write-only-denied toolchain/config paths readable in Landlock while strictly excluded from rwSet.
+  for (const roToolchain of writeOnlyDeniedTargets) {
+    if (!existsSync(roToolchain)) continue;
+    try {
+      const realRoToolchain = resolveRealOrParent(roToolchain);
+      if (!overlapsDenied(roToolchain) && !overlapsDenied(realRoToolchain)) {
+        roSet.add(realRoToolchain);
+      }
+    } catch {
+      // Ignore unreadable/cyclic symlink targets
     }
   }
 
@@ -2418,11 +2575,11 @@ export function wrapContainedCommand(
             alwaysCoverFile: ALWAYS_COVER_HOME_FILES.has(subpath),
           });
         }
-        for (const subpath of SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS) {
+        for (const entry of SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES) {
           addSpec({
-            target: join(realHome, subpath),
-            alwaysCoverDir: false,
-            alwaysCoverFile: true,
+            target: join(realHome, entry.sub),
+            alwaysCoverDir: entry.kind === 'dir',
+            alwaysCoverFile: entry.kind === 'file',
             readOnlyCover: true,
           });
         }
@@ -2437,8 +2594,8 @@ export function wrapContainedCommand(
       for (const envEntry of relocatedWriteDeniedEntries) {
         addSpec({
           target: envEntry.path,
-          alwaysCoverDir: false,
-          alwaysCoverFile: true,
+          alwaysCoverDir: envEntry.kind === 'dir',
+          alwaysCoverFile: envEntry.kind === 'file',
           readOnlyCover: true,
         });
       }
@@ -2449,7 +2606,10 @@ export function wrapContainedCommand(
           alwaysCoverFile: false,
         });
       }
-      const sensitiveSpecs = [...sensitiveSpecMap.values()];
+      // Sort shallower targets first so deeper full-deny covers always mount on top of shallower read-only covers.
+      const sensitiveSpecs = [...sensitiveSpecMap.values()].sort(
+        (a, b) => a.target.split('/').length - b.target.split('/').length || a.target.localeCompare(b.target),
+      );
       const sensitiveTargetSet = new Set(sensitiveSpecs.map((s) => s.target));
 
       // Linux VFS/bwrap hardening:
@@ -2465,10 +2625,7 @@ export function wrapContainedCommand(
       //    creates and leaves behind empty mountpoint files/directories on host `$HOME`.
       // 3. Never overlay a sensitive directory itself (e.g. `~/.goodvibes`, `~/.ssh`) with host children.
       const isAtOrInsideAnyRoot = (targetPath: string, roots: readonly string[]): boolean =>
-        roots.some((root) => {
-          const rel = relative(root, targetPath);
-          return !escapesRelative(rel);
-        });
+        roots.some((root) => isPathAtOrInside(targetPath, root));
 
       // Identify non-symlink sensitive directory targets so we never overlay a sensitive directory with host children.
       const sensitiveDirCoverSet = new Set<string>();
@@ -2481,20 +2638,43 @@ export function wrapContainedCommand(
       }
       const isInsideSensitiveDirCover = (candidate: string): boolean => {
         for (const dirTarget of sensitiveDirCoverSet) {
-          if (candidate === dirTarget) return true;
-          const rel = relative(dirTarget, candidate);
-          if (rel !== '' && !escapesRelative(rel)) return true;
+          if (isPathAtOrInside(candidate, dirTarget)) return true;
         }
         return false;
       };
 
       const overlayDirs = new Map<string, string | null>();
       const coveredSensitiveTargets = new Set<string>(sensitiveTargetSet);
+      const isSensitivePathOrTarget = (candidate: string): boolean => {
+        if (coveredSensitiveTargets.has(candidate)) return true;
+        return sensitiveSpecs.some((s) => isPathAtOrInside(candidate, s.target));
+      };
+      const isForbiddenOverlaySourceDir = (realDir: string, lexicalCandidate: string): boolean => {
+        const norm = realDir.length > 1 ? realDir.replace(/\/+$/, '') : realDir;
+        if (isProtectedCoverRoot(norm) || matchesForbiddenSystemPath(norm)) return true;
+        if (
+          norm === '/var/tmp'
+          || norm.startsWith('/var/tmp/')
+          || norm === '/private/var/tmp'
+          || norm.startsWith('/private/var/tmp/')
+          || norm === '/dev/shm'
+          || norm.startsWith('/dev/shm/')
+        ) {
+          return true;
+        }
+        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
+          if (!realHome || !isPathAtOrInside(norm, realHome)) return true;
+        }
+        if (!isAtOrInsideAnyRoot(norm, writableBoundRoots)) return true;
+        if (!isPathEqual(norm, lexicalCandidate) && isPathAtOrInside(lexicalCandidate, norm)) return true;
+        if (isInsideSensitiveDirCover(norm) || isSensitivePathOrTarget(norm)) return true;
+        return false;
+      };
       const resolveOverlaySourceDir = (candidate: string): string | null => {
         try {
           const realDir = resolveRealOrParent(candidate);
           const dirSt = statSync(realDir);
-          if (!dirSt.isDirectory() || isProtectedCoverRoot(realDir)) return null;
+          if (!dirSt.isDirectory() || isForbiddenOverlaySourceDir(realDir, candidate)) return null;
           return realDir;
         } catch {
           return null;
@@ -2598,10 +2778,7 @@ export function wrapContainedCommand(
       );
       const isDirectChildOfOverlay = (targetPath: string): boolean => overlayDirs.has(dirname(targetPath));
       const isInsideAnyOverlay = (targetPath: string): boolean =>
-        sortedParentOverlays.some((overlayDir) => {
-          const rel = relative(overlayDir, targetPath);
-          return rel !== '' && !escapesRelative(rel);
-        });
+        sortedParentOverlays.some((overlayDir) => isPathStrictlyInside(targetPath, overlayDir));
       const hasUncoveredSymlinkAncestor = (targetPath: string): boolean => {
         let cur = dirname(targetPath);
         while (isStrictlyInsideAnyRoot(cur, writableBoundRoots) && !isProtectedCoverRoot(cur)) {
@@ -2613,15 +2790,13 @@ export function wrapContainedCommand(
         }
         return false;
       };
-      const isSensitivePathOrTarget = (candidate: string): boolean => {
-        if (coveredSensitiveTargets.has(candidate)) return true;
-        return sensitiveSpecs.some((s) => !escapesRelative(relative(s.target, candidate)));
-      };
       const overlayMounts: string[] = [];
       for (const overlayDir of sortedParentOverlays) {
         overlayMounts.push('--tmpfs', overlayDir);
         const sourceDir = overlayDirs.get(overlayDir) ?? null;
         if (!sourceDir) continue;
+        // Re-validate sourceDir against the finalized sensitive target set (including symlink-resolved targets).
+        if (isForbiddenOverlaySourceDir(sourceDir, overlayDir)) continue;
         let children: string[] = [];
         try {
           children = readdirSync(sourceDir);
@@ -2632,7 +2807,7 @@ export function wrapContainedCommand(
           const childMountPath = join(overlayDir, name);
           const childHostPath = join(sourceDir, name);
           if (overlayDirs.has(childMountPath)) continue;
-          if (coveredSensitiveTargets.has(childMountPath) || coveredSensitiveTargets.has(childHostPath)) continue;
+          if (isSensitivePathOrTarget(childMountPath) || isSensitivePathOrTarget(childHostPath)) continue;
           const childSt = pathEntryLstat(childHostPath);
           if (!childSt) continue;
           if (childSt.isDirectory() || childSt.isFile()) {
@@ -2696,7 +2871,7 @@ export function wrapContainedCommand(
         }
         try {
           if (st.isDirectory() || st.isFile()) {
-            const roSrc = readOnlyCover && st.isFile() ? target : undefined;
+            const roSrc = readOnlyCover && (st.isFile() || st.isDirectory()) ? target : undefined;
             if (!hasUncoveredSymlinkAncestor(target)) {
               addCover(target, st.isDirectory(), roSrc);
             }
@@ -2710,7 +2885,7 @@ export function wrapContainedCommand(
               && isStrictlyInsideAnyRoot(realTarget, hostBoundRoots)
               && (!pathEntryLstat(realTarget)?.isSymbolicLink() || isInsideAnyOverlay(realTarget))
             ) {
-              addCover(realTarget, st.isDirectory(), readOnlyCover && st.isFile() ? realTarget : undefined);
+              addCover(realTarget, st.isDirectory(), readOnlyCover && (st.isFile() || st.isDirectory()) ? realTarget : undefined);
             }
           } else if (st.isSymbolicLink()) {
             // If parent directory was overlaid with `--tmpfs`, cover the symlink path itself on tmpfs so
@@ -2727,7 +2902,7 @@ export function wrapContainedCommand(
               try {
                 const targetStat = statSync(realTarget);
                 coverDirOnOverlay = targetStat.isDirectory();
-                if (readOnlyCover && targetStat.isFile()) {
+                if (readOnlyCover && (targetStat.isFile() || targetStat.isDirectory())) {
                   overlayRoSrc = realTarget;
                 }
                 const realLstat = pathEntryLstat(realTarget);
@@ -2736,7 +2911,7 @@ export function wrapContainedCommand(
                   && (realInsideBound || realInRoSystem)
                   && (!realLstat?.isSymbolicLink() || isInsideAnyOverlay(realTarget))
                 ) {
-                  addCover(realTarget, targetStat.isDirectory(), readOnlyCover && targetStat.isFile() ? realTarget : undefined);
+                  addCover(realTarget, targetStat.isDirectory(), readOnlyCover && (targetStat.isFile() || targetStat.isDirectory()) ? realTarget : undefined);
                 }
               } catch {
                 // Dangling symlink pointing inside a writable bound root: cover resolved target so writes fail closed

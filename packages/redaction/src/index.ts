@@ -59,7 +59,8 @@ const INLINE_CVV_DELIM_RE =
   /((?:["'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/gi;
 const INLINE_CVV_CAMEL_RE =
   /((?:["'])?(?<![A-Za-z0-9])(?:[a-z][a-z0-9]{0,24}|[A-Z][a-z][a-z0-9]{0,23})(?:[A-Z][a-z][a-z0-9]{0,15}){0,3}(?:Cvv2?|CVV2?|Cvc2?|CVC2?|Csc|CSC|SecurityCode|CardCode)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/g;
-const PAYMENT_CARD_RE = /(?<!\d)\d(?:[\s-]{0,3}\d){12,18}(?!\d)/g;
+const PAYMENT_CARD_RUN_RE = /(?<!\d)\d+(?:[\s-]{1,3}\d+)*/g;
+const DIGIT_SEGMENT_RE = /\d+/g;
 
 interface RedactionSpan {
   readonly start: number;
@@ -524,15 +525,54 @@ function matchesPaymentCardIin(digits: string): boolean {
 }
 
 function collectPaymentCardSpans(text: string, outSpans: RedactionSpan[]): void {
-  PAYMENT_CARD_RE.lastIndex = 0;
+  PAYMENT_CARD_RUN_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = PAYMENT_CARD_RE.exec(text)) !== null) {
+  while ((match = PAYMENT_CARD_RUN_RE.exec(text)) !== null) {
     const raw = match[0];
-    const digits = raw.replace(/[\s-]/g, '');
-    if (matchesPaymentCardIin(digits) && luhnValid(digits)) {
+    if (raw.length < 13) continue;
+    const segments: Array<{ readonly digits: string; readonly start: number; readonly end: number }> = [];
+    let totalDigits = 0;
+    DIGIT_SEGMENT_RE.lastIndex = 0;
+    let segMatch: RegExpExecArray | null;
+    while ((segMatch = DIGIT_SEGMENT_RE.exec(raw)) !== null) {
+      const digits = segMatch[0];
+      totalDigits += digits.length;
+      segments.push({
+        digits,
+        start: segMatch.index,
+        end: segMatch.index + digits.length,
+      });
+    }
+    if (totalDigits < 13) continue;
+    const runSpans: Array<{ start: number; end: number }> = [];
+    for (let i = 0; i < segments.length; i += 1) {
+      let accDigits = '';
+      for (let j = i; j < segments.length; j += 1) {
+        accDigits += segments[j]!.digits;
+        if (accDigits.length > 19) break;
+        if (accDigits.length >= 13 && matchesPaymentCardIin(accDigits) && luhnValid(accDigits)) {
+          runSpans.push({
+            start: match.index + segments[i]!.start,
+            end: match.index + segments[j]!.end,
+          });
+        }
+      }
+    }
+    if (runSpans.length === 0) continue;
+    runSpans.sort((a, b) => a.start - b.start || a.end - b.end);
+    const merged: Array<{ start: number; end: number }> = [];
+    for (const s of runSpans) {
+      const prev = merged[merged.length - 1];
+      if (!prev || s.start > prev.end) {
+        merged.push({ start: s.start, end: s.end });
+      } else if (s.end > prev.end) {
+        prev.end = s.end;
+      }
+    }
+    for (const iv of merged) {
       outSpans.push({
-        start: match.index,
-        end: match.index + raw.length,
+        start: iv.start,
+        end: iv.end,
         replacement: '[REDACTED_CARD]',
         priority: 80,
       });

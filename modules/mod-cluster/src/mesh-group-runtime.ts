@@ -243,6 +243,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
       this.activeTransitionEpochs.delete(createEpoch);
     }
 
+    this.syncLocalMemberVersionIfNeeded();
     this.sendPendingPeerAuths();
     this.transport?.send('*', JSON.stringify({ kind: 'mesh.hello' }));
     this.transport?.rechallengeUnauthenticatedPeers?.();
@@ -596,10 +597,15 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     }
 
     let delta: SignedAuthorityDelta;
-    if (keypairChanged || revokedAnySlot) {
-      // Active member was re-admitted with a different keypair or a redundant active member slot
-      // was tombstoned: immediately rotate symmetric epoch so `knownRevokedMemberIds` covers every
-      // revoked member slot in `nextAuthority` (and lock out any superseded keypair).
+    if (
+      keypairChanged ||
+      revokedAnySlot ||
+      this.isKeyEpochExposedToRevokedMember(nextAuthority, activeKey.gen)
+    ) {
+      // Active member was re-admitted with a different keypair, a redundant active member slot
+      // was tombstoned, or the active key-epoch metadata (e.g. compact recipientAudienceDigest)
+      // no longer validates against `nextAuthority`: immediately rotate symmetric epoch so the
+      // new key-epoch metadata matches `nextAuthority` before persistence and broadcast.
       const rotated = this.rotateSymmetricKeyInternal({
         revokePrevious: true,
         baseAuthority: nextAuthority,
@@ -934,6 +940,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     if (this.disposed || this.groupSessionEpoch !== joinEpoch) {
       return { ok: true, keyGeneration: epoch.gen };
     }
+    this.syncLocalMemberVersionIfNeeded();
     this.sendPendingPeerAuths();
     this.transport?.send('*', JSON.stringify({ kind: 'mesh.hello' }));
     this.transport?.rechallengeUnauthenticatedPeers?.();
@@ -1359,6 +1366,7 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
             kind: input.kind,
             id: input.id,
             origin: this.nodeId,
+            createdAt: nowMs,
             parentKey: input.parentKey,
             state: input.state,
           })

@@ -75,14 +75,15 @@ export interface OscReplyEvent {
 
 const OSC_INTRO_RE = /\x1b\](?:4;(\d{1,3});|(1[01]);)/;
 const TRAILING_PARTIAL_RE = /\x1b(?:\](?:4(?:;\d{0,3})?|1[01]?)?)?$/;
-const BRACKETED_PASTE_START = '\x1b[200~';
-const BRACKETED_PASTE_END = '\x1b[201~';
+const BRACKETED_PASTE_STARTS = ['\x1b[200~', '\x9b200~'] as const;
+const BRACKETED_PASTE_ENDS = ['\x1b[201~', '\x9b201~'] as const;
 const MAX_PASTE_MARKER_TAIL = 5;
 
 /**
  * Shared non-buffering bracketed-paste boundary tracker across stdin chunks.
- * Detects `\x1b[200~` and `\x1b[201~` even when split across arbitrary chunk boundaries
- * without delaying standalone Esc/CSI keystrokes.
+ * Detects both 7-bit (`\x1b[200~` / `\x1b[201~`) and 8-bit C1 (`\x9b200~` / `\x9b201~`)
+ * markers even when split across arbitrary chunk boundaries without delaying standalone
+ * Esc/CSI keystrokes.
  */
 export interface BracketedPasteTrackerState {
   inPaste: boolean;
@@ -101,16 +102,21 @@ function splitByBracketedPaste(
   let pos = 0;
 
   while (pos < chunk.length) {
-    const marker = state.inPaste ? BRACKETED_PASTE_END : BRACKETED_PASTE_START;
+    const markers = state.inPaste ? BRACKETED_PASTE_ENDS : BRACKETED_PASTE_STARTS;
     let splitEnd = -1;
     if (state.tail.length > 0) {
-      const maxOverlap = Math.min(state.tail.length, marker.length - 1);
-      for (let k = maxOverlap; k >= 1; k -= 1) {
-        const suffix = state.tail.slice(-k);
-        const needed = marker.slice(k);
-        if (marker.startsWith(suffix) && chunk.startsWith(needed, pos)) {
-          splitEnd = pos + needed.length;
-          break;
+      for (const marker of markers) {
+        const maxOverlap = Math.min(state.tail.length, marker.length - 1);
+        for (let k = maxOverlap; k >= 1; k -= 1) {
+          const suffix = state.tail.slice(-k);
+          const needed = marker.slice(k);
+          if (marker.startsWith(suffix) && chunk.startsWith(needed, pos)) {
+            const candidateEnd = pos + needed.length;
+            if (splitEnd === -1 || candidateEnd < splitEnd) {
+              splitEnd = candidateEnd;
+            }
+            break;
+          }
         }
       }
     }
@@ -122,7 +128,15 @@ function splitByBracketedPaste(
       continue;
     }
 
-    const idx = chunk.indexOf(marker, pos);
+    let idx = -1;
+    let matchedMarker = '';
+    for (const marker of markers) {
+      const mIdx = chunk.indexOf(marker, pos);
+      if (mIdx !== -1 && (idx === -1 || mIdx < idx)) {
+        idx = mIdx;
+        matchedMarker = marker;
+      }
+    }
     if (idx === -1) {
       const rest = chunk.slice(pos);
       segments.push({ text: rest, pasted: state.inPaste });
@@ -134,12 +148,12 @@ function splitByBracketedPaste(
       if (idx > pos) {
         segments.push({ text: chunk.slice(pos, idx), pasted: false });
       }
-      segments.push({ text: marker, pasted: true });
+      segments.push({ text: matchedMarker, pasted: true });
       state.inPaste = true;
       state.tail = '';
-      pos = idx + marker.length;
+      pos = idx + matchedMarker.length;
     } else {
-      const endPos = idx + marker.length;
+      const endPos = idx + matchedMarker.length;
       segments.push({ text: chunk.slice(pos, endPos), pasted: true });
       state.inPaste = false;
       state.tail = '';

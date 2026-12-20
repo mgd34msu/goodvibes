@@ -3107,6 +3107,9 @@ export class PluginRuntimeHost {
               return this.defaultHostExec(pluginId, guard, command, args, opts);
             },
             onToolRegistered: (tool) => {
+              if (unloadState.unloaded) {
+                throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+              }
               guard.enforce('runtime', 'register.tool');
               guard.enforce('tools', tool.name);
               if (stagedTools.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
@@ -3121,11 +3124,9 @@ export class PluginRuntimeHost {
               if (!RISK_CLASS_SET.has(tool.riskClass)) {
                 throw new Error(`Plugin "${manifest.id}" tool "${tool.name}" declared invalid riskClass "${String(tool.riskClass)}".`);
               }
-              if (activeCommitState.committed) {
-                const owner = this.findToolOwner(tool.name, manifest.id);
-                if (owner) {
-                  throw new Error(`Tool "${tool.name}" is already registered by plugin "${owner}".`);
-                }
+              const toolOwner = this.findToolOwner(tool.name, manifest.id);
+              if (toolOwner) {
+                throw new Error(`Tool "${tool.name}" is already registered by plugin "${toolOwner}".`);
               }
               seenToolNames.add(tool.name);
               const zodSchema = jsonSchemaToZod(tool.inputSchema);
@@ -3177,6 +3178,9 @@ export class PluginRuntimeHost {
               }
             },
             onCommandRegistered: (cmd) => {
+              if (unloadState.unloaded) {
+                throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+              }
               guard.enforce('runtime', 'register.command');
               if (stagedCommands.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
                 throw new Error(`Plugin "${manifest.id}" exceeded maximum command registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
@@ -3190,11 +3194,9 @@ export class PluginRuntimeHost {
               if (seenCommandNames.has(normalizedCmdName)) {
                 throw new Error(`Plugin "${manifest.id}" registered duplicate command "${normalizedCmdName}".`);
               }
-              if (activeCommitState.committed) {
-                const owner = this.findCommandOwner(normalizedCmdName, manifest.id);
-                if (owner) {
-                  throw new Error(`Command "${normalizedCmdName}" is already registered by plugin "${owner}".`);
-                }
+              const cmdOwner = this.findCommandOwner(normalizedCmdName, manifest.id);
+              if (cmdOwner) {
+                throw new Error(`Command "${normalizedCmdName}" is already registered by plugin "${cmdOwner}".`);
               }
               seenCommandNames.add(normalizedCmdName);
               const reg: PluginRuntimeCommandRegistration = {
@@ -3307,6 +3309,9 @@ export class PluginRuntimeHost {
               }
             },
             onProviderRegistered: (name, config, bridgedProvider) => {
+              if (unloadState.unloaded) {
+                throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+              }
               guard.enforce('runtime', 'register.provider');
               if (stagedProviders.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
                 throw new Error(`Plugin "${manifest.id}" exceeded maximum provider registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
@@ -3319,11 +3324,9 @@ export class PluginRuntimeHost {
               if (seenProviderNames.has(normalizedProviderName)) {
                 throw new Error(`Plugin "${manifest.id}" registered duplicate provider "${name}".`);
               }
-              if (activeCommitState.committed) {
-                const owner = this.findProviderOwner(name, manifest.id);
-                if (owner) {
-                  throw new Error(`Provider "${name}" is already registered by plugin "${owner}".`);
-                }
+              const providerOwner = this.findProviderOwner(name, manifest.id);
+              if (providerOwner) {
+                throw new Error(`Provider "${name}" is already registered by plugin "${providerOwner}".`);
               }
               seenProviderNames.add(normalizedProviderName);
               const reg: PluginRuntimeProviderRegistration = {
@@ -3366,6 +3369,9 @@ export class PluginRuntimeHost {
               }
             },
             onVirtualModelRegistered: (model) => {
+              if (unloadState.unloaded) {
+                throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+              }
               guard.enforce('runtime', 'register.provider');
               if (stagedVirtualModels.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
                 throw new Error(`Plugin "${manifest.id}" exceeded maximum virtual model registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
@@ -3381,11 +3387,9 @@ export class PluginRuntimeHost {
               ) {
                 throw new Error(`Plugin "${manifest.id}" registered duplicate virtual model "${model.id}".`);
               }
-              if (activeCommitState.committed) {
-                const owner = this.findVirtualModelOwner(model.id, model.providerName, manifest.id);
-                if (owner) {
-                  throw new Error(`Virtual model "${model.id}" is already registered by plugin "${owner}".`);
-                }
+              const vmOwner = this.findVirtualModelOwner(model.id, model.providerName, manifest.id);
+              if (vmOwner) {
+                throw new Error(`Virtual model "${model.id}" is already registered by plugin "${vmOwner}".`);
               }
               seenVirtualModelIds.add(model.id);
               if (qualifiedModelKey !== undefined) {
@@ -3442,6 +3446,9 @@ export class PluginRuntimeHost {
               }
             },
             onGatewayMethodRegistered: (descriptor, handler, bridgedGw) => {
+              if (unloadState.unloaded) {
+                throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+              }
               guard.enforce('runtime', 'register.gateway');
               if (stagedGatewayMethods.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
                 throw new Error(`Plugin "${manifest.id}" exceeded maximum gateway method registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
@@ -3456,11 +3463,9 @@ export class PluginRuntimeHost {
               ) {
                 throw new Error(`Plugin "${manifest.id}" registered duplicate gateway method "${id}" (method "${method}").`);
               }
-              if (activeCommitState.committed) {
-                const owner = this.findGatewayMethodOwner(id, manifest.id) ?? this.findGatewayMethodOwner(method, manifest.id);
-                if (owner) {
-                  throw new Error(`Gateway method "${id}" (method "${method}") is already registered by plugin "${owner}".`);
-                }
+              const gwOwner = this.findGatewayMethodOwner(id, manifest.id) ?? this.findGatewayMethodOwner(method, manifest.id);
+              if (gwOwner) {
+                throw new Error(`Gateway method "${id}" (method "${method}") is already registered by plugin "${gwOwner}".`);
               }
               seenGatewayIds.add(id);
               seenGatewayMethods.add(method);
@@ -3516,6 +3521,9 @@ export class PluginRuntimeHost {
               }
             },
             onChannelPluginRegistered: (channel) => {
+              if (unloadState.unloaded) {
+                throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+              }
               guard.enforce('runtime', 'register.channel');
               if (stagedChannels.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
                 throw new Error(`Plugin "${manifest.id}" exceeded maximum channel registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
@@ -3534,11 +3542,9 @@ export class PluginRuntimeHost {
               if (seenChannelWebhookPaths.has(normalizedWebhookPath)) {
                 throw new Error(`Plugin "${manifest.id}" registered duplicate channel webhookPath "${channel.webhookPath}".`);
               }
-              if (activeCommitState.committed) {
-                const owner = this.findChannelOwner(channel.id, channel.webhookPath, manifest.id);
-                if (owner) {
-                  throw new Error(`Channel "${channel.id}" (path "${channel.webhookPath}") is already registered by plugin "${owner}".`);
-                }
+              const channelOwner = this.findChannelOwner(channel.id, channel.webhookPath, manifest.id);
+              if (channelOwner) {
+                throw new Error(`Channel "${channel.id}" (path "${channel.webhookPath}") is already registered by plugin "${channelOwner}".`);
               }
               seenChannelIds.add(channel.id);
               seenChannelWebhookPaths.add(normalizedWebhookPath);
@@ -3605,6 +3611,9 @@ export class PluginRuntimeHost {
               }
             },
             onPanelRegistered: (panel) => {
+              if (unloadState.unloaded) {
+                throw new Error(`Plugin "${manifest.id}" is unloaded.`);
+              }
               guard.enforce('runtime', 'register.panel');
               if (stagedPanels.length >= MAX_PLUGIN_REGISTRATIONS_PER_SURFACE) {
                 throw new Error(`Plugin "${manifest.id}" exceeded maximum panel registrations (${MAX_PLUGIN_REGISTRATIONS_PER_SURFACE}).`);
@@ -3615,11 +3624,9 @@ export class PluginRuntimeHost {
               if (seenPanelIds.has(panel.id)) {
                 throw new Error(`Plugin "${manifest.id}" registered duplicate panel "${panel.id}".`);
               }
-              if (activeCommitState.committed) {
-                const owner = this.findPanelOwner(panel.id, manifest.id);
-                if (owner) {
-                  throw new Error(`Panel "${panel.id}" is already registered by plugin "${owner}".`);
-                }
+              const panelOwner = this.findPanelOwner(panel.id, manifest.id);
+              if (panelOwner) {
+                throw new Error(`Panel "${panel.id}" is already registered by plugin "${panelOwner}".`);
               }
               seenPanelIds.add(panel.id);
               const reg: PluginRuntimePanelRegistration = {
@@ -3802,35 +3809,40 @@ export class PluginRuntimeHost {
           throw new Error(`Plugin "${manifest.id}" was quarantined or disposed during activation.`);
         }
 
-        // Check cross-plugin ownership before replacing prior instance
-        for (const tool of stagedTools) {
-          const owner = this.findToolOwner(tool.name, manifest.id);
-          if (owner) throw new Error(`Tool "${tool.name}" is already registered by plugin "${owner}".`);
-        }
-        for (const cmd of stagedCommands) {
-          const owner = this.findCommandOwner(cmd.name, manifest.id);
-          if (owner) throw new Error(`Command "${cmd.name}" is already registered by plugin "${owner}".`);
-        }
-        for (const provider of stagedProviders) {
-          const owner = this.findProviderOwner(provider.name, manifest.id);
-          if (owner) throw new Error(`Provider "${provider.name}" is already registered by plugin "${owner}".`);
-        }
-        for (const model of stagedVirtualModels) {
-          const owner = this.findVirtualModelOwner(model.id, model.providerName, manifest.id);
-          if (owner) throw new Error(`Virtual model "${model.id}" is already registered by plugin "${owner}".`);
-        }
-        for (const gw of stagedGatewayMethods) {
-          const owner = this.findGatewayMethodOwner(gw.id, manifest.id) ?? this.findGatewayMethodOwner(gw.method, manifest.id);
-          if (owner) throw new Error(`Gateway method "${gw.id}" (method "${gw.method}") is already registered by plugin "${owner}".`);
-        }
-        for (const ch of stagedChannels) {
-          const owner = this.findChannelOwner(ch.id, ch.webhookPath, manifest.id);
-          if (owner) throw new Error(`Channel "${ch.id}" (path "${ch.webhookPath}") is already registered by plugin "${owner}".`);
-        }
-        for (const panel of stagedPanels) {
-          const owner = this.findPanelOwner(panel.id, manifest.id);
-          if (owner) throw new Error(`Panel "${panel.id}" is already registered by plugin "${owner}".`);
-        }
+        // Check cross-plugin ownership before replacing prior instance and re-verify
+        // synchronously after awaiting prior teardown (zero awaits before commit).
+        const verifyStagedOwnership = (): void => {
+          for (const tool of stagedTools) {
+            const owner = this.findToolOwner(tool.name, manifest.id);
+            if (owner) throw new Error(`Tool "${tool.name}" is already registered by plugin "${owner}".`);
+          }
+          for (const cmd of stagedCommands) {
+            const owner = this.findCommandOwner(cmd.name, manifest.id);
+            if (owner) throw new Error(`Command "${cmd.name}" is already registered by plugin "${owner}".`);
+          }
+          for (const provider of stagedProviders) {
+            const owner = this.findProviderOwner(provider.name, manifest.id);
+            if (owner) throw new Error(`Provider "${provider.name}" is already registered by plugin "${owner}".`);
+          }
+          for (const model of stagedVirtualModels) {
+            const owner = this.findVirtualModelOwner(model.id, model.providerName, manifest.id);
+            if (owner) throw new Error(`Virtual model "${model.id}" is already registered by plugin "${owner}".`);
+          }
+          for (const gw of stagedGatewayMethods) {
+            const owner = this.findGatewayMethodOwner(gw.id, manifest.id) ?? this.findGatewayMethodOwner(gw.method, manifest.id);
+            if (owner) throw new Error(`Gateway method "${gw.id}" (method "${gw.method}") is already registered by plugin "${owner}".`);
+          }
+          for (const ch of stagedChannels) {
+            const owner = this.findChannelOwner(ch.id, ch.webhookPath, manifest.id);
+            if (owner) throw new Error(`Channel "${ch.id}" (path "${ch.webhookPath}") is already registered by plugin "${owner}".`);
+          }
+          for (const panel of stagedPanels) {
+            const owner = this.findPanelOwner(panel.id, manifest.id);
+            if (owner) throw new Error(`Panel "${panel.id}" is already registered by plugin "${owner}".`);
+          }
+        };
+
+        verifyStagedOwnership();
 
         // Atomic swap: tear down replaced prior instance, then publish live status (including
         // upgraded trustTier) BEFORE invoking commit callbacks so callbacks querying getStatus()
@@ -3847,6 +3859,9 @@ export class PluginRuntimeHost {
           if (this.disposed) break;
           throw new Error(`Plugin "${manifest.id}" was quarantined or disposed during activation.`);
         }
+
+        // Synchronous post-await re-verification with zero awaits before commit.
+        verifyStagedOwnership();
 
         const activeRecord: ActivePluginRecord = {
           id: manifest.id,

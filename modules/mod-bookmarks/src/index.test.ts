@@ -102,6 +102,55 @@ describe('mod-bookmarks', () => {
       ]) {
         expect(persisted).not.toContain(secret);
       }
+
+      // 7. Custom-scheme URLs, schemeless/protocol-relative Basic Auth, localhost/intranet callbacks,
+      // matrix %23 fragment stripping, and linear-time performance on 16 KiB dot-run notes
+      const b7 = store.save({
+        url: 'https://example.test/app;v1%23/reset/opaque99887766',
+        title: 'vscode://auth/callback?code=SYNTH_BM_VSC&state=SYNTH_BM_STATE#bmfrag',
+        notes: [
+          ['see //', 'admin', ':', 'synth_bm_pw1', '@internal.example.test/dash'].join(''),
+          ['and ', 'user', ':', 'synth_bm_pw2', '@example.test/dashboard'].join(''),
+          'cb localhost:3000/callback?code=SYNTH_BM_LOC&state=SYNTH_BM_LSTATE#lfrag',
+          'intra intranet/auth?code=SYNTH_BM_INTRA&sid=SYNTH_BM_SID',
+        ].join(' '),
+      });
+      expect(b7.url).toBe('https://example.test/app;v1');
+      expect(b7.title).toBe('vscode://auth/callback');
+      expect(b7.notes).toContain('//internal.example.test/dash');
+      expect(b7.notes).toContain('example.test/dashboard');
+      expect(b7.notes).toContain('localhost:3000/callback');
+      expect(b7.notes).toContain('intranet/auth');
+      for (const leaked of [
+        'opaque99887766',
+        'SYNTH_BM_VSC',
+        'SYNTH_BM_STATE',
+        'bmfrag',
+        'synth_bm_pw1',
+        'synth_bm_pw2',
+        'SYNTH_BM_LOC',
+        'SYNTH_BM_LSTATE',
+        'lfrag',
+        'SYNTH_BM_INTRA',
+        'SYNTH_BM_SID',
+      ]) {
+        expect(JSON.stringify(b7)).not.toContain(leaked);
+      }
+
+      const nestedBasicUrl = sanitizeBookmarkUrl(
+        ['https://example.test/?next=', 'user', ':', 'synth_bm_pw3', '@example.test/app'].join(''),
+      );
+      expect(nestedBasicUrl).not.toContain('synth_bm_pw3');
+
+      const advNotes = `? ${'a.'.repeat(8190)}a`;
+      const t0 = performance.now();
+      const b8 = store.save({
+        url: 'https://example.test/perf',
+        title: 'Linear Time Check',
+        notes: advNotes,
+      });
+      expect(performance.now() - t0).toBeLessThan(150);
+      expect(b8.notes?.length).toBeGreaterThan(16_000);
     } finally {
       db.close();
     }

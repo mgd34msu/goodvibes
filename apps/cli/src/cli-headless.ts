@@ -440,7 +440,7 @@ export async function reconcileHeadlessIntakeResume(input: {
         const schemaErr = validateHeadlessSchemaOutput(recordedAssistant.content, parsedSchemaObj);
         if (schemaErr) {
           if (parsed.output === 'json') {
-            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content, error: schemaErr })}\n`);
+            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: redactLocalText(recordedAssistant.content), error: schemaErr })}\n`);
           } else if (parsed.output === 'stream-json') {
             out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: redactLocalText(recordedAssistant.content), error: schemaErr })}\n`);
           } else {
@@ -450,7 +450,7 @@ export async function reconcileHeadlessIntakeResume(input: {
         }
       }
       if (parsed.output === 'json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content })}\n`);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: redactLocalText(recordedAssistant.content) })}\n`);
       } else if (parsed.output === 'stream-json') {
         out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: redactLocalText(recordedAssistant.content) })}\n`);
       } else {

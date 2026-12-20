@@ -32,6 +32,7 @@ const MASK_SEP_CHAR = '[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_+/|,\\u00AD\\u200B-
 const MASK_SEP_ATOM = `(?:%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])|${MASK_SEP_CHAR})`;
 const MASKED_DIGITS_ONLY_RE = new RegExp(`^(?:\\d|${MASK_SEP_ATOM})+$`, 'iu');
 const DIGIT_RUN_RE = new RegExp(`\\d(?:${MASK_SEP_ATOM}{0,3}\\d)*`, 'giu');
+const MASK_SEP_RUN_RE = new RegExp(`(?:${MASK_SEP_ATOM})+`, 'giu');
 const IPV4_QUAD_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 
 function stripPanDelimitersToDigits(raw: string): string {
@@ -52,6 +53,89 @@ function isLuhnValidPan(digits: string): boolean {
     shouldDouble = !shouldDouble;
   }
   return sum % 10 === 0;
+}
+
+interface DigitSegment {
+  readonly start: number;
+  readonly end: number;
+  readonly digits: string;
+}
+
+function splitDigitRunSegments(run: string): DigitSegment[] {
+  const segs: DigitSegment[] = [];
+  MASK_SEP_RUN_RE.lastIndex = 0;
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = MASK_SEP_RUN_RE.exec(run)) !== null) {
+    if (m.index > cursor) {
+      const seg = run.slice(cursor, m.index);
+      if (/^\d+$/.test(seg)) {
+        segs.push({ start: cursor, end: m.index, digits: seg });
+      }
+    }
+    cursor = m.index + m[0].length;
+  }
+  if (cursor < run.length) {
+    const seg = run.slice(cursor);
+    if (/^\d+$/.test(seg)) {
+      segs.push({ start: cursor, end: run.length, digits: seg });
+    }
+  }
+  return segs;
+}
+
+function redactDigitRunPans(
+  input: string,
+  longDigitSecrets: readonly string[],
+): string {
+  const spans: Array<{ readonly start: number; readonly end: number }> = [];
+  for (const match of input.matchAll(DIGIT_RUN_RE)) {
+    const run = match[0];
+    const matchStart = match.index ?? 0;
+    const digits = stripPanDelimitersToDigits(run);
+    if (digits.length < 12) continue;
+    if (longDigitSecrets.some((s) => digits.includes(s))) {
+      spans.push({ start: matchStart, end: matchStart + run.length });
+      continue;
+    }
+    if (digits.length < 13) continue;
+    const segs = splitDigitRunSegments(run);
+    for (let i = 0; i < segs.length; i += 1) {
+      let accDigits = '';
+      for (let j = i; j < segs.length; j += 1) {
+        accDigits += segs[j]!.digits;
+        if (accDigits.length > 19) break;
+        if (accDigits.length >= 13) {
+          const subStart = segs[i]!.start;
+          const subEnd = segs[j]!.end;
+          const subRun = run.slice(subStart, subEnd);
+          if (!IPV4_QUAD_RE.test(subRun) && isLuhnValidPan(accDigits)) {
+            spans.push({ start: matchStart + subStart, end: matchStart + subEnd });
+          }
+        }
+      }
+    }
+  }
+  if (spans.length === 0) return input;
+  spans.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const s of spans) {
+    const prev = merged[merged.length - 1];
+    if (!prev || s.start > prev.end) {
+      merged.push({ start: s.start, end: s.end });
+    } else if (s.end > prev.end) {
+      prev.end = s.end;
+    }
+  }
+  let out = '';
+  let cursor = 0;
+  for (const iv of merged) {
+    if (iv.start > cursor) out += input.slice(cursor, iv.start);
+    out += '[REDACTED_CARD_FIELD]';
+    cursor = iv.end;
+  }
+  if (cursor < input.length) out += input.slice(cursor);
+  return out;
 }
 
 function safeDecodePercentRun(run: string): string {
@@ -329,14 +413,7 @@ export class CardMaterialRedactor implements CardFieldGuard {
           cur = cur.replace(CardMaterialRedactor.flexInvisibleRegex(secret, 'gu'), '[REDACTED_CARD_FIELD]');
         }
       }
-      for (const { run, digits } of digitRuns(cur)) {
-        if (digits.length < 12) continue;
-        const matchesArmedOrStored = longDigitSecrets.some((s) => digits.includes(s));
-        const matchesGenericLuhnPan = !IPV4_QUAD_RE.test(run) && isLuhnValidPan(digits);
-        if (matchesArmedOrStored || matchesGenericLuhnPan) {
-          cur = cur.split(run).join('[REDACTED_CARD_FIELD]');
-        }
-      }
+      cur = redactDigitRunPans(cur, longDigitSecrets);
       for (const cvv of cvvSecrets) {
         // Currency-safe standalone 3- or 4-digit CVV/CVC: never corrupts £742, €742,00, $1,742, or $1234.56
         cur = cur.replace(CardMaterialRedactor.cvvBoundaryRegex(cvv, 'gu'), '[REDACTED_CVV]');

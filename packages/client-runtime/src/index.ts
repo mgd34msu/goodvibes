@@ -1629,11 +1629,6 @@ export class GoodVibesClient {
     this.activeRoute = route;
     this.activeTransport = 'ws';
     this.ws = ws;
-    this.hasOpenedWsOnce = true;
-    this.reconnectAttempt = 0;
-    this.routeSelector.markHealthy(getRouteKey(route), this.environmentId);
-    this.startHeartbeat(ws);
-    this.setState({ ...this.state, connection: 'connected', lastError: undefined });
     ws.addEventListener('message', (ev) => {
       if (this.ws !== ws) return;
       const raw = typeof ev.data === 'string' ? ev.data : '';
@@ -1687,9 +1682,17 @@ export class GoodVibesClient {
       }
       try { ws.close(); } catch { /* ignore */ }
       const msg = err instanceof Error ? err.message : String(err);
-      this.setState({ ...this.state, connection: 'disconnected', lastError: msg });
+      if (!this.disposed) {
+        this.setState({ ...this.state, connection: 'disconnected', lastError: msg });
+      }
       throw err;
     }
+    if (this.ws !== ws || this.closed || this.disposed) return;
+    this.hasOpenedWsOnce = true;
+    this.reconnectAttempt = 0;
+    this.routeSelector.markHealthy(getRouteKey(route), this.environmentId);
+    this.startHeartbeat(ws);
+    this.setState({ ...this.state, connection: 'connected', lastError: undefined });
   }
 
   private async connectOrderedRoutes(): Promise<void> {
@@ -2543,7 +2546,69 @@ export class GoodVibesClient {
     this.ws = ws;
 
     ws.addEventListener('open', () => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws || this.closed || this.disposed) return;
+      try {
+        this.sendFrame({
+          kind: 'subscribe',
+          ...(this.options.sessionId ? { sessionId: this.options.sessionId } : {}),
+          ...(this.options.domains && this.options.domains.length > 0 ? { domains: [...this.options.domains] } : {}),
+          sinceSeq: this.state.cursor,
+        });
+      } catch (err) {
+        const errorObj = err instanceof Error ? err : new Error(String(err));
+        if (this.ws === ws) {
+          this.ws = null;
+          this.snapshotResyncInFlight = false;
+          this.stopHeartbeat();
+          this.resolvePendingPongWaiters(false);
+          this.resetChunkState();
+        }
+        try { ws.close(); } catch { /* ignore */ }
+        if (this.openReject) {
+          const rej = this.openReject;
+          this.openResolve = null;
+          this.openReject = null;
+          if (!this.closed && !this.disposed) {
+            this.setState({ ...this.state, connection: 'disconnected', lastError: errorObj.message });
+          }
+          rej(errorObj);
+          return;
+        }
+        if (this.closed || this.disposed || this.options.reconnect === false) {
+          if (!this.disposed) {
+            this.setState({ ...this.state, connection: 'disconnected', lastError: errorObj.message });
+          }
+          return;
+        }
+        if (this.activeRoute) {
+          this.routeSelector.markFailed(getRouteKey(this.activeRoute), {
+            reason: errorObj.message,
+            environmentId: this.environmentId,
+          });
+        }
+        this.setState({ ...this.state, connection: 'reconnecting', lastError: errorObj.message });
+        const delay = this.computeReconnectDelayMs();
+        this.reconnectAttempt += 1;
+        const scheduledGen = this.connectGen;
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (this.closed || this.connectGen !== scheduledGen) return;
+          const expectedGen = this.connectGen;
+          if (this.hasMultiRouteOrRelay()) {
+            void this.connectOrderedRoutes().catch(() => {
+              if (this.closed || this.connectGen !== expectedGen) return;
+              if (this.options.reconnect !== false) {
+                this.scheduleMultiRouteReconnect();
+              }
+            });
+          } else {
+            this.openSocket();
+          }
+        }, delay);
+        (this.reconnectTimer as unknown as { unref?: () => void }).unref?.();
+        return;
+      }
+      if (this.ws !== ws || this.closed || this.disposed) return;
       this.hasOpenedWsOnce = true;
       this.activeTransport = 'ws';
       this.reconnectAttempt = 0;
@@ -2552,12 +2617,7 @@ export class GoodVibesClient {
       }
       this.startHeartbeat(ws);
       this.setState({ ...this.state, connection: 'connected', lastError: undefined });
-      this.sendFrame({
-        kind: 'subscribe',
-        ...(this.options.sessionId ? { sessionId: this.options.sessionId } : {}),
-        ...(this.options.domains && this.options.domains.length > 0 ? { domains: [...this.options.domains] } : {}),
-        sinceSeq: this.state.cursor,
-      });
+      if (this.ws !== ws || this.closed || this.disposed) return;
       if (this.openResolve) {
         const r = this.openResolve;
         this.openResolve = null;
@@ -3810,6 +3870,9 @@ export class GoodVibesClient {
       || (this.ws === null && this.sseAbort === null && this.activeRoute?.kind === 'relay');
     const logoutBase = wasRelay ? '' : this.resolveCurrentHttpBaseUrl();
     const logoutToken = wasRelay ? undefined : this.getTokenForRoute(this.activeRoute);
+    this.authToken = undefined;
+    this.relayOptions = undefined;
+    this.boundEndpointKeys = new Set();
     this.teardownTransport('Client logged out');
     this.reconnectAttempt = 0;
     this.hasOpenedWsOnce = false;

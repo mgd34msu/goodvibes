@@ -288,15 +288,21 @@ export interface PluginDirectorySnapshot {
   readonly rootRealpath: string;
   readonly files: Readonly<Record<string, string>>;
   readonly aggregateDigest: string;
+  readonly manifestDigest?: string | undefined;
 }
 
-/**
- * Single-pass tree walk computing SHA-256 digests of ALL regular files inside `pluginDir`
- * (excluding `.bundle-grant.json`, keeping `manifest.json` in `aggregateDigest` and out of
- * `codeDigests`). Fails closed on any symlink (dangling, escaping, or cyclic) to eliminate
- * symlink substitution attacks.
- */
-export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'index.js'): PluginDirectorySnapshot {
+export interface CapturedPluginDirectorySnapshot extends PluginDirectorySnapshot {
+  readonly fileContents: Readonly<Record<string, Buffer>>;
+}
+
+const DEFAULT_MAX_CAPTURE_FILE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_CAPTURE_TOTAL_BYTES = 8 * 1024 * 1024;
+
+function walkPluginDirectorySnapshot(
+  pluginDir: string,
+  mainFile = 'index.js',
+  capture?: { readonly maxFileBytes: number; readonly maxTotalBytes: number },
+): CapturedPluginDirectorySnapshot {
   const rootReal = realpathSync(resolve(pluginDir));
   const normalizedMain = posix.normalize(mainFile.replaceAll('\\', '/')).replace(/^\.\//, '');
   if (
@@ -308,6 +314,8 @@ export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'in
   }
   const files: Record<string, string> = Object.create(null) as Record<string, string>;
   const allTrustFiles: Record<string, string> = Object.create(null) as Record<string, string>;
+  const fileContents: Record<string, Buffer> = Object.create(null) as Record<string, Buffer>;
+  let totalCapturedBytes = 0;
 
   const walk = (absDir: string): void => {
     const entries = readdirSync(absDir, { withFileTypes: true });
@@ -337,6 +345,10 @@ export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'in
       if (shouldHashCode) {
         files[relPosix] = digest;
       }
+      if (capture && bytes.byteLength <= capture.maxFileBytes && totalCapturedBytes + bytes.byteLength <= capture.maxTotalBytes) {
+        fileContents[relPosix] = bytes;
+        totalCapturedBytes += bytes.byteLength;
+      }
     }
   };
 
@@ -349,11 +361,46 @@ export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'in
     agg.update(allTrustFiles[key]!);
     agg.update('\n');
   }
+  const manifestDigest = allTrustFiles['manifest.json'];
   return {
     rootRealpath: rootReal,
     files,
     aggregateDigest: `sha256:${agg.digest('hex')}`,
+    ...(manifestDigest !== undefined ? { manifestDigest } : {}),
+    fileContents,
   };
+}
+
+/**
+ * Single-pass tree walk computing SHA-256 digests of ALL regular files inside `pluginDir`
+ * (excluding `.bundle-grant.json`, keeping `manifest.json` in `aggregateDigest` and out of
+ * `codeDigests`). Fails closed on any symlink (dangling, escaping, or cyclic) to eliminate
+ * symlink substitution attacks.
+ */
+export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'index.js'): PluginDirectorySnapshot {
+  const snap = walkPluginDirectorySnapshot(pluginDir, mainFile);
+  return {
+    rootRealpath: snap.rootRealpath,
+    files: snap.files,
+    aggregateDigest: snap.aggregateDigest,
+    ...(snap.manifestDigest !== undefined ? { manifestDigest: snap.manifestDigest } : {}),
+  };
+}
+
+/**
+ * Single-pass tree walk that captures bounded `O_NOFOLLOW` file bytes alongside the
+ * content-bound directory snapshot so callers can verify trust AND parse manifests/payloads
+ * exclusively from the exact bytes covered by `aggregateDigest` (eliminating disk TOCTOU).
+ */
+export function capturePluginDirectorySnapshot(
+  pluginDir: string,
+  mainFile = 'index.js',
+  opts?: { readonly maxFileBytes?: number | undefined; readonly maxTotalBytes?: number | undefined },
+): CapturedPluginDirectorySnapshot {
+  return walkPluginDirectorySnapshot(pluginDir, mainFile, {
+    maxFileBytes: opts?.maxFileBytes ?? DEFAULT_MAX_CAPTURE_FILE_BYTES,
+    maxTotalBytes: opts?.maxTotalBytes ?? DEFAULT_MAX_CAPTURE_TOTAL_BYTES,
+  });
 }
 
 function canonicalizeObject(value: unknown): unknown {
@@ -458,8 +505,11 @@ export function validatePluginSignature(
     return { valid: false, reason: `manifest.json exceeded ${MAX_MANIFEST_BYTES} byte limit`, codeVerified: false };
   }
   let raw: unknown;
+  let manifestDigest: string;
   try {
-    raw = JSON.parse(readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES).toString('utf8'));
+    const manifestBytes = readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES);
+    manifestDigest = `sha256:${createHash('sha256').update(manifestBytes).digest('hex')}`;
+    raw = JSON.parse(manifestBytes.toString('utf8'));
   } catch {
     return { valid: false, reason: 'Unparseable manifest.json', codeVerified: false };
   }
@@ -495,6 +545,13 @@ export function validatePluginSignature(
     return {
       valid: false,
       reason: err instanceof Error ? err.message : String(err),
+      codeVerified: false,
+    };
+  }
+  if (snapshot.manifestDigest !== manifestDigest) {
+    return {
+      valid: false,
+      reason: 'manifest.json changed between signature verification and directory snapshot (TOCTOU)',
       codeVerified: false,
     };
   }
@@ -684,8 +741,8 @@ export class PluginTrustStore {
     }
     const data = this.load();
     if (!effectiveKind) {
-      // If caller passed a bare ID without kind and a matching qualified record already exists,
-      // update that qualified entry rather than writing a shadowed bare duplicate.
+      // If caller passed a bare ID without kind and matching qualified record(s) already exist,
+      // never write a shadowed bare duplicate that leaves higher-tier qualified records active.
       const existingQualified = KNOWN_BUNDLE_TRUST_KINDS
         .map((k) => ({ kind: k, key: trustRecordKey(split.id, k) }))
         .filter((entry) => Object.hasOwn(data.plugins, entry.key));
@@ -695,8 +752,46 @@ export class PluginTrustStore {
           effectiveKind = dirMatches[0]!.kind;
         }
       }
-      if (!effectiveKind && existingQualified.length === 1 && !Object.hasOwn(data.plugins, split.id)) {
-        effectiveKind = existingQualified[0]!.kind;
+      const hasBare = Object.hasOwn(data.plugins, split.id);
+      const bareEntry = hasBare ? data.plugins[split.id]! : undefined;
+      if (!effectiveKind && existingQualified.length === 1) {
+        const onlyKind = existingQualified[0]!.kind;
+        if (!bareEntry || !legacyRecordBelongsToOtherKind(bareEntry, onlyKind, split.id)) {
+          effectiveKind = onlyKind;
+        }
+      }
+      if (!effectiveKind && existingQualified.length > 0) {
+        // Ambiguous bare ID: multiple qualified kinds exist (or a qualified kind plus a bare record
+        // belonging to a distinct kind). Fail closed:
+        // - For downgrades to 'untrusted', downgrade ALL matching qualified records and any bare record.
+        // - For grants ('limited'/'trusted'), require an explicit qualified kind:id or --dir.
+        if (tier === 'untrusted') {
+          const nowIso = new Date().toISOString();
+          const grantedBy = opts?.grantedBy ?? 'operator';
+          for (const entry of existingQualified) {
+            data.plugins[entry.key] = {
+              pluginName: split.id,
+              kind: entry.kind,
+              tier: 'untrusted',
+              updatedAt: nowIso,
+              grantedBy,
+            };
+          }
+          if (hasBare) {
+            delete data.plugins[split.id];
+          }
+          this.save(data);
+          return {
+            pluginName: split.id,
+            tier: 'untrusted',
+            updatedAt: nowIso,
+            grantedBy,
+          };
+        }
+        const kindsLabel = existingQualified.map((e) => e.kind).join(', ');
+        throw new Error(
+          `Ambiguous bare bundle id "${split.id}" matches multiple trust records (${kindsLabel}); specify a qualified id (e.g. "${existingQualified[0]!.kind}:${split.id}") or pass pluginDir.`,
+        );
       }
     }
     const storageKey = trustRecordKey(split.id, effectiveKind);
@@ -802,6 +897,38 @@ export class PluginTrustStore {
   }
 
   tierFor(pluginName: string, pluginDir?: string, mainFile?: string, kind?: string): ResolvedPluginTrust {
+    let snap: PluginDirectorySnapshot | undefined;
+    let snapFailed = false;
+    if (pluginDir) {
+      try {
+        snap = computePluginDirectorySnapshot(pluginDir, mainFile);
+      } catch {
+        snapFailed = true;
+      }
+    }
+    return this.resolveTrustForSnapshot(pluginName, snap, snapFailed, pluginDir, kind);
+  }
+
+  /**
+   * Evaluate trust against a pre-captured `PluginDirectorySnapshot` so callers can
+   * perform trust verification and payload parsing from a single `O_NOFOLLOW` snapshot
+   * without re-reading the directory from disk (eliminating TOCTOU).
+   */
+  tierForSnapshot(
+    pluginName: string,
+    snapshot: PluginDirectorySnapshot,
+    kind?: string,
+  ): ResolvedPluginTrust {
+    return this.resolveTrustForSnapshot(pluginName, snapshot, false, snapshot.rootRealpath, kind);
+  }
+
+  private resolveTrustForSnapshot(
+    pluginName: string,
+    snap: PluginDirectorySnapshot | undefined,
+    snapFailed: boolean,
+    pluginDir?: string,
+    kind?: string,
+  ): ResolvedPluginTrust {
     const data = this.load();
     const split = splitQualifiedTrustName(pluginName);
     const effectiveKind =
@@ -826,14 +953,16 @@ export class PluginTrustStore {
         .map((k) => ({ kind: k, key: trustRecordKey(pluginName, k) }))
         .filter((entry) => Object.hasOwn(data.plugins, entry.key))
         .map((entry) => ({ kind: entry.kind, record: data.plugins[entry.key]! }));
-      let dirReal: string | undefined;
-      if (pluginDir && kindMatches.length > 0) {
+      let dirReal: string | undefined = snap?.rootRealpath;
+      if (!dirReal && pluginDir && kindMatches.length > 0) {
         try {
           dirReal = realpathSync(pluginDir);
         } catch {
           dirReal = undefined;
         }
-        const matchedByDir = dirReal ? kindMatches.find((m) => m.record.boundDir === dirReal) : undefined;
+      }
+      if (dirReal && kindMatches.length > 0) {
+        const matchedByDir = kindMatches.find((m) => m.record.boundDir === dirReal);
         if (matchedByDir) {
           record = matchedByDir.record;
         }
@@ -842,7 +971,7 @@ export class PluginTrustStore {
         const bare = data.plugins[pluginName]!;
         if (kindMatches.length === 1 && !legacyRecordBelongsToOtherKind(bare, kindMatches[0]!.kind, pluginName)) {
           record = kindMatches[0]!.record;
-        } else {
+        } else if (kindMatches.length === 0) {
           record = bare;
         }
       } else if (!record && kindMatches.length === 1) {
@@ -852,7 +981,7 @@ export class PluginTrustStore {
     if (!record) return { effectiveTier: 'untrusted' };
     if (record.tier === 'untrusted') return { effectiveTier: 'untrusted', record };
 
-    if (!pluginDir) {
+    if (!pluginDir && !snap) {
       if (!record.boundDir || !record.contentDigest) {
         return { effectiveTier: 'untrusted', record, unappliedTier: 'unbound' };
       }
@@ -863,10 +992,7 @@ export class PluginTrustStore {
       return { effectiveTier: 'untrusted', record, unappliedTier: 'unbound' };
     }
 
-    let snap: PluginDirectorySnapshot;
-    try {
-      snap = computePluginDirectorySnapshot(pluginDir, mainFile);
-    } catch {
+    if (snapFailed || !snap) {
       return { effectiveTier: 'untrusted', record, unappliedTier: 'files-changed' };
     }
     if (snap.rootRealpath !== record.boundDir) {

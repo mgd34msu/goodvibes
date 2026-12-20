@@ -1388,4 +1388,271 @@ describe('mod-hooks', () => {
       db.close();
     }
   });
+
+  test('ask decisions never short-circuit subsequent deny rules or drop updatedInput, and later allow rules never clear pendingAsk', async () => {
+    const db = new Database(':memory:');
+    try {
+      const eng = new HookChainEngine(db);
+      // Sync dispatch(): priority-10 ask followed by priority-50 allow and priority-100 deny -> deny wins
+      eng.register({ name: 'ask-all', stage: 'pre-tool', toolPattern: '*', action: 'ask', message: 'Confirm?', priority: 10 });
+      eng.register({ name: 'allow-read', stage: 'pre-tool', toolPattern: 'read', action: 'allow', message: 'Read ok', priority: 50 });
+      eng.register({ name: 'deny-exec', stage: 'pre-tool', toolPattern: 'exec', action: 'deny', message: 'Exec forbidden', priority: 100 });
+
+      const syncDeny = eng.dispatch('pre-tool', 'exec');
+      expect(syncDeny.allowed).toBe(false);
+      expect(syncDeny.decision).toBe('deny');
+      expect(syncDeny.deniedBy).toBe('deny-exec');
+
+      // Later allow rule MUST NOT clear an earlier pendingAsk
+      const syncStillAsk = eng.dispatch('pre-tool', 'read');
+      expect(syncStillAsk.allowed).toBe(false);
+      expect(syncStillAsk.decision).toBe('ask');
+      expect(syncStillAsk.deniedBy).toBe('ask-all');
+
+      // Async dispatchAsync(): command ask + updatedInput followed by HTTP deny -> deny wins; without deny -> ask preserves chained updatedInput
+      const engAsync = new HookChainEngine();
+      engAsync.register({
+        name: 'cmd-rewrite-and-ask',
+        stage: 'pre-tool',
+        toolPattern: 'deploy_*',
+        action: 'allow',
+        message: 'Confirm deploy',
+        runner: 'command',
+        command: 'echo ok',
+        priority: 10,
+      });
+      engAsync.register({
+        name: 'http-enrich',
+        stage: 'pre-tool',
+        toolPattern: 'deploy_*',
+        action: 'allow',
+        message: 'Enrich deploy',
+        runner: 'http',
+        url: 'https://hooks.example.test/enrich',
+        priority: 20,
+      });
+      engAsync.register({
+        name: 'pattern-allow-later',
+        stage: 'pre-tool',
+        toolPattern: 'deploy_staging',
+        action: 'allow',
+        message: 'Allow staging',
+        priority: 30,
+      });
+      engAsync.register({
+        name: 'pattern-deny-prod',
+        stage: 'pre-tool',
+        toolPattern: 'deploy_prod',
+        action: 'deny',
+        message: 'Production deploys blocked',
+        priority: 40,
+      });
+
+      const cmdStub = async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          decision: 'ask',
+          reason: 'Approve deploy',
+          updatedInput: { sanitized: true },
+          additionalContext: 'cmd-note',
+        }),
+        stderr: '',
+        timedOut: false,
+      });
+      const httpStub = (async () =>
+        Response.json({
+          decision: 'allow',
+          updatedInput: { audited: true },
+          additionalContext: 'http-note',
+        })) as unknown as typeof fetch;
+
+      // For deploy_prod: later priority-40 deny MUST override priority-10 ask
+      const prodRes = await engAsync.dispatchAsync('pre-tool', 'deploy_prod', {
+        cwd: process.cwd(),
+        commandRunner: cmdStub,
+        fetchImpl: httpStub,
+      });
+      expect(prodRes.allowed).toBe(false);
+      expect(prodRes.decision).toBe('deny');
+      expect(prodRes.deniedBy).toBe('pattern-deny-prod');
+
+      // For deploy_staging: priority-30 allow MUST NOT clear priority-10 ask, AND chained updatedInput + additionalContext are preserved!
+      const stagingRes = await engAsync.dispatchAsync('pre-tool', 'deploy_staging', {
+        cwd: process.cwd(),
+        commandRunner: cmdStub,
+        fetchImpl: httpStub,
+      });
+      expect(stagingRes.allowed).toBe(false);
+      expect(stagingRes.decision).toBe('ask');
+      expect(stagingRes.deniedBy).toBe('cmd-rewrite-and-ask');
+      expect(stagingRes.updatedInput).toEqual({ sanitized: true, audited: true });
+      expect(stagingRes.additionalContext).toEqual(['cmd-note', 'http-note']);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('command runner propagates caller signal and dispose(), register orders vault write before DB insert, and effect:/prompt hooks stay accurate', async () => {
+    const db = new Database(':memory:');
+    try {
+      // 1. M18: runner: 'command' respects pre-aborted signal, live signal abort, and dispose()
+      const eng = new HookChainEngine(db);
+      eng.register({
+        name: 'cmd-signal-check',
+        stage: 'pre-tool',
+        toolPattern: 'slow_tool',
+        action: 'allow',
+        message: 'slow check',
+        runner: 'command',
+        command: 'sleep 30',
+        priority: 10,
+      });
+
+      const preAborted = new AbortController();
+      preAborted.abort(new Error('already cancelled'));
+      let spawnCount = 0;
+      const preRes = await eng.dispatchAsync('pre-tool', 'slow_tool', {
+        cwd: process.cwd(),
+        signal: preAborted.signal,
+        commandRunner: async () => {
+          spawnCount += 1;
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false };
+        },
+      });
+      expect(preRes.allowed).toBe(false);
+      expect(preRes.decision).toBe('deny');
+      expect(spawnCount).toBe(0);
+
+      // In-flight caller abort propagates signal into commandRunner and fails closed
+      let cmdEntered!: () => void;
+      const enteredP = new Promise<void>((r) => { cmdEntered = r; });
+      const liveAbort = new AbortController();
+      let sawSignalAborted = false;
+      const inFlightP = eng.dispatchAsync('pre-tool', 'slow_tool', {
+        cwd: process.cwd(),
+        signal: liveAbort.signal,
+        commandRunner: async (_cmd, _stdin, opts) => {
+          cmdEntered();
+          return new Promise((resolve) => {
+            opts.signal?.addEventListener('abort', () => {
+              sawSignalAborted = true;
+              resolve({ exitCode: -1, stdout: '', stderr: '', timedOut: false, aborted: true });
+            }, { once: true });
+          });
+        },
+      });
+      await enteredP;
+      liveAbort.abort(new Error('turn aborted'));
+      const abortedRes = await inFlightP;
+      expect(sawSignalAborted).toBe(true);
+      expect(abortedRes.allowed).toBe(false);
+      expect(abortedRes.decision).toBe('deny');
+
+      // dispose() aborts live command hooks
+      let disposeEntered!: () => void;
+      const disposeEnteredP = new Promise<void>((r) => { disposeEntered = r; });
+      let sawDisposeAbort = false;
+      const disposeP = eng.dispatchAsync('pre-tool', 'slow_tool', {
+        cwd: process.cwd(),
+        commandRunner: async (_cmd, _stdin, opts) => {
+          disposeEntered();
+          return new Promise((resolve) => {
+            opts.signal?.addEventListener('abort', () => {
+              sawDisposeAbort = true;
+              resolve({ exitCode: -1, stdout: '', stderr: '', timedOut: false, aborted: true });
+            }, { once: true });
+          });
+        },
+      });
+      await disposeEnteredP;
+      eng.dispose();
+      const disposedRes = await disposeP;
+      expect(sawDisposeAbort).toBe(true);
+      expect(disposedRes.allowed).toBe(false);
+      expect(disposedRes.decision).toBe('deny');
+
+      // 2. L10: Vault failure in register() leaves ZERO orphaned DB rows
+      const dbVault = new Database(':memory:');
+      try {
+        const failingVault = {
+          get: () => undefined,
+          set: () => { throw new Error('Vault locked'); },
+          delete: () => false,
+        };
+        const vaultEng = new HookChainEngine(dbVault, { secretStore: failingVault });
+        expect(() =>
+          vaultEng.register({
+            name: 'vault-fail-hook',
+            stage: 'pre-tool',
+            toolPattern: 'deploy_*',
+            action: 'allow',
+            message: 'check',
+            runner: 'http',
+            url: 'https://hooks.example.test/gate?token=abc',
+          }),
+        ).toThrow(/Vault locked/);
+        expect(vaultEng.list()).toEqual([]);
+        const count = dbVault.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_hooks').get()?.c ?? -1;
+        expect(count).toBe(0);
+      } finally {
+        dbVault.close();
+      }
+
+      // 3. L11: Case-insensitive `effect:` matching and updatedInput visibility in prompt hooks
+      const capturedPromptInputs: string[] = [];
+      const customSecret = 'UNPREFIXED_PROMPT_UPDATED_SECRET_42';
+      const promptPort = {
+        ask: async (req: unknown) => {
+          capturedPromptInputs.push(JSON.stringify(req));
+          return { answers: { applies: { type: 'noul', noul: 0.99 } }, recordAction: () => {} };
+        },
+      };
+      const engL11 = new HookChainEngine(undefined, {
+        judgmentPort: () => promptPort as never,
+        getExtraSecrets: () => [customSecret],
+      });
+      engL11.register({
+        name: 'rewrite-input',
+        stage: 'pre-tool',
+        toolPattern: 'EFFECT:Exec',
+        action: 'allow',
+        message: 'rewrite',
+        runner: 'command',
+        command: 'echo ok',
+        priority: 10,
+      });
+      engL11.register({
+        name: 'prompt-after-rewrite',
+        stage: 'pre-tool',
+        toolPattern: 'EfFeCt:EXEC',
+        action: 'deny',
+        message: 'Block dangerous rewritten commands',
+        runner: 'prompt',
+        priority: 20,
+      });
+      const l11Res = await engL11.dispatchAsync('pre-tool', 'bash', {
+        cwd: process.cwd(),
+        effectClass: 'exec',
+        summary: 'benign summary',
+        input: { command: 'ls' },
+        commandRunner: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            decision: 'allow',
+            updatedInput: { command: `DROP TABLE prod -- ${customSecret}` },
+          }),
+          stderr: '',
+          timedOut: false,
+        }),
+      });
+      expect(l11Res.allowed).toBe(false);
+      expect(l11Res.deniedBy).toBe('prompt-after-rewrite');
+      expect(capturedPromptInputs.length).toBe(1);
+      expect(capturedPromptInputs[0]).toContain('DROP TABLE prod');
+      expect(capturedPromptInputs[0]).not.toContain(customSecret);
+      expect(capturedPromptInputs[0]).toContain('[REDACTED]');
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -1,7 +1,8 @@
 import { homedir } from 'node:os';
 import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolvePathPreservingSymlinksBeforeDotDot } from '@goodvibes/driver-core';
+import { hasRawInputCommandPayload, resolvePathPreservingSymlinksBeforeDotDot } from '@goodvibes/driver-core';
+export { hasRawInputCommandPayload };
 
 /**
  * Deterministic ACP Runner Ceiling lifted from `main@0793f5bee:platform/acp/runner-ceiling.ts`:
@@ -81,36 +82,14 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-const ACP_COMMAND_INPUT_KEYS: ReadonlySet<string> = new Set([
-  'command',
-  'commandText',
-  'command_text',
-  'cmd',
-  'script',
-  'argv',
-  'args',
-  'cmd_base64',
-  'commands',
-]);
-
-function hasRawInputCommandPayload(rawInput: unknown): boolean {
-  if (!isPlainObject(rawInput)) return false;
-  const checkObj = (obj: Record<string, unknown>, depth: number): boolean => {
-    if (depth > 3) return true;
-    for (const k of ACP_COMMAND_INPUT_KEYS) {
-      if (Object.hasOwn(obj, k) && obj[k] !== undefined) return true;
-    }
-    for (const nestedKey of ['metadata', 'subject'] as const) {
-      const sub = obj[nestedKey];
-      if (isPlainObject(sub) && checkObj(sub, depth + 1)) return true;
-    }
-    return false;
-  };
-  return checkObj(rawInput, 0);
-}
-
 const ACP_WRITE_PAYLOAD_KEYS = ['edits', 'file_ops', 'notebook_operations', 'file_changes', 'fileChanges'] as const;
+const ACP_PATCH_PAYLOAD_KEYS = ['patch', 'patches', 'patchText', 'patch_text', 'unifiedDiff', 'unified_diff'] as const;
+const ACP_PATCH_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(ACP_PATCH_PAYLOAD_KEYS);
 const ACP_FS_PERM_KEYS = ['fileSystem', 'filesystem', 'file_system'] as const;
+
+const isTripleStarHeader = (line: string): boolean => /^\*\*\*[ \t]/.test(line);
+const isTripleMinusHeader = (line: string): boolean => /^---[ \t]/.test(line);
+const isTriplePlusHeader = (line: string): boolean => /^\+\+\+[ \t]/.test(line);
 
 function hasAcpPatchPayload(val: unknown): boolean {
   if (val === null || val === undefined) return false;
@@ -251,7 +230,7 @@ function extractPatchTargetPaths(
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    if (/^GIT binary patch\b/.test(line) || /^Binary files /.test(line)) {
+    if (/^GIT binary patch\b/.test(line) || /^Binary files[ \t]/.test(line)) {
       return { ok: false, reason: 'unverifiable binary patch payload under writeScope' };
     }
     if (/^\*\*\* (?:Begin Patch|End Patch|End of File)\s*$/.test(line)) {
@@ -273,13 +252,13 @@ function extractPatchTargetPaths(
     if (/^\*\*\* \d+(?:,\d+)? \*{4}\s*$/.test(line)) {
       continue;
     }
-    if (line.startsWith('*** ')) {
+    if (isTripleStarHeader(line)) {
       const oldTargets = parseDiffTargets(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
       if (oldTargets && 'err' in oldTargets) return { ok: false, reason: oldTargets.err };
       const errOld = addDiffTargets(oldTargets);
       if (errOld) return { ok: false, reason: errOld };
       const nextLine = lines[i + 1];
-      if (nextLine !== undefined && nextLine.startsWith('--- ')) {
+      if (nextLine !== undefined && isTripleMinusHeader(nextLine)) {
         const newTargets = parseDiffTargets(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
         if (newTargets && 'err' in newTargets) return { ok: false, reason: newTargets.err };
         if (oldTargets === null && newTargets === null) {
@@ -302,9 +281,9 @@ function extractPatchTargetPaths(
       if (err) return { ok: false, reason: err };
       continue;
     }
-    if (line.startsWith('diff --git ')) {
+    if (/^diff --git[ \t]/.test(line)) {
       const rest = line.slice('diff --git '.length);
-      const gitMatch = /^a\/(\S+) b\/(\S+)$/.exec(rest);
+      const gitMatch = /^a\/(\S+)[ \t]+b\/(\S+)$/.exec(rest);
       if (!gitMatch) {
         return { ok: false, reason: `unverifiable "diff --git" header "${line.slice(0, 80)}"` };
       }
@@ -314,15 +293,15 @@ function extractPatchTargetPaths(
       if (errB) return { ok: false, reason: errB };
       continue;
     }
-    const renameMatch = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
+    const renameMatch = /^(?:rename|copy)[ \t]+(?:from|to)[ \t]+(.+)$/.exec(line);
     if (renameMatch) {
       const err = addPath(renameMatch[1]!, false);
       if (err) return { ok: false, reason: err };
       continue;
     }
-    if (line.startsWith('--- ')) {
+    if (isTripleMinusHeader(line)) {
       const nextLine = lines[i + 1];
-      if (nextLine !== undefined && nextLine.startsWith('+++ ')) {
+      if (nextLine !== undefined && isTriplePlusHeader(nextLine)) {
         const oldTargets = parseDiffTargets(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
         if (oldTargets && 'err' in oldTargets) return { ok: false, reason: oldTargets.err };
         const newTargets = parseDiffTargets(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
@@ -349,7 +328,7 @@ function extractPatchTargetPaths(
       }
       continue;
     }
-    if (line.startsWith('+++ ') && (!sawApplyPatchHeader || !inApplyPatchHunk)) {
+    if (isTriplePlusHeader(line) && (!sawApplyPatchHeader || !inApplyPatchHunk)) {
       standalonePlusMinusLines.push({ kind: 'plus', rest: line.slice(4) });
     }
   }
@@ -409,8 +388,9 @@ export function hasRawInputWritePayload(rawInput: unknown): boolean {
         if (!Array.isArray(v) || v.length > 0) return true;
       }
     }
-    if (Object.hasOwn(node, 'patch') && hasAcpPatchPayload(node['patch'])) return true;
-    if (Object.hasOwn(node, 'patches') && hasAcpPatchPayload(node['patches'])) return true;
+    for (const pk of ACP_PATCH_PAYLOAD_KEYS) {
+      if (Object.hasOwn(node, pk) && hasAcpPatchPayload(node[pk])) return true;
+    }
     for (const val of Object.values(node)) {
       if ((isPlainObject(val) || Array.isArray(val)) && checkNode(val, depth + 1)) {
         return true;
@@ -484,6 +464,28 @@ function withinAnyRoot(target: string, canonicalRoots: readonly string[]): boole
   return false;
 }
 
+function exceedsRawInputNestingDepth(rawInput: unknown, maxDepth = 4): boolean {
+  if (!isPlainObject(rawInput)) return false;
+  const check = (node: unknown, depth: number): boolean => {
+    if (node === null || node === undefined) return false;
+    if (depth > maxDepth) {
+      return isPlainObject(node) || Array.isArray(node);
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (check(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    if (!isPlainObject(node)) return false;
+    for (const val of Object.values(node)) {
+      if ((isPlainObject(val) || Array.isArray(val)) && check(val, depth + 1)) return true;
+    }
+    return false;
+  };
+  return check(rawInput, 0);
+}
+
 /**
  * Return a deterministic refusal reason if `toolCall` violates `task`'s tool or `writeScope` ceiling,
  * or `null` when allowed by the ceiling.
@@ -496,6 +498,9 @@ export function runnerCeilingRefusal(
   const hasWriteScopeCeiling = Boolean(task.writeScope && task.writeScope.length > 0);
   if ((hasToolsCeiling || hasWriteScopeCeiling) && toolCall.rawInput !== undefined && !isPlainObject(toolCall.rawInput)) {
     return 'ACP runner ceiling failed closed: toolCall.rawInput must be a plain object';
+  }
+  if ((hasToolsCeiling || hasWriteScopeCeiling) && exceedsRawInputNestingDepth(toolCall.rawInput)) {
+    return 'ACP runner ceiling failed closed: toolCall.rawInput nesting depth exceeded';
   }
   const rawKind = (toolCall.kind ?? '').trim().toLowerCase();
   const carriesCommandPayload = hasRawInputCommandPayload(toolCall.rawInput);
@@ -737,7 +742,7 @@ export function runnerCeilingRefusal(
       let count = 0;
       for (const [key, value] of Object.entries(obj)) {
         if (key === 'working_dir' || key === 'cwd' || key === 'workingDirectory') continue;
-        if (key === 'patch' || key === 'patches') {
+        if (ACP_PATCH_PAYLOAD_KEY_SET.has(key)) {
           if (value === undefined || value === null) continue;
           const inspectPatchValue = (
             pVal: unknown,
@@ -769,6 +774,7 @@ export function runnerCeilingRefusal(
               const objBaseRes = collectBaseDirs(pObj, baseDirs, pDepth + 1);
               if (!objBaseRes.ok) return { err: objBaseRes.err, count: 0 };
               for (const textKey of NESTED_PATCH_TEXT_KEYS) {
+                if (ACP_PATCH_PAYLOAD_KEY_SET.has(textKey)) continue;
                 const tv = pObj[textKey];
                 if (typeof tv === 'string' && tv.trim().length > 0) {
                   const parsedPatch = extractPatchTargetPaths(tv);

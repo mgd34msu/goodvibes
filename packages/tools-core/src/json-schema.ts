@@ -2,12 +2,18 @@ import { z } from 'zod';
 
 export type JsonSchemaObject = Record<string, unknown>;
 
+const FORBIDDEN_SCHEMA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_ZOD_SCHEMA_DEPTH = 32;
+
 interface ZodDefLike {
   readonly typeName?: string;
   readonly description?: string;
   readonly innerType?: z.ZodTypeAny;
   readonly schema?: z.ZodTypeAny;
+  readonly in?: z.ZodTypeAny;
   readonly shape?: () => Record<string, z.ZodTypeAny>;
+  readonly unknownKeys?: string;
+  readonly catchall?: z.ZodTypeAny;
   readonly type?: z.ZodTypeAny;
   readonly valueType?: z.ZodTypeAny;
   readonly values?: readonly string[];
@@ -21,34 +27,74 @@ function getDef(schema: z.ZodTypeAny): ZodDefLike {
 }
 
 function isOptionalSchema(schema: z.ZodTypeAny): boolean {
-  const def = getDef(schema);
-  return def.typeName === 'ZodOptional' || def.typeName === 'ZodDefault';
-}
-
-function unwrapSchema(schema: z.ZodTypeAny): z.ZodTypeAny {
-  let cur = schema;
-  for (let i = 0; i < 8; i += 1) {
+  let cur: z.ZodTypeAny | undefined = schema;
+  for (let i = 0; i < 16 && cur; i += 1) {
     const def = getDef(cur);
-    if ((def.typeName === 'ZodOptional' || def.typeName === 'ZodDefault' || def.typeName === 'ZodNullable') && def.innerType) {
+    if (def.typeName === 'ZodOptional' || def.typeName === 'ZodDefault') {
+      return true;
+    }
+    if (
+      (def.typeName === 'ZodNullable' || def.typeName === 'ZodCatch' || def.typeName === 'ZodReadonly')
+      && def.innerType
+    ) {
       cur = def.innerType;
     } else if (def.typeName === 'ZodEffects' && def.schema) {
       cur = def.schema;
+    } else if (def.typeName === 'ZodBranded' && def.type) {
+      cur = def.type;
+    } else if (def.typeName === 'ZodPipeline' && def.in) {
+      cur = def.in;
     } else {
       break;
     }
   }
-  return cur;
+  return false;
+}
+
+function unwrapSchemaWithDescription(schema: z.ZodTypeAny): {
+  readonly inner: z.ZodTypeAny;
+  readonly description: string | undefined;
+} {
+  let cur = schema;
+  let description = getDef(cur).description;
+  for (let i = 0; i < 16; i += 1) {
+    const def = getDef(cur);
+    if (description === undefined && def.description !== undefined) {
+      description = def.description;
+    }
+    if (
+      (def.typeName === 'ZodOptional'
+        || def.typeName === 'ZodDefault'
+        || def.typeName === 'ZodNullable'
+        || def.typeName === 'ZodCatch'
+        || def.typeName === 'ZodReadonly')
+      && def.innerType
+    ) {
+      cur = def.innerType;
+    } else if (def.typeName === 'ZodEffects' && def.schema) {
+      cur = def.schema;
+    } else if (def.typeName === 'ZodBranded' && def.type) {
+      cur = def.type;
+    } else if (def.typeName === 'ZodPipeline' && def.in) {
+      cur = def.in;
+    } else {
+      break;
+    }
+  }
+  const finalDesc = description ?? getDef(cur).description;
+  return { inner: cur, description: finalDesc };
 }
 
 /**
  * Convert a Zod schema into a clean JSON Schema object suitable for OpenAI,
  * Anthropic, and MCP tool definitions.
  */
-export function zodToJsonSchema(schema: z.ZodTypeAny): JsonSchemaObject {
-  const outerDef = getDef(schema);
-  const unwrapped = unwrapSchema(schema);
+export function zodToJsonSchema(schema: z.ZodTypeAny, depth = 0): JsonSchemaObject {
+  if (depth > MAX_ZOD_SCHEMA_DEPTH) {
+    return { type: 'object', additionalProperties: true };
+  }
+  const { inner: unwrapped, description } = unwrapSchemaWithDescription(schema);
   const def = getDef(unwrapped);
-  const description = outerDef.description ?? def.description;
   const withDesc = (obj: JsonSchemaObject): JsonSchemaObject =>
     description ? { ...obj, description } : obj;
 
@@ -58,16 +104,28 @@ export function zodToJsonSchema(schema: z.ZodTypeAny): JsonSchemaObject {
       const properties: Record<string, JsonSchemaObject> = {};
       const required: string[] = [];
       for (const [key, fieldSchema] of Object.entries(shape)) {
-        properties[key] = zodToJsonSchema(fieldSchema);
+        if (FORBIDDEN_SCHEMA_KEYS.has(key)) continue;
+        Object.defineProperty(properties, key, {
+          value: zodToJsonSchema(fieldSchema, depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
         if (!isOptionalSchema(fieldSchema)) {
           required.push(key);
         }
+      }
+      let additionalProperties: boolean | JsonSchemaObject = false;
+      if (def.unknownKeys === 'passthrough') {
+        additionalProperties = true;
+      } else if (def.catchall && getDef(def.catchall).typeName !== 'ZodNever') {
+        additionalProperties = zodToJsonSchema(def.catchall, depth + 1);
       }
       return withDesc({
         type: 'object',
         properties,
         ...(required.length > 0 ? { required } : {}),
-        additionalProperties: false,
+        additionalProperties,
       });
     }
     case 'ZodString':
@@ -78,10 +136,12 @@ export function zodToJsonSchema(schema: z.ZodTypeAny): JsonSchemaObject {
     }
     case 'ZodBoolean':
       return withDesc({ type: 'boolean' });
+    case 'ZodNull':
+      return withDesc({ type: 'null' });
     case 'ZodArray':
       return withDesc({
         type: 'array',
-        items: def.type ? zodToJsonSchema(def.type) : { type: 'string' },
+        items: def.type ? zodToJsonSchema(def.type, depth + 1) : { type: 'string' },
       });
     case 'ZodEnum':
       return withDesc({
@@ -89,6 +149,9 @@ export function zodToJsonSchema(schema: z.ZodTypeAny): JsonSchemaObject {
         enum: [...(def.values ?? [])],
       });
     case 'ZodLiteral':
+      if (def.value === null) {
+        return withDesc({ type: 'null' });
+      }
       return withDesc({
         type: typeof def.value === 'number' ? 'number' : typeof def.value === 'boolean' ? 'boolean' : 'string',
         enum: [def.value],
@@ -96,19 +159,18 @@ export function zodToJsonSchema(schema: z.ZodTypeAny): JsonSchemaObject {
     case 'ZodRecord':
       return withDesc({
         type: 'object',
-        additionalProperties: def.valueType ? zodToJsonSchema(def.valueType) : true,
+        additionalProperties: def.valueType ? zodToJsonSchema(def.valueType, depth + 1) : true,
       });
     case 'ZodUnion':
+    case 'ZodDiscriminatedUnion':
       if (def.options && def.options.length > 0) {
-        return withDesc({ anyOf: def.options.map((o) => zodToJsonSchema(o)) });
+        return withDesc({ anyOf: def.options.map((o) => zodToJsonSchema(o, depth + 1)) });
       }
       return withDesc({ type: 'string' });
     default:
       return withDesc({ type: 'object', additionalProperties: true });
   }
 }
-
-const FORBIDDEN_SCHEMA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const GEMINI_TYPE_MAP = new Map<string, string>([
   ['object', 'OBJECT'],

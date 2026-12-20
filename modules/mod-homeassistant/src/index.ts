@@ -66,6 +66,7 @@ const BLOCKED_HA_RCE_DOMAINS = new Set([
   'rest_command',
   'hassio',
   'backup',
+  'downloader',
 ]);
 
 const BLOCKED_HA_LIFECYCLE_SERVICES = new Set([
@@ -74,6 +75,8 @@ const BLOCKED_HA_LIFECYCLE_SERVICES = new Set([
   'homeassistant.set_location',
   'recorder.purge',
   'recorder.purge_entities',
+  'recorder.disable',
+  'update.install',
 ]);
 
 const PHYSICAL_SECURITY_HA_SERVICES = new Set([
@@ -81,6 +84,8 @@ const PHYSICAL_SECURITY_HA_SERVICES = new Set([
   'lock.open',
   'lock.toggle',
   'alarm_control_panel.alarm_disarm',
+  'alarm_control_panel.alarm_trigger',
+  'alarm_control_panel.alarm_arm_custom_bypass',
   'cover.open_cover',
   'cover.open_cover_tilt',
   'cover.set_cover_position',
@@ -92,6 +97,14 @@ const PHYSICAL_SECURITY_HA_SERVICES = new Set([
   'valve.open_valve',
   'valve.set_valve_position',
   'valve.toggle',
+  'siren.turn_on',
+  'siren.turn_off',
+  'siren.toggle',
+  'camera.turn_off',
+  'camera.toggle',
+  'camera.disable_motion_detection',
+  'camera.snapshot',
+  'camera.record',
 ]);
 
 const PHYSICAL_SECURITY_HA_DOMAINS = new Set([
@@ -100,6 +113,12 @@ const PHYSICAL_SECURITY_HA_DOMAINS = new Set([
   'cover',
   'garage_door',
   'valve',
+  'siren',
+  'camera',
+]);
+
+const PHYSICAL_SECURITY_HA_FULL_DOMAINS = new Set([
+  'siren',
 ]);
 
 const GENERIC_ACTUATION_HA_SERVICES = new Set([
@@ -113,6 +132,12 @@ const INDIRECT_HA_ENTITY_DOMAINS = new Set([
   'scene',
   'script',
   'automation',
+  'conversation',
+  'assist_satellite',
+  'mqtt',
+  'zwave_js',
+  'zha',
+  'esphome',
 ]);
 
 const OPAQUE_HA_TARGET_SELECTORS = new Set([
@@ -388,6 +413,7 @@ export class HomeAssistantClient {
     }
     const isPhysicalSecurityCall =
       PHYSICAL_SECURITY_HA_SERVICES.has(key)
+      || PHYSICAL_SECURITY_HA_FULL_DOMAINS.has(domain)
       || INDIRECT_HA_ENTITY_DOMAINS.has(domain)
       || (GENERIC_ACTUATION_HA_SERVICES.has(key) && targetsPhysicalSecurityEntity(data));
     if (isPhysicalSecurityCall && ownerConfirmedPhysicalSecurity !== true) {

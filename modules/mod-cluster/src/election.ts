@@ -493,6 +493,7 @@ export const DEFAULT_ELECTION_TIMING: ElectionTiming = {
 interface PeerSurfaceObservation {
   readonly nodeId: string;
   readonly version: string;
+  readonly reportedVersion: string;
   readonly holdings: number;
   readonly state: ElectionState;
   readonly fencingToken: number;
@@ -510,6 +511,7 @@ interface SurfaceTracker {
   fencingToken: number;
   highestSeenFencingToken: number;
   highestRemoteFencingToken: number;
+  hasObservedRemoteToken: boolean;
   leaseExpiresAtMono: number | null;
   drainFailure: string | null;
   readonly peers: Map<string, PeerSurfaceObservation>;
@@ -613,6 +615,7 @@ export class ElectionNode {
       fencingToken: 0,
       highestSeenFencingToken: initialToken,
       highestRemoteFencingToken: 0,
+      hasObservedRemoteToken: false,
       leaseExpiresAtMono: null,
       drainFailure: null,
       peers: new Map(),
@@ -707,17 +710,57 @@ export class ElectionNode {
   }
 
   /** Advance a surface's monotonic fencing token baseline from an authenticated cluster peer/admission sync. */
-  syncFencingToken(surfaceId: string, token: number): void {
+  syncFencingToken(
+    surfaceId: string,
+    token: number,
+    options?: { readonly onlyWhenNotHolding?: boolean | undefined },
+  ): void {
     if (this.disposed) return;
     if (!Number.isSafeInteger(token) || token < 1 || token > MAX_CATCHUP_FENCING_TOKEN) return;
     const tracker = this.surfaces.get(surfaceId);
     if (!tracker) return;
+    if (options?.onlyWhenNotHolding && (tracker.state === 'holding' || tracker.starting)) {
+      return;
+    }
+    tracker.hasObservedRemoteToken = true;
     if (token > tracker.highestSeenFencingToken) {
       tracker.highestSeenFencingToken = token;
       try {
         this.opts.onFencingTokenAdvance?.(tracker.surfaceId, tracker.highestSeenFencingToken);
       } catch {
         // isolate persistence errors from election state machine
+      }
+    }
+  }
+
+  /**
+   * Re-resolve attested peer versions (and evict peers that are no longer active) across all
+   * registered surfaces after an authority update, immediately re-evaluating affected surfaces.
+   */
+  refreshPeerVersions(): void {
+    if (!this.started || this.disposed || !this.opts.resolvePeerVersion) return;
+    const nowMono = this.opts.clock.monotonicNow();
+    for (const tracker of this.surfaces.values()) {
+      let changed = false;
+      for (const [peerId, obs] of [...tracker.peers.entries()]) {
+        const resolved = this.opts.resolvePeerVersion(peerId, obs.reportedVersion);
+        if (resolved === null || !isValidSemverVersion(resolved)) {
+          tracker.peers.delete(peerId);
+          this.holdingsLedger.noteReleased(tracker.surfaceId, peerId);
+          if (tracker.holderNodeId === peerId) {
+            tracker.holderNodeId = null;
+            tracker.leaseExpiresAtMono = null;
+          }
+          changed = true;
+          continue;
+        }
+        if (resolved !== obs.version) {
+          tracker.peers.set(peerId, { ...obs, version: resolved });
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.evaluateSurface(tracker, nowMono);
       }
     }
   }
@@ -767,6 +810,7 @@ export class ElectionNode {
         tracker.holderNodeId = null;
         tracker.leaseExpiresAtMono = null;
         tracker.contestStartedMono = null;
+        tracker.hasObservedRemoteToken = false;
         if (tracker.state === 'fenced' || tracker.state === 'resigning') {
           continue;
         }
@@ -811,18 +855,21 @@ export class ElectionNode {
     const catchUpEligible =
       msg.type === 'announce' &&
       (msg.state === 'holding' || msg.state === 'resigning') &&
-      tracker.highestSeenFencingToken === 0 &&
+      !tracker.hasObservedRemoteToken &&
       tracker.state !== 'holding' &&
       !tracker.starting;
-    if (peerToken > MAX_CATCHUP_FENCING_TOKEN) {
-      return;
-    }
-    if (peerToken > tracker.highestSeenFencingToken + MAX_FENCING_TOKEN_JUMP && !catchUpEligible) {
-      return;
-    }
-    const localHoldsOverOlderPeer =
-      tracker.state === 'holding' && compareVersions(effectiveVersion, this.opts.version) < 0;
-    if (tokenAuthoritative && !localHoldsOverOlderPeer) {
+    const tokenWithinCeiling = peerToken <= MAX_CATCHUP_FENCING_TOKEN;
+    const tokenWithinJump =
+      peerToken <= tracker.highestSeenFencingToken + MAX_FENCING_TOKEN_JUMP || catchUpEligible;
+    const tokenAccepted = tokenAuthoritative && tokenWithinCeiling && tokenWithinJump;
+    if (tokenAccepted) {
+      if (
+        msg.type === 'announce' &&
+        (msg.state === 'holding' || msg.state === 'resigning') &&
+        peerToken > 0
+      ) {
+        tracker.hasObservedRemoteToken = true;
+      }
       if (peerToken > tracker.highestSeenFencingToken) {
         tracker.highestSeenFencingToken = peerToken;
         try {
@@ -850,9 +897,10 @@ export class ElectionNode {
     tracker.peers.set(msg.nodeId, {
       nodeId: msg.nodeId,
       version: effectiveVersion,
+      reportedVersion: msg.version,
       holdings: msg.holdings,
       state: msg.state,
-      fencingToken: peerToken,
+      fencingToken: tokenAccepted ? peerToken : 0,
       lastSeenMono: nowMono,
     });
     if (msg.state === 'holding') {

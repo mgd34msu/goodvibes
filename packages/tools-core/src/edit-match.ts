@@ -308,6 +308,7 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
 
   const spans: EditMatchSpan[] = [];
   let i = 0;
+  let prevSpanEnd = 0;
   while (i <= hayTokens.length - normNeedle.length) {
     let ok = true;
     for (let j = 0; j < normNeedle.length; j += 1) {
@@ -321,15 +322,18 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
       let end = hayTokens[i + normNeedle.length - 1]!.end;
       if (leadingHorizLen > 0) {
         let p = start;
-        while (p > 0 && (content[p - 1] === ' ' || content[p - 1] === '\t')) {
+        while (p > prevSpanEnd && (content[p - 1] === ' ' || content[p - 1] === '\t')) {
           p -= 1;
         }
         const atLineStart = p === 0 || content[p - 1] === '\n' || content[p - 1] === '\r';
-        if (atLineStart) {
+        if (atLineStart && p >= prevSpanEnd) {
           start = p;
         } else {
-          start = Math.max(p, start - leadingHorizLen);
+          start = Math.max(prevSpanEnd, Math.max(p, start - leadingHorizLen));
         }
+      }
+      if (start < prevSpanEnd) {
+        start = prevSpanEnd;
       }
       if (trailingNewlineMatch) {
         let e = end;
@@ -351,6 +355,7 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
         end = e;
       }
       spans.push({ start, end, text: content.slice(start, end) });
+      prevSpanEnd = Math.max(prevSpanEnd, end);
       i += normNeedle.length;
     } else {
       i += 1;
@@ -780,13 +785,94 @@ function findFunctionScopeRanges(
   return ranges;
 }
 
-function findBraceScopeRange(content: string, anchorRegex: RegExp): Array<{ readonly start: number; readonly end: number }> {
+function isIdentChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+}
+
+function findClassScopeRanges(
+  content: string,
+  rawClassName: string,
+): Array<{ readonly start: number; readonly end: number }> {
+  if (!rawClassName) return [];
   const ranges: Array<{ readonly start: number; readonly end: number }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = anchorRegex.exec(content)) !== null) {
-    const braceStart = content.indexOf('{', m.index + m[0].length - 1);
-    if (braceStart < 0) continue;
-    ranges.push({ start: m.index, end: findBalancedBraceEnd(content, braceStart) });
+  const seen = new Set<string>();
+  const pushRange = (start: number, end: number): void => {
+    const key = `${start}:${end}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      ranges.push({ start, end });
+    }
+  };
+
+  let pos = 0;
+  while (pos < content.length) {
+    const ch = content[pos]!;
+    const next = content[pos + 1];
+    if (ch === '/' && (next === '/' || next === '*')) {
+      pos = skipStringOrComment(content, pos);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      pos = skipStringOrComment(content, pos);
+      continue;
+    }
+    if (
+      ch === 'c'
+      && content.startsWith('class', pos)
+      && (pos === 0 || (content[pos - 1] !== '.' && !isIdentChar(content[pos - 1])))
+      && !isIdentChar(content[pos + 5])
+    ) {
+      const nameStart = skipWsAndComments(content, pos + 5);
+      if (
+        content.startsWith(rawClassName, nameStart)
+        && !isIdentChar(content[nameStart + rawClassName.length])
+      ) {
+        let p = nameStart + rawClassName.length;
+        while (p < content.length) {
+          p = skipWsAndComments(content, p);
+          if (p >= content.length) break;
+          const h = content[p]!;
+          if (h === '<') {
+            const after = skipBalancedDelimiter(content, p, '<', '>');
+            if (after < 0) break;
+            p = after;
+            continue;
+          }
+          if (h === '(') {
+            const after = skipBalancedDelimiter(content, p, '(', ')');
+            if (after < 0) break;
+            p = after;
+            continue;
+          }
+          if (h === '[') {
+            const after = skipBalancedDelimiter(content, p, '[', ']');
+            if (after < 0) break;
+            p = after;
+            continue;
+          }
+          if (h === "'" || h === '"' || h === '`') {
+            p = skipStringOrComment(content, p);
+            continue;
+          }
+          if (h === '{') {
+            pushRange(pos, findBalancedBraceEnd(content, p));
+            pos = p;
+            break;
+          }
+          if (h === ':') {
+            pushRange(pos, findPythonDefEnd(content, pos, p));
+            pos = p;
+            break;
+          }
+          if (h === ';') {
+            pos = p;
+            break;
+          }
+          p += 1;
+        }
+      }
+    }
+    pos += 1;
   }
   return ranges;
 }
@@ -820,25 +906,20 @@ export function applyEditHints(
     filtered = filtered.filter((s) => ranges.some((r) => s.start >= r.start && s.end <= r.end));
   }
   if (hints.in_class) {
-    const clsName = escapeRegExp(hints.in_class);
-    const clsRe = new RegExp(`\\bclass\\s+${clsName}\\b[^{]*\\{`, 'g');
-    const ranges = findBraceScopeRange(content, clsRe);
+    const ranges = findClassScopeRanges(content, hints.in_class);
     if (ranges.length === 0) return [];
     filtered = filtered.filter((s) => ranges.some((r) => s.start >= r.start && s.end <= r.end));
   }
   if (hints.near_line !== undefined && filtered.length > 1) {
     const lineStarts = buildLineStarts(content);
-    let best = filtered[0]!;
-    let bestDist = Math.abs(offsetToLine1(lineStarts, best.start) - hints.near_line);
-    for (let i = 1; i < filtered.length; i += 1) {
-      const cand = filtered[i]!;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const cand of filtered) {
       const dist = Math.abs(offsetToLine1(lineStarts, cand.start) - hints.near_line);
       if (dist < bestDist) {
-        best = cand;
         bestDist = dist;
       }
     }
-    filtered = [best];
+    filtered = filtered.filter((cand) => Math.abs(offsetToLine1(lineStarts, cand.start) - hints.near_line!) === bestDist);
   }
   return filtered;
 }
@@ -872,7 +953,14 @@ function selectOccurrences(
 }
 
 function applySpansDescending(content: string, spans: readonly EditMatchSpan[], defaultReplace: string): string {
-  const sorted = [...spans].sort((a, b) => b.start - a.start);
+  const sorted = [...spans].sort((a, b) => b.start - a.start || b.end - a.end);
+  for (let i = 1; i < sorted.length; i += 1) {
+    const higher = sorted[i - 1]!;
+    const lower = sorted[i]!;
+    if (lower.end > higher.start) {
+      throw new Error(`Overlapping edit spans detected: [${lower.start}, ${lower.end}) overlaps [${higher.start}, ${higher.end}).`);
+    }
+  }
   let out = content;
   for (const s of sorted) {
     const rep = s.replacement ?? defaultReplace;
@@ -904,18 +992,60 @@ function diceSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): number 
   return (2 * shared) / (a.size + b.size);
 }
 
+interface ContentLineRecord {
+  readonly text: string;
+  readonly startOffset: number;
+  readonly textEndOffset: number;
+  readonly fullEndOffset: number;
+}
+
+function splitContentLines(content: string): ContentLineRecord[] {
+  if (content.length === 0) return [];
+  const lines: ContentLineRecord[] = [];
+  let pos = 0;
+  while (pos < content.length) {
+    const nl = content.indexOf('\n', pos);
+    if (nl === -1) {
+      lines.push({
+        text: content.slice(pos),
+        startOffset: pos,
+        textEndOffset: content.length,
+        fullEndOffset: content.length,
+      });
+      break;
+    }
+    const hasCr = nl > pos && content[nl - 1] === '\r';
+    const textEndOffset = hasCr ? nl - 1 : nl;
+    const fullEndOffset = nl + 1;
+    lines.push({
+      text: content.slice(pos, textEndOffset),
+      startOffset: pos,
+      textEndOffset,
+      fullEndOffset,
+    });
+    pos = fullEndOffset;
+  }
+  return lines;
+}
+
 /**
  * Find the closest line windows using character-bigram Dice similarity across the first line
  * (`NEAR_WINDOW_ANCHORS = 48` anchor starts) averaged over the full `find` line span.
  */
 export function nearestWindows(content: string, find: string, count = 3): NearWindowCandidate[] {
-  const fileLines = content.split('\n');
-  const findLines = find.split('\n');
+  const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 3;
+  if (safeCount === 0) return [];
+
+  const fileLines = splitContentLines(content);
+  const hasTrailingNewline = /\r?\n$/.test(find);
+  const strippedFind = hasTrailingNewline
+    ? find.slice(0, find.endsWith('\r\n') ? -2 : -1)
+    : find;
+  const findLines = strippedFind.replace(/\r\n/g, '\n').split('\n');
   const winLen = findLines.length;
   if (winLen === 0 || fileLines.length < winLen) return [];
 
-  const lineStarts = buildLineStarts(content);
-  const fileGrams = fileLines.map(lineBigrams);
+  const fileGrams = fileLines.map((l) => lineBigrams(l.text));
   const findGrams = findLines.map(lineBigrams);
   const firstFindGrams = findGrams[0]!;
 
@@ -935,9 +1065,11 @@ export function nearestWindows(content: string, find: string, count = 3): NearWi
     }
     const score = sum / winLen;
     if (score < NEAR_WINDOW_SHOW_SCORE) continue;
-    const startOffset = lineStarts[idx]!;
+    const startLineRec = fileLines[idx]!;
     const endLineIdx = idx + winLen - 1;
-    const endOffset = (lineStarts[endLineIdx] ?? content.length) + (fileLines[endLineIdx]?.length ?? 0);
+    const endLineRec = fileLines[endLineIdx]!;
+    const startOffset = startLineRec.startOffset;
+    const endOffset = hasTrailingNewline ? endLineRec.fullEndOffset : endLineRec.textEndOffset;
     candidates.push({
       startLine: idx + 1,
       endLine: idx + winLen,
@@ -948,7 +1080,7 @@ export function nearestWindows(content: string, find: string, count = 3): NearWi
     });
   }
   candidates.sort((a, b) => b.score - a.score);
-  return candidates.slice(0, count);
+  return candidates.slice(0, safeCount);
 }
 
 function collapseOutermostSpans(spans: readonly EditMatchSpan[]): { readonly spans: EditMatchSpan[]; readonly collapsed: number } {

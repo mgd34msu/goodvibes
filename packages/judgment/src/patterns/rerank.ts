@@ -132,7 +132,11 @@ export function defineRerank(spec: RerankSpec): Rerank {
       if (spec.together) return rankTogether(port, query, candidates, options);
       const scorePair = async ({ id, content }: Candidate): Promise<Ranked> => {
         const result = await askAs(port, spec, 'rerank', { query, candidate: content }, { match: question }, options);
-        const reading = readYesNo(result.answers.match, spec.band);
+        const rawAnswers = result.answers && typeof result.answers === 'object'
+          ? (result.answers as Readonly<Record<string, unknown>>)
+          : undefined;
+        const rawMatch = rawAnswers && Object.hasOwn(rawAnswers, 'match') ? rawAnswers['match'] : undefined;
+        const reading = readYesNo(rawMatch as Parameters<typeof readYesNo>[0], spec.band);
         recordReadings(port, result, { candidate: id, match: reading });
         return { id, probability: reading.probability, reading, decisionId: result.decisionId };
       };

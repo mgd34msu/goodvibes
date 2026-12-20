@@ -12,6 +12,17 @@ export interface ProviderCatalogEntry {
   readonly configured: boolean;
 }
 
+function shouldAutoFocusModelSearch(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse), (max-width: 900px)').matches) {
+    return false;
+  }
+  if (typeof window.innerWidth === 'number' && window.innerWidth > 0 && window.innerWidth <= 900) {
+    return false;
+  }
+  return true;
+}
+
 function extractBareWebModelName(providerId: string, modelId: string): string {
   let s = modelId.trim();
   const prefix = `${providerId.toLowerCase()}/`;
@@ -219,7 +230,7 @@ export function ModelPicker(props: {
         <div className="gv-palette-input-row" style={{ padding: '10px 16px' }}>
           <Search size={15} />
           <input
-            autoFocus
+            autoFocus={shouldAutoFocusModelSearch()}
             className="gv-palette-input"
             placeholder="Search 50+ providers or models (e.g. openai, claude, gemini, deepseek, ollama)..."
             value={search}

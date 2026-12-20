@@ -1359,7 +1359,7 @@ export async function restoreHiddenCheckpoint(input: {
 
   const targetTreeRes = await git(
     safeCwd,
-    ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', '-z', input.checkpoint.commitSha],
+    ['-c', 'core.quotepath=false', 'ls-tree', '-r', '-z', input.checkpoint.commitSha],
     { maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
   );
   if (!targetTreeRes.ok) {
@@ -1368,17 +1368,31 @@ export async function restoreHiddenCheckpoint(input: {
   if (targetTreeRes.truncated) {
     throw new Error('Checkpoint restore aborted: target tree file listing exceeded output limit and was truncated.');
   }
-  const targetFiles = targetTreeRes.stdout.split('\0').filter(Boolean);
-  for (const relTarget of targetFiles) {
+  const targetFiles: string[] = [];
+  const targetGitlinkSet = new Set<string>();
+  for (const rawEntry of targetTreeRes.stdout.split('\0')) {
+    if (!rawEntry) continue;
+    const tabIdx = rawEntry.indexOf('\t');
+    if (tabIdx <= 0) {
+      throw new Error(`Checkpoint restore failed to parse ls-tree entry: "${rawEntry}"`);
+    }
+    const meta = rawEntry.slice(0, tabIdx);
+    const relTarget = rawEntry.slice(tabIdx + 1);
+    if (!relTarget) continue;
     if (!isSafeRepoRelativePath(absRoot, relTarget)) {
       throw new Error(`Checkpoint restore refused unsafe target path: "${relTarget}"`);
+    }
+    const [mode, objType] = meta.split(' ');
+    targetFiles.push(relTarget);
+    if (mode === '160000' || objType === 'commit') {
+      targetGitlinkSet.add(relTarget);
     }
   }
   const targetFileSet = new Set(targetFiles);
 
   const trackedRes = await git(
     safeCwd,
-    ['-c', 'core.quotepath=false', 'ls-files', '-z'],
+    ['-c', 'core.quotepath=false', 'ls-files', '--stage', '-z'],
     { maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
   );
   if (!trackedRes.ok) {
@@ -1387,7 +1401,21 @@ export async function restoreHiddenCheckpoint(input: {
   if (trackedRes.truncated) {
     throw new Error('Checkpoint restore aborted: tracked file listing exceeded output limit and was truncated.');
   }
-  const trackedBefore = trackedRes.stdout.split('\0').filter(Boolean);
+  const trackedBefore: string[] = [];
+  const trackedGitlinkSet = new Set<string>();
+  for (const rawEntry of trackedRes.stdout.split('\0')) {
+    if (!rawEntry) continue;
+    const tabIdx = rawEntry.indexOf('\t');
+    if (tabIdx <= 0) continue;
+    const meta = rawEntry.slice(0, tabIdx);
+    const relPath = rawEntry.slice(tabIdx + 1);
+    if (!relPath) continue;
+    const [mode] = meta.split(' ');
+    trackedBefore.push(relPath);
+    if (mode === '160000') {
+      trackedGitlinkSet.add(relPath);
+    }
+  }
 
   let untrackedBefore: string[] = [];
   if (input.cleanUntracked !== false) {
@@ -1473,6 +1501,11 @@ export async function restoreHiddenCheckpoint(input: {
         leafStat = undefined;
       }
       if (leafStat) {
+        // Never recursively delete Git submodule working trees (mode 160000 gitlinks):
+        // checkpoints only capture the gitlink SHA, not submodule contents or inline `.git/`.
+        if (trackedGitlinkSet.has(relPath) && !leafStat.isSymbolicLink() && leafStat.isDirectory()) {
+          continue;
+        }
         rmSync(full, { recursive: leafStat.isDirectory(), force: true });
         removedFiles.push(relPath);
         removeEmptyParentDirs(safeCwd, relCheck);
@@ -1499,9 +1532,15 @@ export async function restoreHiddenCheckpoint(input: {
         }
       }
       const fullTarget = resolve(absRoot, relCheck);
+      const isGitlink = targetGitlinkSet.has(relTarget);
       try {
         const targetStat = lstatSync(fullTarget);
-        if (!targetStat.isSymbolicLink() && targetStat.isDirectory()) {
+        if (isGitlink) {
+          // Preserve initialized submodule working trees; only clear non-directory/symlink collisions.
+          if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+            rmSync(fullTarget, { force: true });
+          }
+        } else if (!targetStat.isSymbolicLink() && targetStat.isDirectory()) {
           rmSync(fullTarget, { recursive: true, force: true });
         }
       } catch {

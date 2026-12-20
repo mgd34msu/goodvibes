@@ -60,7 +60,10 @@ import {
   type WsData,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { sanitizePluginChannelWebhookHeaders } from './plugin-loader.ts';
+import {
+  sanitizeModuleHttpRouteHeaders,
+  sanitizePluginChannelWebhookHeaders,
+} from './plugin-loader.ts';
 import {
   createPreviewTunnelSession,
   hasPreviewTunnelScope,
@@ -891,7 +894,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           liveAuth = postStepUpAuth;
           stepUpVerifiedOnTicketMint = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
         } else if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() === true) {
-          stepUpVerifiedOnTicketMint = true;
+          stepUpVerifiedOnTicketMint = sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true;
         }
         const nowMs = clockNow();
         const principalKey = toPrincipalKey(liveAuth.principal);
@@ -2518,7 +2521,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         for (const [k, v] of url.searchParams.entries()) query[k] = v;
         const rawHeaders: Record<string, string> = {};
         req.headers.forEach((v, k) => { rawHeaders[k] = v; });
-        const headersObj = sanitizePluginChannelWebhookHeaders(rawHeaders, secretValuesProvider());
+        const headersObj = sanitizeModuleHttpRouteHeaders(rawHeaders, {
+          stripAuthorization: matchedModuleRoute.auth !== 'public',
+        });
         let rawBody: string | undefined;
         let parsedBody: unknown;
         if (req.method !== 'GET' && req.method !== 'HEAD') {

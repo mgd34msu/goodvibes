@@ -31,6 +31,30 @@ const ALIAS_FAMILIES: readonly (readonly string[])[] = [
 ];
 
 const PLAIN_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+const MAX_REPAIR_DEPTH = 32;
+const MAX_REPAIR_NODES = 4_096;
+const MAX_SEMANTIC_BOOLEAN_COERCIONS = 16;
+
+interface RepairWalkBudget {
+  remaining: number;
+}
+
+function safeJsonStringifyBounded(value: unknown, maxChars = 65_536): string {
+  const seen = new WeakSet<object>();
+  try {
+    const out = JSON.stringify(value, (_k, v: unknown) => {
+      if (typeof v === 'object' && v !== null) {
+        if (seen.has(v)) return '[Circular]';
+        seen.add(v);
+      }
+      return v;
+    });
+    if (typeof out !== 'string') return '';
+    return out.length > maxChars ? out.slice(0, maxChars) : out;
+  } catch {
+    return '[Unserializable]';
+  }
+}
 
 export interface AutoRepairResult {
   readonly args: Record<string, unknown>;
@@ -117,58 +141,81 @@ function renameCaseAndAliases(
   obj: Record<string, unknown>,
   schema: JsonSchemaObject | undefined,
   repairs: string[],
+  depth = 0,
+  activeArgs: Set<object> = new Set(),
+  activeSchemas: Set<object> = new Set(),
+  budget: RepairWalkBudget = { remaining: MAX_REPAIR_NODES },
 ): void {
+  if (depth > MAX_REPAIR_DEPTH || budget.remaining <= 0) return;
+  if (!schema || activeArgs.has(obj) || activeSchemas.has(schema)) return;
   const props = getProperties(schema);
   if (!props) return;
-  const declared = Object.keys(props);
-  const declaredSet = new Set(declared);
+  budget.remaining -= 1;
+  activeArgs.add(obj);
+  activeSchemas.add(schema);
+  try {
+    const declared = Object.keys(props);
+    const declaredSet = new Set(declared);
 
-  // Rule 6: snake_case / camelCase variants
-  for (const key of Object.keys(obj)) {
-    if (FORBIDDEN_PROTO_KEYS.has(key) || declaredSet.has(key)) continue;
-    const snake = toSnakeCase(key);
-    const camel = toCamelCase(key);
-    const target = declaredSet.has(snake) ? snake : (declaredSet.has(camel) ? camel : undefined);
-    if (target && !FORBIDDEN_PROTO_KEYS.has(target) && (!Object.hasOwn(obj, target) || obj[target] === undefined)) {
-      if (setSafeOwnProp(obj, target, obj[key])) {
-        delete obj[key];
-        repairs.push(`Renamed '${key}' -> '${target}'`);
-      }
-    }
-  }
-
-  // Rule 7: cross-tool alias families (only when schema declares exactly one member of the family)
-  for (const key of Object.keys(obj)) {
-    if (FORBIDDEN_PROTO_KEYS.has(key) || declaredSet.has(key)) continue;
-    const normKey = toSnakeCase(key);
-    for (const family of ALIAS_FAMILIES) {
-      if (!family.includes(normKey)) continue;
-      const matchingDeclared = declared.filter((d) => !FORBIDDEN_PROTO_KEYS.has(d) && family.includes(toSnakeCase(d)));
-      if (matchingDeclared.length === 1) {
-        const target = matchingDeclared[0]!;
-        if (!Object.hasOwn(obj, target) || obj[target] === undefined) {
-          if (setSafeOwnProp(obj, target, obj[key])) {
-            delete obj[key];
-            repairs.push(`Aliased '${key}' -> '${target}'`);
-          }
+    // Rule 6: snake_case / camelCase variants
+    for (const key of Object.keys(obj)) {
+      if (FORBIDDEN_PROTO_KEYS.has(key) || declaredSet.has(key)) continue;
+      const snake = toSnakeCase(key);
+      const camel = toCamelCase(key);
+      const target = declaredSet.has(snake) ? snake : (declaredSet.has(camel) ? camel : undefined);
+      if (target && !FORBIDDEN_PROTO_KEYS.has(target) && (!Object.hasOwn(obj, target) || obj[target] === undefined)) {
+        if (setSafeOwnProp(obj, target, obj[key])) {
+          delete obj[key];
+          repairs.push(`Renamed '${key}' -> '${target}'`);
         }
       }
-      break;
     }
-  }
 
-  // Recurse into nested objects and array items
-  for (const [k, propSchema] of Object.entries(props)) {
-    if (FORBIDDEN_PROTO_KEYS.has(k) || !isPlainObject(propSchema)) continue;
-    const val = Object.hasOwn(obj, k) ? obj[k] : undefined;
-    if (isPlainObject(val)) {
-      renameCaseAndAliases(val, propSchema, repairs);
-    } else if (Array.isArray(val) && isPlainObject(propSchema['items'])) {
-      const itemSchema = propSchema['items'] as JsonSchemaObject;
-      for (const item of val) {
-        if (isPlainObject(item)) renameCaseAndAliases(item, itemSchema, repairs);
+    // Rule 7: cross-tool alias families (only when schema declares exactly one member of the family)
+    for (const key of Object.keys(obj)) {
+      if (FORBIDDEN_PROTO_KEYS.has(key) || declaredSet.has(key)) continue;
+      const normKey = toSnakeCase(key);
+      for (const family of ALIAS_FAMILIES) {
+        if (!family.includes(normKey)) continue;
+        const matchingDeclared = declared.filter((d) => !FORBIDDEN_PROTO_KEYS.has(d) && family.includes(toSnakeCase(d)));
+        if (matchingDeclared.length === 1) {
+          const target = matchingDeclared[0]!;
+          if (!Object.hasOwn(obj, target) || obj[target] === undefined) {
+            if (setSafeOwnProp(obj, target, obj[key])) {
+              delete obj[key];
+              repairs.push(`Aliased '${key}' -> '${target}'`);
+            }
+          }
+        }
+        break;
       }
     }
+
+    // Recurse into nested objects and array items
+    for (const [k, propSchema] of Object.entries(props)) {
+      if (budget.remaining <= 0) break;
+      if (FORBIDDEN_PROTO_KEYS.has(k) || !isPlainObject(propSchema)) continue;
+      const val = Object.hasOwn(obj, k) ? obj[k] : undefined;
+      if (isPlainObject(val)) {
+        renameCaseAndAliases(val, propSchema, repairs, depth + 1, activeArgs, activeSchemas, budget);
+      } else if (Array.isArray(val) && isPlainObject(propSchema['items']) && !activeArgs.has(val)) {
+        const itemSchema = propSchema['items'] as JsonSchemaObject;
+        activeArgs.add(val);
+        try {
+          for (const item of val) {
+            if (budget.remaining <= 0) break;
+            if (isPlainObject(item)) {
+              renameCaseAndAliases(item, itemSchema, repairs, depth + 1, activeArgs, activeSchemas, budget);
+            }
+          }
+        } finally {
+          activeArgs.delete(val);
+        }
+      }
+    }
+  } finally {
+    activeArgs.delete(obj);
+    activeSchemas.delete(schema);
   }
 }
 
@@ -229,125 +276,230 @@ function repairShapesAndScalars(
   schema: JsonSchemaObject | undefined,
   repairs: string[],
   pendingBooleans: PendingBooleanString[],
+  depth = 0,
+  activeArgs: Set<object> = new Set(),
+  activeSchemas: Set<object> = new Set(),
+  budget: RepairWalkBudget = { remaining: MAX_REPAIR_NODES },
 ): void {
+  if (depth > MAX_REPAIR_DEPTH || budget.remaining <= 0) return;
+  if (!schema || activeArgs.has(obj) || activeSchemas.has(schema)) return;
   const props = getProperties(schema);
   if (!props) return;
+  budget.remaining -= 1;
+  activeArgs.add(obj);
+  activeSchemas.add(schema);
+  try {
+    for (const [k, propSchema] of Object.entries(props)) {
+      if (budget.remaining <= 0) break;
+      if (FORBIDDEN_PROTO_KEYS.has(k) || !isPlainObject(propSchema)) continue;
+      const val = Object.hasOwn(obj, k) ? obj[k] : undefined;
+      if (val === undefined || val === null) continue;
+      const expected = getSchemaType(propSchema);
 
-  for (const [k, propSchema] of Object.entries(props)) {
-    if (FORBIDDEN_PROTO_KEYS.has(k) || !isPlainObject(propSchema)) continue;
-    const val = Object.hasOwn(obj, k) ? obj[k] : undefined;
-    if (val === undefined || val === null) continue;
-    const expected = getSchemaType(propSchema);
-
-    // Rule 8: object & array shape coercion
-    if (expected === 'object' && typeof val === 'string') {
-      const trimmed = val.trim();
-      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-        try {
-          const parsed: unknown = JSON.parse(trimmed);
-          if (isPlainObject(parsed)) {
-            setSafeOwnProp(obj, k, parsed);
-            repairs.push(`Parsed JSON object string for '${k}'`);
+      // Rule 8: object & array shape coercion
+      if (expected === 'object' && typeof val === 'string') {
+        const trimmed = val.trim();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          try {
+            const parsed: unknown = JSON.parse(trimmed);
+            if (isPlainObject(parsed)) {
+              setSafeOwnProp(obj, k, parsed);
+              repairs.push(`Parsed JSON object string for '${k}'`);
+            }
+          } catch {
+            // Leave untouched if invalid JSON
           }
-        } catch {
-          // Leave untouched if invalid JSON
-        }
-      } else {
-        const subProps = getProperties(propSchema);
-        if (subProps) {
-          const req = getRequired(propSchema);
-          const stringFields = Object.entries(subProps)
-            .filter(([name, s]) => !FORBIDDEN_PROTO_KEYS.has(name) && getSchemaType(s) === 'string')
-            .map(([name]) => name);
-          const wrapField =
-            req.length === 1 && stringFields.includes(req[0]!)
-              ? req[0]!
-              : (req.length === 0 && stringFields.length > 0 ? stringFields[0]! : undefined);
-          if (wrapField && !FORBIDDEN_PROTO_KEYS.has(wrapField)) {
-            const wrapped: Record<string, unknown> = {};
-            setSafeOwnProp(wrapped, wrapField, val);
-            setSafeOwnProp(obj, k, wrapped);
-            repairs.push(`Wrapped string for '${k}' into { ${wrapField} }`);
+        } else {
+          const subProps = getProperties(propSchema);
+          if (subProps) {
+            const req = getRequired(propSchema);
+            const stringFields = Object.entries(subProps)
+              .filter(([name, s]) => !FORBIDDEN_PROTO_KEYS.has(name) && getSchemaType(s) === 'string')
+              .map(([name]) => name);
+            const wrapField =
+              req.length === 1 && stringFields.includes(req[0]!)
+                ? req[0]!
+                : (req.length === 0 && stringFields.length > 0 ? stringFields[0]! : undefined);
+            if (wrapField && !FORBIDDEN_PROTO_KEYS.has(wrapField)) {
+              const wrapped: Record<string, unknown> = {};
+              setSafeOwnProp(wrapped, wrapField, val);
+              setSafeOwnProp(obj, k, wrapped);
+              repairs.push(`Wrapped string for '${k}' into { ${wrapField} }`);
+            }
           }
         }
-      }
-    } else if (expected === 'array' && !Array.isArray(val)) {
-      if (typeof val === 'string' && val.trim().startsWith('[')) {
-        try {
-          const parsed: unknown = JSON.parse(val.trim());
-          if (Array.isArray(parsed)) {
-            setSafeOwnProp(obj, k, parsed);
-            repairs.push(`Parsed JSON array string for '${k}'`);
-          } else {
+      } else if (expected === 'array' && !Array.isArray(val)) {
+        if (typeof val === 'string' && val.trim().startsWith('[')) {
+          try {
+            const parsed: unknown = JSON.parse(val.trim());
+            if (Array.isArray(parsed)) {
+              setSafeOwnProp(obj, k, parsed);
+              repairs.push(`Parsed JSON array string for '${k}'`);
+            } else {
+              setSafeOwnProp(obj, k, [val]);
+              repairs.push(`Wrapped scalar '${k}' into single-element array`);
+            }
+          } catch {
             setSafeOwnProp(obj, k, [val]);
             repairs.push(`Wrapped scalar '${k}' into single-element array`);
           }
-        } catch {
+        } else {
           setSafeOwnProp(obj, k, [val]);
           repairs.push(`Wrapped scalar '${k}' into single-element array`);
         }
-      } else {
-        setSafeOwnProp(obj, k, [val]);
-        repairs.push(`Wrapped scalar '${k}' into single-element array`);
+      }
+
+      const cur = obj[k];
+
+      // Rule 3: strict plain-decimal number/integer coercion (refuses hex `0x10`, scientific `1e3`, `Infinity`)
+      if ((expected === 'number' || expected === 'integer') && typeof cur === 'string') {
+        const trimmed = cur.trim();
+        if (PLAIN_DECIMAL_RE.test(trimmed)) {
+          const num = Number(trimmed);
+          if (Number.isFinite(num) && (expected === 'number' || Number.isInteger(num))) {
+            setSafeOwnProp(obj, k, num);
+            repairs.push(`Coerced decimal string '${k}' -> ${num}`);
+          }
+        }
+      }
+
+      // Rule 4: literal boolean coercion (`'true'`/`'false'`; other strings queued for Phase 2 System One reading)
+      if (expected === 'boolean' && typeof cur === 'string') {
+        const trimmed = cur.trim();
+        if (trimmed === 'true') {
+          setSafeOwnProp(obj, k, true);
+          repairs.push(`Coerced '${k}' -> true`);
+        } else if (trimmed === 'false') {
+          setSafeOwnProp(obj, k, false);
+          repairs.push(`Coerced '${k}' -> false`);
+        } else if (trimmed.length > 0) {
+          pendingBooleans.push({ target: obj, key: k, raw: trimmed });
+        }
+      }
+
+      // Rule 5: enum normalization (case-insensitive, then normalized kebab/snake/space)
+      const enumVals = getEnumValues(propSchema);
+      if (enumVals && typeof cur === 'string' && !enumVals.includes(cur)) {
+        const lower = cur.toLowerCase();
+        const ciMatch = enumVals.find((e) => e.toLowerCase() === lower);
+        if (ciMatch) {
+          setSafeOwnProp(obj, k, ciMatch);
+          repairs.push(`Normalized enum '${k}': '${cur}' -> '${ciMatch}'`);
+        } else {
+          const norm = normalizeEnumSpelling(cur);
+          const normMatches = enumVals.filter((e) => normalizeEnumSpelling(e) === norm);
+          if (normMatches.length === 1) {
+            setSafeOwnProp(obj, k, normMatches[0]!);
+            repairs.push(`Normalized enum '${k}': '${cur}' -> '${normMatches[0]!}'`);
+          }
+        }
+      }
+
+      // Recurse into nested objects / array items
+      const after = obj[k];
+      if (isPlainObject(after)) {
+        repairShapesAndScalars(after, propSchema, repairs, pendingBooleans, depth + 1, activeArgs, activeSchemas, budget);
+      } else if (Array.isArray(after) && isPlainObject(propSchema['items']) && !activeArgs.has(after)) {
+        const itemSchema = propSchema['items'] as JsonSchemaObject;
+        activeArgs.add(after);
+        try {
+          for (const item of after) {
+            if (budget.remaining <= 0) break;
+            if (isPlainObject(item)) {
+              repairShapesAndScalars(item, itemSchema, repairs, pendingBooleans, depth + 1, activeArgs, activeSchemas, budget);
+            }
+          }
+        } finally {
+          activeArgs.delete(after);
+        }
       }
     }
+  } finally {
+    activeArgs.delete(obj);
+    activeSchemas.delete(schema);
+  }
+}
 
-    const cur = obj[k];
+function collectUnknownParametersWalk(
+  toolName: string,
+  args: Record<string, unknown>,
+  schema: JsonSchemaObject | undefined,
+  prefix: string,
+  depth: number,
+  activeArgs: Set<object>,
+  activeSchemas: Set<object>,
+  budget: RepairWalkBudget,
+  hints: string[],
+): void {
+  if (depth > MAX_REPAIR_DEPTH || budget.remaining <= 0) return;
+  if (!schema || activeArgs.has(args) || activeSchemas.has(schema)) return;
+  const props = getProperties(schema);
+  if (!props) return;
+  budget.remaining -= 1;
+  activeArgs.add(args);
+  activeSchemas.add(schema);
+  try {
+    const declared = Object.keys(props);
+    const additional = schema['additionalProperties'];
+    const isClosed = additional === false || (additional === undefined && declared.length > 0);
+    const hostArgs = Array.isArray(schema['hostArguments'])
+      ? new Set(schema['hostArguments'].filter((x): x is string => typeof x === 'string'))
+      : new Set<string>();
 
-    // Rule 3: strict plain-decimal number/integer coercion (refuses hex `0x10`, scientific `1e3`, `Infinity`)
-    if ((expected === 'number' || expected === 'integer') && typeof cur === 'string') {
-      const trimmed = cur.trim();
-      if (PLAIN_DECIMAL_RE.test(trimmed)) {
-        const num = Number(trimmed);
-        if (Number.isFinite(num) && (expected === 'number' || Number.isInteger(num))) {
-          setSafeOwnProp(obj, k, num);
-          repairs.push(`Coerced decimal string '${k}' -> ${num}`);
+    if (isClosed) {
+      for (const key of Object.keys(args)) {
+        if (Object.hasOwn(props, key) || hostArgs.has(key)) continue;
+        let closest: string | undefined;
+        let closestDist = Number.POSITIVE_INFINITY;
+        for (const name of declared) {
+          const d = editDistance(key.toLowerCase(), name.toLowerCase());
+          const threshold = Math.max(1, Math.floor(Math.min(key.length, name.length) / 3));
+          if (d <= threshold && d < closestDist) {
+            closest = name;
+            closestDist = d;
+          }
+        }
+        const fullKey = `${prefix}${key}`;
+        if (closest) {
+          hints.push(`Unknown parameter '${fullKey}' for ${toolName}: it is not in the tool's schema and is likely ignored. Did you mean '${prefix}${closest}'?`);
+        } else {
+          hints.push(`Unknown parameter '${fullKey}' for ${toolName}: it is not in the tool's schema and is likely ignored. Accepted here: ${declared.join(', ')}.`);
         }
       }
     }
 
-    // Rule 4: literal boolean coercion (`'true'`/`'false'`; other strings queued for Phase 2 System One reading)
-    if (expected === 'boolean' && typeof cur === 'string') {
-      const trimmed = cur.trim();
-      if (trimmed === 'true') {
-        setSafeOwnProp(obj, k, true);
-        repairs.push(`Coerced '${k}' -> true`);
-      } else if (trimmed === 'false') {
-        setSafeOwnProp(obj, k, false);
-        repairs.push(`Coerced '${k}' -> false`);
-      } else if (trimmed.length > 0) {
-        pendingBooleans.push({ target: obj, key: k, raw: trimmed });
-      }
-    }
-
-    // Rule 5: enum normalization (case-insensitive, then normalized kebab/snake/space)
-    const enumVals = getEnumValues(propSchema);
-    if (enumVals && typeof cur === 'string' && !enumVals.includes(cur)) {
-      const lower = cur.toLowerCase();
-      const ciMatch = enumVals.find((e) => e.toLowerCase() === lower);
-      if (ciMatch) {
-        setSafeOwnProp(obj, k, ciMatch);
-        repairs.push(`Normalized enum '${k}': '${cur}' -> '${ciMatch}'`);
-      } else {
-        const norm = normalizeEnumSpelling(cur);
-        const normMatches = enumVals.filter((e) => normalizeEnumSpelling(e) === norm);
-        if (normMatches.length === 1) {
-          setSafeOwnProp(obj, k, normMatches[0]!);
-          repairs.push(`Normalized enum '${k}': '${cur}' -> '${normMatches[0]!}'`);
+    for (const [k, propSchema] of Object.entries(props)) {
+      if (budget.remaining <= 0) break;
+      const val = Object.hasOwn(args, k) ? args[k] : undefined;
+      if (isPlainObject(val)) {
+        collectUnknownParametersWalk(toolName, val, propSchema, `${prefix}${k}.`, depth + 1, activeArgs, activeSchemas, budget, hints);
+      } else if (Array.isArray(val) && isPlainObject(propSchema['items']) && !activeArgs.has(val)) {
+        const itemSchema = propSchema['items'] as JsonSchemaObject;
+        if (
+          Object.hasOwn(itemSchema, 'oneOf')
+          || Object.hasOwn(itemSchema, 'anyOf')
+          || Object.hasOwn(itemSchema, 'allOf')
+          || Object.hasOwn(itemSchema, '$ref')
+        ) {
+          continue;
+        }
+        activeArgs.add(val);
+        try {
+          for (let i = 0; i < val.length; i += 1) {
+            if (budget.remaining <= 0) break;
+            const item = val[i];
+            if (isPlainObject(item)) {
+              collectUnknownParametersWalk(toolName, item, itemSchema, `${prefix}${k}[${i}].`, depth + 1, activeArgs, activeSchemas, budget, hints);
+            }
+          }
+        } finally {
+          activeArgs.delete(val);
         }
       }
     }
-
-    // Recurse into nested objects / array items
-    const after = obj[k];
-    if (isPlainObject(after)) {
-      repairShapesAndScalars(after, propSchema, repairs, pendingBooleans);
-    } else if (Array.isArray(after) && isPlainObject(propSchema['items'])) {
-      const itemSchema = propSchema['items'] as JsonSchemaObject;
-      for (const item of after) {
-        if (isPlainObject(item)) repairShapesAndScalars(item, itemSchema, repairs, pendingBooleans);
-      }
-    }
+  } finally {
+    activeArgs.delete(args);
+    activeSchemas.delete(schema);
   }
 }
 
@@ -361,61 +513,17 @@ export function collectUnknownParameters(
   prefix = '',
 ): string[] {
   const hints: string[] = [];
-  if (!schema) return hints;
-  const props = getProperties(schema);
-  if (!props) return hints;
-  const declared = Object.keys(props);
-  const additional = schema['additionalProperties'];
-  const isClosed = additional === false || (additional === undefined && declared.length > 0);
-  const hostArgs = Array.isArray(schema['hostArguments'])
-    ? new Set(schema['hostArguments'].filter((x): x is string => typeof x === 'string'))
-    : new Set<string>();
-
-  if (isClosed) {
-    for (const key of Object.keys(args)) {
-      if (Object.hasOwn(props, key) || hostArgs.has(key)) continue;
-      let closest: string | undefined;
-      let closestDist = Number.POSITIVE_INFINITY;
-      for (const name of declared) {
-        const d = editDistance(key.toLowerCase(), name.toLowerCase());
-        const threshold = Math.max(1, Math.floor(Math.min(key.length, name.length) / 3));
-        if (d <= threshold && d < closestDist) {
-          closest = name;
-          closestDist = d;
-        }
-      }
-      const fullKey = `${prefix}${key}`;
-      if (closest) {
-        hints.push(`Unknown parameter '${fullKey}' for ${toolName}: it is not in the tool's schema and is likely ignored. Did you mean '${prefix}${closest}'?`);
-      } else {
-        hints.push(`Unknown parameter '${fullKey}' for ${toolName}: it is not in the tool's schema and is likely ignored. Accepted here: ${declared.join(', ')}.`);
-      }
-    }
-  }
-
-  for (const [k, propSchema] of Object.entries(props)) {
-    const val = Object.hasOwn(args, k) ? args[k] : undefined;
-    if (isPlainObject(val)) {
-      hints.push(...collectUnknownParameters(toolName, val, propSchema, `${prefix}${k}.`));
-    } else if (Array.isArray(val) && isPlainObject(propSchema['items'])) {
-      const itemSchema = propSchema['items'] as JsonSchemaObject;
-      if (
-        Object.hasOwn(itemSchema, 'oneOf')
-        || Object.hasOwn(itemSchema, 'anyOf')
-        || Object.hasOwn(itemSchema, 'allOf')
-        || Object.hasOwn(itemSchema, '$ref')
-      ) {
-        continue;
-      }
-      for (let i = 0; i < val.length; i += 1) {
-        const item = val[i];
-        if (isPlainObject(item)) {
-          hints.push(...collectUnknownParameters(toolName, item, itemSchema, `${prefix}${k}[${i}].`));
-        }
-      }
-    }
-  }
-
+  collectUnknownParametersWalk(
+    toolName,
+    args,
+    schema,
+    prefix,
+    0,
+    new Set(),
+    new Set(),
+    { remaining: MAX_REPAIR_NODES },
+    hints,
+  );
   return hints;
 }
 
@@ -469,12 +577,23 @@ export async function repairToolCall(
   // Phase 2: optional System One readings for non-literal booleans and missing required string params
   if (phase1.pendingBooleans.length > 0) {
     if (!options?.judgmentPort) {
-      warnings.push(`Skipped semantic boolean coercion for ${phase1.pendingBooleans.map((b) => b.key).join(', ')} (no decision port configured).`);
+      const listed = phase1.pendingBooleans.slice(0, MAX_SEMANTIC_BOOLEAN_COERCIONS).map((b) => b.key).join(', ');
+      const extraCount = phase1.pendingBooleans.length - MAX_SEMANTIC_BOOLEAN_COERCIONS;
+      warnings.push(
+        `Skipped semantic boolean coercion for ${listed}${extraCount > 0 ? ` (+${extraCount} more)` : ''} (no decision port configured).`,
+      );
     } else {
-      for (const item of phase1.pendingBooleans) {
+      const boundedBooleans = phase1.pendingBooleans.slice(0, MAX_SEMANTIC_BOOLEAN_COERCIONS);
+      if (phase1.pendingBooleans.length > MAX_SEMANTIC_BOOLEAN_COERCIONS) {
+        warnings.push(
+          `Skipped ${phase1.pendingBooleans.length - MAX_SEMANTIC_BOOLEAN_COERCIONS} additional semantic boolean coercion(s) (max ${MAX_SEMANTIC_BOOLEAN_COERCIONS} per call).`,
+        );
+      }
+      for (const item of boundedBooleans) {
         if (options.signal?.aborted) break;
         if (FORBIDDEN_PROTO_KEYS.has(item.key)) continue;
         try {
+          const redactedRaw = redactLocalText(item.raw, options.secretValues);
           const run = await withBatteryAbortSignal(
             options.signal,
             DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
@@ -484,7 +603,7 @@ export async function repairToolCall(
                 {
                   tool: toolName,
                   param: item.key,
-                  raw: redactLocalText(item.raw, options.secretValues),
+                  raw: redactedRaw,
                 },
                 { site: 'tools-core.auto-repair.boolean', signal },
               ),
@@ -492,7 +611,8 @@ export async function repairToolCall(
           const reading = run.readings.value;
           if (reading.outcome === 'act' && (reading.choice === 'true' || reading.choice === 'false')) {
             if (setSafeOwnProp(item.target, item.key, reading.choice === 'true')) {
-              repairs.push(`Semantically coerced '${item.key}' ('${item.raw}') -> ${reading.choice}`);
+              const displayRaw = redactedRaw.length > 120 ? `${redactedRaw.slice(0, 120)}...` : redactedRaw;
+              repairs.push(`Semantically coerced '${item.key}' ('${displayRaw}') -> ${reading.choice}`);
             }
           }
         } catch {
@@ -527,8 +647,8 @@ export async function repairToolCall(
               options.judgmentPort!,
               {
                 tool: toolName,
-                original: redactLocalText(JSON.stringify(rawArgs), options.secretValues),
-                repaired: redactLocalText(JSON.stringify(candidate), options.secretValues),
+                original: redactLocalText(safeJsonStringifyBounded(rawArgs), options.secretValues),
+                repaired: redactLocalText(safeJsonStringifyBounded(candidate), options.secretValues),
               },
               { site: 'tools-core.auto-repair.param-fill', signal },
             ),

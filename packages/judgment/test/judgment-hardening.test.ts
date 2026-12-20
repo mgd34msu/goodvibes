@@ -5,14 +5,26 @@ import {
   createModelCatalog,
   createSystemOnePort,
   defineBattery,
+  defineCounter,
+  defineJudge,
+  defineRerank,
+  fanOut,
   JudgmentError,
   judgmentConfigFromEnv,
+  noul,
   probeLocalLogprobsTarget,
   rated,
+  readChoice,
+  renderMarkdown,
+  splitCompound,
+  SqliteDecisionLog,
   STAKES_BANDS,
   validEndpointURL,
+  verifyThenEscalate,
+  withDecisionLog,
   yesNo,
   type JudgmentConfig,
+  type JudgmentPort,
 } from '../src/index.ts';
 
 describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, catalog, env)', () => {
@@ -1132,5 +1144,339 @@ describe('Judgment Core Hardening (openai-logprobs, composeBatteries, SSRF, cata
     }
     expect(captured.some((m) => m.system.includes('Trusted shared policy rule.'))).toBe(true);
     expect(captured.some((m) => m.system.includes('Question: Does the draft derive from the source?'))).toBe(true);
+  });
+
+  test('URL suffix stripping in createModelCatalog and askOpenAiLogprobs operates strictly on pathname without corrupting host authority', async () => {
+    const requestedUrls: string[] = [];
+    const makeFetch = (body: unknown): typeof fetch =>
+      (async (input) => {
+        requestedUrls.push(String(input));
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+    const catalogCfg: JudgmentConfig = {
+      endpoint: {
+        kind: 'local',
+        baseURL: 'http://127.0.0.1:8080/chat/completions',
+        apiKey: '',
+        authentication: 'none',
+        adapter: 'openai-logprobs',
+      },
+      model: 'local-m',
+      timeoutMs: 5_000,
+      retry: {},
+      fetch: makeFetch({ data: [{ id: 'local-m' }] }),
+    };
+    await createModelCatalog(catalogCfg).list();
+    expect(requestedUrls).toEqual(['http://127.0.0.1:8080/v1/models']);
+
+    // Hostname `chat` with path `/completions` must NEVER strip across `https://` to host `v1`
+    requestedUrls.length = 0;
+    const chatHostCfg: JudgmentConfig = {
+      endpoint: {
+        kind: 'hosted',
+        baseURL: 'https://chat/completions',
+        apiKey: ['test', 'bearer', 'token', 'abc'].join('-'),
+        authentication: 'bearer',
+        adapter: 'openai-logprobs',
+      },
+      model: 'hosted-m',
+      timeoutMs: 5_000,
+      retry: {},
+      fetch: makeFetch({ data: [{ id: 'hosted-m' }] }),
+    };
+    await createModelCatalog(chatHostCfg).list();
+    expect(requestedUrls).toEqual(['https://chat/completions/v1/models']);
+
+    // Single-label host `v1` must keep `/v1/models` and `/v1/chat/completions`
+    requestedUrls.length = 0;
+    const v1HostCfg: JudgmentConfig = {
+      endpoint: {
+        kind: 'hosted',
+        baseURL: 'https://v1',
+        apiKey: ['test', 'bearer', 'token', 'def'].join('-'),
+        authentication: 'bearer',
+        adapter: 'openai-logprobs',
+      },
+      model: 'hosted-m',
+      timeoutMs: 5_000,
+      retry: {},
+      fetch: makeFetch({ data: [{ id: 'hosted-m' }] }),
+    };
+    await createModelCatalog(v1HostCfg).list();
+    expect(requestedUrls).toEqual(['https://v1/v1/models']);
+
+    requestedUrls.length = 0;
+    const chatReqCfg: JudgmentConfig = {
+      endpoint: {
+        kind: 'hosted',
+        baseURL: 'https://v1',
+        apiKey: ['test', 'bearer', 'token', 'ghi'].join('-'),
+        authentication: 'bearer',
+        adapter: 'openai-logprobs',
+      },
+      model: 'hosted-m',
+      timeoutMs: 5_000,
+      retry: {},
+      fetch: makeFetch({
+        model: 'hosted-m',
+        usage: { prompt_tokens: 5, completion_tokens: 1 },
+        choices: [{
+          finish_reason: 'stop',
+          message: { content: 'yes' },
+          logprobs: { content: [{ top_logprobs: [{ token: 'yes', logprob: -0.05 }, { token: 'no', logprob: -3.0 }] }] },
+        }],
+      }),
+    };
+    await askOpenAiLogprobs(
+      chatReqCfg,
+      { state: { x: 1 }, questions: { q: noul('ok?') } },
+      new AbortController().signal,
+    );
+    expect(requestedUrls).toEqual(['https://v1/v1/chat/completions']);
+  });
+
+  test('readChoice and wire validation bound choice confidence against probabilities[choice]', () => {
+    expect(() =>
+      readChoice(
+        {
+          type: 'choice',
+          choice: 'proceed',
+          confidence: 0.99,
+          probabilities: { proceed: 0.34, ask_owner: 0.33, refuse: 0.33 },
+        },
+        STAKES_BANDS.high.confidence,
+      ),
+    ).toThrow(JudgmentError);
+
+    // Valid confidence within selected probability is accepted and read accurately
+    const valid = readChoice(
+      {
+        type: 'choice',
+        choice: 'proceed',
+        confidence: 0.9,
+        probabilities: { proceed: 0.92, ask_owner: 0.05, refuse: 0.03 },
+      },
+      STAKES_BANDS.high.confidence,
+    );
+    expect(valid.outcome).toBe('act');
+    expect(valid.confidence).toBe(0.9);
+  });
+
+  test('withDecisionLog reads request accessors (including signal) only once without TOCTOU', async () => {
+    using log = new SqliteDecisionLog(':memory:');
+    const controller = new AbortController();
+    let signalReads = 0;
+    let stateReads = 0;
+    let questionsReads = 0;
+    let forwardedSignal: AbortSignal | undefined;
+
+    const inner: JudgmentPort = {
+      model: 'test-model',
+      async ask(req) {
+        forwardedSignal = req.signal;
+        return {
+          answers: { q: { type: 'noul', noul: 0.9 } } as never,
+          model: 'test-model',
+          requestedModel: 'test-model',
+          usage: { inputTokens: 1, outputTokens: 1 },
+          latencyMs: 1,
+          requestId: 'req-once',
+        };
+      },
+    };
+
+    const logged = withDecisionLog(inner, log);
+    const req = {
+      get signal() {
+        signalReads += 1;
+        return signalReads === 1 ? controller.signal : new AbortController().signal;
+      },
+      get state() {
+        stateReads += 1;
+        return { msg: 'hello' };
+      },
+      get questions() {
+        questionsReads += 1;
+        return { q: noul('ok?') };
+      },
+    };
+    await logged.ask(req);
+    expect(signalReads).toBe(1);
+    expect(stateReads).toBe(1);
+    expect(questionsReads).toBe(1);
+    expect(forwardedSignal).toBe(controller.signal);
+  });
+
+  test('renderMarkdown handles >65,536 backtick runs without call-stack overflow', () => {
+    const line = '` '.repeat(70_000);
+    const md = renderMarkdown([
+      {
+        type: 'code',
+        text: line,
+        confidence: 0.95,
+        headingLevel: 'section',
+        step: 0,
+        callout: 'note',
+      },
+    ]);
+    expect(md.startsWith('```\n')).toBe(true);
+    expect(md.endsWith('\n```\n')).toBe(true);
+  });
+
+  test('verifyThenEscalate and splitCompound respect pre-aborted and mid-flight AbortSignal before side-effecting steps', async () => {
+    const aborted = new AbortController();
+    aborted.abort(new DOMException('cancelled', 'AbortError'));
+
+    let produced = 0;
+    let evidenced = 0;
+    const judge = defineJudge({
+      name: 'test-judge',
+      version: 1,
+      description: 'judge',
+      accuracyFloor: 0.9,
+      band: STAKES_BANDS.high.yesNo,
+      fixtures: [{ name: 'f1', goal: 'g', criteria: ['c'], output: 'ok', expect: 'pass' }],
+    });
+    const dummyPort: JudgmentPort = {
+      model: 'test-model',
+      async ask() {
+        throw new Error('should not be called');
+      },
+    };
+
+    await expect(
+      verifyThenEscalate(
+        dummyPort,
+        judge,
+        [{ name: 't1', produce: async () => { produced += 1; return 'out'; } }],
+        { goal: 'g', criteria: ['c'], evidence: () => { evidenced += 1; return 'ev'; } },
+        { signal: aborted.signal },
+      ),
+    ).rejects.toThrow();
+    expect(produced).toBe(0);
+    expect(evidenced).toBe(0);
+
+    // Mid-flight abort between produce() and evidence()
+    const midAbort = new AbortController();
+    await expect(
+      verifyThenEscalate(
+        dummyPort,
+        judge,
+        [{
+          name: 't1',
+          produce: async () => {
+            produced += 1;
+            midAbort.abort(new DOMException('mid-cancelled', 'AbortError'));
+            return 'out';
+          },
+        }],
+        { goal: 'g', criteria: ['c'], evidence: () => { evidenced += 1; return 'ev'; } },
+        { signal: midAbort.signal },
+      ),
+    ).rejects.toThrow();
+    expect(produced).toBe(1);
+    expect(evidenced).toBe(0);
+
+    // splitCompound aborts before detector and before split()
+    const detector = defineBattery({
+      name: 'split-det',
+      version: 1,
+      description: 'det',
+      accuracyFloor: 0.9,
+      items: { multiple: yesNo('multiple?', STAKES_BANDS.high.yesNo) },
+      fixtures: [{ name: 'f1', state: 'a and b', expect: { multiple: 'yes' } }],
+    });
+    let splitCalled = 0;
+    await expect(
+      splitCompound(
+        dummyPort,
+        detector,
+        async () => { splitCalled += 1; return ['a', 'b']; },
+        'do a and b',
+        { signal: aborted.signal },
+      ),
+    ).rejects.toThrow();
+    expect(splitCalled).toBe(0);
+
+    const midSplitAbort = new AbortController();
+    const abortingPort: JudgmentPort = {
+      model: 'test-model',
+      async ask() {
+        midSplitAbort.abort(new DOMException('split-cancelled', 'AbortError'));
+        return {
+          answers: { multiple: { type: 'noul', noul: 0.95 } } as never,
+          model: 'test-model',
+          requestedModel: 'test-model',
+          usage: { inputTokens: 1, outputTokens: 1 },
+          latencyMs: 1,
+          requestId: 'req-split',
+        };
+      },
+    };
+    await expect(
+      splitCompound(
+        abortingPort,
+        detector,
+        async () => { splitCalled += 1; return ['a', 'b']; },
+        'do a and b',
+        { signal: midSplitAbort.signal },
+      ),
+    ).rejects.toThrow();
+    expect(splitCalled).toBe(0);
+  });
+
+  test('composeBatteries, fanOut, defineCounter, and defineReranker guard answers with Object.hasOwn and throw JudgmentError on missing answers', async () => {
+    const emptyAnswersPort: JudgmentPort = {
+      model: 'test-model',
+      async ask() {
+        return {
+          answers: {} as never,
+          model: 'test-model',
+          requestedModel: 'test-model',
+          usage: { inputTokens: 1, outputTokens: 1 },
+          latencyMs: 1,
+          requestId: 'req-empty',
+        };
+      },
+    };
+
+    const partA = defineBattery({
+      name: 'part-a',
+      version: 1,
+      description: 'a',
+      accuracyFloor: 0.9,
+      items: { toString: yesNo('check?', STAKES_BANDS.high.yesNo) },
+      fixtures: [{ name: 'f1', state: { x: 1 }, expect: { toString: 'yes' } }],
+    });
+    const composed = composeBatteries({ name: 'comp-a', version: 1, parts: { a: partA } });
+    await expect(composed.run(emptyAnswersPort, { x: 1 })).rejects.toThrow(JudgmentError);
+
+    await expect(fanOut(emptyAnswersPort, { x: 1 }, { a: partA })).rejects.toThrow(JudgmentError);
+
+    const counter = defineCounter({
+      name: 'cnt',
+      version: 1,
+      description: 'cnt',
+      accuracyFloor: 0.9,
+      condition: 'is fruit?',
+      band: STAKES_BANDS.high.yesNo,
+      fixtures: [{ name: 'f1', items: ['apple'], expect: 1 }],
+    });
+    await expect(counter.count(emptyAnswersPort, ['apple'])).rejects.toThrow(JudgmentError);
+
+    const reranker = defineRerank({
+      name: 'rr',
+      version: 1,
+      description: 'rr',
+      accuracyFloor: 0.9,
+      instructions: 'relevant?',
+      band: STAKES_BANDS.high.yesNo,
+      fixtures: [{ name: 'f1', query: 'q', candidates: [{ id: 'c1', content: 'x' }], expect: { top: 'c1' } }],
+    });
+    await expect(reranker.rerank(emptyAnswersPort, 'q', [{ id: 'c1', content: 'x' }])).rejects.toThrow(JudgmentError);
   });
 });

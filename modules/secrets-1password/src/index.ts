@@ -74,15 +74,21 @@ export class OnePasswordService {
       if (safeConnectHost !== undefined) {
         await assertSafeServiceBaseUrlResolved(safeConnectHost, '1Password Connect host');
       }
-      // Always bind explicit `undefined` for omitted OP_* keys (and pass `allowSecretEnvKeys: []`)
-      // so ambient `process.env` credentials or host overrides NEVER leak into `op` when `this.env` omits them.
+      // Clear ALL ambient `process.env` OP_* credentials and config overrides (`OP_SESSION_*`,
+      // `OP_ACCOUNT`, `OP_VAULT`, `OP_CONFIG_DIR`, etc.) before re-applying explicit `this.env`
+      // values so ambient `process.env` state NEVER leaks into `op` when `this.env` omits them.
       const opEnv: Record<string, string | undefined> = {
         OP_SERVICE_ACCOUNT_TOKEN: undefined,
         OP_CONNECT_TOKEN: undefined,
         OP_CONNECT_HOST: undefined,
       };
-      for (const key of ['OP_SERVICE_ACCOUNT_TOKEN', 'OP_CONNECT_TOKEN'] as const) {
-        const val = this.env[key];
+      for (const key of Object.keys(process.env)) {
+        if (/^OP_/i.test(key)) {
+          opEnv[key] = undefined;
+        }
+      }
+      for (const [key, val] of Object.entries(this.env)) {
+        if (!/^OP_/i.test(key) || key.toUpperCase() === 'OP_CONNECT_HOST') continue;
         if (val !== undefined && val.trim().length > 0) {
           opEnv[key] = val;
         }
@@ -115,7 +121,16 @@ export class OnePasswordService {
   }
 
   private getRedactionSecrets(): string[] {
-    return [this.env['OP_SERVICE_ACCOUNT_TOKEN'], this.env['OP_CONNECT_TOKEN']]
+    const secrets: Array<string | undefined> = [
+      this.env['OP_SERVICE_ACCOUNT_TOKEN'],
+      this.env['OP_CONNECT_TOKEN'],
+    ];
+    for (const [key, val] of Object.entries(this.env)) {
+      if (/^OP_SESSION_/i.test(key)) {
+        secrets.push(val);
+      }
+    }
+    return secrets
       .map((v) => v?.trim())
       .filter((v): v is string => Boolean(v));
   }

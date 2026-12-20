@@ -231,7 +231,7 @@ export class VoiceStreamClient {
   }
 
   async stopCapture(): Promise<VoiceCaptureStopResult | null> {
-    this.captureGeneration += 1;
+    const stopGen = ++this.captureGeneration;
     const captureId = this.activeCaptureId;
     if (!captureId) return null;
     this.activeCaptureId = null;
@@ -248,7 +248,7 @@ export class VoiceStreamClient {
       }
       return res;
     } finally {
-      if (!this.activeCaptureId) {
+      if (this.captureGeneration === stopGen && !this.activeCaptureId) {
         this.captureState = 'idle';
       }
     }
@@ -257,12 +257,16 @@ export class VoiceStreamClient {
   async stopCaptureAndTranscribe(options?: {
     readonly provider?: 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
   }): Promise<{ readonly text: string; readonly capture: VoiceCaptureStopResult | null }> {
+    const expectedGen = this.captureGeneration + 1;
     const capture = await this.stopCapture();
     if (!capture || capture.isSilent || !capture.wavBase64 || this.disposed) {
       return { text: '', capture };
     }
-    const gen = this.captureGeneration;
-    this.captureState = 'transcribing';
+    const ownsCaptureState = (): boolean =>
+      !this.disposed && this.captureGeneration === expectedGen && this.activeCaptureId === null;
+    if (ownsCaptureState()) {
+      this.captureState = 'transcribing';
+    }
     try {
       const res = await this.client.call<{ text?: string }>('voice.transcribe', {
         audioBase64: capture.wavBase64,
@@ -271,7 +275,7 @@ export class VoiceStreamClient {
       });
       return { text: (res.text ?? '').trim(), capture };
     } finally {
-      if (this.captureGeneration === gen) {
+      if (ownsCaptureState()) {
         this.captureState = 'idle';
       }
     }
@@ -447,6 +451,7 @@ export class VoiceStreamClient {
     this.spokenState = 'speaking';
 
     let shouldFallbackToBatch = false;
+    let startedSessionId: string | null = null;
     try {
       const sessionId = await this.startSpoken(
         {
@@ -458,11 +463,13 @@ export class VoiceStreamClient {
       if (this.disposed || this.spokenGeneration !== gen) {
         return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
       }
+      startedSessionId = sessionId;
       await this.pushSpokenDelta(trimmed.slice(0, 8192));
       if (this.disposed || this.spokenGeneration !== gen) {
         return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
       }
       const finished = await this.finishSpoken();
+      startedSessionId = null;
       if (this.disposed || this.spokenGeneration !== gen || finished?.interrupted) {
         return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
       }
@@ -476,6 +483,14 @@ export class VoiceStreamClient {
       }
       shouldFallbackToBatch = true;
     } catch (err) {
+      if (startedSessionId && (this.activeSpokenSessionId === startedSessionId || this.spokenGeneration === gen)) {
+        const orphanSessionId = startedSessionId;
+        startedSessionId = null;
+        if (this.activeSpokenSessionId === orphanSessionId) {
+          this.activeSpokenSessionId = null;
+        }
+        void this.interruptSpokenSession(orphanSessionId);
+      }
       if (this.spokenGeneration !== gen) {
         return { mode: 'streaming', chunks: [], interrupted: true };
       }

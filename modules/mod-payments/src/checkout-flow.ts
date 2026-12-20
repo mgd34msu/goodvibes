@@ -156,6 +156,9 @@ export function assertNoRawCardOrCvv(value: string, field: string): void {
   }
 }
 
+const CVV_MARKER_SANITIZE_RE =
+  /(?<![a-z0-9])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?:(?:[\s:=_-]*\d{3,4}(?![0-9]))|(?![a-z0-9]))/gi;
+
 /**
  * Defense-in-depth sanitizer for confirmed real-money ledger entries so a completed charge
  * can never fail to persist into `mod_payment_ledger` due to PAN/CVV-like patterns.
@@ -169,11 +172,10 @@ export function sanitizePaymentLedgerText(value: string, extraSecrets?: readonly
       out = decoded.replace(RAW_PAN_GLOBAL_RE, (m) => (IPV4_QUAD_RE.test(m) ? m : '[REDACTED_CARD]'));
     }
   }
-  return out
-    .replace(/(?:^|[^a-z0-9])(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)(?:$|[^a-z0-9])/gi, (m) =>
-      m.replace(/(?:cvv2?|cvc2?|csc|cid|security[\s_-]*code)/gi, '[REDACTED_CODE]'),
-    )
-    .trim();
+  // Normalize existing [REDACTED_CVV] placeholders before CVV marker stripping so they are
+  // never corrupted into [REDACTED_[REDACTED_CODE]] and always pass assertNoRawCardOrCvv.
+  out = out.replace(/\[REDACTED_CVV\]/gi, '[REDACTED_CODE]');
+  return out.replace(CVV_MARKER_SANITIZE_RE, '[REDACTED_CODE]').trim();
 }
 
 export function isAllowedCardEntryTransport(transport: PaymentEntryTransport): boolean {

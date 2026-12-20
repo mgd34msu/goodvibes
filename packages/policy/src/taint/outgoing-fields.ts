@@ -215,7 +215,7 @@ function collectExtraRecordFields(
   for (const [k, v] of Object.entries(record)) {
     if (consumedKeys.has(k) || v === undefined || v === null) continue;
     if (typeof v === 'string' && v.trim().length === 0) continue;
-    if (!extras) extras = {};
+    if (!extras) extras = Object.create(null) as Record<string, unknown>;
     extras[k] = v;
   }
   return extras;
@@ -232,9 +232,9 @@ function safeJson(value: unknown): string {
       }
       return v;
     });
-    return typeof serialized === 'string' ? clampText(serialized) : '';
+    return typeof serialized === 'string' ? clampText(serialized) : '[unserializable_field]';
   } catch {
-    return '';
+    return '[unserializable_field]';
   }
 }
 
@@ -472,9 +472,12 @@ export function extractOutgoingFieldsForTool(
   _toolName: string,
   input: Readonly<Record<string, unknown>>,
 ): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null) as Record<string, string>;
   const overflowParts: string[] = [];
   let fieldCount = 0;
+
+  const isReservedKey = (key: string): boolean =>
+    key === '__proto__' || key === 'constructor' || key === 'prototype';
 
   const appendOverflow = (key: string, value: string): void => {
     const cleaned = value.trim();
@@ -493,7 +496,10 @@ export function extractOutgoingFieldsForTool(
 
   const setField = (key: string, value: string): void => {
     if (!value) return;
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') return;
+    if (isReservedKey(key)) {
+      appendOverflow(`reserved:${key}`, value);
+      return;
+    }
     const existing = Object.hasOwn(out, key) ? out[key] : undefined;
     if (existing === undefined) {
       if (fieldCount >= MAX_EXTRACTED_FIELDS) {
@@ -521,10 +527,16 @@ export function extractOutgoingFieldsForTool(
     const unknownScalarEntries: Array<readonly [string, string]> = [];
 
     for (const [rawKey, value] of Object.entries(record)) {
-      if (rawKey === '__proto__' || rawKey === 'constructor' || rawKey === 'prototype') continue;
       if (value === undefined || value === null) continue;
-      const lowerKey = rawKey.toLowerCase();
       const fieldKey = prefix ? `${prefix}.${rawKey}` : rawKey;
+      if (isReservedKey(rawKey)) {
+        const formatted = typeof value === 'string' ? clampText(value) : stringifyScalarOrJson(value);
+        if (formatted) {
+          appendOverflow(`reserved:${fieldKey}`, formatted);
+        }
+        continue;
+      }
+      const lowerKey = rawKey.toLowerCase();
 
       if (RECIPIENT_FIELD_KEYS.has(lowerKey)) {
         setField(rawKey, formatRecipientValue(value));

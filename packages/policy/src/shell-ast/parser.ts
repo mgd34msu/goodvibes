@@ -226,7 +226,11 @@ export function parseCommandASTBounded(
           break;
         }
         const afterTime = tokens[look];
-        if (afterTime && !isStopToken(afterTime, stops) && (afterTime.kind === 'word' || afterTime.op === '(')) {
+        if (
+          afterTime
+          && !isStopToken(afterTime, stops)
+          && (afterTime.kind === 'word' || afterTime.op === '(' || isStandaloneRedirectOperator(afterTime.op))
+        ) {
           pos = look;
           continue;
         }
@@ -624,9 +628,13 @@ export function parseCommandASTBounded(
           fnName = nameTok.word.value;
           next();
         }
-        if (peek()?.kind === 'op' && (peek() as { kind: 'op'; op: string }).op === '(') {
-          next();
-          if (peek()?.kind === 'op' && (peek() as { kind: 'op'; op: string }).op === ')') next();
+        if (
+          tokens[pos]?.kind === 'op'
+          && (tokens[pos] as { kind: 'op'; op: string }).op === '('
+          && tokens[pos + 1]?.kind === 'op'
+          && (tokens[pos + 1] as { kind: 'op'; op: string }).op === ')'
+        ) {
+          pos += 2;
         }
         skipNewlines();
         const body = parseCommandOrCompound(depth + 1, stops);

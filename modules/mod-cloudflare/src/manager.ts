@@ -1060,7 +1060,7 @@ export class CloudflareControlPlaneManager {
           tunnelName: cleanString(input.tunnelName) || sameAccountConfig?.tunnelName || DEFAULT_CLOUDFLARE_CONFIG.tunnelName,
           tunnelId: cleanString(input.tunnelId) || sameAccountConfig?.tunnelId || undefined,
           daemonHostname: daemonHostname || undefined,
-          retireHostname: hostnameChanged ? prevDaemonHostname : undefined,
+          retireHostname: persist && hostnameChanged ? prevDaemonHostname : undefined,
           tunnelServiceUrl: resolvedTunnelServiceUrl || undefined,
           dnsLookupFn: this.dnsLookupFn,
           tokenRef: cleanString(input.tunnelTokenRef) || sameAccountConfig?.tunnelTokenRef || undefined,
@@ -1119,7 +1119,7 @@ export class CloudflareControlPlaneManager {
           tunnelId: tunnelOutcome.id,
           created: tunnelOutcome.created,
           daemonHostname: daemonHostname || undefined,
-          retireHostname: hostnameChanged ? prevDaemonHostname : undefined,
+          retireHostname: persist && hostnameChanged ? prevDaemonHostname : undefined,
           serviceUrl: tunnelOutcome.serviceUrl || resolvedTunnelServiceUrl || undefined,
           steps,
           rollback: rollbackTracker,
@@ -1351,6 +1351,7 @@ export class CloudflareControlPlaneManager {
 
       let wroteDefaultTunnelToken = false;
       let wroteDefaultAccessToken = false;
+      const abortedReplacementTunnelIds: string[] = [];
       const prevTunnelId = sameAccountProvisioned?.tunnel?.id || sameAccountConfig?.tunnelId || '';
       if (hostnamePublicationBlocked && tunnelOutcome?.created && prevTunnelId && prevTunnelId !== tunnelOutcome.id) {
         // Avoid clobbering a working previous tunnel when a replacement tunnel cannot be activated:
@@ -1370,10 +1371,12 @@ export class CloudflareControlPlaneManager {
             rollbackTracker.createdTunnel = undefined;
             abortedNewTunnel = true;
           } else {
+            abortedReplacementTunnelIds.push(tunnelOutcome.id);
+            abortedNewTunnel = true;
             steps.push({
               name: 'zero-trust-tunnel-revert',
               status: 'warning',
-              message: `Could not delete newly created Zero Trust Tunnel ${tunnelOutcome.id} after aborting provisioning: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+              message: `Could not delete newly created Zero Trust Tunnel ${tunnelOutcome.id} after aborting provisioning; tracking it in retired tunnels for disable(): ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
               resourceId: tunnelOutcome.id,
             });
           }
@@ -1472,7 +1475,8 @@ export class CloudflareControlPlaneManager {
       const effectiveServiceTokenId = abortedNewServiceToken ? undefined : accessOutcome?.serviceTokenId;
       const effectiveServiceTokenRef = abortedNewServiceToken ? undefined : accessServiceTokenRef;
       const shouldRetirePrevAccessApp = Boolean(
-        hostnameChanged
+        persist
+          && hostnameChanged
           && !hostnamePublicationBlocked
           && prevAccessAppId
           && effectiveAccessAppId
@@ -1554,6 +1558,50 @@ export class CloudflareControlPlaneManager {
           daemonHostname && (!hostnamePublicationBlocked || !prevDaemonHostname)
             ? daemonHostname
             : sameAccountProvisioned?.tunnel?.hostname || prevDaemonHostname || '';
+        const hasPersistedActiveTunnel = Boolean(sameAccountProvisioned?.tunnel?.id);
+        const activePersistedTunnelId = hostnamePublicationBlocked && hasPersistedActiveTunnel
+          ? sameAccountProvisioned!.tunnel!.id
+          : (effectiveTunnelToPersist?.id ?? sameAccountProvisioned?.tunnel?.id ?? '');
+        const pendingRetiredTunnelIds = [
+          ...new Set([
+            ...(sameAccountProvisioned?.tunnel?.retiredTunnelIds ?? []).filter(
+              (id) => Boolean(id) && id !== activePersistedTunnelId,
+            ),
+            ...abortedReplacementTunnelIds.filter((id) => Boolean(id) && id !== activePersistedTunnelId),
+          ]),
+        ];
+        const nextProvisionedTunnel = hostnamePublicationBlocked && hasPersistedActiveTunnel
+          ? {
+              ...sameAccountProvisioned!.tunnel!,
+              ...(pendingRetiredTunnelIds.length > 0 ? { retiredTunnelIds: pendingRetiredTunnelIds } : {}),
+            }
+          : effectiveTunnelToPersist && (!hostnamePublicationBlocked || effectiveTunnelToPersist.created || !prevTunnelId)
+            ? {
+                id: effectiveTunnelToPersist.id,
+                name: effectiveTunnelToPersist.name,
+                ...(effectivePersistedHostname ? { hostname: effectivePersistedHostname } : {}),
+                ...(!hostnamePublicationBlocked && effectiveTunnelServiceUrl
+                  ? { serviceUrl: effectiveTunnelServiceUrl }
+                  : effectiveTunnelToPersist.serviceUrl
+                    ? { serviceUrl: effectiveTunnelToPersist.serviceUrl }
+                    : {}),
+                ...(tunnelAdopted ? { adopted: true } : {}),
+                ...(pendingRetiredTunnelIds.length > 0 ? { retiredTunnelIds: pendingRetiredTunnelIds } : {}),
+              }
+            : pendingRetiredTunnelIds.length > 0
+              ? {
+                  id: sameAccountProvisioned?.tunnel?.id ?? '',
+                  name: sameAccountProvisioned?.tunnel?.name ?? '',
+                  ...(sameAccountProvisioned?.tunnel?.hostname
+                    ? { hostname: sameAccountProvisioned.tunnel.hostname }
+                    : {}),
+                  ...(sameAccountProvisioned?.tunnel?.serviceUrl
+                    ? { serviceUrl: sameAccountProvisioned.tunnel.serviceUrl }
+                    : {}),
+                  ...(sameAccountProvisioned?.tunnel?.adopted ? { adopted: true } : {}),
+                  retiredTunnelIds: pendingRetiredTunnelIds,
+                }
+              : undefined;
         const nextProvisionedAccess = hostnamePublicationBlocked
           ? sameAccountProvisioned?.access
             ? {
@@ -1641,10 +1689,14 @@ export class CloudflareControlPlaneManager {
             ...(clearStaleOpTokenRef ? { apiTokenRef: '' } : {}),
             ...(ok ? { enabled: true } : accountChanged ? { enabled: false } : {}),
             accountId,
-            ...(zone ? { zoneId: zone.id, zoneName: zone.name } : {}),
+            ...(zone && (!hostnamePublicationBlocked || !sameAccountConfig?.zoneId)
+              ? { zoneId: zone.id, zoneName: zone.name }
+              : {}),
             ...(daemonHostname && (!hostnamePublicationBlocked || !prevDaemonHostname) ? { daemonHostname } : {}),
             ...(workerHostname ? { workerHostname } : {}),
-            ...(validatedInputServiceUrl ? { daemonBaseUrl: validatedInputServiceUrl } : {}),
+            ...(validatedInputServiceUrl && (!hostnamePublicationBlocked || !sameAccountConfig?.daemonBaseUrl)
+              ? { daemonBaseUrl: validatedInputServiceUrl }
+              : {}),
             ...(queuesOutcome
               ? {
                   queueName: queuesOutcome.queueName,
@@ -1673,7 +1725,9 @@ export class CloudflareControlPlaneManager {
               : {}),
             ...(!hostnamePublicationBlocked && effectiveAccessAppId ? { accessAppId: effectiveAccessAppId } : {}),
             ...(!hostnamePublicationBlocked && effectiveAccessAud ? { accessAppAud: effectiveAccessAud } : {}),
-            ...(teamDomain ? { accessTeamDomain: teamDomain } : {}),
+            ...(teamDomain && (!hostnamePublicationBlocked || !sameAccountConfig?.accessTeamDomain)
+              ? { accessTeamDomain: teamDomain }
+              : {}),
             ...(!hostnamePublicationBlocked && effectiveServiceTokenId
               ? { accessServiceTokenId: effectiveServiceTokenId }
               : {}),
@@ -1700,17 +1754,7 @@ export class CloudflareControlPlaneManager {
                   },
                 }
               : {}),
-            ...(effectiveTunnelToPersist
-              ? {
-                  tunnel: {
-                    id: effectiveTunnelToPersist.id,
-                    name: effectiveTunnelToPersist.name,
-                    ...(effectivePersistedHostname ? { hostname: effectivePersistedHostname } : {}),
-                    ...(effectiveTunnelServiceUrl ? { serviceUrl: effectiveTunnelServiceUrl } : {}),
-                    ...(tunnelAdopted ? { adopted: true } : {}),
-                  },
-                }
-              : {}),
+            ...(nextProvisionedTunnel ? { tunnel: nextProvisionedTunnel } : {}),
             ...(nextProvisionedAccess ? { access: nextProvisionedAccess } : {}),
             ...(mergedDns ? { dns: mergedDns } : {}),
           });
@@ -1738,7 +1782,8 @@ export class CloudflareControlPlaneManager {
       // transaction never deletes a live DNS record or leaves SQLite holding a stale deleted record ID.
       const retiredDnsIds = new Set<string>();
       if (
-        components.dns
+        persist
+        && components.dns
         && zone
         && daemonHostname
         && tunnelOutcome
@@ -2109,6 +2154,10 @@ export class CloudflareControlPlaneManager {
       let tunnelDeleted = false;
       let deletedTunnelId: string | undefined;
       const targetTunnelId = sameAccountProvisioned?.tunnel?.id || sameAccountConfig?.tunnelId || '';
+      const retiredTunnelIds = (sameAccountProvisioned?.tunnel?.retiredTunnelIds ?? []).filter(
+        (id) => Boolean(id) && id !== targetTunnelId,
+      );
+      const remainingRetiredTunnelIds: string[] = [];
       const tunnelAdopted = Boolean(
         sameAccountProvisioned?.tunnel?.adopted || !sameAccountProvisioned?.tunnel?.id,
       );
@@ -2247,6 +2296,64 @@ export class CloudflareControlPlaneManager {
               message: `Failed to delete Zero Trust Tunnel ${tunnelId}: ${await formatDisableErr(err)}`,
               resourceId: tunnelId,
             });
+          }
+        }
+      }
+
+      if (input.deleteTunnel && accountId && retiredTunnelIds.length > 0) {
+        for (const retiredTid of retiredTunnelIds) {
+          try {
+            const api = await ensureClient();
+            const tunRes = await ignoreNotFound(() => api.deleteTunnel(accountId, retiredTid));
+            steps.push({
+              name: 'delete-retired-tunnel',
+              status: 'ok',
+              message:
+                tunRes === 'deleted'
+                  ? `Deleted retired Zero Trust Tunnel ${retiredTid}.`
+                  : `Retired Zero Trust Tunnel ${retiredTid} was already removed (404).`,
+              resourceId: retiredTid,
+            });
+          } catch (err) {
+            remainingRetiredTunnelIds.push(retiredTid);
+            steps.push({
+              name: 'delete-retired-tunnel',
+              status: 'warning',
+              message: `Failed to delete retired Zero Trust Tunnel ${retiredTid}: ${await formatDisableErr(err)}`,
+              resourceId: retiredTid,
+            });
+          }
+        }
+        if (sameAccountProvisioned && nextProvisioned) {
+          if (remainingRetiredTunnelIds.length === 0) {
+            if (nextProvisioned.tunnel) {
+              if (!nextProvisioned.tunnel.id) {
+                const { tunnel: _removed, ...rest } = nextProvisioned;
+                void _removed;
+                nextProvisioned = rest;
+              } else {
+                const { retiredTunnelIds: _removedRetired, ...baseTunnel } = nextProvisioned.tunnel;
+                void _removedRetired;
+                nextProvisioned = { ...nextProvisioned, tunnel: baseTunnel };
+              }
+            }
+          } else if (nextProvisioned.tunnel) {
+            nextProvisioned = {
+              ...nextProvisioned,
+              tunnel: {
+                ...nextProvisioned.tunnel,
+                retiredTunnelIds: remainingRetiredTunnelIds,
+              },
+            };
+          } else {
+            nextProvisioned = {
+              ...nextProvisioned,
+              tunnel: {
+                id: '',
+                name: '',
+                retiredTunnelIds: remainingRetiredTunnelIds,
+              },
+            };
           }
         }
       }

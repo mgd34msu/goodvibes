@@ -446,7 +446,7 @@ export class MultiEnvironmentConnectionPool {
     existing.unsubState();
     disposePoolClient(existing.client);
     this.entries.delete(envId);
-    this.routeSelector.setRoutes([], envId);
+    this.routeSelector.removeEnvironment(envId);
     this.emitSnapshot();
     return true;
   }

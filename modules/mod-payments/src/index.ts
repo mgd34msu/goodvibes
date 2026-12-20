@@ -1653,13 +1653,21 @@ export function createPaymentsModule(
             if (!liveWin || (liveWin.state !== 'approved' && liveWin.state !== 'filling' && liveWin.state !== 'filled') || liveWin.expiresAt <= Date.now()) {
               throw new Error(`Purchase window "${p.windowId}" is no longer actively approved for session "${p.sessionId}".`);
             }
-            // H-5: ALWAYS enforce live card-to-window/profile binding whenever a card IS armed on this page,
-            // even when `requireLiveCardFilled: false`.
-            const liveBinding = redactor.getFilledCardBinding(p.sessionId, p.pageId);
-            if (liveBinding && (liveBinding.windowId !== p.windowId || liveBinding.profileId !== win.profileId)) {
-              const reason = 'Card material armed on this checkout page belongs to a different purchase window or payment profile; run payments.checkout.fillCard for this window first.';
-              getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
-              return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
+            // H-5: ALWAYS enforce live card-to-window/profile binding whenever live material IS armed
+            // on this page — even when `requireLiveCardFilled: false` — covering both mismatched
+            // bindings and unbound live-material pages (e.g. SPA tabs after a prior confirmed submit).
+            if (redactor.hasLiveMaterial(p.sessionId, p.pageId)) {
+              const liveBinding = redactor.getFilledCardBinding(p.sessionId, p.pageId);
+              if (!liveBinding) {
+                const reason = 'Card material armed on this checkout page was not filled for this purchase window and payment profile; run payments.checkout.fillCard for this window first.';
+                getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
+                return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
+              }
+              if (liveBinding.windowId !== p.windowId || liveBinding.profileId !== win.profileId) {
+                const reason = 'Card material armed on this checkout page belongs to a different purchase window or payment profile; run payments.checkout.fillCard for this window first.';
+                getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
+                return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
+              }
             }
             if ((p.requireLiveCardFilled ?? true)) {
               if (!redactor.hasLiveMaterial(p.sessionId, p.pageId)) {

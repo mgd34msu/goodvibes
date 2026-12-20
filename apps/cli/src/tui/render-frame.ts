@@ -1,6 +1,6 @@
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { completeAtFileCandidates } from '../tui-helpers.ts';
-import { stripAllAnsi } from './ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension } from './cell-grid.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
 import {
@@ -96,6 +96,7 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
   // 2. `@file` workspace picker popup (`main:file-picker-overlay.ts`)
   const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(raw);
   if (atMatch) {
+    if (s.deps.sshActive) return undefined;
     const partial = atMatch[1] ?? '';
     const files = completeAtFileCandidates(partial, s.cwd).slice(0, 10);
     if (files.length === 0) return undefined;
@@ -462,6 +463,13 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const contextPercent = sessionMsgs.length > 0 ? Math.min(100, Math.max(1, Math.round((estTokens / 200_000) * 100))) : undefined;
   const slashCompletions = getActiveSlashCompletions(s);
 
+  const activePluginPrompt = s.pendingPluginPrompts[0];
+  const effectiveStatusMessage =
+    s.statusMessage
+    ?? (activePluginPrompt
+      ? `[plugin:${sanitizeDisplayText(activePluginPrompt.pluginId)}] Prompt awaiting reply (${s.pendingPluginPrompts.length} pending): ${sanitizeDisplayText(activePluginPrompt.prompt).slice(0, 80)}`
+      : undefined);
+
   const frame = s.compositor.render({
     header: {
       driverId: cur.driverId,
@@ -476,7 +484,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       ).length,
       queuedCount: queued.length,
       turnRunning: isTurnRunning(s),
-      statusMessage: s.statusMessage,
+      statusMessage: effectiveStatusMessage,
       sessionTitle: cur.title,
       version: s.deps.cliVersion,
       where: st.connection === 'connected' ? 'daemon connected' : 'this computer',

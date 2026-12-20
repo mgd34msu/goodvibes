@@ -16,7 +16,7 @@ import type {
   WorkspaceModalKind,
   WorkspaceModalOptions,
 } from '../commands.ts';
-import type { ParsedPluginPromptEvent } from '../plugin-ui-events.ts';
+import { formatPluginPromptLines, type ParsedPluginPromptEvent } from '../plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import { sanitizeStyledAnsi, stripAllAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps } from './cell-grid.ts';
@@ -950,5 +950,8 @@ export function hydrateSessionTranscript(s: TuiSessionState, sessionId: string):
       appendMarkdownBlock(s, m.content);
       appendTextToTranscript(s, '');
     }
+  }
+  if (s.pendingPluginPrompts.length > 0) {
+    appendTextToTranscript(s, formatPluginPromptLines(s.pendingPluginPrompts[0]!));
   }
 }

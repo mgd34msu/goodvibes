@@ -356,13 +356,6 @@ function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeDir: str
   const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
   if (!cleaned) return false;
   if (CATASTROPHIC_RM_TARGETS.has(cleaned)) return true;
-  const braceRes = expandShellBraces(cleaned, 64);
-  if (braceRes.truncated) {
-    // Huge brace range (e.g. `/{a..z}{a..z}`) on root/home/relative path: fail closed if rooted at `/` or home ancestor.
-    if (cleaned.startsWith('/') || cleaned.startsWith('~') || cleaned.startsWith('$HOME') || cleaned.startsWith('${HOME')) {
-      return true;
-    }
-  }
   const normHomes = new Set<string>();
   const addHomeVariant = (h: string): void => {
     const cleanedHome = h.length > 1 ? h.replace(/\/+$/, '') : h;
@@ -408,6 +401,29 @@ function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeDir: str
     }
     return false;
   };
+  const braceRes = expandShellBraces(cleaned, 64);
+  if (braceRes.truncated) {
+    // Huge brace range (e.g. `/{a..z}{a..z}`, `../{a1,...,a65,.}`, `cd / && rm -rf {a1,...,a65,.}`, `{a1,...,a65,/}`):
+    // fail closed if rooted at `/`/home, starting with `{`, containing `..`, or running from root/home ancestor.
+    if (
+      cleaned.startsWith('/')
+      || cleaned.startsWith('~')
+      || cleaned.startsWith('$HOME')
+      || cleaned.startsWith('${HOME')
+      || cleaned.startsWith('{')
+      || cleaned.includes('..')
+      || matchesRootOrHomeAncestor(resolve(cwd), true)
+    ) {
+      return true;
+    }
+    try {
+      if (matchesRootOrHomeAncestor(resolvePathFollowSymlinks('/', cwd), true)) {
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+  }
   const checkSingleVariant = (variant: string): boolean => {
     if (CATASTROPHIC_RM_TARGETS.has(variant)) return true;
     // Normalize `~`, `~<user>`, `$HOME`, `${HOME...}`, trailing wildcards (`/*`, `/*/`, `/**`, `/**/`, `*`, `*/`, `**`),
@@ -573,9 +589,14 @@ function hasCatastrophicRmInPrograms(
   programs: readonly WalkedProgram[],
   defaultCwd: string,
   assignments: readonly string[] = [],
+  rawCommand?: string,
 ): boolean {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const assignedMap = buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env);
+  const rawBraceTokens =
+    rawCommand && rawCommand.includes('{') && rawCommand.includes('}')
+      ? rawCommand.trim().split(/\s+/).filter((tok) => tok.includes('{') && tok.includes('}'))
+      : [];
   for (const prog of programs) {
     if (prog.program !== 'rm') continue;
     let hasRecursive = false;
@@ -599,6 +620,13 @@ function hasCatastrophicRmInPrograms(
       targets.push({ value: tok, built });
     }
     const cwd = prog.cwd || defaultCwd;
+    if (hasRecursive && rawBraceTokens.length > 0) {
+      for (const rawTok of rawBraceTokens) {
+        if (targetIsCatastrophicOrUnresolvableDynamic(rawTok, false, cwd, homeDir, assignedMap)) {
+          return true;
+        }
+      }
+    }
     if (
       hasRecursive
       && targets.some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap))
@@ -673,10 +701,28 @@ const SAMPLE_RAW_BLOCK_DEVICES: readonly string[] = [
 function isRawBlockDeviceTarget(rawTarget: string, cwd: string): boolean {
   const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
   if (!cleaned) return false;
+  const isDevDir = (dir: string): boolean => {
+    const norm = resolve(dir);
+    if (norm === '/dev' || norm.startsWith('/dev/')) return true;
+    try {
+      const real = resolvePathThroughSymlinks(norm);
+      return real === '/dev' || real.startsWith('/dev/');
+    } catch {
+      return false;
+    }
+  };
   const braceRes = expandShellBraces(cleaned, 64);
-  if (braceRes.truncated && cleaned.startsWith('/dev/')) return true;
+  if (
+    braceRes.truncated
+    && (cleaned.includes('/dev') || cleaned.includes('..') || cleaned.startsWith('{') || isDevDir(cwd))
+  ) {
+    return true;
+  }
   const matchesBlockDevice = (target: string): boolean => {
     if (RAW_BLOCK_DEVICE_PATH_RE.test(target)) return true;
+    if (target.startsWith('/dev/') && /[@+!*?]\(/.test(target)) {
+      return true;
+    }
     if (/[*?[]/.test(target) && target.startsWith('/dev/')) {
       if (SAMPLE_RAW_BLOCK_DEVICES.some((sample) => shellGlobMatches(target, sample))) {
         return true;
@@ -1186,6 +1232,12 @@ function hasCatastrophicSystemOpInPrograms(
           const spExpanded = expandShellAssignedVars(cleaned, assignedMap, homeDir, cwd);
           for (const expVal of spExpanded.values) {
             const braceRes = expandShellBraces(expVal, 64);
+            if (
+              braceRes.truncated
+              && (expVal.startsWith('/') || expVal.startsWith('{') || expVal.includes('..') || CATASTROPHIC_FIND_SYSTEM_DIRS.has(resolve(cwd)))
+            ) {
+              return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
+            }
             for (const variant of braceRes.values) {
               const resolvedSp = normalizeCandidatePath(variant, cwd, homeDir) ?? resolve(cwd, variant);
               const normSp = resolvedSp.length > 1 ? resolvedSp.replace(/\/+$/, '') : resolvedSp;
@@ -1195,9 +1247,17 @@ function hasCatastrophicSystemOpInPrograms(
               } catch {
                 // keep lexical path
               }
+              const extglobHit = /[@+!*?]\(/.test(normSp) && (
+                normSp.startsWith('/')
+                && (
+                  normSp.slice(0, /[@+!*?]\(/.exec(normSp)!.index).lastIndexOf('/') <= 0
+                  || CATASTROPHIC_FIND_SYSTEM_DIRS.has(normSp.slice(0, normSp.slice(0, /[@+!*?]\(/.exec(normSp)!.index).lastIndexOf('/')))
+                )
+              );
               if (
                 CATASTROPHIC_FIND_SYSTEM_DIRS.has(normSp)
                 || CATASTROPHIC_FIND_SYSTEM_DIRS.has(realSp)
+                || extglobHit
                 || (/[*?[]/.test(normSp) && [...CATASTROPHIC_FIND_SYSTEM_DIRS].some((dir) => shellGlobMatches(normSp, dir)))
               ) {
                 return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
@@ -1878,10 +1938,10 @@ const UNSAFE_GIT_LONG_FLAG_SPECS: ReadonlyArray<readonly [string, number]> = [
   ['--httpd', 5],
   ['--template', 5],
 ];
-const UNSAFE_GO_FLAG_TAIL_RE = /\s--?(?:exec|toolexec)(?:=|\s|$)/;
+const UNSAFE_GO_FLAG_TAIL_RE = /\s(?:--?(?:exec|toolexec|overlay|modfile)(?:=|\s|$)|-C(?:\s|\S|$))/;
 const UNSAFE_PKG_RUNNER_FLAG_TAIL_RE =
-  /\s(?:--(?:userconfig|globalconfig|shell|script-shell|onload-script|prefix|dir|cwd)(?:=|\s|$)|--config\.(?:script-shell|shell|userconfig|globalconfig|onload-script)(?:=|\s|$)|-C(?:\s|\S|$))/i;
-const UNSAFE_CARGO_FLAG_TAIL_RE = /\s--config(?:=|\s|$)/;
+  /\s(?:--(?:userconfig|globalconfig|shell|script-shell|onload-script|prefix|dir|cwd|workspace|workspaces|filter|config|preload|require)(?:=|\s|$)|--config\.(?:script-shell|shell|userconfig|globalconfig|onload-script)(?:=|\s|$)|-[CwFr](?:\s|\S|$))/i;
+const UNSAFE_CARGO_FLAG_TAIL_RE = /\s(?:--(?:config|manifest-path|target-dir)(?:=|\s|$)|-C(?:\s|\S|$))/;
 
 function hasUnsafeGitFlagInLine(cmd: string): boolean {
   if (!/\bgit\b/.test(cmd)) return false;
@@ -1913,7 +1973,7 @@ function hasUnsafeReadOnlyFlags(cmd: string): boolean {
     || lineHasOrderedMatch(cmd, /\brg\b/, UNSAFE_RG_FLAG_TAIL_RE)
     || hasUnsafeGitFlagInLine(cmd)
     || lineHasOrderedMatch(cmd, /\bgo\b/, UNSAFE_GO_FLAG_TAIL_RE)
-    || lineHasOrderedMatch(cmd, /\b(?:npm|pnpm|yarn)\b/, UNSAFE_PKG_RUNNER_FLAG_TAIL_RE)
+    || lineHasOrderedMatch(cmd, /\b(?:npm|pnpm|yarn|bun)\b/, UNSAFE_PKG_RUNNER_FLAG_TAIL_RE)
     || lineHasOrderedMatch(cmd, /\bcargo\b/, UNSAFE_CARGO_FLAG_TAIL_RE)
   );
 }
@@ -1946,32 +2006,69 @@ function posixGlobMatchesSensitiveSegment(patternSeg: string, targetSeg: string)
   return shellGlobMatches(patternSeg.toLowerCase(), targetSeg.toLowerCase());
 }
 
+function extglobSegmentToConservativeGlobs(seg: string): string[] {
+  if (!/[@+!*?]\(/.test(seg)) return [seg];
+  let collapsed = seg;
+  for (let pass = 0; pass < 8 && /[@+!*?]\([^()]*\)/.test(collapsed); pass += 1) {
+    collapsed = collapsed.replace(/[@+!*?]\([^()]*\)/g, '*');
+  }
+  if (/[@+!*?]\(/.test(collapsed)) {
+    collapsed = collapsed.replace(/[@+!*?]\(.*/g, '*');
+  }
+  const out = [collapsed];
+  if (/^[@+!*?]\(/.test(seg)) {
+    out.push(`.${collapsed}`);
+  }
+  return out;
+}
+
+const SENSITIVE_KEY_EXTENSIONS: readonly string[] = ['pem', 'key', 'p12', 'pfx'];
+
+function segmentMatchesSensitiveGlob(seg: string): boolean {
+  for (const globSeg of extglobSegmentToConservativeGlobs(seg)) {
+    if (SENSITIVE_GLOB_SINGLE_SEGMENTS.some((target) => posixGlobMatchesSensitiveSegment(globSeg, target))) {
+      return true;
+    }
+    const dotIdx = globSeg.lastIndexOf('.');
+    if (dotIdx >= 0) {
+      const extPat = globSeg.slice(dotIdx + 1).toLowerCase();
+      if (extPat && SENSITIVE_KEY_EXTENSIONS.some((ext) => shellGlobMatches(extPat, ext))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function pathMatchesSensitivePattern(rawPath: string): boolean {
   if (SENSITIVE_PATH_PATTERNS.some((re) => re.test(rawPath))) return true;
   const braceRes = rawPath.includes('{') && rawPath.includes('}') ? expandShellBraces(rawPath, 64) : { values: [rawPath], truncated: false };
+  if (braceRes.truncated) {
+    // Truncated brace expansion touching dotfiles, extensions, wildcards, or brace-led path segments: fail closed.
+    if (
+      rawPath.includes('.')
+      || /[*?[]/.test(rawPath)
+      || /(?:^|[\s/"'=<>(`;|&:])\{/.test(rawPath)
+    ) {
+      return true;
+    }
+  }
   for (const variant of braceRes.values) {
     if (variant !== rawPath && SENSITIVE_PATH_PATTERNS.some((re) => re.test(variant))) return true;
-    if (/[*?[]/.test(variant)) {
+    if (/[*?[]/.test(variant) || /[@+!*?]\(/.test(variant)) {
       const segs = variant.replace(/\\/g, '/').split('/').filter((s) => s.length > 0 && s !== '.');
       for (const seg of segs) {
-        if (SENSITIVE_GLOB_SINGLE_SEGMENTS.some((target) => posixGlobMatchesSensitiveSegment(seg, target))) {
-          return true;
-        }
-        if (
-          seg.includes('.')
-          && (
-            posixGlobMatchesSensitiveSegment(seg, 'x.pem')
-            || posixGlobMatchesSensitiveSegment(seg, 'x.key')
-            || posixGlobMatchesSensitiveSegment(seg, 'x.p12')
-            || posixGlobMatchesSensitiveSegment(seg, 'x.pfx')
-          )
-        ) {
+        if (segmentMatchesSensitiveGlob(seg)) {
           return true;
         }
       }
       for (const run of SENSITIVE_GLOB_SEGMENT_PAIRS) {
         for (let at = 0; at + run.length <= segs.length; at += 1) {
-          if (run.every((word, offset) => posixGlobMatchesSensitiveSegment(segs[at + offset]!, word))) {
+          if (
+            run.every((word, offset) =>
+              extglobSegmentToConservativeGlobs(segs[at + offset]!).some((g) => posixGlobMatchesSensitiveSegment(g, word)),
+            )
+          ) {
             return true;
           }
         }
@@ -2035,6 +2132,9 @@ function expandCommandPathsForSensitiveCheck(
     for (const candidateInput of expandedInputs) {
       if (!candidateInput) continue;
       const braceRes = expandShellBraces(candidateInput, 64);
+      if (braceRes.truncated) {
+        out.add(candidateInput);
+      }
       for (const variant of braceRes.values) {
         const norm = normalizeCandidatePath(variant, cwd, homeDir);
         if (!norm) continue;
@@ -2058,6 +2158,13 @@ function expandCommandPathsForSensitiveCheck(
         collectCombinedShellAssignments(walked.assignments, walked.programs),
         process.env,
       );
+      if (cmd.includes('{') && cmd.includes('}')) {
+        for (const rawTok of cmd.trim().split(/\s+/)) {
+          if (rawTok.includes('{') && rawTok.includes('}')) {
+            addPath(rawTok, startBase, assignedMap);
+          }
+        }
+      }
       for (const prog of walked.programs) {
         const cwd = prog.cwd || startBase;
         for (const arg of prog.args) {
@@ -4132,6 +4239,50 @@ export class PolicyGate {
     return false;
   }
 
+  private snippetMatchesCommandPrefix(snippet: string, prefix: string): boolean {
+    const ruleTokens = prefix
+      .trim()
+      .split(/\s+/)
+      .map((tok) => unquoteShellRuleWord(tok).toLowerCase())
+      .filter(Boolean);
+    if (ruleTokens.length === 0) return false;
+    const ruleProg = basename(ruleTokens[0]!);
+    const ruleArgs = ruleTokens.slice(1);
+    const words = snippet
+      .split(/[^A-Za-z0-9_./+:=@-]+/)
+      .filter((word) => word.length > 0)
+      .map((word) => word.toLowerCase());
+    for (let wi = 0; wi < words.length; wi += 1) {
+      if (basename(words[wi]!) !== ruleProg) continue;
+      let need = 0;
+      for (let look = wi + 1; look < Math.min(words.length, wi + 1 + 12) && need < ruleArgs.length; look += 1) {
+        if (words[look] === ruleArgs[need]) need += 1;
+      }
+      if (need === ruleArgs.length) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private canonicalizeWorkspaceRoot(ws: string): { readonly lex: string; readonly real: string } {
+    const lex = resolve(ws);
+    let real = lex;
+    try {
+      real = resolvePathThroughSymlinks(lex);
+    } catch {
+      // keep lexical path
+    }
+    return { lex, real };
+  }
+
+  private workspaceRootsMatch(ruleWs: string | undefined, reqWs: string): boolean {
+    if (!ruleWs || !ruleWs.trim()) return false;
+    const a = this.canonicalizeWorkspaceRoot(ruleWs);
+    const b = this.canonicalizeWorkspaceRoot(reqWs);
+    return a.lex === b.lex || a.real === b.real;
+  }
+
   private matchMemory(
     req: PolicyRequest,
     filterAction?: 'allow' | 'deny',
@@ -4180,9 +4331,15 @@ export class PolicyGate {
     },
   ): T | undefined {
     const homeDir = process.env['HOME']?.trim() || homedir();
+    const normReqTool = req.toolName.trim().toLowerCase();
     let denyTargetPaths: readonly string[] | undefined;
-    let denyCmdCandidates: readonly string[] | undefined;
-    let denyWalkedPrograms: readonly WalkedProgram[] | undefined;
+    let denyCmdViews: {
+      readonly rawCmdsCount: number;
+      readonly candidates: readonly string[];
+      readonly programs: readonly WalkedProgram[];
+      readonly codeSnippets: readonly string[];
+      readonly astUnread: string | undefined;
+    } | undefined;
 
     const getDenyTargetPaths = (): readonly string[] => {
       if (denyTargetPaths === undefined) {
@@ -4201,43 +4358,84 @@ export class PolicyGate {
       return denyTargetPaths;
     };
 
-    const getDenyCommandViews = (): {
-      readonly candidates: readonly string[];
-      readonly programs: readonly WalkedProgram[];
-    } => {
-      if (denyCmdCandidates === undefined || denyWalkedPrograms === undefined) {
+    const getDenyCommandViews = (): NonNullable<typeof denyCmdViews> => {
+      if (denyCmdViews === undefined) {
         const rawCmds = [
           ...(req.command ? [req.command] : []),
           ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
-        ];
+        ]
+          .map((c) => c.trim())
+          .filter(Boolean);
         const cwds = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
         const candidatesSet = new Set<string>(precomputed?.cmdCandidates ?? []);
         const programs: WalkedProgram[] = [];
+        const codeSnippets: string[] = [];
+        let astUnread: string | undefined;
         for (const rawCmd of rawCmds) {
-          const trimmed = rawCmd.trim();
-          if (trimmed) candidatesSet.add(trimmed);
+          candidatesSet.add(rawCmd);
           if (!precomputed?.cmdCandidates) {
             for (const c of expandShellCommandCandidates(rawCmd, req.workspaceRoot, req.rawInput)) {
               candidatesSet.add(c);
             }
           }
           for (const cwd of cwds) {
-            const walked = walkShellCommand(rawCmd, { cwd, readScripts: true });
+            const walked = walkShellCommand(
+              rawCmd,
+              { cwd, readScripts: true },
+              {
+                onCode: (info) => {
+                  if (info.code.trim()) codeSnippets.push(info.code);
+                },
+                onUnread: (reason) => {
+                  astUnread ??= reason;
+                },
+                onScriptTooLarge: (scriptPath) => {
+                  astUnread ??= `script too large to inspect: ${scriptPath}`;
+                },
+                onTooDeep: (reason) => {
+                  astUnread ??= reason;
+                },
+              },
+            );
             for (const p of walked.programs) programs.push(p);
           }
         }
-        denyCmdCandidates = [...candidatesSet];
-        denyWalkedPrograms = programs;
+        denyCmdViews = {
+          rawCmdsCount: rawCmds.length,
+          candidates: [...candidatesSet],
+          programs,
+          codeSnippets,
+          astUnread,
+        };
       }
-      return { candidates: denyCmdCandidates, programs: denyWalkedPrograms };
+      return denyCmdViews;
     };
 
     for (let i = rules.length - 1; i >= 0; i -= 1) {
       const rule = rules[i]!;
       if (filterAction && rule.action !== filterAction) continue;
-      if (rule.toolName !== req.toolName && rule.toolName !== '*') continue;
+      const normRuleTool = rule.toolName.trim().toLowerCase();
+      if (normRuleTool !== normReqTool && normRuleTool !== '*') continue;
+      if (rule.scope === 'workspace' && !this.workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) continue;
+      if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
       if (rule.action === 'allow') {
         if (req.rawCommandUnverifiable || hasMalformedRawInputCommands(req.rawInput)) continue;
+        if (rule.scope === 'workspace' && rule.workspaceRoot) {
+          const { lex: wsLex, real: wsReal } = this.canonicalizeWorkspaceRoot(rule.workspaceRoot);
+          const rawExtracted = extractRawInputPaths(req.rawInput);
+          const allWorkingDirsInside = rawExtracted.workingDirs.every((wd) => {
+            const absWd = normalizeCandidatePath(wd, req.workspaceRoot, homeDir);
+            if (!absWd) return false;
+            let realWd: string;
+            try {
+              realWd = resolvePathThroughSymlinks(absWd);
+            } catch {
+              return false;
+            }
+            return this.pathMatchesPrefix(absWd, wsLex) && this.pathMatchesPrefix(realWd, wsReal);
+          });
+          if (!allWorkingDirsInside) continue;
+        }
         const allowRawCmds = [
           ...(req.command ? [req.command] : []),
           ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
@@ -4272,7 +4470,7 @@ export class PolicyGate {
             .filter(Boolean);
           // For ALLOW rules, EVERY extracted command across req.command + rawInput must match the prefix
           // and contain zero shell chaining/redirection/substitution metacharacters, POSIX quote obfuscation,
-          // or unsafe exec/output flags on find/rg/git/go.
+          // or unsafe exec/output flags on find/rg/git/go/cargo/npm/pnpm/yarn/bun.
           if (
             allRawCmds.length === 0
             || !allRawCmds.every(
@@ -4286,14 +4484,25 @@ export class PolicyGate {
             continue;
           }
         } else {
-          // For DENY rules, match across ALL extracted/expanded command candidates and walked AST programs
-          const { candidates, programs } = getDenyCommandViews();
+          // For DENY/ASK rules, match across ALL extracted/expanded command candidates, walked AST programs,
+          // embedded interpreter code snippets (`onCode`), and fail closed on opaque/unread dynamic evaluation.
+          const { rawCmdsCount, candidates, programs, codeSnippets, astUnread } = getDenyCommandViews();
+          if (rawCmdsCount === 0) continue;
           const matchedCandidate = candidates.some((c) => {
             const t = c.trim();
             return t === prefix || t.startsWith(`${prefix} `) || t.startsWith(`${prefix}\t`);
           });
           const matchedProgram = !matchedCandidate && programs.some((prog) => this.programMatchesDenyCommandPrefix(prog, prefix));
-          if (!matchedCandidate && !matchedProgram) continue;
+          const matchedEmbeddedCode =
+            !matchedCandidate
+            && !matchedProgram
+            && codeSnippets.some((snippet) => this.snippetMatchesCommandPrefix(snippet, prefix));
+          const matchedOpaque =
+            !matchedCandidate
+            && !matchedProgram
+            && !matchedEmbeddedCode
+            && (Boolean(astUnread) || candidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c)));
+          if (!matchedCandidate && !matchedProgram && !matchedEmbeddedCode && !matchedOpaque) continue;
         }
       }
       if (rule.pathPrefix) {
@@ -4351,7 +4560,7 @@ export class PolicyGate {
         }
       }
       if (rule.scope === 'always') return rule;
-      if (rule.scope === 'workspace' && rule.workspaceRoot === req.workspaceRoot) return rule;
+      if (rule.scope === 'workspace' && this.workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) return rule;
       if (rule.scope === 'session' && rule.sessionId === req.sessionId) return rule;
     }
     return undefined;
@@ -4399,7 +4608,7 @@ export class PolicyGate {
     const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot, rawInput);
     if (cmdCandidates.length === 0 && allPrograms.length === 0) return undefined;
     for (const { cwd, programs, assignments } of walkedByCwd) {
-      if (hasCatastrophicRmInPrograms(programs, cwd, assignments) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
+      if (hasCatastrophicRmInPrograms(programs, cwd, assignments, command) || cmdCandidates.some((c) => hasCatastrophicRm(c, cwd))) {
         return 'Blocked by never-run hard safety rail: catastrophic recursive deletion of root or home directory.';
       }
       const catastrophicSysOp = hasCatastrophicSystemOpInPrograms(programs, cwd, assignments);
@@ -4488,8 +4697,10 @@ export class PolicyGate {
             }
             let sawScriptOpt = false;
             let afterDash = false;
-            const scripts: string[] = [];
-            const scriptFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
+            const scriptFragments: Array<
+              | { readonly kind: 'inline'; readonly content: string }
+              | { readonly kind: 'file'; readonly path: string; readonly built: boolean }
+            > = [];
             const positionals: string[] = [];
             for (let i = 0; i < prog.args.length; i += 1) {
               const a = prog.args[i]!;
@@ -4509,18 +4720,18 @@ export class PolicyGate {
                 if (exprOpt) {
                   sawScriptOpt = true;
                   if (exprOpt.hasEq) {
-                    scripts.push(exprOpt.eqValue ?? '');
+                    scriptFragments.push({ kind: 'inline', content: exprOpt.eqValue ?? '' });
                   } else if (prog.args[i + 1] !== undefined) {
                     if (prog.words[i + 2]?.built) astUnread ??= `${prog.program} executes dynamic expression`;
-                    scripts.push(prog.args[++i]!);
+                    scriptFragments.push({ kind: 'inline', content: prog.args[++i]! });
                   }
                 } else if (fileOpt) {
                   sawScriptOpt = true;
                   if (fileOpt.hasEq) {
-                    scriptFiles.push({ path: fileOpt.eqValue ?? '', built });
+                    scriptFragments.push({ kind: 'file', path: fileOpt.eqValue ?? '', built });
                   } else if (prog.args[i + 1] !== undefined) {
                     const nextIdx = ++i;
-                    scriptFiles.push({ path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
+                    scriptFragments.push({ kind: 'file', path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
                   } else {
                     astUnread ??= `${prog.program} --file missing script path`;
                   }
@@ -4531,20 +4742,20 @@ export class PolicyGate {
                   if (ch === 'e') {
                     sawScriptOpt = true;
                     const attached = a.slice(j + 1);
-                    if (attached.length > 0) scripts.push(attached);
+                    if (attached.length > 0) scriptFragments.push({ kind: 'inline', content: attached });
                     else if (prog.args[i + 1] !== undefined) {
                       if (prog.words[i + 2]?.built) astUnread ??= `${prog.program} executes dynamic expression`;
-                      scripts.push(prog.args[++i]!);
+                      scriptFragments.push({ kind: 'inline', content: prog.args[++i]! });
                     }
                     break;
                   }
                   if (ch === 'f') {
                     sawScriptOpt = true;
                     const attached = a.slice(j + 1);
-                    if (attached.length > 0) scriptFiles.push({ path: attached, built });
+                    if (attached.length > 0) scriptFragments.push({ kind: 'file', path: attached, built });
                     else if (prog.args[i + 1] !== undefined) {
                       const nextIdx = ++i;
-                      scriptFiles.push({ path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
+                      scriptFragments.push({ kind: 'file', path: prog.args[nextIdx]!, built: Boolean(prog.words[nextIdx + 1]?.built) });
                     } else {
                       astUnread ??= `${prog.program} -f missing script path`;
                     }
@@ -4554,28 +4765,38 @@ export class PolicyGate {
                 }
               }
             }
-            if (!sawScriptOpt && positionals.length > 0) scripts.push(positionals[0]!);
-            for (const sf of scriptFiles) {
-              if (sf.built || prog.cwdOpaque || !sf.path || sf.path === '-') {
-                astUnread ??= `${prog.program} script file "${sf.path || '-'}" cannot be statically verified`;
+            if (!sawScriptOpt && positionals.length > 0) {
+              scriptFragments.push({ kind: 'inline', content: positionals[0]! });
+            }
+            const resolvedScripts: string[] = [];
+            for (const frag of scriptFragments) {
+              if (frag.kind === 'inline') {
+                resolvedScripts.push(frag.content);
                 continue;
               }
-              const resolvedScript = normalizeCandidatePath(sf.path, prog.cwd || walkCwd || workspaceRoot || process.cwd(), homeDir);
+              if (frag.built || prog.cwdOpaque || !frag.path || frag.path === '-') {
+                astUnread ??= `${prog.program} script file "${frag.path || '-'}" cannot be statically verified`;
+                continue;
+              }
+              const resolvedScript = normalizeCandidatePath(frag.path, prog.cwd || walkCwd || workspaceRoot || process.cwd(), homeDir);
               if (resolvedScript && wasPathWrittenInCommand(resolvedScript, sedWriteState)) {
-                astUnread ??= `${prog.program} script file "${sf.path}" was modified in the same command`;
+                astUnread ??= `${prog.program} script file "${frag.path}" was modified in the same command`;
                 continue;
               }
               const readRes = resolvedScript ? readTextFileBounded(resolvedScript, 256 * 1024) : { ok: false as const };
               if (!readRes.ok) {
-                astUnread ??= `${prog.program} script file "${sf.path}" cannot be read`;
+                astUnread ??= `${prog.program} script file "${frag.path}" cannot be read`;
               } else {
-                scripts.push(readRes.content);
+                resolvedScripts.push(readRes.content);
               }
             }
-            for (const sc of scripts) {
-              if (analyzeSedScript(sc).hasExec) {
-                astUnread ??= `GNU ${prog.program} executes arbitrary shell commands via e / s///e`;
-                break;
+            if (resolvedScripts.length > 0) {
+              const combinedScript = resolvedScripts.join('\n');
+              const sedAnalysis = analyzeSedScript(combinedScript);
+              if (sedAnalysis.hasExec || sedAnalysis.unterminated) {
+                astUnread ??= sedAnalysis.hasExec
+                  ? `GNU ${prog.program} executes arbitrary shell commands via e / s///e`
+                  : `${prog.program} script has unterminated delimiters or trailing continuation backslash`;
               }
             }
             recordProgramWritesForScriptCheck(prog, sedWriteState, homeDir);
@@ -4623,8 +4844,13 @@ export class PolicyGate {
       ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
     ];
     const hasShellCommands = allRawCommands.length > 0;
+    const hasUnrecoverableFileOps = Boolean(detectUnrecoverableFileOps(req.rawInput));
     const effectiveRiskClass: RiskClass =
-      req.riskClass === 'read' && hasShellCommands ? 'exec' : req.riskClass;
+      req.riskClass === 'read' && hasShellCommands
+        ? 'exec'
+        : req.riskClass === 'read' && hasUnrecoverableFileOps
+          ? 'write'
+          : req.riskClass;
 
     // 0b2. Managed policy OS containment requirement: fail closed unless `req.sandboxed === true`
     if (

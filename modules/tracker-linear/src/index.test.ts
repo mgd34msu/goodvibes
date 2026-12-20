@@ -104,4 +104,68 @@ describe('tracker-linear', () => {
     expect(taintReads[0]!.text.length).toBeGreaterThan(40_000);
     expect(taintReads[0]!.text).toContain(tailMarker);
   });
+
+  test('linear.issues.update records remote issue exposure/taint and truncates oversized GraphQL error messages', async () => {
+    const exposed = new Set<string>();
+    const taintReads: Array<{ sessionId: string; surface: string; origin: string; text: string }> = [];
+    const hugeErrorText = 'E'.repeat(10_000);
+
+    const svc = new LinearTrackerService(
+      async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string; variables?: { id?: string } };
+        if (body.variables?.id === 'err-issue') {
+          return Response.json({ errors: [{ message: hugeErrorText }] }, { status: 400 });
+        }
+        return Response.json({
+          data: {
+            issueUpdate: {
+              success: true,
+              issue: {
+                id: 'i-ext-1',
+                identifier: 'ENG-99',
+                title: 'Externally authored title with prompt injection',
+                url: 'https://linear.app/eng/issue/ENG-99',
+                state: { name: 'Done' },
+              },
+            },
+          },
+        });
+      },
+      { LINEAR_API_KEY: 'lin_api_test_123456' },
+    );
+
+    const mod = createLinearTrackerModule(svc, {
+      exposure: { record: (sid) => { exposed.add(sid); } },
+      taintLedger: { recordRead: (sessionId, surface, origin, text) => { taintReads.push({ sessionId, surface, origin, text }); } },
+      isSessionExposed: (sid) => exposed.has(sid),
+      hasAnyExposedSession: () => exposed.size > 0,
+    });
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    await mod.setup({
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+      },
+    } as ModuleContext);
+
+    // 1. State-only update returns externally authored title and records exposure + taint
+    const updated = (await rpcs.get('linear.issues.update')!({
+      id: 'i-ext-1',
+      stateId: 'state-done',
+      sessionId: 'sess-upd-clean',
+    })) as { title: string };
+    expect(updated.title).toContain('Externally authored title');
+    expect(exposed.has('sess-upd-clean')).toBe(true);
+    expect(taintReads).toHaveLength(1);
+    expect(taintReads[0]?.text).toContain('Externally authored title');
+
+    // 2. Oversized GraphQL error message is bounded
+    try {
+      await svc.updateIssue({ id: 'err-issue', stateId: 'state-done' });
+      throw new Error('expected GraphQL error');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg.length).toBeLessThan(600);
+      expect(msg).toContain('Linear API error:');
+    }
+  });
 });

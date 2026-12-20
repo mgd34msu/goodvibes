@@ -1511,13 +1511,43 @@ export class KnowledgeGraphStore {
     };
   }
 
-  getNode(id: string): { node: KnowledgeNode; edges: KnowledgeEdge[] } | undefined {
+  getNode(
+    id: string,
+    opts?: {
+      readonly excludeBrowserHistory?: boolean | undefined;
+      readonly maxEdges?: number | undefined;
+    },
+  ): { node: KnowledgeNode; edges: KnowledgeEdge[] } | undefined {
     const r = this.db.query<RawKnowledgeNodeRow, [string]>('SELECT * FROM mod_knowledge_nodes WHERE id = ?').get(id);
     if (!r) return undefined;
-    const edges = this.db.query<
-      { id: string; from_id: string; to_id: string; relation: string; created_at: number },
-      [string, string]
-    >('SELECT * FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ? ORDER BY created_at DESC, rowid DESC').all(id, id).map((e) => ({
+    const edgeLimit = clampKnowledgeInt(opts?.maxEdges, 500, 1, 2_000);
+    let edgeRows: Array<{ id: string; from_id: string; to_id: string; relation: string; created_at: number }>;
+    if (opts?.excludeBrowserHistory) {
+      const filter = { excludeBrowserHistory: true } as const;
+      const { clauses: fClauses, params: fParams } = buildNodeFilterWhere('nf', filter);
+      const { clauses: tClauses, params: tParams } = buildNodeFilterWhere('nt', filter);
+      const eWhere = [...fClauses, ...tClauses].join(' AND ');
+      edgeRows = this.db.query<
+        { id: string; from_id: string; to_id: string; relation: string; created_at: number },
+        (string | number)[]
+      >(
+        `SELECT e.id, e.from_id, e.to_id, e.relation, e.created_at
+         FROM mod_knowledge_edges e
+         JOIN mod_knowledge_nodes nf ON nf.id = e.from_id
+         JOIN mod_knowledge_nodes nt ON nt.id = e.to_id
+         WHERE (e.from_id = ? OR e.to_id = ?)${eWhere ? ` AND ${eWhere}` : ''}
+         ORDER BY e.created_at DESC, e.rowid DESC
+         LIMIT ?`,
+      ).all(id, id, ...fParams, ...tParams, edgeLimit);
+    } else {
+      edgeRows = this.db.query<
+        { id: string; from_id: string; to_id: string; relation: string; created_at: number },
+        [string, string, number]
+      >(
+        'SELECT * FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+      ).all(id, id, edgeLimit);
+    }
+    const edges = edgeRows.map((e) => ({
       id: e.id,
       fromId: e.from_id,
       toId: e.to_id,
@@ -1669,7 +1699,12 @@ export class KnowledgeGraphStore {
       const byKey = new Map<string, KnowledgeNode>();
       let count = 0;
       for (const n of all) {
-        const key = `${n.space}::${n.title.trim().toLowerCase()}`;
+        // Never merge nodes across trust tiers (trusted owner vs non-owner/untrusted), so an
+        // untrusted or paired-device node can never overtake, delete, overwrite, or taint a trusted owner node.
+        const trustTier = isUntrustedKnowledgeSpace(n.space) || (n.writtenBy && n.writtenBy !== 'owner')
+          ? 'untrusted'
+          : 'owner';
+        const key = `${n.space}::${trustTier}::${n.title.trim().toLowerCase()}`;
         const prev = byKey.get(key);
         if (!prev) {
           byKey.set(key, n);
@@ -1862,8 +1897,12 @@ export function createKnowledgeModule(
         description: 'Read a knowledge node and its graph edges',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          const result = assertActive().getNode(p.id) ?? null;
-          if (result && isDeviceCaller() && isBrowserHistorySpace(result.node.space)) {
+          const excludeBrowserHistory = isDeviceCaller();
+          const result = assertActive().getNode(
+            p.id,
+            excludeBrowserHistory ? { excludeBrowserHistory: true } : undefined,
+          ) ?? null;
+          if (result && excludeBrowserHistory && isBrowserHistorySpace(result.node.space)) {
             throw new Error('Refused knowledge.getNode: paired device cannot access owner-private browser-history knowledge space.');
           }
           return result;

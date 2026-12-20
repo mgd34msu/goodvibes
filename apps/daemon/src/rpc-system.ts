@@ -28,11 +28,15 @@ import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
 import {
   buildDefaultExportRedactionContext,
-  computeFleetAggregateForNodes,
+  buildFleetReadFilterForPrincipal,
   isPeerPrincipal,
   isValidWildcardOriginPattern,
+  LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
+  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
+  reclampAllSessionCeilingsForLiveGlobal,
   requestPrincipalStorage,
   sanitizeSnapshotForPrincipal,
+  SESSION_CEILING_SETTING_PREFIX,
   validateWorkspacePath,
   withKeyedLock,
 } from './auth-principals.ts';
@@ -43,6 +47,8 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
   'cloudflare.',
   'session.overrides.',
+  'session.ceiling.',
+  'local.',
   'remote.',
   'cluster.',
   'peers.',
@@ -296,6 +302,20 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     },
   });
 
+  const reclampAndEvictForGlobalPermissionChange = async (): Promise<void> => {
+    const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy, daemon.isPeerExposed);
+    const toStop: Array<{ readonly session: DriverSession }> = [];
+    for (const [sid, active] of [...activeDriverSessions.entries()]) {
+      if (active.session.driverId !== 'native' || reclampedSessions.has(sid)) {
+        if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
+        toStop.push(active);
+      }
+    }
+    for (const active of toStop) {
+      await active.session.stop().catch(() => {});
+    }
+  };
+
   ctx.registerRpc({
     method: 'permissions.setMode',
     riskClass: 'admin',
@@ -306,13 +326,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
       sink.setSetting('autonomy.level', clampedAutonomy);
       const mode = engine.setPermissionMode(clampedMode, clampedAutonomy);
-      // Evict cached external driver sessions so CLI permission flags (e.g. --permission-mode plan) never stay stale
-      for (const [sid, active] of [...activeDriverSessions.entries()]) {
-        if (active.session.driverId !== 'native') {
-          if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-          await active.session.stop().catch(() => {});
-        }
-      }
+      // Re-clamp dynamic session ceilings and evict affected / external driver sessions
+      await reclampAndEvictForGlobalPermissionChange();
       notifySettingChanged('permissions.mode', clampedMode);
       notifySettingChanged('autonomy.level', clampedAutonomy);
       syncClusterSetting('permissions.mode', clampedMode);
@@ -533,12 +548,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const spec = getAutonomyLevelSpec(clampedLevel);
       const clampedMode = policy.clampPermissionMode(spec.permissionMode);
       engine.setPermissionMode(clampedMode, clampedLevel);
-      for (const [sid, active] of [...activeDriverSessions.entries()]) {
-        if (active.session.driverId !== 'native') {
-          if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-          await active.session.stop().catch(() => {});
-        }
-      }
+      await reclampAndEvictForGlobalPermissionChange();
       notifySettingChanged('autonomy.level', clampedLevel);
       notifySettingChanged('permissions.mode', clampedMode);
       syncClusterSetting('autonomy.level', clampedLevel);
@@ -868,6 +878,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith('session.overrides.')) {
         throw new Error('session.overrides.* must be updated via session.setOverrides');
       }
+      if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
+        throw new Error('session.ceiling.* is daemon-managed and cannot be deleted directly');
+      }
+      if (p.key === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING || p.key === LOCAL_EMBEDDINGS_REPLICATED_SETTING) {
+        throw new Error(`${p.key} is daemon-managed and cannot be deleted directly`);
+      }
       if (p.key === 'modules.enabled') {
         let remoteAccessDisabled = false;
         const hadSetting = sink.hasSetting('modules.enabled');
@@ -936,12 +952,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         sink.deleteSetting('permissions.mode');
       }
       if (p.key === 'permissions.mode' || p.key === 'autonomy.level') {
-        for (const [sid, active] of [...activeDriverSessions.entries()]) {
-          if (active.session.driverId !== 'native') {
-            if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-            await active.session.stop().catch(() => {});
-          }
-        }
+        await reclampAndEvictForGlobalPermissionChange();
       }
       if (p.key === 'update.releasesUrl') {
         if (autoUpdater.isEnabled()) {
@@ -954,6 +965,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await refreshJudgmentAndCalibration();
       }
       if (p.key.startsWith('embeddings.')) {
+        if (p.key === 'embeddings.provider' || p.key === 'embeddings.baseUrl') {
+          sink.deleteSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING);
+        }
         await refreshEmbeddingProvidersAsync();
       }
       if (p.key.startsWith('promptCache.warming.')) {
@@ -1103,12 +1117,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const clampedLevel = policy.clampAutonomyLevel(parsed);
         const clampedMode = policy.clampPermissionMode(autonomyLevelToPermissionMode(clampedLevel));
         engine.setPermissionMode(clampedMode, clampedLevel);
-        for (const [sid, active] of [...activeDriverSessions.entries()]) {
-          if (active.session.driverId !== 'native') {
-            if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-            await active.session.stop().catch(() => {});
-          }
-        }
+        await reclampAndEvictForGlobalPermissionChange();
         notifySettingChanged(p.key, clampedLevel);
         notifySettingChanged('permissions.mode', clampedMode);
         syncClusterSetting(p.key, clampedLevel);
@@ -1122,12 +1131,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
         sink.setSetting('autonomy.level', clampedAutonomy);
         engine.setPermissionMode(clampedMode, clampedAutonomy);
-        for (const [sid, active] of [...activeDriverSessions.entries()]) {
-          if (active.session.driverId !== 'native') {
-            if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-            await active.session.stop().catch(() => {});
-          }
-        }
+        await reclampAndEvictForGlobalPermissionChange();
         notifySettingChanged(p.key, clampedMode);
         notifySettingChanged('autonomy.level', clampedAutonomy);
         syncClusterSetting(p.key, clampedMode);
@@ -1205,6 +1209,35 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       }
       if (p.key.startsWith('session.overrides.')) {
         throw new Error('session.overrides.* must be updated via session.setOverrides');
+      }
+      if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
+        throw new Error('session.ceiling.* is daemon-managed and cannot be modified directly');
+      }
+      if (p.key === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING || p.key === LOCAL_EMBEDDINGS_REPLICATED_SETTING) {
+        throw new Error(`${p.key} is daemon-managed and cannot be modified directly`);
+      }
+      if (p.key === 'embeddings.allowInsecureHttpApiKey' && typeof p.value !== 'boolean') {
+        throw new Error('embeddings.allowInsecureHttpApiKey must be a boolean');
+      }
+      if (p.key === 'embeddings.apiKeyOrigin') {
+        if (p.value !== null && typeof p.value !== 'string') {
+          throw new Error('embeddings.apiKeyOrigin must be a string or null');
+        }
+        if (typeof p.value === 'string' && p.value.trim()) {
+          const safeOriginUrl = await assertSafeServiceBaseUrlResolved(p.value.trim(), 'embeddings.apiKeyOrigin');
+          valueToStore = new URL(safeOriginUrl).origin;
+        }
+      }
+      if (p.key === 'embeddings.apiKeyProvider') {
+        if (
+          p.value !== null
+          && p.value !== 'openai'
+          && p.value !== 'openai-compatible'
+          && p.value !== 'gemini'
+          && p.value !== 'mistral'
+        ) {
+          throw new Error('embeddings.apiKeyProvider must be one of openai, openai-compatible, gemini, mistral, or null');
+        }
       }
       if (p.key === 'remote.trustProxy' && typeof p.value !== 'boolean') {
         throw new Error('remote.trustProxy must be a boolean');
@@ -1310,6 +1343,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await refreshJudgmentAndCalibration();
       }
       if (p.key.startsWith('embeddings.')) {
+        if (p.key === 'embeddings.provider' || p.key === 'embeddings.baseUrl') {
+          sink.deleteSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING);
+        }
         await refreshEmbeddingProvidersAsync();
       }
       if (p.key.startsWith('promptCache.warming.')) {
@@ -1418,10 +1454,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ? validateV3ImportSourceDir(p.sourceDir, dataDir)
         : undefined;
       const prevMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-      const report = importFromV3({ sourceDir: validatedSourceDir, sink });
-      const archived = p?.archiveV3
-        ? archiveLegacyV3ToSubdir(validatedSourceDir ?? join(homedir(), '.goodvibes'), { activeDataDir: dataDir })
-        : undefined;
+      const report = importFromV3({ sourceDir: validatedSourceDir, sink, activeDataDir: dataDir });
+      // Always synchronize live policy rules, autonomy level, session ceilings, and external drivers
+      // immediately after `importFromV3` commits — even if optional `archiveLegacyV3ToSubdir` throws.
       policy.reloadRules();
       const rawNextMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
       const clampedNextMode = policy.clampPermissionMode(rawNextMode);
@@ -1435,9 +1470,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         notifySettingChanged('autonomy.level', clampedNextAutonomy);
         syncClusterSetting('permissions.mode', clampedNextMode);
         syncClusterSetting('autonomy.level', clampedNextAutonomy);
+        const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy, daemon.isPeerExposed);
         const toStop: Array<{ readonly session: DriverSession }> = [];
         for (const [sid, active] of [...activeDriverSessions.entries()]) {
-          if (active.session.driverId !== 'native') {
+          if (active.session.driverId !== 'native' || reclampedSessions.has(sid)) {
             if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
             toStop.push(active);
           }
@@ -1455,6 +1491,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           await active.session.stop().catch(() => {});
         }
       }
+      const archived = p?.archiveV3
+        ? archiveLegacyV3ToSubdir(validatedSourceDir ?? join(homedir(), '.goodvibes'), { activeDataDir: dataDir })
+        : undefined;
       return archived ? { ...report, archived } : report;
     },
   });
@@ -1523,7 +1562,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     riskClass: 'admin',
     description: 'List dead-lettered outbox side effects for operator inspection',
     inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
-    handler: async (p) => ({ rows: sink.listDeadLetterOutbox(p?.limit ?? 50) }),
+    handler: async (p) => ({ rows: engine.listDeadLetterOutbox(p?.limit ?? 50) }),
   });
 
   ctx.registerRpc({
@@ -1581,22 +1620,35 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     description: 'Synchronize externally observed CLI harnesses and return fleet process status, aggregate usage, and paused sessions',
     inputSchema: z.object({ includeBackground: z.boolean().optional() }).optional(),
     handler: async (p) => {
-      await syncObservedFleetProcesses();
-      const includeBackground = p?.includeBackground ?? false;
       const caller = requestPrincipalStorage.getStore();
+      const isPeer = isPeerPrincipal(caller);
+      if (!isPeer) {
+        await syncObservedFleetProcesses();
+      }
+      const includeBackground = p?.includeBackground ?? false;
+      const readFilter = buildFleetReadFilterForPrincipal(
+        caller,
+        buildDefaultExportRedactionContext({
+          secretValues: secretValuesProvider(),
+          profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+        }),
+      );
+      const { nodes, aggregate } = fleet.listProcessNodesForPrincipal(includeBackground, readFilter);
+      let pausedSessions: string[];
       if (caller?.sessionId) {
-        const allowedSid = caller.sessionId;
-        const scopedNodes = fleet.listProcessNodes(includeBackground).filter((n) => n.sessionId === allowedSid);
-        return {
-          nodes: scopedNodes,
-          aggregate: computeFleetAggregateForNodes(scopedNodes),
-          pausedSessions: pausedFleetSessions.has(allowedSid) ? [allowedSid] : [],
-        };
+        pausedSessions = pausedFleetSessions.has(caller.sessionId) ? [caller.sessionId] : [];
+      } else if (isPeer) {
+        const visibleSessionIds = new Set(
+          nodes.map((n) => n.sessionId).filter((sid): sid is string => Boolean(sid)),
+        );
+        pausedSessions = [...pausedFleetSessions].filter((sid) => visibleSessionIds.has(sid));
+      } else {
+        pausedSessions = [...pausedFleetSessions];
       }
       return {
-        nodes: fleet.listProcessNodes(includeBackground),
-        aggregate: fleet.getAggregateUsage(includeBackground),
-        pausedSessions: [...pausedFleetSessions],
+        nodes,
+        aggregate,
+        pausedSessions,
       };
     },
   });

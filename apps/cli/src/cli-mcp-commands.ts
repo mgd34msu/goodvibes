@@ -12,7 +12,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
@@ -185,6 +185,124 @@ export function repinMcpServerOffline(dataDir: string, serverName: string): Offl
   });
 }
 
+export const DEFAULT_MAX_STDIO_LINE_CHARS = 2 * 1024 * 1024;
+
+export interface BoundedStdioLineReader {
+  readonly close: () => void;
+}
+
+/**
+ * Chunked, memory-bounded newline-delimited reader for stdio JSON-RPC transports (`mcp serve`, `acp`).
+ * Unlike `readline.createInterface`, enforces `maxLineChars` incrementally on every incoming chunk
+ * and discards oversized frames until the next `\n` without unbounded heap buffering.
+ */
+export function createBoundedStdioLineReader(
+  stream: NodeJS.ReadableStream,
+  opts: {
+    readonly maxLineChars?: number | undefined;
+    readonly onLine: (line: string) => void;
+    readonly onOversizedLine: (maxLineChars: number) => void;
+    readonly onClose: () => void;
+  },
+): BoundedStdioLineReader {
+  const maxLineChars = opts.maxLineChars ?? DEFAULT_MAX_STDIO_LINE_CHARS;
+  const decoder = new StringDecoder('utf8');
+  let buf = '';
+  let discardUntilNewline = false;
+  let closed = false;
+
+  const finish = (flushTrailing: boolean): void => {
+    if (closed) return;
+    closed = true;
+    stream.off('data', onData);
+    stream.off('end', onEnd);
+    stream.off('close', onCloseEvent);
+    stream.off('error', onError);
+    if (flushTrailing) {
+      const tail = decoder.end();
+      if (tail) {
+        if (discardUntilNewline) {
+          const nl = tail.indexOf('\n');
+          if (nl !== -1) {
+            buf = tail.slice(nl + 1);
+            discardUntilNewline = false;
+          }
+        } else {
+          buf += tail;
+        }
+      }
+      if (!discardUntilNewline && buf.length > 0) {
+        const line = buf.endsWith('\r') ? buf.slice(0, -1) : buf;
+        buf = '';
+        if (line.length > maxLineChars) {
+          opts.onOversizedLine(maxLineChars);
+        } else if (line.length > 0) {
+          opts.onLine(line);
+        }
+      }
+    }
+    buf = '';
+    opts.onClose();
+  };
+
+  const onData = (chunk: Buffer | string): void => {
+    if (closed) return;
+    const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+    if (!text) return;
+    buf += text;
+    while (!closed) {
+      if (discardUntilNewline) {
+        const nl = buf.indexOf('\n');
+        if (nl === -1) {
+          buf = '';
+          break;
+        }
+        buf = buf.slice(nl + 1);
+        discardUntilNewline = false;
+      }
+      const nl = buf.indexOf('\n');
+      if (nl === -1) {
+        if (buf.length > maxLineChars) {
+          buf = '';
+          discardUntilNewline = true;
+          opts.onOversizedLine(maxLineChars);
+        }
+        break;
+      }
+      const rawLine = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (line.length > maxLineChars) {
+        opts.onOversizedLine(maxLineChars);
+      } else {
+        opts.onLine(line);
+      }
+    }
+  };
+
+  const onEnd = (): void => finish(true);
+  const onCloseEvent = (): void => finish(false);
+  const onError = (): void => finish(false);
+
+  stream.on('data', onData);
+  stream.on('end', onEnd);
+  stream.on('close', onCloseEvent);
+  stream.on('error', onError);
+  const resumable = stream as NodeJS.ReadableStream & { resume?: () => void };
+  if (typeof resumable.resume === 'function') {
+    resumable.resume();
+  }
+
+  return {
+    close: () => {
+      finish(false);
+      try {
+        (stream as NodeJS.ReadableStream & { pause?: () => void }).pause?.();
+      } catch { /* ignore */ }
+    },
+  };
+}
+
 /**
  * Run GoodVibes as a local MCP stdio server (`goodvibes mcp serve`),
  * diverting stray console logs to stderr and enforcing persisted PolicyGate rules.
@@ -196,9 +314,13 @@ export async function handleMcpServeCommand(input: {
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly stdinText?: string | undefined;
   readonly managedPolicy?: ManagedPolicy | null | undefined;
+  readonly maxLineChars?: number | undefined;
+  readonly shutdownTimeoutMs?: number | undefined;
   readonly out: (s: string) => void;
 }): Promise<number> {
   const { parsed, cwd, dataDir, stdin, stdinText, out } = input;
+  const maxLineChars = input.maxLineChars ?? DEFAULT_MAX_STDIO_LINE_CHARS;
+  const shutdownTimeoutMs = input.shutdownTimeoutMs ?? 2_500;
   // Protect MCP JSON-RPC stdout framing by diverting stray console logs to stderr
   const origLog = console.log;
   const origInfo = console.info;
@@ -208,8 +330,24 @@ export async function handleMcpServeCommand(input: {
   console.debug = (...a: unknown[]) => console.error(...a);
   try {
     const managedPolicy = input.managedPolicy !== undefined ? input.managedPolicy : loadManagedPolicy();
+    const shutdownController = new AbortController();
     const tools = new ToolRegistry();
-    tools.registerAll(createBuiltinCoreTools());
+    for (const baseTool of createBuiltinCoreTools()) {
+      tools.register({
+        ...baseTool,
+        execute: (rawInput, ctx) => {
+          if (shutdownController.signal.aborted) {
+            return Promise.resolve({
+              ok: false,
+              output: 'MCP server shutting down',
+              error: 'MCP server shutting down',
+            });
+          }
+          const combinedSignal = AbortSignal.any([ctx.signal, shutdownController.signal]);
+          return baseTool.execute(rawInput, { ...ctx, signal: combinedSignal });
+        },
+      });
+    }
     const mcpExposure = new ExposureTracker();
     const mcpTaintLedger = new UntrustedContentLedger();
     const mcpMode: PermissionMode = parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : 'ask');
@@ -219,6 +357,7 @@ export async function handleMcpServeCommand(input: {
       workspaceRoot: cwd,
       exposure: mcpExposure,
       taintLedger: mcpTaintLedger,
+      maxLineChars,
       requireOsContainment: () => Boolean(managedPolicy?.limits?.requireOsContainment),
       writeLine: (line) => out(`${line}\n`),
       policyCheck: async (req) => {
@@ -305,23 +444,56 @@ export async function handleMcpServeCommand(input: {
       return 0;
     }
     const inflightLines = new Set<Promise<void>>();
+    let shuttingDown = false;
+    let drainStarted = false;
+    const triggerShutdown = (): void => {
+      shuttingDown = true;
+      if (!shutdownController.signal.aborted) {
+        shutdownController.abort();
+      }
+      stopAllBackgroundProcesses();
+    };
     await new Promise<void>((resolveMcp) => {
-      const rl = createInterface({ input: stdin ?? process.stdin });
-      const onSig = (): void => { rl.close(); };
+      const onSig = (): void => {
+        triggerShutdown();
+        reader.close();
+      };
+      const reader = createBoundedStdioLineReader(stdin ?? process.stdin, {
+        maxLineChars,
+        onLine: (line) => {
+          if (shuttingDown) return;
+          // Dispatch concurrently so `notifications/cancelled` aborts in-flight `tools/call` immediately
+          const p = mcpServer.handleLine(line).catch(() => {}).finally(() => {
+            inflightLines.delete(p);
+          });
+          inflightLines.add(p);
+        },
+        onOversizedLine: (limit) => {
+          if (shuttingDown) return;
+          out(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: `Line exceeds ${limit} character limit` },
+          })}\n`);
+        },
+        onClose: () => {
+          if (drainStarted) return;
+          drainStarted = true;
+          process.off('SIGINT', onSig);
+          process.off('SIGTERM', onSig);
+          process.off('SIGHUP', onSig);
+          triggerShutdown();
+          const drain = Promise.allSettled([...inflightLines]);
+          const timeout = new Promise<void>((r) => {
+            const t = setTimeout(r, shutdownTimeoutMs);
+            t.unref?.();
+          });
+          void Promise.race([drain, timeout]).finally(resolveMcp);
+        },
+      });
       process.on('SIGINT', onSig);
       process.on('SIGTERM', onSig);
-      rl.on('line', (line) => {
-        // Dispatch concurrently so `notifications/cancelled` aborts in-flight `tools/call` immediately
-        const p = mcpServer.handleLine(line).catch(() => {}).finally(() => {
-          inflightLines.delete(p);
-        });
-        inflightLines.add(p);
-      });
-      rl.on('close', () => {
-        process.off('SIGINT', onSig);
-        process.off('SIGTERM', onSig);
-        void Promise.allSettled([...inflightLines]).finally(resolveMcp);
-      });
+      process.on('SIGHUP', onSig);
     });
     return 0;
   } finally {

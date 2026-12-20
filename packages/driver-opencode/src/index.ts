@@ -1120,6 +1120,29 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let closed = false;
     const sessionAbort = new AbortController();
     let stopPromise: Promise<void> | null = null;
+    let pendingAbort: Promise<void> | null = null;
+
+    const triggerSessionAbort = (): Promise<void> => {
+      if (childExitAbort.signal.aborted) return Promise.resolve();
+      if (pendingAbort) return pendingAbort;
+      const abortSignal = AbortSignal.any([
+        AbortSignal.timeout(OPENCODE_CONTROL_POST_TIMEOUT_MS),
+        childExitAbort.signal,
+      ]);
+      const p = fetchImpl(`${baseClean}/session/${encodedRemoteSessionId}/abort`, {
+        method: 'POST',
+        redirect: 'error',
+        headers,
+        signal: abortSignal,
+      })
+        .then((r) => r.body?.cancel().catch(() => {}))
+        .catch(() => {})
+        .finally(() => {
+          if (pendingAbort === p) pendingAbort = null;
+        });
+      pendingAbort = p;
+      return p;
+    };
 
     return {
       driverId: 'opencode',
@@ -1138,6 +1161,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
           throw new Error(`OpenCode session reached maxTurns limit (${sessionOpts.maxTurns})`);
         }
         turnInFlight = true;
+        if (pendingAbort) {
+          await pendingAbort;
+          if (closed) {
+            turnInFlight = false;
+            throw new Error(`OpenCode session "${sessionOpts.sessionId}" is already closed`);
+          }
+          if (signal.aborted) {
+            turnInFlight = false;
+            return { content: '', cancelled: true };
+          }
+        }
         const turnDoneAbort = new AbortController();
         const eventStreamAbort = new AbortController();
         const turnTimeoutAbort = new AbortController();
@@ -1151,12 +1185,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           turnDoneAbort.abort();
           eventStreamAbort.abort();
           if (!childExitAbort.signal.aborted) {
-            void fetchImpl(`${baseClean}/session/${encodedRemoteSessionId}/abort`, {
-              method: 'POST',
-              redirect: 'error',
-              headers,
-              signal: AbortSignal.timeout(OPENCODE_CONTROL_POST_TIMEOUT_MS),
-            }).then((r) => r.body?.cancel().catch(() => {})).catch(() => {});
+            void triggerSessionAbort();
           }
         };
         if (combinedSignal.aborted) {
@@ -1311,7 +1340,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
           }
           const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
           handoffPrefix = '';
-          const sanitizedMcpServerIds = sanitizeMcpServers(sessionOpts.mcpServers).map((s) => s.id);
+          const sanitizedMcpServerIds = permPolicy.isReadOnly
+            ? []
+            : sanitizeMcpServers(sessionOpts.mcpServers).map((s) => s.id);
           const appendSystem = buildConciseHarnessAppendPrompt({
             cwd: sessionOpts.cwd,
             ...(sanitizedMcpServerIds.length > 0
@@ -1513,6 +1544,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
           turnDoneAbort.abort();
           eventStreamAbort.abort();
           combinedSignal.removeEventListener('abort', onOuterAbort);
+          await eventBusPromise.catch(() => {});
+          if (pendingAbort) {
+            await pendingAbort;
+          }
           turnInFlight = false;
         }
       },
@@ -1523,12 +1558,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         activeModel = model;
       },
       interrupt: async () => {
-        await fetchImpl(`${baseClean}/session/${encodedRemoteSessionId}/abort`, {
-          method: 'POST',
-          redirect: 'error',
-          headers,
-          signal: AbortSignal.timeout(OPENCODE_CONTROL_POST_TIMEOUT_MS),
-        }).then((r) => r.body?.cancel().catch(() => {})).catch(() => {});
+        await triggerSessionAbort();
       },
       stop: async () => {
         if (stopPromise) return stopPromise;

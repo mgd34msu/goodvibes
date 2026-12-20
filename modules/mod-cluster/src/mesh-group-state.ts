@@ -150,6 +150,8 @@ export abstract class ClusterGroupStateBase {
     string,
     Map<string, { readonly clientChallenge: string; readonly createdAt: number }>
   >();
+  protected readonly fencingSyncEligiblePeers = new Set<string>();
+  protected pendingLocalVersionBroadcast = false;
   protected acceptedFrames = 0;
   protected rejectedFrames = 0;
   protected lastRejectionReason: string | null = null;
@@ -587,6 +589,7 @@ export abstract class ClusterGroupStateBase {
         if (!activeKeyAfterCheck || activeKeyAfterCheck.revoked) {
           this.releaseEvictedRoles();
         } else {
+          this.syncLocalMemberVersionIfNeeded();
           this.initElection();
         }
       }
@@ -646,6 +649,8 @@ export abstract class ClusterGroupStateBase {
     this.globalAdmissionFailures = [];
     this.globalAdmissionInFlight = 0;
     this.pendingConfigSnapshotPeers.clear();
+    this.fencingSyncEligiblePeers.clear();
+    this.pendingLocalVersionBroadcast = false;
     this.snapshotTransfers = new ConfigSnapshotTransfers(() => this.clock.now());
   }
 
@@ -918,6 +923,95 @@ export abstract class ClusterGroupStateBase {
     }
   }
 
+  protected broadcastLocalMemberVersionUpdate(): void {
+    if (
+      this.disposed ||
+      this.isGroupTransitionInFlight() ||
+      !this.transport ||
+      !this.material ||
+      !this.authority ||
+      this.isMemberRevoked(this.nodeId)
+    ) {
+      return;
+    }
+    const localEntry = this.findActiveMemberEntry(this.nodeId);
+    if (!localEntry) return;
+    const delta = buildSignedAuthorityDelta({
+      groupId: this.material.groupId,
+      senderNodeId: this.nodeId,
+      senderIdentityPrivatePem: this.material.nodeKeys.identityPrivatePem,
+      entries: [localEntry],
+      issuedAt: this.clock.now(),
+      ...(this.authorityCompactionHorizonMs > 0
+        ? { compactionHorizonMs: this.authorityCompactionHorizonMs }
+        : {}),
+    });
+    this.broadcastSignedAuthorityDelta(delta);
+  }
+
+  /**
+   * Re-issue the local node's authoritative active `member` slot when the running software version
+   * (`this.version`) differs from the persisted attested slot version (e.g. rolling upgrade restart),
+   * persisting atomically and broadcasting a self-signed authority update to peers.
+   */
+  protected syncLocalMemberVersionIfNeeded(): void {
+    if (
+      this.disposed ||
+      this.isGroupTransitionInFlight() ||
+      !this.material ||
+      !this.authority ||
+      this.isMemberRevoked(this.nodeId) ||
+      !isValidSemverVersion(this.version)
+    ) {
+      return;
+    }
+    const localEntry = this.findActiveMemberEntry(this.nodeId);
+    if (!localEntry) return;
+    if (
+      localEntry.state.identityPublicPem !== this.material.nodeKeys.identityPublicPem ||
+      localEntry.state.agreementPublicPem !== this.material.nodeKeys.agreementPublicPem
+    ) {
+      return;
+    }
+    const attestedVersion =
+      typeof localEntry.state.version === 'string' && isValidSemverVersion(localEntry.state.version)
+        ? localEntry.state.version
+        : null;
+    if (attestedVersion !== null && compareVersions(this.version, attestedVersion) <= 0) {
+      return;
+    }
+    if (localEntry.revision >= Number.MAX_SAFE_INTEGER) {
+      return;
+    }
+    const nowMs = this.clock.now();
+    const nextAuthority = issueAuthorityEntry(this.authority, {
+      kind: 'member',
+      id: localEntry.id,
+      origin: this.nodeId,
+      state: {
+        ...localEntry.state,
+        nodeId: this.nodeId,
+        label: this.label,
+        version: this.version,
+        identityPublicPem: this.material.nodeKeys.identityPublicPem,
+        agreementPublicPem: this.material.nodeKeys.agreementPublicPem,
+        updatedAt: nowMs,
+      },
+    });
+    const updatedEntry = nextAuthority.entries[authorityEntryKey('member', localEntry.id)];
+    if (!isValidAuthorityEntry(updatedEntry)) {
+      return;
+    }
+    this.persistStagedState({ authority: nextAuthority });
+    this.authority = nextAuthority;
+    if (this.transport) {
+      this.pendingLocalVersionBroadcast = false;
+      this.broadcastLocalMemberVersionUpdate();
+    } else {
+      this.pendingLocalVersionBroadcast = true;
+    }
+  }
+
   protected initElection(): void {
     if (this.isGroupTransitionInFlight()) {
       return;
@@ -953,9 +1047,20 @@ export abstract class ClusterGroupStateBase {
     }
     const owningGroupId = this.material.groupId;
     let detached = false;
+    const localMemberEntry = this.findActiveMemberEntry(this.nodeId);
+    const attestedLocalVersion =
+      localMemberEntry &&
+      typeof localMemberEntry.state.version === 'string' &&
+      isValidSemverVersion(localMemberEntry.state.version)
+        ? localMemberEntry.state.version
+        : null;
+    const effectiveLocalVersion =
+      attestedLocalVersion !== null && compareVersions(this.version, attestedLocalVersion) > 0
+        ? attestedLocalVersion
+        : this.version;
     const node = new ElectionNode({
       nodeId: this.nodeId,
-      version: this.version,
+      version: effectiveLocalVersion,
       clock: this.clock,
       initialFencingTokens: this.loadPersistedFencingTokens(),
       onFencingTokenAdvance: (surfaceId, token) => {
@@ -974,15 +1079,11 @@ export abstract class ClusterGroupStateBase {
             ? peerEntry.state.version
             : null;
         if (attested !== null) {
-          if (compareVersions(reportedVersion, attested) > 0) {
-            return null;
-          }
-          return reportedVersion;
+          return compareVersions(reportedVersion, attested) > 0 ? attested : reportedVersion;
         }
-        if (compareVersions(reportedVersion, this.version) > 0) {
-          return null;
-        }
-        return reportedVersion;
+        return compareVersions(reportedVersion, effectiveLocalVersion) > 0
+          ? effectiveLocalVersion
+          : reportedVersion;
       },
       send: (msg) => {
         if (detached || this.material?.groupId !== owningGroupId) return;
@@ -1079,6 +1180,7 @@ export abstract class ClusterGroupStateBase {
     this.pendingPeerChallenges.clear();
     this.pendingOutboundClientChallenges.clear();
     this.pendingConfigSnapshotPeers.clear();
+    this.fencingSyncEligiblePeers.clear();
     try {
       transport?.setInboundAuthenticator?.(null);
       transport?.setOutboundAuthenticator?.(null);
@@ -1129,6 +1231,7 @@ export abstract class ClusterGroupStateBase {
         this.pendingPeerChallenges.delete(peerId);
         this.pendingOutboundClientChallenges.delete(peerId);
         this.pendingConfigSnapshotPeers.delete(peerId);
+        this.fencingSyncEligiblePeers.delete(peerId);
       }) ?? null;
     this.unsubscribeTransport = transport.onMessage((fromPeerId, raw) => {
       this.handleIncomingRaw(fromPeerId, raw);
@@ -1136,6 +1239,10 @@ export abstract class ClusterGroupStateBase {
     if (this.material && !this.isMemberRevoked(this.nodeId)) {
       this.sendPendingPeerAuths();
       this.transport.send('*', JSON.stringify({ kind: 'mesh.hello' }));
+      if (this.pendingLocalVersionBroadcast) {
+        this.pendingLocalVersionBroadcast = false;
+        this.broadcastLocalMemberVersionUpdate();
+      }
     }
   }
 
@@ -1849,6 +1956,7 @@ export abstract class ClusterGroupStateBase {
     this.pendingPeerChallenges.clear();
     this.pendingOutboundClientChallenges.clear();
     this.pendingConfigSnapshotPeers.clear();
+    this.fencingSyncEligiblePeers.clear();
     this.admissionFailures.clear();
     this.admissionInFlight.clear();
     this.globalAdmissionFailures = [];

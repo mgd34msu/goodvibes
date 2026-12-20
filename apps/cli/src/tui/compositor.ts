@@ -231,6 +231,18 @@ export class TerminalInputDecoder {
       if (ch === '[') return true;
       if (this.pending.length === 2 && ch === 'O') return true;
     }
+    const leadCode = this.pending.charCodeAt(0);
+    if (
+      leadCode === 0x9d
+      || leadCode === 0x90
+      || leadCode === 0x9f
+      || leadCode === 0x9e
+      || leadCode === 0x98
+      || leadCode === 0x9b
+      || leadCode === 0x8f
+    ) {
+      return true;
+    }
     return false;
   }
 
@@ -246,6 +258,18 @@ export class TerminalInputDecoder {
     if (!this.hasPendingEscape()) return null;
     if (this.discardingCtrlString !== null || this.discardingCsi) return longMs;
     if (this.pending === '\x1b') return shortMs;
+    const leadCode = this.pending.charCodeAt(0);
+    if (
+      leadCode === 0x9d
+      || leadCode === 0x90
+      || leadCode === 0x9f
+      || leadCode === 0x9e
+      || leadCode === 0x98
+      || leadCode === 0x9b
+      || leadCode === 0x8f
+    ) {
+      return this.pending.length === 1 ? shortMs : longMs;
+    }
     if (this.pending.length === 2 && AMBIGUOUS_ESC_PREFIXES.has(this.pending[1]!)) return shortMs;
     if (this.pending.startsWith('\x1b') && this.pending.length > 2) {
       const ch = this.pending[1]!;
@@ -442,9 +466,19 @@ export class TerminalInputDecoder {
           data = chunk;
           continue;
         }
-        const endIdx = data.indexOf('\x1b[201~');
+        const endIdx7 = data.indexOf('\x1b[201~');
+        const endIdx8 = data.indexOf('\x9b201~');
+        let endIdx = -1;
+        let endLen = 0;
+        if (endIdx7 !== -1 && (endIdx8 === -1 || endIdx7 <= endIdx8)) {
+          endIdx = endIdx7;
+          endLen = 6;
+        } else if (endIdx8 !== -1) {
+          endIdx = endIdx8;
+          endLen = 5;
+        }
         if (endIdx === -1) {
-          // Keep last 5 chars in case end marker spans chunks
+          // Keep last 5 chars in case end marker (`\x1b[201~` or `\x9b201~`) spans chunks
           const keep = Math.min(5, data.length);
           const appendPart = data.slice(0, data.length - keep).replace(/[\x03\x04]/g, '');
           const room = MAX_BRACKETED_PASTE_CHARS - this.pasteBuf.length;
@@ -462,7 +496,7 @@ export class TerminalInputDecoder {
         events.push({ kind: 'paste', text: this.pasteBuf });
         this.pasteBuf = '';
         this.inPaste = false;
-        data = data.slice(endIdx + 6);
+        data = data.slice(endIdx + endLen);
         continue;
       }
 

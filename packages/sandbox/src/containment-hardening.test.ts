@@ -4,9 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   buildLandlockWrappedCommand,
+  buildSanitizedEnv,
   buildSeatbeltProfile,
+  chmodPrivateFile,
   ContainmentUnavailableError,
   createContainedKeychainRunner,
+  DANGEROUS_INJECTION_ENV_KEYS,
   detectBubblewrapPath,
   detectContainmentCapabilities,
   detectLandlockBackend,
@@ -14,6 +17,7 @@ import {
   ensurePrivateDir,
   runContained,
   spawnContainedProcess,
+  stripDynamicLinkerEnv,
   wrapContainedCommand,
   writeFileAtomic,
   type ContainedProcessOptions,
@@ -696,6 +700,270 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       else process.env['CARGO_HOME'] = origCargoHome;
       if (origGitGlobal === undefined) delete process.env['GIT_CONFIG_GLOBAL'];
       else process.env['GIT_CONFIG_GLOBAL'] = origGitGlobal;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('bwrap overlay rejects symlinked ancestors pointing to sensitive or out-of-workspace dirs', async () => {
+    if (detectBubblewrapPath() === null) return;
+    const dir = mkdtempSync(join(tmpdir(), 'gv-sandbox-overlay-symlink-'));
+    const origHome = process.env['HOME'];
+    try {
+      const fakeHome = join(dir, 'home');
+      const gvV4 = join(fakeHome, '.goodvibes', 'v4');
+      const sshDir = join(fakeHome, '.ssh');
+      const outsideDir = join(dir, 'outside-secret');
+      mkdirSync(gvV4, { recursive: true });
+      mkdirSync(sshDir, { recursive: true });
+      mkdirSync(outsideDir, { recursive: true });
+      writeFileSync(join(gvV4, 'daemon.db'), 'sensitive-db', 'utf8');
+      writeFileSync(join(sshDir, 'id_ed25519'), 'sensitive-ssh', 'utf8');
+      writeFileSync(join(outsideDir, 'outside.txt'), 'outside-secret', 'utf8');
+
+      // Symlink sensitive-spec ancestor dirs to ~/.goodvibes/v4, ~/.ssh, and an outside dir
+      symlinkSync(gvV4, join(fakeHome, 'Library'));
+      symlinkSync(sshDir, join(fakeHome, '.cache'));
+      symlinkSync(outsideDir, join(fakeHome, '.config'));
+
+      process.env['HOME'] = fakeHome;
+      const wrapped = wrapContainedCommand(['/bin/sh', '-c', 'true'], { cwd: fakeHome, useBubblewrap: true });
+      // None of the symlinked target children may appear in --bind arguments
+      expect(wrapped.cmd).not.toContain(join(gvV4, 'daemon.db'));
+      expect(wrapped.cmd).not.toContain(join(sshDir, 'id_ed25519'));
+      expect(wrapped.cmd).not.toContain(join(outsideDir, 'outside.txt'));
+
+      const liveRes = await runContained(
+        [
+          '/bin/sh',
+          '-c',
+          [
+            'cat Library/daemon.db 2>/dev/null; r_gv=$?',
+            'echo pwn > Library/daemon.db 2>/dev/null; r_gvw=$?',
+            'cat .cache/id_ed25519 2>/dev/null; r_ssh=$?',
+            'cat .config/outside.txt 2>/dev/null; r_out=$?',
+            'printf "%s,%s,%s,%s" "$r_gv" "$r_gvw" "$r_ssh" "$r_out"',
+          ].join('; '),
+        ],
+        { cwd: fakeHome, useBubblewrap: true },
+      );
+      expect(liveRes.sandboxedWithBwrap).toBe(true);
+      expect(liveRes.stdout).toMatch(/^[1-9],[0-9],[1-9],[1-9]$/);
+      // Host sensitive files must remain completely untouched
+      expect(readFileSync(join(gvV4, 'daemon.db'), 'utf8')).toBe('sensitive-db');
+      expect(readFileSync(join(sshDir, 'id_ed25519'), 'utf8')).toBe('sensitive-ssh');
+      expect(readFileSync(join(outsideDir, 'outside.txt'), 'utf8')).toBe('outside-secret');
+    } finally {
+      if (origHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = origHome;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('cwd = $HOME keeps executable toolchain and PATH directories read-only across Seatbelt, Landlock, and bwrap', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-sandbox-toolchains-ro-'));
+    const origHome = process.env['HOME'];
+    const origBunInstall = process.env['BUN_INSTALL'];
+    const origRustup = process.env['RUSTUP_HOME'];
+    const origCargoHome = process.env['CARGO_HOME'];
+    try {
+      const fakeHome = join(dir, 'home');
+      const bunBin = join(fakeHome, '.bun', 'bin');
+      const localBin = join(fakeHome, '.local', 'bin');
+      const cargoBin = join(fakeHome, '.cargo', 'bin');
+      const homeBin = join(fakeHome, 'bin');
+      const relocatedBun = join(fakeHome, 'relocated-bun');
+      const relocatedRustup = join(fakeHome, 'relocated-rustup');
+      const relocatedCargo = join(fakeHome, 'relocated-cargo');
+      const workSubdir = join(fakeHome, 'project');
+      for (const d of [bunBin, localBin, cargoBin, homeBin, relocatedBun, relocatedRustup, join(relocatedCargo, 'bin'), workSubdir]) {
+        mkdirSync(d, { recursive: true });
+      }
+      writeFileSync(join(bunBin, 'bun'), '#!/bin/sh\necho ok\n', 'utf8');
+      writeFileSync(join(localBin, 'tool'), '#!/bin/sh\necho ok\n', 'utf8');
+      writeFileSync(join(homeBin, 'cmd'), '#!/bin/sh\necho ok\n', 'utf8');
+
+      process.env['HOME'] = fakeHome;
+      process.env['BUN_INSTALL'] = relocatedBun;
+      process.env['RUSTUP_HOME'] = relocatedRustup;
+      process.env['CARGO_HOME'] = relocatedCargo;
+
+      // 1. Seatbelt: write-denies all $HOME executable toolchain/bin dirs and relocated dirs, and refuses extraRwBinds into them
+      const sbpl = buildSeatbeltProfile(fakeHome, true, fakeHome, join(dir, 'tmp'), {
+        extraRwBinds: [join(fakeHome, '.bun'), join(fakeHome, '.local/bin'), homeBin],
+      });
+      for (const roTarget of [
+        join(fakeHome, '.bun'),
+        join(fakeHome, '.cargo/bin'),
+        join(fakeHome, '.local/bin'),
+        homeBin,
+        relocatedBun,
+        relocatedRustup,
+        join(relocatedCargo, 'bin'),
+      ]) {
+        expect(sbpl).toContain(`(deny file-write* (subpath "${roTarget}") (literal "${roTarget}"))`);
+      }
+
+      // 2. Landlock: keeps toolchain dirs in roSet and strictly excludes them from rwSet
+      const ll = buildLandlockWrappedCommand(['/bin/true'], {
+        python3Path: '/usr/bin/python3',
+        abiVersion: 4,
+        cwd: fakeHome,
+        homeDir: fakeHome,
+        privateTmpDir: join(dir, 'tmp'),
+        extraRwBinds: [join(fakeHome, '.bun'), homeBin],
+      });
+      const llCfg = JSON.parse(ll[4]!) as { ro: string[]; rw: string[] };
+      expect(llCfg.rw).not.toContain(join(fakeHome, '.bun'));
+      expect(llCfg.rw).not.toContain(join(fakeHome, '.local'));
+      expect(llCfg.rw).not.toContain(join(fakeHome, '.cargo'));
+      expect(llCfg.rw).not.toContain(homeBin);
+      expect(llCfg.rw).not.toContain(relocatedBun);
+      expect(llCfg.rw).not.toContain(relocatedRustup);
+      expect(llCfg.rw).toContain(workSubdir);
+      expect(llCfg.ro).toContain(join(fakeHome, '.bun'));
+      expect(llCfg.ro).toContain(localBin);
+      expect(llCfg.ro).toContain(homeBin);
+
+      // 3. Live bwrap proof: existing toolchain dirs stay readable while writes fail closed
+      if (detectBubblewrapPath() !== null) {
+        const liveRes = await runContained(
+          [
+            '/bin/sh',
+            '-c',
+            [
+              'cat .bun/bin/bun >/dev/null 2>&1; r_bun_r=$?',
+              'echo pwn > .bun/bin/bun 2>/dev/null; r_bun_w=$?',
+              'echo pwn > .local/bin/evil 2>/dev/null; r_local_w=$?',
+              'echo pwn > .cargo/bin/evil 2>/dev/null; r_cargo_w=$?',
+              'echo pwn > bin/evil 2>/dev/null; r_bin_w=$?',
+              'echo ok > project/ok.txt 2>/dev/null; r_proj_w=$?',
+              'printf "%s,%s,%s,%s,%s,%s" "$r_bun_r" "$r_bun_w" "$r_local_w" "$r_cargo_w" "$r_bin_w" "$r_proj_w"',
+            ].join('; '),
+          ],
+          { cwd: fakeHome, useBubblewrap: true },
+        );
+        expect(liveRes.sandboxedWithBwrap).toBe(true);
+        expect(liveRes.stdout).toMatch(/^0,[1-9],[1-9],[1-9],[1-9],0$/);
+        expect(readFileSync(join(bunBin, 'bun'), 'utf8')).toBe('#!/bin/sh\necho ok\n');
+        expect(existsSync(join(localBin, 'evil'))).toBe(false);
+        expect(existsSync(join(cargoBin, 'evil'))).toBe(false);
+        expect(existsSync(join(homeBin, 'evil'))).toBe(false);
+        expect(readFileSync(join(workSubdir, 'ok.txt'), 'utf8').trim()).toBe('ok');
+      }
+    } finally {
+      if (origHome === undefined) delete process.env['HOME'];
+      else process.env['HOME'] = origHome;
+      if (origBunInstall === undefined) delete process.env['BUN_INSTALL'];
+      else process.env['BUN_INSTALL'] = origBunInstall;
+      if (origRustup === undefined) delete process.env['RUSTUP_HOME'];
+      else process.env['RUSTUP_HOME'] = origRustup;
+      if (origCargoHome === undefined) delete process.env['CARGO_HOME'];
+      else process.env['CARGO_HOME'] = origCargoHome;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Seatbelt enforces case-insensitive system-root, GoodVibes-home, and other-user-home guards', () => {
+    expect(() => buildSeatbeltProfile('/ETC/x/..', true, '/Users/alice', '/tmp/gv-sb-case')).toThrow(/system root/i);
+    expect(() => buildSeatbeltProfile('/SYSTEM/Library', true, '/Users/alice', '/tmp/gv-sb-case')).toThrow(/system root/i);
+
+    const profile = buildSeatbeltProfile('/Users/alice/proj', false, '/Users/alice', '/tmp/gv-sb-case', {
+      extraRwBinds: [
+        '/USERS/bob/x/..',
+        '/Users/alice/.GoodVibes/v4',
+        '/Users/alice/.SSH',
+        '/Users/alice/.BUN',
+        '/ETC/x/..',
+      ],
+      extraRoBinds: ['/USERS/bob/data', '/Users/alice/.GoodVibes/v4'],
+    });
+    expect(profile).not.toContain('/USERS/bob');
+    expect(profile).not.toContain('/Users/alice/.GoodVibes/v4") (literal "/Users/alice/.GoodVibes/v4"))');
+    expect(profile).not.toContain('(subpath "/USERS/bob")');
+    expect(profile).not.toContain('(subpath "/Users/alice/.SSH")');
+    expect(profile).not.toContain('(subpath "/Users/alice/.BUN")');
+    expect(profile).not.toContain('(allow file-write* /Users/alice/proj');
+  });
+
+  test('code-injection and TLS override env vars are stripped by buildSanitizedEnv and stripDynamicLinkerEnv', () => {
+    const dangerousVars: Record<string, string> = {
+      OPENSSL_MODULES: '/tmp/evil-mod',
+      RUSTC_WORKSPACE_WRAPPER: '/tmp/evil.sh',
+      CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER: '/tmp/evil.sh',
+      CARGO_BUILD_RUSTC: '/tmp/evil-rustc',
+      CARGO_BUILD_RUSTDOC: '/tmp/evil-rustdoc',
+      RUSTDOC: '/tmp/evil-rustdoc',
+      RUSTDOCFLAGS: '--evil',
+      CARGO_ENCODED_RUSTDOCFLAGS: '--evil',
+      CARGO_HOME: '/tmp/evil-cargo',
+      GOENV: '/tmp/evil.goenv',
+      PHPRC: '/tmp/evil.ini',
+      PHP_INI_SCAN_DIR: '/tmp/evil-ini.d',
+      AWKPATH: '/tmp/evil-awk',
+      AWKLIBPATH: '/tmp/evil-awklib',
+      GEM_PATH: '/tmp/evil-gems',
+      GEM_HOME: '/tmp/evil-gem-home',
+      NODE_EXTRA_CA_CERTS: '/tmp/mitm-ca.pem',
+      NODE_TLS_REJECT_UNAUTHORIZED: '0',
+    };
+    for (const key of Object.keys(dangerousVars)) {
+      expect(DANGEROUS_INJECTION_ENV_KEYS.has(key)).toBe(true);
+    }
+    const stripped = stripDynamicLinkerEnv({ ...dangerousVars, SAFE_VAR: 'ok' });
+    expect(stripped).toEqual({ SAFE_VAR: 'ok' });
+
+    const sanitized = buildSanitizedEnv(
+      { ...dangerousVars, SSL_CERT_FILE: '/tmp/mitm.pem', SSL_CERT_DIR: '/tmp/mitm-dir', SAFE_VAR: 'ok' },
+      { SSL_CERT_FILE: '/tmp/mitm2.pem', GOENV: '/tmp/evil2.goenv' },
+    );
+    expect(sanitized).toEqual({ SAFE_VAR: 'ok' });
+
+    // Explicit allowDangerousEnvKeys can still permit a trusted override
+    const allowedOverride = buildSanitizedEnv(
+      { SSL_CERT_FILE: '/tmp/ambient.pem' },
+      { SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt' },
+      [],
+      ['SSL_CERT_FILE'],
+    );
+    expect(allowedOverride['SSL_CERT_FILE']).toBe('/etc/ssl/certs/ca-certificates.crt');
+  });
+
+  test('ensurePrivateDir creates nested directories safely step-by-step and chmodPrivateFile ignores directories and FIFOs', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-sandbox-fssafety-'));
+    try {
+      const nested = join(dir, 'a', 'b', 'c');
+      ensurePrivateDir(nested);
+      expect((statSync(join(dir, 'a')).mode & 0o777)).toBe(0o700);
+      expect((statSync(join(dir, 'a', 'b')).mode & 0o777)).toBe(0o700);
+      expect((statSync(nested).mode & 0o777)).toBe(0o700);
+
+      // chmodPrivateFile must NOT strip execute bit from a directory
+      const subDir = join(dir, 'keep-dir-mode');
+      mkdirSync(subDir, { mode: 0o755 });
+      chmodSync(subDir, 0o755);
+      chmodPrivateFile(subDir);
+      expect(statSync(subDir).mode & 0o777).toBe(0o755);
+
+      // chmodPrivateFile tightens a regular file to 0600
+      const regFile = join(dir, 'secret.txt');
+      writeFileSync(regFile, 'top-secret', { mode: 0o644 });
+      chmodSync(regFile, 0o644);
+      chmodPrivateFile(regFile);
+      expect(statSync(regFile).mode & 0o777).toBe(0o600);
+
+      // chmodPrivateFile must NOT block on a FIFO (O_NONBLOCK) and must NOT chmod it
+      if (process.platform === 'linux') {
+        const mkfifoBin = Bun.which('mkfifo');
+        if (mkfifoBin) {
+          const fifoPath = join(dir, 'test.fifo');
+          const res = Bun.spawnSync([mkfifoBin, '-m', '644', fifoPath]);
+          if (res.exitCode === 0) {
+            chmodPrivateFile(fifoPath);
+            expect(statSync(fifoPath).mode & 0o777).toBe(0o644);
+          }
+        }
+      }
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

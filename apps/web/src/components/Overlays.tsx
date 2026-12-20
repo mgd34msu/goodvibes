@@ -540,6 +540,7 @@ export function ConnectionGate(props: {
   readonly client?: StepUpRpcClient | null | undefined;
   readonly onStepUpVerified?: ((assertion: string, prompt?: StepUpChallengePrompt) => void | Promise<void>) | undefined;
   readonly onDismissStepUp?: (() => void) | undefined;
+  readonly onDismissPair?: (() => void) | undefined;
   readonly onDismissBlockedExternal?: (() => void) | undefined;
   readonly onReconnect: (wsUrl: string, token: string) => void;
   readonly onReconnectRelay?: ((relay: ParsedRelayPairingPayload, token: string) => void) | undefined;
@@ -562,8 +563,10 @@ export function ConnectionGate(props: {
   const prevClientRef = useRef(props.client);
   const prevModeRef = useRef(mode);
   const prevBlockedNoticeRef = useRef(props.blockedExternalNotice);
+  const prevInitialPairCodeRef = useRef(props.initialPairCode);
   const acceptedExternalWsRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
+  const hasPendingPair = Boolean(props.initialPairCode);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -578,13 +581,14 @@ export function ConnectionGate(props: {
     const prevConnection = prevConnectionRef.current;
     prevConnectionRef.current = props.connection;
     // Only cancel in-flight pairing/boot attempts when transitioning into a live connection
-    // (never on background reconnecting <-> disconnected churn while /api/pair/redeem is in flight).
-    if (prevConnection !== 'connected' && props.connection === 'connected' && !props.blockedExternalNotice) {
+    // (never on background reconnecting <-> disconnected churn while /api/pair/redeem is in flight,
+    // and never when a #pair= handoff link is actively awaiting user redemption).
+    if (prevConnection !== 'connected' && props.connection === 'connected' && !props.blockedExternalNotice && !hasPendingPair) {
       userConnectGenRef.current += 1;
       localBootPollGenRef.current += 1;
       setConnectBusy(false);
     }
-  }, [props.connection, props.blockedExternalNotice]);
+  }, [props.connection, props.blockedExternalNotice, hasPendingPair]);
 
   useEffect(() => {
     if (prevClientRef.current !== props.client) {
@@ -616,9 +620,18 @@ export function ConnectionGate(props: {
   }, [props.stepUpPrompt, props.lastError, props.client]);
 
   useEffect(() => {
+    const prevPairCode = prevInitialPairCodeRef.current;
+    prevInitialPairCodeRef.current = props.initialPairCode;
     if (props.initialPairCode) {
       setMode('pair');
       setPairCode(props.initialPairCode);
+    } else if (prevPairCode) {
+      if (!acceptedExternalWsRef.current) {
+        setWsUrl(safeWsUrlRef.current);
+      }
+      setPairCode('');
+      setQrCrossOriginWarning(false);
+      setBootStatus('');
     }
     if (props.initialDaemonUrl) {
       const nextUrl = defaultBrowserWsUrl(props.initialDaemonUrl);
@@ -658,7 +671,7 @@ export function ConnectionGate(props: {
   }, [effectiveStepUpPrompt]);
 
   useEffect(() => {
-    if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt) {
+    if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt && !hasPendingPair) {
       setWsUrl(safeWsUrlRef.current);
       setToken('');
       setPairCode('');
@@ -666,9 +679,9 @@ export function ConnectionGate(props: {
       setBootStatus('');
       setQrCrossOriginWarning(false);
     }
-  }, [props.connection, props.blockedExternalNotice, effectiveStepUpPrompt]);
+  }, [props.connection, props.blockedExternalNotice, effectiveStepUpPrompt, hasPendingPair]);
 
-  if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt) return null;
+  if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt && !hasPendingPair) return null;
 
   const connectDirect = (): void => {
     userConnectGenRef.current += 1;
@@ -820,6 +833,21 @@ export function ConnectionGate(props: {
             >
               Dismiss &amp; Keep Current Daemon
             </button>
+          ) : props.crossOriginWarning && props.onDismissPair ? (
+            <button
+              type="button"
+              className="gv-btn"
+              onClick={() => {
+                acceptedExternalWsRef.current = null;
+                setWsUrl(safeWsUrlRef.current);
+                setPairCode('');
+                setQrCrossOriginWarning(false);
+                setBootStatus('');
+                props.onDismissPair?.();
+              }}
+            >
+              Dismiss &amp; Keep Current Daemon
+            </button>
           ) : qrCrossOriginWarning ? (
             <button
               type="button"
@@ -837,18 +865,42 @@ export function ConnectionGate(props: {
           ) : null}
         </div>
       )}
-      {(props.connection !== 'connected' || props.blockedExternalNotice) && (
+      {(props.connection !== 'connected' || props.blockedExternalNotice || hasPendingPair) && (
       <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
         <span>
-          <strong>{isAuthError ? 'Disconnected from local daemon' : `Daemon: ${props.connection}`}</strong>
-          {isAuthError
-            ? <> — reconnect locally or sign in with a pairing code</>
-            : props.lastError
-              ? ` — ${props.lastError}`
-              : ''}
+          <strong>
+            {props.connection === 'connected' && hasPendingPair
+              ? 'Pairing handoff ready'
+              : isAuthError
+                ? 'Disconnected from local daemon'
+                : `Daemon: ${props.connection}`}
+          </strong>
+          {props.connection === 'connected' && hasPendingPair
+            ? <> — redeem pairing code below or dismiss to keep your current daemon</>
+            : isAuthError
+              ? <> — reconnect locally or sign in with a pairing code</>
+              : props.lastError
+                ? ` — ${props.lastError}`
+                : ''}
           {bootStatus ? ` · ${bootStatus}` : ''}
         </span>
         <div className="gv-row-wrap">
+          {hasPendingPair && !props.crossOriginWarning && !props.blockedExternalNotice && props.onDismissPair && (
+            <button
+              type="button"
+              className="gv-btn"
+              onClick={() => {
+                acceptedExternalWsRef.current = null;
+                setWsUrl(safeWsUrlRef.current);
+                setPairCode('');
+                setQrCrossOriginWarning(false);
+                setBootStatus('');
+                props.onDismissPair?.();
+              }}
+            >
+              Dismiss &amp; Keep Current Daemon
+            </button>
+          )}
           {canLocalBootstrap && (
             <button
               type="button"

@@ -60,6 +60,18 @@ export interface CreateHarnessApprovalRouterOptions {
   ) => Promise<{ readonly approved: boolean; readonly scope?: ApprovalScope | undefined }>) | undefined;
 }
 
+const HARNESS_COMMAND_INPUT_KEYS: ReadonlySet<string> = new Set([
+  'command',
+  'commandText',
+  'command_text',
+  'cmd',
+  'script',
+  'argv',
+  'args',
+  'cmd_base64',
+  'commands',
+]);
+
 /**
  * Inspect a harness approval payload for unverifiable/malformed/missing shell commands so
  * polymorphic or empty command payloads fail closed before ever reaching `yolo` or `jev-decides`.
@@ -287,6 +299,84 @@ export function detectUnverifiableCommand(
         }
       }
     }
+    const checkArbitraryNestedCommands = (node: unknown, pathPrefix: string, depth: number): string | undefined => {
+      if (node === null || node === undefined) return undefined;
+      if (depth > 4) {
+        if (isPlainObj(node) || Array.isArray(node)) {
+          return `Tool input exceeded command inspection nesting depth limit at "${pathPrefix.replace(/\.$/, '')}" in ${req.toolName} payload`;
+        }
+        return undefined;
+      }
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          const itemErr = checkArbitraryNestedCommands(node[i], `${pathPrefix}[${i}].`, depth + 1);
+          if (itemErr) return itemErr;
+        }
+        return undefined;
+      }
+      if (!isPlainObj(node)) return undefined;
+      if (depth > 0) {
+        for (const cmdKey of HARNESS_COMMAND_INPUT_KEYS) {
+          if (Object.hasOwn(node, cmdKey) && node[cmdKey] !== undefined) {
+            return `Nested "${pathPrefix}${cmdKey}" is not verifiable in ${req.toolName} payload`;
+          }
+        }
+      }
+      for (const [k, v] of Object.entries(node)) {
+        if (depth === 0 && (k === 'metadata' || k === 'subject')) {
+          if (isPlainObj(v)) {
+            for (const [mk, mv] of Object.entries(v)) {
+              if (mk === 'commands' && Array.isArray(mv)) {
+                for (let ci = 0; ci < mv.length; ci += 1) {
+                  const item = mv[ci];
+                  if (isPlainObj(item)) {
+                    for (const [ik, iv] of Object.entries(item)) {
+                      if (ik === 'args' || ik === 'argv') continue;
+                      if (isPlainObj(iv) || Array.isArray(iv)) {
+                        const subErr = checkArbitraryNestedCommands(iv, `${k}.commands[${ci}].${ik}.`, depth + 3);
+                        if (subErr) return subErr;
+                      }
+                    }
+                  }
+                }
+                continue;
+              }
+              if (mk === 'args' || mk === 'argv') continue;
+              if (isPlainObj(mv) || Array.isArray(mv)) {
+                const subErr = checkArbitraryNestedCommands(mv, `${k}.${mk}.`, depth + 2);
+                if (subErr) return subErr;
+              }
+            }
+          }
+          continue;
+        }
+        if (depth === 0 && k === 'commands' && Array.isArray(v)) {
+          for (let ci = 0; ci < v.length; ci += 1) {
+            const item = v[ci];
+            if (isPlainObj(item)) {
+              for (const [ik, iv] of Object.entries(item)) {
+                if (ik === 'args' || ik === 'argv') continue;
+                if (isPlainObj(iv) || Array.isArray(iv)) {
+                  const subErr = checkArbitraryNestedCommands(iv, `commands[${ci}].${ik}.`, depth + 2);
+                  if (subErr) return subErr;
+                }
+              }
+            }
+          }
+          continue;
+        }
+        if (depth === 0 && (k === 'args' || k === 'argv' || k === 'command' || k === 'cmd') && Array.isArray(v)) {
+          continue;
+        }
+        if (isPlainObj(v) || Array.isArray(v)) {
+          const subErr = checkArbitraryNestedCommands(v, `${pathPrefix}${k}.`, depth + 1);
+          if (subErr) return subErr;
+        }
+      }
+      return undefined;
+    };
+    const arbitraryNestedCmdErr = checkArbitraryNestedCommands(rawInput, '', 0);
+    if (arbitraryNestedCmdErr) return arbitraryNestedCmdErr;
     if (isShellLike && !foundValidCommand) {
       return `Missing verifiable command string in ${req.toolName} payload`;
     }
@@ -636,6 +726,17 @@ const STRICT_ISO_DIFF_TIMESTAMP_RE =
 const STRICT_CTIME_DIFF_TIMESTAMP_RE =
   /\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec))\s+(?:\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+\d{4}|\d{4}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?:\s+(?:[A-Z]{2,5}|[+-]\d{2}:?\d{2}))?$/i;
 
+const HARNESS_PATCH_PAYLOAD_KEYS = [
+  'patch',
+  'patches',
+  'patchText',
+  'patch_text',
+  'unifiedDiff',
+  'unified_diff',
+] as const;
+
+const HARNESS_PATCH_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(HARNESS_PATCH_PAYLOAD_KEYS);
+
 const NESTED_PATCH_TEXT_KEYS = [
   'diff',
   'content',
@@ -647,6 +748,10 @@ const NESTED_PATCH_TEXT_KEYS = [
   'body',
   'value',
 ] as const;
+
+const isTripleStarHeader = (line: string): boolean => /^\*\*\*[ \t]/.test(line);
+const isTripleMinusHeader = (line: string): boolean => /^---[ \t]/.test(line);
+const isTriplePlusHeader = (line: string): boolean => /^\+\+\+[ \t]/.test(line);
 
 function stripStrictDiffTimestamp(candidate: string): string {
   return candidate
@@ -779,7 +884,7 @@ function extractPatchTargetsForApproval(
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    if (/^GIT binary patch\b/.test(line) || /^Binary files /.test(line)) {
+    if (/^GIT binary patch\b/.test(line) || /^Binary files[ \t]/.test(line)) {
       sawHeader = true;
       unverifiableReason ??= 'Unverifiable binary patch payload';
       continue;
@@ -803,11 +908,11 @@ function extractPatchTargetsForApproval(
     if (/^\*\*\* \d+(?:,\d+)? \*{4}\s*$/.test(line)) {
       continue;
     }
-    if (line.startsWith('*** ')) {
+    if (isTripleStarHeader(line)) {
       sawHeader = true;
       recordTarget(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
       const nextLine = lines[i + 1];
-      if (nextLine !== undefined && nextLine.startsWith('--- ')) {
+      if (nextLine !== undefined && isTripleMinusHeader(nextLine)) {
         recordTarget(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
         i += 1;
       }
@@ -819,10 +924,10 @@ function extractPatchTargetsForApproval(
       recordTarget(indexMatch[1] ?? '', { allowDiffMeta: false, allowDevNull: false });
       continue;
     }
-    if (line.startsWith('diff --git ')) {
+    if (/^diff --git[ \t]/.test(line)) {
       sawHeader = true;
       const rest = line.slice('diff --git '.length);
-      const diffGitMatch = /^a\/(\S+) b\/(\S+)$/.exec(rest);
+      const diffGitMatch = /^a\/(\S+)[ \t]+b\/(\S+)$/.exec(rest);
       if (diffGitMatch && !diffGitMatch[1]!.includes('"') && !diffGitMatch[2]!.includes('"')) {
         recordTarget(`a/${diffGitMatch[1]!}`, { stripPrefix: 'a/', allowDiffMeta: false, allowDevNull: false });
         recordTarget(`b/${diffGitMatch[2]!}`, { stripPrefix: 'b/', allowDiffMeta: false, allowDevNull: false });
@@ -834,15 +939,15 @@ function extractPatchTargetsForApproval(
       }
       continue;
     }
-    const renameMatch = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
+    const renameMatch = /^(?:rename|copy)[ \t]+(?:from|to)[ \t]+(.+)$/.exec(line);
     if (renameMatch) {
       sawHeader = true;
       recordTarget(renameMatch[1] ?? '', { allowDiffMeta: false, allowDevNull: false });
       continue;
     }
-    if (line.startsWith('--- ')) {
+    if (isTripleMinusHeader(line)) {
       const nextLine = lines[i + 1];
-      if (nextLine !== undefined && nextLine.startsWith('+++ ')) {
+      if (nextLine !== undefined && isTriplePlusHeader(nextLine)) {
         sawHeader = true;
         recordTarget(line.slice(4), { stripPrefix: 'a/', allowDiffMeta: true, allowDevNull: true });
         recordTarget(nextLine.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
@@ -860,7 +965,7 @@ function extractPatchTargetsForApproval(
       }
       continue;
     }
-    if (line.startsWith('+++ ') && (!sawApplyPatchHeader || !inApplyPatchHunk)) {
+    if (isTriplePlusHeader(line) && (!sawApplyPatchHeader || !inApplyPatchHunk)) {
       sawHeader = true;
       recordTarget(line.slice(4), { stripPrefix: 'b/', allowDiffMeta: true, allowDevNull: true });
     }
@@ -920,6 +1025,23 @@ export function extractHarnessApprovalTargets(input: {
       if (t && !targetPaths.includes(t)) targetPaths.push(t);
     }
   };
+  const visitArray = (arr: readonly unknown[], depth: number): number => {
+    if (depth > 4) {
+      if (arr.length > 0) {
+        unverifiableReason ??= 'Tool input exceeded path inspection nesting depth limit';
+      }
+      return 0;
+    }
+    let foundCount = 0;
+    for (const item of arr) {
+      if (isPlainRecord(item)) {
+        foundCount += visitPaths(item, depth + 1);
+      } else if (Array.isArray(item)) {
+        foundCount += visitArray(item, depth + 1);
+      }
+    }
+    return foundCount;
+  };
   const visitPaths = (obj: Readonly<Record<string, unknown>>, depth: number): number => {
     if (depth > 4) {
       if (Object.keys(obj).length > 0) {
@@ -928,6 +1050,7 @@ export function extractHarnessApprovalTargets(input: {
       return 0;
     }
     let foundCount = 0;
+    const handledContainerKeys = new Set<string>();
     const addPathCounted = (p: unknown): void => {
       if (typeof p === 'string') {
         const t = p.trim();
@@ -991,10 +1114,13 @@ export function extractHarnessApprovalTargets(input: {
       ...(skipPatternAsPath ? [] : ['patterns']),
     ]) {
       if (Array.isArray(obj[k])) {
+        handledContainerKeys.add(k);
         for (const item of obj[k] as unknown[]) {
           if (typeof item === 'string') addPathCounted(item);
           else if (item && typeof item === 'object' && !Array.isArray(item)) {
             foundCount += visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
+          } else if (Array.isArray(item)) {
+            foundCount += visitArray(item, depth + 1);
           }
         }
       }
@@ -1002,17 +1128,17 @@ export function extractHarnessApprovalTargets(input: {
     for (const k of ['locations', 'edits', 'file_ops', 'notebook_operations', 'file_changes', 'fileChanges']) {
       const container = obj[k];
       if (Array.isArray(container)) {
-        for (const item of container as unknown[]) {
-          if (item && typeof item === 'object' && !Array.isArray(item)) {
-            foundCount += visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
-          }
-        }
+        handledContainerKeys.add(k);
+        foundCount += visitArray(container, depth + 1);
       } else if (container && typeof container === 'object') {
+        handledContainerKeys.add(k);
         foundCount += visitPaths(container as Readonly<Record<string, unknown>>, depth + 1);
       }
     }
-    for (const pk of ['patch', 'patches'] as const) {
+    for (const pk of HARNESS_PATCH_PAYLOAD_KEYS) {
       const pVal = obj[pk];
+      if (pVal === undefined || pVal === null) continue;
+      handledContainerKeys.add(pk);
       const extractPatchObject = (rec: Readonly<Record<string, unknown>>, pDepth: number): number => {
         if (pDepth > 4) {
           unverifiableReason ??= `Patch payload "${pk}" exceeded nesting depth limit`;
@@ -1020,6 +1146,7 @@ export function extractHarnessApprovalTargets(input: {
         }
         let subCount = visitPaths(rec, depth + 1);
         for (const textKey of NESTED_PATCH_TEXT_KEYS) {
+          if (HARNESS_PATCH_PAYLOAD_KEY_SET.has(textKey)) continue;
           const tv = rec[textKey];
           if (typeof tv === 'string' && tv.trim().length > 0) {
             const parsedPatch = extractPatchTargetsForApproval(tv);
@@ -1082,16 +1209,11 @@ export function extractHarnessApprovalTargets(input: {
           return 0;
         }
       };
-      if (pVal !== undefined && pVal !== null) {
-        foundCount += extractPatchStrings(pVal, 0, false);
-      }
+      foundCount += extractPatchStrings(pVal, 0, false);
     }
     if (Array.isArray(obj['commands'])) {
-      for (const item of obj['commands'] as unknown[]) {
-        if (item && typeof item === 'object' && !Array.isArray(item)) {
-          foundCount += visitPaths(item as Readonly<Record<string, unknown>>, depth + 1);
-        }
-      }
+      handledContainerKeys.add('commands');
+      foundCount += visitArray(obj['commands'], depth + 1);
     }
     const perms = obj['permissions'];
     if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
@@ -1108,10 +1230,12 @@ export function extractHarnessApprovalTargets(input: {
         }
       }
     }
-    for (const nestedKey of ['metadata', 'subject'] as const) {
-      const nested = obj[nestedKey];
-      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-        foundCount += visitPaths(nested as Readonly<Record<string, unknown>>, depth + 1);
+    for (const [key, val] of Object.entries(obj)) {
+      if (handledContainerKeys.has(key)) continue;
+      if (isPlainRecord(val)) {
+        foundCount += visitPaths(val, depth + 1);
+      } else if (Array.isArray(val)) {
+        foundCount += visitArray(val, depth + 1);
       }
     }
     return foundCount;
@@ -1127,6 +1251,37 @@ export function extractHarnessApprovalTargets(input: {
     ...(normalizedRawInput !== undefined ? { normalizedRawInput } : {}),
     ...(unverifiableReason !== undefined ? { unverifiableReason } : {}),
   };
+}
+
+/**
+ * Detect whether a harness `rawInput` carries any shell-command payload key across arbitrary
+ * nested plain objects and arrays up to depth 4 (failing closed when nesting depth > 4).
+ */
+export function hasRawInputCommandPayload(rawInput: unknown): boolean {
+  if (!isPlainRecord(rawInput)) return false;
+  const checkNode = (node: unknown, depth: number): boolean => {
+    if (node === null || node === undefined) return false;
+    if (depth > 4) {
+      return isPlainRecord(node) || Array.isArray(node);
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (checkNode(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    if (!isPlainRecord(node)) return false;
+    for (const k of HARNESS_COMMAND_INPUT_KEYS) {
+      if (Object.hasOwn(node, k) && node[k] !== undefined) return true;
+    }
+    for (const val of Object.values(node)) {
+      if ((isPlainRecord(val) || Array.isArray(val)) && checkNode(val, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return checkNode(rawInput, 0);
 }
 
 const HARNESS_WRITE_PAYLOAD_KEYS = [
@@ -1186,8 +1341,9 @@ export function hasHarnessWritePayload(rawInput: unknown): boolean {
         if (!Array.isArray(v) || v.length > 0) return true;
       }
     }
-    if (Object.hasOwn(node, 'patch') && hasPatchPayload(node['patch'])) return true;
-    if (Object.hasOwn(node, 'patches') && hasPatchPayload(node['patches'])) return true;
+    for (const pk of HARNESS_PATCH_PAYLOAD_KEYS) {
+      if (Object.hasOwn(node, pk) && hasPatchPayload(node[pk])) return true;
+    }
     for (const val of Object.values(node)) {
       if ((isPlainRecord(val) || Array.isArray(val)) && checkNode(val, depth + 1)) {
         return true;
@@ -1249,9 +1405,10 @@ export function evaluateHostedHarnessPolicyDeny(input: {
     ...extractExtraCommandTextCandidates(input.req.rawInput),
   ])];
   const carriesWritePayload = hasHarnessWritePayload(input.req.rawInput);
+  const carriesCommandPayload = allCmds.length > 0 || hasRawInputCommandPayload(input.req.rawInput);
   const effectiveRisk: RiskClass = resolveEffectiveHarnessRiskClass(
     input.req.riskClass,
-    allCmds.length > 0,
+    carriesCommandPayload,
     carriesWritePayload,
   );
   const effectiveParty = resolveEffectiveTurnInputParty(input.turnInputParty);
@@ -1262,26 +1419,25 @@ export function evaluateHostedHarnessPolicyDeny(input: {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const candidateCwds = new Set<string>([input.workspaceRoot]);
   if (input.req.rawInput) {
-    const visitCwd = (obj: Readonly<Record<string, unknown>>, depth: number): void => {
-      if (depth > 3) return;
+    const visitCwd = (node: unknown, depth: number): void => {
+      if (depth > 4 || node === null || node === undefined) return;
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          visitCwd(item, depth + 1);
+        }
+        return;
+      }
+      if (!isPlainRecord(node)) return;
       for (const k of ['cwd', 'working_dir', 'workingDirectory'] as const) {
-        const v = obj[k];
+        const v = node[k];
         if (typeof v === 'string' && v.trim()) {
           const norm = normalizeCandidatePath(v, input.workspaceRoot, homeDir);
           if (norm) candidateCwds.add(norm);
         }
       }
-      if (Array.isArray(obj['commands'])) {
-        for (const item of obj['commands'] as unknown[]) {
-          if (item && typeof item === 'object' && !Array.isArray(item)) {
-            visitCwd(item as Readonly<Record<string, unknown>>, depth + 1);
-          }
-        }
-      }
-      for (const nk of ['metadata', 'subject'] as const) {
-        const sub = obj[nk];
-        if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
-          visitCwd(sub as Readonly<Record<string, unknown>>, depth + 1);
+      for (const val of Object.values(node)) {
+        if (isPlainRecord(val) || Array.isArray(val)) {
+          visitCwd(val, depth + 1);
         }
       }
     };
@@ -1396,9 +1552,10 @@ export function createHarnessApprovalRouter(options: CreateHarnessApprovalRouter
       // 3. Never downgrade write/admin/network/file-change/permissions to 'read' or clobber write payloads to 'exec';
       //    elevate write payloads to 'write' and read+commands to 'exec'.
       const carriesWritePayload = hasHarnessWritePayload(req.rawInput);
+      const carriesCommandPayload = allCmds.length > 0 || hasRawInputCommandPayload(req.rawInput);
       const effectiveRisk: RiskClass = resolveEffectiveHarnessRiskClass(
         req.riskClass,
-        allCmds.length > 0,
+        carriesCommandPayload,
         carriesWritePayload,
       );
 

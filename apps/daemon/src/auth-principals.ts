@@ -4,15 +4,29 @@ import { realpathSync } from 'node:fs';
 import { homedir, networkInterfaces, userInfo } from 'node:os';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
 import {
+  autonomyLevelToPermissionMode,
+  AutonomyLevelSchema,
+  getAutonomyLevelSpec,
   PermissionModeSchema,
+  permissionModeToAutonomyLevel,
+  type AutonomyLevel,
   type EventDomain,
   type GoodVibesModule,
   type PermissionMode,
   type RiskClass,
   type RpcMethodRegistration,
+  type SessionRecord,
 } from '@goodvibes/contracts';
-import { computeFleetAggregateUsage, type FleetCoordinator, type FleetProcessNode, type ProcessCostSource, type ProcessCostState, type ProcessUsage } from '@goodvibes/fleet';
-import type { EventSink, KernelWsHub, WebSocketOutbox } from '@goodvibes/kernel';
+import {
+  computeFleetAggregateUsage,
+  type FleetCoordinator,
+  type FleetProcessNode,
+  type FleetReadFilterOptions,
+  type ProcessCostSource,
+  type ProcessCostState,
+  type ProcessUsage,
+} from '@goodvibes/fleet';
+import type { EventSink, KernelWsHub, SessionEngine, WebSocketOutbox } from '@goodvibes/kernel';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { PeerLinkStore } from '@goodvibes/mod-peer-links';
 import {
@@ -22,7 +36,7 @@ import {
   type RemoteAccessService,
 } from '@goodvibes/mod-remote-access';
 import type { PolicyGate } from '@goodvibes/policy';
-import { redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
@@ -914,6 +928,255 @@ export function sanitizeSnapshotForPrincipal(
     return redactValue(out, 'export', effectiveCtx) as ReturnType<EventSink['getShellSnapshot']>;
   }
   return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as ReturnType<EventSink['getShellSnapshot']>;
+}
+
+/**
+ * Build a principal-scoped Fleet read filter used consistently across `fleet.list`,
+ * `fleet.inspect`, `fleet.archive`, and `fleet.status`.
+ */
+export function buildFleetReadFilterForPrincipal(
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): FleetReadFilterOptions {
+  const isPeer = isPeerPrincipal(principal);
+  const isRestricted = isRestrictedDevicePrincipal(principal);
+  const effectiveCtx =
+    redactionContext
+    ?? (principal ? principalRedactionProviders.get(principal)?.() : undefined)
+    ?? buildDefaultExportRedactionContext();
+  return {
+    isPeer,
+    hideApprovalDetails: isRestricted,
+    ...(principal?.sessionId ? { sessionId: principal.sessionId } : {}),
+    redactText: isRestricted
+      ? (text: string) => redactExportText(text, effectiveCtx)
+      : (text: string) => redactLocalText(text, effectiveCtx.secretValues),
+  };
+}
+
+/**
+ * Sanitize and redact a `SessionRecord` according to caller principal boundaries:
+ * strips host `worktreePath` for peer links, applies export-tier redaction for restricted
+ * devices, and local secret redaction for owners.
+ */
+export function sanitizeSessionRecordForPrincipal(
+  session: SessionRecord,
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): SessionRecord {
+  const isPeer = isPeerPrincipal(principal);
+  const isRestricted = isRestrictedDevicePrincipal(principal);
+  const stripped: SessionRecord = isPeer
+    ? (() => {
+        const { worktreePath: _wt, ...rest } = session;
+        return rest;
+      })()
+    : session;
+  const effectiveCtx =
+    redactionContext
+    ?? (principal ? principalRedactionProviders.get(principal)?.() : undefined)
+    ?? buildDefaultExportRedactionContext();
+  if (isRestricted) {
+    return redactValue(stripped, 'export', effectiveCtx) as SessionRecord;
+  }
+  return redactValue(stripped, 'local', { secretValues: effectiveCtx.secretValues }) as SessionRecord;
+}
+
+/**
+ * Sanitize and redact a `SessionDetail` payload according to caller principal boundaries.
+ */
+export function sanitizeSessionDetailForPrincipal(
+  detail: NonNullable<ReturnType<EventSink['getSessionDetail']>>,
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): NonNullable<ReturnType<EventSink['getSessionDetail']>> {
+  const isPeer = isPeerPrincipal(principal);
+  const isRestricted = isRestrictedDevicePrincipal(principal);
+  const out = isPeer
+    ? {
+        ...detail,
+        session: (() => {
+          const { worktreePath: _wt, ...rest } = detail.session;
+          return rest;
+        })(),
+      }
+    : detail;
+  const effectiveCtx =
+    redactionContext
+    ?? (principal ? principalRedactionProviders.get(principal)?.() : undefined)
+    ?? buildDefaultExportRedactionContext();
+  if (isRestricted) {
+    return redactValue(out, 'export', effectiveCtx) as NonNullable<ReturnType<EventSink['getSessionDetail']>>;
+  }
+  return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as NonNullable<ReturnType<EventSink['getSessionDetail']>>;
+}
+
+export const SESSION_CEILING_SETTING_PREFIX = 'session.ceiling.';
+export const LOCAL_EMBEDDINGS_KEY_BINDING_SETTING = 'local.embeddings.apiKeyBinding';
+export const LOCAL_EMBEDDINGS_REPLICATED_SETTING = 'local.embeddings.fromCluster';
+
+export interface SessionCeilingRecord {
+  readonly permissionCeiling?: PermissionMode | undefined;
+  readonly autonomyCeiling?: AutonomyLevel | undefined;
+}
+
+const PERMISSION_MODE_RANK: Readonly<Record<PermissionMode, number>> = {
+  plan: 0,
+  ask: 1,
+  'jev-decides': 2,
+  'just-vibes': 3,
+  yolo: 4,
+};
+
+export function intersectPermissionModes(a: PermissionMode, b: PermissionMode): PermissionMode {
+  return PERMISSION_MODE_RANK[a] <= PERMISSION_MODE_RANK[b] ? a : b;
+}
+
+export function intersectAutonomyLevels(a: AutonomyLevel, b: AutonomyLevel): AutonomyLevel {
+  return getAutonomyLevelSpec(a).index <= getAutonomyLevelSpec(b).index ? a : b;
+}
+
+export function readSessionCeiling(sink: EventSink, sessionId: string): SessionCeilingRecord | undefined {
+  if (sink.isClosed()) return undefined;
+  const raw = sink.getSetting<unknown>(`${SESSION_CEILING_SETTING_PREFIX}${sessionId}`, null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const perm = PermissionModeSchema.safeParse(rec['permissionCeiling']);
+  const auto = AutonomyLevelSchema.safeParse(rec['autonomyCeiling']);
+  if (!perm.success && !auto.success) return undefined;
+  return {
+    ...(perm.success ? { permissionCeiling: perm.data } : {}),
+    ...(auto.success ? { autonomyCeiling: auto.data } : {}),
+  };
+}
+
+export function writeSessionCeiling(
+  sink: EventSink,
+  sessionId: string,
+  ceiling: SessionCeilingRecord | undefined,
+): void {
+  if (sink.isClosed()) return;
+  const key = `${SESSION_CEILING_SETTING_PREFIX}${sessionId}`;
+  if (!ceiling || (ceiling.permissionCeiling === undefined && ceiling.autonomyCeiling === undefined)) {
+    sink.deleteSetting(key);
+    return;
+  }
+  sink.setSetting(key, {
+    ...(ceiling.permissionCeiling !== undefined ? { permissionCeiling: ceiling.permissionCeiling } : {}),
+    ...(ceiling.autonomyCeiling !== undefined ? { autonomyCeiling: ceiling.autonomyCeiling } : {}),
+  });
+}
+
+export function deleteSessionCeiling(sink: EventSink, sessionId: string): void {
+  if (sink.isClosed()) return;
+  sink.deleteSetting(`${SESSION_CEILING_SETTING_PREFIX}${sessionId}`);
+}
+
+/**
+ * Re-clamp a ceiling-bound (or peer/non-owner) session's materialized `session.overrides.<id>`
+ * against the live global `permissions.mode` / `autonomy.level` so non-admin and peer ceilings
+ * act as dynamic upper bounds rather than pinning permissive modes across global lockdown.
+ * Returns `true` if `session.overrides.<id>` changed.
+ */
+export function reclampSessionCeilingForLiveGlobal(
+  sink: EventSink,
+  engine: SessionEngine,
+  policy: PolicyGate,
+  sessionId: string,
+  isPeerExposed = false,
+): boolean {
+  if (sink.isClosed()) return false;
+  const existing = engine.getSessionOverrides(sessionId);
+  const ceiling = readSessionCeiling(sink, sessionId);
+  const isNonOwner = isPeerExposed || existing?.turnInputParty?.party === 'other';
+  if (!ceiling && !isNonOwner) {
+    return false;
+  }
+  const hostMode = policy.clampPermissionMode(
+    sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+  );
+  const hostAutonomy = policy.clampAutonomyLevel(sink.getAutonomyLevel());
+
+  let nextPerm: PermissionMode | undefined;
+  let nextAutonomy: AutonomyLevel | undefined;
+
+  if (ceiling) {
+    if (ceiling.permissionCeiling !== undefined) {
+      nextPerm = intersectPermissionModes(hostMode, ceiling.permissionCeiling);
+    } else if (existing?.permissionMode !== undefined) {
+      nextPerm = intersectPermissionModes(hostMode, existing.permissionMode);
+    }
+    if (ceiling.autonomyCeiling !== undefined) {
+      nextAutonomy = intersectAutonomyLevels(hostAutonomy, ceiling.autonomyCeiling);
+    } else if (nextPerm !== undefined) {
+      nextAutonomy = intersectAutonomyLevels(hostAutonomy, permissionModeToAutonomyLevel(nextPerm));
+    } else if (existing?.autonomyLevel !== undefined) {
+      nextAutonomy = intersectAutonomyLevels(hostAutonomy, existing.autonomyLevel);
+    }
+    if (
+      nextPerm !== undefined
+      && nextAutonomy !== undefined
+      && autonomyLevelToPermissionMode(nextAutonomy) !== nextPerm
+    ) {
+      const modeAutonomy = permissionModeToAutonomyLevel(nextPerm);
+      if (getAutonomyLevelSpec(modeAutonomy).index < getAutonomyLevelSpec(nextAutonomy).index) {
+        nextAutonomy = modeAutonomy;
+      }
+    }
+  } else {
+    // Legacy peer/non-owner session without explicit `session.ceiling.<id>` row:
+    // clamp any materialized permissive override strictly downward to live host mode/autonomy.
+    if (existing?.permissionMode !== undefined) {
+      nextPerm = intersectPermissionModes(hostMode, existing.permissionMode);
+    }
+    if (existing?.autonomyLevel !== undefined) {
+      nextAutonomy = intersectAutonomyLevels(hostAutonomy, existing.autonomyLevel);
+    }
+    if (
+      nextPerm !== undefined
+      && nextAutonomy !== undefined
+      && autonomyLevelToPermissionMode(nextAutonomy) !== nextPerm
+    ) {
+      const modeAutonomy = permissionModeToAutonomyLevel(nextPerm);
+      if (getAutonomyLevelSpec(modeAutonomy).index < getAutonomyLevelSpec(nextAutonomy).index) {
+        nextAutonomy = modeAutonomy;
+      }
+    }
+  }
+
+  if (nextPerm === existing?.permissionMode && nextAutonomy === existing?.autonomyLevel) {
+    return false;
+  }
+
+  const updated = {
+    ...(existing ?? {}),
+    ...(nextPerm !== undefined ? { permissionMode: nextPerm } : {}),
+    ...(nextAutonomy !== undefined ? { autonomyLevel: nextAutonomy } : {}),
+  };
+  engine.setSessionOverrides(sessionId, updated);
+  return true;
+}
+
+/**
+ * Re-clamp all live sessions that have a dynamic ceiling or peer/non-owner bound
+ * against the live global `permissions.mode` / `autonomy.level`.
+ * Returns the set of session IDs whose effective overrides changed.
+ */
+export function reclampAllSessionCeilingsForLiveGlobal(
+  sink: EventSink,
+  engine: SessionEngine,
+  policy: PolicyGate,
+  isPeerExposedFn?: (sessionId: string) => boolean,
+): Set<string> {
+  const changed = new Set<string>();
+  if (sink.isClosed()) return changed;
+  for (const s of sink.listSessions()) {
+    if (s.status === 'closed') continue;
+    if (reclampSessionCeilingForLiveGlobal(sink, engine, policy, s.id, isPeerExposedFn?.(s.id) ?? false)) {
+      changed.add(s.id);
+    }
+  }
+  return changed;
 }
 
 export const ADMIN_ONLY_RPC_METHODS = new Set([

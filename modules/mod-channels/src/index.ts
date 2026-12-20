@@ -147,9 +147,10 @@ function maskSingleChannelUrl(rawUrl: string): string {
   }
   try {
     const u = new URL(rawUrl);
+    const origin = u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : `${u.protocol}//${u.host}`;
     const maskedPath = u.pathname && u.pathname !== '/' ? '/[REDACTED]' : '';
     const maskedSearch = u.search ? '?[REDACTED]' : '';
-    return `${u.origin}${maskedPath}${maskedSearch}`;
+    return `${origin}${maskedPath}${maskedSearch}`;
   } catch {
     return rawUrl;
   }
@@ -201,10 +202,10 @@ function extractTargetSecrets(target: string): string[] {
 
 function maskChannelTarget(target: string, extraSecrets?: readonly string[]): string {
   const trimmed = target.trim();
-  if (/^https?:\/\/\S+$/i.test(trimmed)) {
+  if (/^(?:https?|wss?):\/\/\S+$/i.test(trimmed)) {
     return redactLocalText(maskSingleChannelUrl(trimmed), extraSecrets);
   }
-  const maskedUrls = target.replace(/https?:\/\/[^\s"'<>)\]}]+/gi, (match) => {
+  const maskedUrls = target.replace(/(?:https?|wss?):\/\/[^\s"'<>)\]}]+/gi, (match) => {
     const trailing = match.match(/[.,;:!?]+$/)?.[0] ?? '';
     const candidate = trailing ? match.slice(0, -trailing.length) : match;
     return `${maskSingleChannelUrl(candidate)}${trailing}`;
@@ -1254,7 +1255,12 @@ export class ChannelManager {
         this.slackSockets.delete(channelId);
       }
       await Promise.resolve(client.stop()).catch(() => {});
-      throw err;
+      const errorSecrets = [
+        ...(this.extraSecrets() ?? []),
+        ...extractTargetSecrets(profile.target),
+        ...(appToken.length >= 4 ? [appToken] : []),
+      ];
+      throw new Error(maskChannelTarget(err instanceof Error ? err.message : String(err), errorSecrets));
     }
     if (this.disposed || this.slackStartGen.get(channelId) !== gen) {
       if (this.slackSockets.get(channelId) === client) {
@@ -1333,7 +1339,12 @@ export class ChannelManager {
         this.discordGateways.delete(channelId);
       }
       await Promise.resolve(gw.stop()).catch(() => {});
-      throw err;
+      const errorSecrets = [
+        ...(this.extraSecrets() ?? []),
+        ...extractTargetSecrets(profile.target),
+        ...(botToken.length >= 4 ? [botToken] : []),
+      ];
+      throw new Error(maskChannelTarget(err instanceof Error ? err.message : String(err), errorSecrets));
     }
     if (this.disposed || this.discordStartGen.get(channelId) !== gen) {
       if (this.discordGateways.get(channelId) === gw) {
@@ -1452,7 +1463,12 @@ export class ChannelManager {
         this.ntfySubscribers.delete(channelId);
       }
       await Promise.resolve(sub.stop()).catch(() => {});
-      throw err;
+      const errorSecrets = [
+        ...(this.extraSecrets() ?? []),
+        ...extractTargetSecrets(profile.target),
+        ...(accessToken && accessToken.length >= 4 ? [accessToken] : []),
+      ];
+      throw new Error(maskChannelTarget(err instanceof Error ? err.message : String(err), errorSecrets));
     }
     if (this.disposed || this.ntfyStartGen.get(channelId) !== gen) {
       if (this.ntfySubscribers.get(channelId) === sub) {

@@ -2954,4 +2954,91 @@ describe('mod-channels', () => {
       db.close();
     }
   });
+
+  test('masks secret ntfy URLs, Slack Socket Mode ticket URLs, and Discord bot tokens on subscriber/socket/gateway startup errors', async () => {
+    const db = new Database(':memory:');
+    const secretTopic = 'private-owner-topic-991122';
+    const secretQueryAuth = 'ntfy-query-secret-443322';
+    const secretTicket = 'slack-ws-ticket-778899';
+    const slackAppTok = ['xapp', '1', 'A0123456789', '0000000000000', 'slackappsocketsecret99'].join('-');
+    const discordBotTok = 'discord-gateway-secret-token-5566';
+    const ntfyAccessTok = 'ntfy-bearer-secret-token-3344';
+
+    const mgr = new ChannelManager(db, undefined, undefined, {
+      secretResolver: (k) => {
+        if (k === 'SLACK_APP_TOKEN') return slackAppTok;
+        if (k === 'DISCORD_BOT_TOKEN') return discordBotTok;
+        if (k === 'NTFY_ACCESS_TOKEN') return ntfyAccessTok;
+        if (k === 'NTFY_SERVER_URL') return 'https://ntfy.example.test';
+        return undefined;
+      },
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('ntfy.example.test')) {
+          throw new Error(`connect ECONNREFUSED ${url} (token=${ntfyAccessTok})`);
+        }
+        if (url.includes('apps.connections.open')) {
+          return Response.json({
+            ok: true,
+            url: `wss://wss-primary.slack.com/link/?ticket=${secretTicket}&app_id=A01`,
+          });
+        }
+        if (url.includes('discord.com/api/v10/gateway/bot')) {
+          throw new Error(`gateway lookup failed for ${url} auth=${discordBotTok}`);
+        }
+        return new Response('not found', { status: 404 });
+      }) as unknown as typeof fetch,
+      webSocketFactory: (url: string) => {
+        throw new Error(`WebSocket handshake failed for ${url} (${slackAppTok})`);
+      },
+    });
+
+    try {
+      const ntfyProf = mgr.upsertProfile({
+        kind: 'ntfy',
+        label: 'Private Ntfy',
+        target: `https://ntfy.example.test/${secretTopic}?auth=${secretQueryAuth}`,
+      });
+      const slackProf = mgr.upsertProfile({
+        kind: 'slack',
+        label: 'Ops Slack',
+        target: 'C01234567',
+      });
+      const discordProf = mgr.upsertProfile({
+        kind: 'discord',
+        label: 'Ops Discord',
+        target: '123456789012345678',
+      });
+
+      try {
+        await mgr.startNtfySubscriber(ntfyProf.id);
+        throw new Error('expected ntfy startup failure');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        expect(msg).not.toContain(secretTopic);
+        expect(msg).not.toContain(secretQueryAuth);
+        expect(msg).not.toContain(ntfyAccessTok);
+      }
+
+      try {
+        await mgr.startSlackSocketMode(slackProf.id);
+        throw new Error('expected slack startup failure');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        expect(msg).not.toContain(secretTicket);
+        expect(msg).not.toContain(slackAppTok);
+      }
+
+      try {
+        await mgr.startDiscordGateway(discordProf.id);
+        throw new Error('expected discord startup failure');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        expect(msg).not.toContain(discordBotTok);
+      }
+    } finally {
+      mgr.dispose();
+      db.close();
+    }
+  });
 });

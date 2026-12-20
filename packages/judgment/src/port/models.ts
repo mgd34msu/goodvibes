@@ -61,12 +61,14 @@ export function createModelCatalog(input: JudgmentConfig): ModelCatalog {
         );
         (timer as unknown as { unref?: () => void }).unref?.();
         const signal = config.signal ? AbortSignal.any([timeoutController.signal, config.signal]) : timeoutController.signal;
-        const rawCleanBase = config.endpoint.baseURL.replace(/\/+$/, '');
-        const cleanBase = rawCleanBase.endsWith('/chat/completions')
-          ? rawCleanBase.slice(0, -'/chat/completions'.length).replace(/\/+$/, '')
-          : rawCleanBase;
-        const modelsPath = cleanBase.endsWith('/v1') ? '/models' : '/v1/models';
-        const catalogConfig = cleanBase === rawCleanBase
+        const parsedBase = new URL(config.endpoint.baseURL);
+        const cleanPath = parsedBase.pathname.replace(/\/+$/, '');
+        const strippedPath = cleanPath.endsWith('/chat/completions')
+          ? cleanPath.slice(0, -'/chat/completions'.length).replace(/\/+$/, '')
+          : cleanPath;
+        const modelsPath = strippedPath.endsWith('/v1') ? '/models' : '/v1/models';
+        const cleanBase = `${parsedBase.origin}${strippedPath}`;
+        const catalogConfig = strippedPath === cleanPath
           ? config
           : { ...config, endpoint: { ...config.endpoint, baseURL: cleanBase } };
         const result = await requestWithoutDeadline(catalogConfig, 'GET', modelsPath, signal);

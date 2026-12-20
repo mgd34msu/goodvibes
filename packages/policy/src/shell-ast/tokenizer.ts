@@ -56,7 +56,84 @@ export const STANDALONE_REDIRECT_OPERATORS: ReadonlySet<string> = new Set([
 
 export const REDIRECT_FD_PREFIX_RE = /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\r\n]+\])?\})/;
 
+const FD_REDIR_OPS = ['<<-', '<<<', '>>', '<<', '<>', '>|', '>&', '<&', '>', '<'] as const;
+
+function matchNamedFdPrefixLength(
+  input: string,
+  start: number,
+): { readonly end: number; readonly varName: string; readonly rawSubscript?: string | undefined } | null {
+  if (input[start] !== '{') return null;
+  let j = start + 1;
+  if (j >= input.length || !/[A-Za-z_]/.test(input[j]!)) return null;
+  const nameStart = j;
+  j += 1;
+  while (j < input.length && /[A-Za-z0-9_]/.test(input[j]!)) j += 1;
+  const varName = input.slice(nameStart, j);
+  let rawSubscript: string | undefined;
+  if (input[j] === '[') {
+    const close = findBalancedBracketSubscriptClose(input, j);
+    if (close < 0 || close === j + 1) return null;
+    rawSubscript = input.slice(j + 1, close);
+    j = close + 1;
+  }
+  if (input[j] !== '}') return null;
+  return {
+    end: j + 1,
+    varName,
+    ...(rawSubscript !== undefined ? { rawSubscript } : {}),
+  };
+}
+
+export function extractNamedFdRedirectParts(
+  tok: string,
+): { readonly varName: string; readonly rawSubscript?: string | undefined; readonly operator: string } | null {
+  const matched = matchNamedFdPrefixLength(tok, 0);
+  if (!matched) return null;
+  return {
+    varName: matched.varName,
+    ...(matched.rawSubscript !== undefined ? { rawSubscript: matched.rawSubscript } : {}),
+    operator: tok.slice(matched.end),
+  };
+}
+
+function isRedirectFdPrefixWord(word: string): boolean {
+  if (/^\d+$/.test(word)) return true;
+  if (word.startsWith('{') && word.endsWith('}')) {
+    const matched = matchNamedFdPrefixLength(word, 0);
+    return matched !== null && matched.end === word.length;
+  }
+  return false;
+}
+
+function matchRedirectFdOperatorAt(
+  input: string,
+  start: number,
+): { readonly op: string; readonly redirKind: string } | null {
+  const first = input[start];
+  if (!first) return null;
+  let j = start;
+  if (first >= '0' && first <= '9') {
+    while (j < input.length && input[j]! >= '0' && input[j]! <= '9') j += 1;
+  } else if (first === '{') {
+    const matched = matchNamedFdPrefixLength(input, start);
+    if (!matched) return null;
+    j = matched.end;
+  } else {
+    return null;
+  }
+  for (const redir of FD_REDIR_OPS) {
+    if (input.startsWith(redir, j)) {
+      return { op: input.slice(start, j + redir.length), redirKind: redir };
+    }
+  }
+  return null;
+}
+
 export function stripRedirectFdPrefix(tok: string): string {
+  if (tok.startsWith('{')) {
+    const matched = matchNamedFdPrefixLength(tok, 0);
+    if (matched) return tok.slice(matched.end);
+  }
   return tok.replace(REDIRECT_FD_PREFIX_RE, '');
 }
 
@@ -178,7 +255,7 @@ export function decodeAnsiCBody(body: string): string {
         break;
       }
       case 'x': {
-        const hex = /^[0-9a-fA-F]{1,2}/.exec(body.slice(i + 1))?.[0];
+        const hex = /^[0-9a-fA-F]{1,2}/.exec(body.slice(i + 1, i + 3))?.[0];
         if (hex) {
           const code = Number.parseInt(hex, 16);
           if (code === 0) return out;
@@ -192,7 +269,7 @@ export function decodeAnsiCBody(body: string): string {
       case 'u':
       case 'U': {
         const maxLen = next === 'u' ? 4 : 8;
-        const hex = new RegExp(`^[0-9a-fA-F]{1,${maxLen}}`).exec(body.slice(i + 1))?.[0];
+        const hex = new RegExp(`^[0-9a-fA-F]{1,${maxLen}}`).exec(body.slice(i + 1, i + 1 + maxLen))?.[0];
         if (hex) {
           const cp = Number.parseInt(hex, 16);
           if (cp === 0) return out;
@@ -205,7 +282,7 @@ export function decodeAnsiCBody(body: string): string {
       }
       default: {
         if (next >= '0' && next <= '7') {
-          const oct = /^[0-7]{0,2}/.exec(body.slice(i + 1))?.[0] ?? '';
+          const oct = /^[0-7]{0,2}/.exec(body.slice(i + 1, i + 3))?.[0] ?? '';
           const fullOct = `${next}${oct}`;
           const code = Number.parseInt(fullOct, 8) & 0xff;
           if (code === 0) return out;
@@ -630,6 +707,8 @@ function findBalancedParenCloseUncached(
     parenDepth: number;
   }> = [];
   let atCommandStart = true;
+  let atAssignmentPos = true;
+  let prevWasRedirect = false;
   let afterCompoundClose = false;
   let afterTime = false;
   let afterFnOrCoproc = false;
@@ -673,6 +752,13 @@ function findBalancedParenCloseUncached(
         targetTokenIndex: -1,
       });
       awaitingHeredocOp = undefined;
+      prevWasRedirect = false;
+      afterCompoundClose = false;
+      return;
+    }
+
+    if (prevWasRedirect) {
+      prevWasRedirect = false;
       afterCompoundClose = false;
       return;
     }
@@ -769,6 +855,7 @@ function findBalancedParenCloseUncached(
     }
     if (afterTime && !quoted && (w === '-p' || w === '--')) {
       atCommandStart = true;
+      atAssignmentPos = true;
       afterCompoundClose = false;
       if (w === '--') afterTime = false;
       return;
@@ -777,6 +864,7 @@ function findBalancedParenCloseUncached(
       // Optional name after `function <name> { ... }` or `coproc "C" { ... }`:
       // the following `{` / compound keyword still begins at command position!
       atCommandStart = true;
+      atAssignmentPos = true;
       afterCompoundClose = false;
       afterFnOrCoproc = false;
       afterTime = false;
@@ -784,11 +872,15 @@ function findBalancedParenCloseUncached(
     }
     if (!quoted && atCommandStart && CMD_START_KEYWORDS.has(w)) {
       atCommandStart = true;
+      atAssignmentPos = true;
       afterCompoundClose = false;
       afterTime = w === 'time';
       afterFnOrCoproc = w === 'function' || w === 'coproc';
     } else {
+      const rawWord = rawWordStart >= 0 ? input.slice(rawWordStart, i) : w;
+      const keepAssign = atAssignmentPos && (isEnvAssignmentToken(rawWord) || (!quoted && ASSIGNMENT_START_KEYWORDS.has(w)));
       atCommandStart = false;
+      atAssignmentPos = keepAssign;
       afterCompoundClose = false;
       afterTime = false;
       afterFnOrCoproc = false;
@@ -929,43 +1021,63 @@ function findBalancedParenCloseUncached(
       i = close + 1;
       continue;
     }
-    if (ch === ';' && input[i + 1] === ';') {
-      flushWord();
-      awaitingHeredocOp = undefined;
-      const top = caseDepthStack[caseDepthStack.length - 1];
-      if (!inDoubleBracket && top && !top.awaitingIn && top.parenDepth === depth) {
-        top.inPattern = true;
-        top.patternTokens = 0;
+    if (ch === ';') {
+      const next1 = skipLineContinuations(input, i + 1);
+      if (input[next1] === ';') {
+        flushWord();
+        awaitingHeredocOp = undefined;
+        prevWasRedirect = false;
+        const top = caseDepthStack[caseDepthStack.length - 1];
+        if (!inDoubleBracket && top && !top.awaitingIn && top.parenDepth === depth) {
+          top.inPattern = true;
+          top.patternTokens = 0;
+        }
+        if (!inDoubleBracket) {
+          atCommandStart = true;
+          atAssignmentPos = true;
+          afterCompoundClose = false;
+          afterTime = false;
+          afterFnOrCoproc = false;
+        }
+        emptyParenCandidate = false;
+        const next2 = skipLineContinuations(input, next1 + 1);
+        i = input[next2] === '&' ? next2 + 1 : next1 + 1;
+        continue;
       }
-      if (!inDoubleBracket) {
-        atCommandStart = true;
-        afterCompoundClose = false;
-        afterTime = false;
-        afterFnOrCoproc = false;
+      if (input[next1] === '&') {
+        flushWord();
+        awaitingHeredocOp = undefined;
+        prevWasRedirect = false;
+        const top = caseDepthStack[caseDepthStack.length - 1];
+        if (!inDoubleBracket && top && !top.awaitingIn && top.parenDepth === depth) {
+          top.inPattern = true;
+          top.patternTokens = 0;
+        }
+        if (!inDoubleBracket) {
+          atCommandStart = true;
+          atAssignmentPos = true;
+          afterCompoundClose = false;
+          afterTime = false;
+          afterFnOrCoproc = false;
+        }
+        emptyParenCandidate = false;
+        i = next1 + 1;
+        continue;
       }
-      emptyParenCandidate = false;
-      i += input[i + 2] === '&' ? 3 : 2;
-      continue;
     }
-    if (ch === ';' && input[i + 1] === '&') {
-      flushWord();
-      awaitingHeredocOp = undefined;
-      const top = caseDepthStack[caseDepthStack.length - 1];
-      if (!inDoubleBracket && top && !top.awaitingIn && top.parenDepth === depth) {
-        top.inPattern = true;
-        top.patternTokens = 0;
+    if (ch === '{' && !wordStarted && !awaitingHeredocOp && !inDoubleBracket) {
+      const namedFd = matchNamedFdPrefixLength(input, i);
+      if (namedFd) {
+        const afterFd = skipLineContinuations(input, namedFd.end);
+        const redirCh = input[afterFd];
+        if (redirCh === '<' || redirCh === '>') {
+          emptyParenCandidate = false;
+          i = afterFd;
+          continue;
+        }
       }
-      if (!inDoubleBracket) {
-        atCommandStart = true;
-        afterCompoundClose = false;
-        afterTime = false;
-        afterFnOrCoproc = false;
-      }
-      emptyParenCandidate = false;
-      i += 2;
-      continue;
     }
-    if (ch === '[' && atCommandStart && !awaitingHeredocOp && !inDoubleBracket && wordStarted && /^[A-Za-z_][A-Za-z0-9_]*$/.test(wordBuf)) {
+    if (ch === '[' && atAssignmentPos && !prevWasRedirect && !awaitingHeredocOp && !inDoubleBracket && wordStarted && /^[A-Za-z_][A-Za-z0-9_]*$/.test(wordBuf)) {
       const subClose = findArrayAssignmentSubscriptClose(input, i);
       if (subClose >= 0) {
         wordBuf += input.slice(i, subClose + 1);
@@ -1005,6 +1117,8 @@ function findBalancedParenCloseUncached(
         depth += 1;
         if (!inDoubleBracket) {
           atCommandStart = true;
+          atAssignmentPos = true;
+          prevWasRedirect = false;
         }
         emptyParenCandidate = !inDoubleBracket;
       }
@@ -1023,6 +1137,8 @@ function findBalancedParenCloseUncached(
         top.inPattern = false;
         top.patternTokens = 0;
         atCommandStart = true;
+        atAssignmentPos = true;
+        prevWasRedirect = false;
         afterCompoundClose = false;
         afterTime = false;
         afterFnOrCoproc = false;
@@ -1044,6 +1160,8 @@ function findBalancedParenCloseUncached(
       if (depth === 0) return i;
       // After `f()` empty parentheses, the function body begins at command position (`f() case ...`).
       atCommandStart = !inDoubleBracket && wasEmptyParen;
+      atAssignmentPos = atCommandStart;
+      prevWasRedirect = false;
       afterCompoundClose = !inDoubleBracket;
       afterTime = false;
       afterFnOrCoproc = false;
@@ -1063,6 +1181,8 @@ function findBalancedParenCloseUncached(
       }
       if (!inDoubleBracket) {
         atCommandStart = true;
+        atAssignmentPos = true;
+        prevWasRedirect = false;
         afterCompoundClose = false;
         afterTime = false;
         afterFnOrCoproc = false;
@@ -1073,12 +1193,14 @@ function findBalancedParenCloseUncached(
     if (ch === ';' || ch === '&' || ch === '|') {
       flushWord();
       awaitingHeredocOp = undefined;
+      prevWasRedirect = false;
       const top = caseDepthStack[caseDepthStack.length - 1];
       if (!inDoubleBracket && ch === '|' && top && top.inPattern && top.parenDepth === depth) {
         top.patternTokens += 1;
         afterCompoundClose = false;
       } else if (!inDoubleBracket) {
         atCommandStart = true;
+        atAssignmentPos = true;
         afterCompoundClose = false;
         afterTime = false;
         afterFnOrCoproc = false;
@@ -1093,7 +1215,14 @@ function findBalancedParenCloseUncached(
       continue;
     }
     if (ch === '<' || ch === '>') {
-      flushWord();
+      if (wordStarted && !wordHasQuoteOrEscape && isRedirectFdPrefixWord(wordBuf)) {
+        wordBuf = '';
+        wordStarted = false;
+        wordStart = -1;
+        wordHasQuoteOrEscape = false;
+      } else {
+        flushWord();
+      }
       emptyParenCandidate = false;
       afterCompoundClose = false;
       if (ch === '<' && arithCloseIndex < 0 && suppressHeredocDepth < 0 && !inDoubleBracket) {
@@ -1102,20 +1231,24 @@ function findBalancedParenCloseUncached(
           const next2 = skipLineContinuations(input, next1 + 1);
           if (input[next2] === '<') {
             awaitingHeredocOp = undefined;
+            prevWasRedirect = true;
             i = next2 + 1;
             continue;
           }
           if (input[next2] === '-') {
             awaitingHeredocOp = '<<-';
+            prevWasRedirect = false;
             i = next2 + 1;
             continue;
           }
           awaitingHeredocOp = '<<';
+          prevWasRedirect = false;
           i = next1 + 1;
           continue;
         }
       }
       awaitingHeredocOp = undefined;
+      prevWasRedirect = !inDoubleBracket;
       i += 1;
       continue;
     }
@@ -2105,7 +2238,10 @@ export function extractParamArithmeticSlices(body: string, depth = 0, inDoubleQu
   if (i < body.length && /[A-Za-z_]/.test(body[i]!)) {
     i += 1;
     while (i < body.length && /[A-Za-z0-9_]/.test(body[i]!)) i += 1;
-  } else if (i < body.length && /[@*?#$!0-9-]/.test(body[i]!)) {
+  } else if (i < body.length && /[0-9]/.test(body[i]!)) {
+    i += 1;
+    while (i < body.length && /[0-9]/.test(body[i]!)) i += 1;
+  } else if (i < body.length && /[@*?#$!-]/.test(body[i]!)) {
     i += 1;
   } else {
     return slices;
@@ -2414,7 +2550,12 @@ export function extractPromptTransformVars(
       p += 1;
       while (p < body.length && /[A-Za-z0-9_]/.test(body[p]!)) p += 1;
       varName = body.slice(start, p);
-    } else if (p < body.length && /[@*?#$!0-9-]/.test(body[p]!)) {
+    } else if (p < body.length && /[0-9]/.test(body[p]!)) {
+      const start = p;
+      p += 1;
+      while (p < body.length && /[0-9]/.test(body[p]!)) p += 1;
+      varName = body.slice(start, p);
+    } else if (p < body.length && /[@*?#$!-]/.test(body[p]!)) {
       varName = body[p]!;
       p += 1;
     }
@@ -2507,11 +2648,25 @@ export function extractPromptTransformVars(
   return out;
 }
 
-function hasUnquotedBraceExpansionAt(raw: string, openBraceIndex: number): boolean {
+function hasUnquotedBraceExpansionAt(
+  raw: string,
+  openBraceIndex: number,
+  remainingCloseBraces?: Int32Array,
+  budget?: { steps: number; readonly limit: number; exceeded: boolean },
+): boolean {
+  if (remainingCloseBraces && remainingCloseBraces[openBraceIndex + 1]! < 1) return false;
   let depth = 1;
   let hasCommaOrRange = false;
   let i = openBraceIndex + 1;
   while (i < raw.length && depth > 0) {
+    if (budget) {
+      budget.steps += 1;
+      if (budget.steps > budget.limit) {
+        budget.exceeded = true;
+        return true;
+      }
+    }
+    if (remainingCloseBraces && depth > remainingCloseBraces[i]!) return false;
     const ch = raw[i]!;
     if (ch === '\\' && i + 1 < raw.length) { i += 2; continue; }
     if (ch === "'") {
@@ -2615,13 +2770,65 @@ function expandBraceSequence(inner: string, maxResults: number): { readonly item
 export function expandShellBraces(
   input: string,
   maxResults = 64,
-  options?: { readonly skipDollarBraces?: boolean | undefined },
+  options?: { readonly skipDollarBraces?: boolean | undefined; readonly quoteAware?: boolean | undefined },
 ): BraceExpansionResult {
   if (!input.includes('{') || !input.includes('}')) {
     return { values: [input], truncated: false };
   }
   const skipDollarBraces = options?.skipDollarBraces ?? true;
+  const quoteAware = options?.quoteAware ?? false;
   let truncated = false;
+  const skipQuotedOrExpansion = (text: string, idx: number): number => {
+    const ch = text[idx]!;
+    if (ch === '\\' && idx + 1 < text.length) return idx + 2;
+    if (ch === "'") {
+      const c = text.indexOf("'", idx + 1);
+      return c >= 0 ? c + 1 : text.length;
+    }
+    if (ch === '"') {
+      let k = idx + 1;
+      while (k < text.length && text[k] !== '"') {
+        if (text[k] === '\\' && k + 1 < text.length) { k += 2; continue; }
+        if (text[k] === '$' && text[k + 1] === '(') {
+          const c = findDollarParenClose(text, k + 1);
+          k = c >= 0 ? c + 1 : text.length;
+          continue;
+        }
+        if (text[k] === '$' && text[k + 1] === '{') {
+          const c = findParamExpansionClose(text, k + 1, true);
+          k = c >= 0 ? c + 1 : text.length;
+          continue;
+        }
+        if (text[k] === '`') {
+          const c = findBacktickClose(text, k + 1);
+          k = c >= 0 ? c + 1 : text.length;
+          continue;
+        }
+        k += 1;
+      }
+      return k < text.length ? k + 1 : text.length;
+    }
+    if (ch === '$') {
+      const next = text[idx + 1];
+      if (next === "'") {
+        const c = findAnsiCQuoteClose(text, idx + 2);
+        return c >= 0 ? c + 1 : text.length;
+      }
+      if (next === '(') {
+        const c = findDollarParenClose(text, idx + 1);
+        return c >= 0 ? c + 1 : text.length;
+      }
+      if (next === '{' && skipDollarBraces) {
+        const c = findParamExpansionClose(text, idx + 1, false);
+        return c >= 0 ? c + 1 : text.length;
+      }
+    }
+    if (ch === '`') {
+      const c = findBacktickClose(text, idx + 1);
+      return c >= 0 ? c + 1 : text.length;
+    }
+    return idx;
+  };
   const expandOne = (text: string, depth: number): string[] => {
     if (depth > 8 || truncated) {
       truncated = true;
@@ -2629,7 +2836,13 @@ export function expandShellBraces(
     }
     // Find the first expandable `{...}` (skipping `${...}` when `skipDollarBraces` is enabled).
     for (let i = 0; i < text.length; i += 1) {
-      if (text[i] === '\\' && i + 1 < text.length) {
+      if (quoteAware) {
+        const skipped = skipQuotedOrExpansion(text, i);
+        if (skipped > i) {
+          i = skipped - 1;
+          continue;
+        }
+      } else if (text[i] === '\\' && i + 1 < text.length) {
         i += 1;
         continue;
       }
@@ -2639,6 +2852,13 @@ export function expandShellBraces(
       const parts: string[] = [];
       let partStart = i + 1;
       while (j < text.length && braceDepth > 0) {
+        if (quoteAware) {
+          const skipped = skipQuotedOrExpansion(text, j);
+          if (skipped > j) {
+            j = skipped;
+            continue;
+          }
+        }
         const ch = text[j]!;
         if (ch === '\\' && j + 1 < text.length) {
           j += 2;
@@ -2897,6 +3117,8 @@ export function parseShellWord(raw: string): ShellWord {
   let built = false;
   let hasUnquotedGlob = false;
   let hasUnquotedBrace = false;
+  let lastBracketClose = -2;
+  const braceScanBudget = { steps: 0, limit: Math.max(4_096, raw.length * 4), exceeded: false };
   const substitutions: string[] = [];
   const overflow = { truncated: false };
   let i = 0;
@@ -3112,12 +3334,19 @@ export function parseShellWord(raw: string): ShellWord {
         continue;
       }
     }
-    if (ch === '*' || ch === '?' || (ch === '[' && raw.indexOf(']', i + 1) >= 0)) {
+    if (ch === '*' || ch === '?') {
       hasUnquotedGlob = true;
-    } else if ((ch === '@' || ch === '+' || ch === '!') && raw[skipLineContinuations(raw, i + 1)] === '(') {
+    } else if (ch === '[' && !hasUnquotedGlob) {
+      if (lastBracketClose === -2) lastBracketClose = raw.lastIndexOf(']');
+      if (lastBracketClose > i) hasUnquotedGlob = true;
+    } else if ((ch === '@' || ch === '+' || ch === '!') && !hasUnquotedGlob && raw[skipLineContinuations(raw, i + 1)] === '(') {
       hasUnquotedGlob = true;
-    } else if (ch === '{' && hasUnquotedBraceExpansionAt(raw, i)) {
-      hasUnquotedBrace = true;
+    } else if (ch === '{' && !hasUnquotedBrace) {
+      const remainingBraces = getCloseBracesRemaining(rawMemo);
+      if (hasUnquotedBraceExpansionAt(raw, i, remainingBraces, braceScanBudget)) {
+        hasUnquotedBrace = true;
+        if (braceScanBudget.exceeded) overflow.truncated = true;
+      }
     }
     value += ch;
     i += 1;
@@ -3274,6 +3503,45 @@ function stripLineContinuationsOutsideSingleQuotes(
         }
       }
     }
+    // Named-FD redirection `{var}>...` / `{arr[expr]}>...`: strip subscript in non-command context
+    // without flushing it as a command word (preserving `atAssignmentPos`) so `1<<X` inside `[...]` never queues a heredoc.
+    if (trackCommands && !afterRedirectOp && currentWord.length === 0 && ch === '{') {
+      const namedFd = matchNamedFdPrefixLength(input, i);
+      if (namedFd) {
+        const afterFd = skipLineContinuations(input, namedFd.end);
+        const redirCh = input[afterFd];
+        if (redirCh === '<' || redirCh === '>') {
+          const strippedSub = namedFd.rawSubscript !== undefined
+            ? `[${stripLineContinuationsOutsideSingleQuotes(namedFd.rawSubscript, false, depth + 1, overflow, false)}]`
+            : '';
+          out += `{${namedFd.varName}${strippedSub}}`;
+          i = afterFd;
+          unpairedDollar = false;
+          continue;
+        }
+      }
+    }
+    // Compound array literal `NAME=(...)` / `NAME+=(...)`: consume balanced array literal in non-command context
+    // so `<<` inside array subscripts (`a=( [1<<'X'\n]=0 )`) never queues a fake heredoc!
+    if (
+      trackCommands
+      && !afterRedirectOp
+      && ch === '('
+      && /^[A-Za-z_][A-Za-z0-9_]*\+?=$/.test(currentWord)
+    ) {
+      const arrClose = findArrayLiteralClose(input, i);
+      if (memo.balancedScanBudgetExceeded && overflow) overflow.truncated = true;
+      if (arrClose >= 0) {
+        const inner = input.slice(i + 1, arrClose);
+        const strippedInner = stripLineContinuationsOutsideSingleQuotes(inner, false, depth + 1, overflow, false);
+        const arrOut = `(${strippedInner})`;
+        out += arrOut;
+        currentWord += arrOut;
+        i = arrClose + 1;
+        unpairedDollar = false;
+        continue;
+      }
+    }
     // Process substitution `<(...)` / `>(...)` runs in its own command context with isolated heredocs.
     if (!inDouble && (ch === '<' || ch === '>')) {
       const nextAfterDir = skipLineContinuations(input, i + 1);
@@ -3295,7 +3563,11 @@ function stripLineContinuationsOutsideSingleQuotes(
     if (trackCommands && suppressHeredocUntil < 0 && ch === '<') {
       const next1 = skipLineContinuations(input, i + 1);
       if (input[next1] === '<') {
-        flushStripWord();
+        if (isRedirectFdPrefixWord(currentWord)) {
+          currentWord = '';
+        } else {
+          flushStripWord();
+        }
         afterRedirectOp = false;
         const next2 = skipLineContinuations(input, next1 + 1);
         if (input[next2] === '<') {
@@ -3382,7 +3654,11 @@ function stripLineContinuationsOutsideSingleQuotes(
         afterTime = 'none';
         atAssignmentPos = true;
       } else if ((ch === '<' || ch === '>') && input[skipLineContinuations(input, i + 1)] !== '(') {
-        flushStripWord();
+        if (isRedirectFdPrefixWord(currentWord)) {
+          currentWord = '';
+        } else {
+          flushStripWord();
+        }
         afterRedirectOp = true;
       }
     }
@@ -3453,15 +3729,18 @@ function stripLineContinuationsOutsideSingleQuotes(
       const close = findDollarParenClose(input, i);
       if (close >= 0) {
         const nextAfterCont = skipLineContinuations(input, i + 1);
+        let spanOut: string;
         if (input[nextAfterCont] === '(' && memo.arithCloseMemo.get(i) === close) {
           let firstClose = close - 1;
           while (firstClose > nextAfterCont && input[firstClose] !== ')') firstClose -= 1;
           const inner = input.slice(nextAfterCont + 1, firstClose);
-          out += `((${stripLineContinuationsOutsideSingleQuotes(inner, false, depth + 1, overflow, false)}))`;
+          spanOut = `((${stripLineContinuationsOutsideSingleQuotes(inner, false, depth + 1, overflow, false)}))`;
         } else {
           const inner = input.slice(i + 1, close);
-          out += `(${stripLineContinuationsOutsideSingleQuotes(inner, false, depth + 1, overflow, true)})`;
+          spanOut = `(${stripLineContinuationsOutsideSingleQuotes(inner, false, depth + 1, overflow, true)})`;
         }
+        out += spanOut;
+        if (trackCommands) currentWord += spanOut;
         i = close + 1;
         continue;
       }
@@ -3471,7 +3750,9 @@ function stripLineContinuationsOutsideSingleQuotes(
       const close = findParamExpansionClose(input, i, inDouble);
       if (close >= 0) {
         const inner = input.slice(i + 1, close);
-        out += `{${stripLineContinuationsOutsideSingleQuotes(inner, inDouble, depth + 1, overflow, false)}}`;
+        const spanOut = `{${stripLineContinuationsOutsideSingleQuotes(inner, inDouble, depth + 1, overflow, false)}}`;
+        out += spanOut;
+        if (trackCommands) currentWord += spanOut;
         i = close + 1;
         continue;
       }
@@ -3481,7 +3762,9 @@ function stripLineContinuationsOutsideSingleQuotes(
       const close = findBacktickClose(input, i + 1);
       if (close >= 0) {
         const inner = input.slice(i + 1, close);
-        out += `\`${stripLineContinuationsOutsideSingleQuotes(inner, false, depth + 1, overflow, false)}\``;
+        const spanOut = `\`${stripLineContinuationsOutsideSingleQuotes(inner, false, depth + 1, overflow, false)}\``;
+        out += spanOut;
+        if (trackCommands) currentWord += spanOut;
         i = close + 1;
         continue;
       }
@@ -3783,13 +4066,13 @@ export function tokenizeShell(
     }
 
     // Check fd-prefixed redirections (`2>&1`, `0<file`, `2>>log`, `0<<EOF`)
-    // and Bash 4.1+ named file-descriptor redirections (`{fd}>file`, `{arr[0]}<file`, `{fd}>&-`).
-    const fdMatch = /^(\d+|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\r\n]+\])?\})(<<-|<<<|>>|<<|<>|>\||>&|<&|>|<)/.exec(input.slice(i));
+    // and Bash 4.1+ named file-descriptor redirections (`{fd}>file`, `{arr[0]}<file`, `{a[$(cmd)]}>file`, `{fd}>&-`).
+    const fdMatch = matchRedirectFdOperatorAt(input, i);
     if (fdMatch) {
-      if (!pushToken({ kind: 'op', op: fdMatch[0] })) break;
-      const redirKind = fdMatch[2];
+      if (!pushToken({ kind: 'op', op: fdMatch.op })) break;
+      const redirKind = fdMatch.redirKind;
       awaitingHeredocOp = arithCloseIndex < 0 && suppressHeredocUntil < 0 && (redirKind === '<<' || redirKind === '<<-') ? redirKind : undefined;
-      i += fdMatch[0].length;
+      i += fdMatch.op.length;
       continue;
     }
 

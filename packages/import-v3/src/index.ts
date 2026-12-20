@@ -312,6 +312,7 @@ function validateImportedWorkspaceRoot(
   sourceDir: string,
   sourceDirReal: string,
   label: string,
+  activeV4Variants: readonly string[] = [],
 ): string {
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed)) {
@@ -332,7 +333,12 @@ function validateImportedWorkspaceRoot(
   const srcResolved = resolve(sourceDir);
   const srcRealNorm = sourceDirReal.length > 1 ? sourceDirReal.replace(/\/+$/, '') : sourceDirReal;
   const envGvHome = process.env['GOODVIBES_HOME']?.trim();
-  const gvHomeVariants = envGvHome ? resolvePathVariants(envGvHome) : [];
+  const gvHomeVariants = new Set<string>(activeV4Variants);
+  if (envGvHome) {
+    for (const v of resolvePathVariants(envGvHome)) {
+      gvHomeVariants.add(v);
+    }
+  }
 
   for (const candidate of [absNorm, safeNorm]) {
     if (
@@ -349,8 +355,8 @@ function validateImportedWorkspaceRoot(
     if (isInsideGoodVibesVersionedDir(candidate).inside) {
       throw new Error(`Refused GoodVibes versioned state directory "${candidate}" as ${label}`);
     }
-    for (const gvHomeCand of gvHomeVariants) {
-      if (isPathEqualOrInside(gvHomeCand, candidate) || isPathEqualOrInside(candidate, gvHomeCand)) {
+    for (const activeCand of gvHomeVariants) {
+      if (isPathEqualOrInside(activeCand, candidate) || isPathEqualOrInside(candidate, activeCand)) {
         throw new Error(`Refused GoodVibes active data directory "${candidate}" as ${label}`);
       }
     }
@@ -1371,7 +1377,13 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         if (!rawRootPath) continue;
         let rootPath: string;
         try {
-          rootPath = validateImportedWorkspaceRoot(rawRootPath, sourceDir, sourceDirReal, 'imported project root');
+          rootPath = validateImportedWorkspaceRoot(
+            rawRootPath,
+            sourceDir,
+            sourceDirReal,
+            'imported project root',
+            activeV4Variants,
+          );
         } catch (err) {
           addWarning(
             `Skipped unsafe v3 project root "${rawRootPath}" in ${rel}: ${safeErrorSummary(err)}`,
@@ -1910,6 +1922,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
                 sourceDir,
                 sourceDirReal,
                 'permission rule workspaceRoot',
+                activeV4Variants,
               );
             } catch (err) {
               addWarning(
@@ -1990,6 +2003,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
                 sourceDir,
                 sourceDirReal,
                 'permission rule pathPrefix',
+                activeV4Variants,
               );
             } catch (err) {
               addWarning(
@@ -2618,7 +2632,13 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
           let safeWsRoot: string;
           let safeTarget: string;
           try {
-            safeWsRoot = validateImportedWorkspaceRoot(candidateWsRoot, sourceDir, sourceDirReal, 'watcher workspaceRoot');
+            safeWsRoot = validateImportedWorkspaceRoot(
+              candidateWsRoot,
+              sourceDir,
+              sourceDirReal,
+              'watcher workspaceRoot',
+              activeV4Variants,
+            );
             safeTarget = assertWithinWorkspace(safeWsRoot, rawTarget);
           } catch (err) {
             addWarning(`Rejected unsafe watcher path "${rawTarget}" in ${rel}: ${safeErrorSummary(err)}`);

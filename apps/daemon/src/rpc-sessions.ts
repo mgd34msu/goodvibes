@@ -44,8 +44,12 @@ import {
 import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
 import { diffWorktree, removeManagedWorktree, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
 import {
+  deleteSessionCeiling,
   isPeerPrincipal,
+  reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
+  sanitizeSessionDetailForPrincipal,
+  sanitizeSessionRecordForPrincipal,
   validateWorkspacePath,
   withKeyedLock,
 } from './auth-principals.ts';
@@ -240,7 +244,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
         ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
       });
-      return created;
+      return sanitizeSessionRecordForPrincipal(created, caller, buildExportRedactionContext());
     },
   });
 
@@ -308,6 +312,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const previous = engine.getSessionOverrides(p.sessionId);
         if (p.clear) {
           engine.setSessionOverrides(p.sessionId, undefined);
+          if (!daemon.isPeerExposed(p.sessionId)) {
+            deleteSessionCeiling(sink, p.sessionId);
+          } else {
+            reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, true);
+          }
         } else {
           const base = p.replace ? {} : (previous ?? {});
           const effectiveMode = p.permissionMode !== undefined
@@ -328,6 +337,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
           };
           engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
+          // Admin explicit permissionMode/autonomyLevel overrides replace non-peer ceilings
+          if (
+            (effectiveMode !== undefined || effectiveAutonomy !== undefined)
+            && !daemon.isPeerExposed(p.sessionId)
+          ) {
+            deleteSessionCeiling(sink, p.sessionId);
+          }
         }
         // Evict any cached DriverSession synchronously inside the lock, then await slow stop() outside
         // the lock so concurrent `turn.send` calls see the persisted overrides immediately without deadlocking.
@@ -407,7 +423,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           await active.session.stop().catch(() => {});
         }
       }
-      return updated;
+      return sanitizeSessionRecordForPrincipal(updated, caller, buildExportRedactionContext());
     }),
   });
 
@@ -420,12 +436,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const caller = requestPrincipalStorage.getStore();
       const rawResults = sink.searchSessionsAndMessages(p.query, p.limit ?? 50);
       const scopedSid = caller?.sessionId;
-      const scopedResults = scopedSid
-        ? {
-            sessions: rawResults.sessions.filter((s) => s.id === scopedSid),
-            messages: rawResults.messages.filter((m) => m.sessionId === scopedSid),
-          }
-        : rawResults;
+      const peerStrip = isPeerPrincipal(caller);
+      const filteredSessions = scopedSid
+        ? rawResults.sessions.filter((s) => s.id === scopedSid)
+        : rawResults.sessions;
+      const scopedResults = {
+        sessions: peerStrip
+          ? filteredSessions.map((s) => {
+              const { worktreePath: _wt, ...rest } = s;
+              return rest;
+            })
+          : filteredSessions,
+        messages: scopedSid
+          ? rawResults.messages.filter((m) => m.sessionId === scopedSid)
+          : rawResults.messages,
+      };
       if (isRestrictedDevicePrincipal(caller)) {
         const redacted = redactValue(scopedResults, 'export', buildExportRedactionContext()) as typeof scopedResults;
         const tokens = p.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -485,7 +510,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         markTriggerOrigin(forked.id, p.sessionId);
       }
       daemon.narrowSessionCeiling(forked.id, p.sessionId);
-      return forked;
+      return sanitizeSessionRecordForPrincipal(forked, requestPrincipalStorage.getStore(), buildExportRedactionContext());
     }),
   });
 
@@ -596,9 +621,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const exportCtx = buildExportRedactionContext();
       const secretVals = exportCtx.secretValues;
       if ((p.format ?? 'markdown') === 'json') {
+        const sanitizedDetail = isPeerPrincipal(principal)
+          ? {
+              ...detail,
+              session: (() => {
+                const { worktreePath: _wt, ...rest } = detail.session;
+                return rest;
+              })(),
+            }
+          : detail;
         const payload = forceExportRedaction
-          ? redactValue(detail, 'export', exportCtx)
-          : redactValue(detail, 'local', { secretValues: secretVals });
+          ? redactValue(sanitizedDetail, 'export', exportCtx)
+          : redactValue(sanitizedDetail, 'local', { secretValues: secretVals });
         return {
           format: 'json',
           content: JSON.stringify(payload, null, 2),
@@ -640,6 +674,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         sessionCwdCache.set(p.sessionId, preDeleteCwd);
       }
       engine.deleteSession(p.sessionId);
+      deleteSessionCeiling(sink, p.sessionId);
       daemon.clearPeerExposed(p.sessionId);
       delegatedChildSessions.delete(p.sessionId);
       delegationDepth.delete(p.sessionId);
@@ -685,10 +720,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const detail = sink.getSessionDetail(p.sessionId);
       if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
       const caller = requestPrincipalStorage.getStore();
-      if (isRestrictedDevicePrincipal(caller)) {
-        return redactValue(detail, 'export', buildExportRedactionContext()) as typeof detail;
-      }
-      return redactValue(detail, 'local', { secretValues: secretValuesProvider() }) as typeof detail;
+      return sanitizeSessionDetailForPrincipal(detail, caller, buildExportRedactionContext());
     },
   });
 
@@ -717,6 +749,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (isPeerCaller) {
         daemon.narrowSessionCeiling(p.sessionId);
       }
+      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId, daemon.isPeerExposed(p.sessionId));
       // Expand @path workspace file mentions canonically on the daemon so WebUI, Desktop, CLI, and headless `run` behave identically,
       // EXCEPT skip expansion for peer links, non-admin paired devices, continuation tokens, non-owner sessions, and peer-exposed sessions,
       // and gate every candidate @path through PolicyGate (enforcing sensitive-file, product-reach, policy-pack, and plan/ask mode rails).
@@ -2023,9 +2056,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (requestedDriver) {
         assertDriverAllowedByManagedPolicy(requestedDriver);
       }
+      const secretVals = secretValuesProvider();
+      const safeHandoffTitle = redactLocalText(`${p.title} (handoff)`, secretVals);
       await runPreSessionHooks({
         projectId: project.id,
-        title: `${p.title} (handoff)`,
+        title: safeHandoffTitle,
         cwd: project.path,
         ...(requestedDriver ? { driverId: requestedDriver } : {}),
         ...(p.model ? { model: p.model } : {}),
@@ -2033,12 +2068,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       });
       const created = engine.createSession({
         projectId: project.id,
-        title: `${p.title} (handoff)`,
+        title: safeHandoffTitle,
         ...(requestedDriver ? { driverId: requestedDriver } : {}),
         ...(p.model ? { model: p.model } : {}),
         ...(p.branchName ? { branchName: p.branchName } : {}),
       });
-      const secretVals = secretValuesProvider();
       const now = Date.now();
       const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [];
       let idx = 0;

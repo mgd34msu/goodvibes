@@ -2274,6 +2274,7 @@ export class CompactionManager {
             lineageEntries: this._lastCommit?.lineage,
             judgmentPort: input.judgmentPort,
             signal: effectiveSignal,
+            secretValuesProvider: this.options.secretValuesProvider,
           });
           compactedMsgs = res.messages;
           summary = res.summary;
@@ -2307,6 +2308,7 @@ export class CompactionManager {
               lineageEntries: this._lastCommit?.lineage,
               judgmentPort: input.judgmentPort,
               signal: effectiveSignal,
+              secretValuesProvider: this.options.secretValuesProvider,
             });
             structuredMsgs = res.messages;
             structuredSummary = res.summary;
@@ -2335,11 +2337,14 @@ export class CompactionManager {
             const sys = workingSys;
             const nonSys = workingMessages.filter((m) => m.role !== 'system');
             const units = groupAtomicUnits(nonSys).filter((u) => u[0]?.role !== 'tool');
+            const extraSecrets = this.options.secretValuesProvider?.();
             let tailUnits = units.slice(-2);
             if (tailUnits.length === 0) {
               const lastNonSys = nonSys[nonSys.length - 1];
-              const anchorContent = lastNonSys?.content?.trim()
-                ? `${COMPACTION_HANDOFF_HEADER}\n\n${clipHeadTail(lastNonSys.content.trim(), 512)}`
+              const rawLast = lastNonSys?.content?.trim();
+              const safeLast = rawLast ? redactLocalText(rawLast, extraSecrets) : '';
+              const anchorContent = safeLast
+                ? `${COMPACTION_HANDOFF_HEADER}\n\n${clipHeadTail(safeLast, 512)}`
                 : `${COMPACTION_HANDOFF_HEADER}\n\n[Recovered after emergency context truncation]`;
               tailUnits = [[{ role: 'user', content: anchorContent }]];
             } else if (tailUnits[0]?.[0]?.role !== 'user') {
@@ -2347,8 +2352,9 @@ export class CompactionManager {
                 tailUnits = units.slice(-3);
               } else {
                 const firstUser = nonSys.find((m) => m.role === 'user');
+                const safeFirstUser = firstUser ? redactLocalText(firstUser.content, extraSecrets) : '';
                 const anchorContent = firstUser
-                  ? clipHeadTail(firstUser.content, 512)
+                  ? clipHeadTail(safeFirstUser, 512)
                   : '[Continued after emergency context truncation]';
                 tailUnits = [[{ role: 'user', content: anchorContent }], ...tailUnits];
               }

@@ -226,10 +226,25 @@ function isReservedInternalRef(raw: string): boolean {
 
 const STRUCTURED_SECRET_LEAF_TOKENS: ReadonlySet<string> = new Set([
   'token', 'accesstoken', 'refreshtoken', 'idtoken', 'bearertoken', 'authtoken',
-  'apikey', 'secret', 'secretkey', 'clientsecret', 'password', 'passwd', 'passphrase',
-  'privatekey', 'signingkey', 'authorization', 'cookie', 'setcookie', 'credential',
+  'apikey', 'accesskey', 'secret', 'secretkey', 'clientsecret', 'password', 'passwd', 'passphrase',
+  'privatekey', 'privatekeypem', 'signingkey', 'authorization', 'auth', 'cookie', 'setcookie', 'credential',
   'credentials', 'cvv', 'cvv2', 'cvc', 'cvc2', 'csc', 'pan', 'cardnumber',
   'securitycode', 'cardcode', 'apppassword', 'bottoken', 'webhooksecret',
+  'verifier', 'joinverifier', 'pkcs8', 'presharedkey', 'psk', 'masterkey', 'encryptionkey', 'symmetrickey',
+]);
+const STRUCTURED_ENCODING_QUALIFIERS: ReadonlySet<string> = new Set([
+  'base64url', 'base64', 'b64', 'hex', 'pem', 'der', 'raw', 'bytes',
+]);
+const STRUCTURED_NON_SECRET_KEY_PREFIXES: ReadonlySet<string> = new Set([
+  'public', 'pub', 'verify', 'verifying', 'site', 'publishable', 'idempotency',
+  'cache', 'sort', 'partition', 'primary', 'foreign', 'lookup', 'map', 'storage',
+  'object', 'bucket', 'config', 'setting', 'option', 'header', 'query', 'param',
+  'field', 'index', 'group', 'session', 'route', 'path', 'item', 'entry', 'record',
+  'row', 'node', 'parent', 'child', 'root', 'base', 'prefix', 'suffix', 'tag',
+  'label', 'event', 'metric', 'trace', 'span',
+]);
+const STRUCTURED_JWK_PRIVATE_FIELDS: ReadonlySet<string> = new Set([
+  'd', 'p', 'q', 'dp', 'dq', 'qi', 'k',
 ]);
 const STRUCTURED_NON_SECRET_SUFFIXES: ReadonlySet<string> = new Set([
   'mode', 'method', 'type', 'kind', 'id', 'name', 'format', 'port', 'url', 'uri',
@@ -251,13 +266,37 @@ function isStructuredSecretKeyHint(keyHint: string): boolean {
     .map((w) => w.toLowerCase().replace(/[^a-z0-9]/g, ''))
     .filter(Boolean);
   if (words.length === 0) return false;
+
+  // Strip trailing encoding qualifiers (`Base64Url`, `Base64`, `Hex`, `Pem`, `Der`, etc.)
+  // before suffix/leaf classification so cryptographic fields like `x25519Pkcs8Base64Url`,
+  // `keyBase64Url`, and `privateKeyPem` are recognized as secret material rather than URLs.
+  let hadEncodingQualifier = false;
+  while (words.length >= 2 && words[words.length - 2] === 'base64' && words[words.length - 1] === 'url') {
+    words.splice(words.length - 2, 2);
+    hadEncodingQualifier = true;
+  }
+  while (words.length >= 1 && STRUCTURED_ENCODING_QUALIFIERS.has(words[words.length - 1]!)) {
+    words.pop();
+    hadEncodingQualifier = true;
+  }
+  if (words.length === 0) return false;
+
   const last = words[words.length - 1]!;
   if (STRUCTURED_NON_SECRET_SUFFIXES.has(last)) return false;
   const flat = words.join('');
   if (STRUCTURED_SECRET_LEAF_TOKENS.has(flat) || STRUCTURED_SECRET_LEAF_TOKENS.has(last)) return true;
   if (words.length >= 2) {
-    const lastTwo = `${words[words.length - 2]!}${last}`;
+    const prev = words[words.length - 2]!;
+    const lastTwo = `${prev}${last}`;
     if (STRUCTURED_SECRET_LEAF_TOKENS.has(lastTwo)) return true;
+    // Match vendor/service `*_KEY` (e.g. `OPENAI_KEY`, `STRIPE_KEY`) while excluding
+    // non-secret keys (`publicKey`, `cacheKey`, `primaryKey`, `idempotencyKey`, etc.).
+    if (last === 'key' && !STRUCTURED_NON_SECRET_KEY_PREFIXES.has(prev)) {
+      return true;
+    }
+  } else if (last === 'key' && hadEncodingQualifier) {
+    // Match encoding-qualified symmetric/private key fields such as `keyBase64Url` / `keyHex`.
+    return true;
   }
   return false;
 }
@@ -646,8 +685,16 @@ function resolveKeyStorageMode(
 function collectRedactionStringsFromValue(raw: string, out: Set<string>): void {
   if (raw.length >= 4) out.add(raw);
   const trimmed = raw.trim();
+  if (
+    trimmed.length >= 4
+    && trimmed !== raw
+    && !/^\d{1,5}$/.test(trimmed)
+    && !STRUCTURED_BENIGN_ENUM_VALUES.has(trimmed.toLowerCase())
+  ) {
+    out.add(trimmed);
+  }
   const rawAuthMatch = /^(?:Bearer|Basic|Token)\s+(\S{4,})$/i.exec(trimmed);
-  if (rawAuthMatch?.[1] && !STRUCTURED_BENIGN_ENUM_VALUES.has(rawAuthMatch[1].toLowerCase())) {
+  if (rawAuthMatch?.[1] && !/^\d{1,5}$/.test(rawAuthMatch[1]) && !STRUCTURED_BENIGN_ENUM_VALUES.has(rawAuthMatch[1].toLowerCase())) {
     out.add(rawAuthMatch[1]);
   }
   if (trimmed.length < 2 || (!trimmed.startsWith('{') && !trimmed.startsWith('['))) return;
@@ -657,42 +704,50 @@ function collectRedactionStringsFromValue(raw: string, out: Set<string>): void {
   } catch {
     return;
   }
-  const visit = (node: unknown, keyHint: string, depth: number): void => {
+  const isJwkHint = (hint: string): boolean => /(?:^|[\s._-])jwk$/i.test(hint);
+  const visit = (node: unknown, keyHint: string, depth: number, inJwkObject: boolean): void => {
     if (depth > 8 || node === null || node === undefined) return;
     if (typeof node === 'string') {
       const s = node.trim();
       const digits = s.replace(/[\s-]+/g, '');
       const looksLikeCardPan = /^\d{13,19}$/.test(digits);
+      const looksLikePrivatePem = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(s);
       // Never emit bare short purely-numeric values (such as 3-4 digit Amex/Visa CVVs,
       // ports, or years) as unconstrained global substring needles; CVV fields are
       // redacted in context by `@goodvibes/redaction` without corrupting PANs/timestamps.
       const isShortPurelyNumeric = /^\d{1,5}$/.test(s);
+      // Always unwrap `Bearer` / `Basic` / `Token` credentials regardless of field name
+      // (e.g. custom MCP header keys like `X-Custom-Header: Bearer <tok>`).
+      const authMatch = /^(?:Bearer|Basic|Token)\s+(\S{4,})$/i.exec(s);
+      if (authMatch?.[1] && !/^\d{1,5}$/.test(authMatch[1]) && !STRUCTURED_BENIGN_ENUM_VALUES.has(authMatch[1].toLowerCase())) {
+        if (s.length >= 4) out.add(s);
+        out.add(authMatch[1]);
+      }
+      const isJwkSecretField = inJwkObject && STRUCTURED_JWK_PRIVATE_FIELDS.has(keyHint);
       if (
         s.length >= 4
         && !isShortPurelyNumeric
-        && (looksLikeCardPan || isStructuredSecretKeyHint(keyHint))
+        && (looksLikeCardPan || looksLikePrivatePem || isJwkSecretField || isStructuredSecretKeyHint(keyHint))
         && !STRUCTURED_BENIGN_ENUM_VALUES.has(s.toLowerCase())
       ) {
         out.add(s);
         if (looksLikeCardPan) out.add(digits);
-        const authMatch = /^(?:Bearer|Basic|Token)\s+(\S{4,})$/i.exec(s);
-        if (authMatch?.[1] && !/^\d{1,5}$/.test(authMatch[1]) && !STRUCTURED_BENIGN_ENUM_VALUES.has(authMatch[1].toLowerCase())) {
-          out.add(authMatch[1]);
-        }
       }
       return;
     }
     if (Array.isArray(node)) {
-      for (const item of node) visit(item, keyHint, depth + 1);
+      for (const item of node) visit(item, keyHint, depth + 1, false);
       return;
     }
     if (typeof node === 'object') {
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-        visit(v, k, depth + 1);
+      const rec = node as Record<string, unknown>;
+      const recIsJwk = typeof rec['kty'] === 'string' || isJwkHint(keyHint);
+      for (const [k, v] of Object.entries(rec)) {
+        visit(v, k, depth + 1, recIsJwk);
       }
     }
   };
-  visit(parsed, '', 0);
+  visit(parsed, '', 0, false);
 }
 
 /**
@@ -1426,6 +1481,12 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
             return this.masterKey;
           }
         }
+        if (this.keyStorageMode === 'keychain') {
+          throw new SecretStoreUnreadableError(
+            'Keychain master-key storage is enforced, but no OS keychain backend is available to migrate plaintext secrets.key',
+          );
+        }
+        this.activeStorage = { storage: 'file', hardened: false };
         return this.masterKey;
       }
 
@@ -1452,11 +1513,11 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
           this.activeStorage = { storage: 'keychain', backend: this.preloadedKeychainBackend, hardened: true };
           return this.masterKey;
         }
-        if (this.keyStorageMode === 'keychain') {
-          throw new SecretStoreUnreadableError(
-            'Refusing to write plaintext secrets.key while keyStorage="keychain" is enforced and no OS keychain backend is available',
-          );
-        }
+        throw new SecretStoreUnreadableError(
+          this.keyStorageMode === 'keychain'
+            ? 'Refusing to write plaintext secrets.key while keyStorage="keychain" is enforced and no OS keychain backend is available'
+            : 'Refusing to downgrade keychain-backed master key to plaintext secrets.key after secrets.key.meta disappeared while the OS keychain backend is unavailable',
+        );
       }
 
       // Keyfile was removed while this process holds the cached master key: restore atomically with O_EXCL.

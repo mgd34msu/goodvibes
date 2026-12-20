@@ -34,11 +34,13 @@ export function createInlineLineCompleter(options: {
   readonly cwd: string;
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
+  readonly sshActive?: boolean | undefined;
 }): (line: string) => [string[], string] {
-  const { cwd, commands, slashMap } = options;
+  const { cwd, commands, slashMap, sshActive } = options;
   return (line: string): [string[], string] => {
     const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(line);
     if (atMatch) {
+      if (sshActive) return [[], line];
       const partial = atMatch[1] ?? '';
       const entries = completeAtFileCandidates(partial, cwd);
       const prefix = line.slice(0, line.length - partial.length);

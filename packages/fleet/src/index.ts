@@ -113,6 +113,22 @@ interface NodeMeta {
   observedPid?: number | undefined;
 }
 
+export interface FleetReadFilterOptions {
+  /** True for peer links: hides host `/proc` observed processes (`obs_*`), background services (`svc_*`), external harnesses, and nodes without a session binding. */
+  readonly isPeer?: boolean | undefined;
+  /** True for non-admin / restricted principals (non-admin paired devices, peers, session-scoped continuation tokens): strips pending owner approval attention details. */
+  readonly hideApprovalDetails?: boolean | undefined;
+  /** Optional continuation-token session scope: only returns nodes bound to this `sessionId`. */
+  readonly sessionId?: string | undefined;
+  /** Optional principal-tier text redactor (e.g., export redactor for restricted devices, local redactor for owners). */
+  readonly redactText?: ((text: string) => string) | undefined;
+}
+
+export interface CreateFleetModuleOptions {
+  /** Optional live principal read-filter resolver used by `fleet.list`, `fleet.inspect`, and `fleet.archive`. */
+  readonly resolveReadFilter?: (() => FleetReadFilterOptions | undefined) | undefined;
+}
+
 const TERMINAL_STATES = new Set<ProcessState>(['done', 'error', 'interrupted', 'killed']);
 const OPERATOR_CONTROL_STATES = new Set<ProcessState>(['killed', 'interrupted', 'paused']);
 const PROTECTED_UPSERT_TRANSITION_STATES = new Set<ProcessState>([
@@ -120,6 +136,7 @@ const PROTECTED_UPSERT_TRANSITION_STATES = new Set<ProcessState>([
   ...TERMINAL_STATES,
 ]);
 const RESERVED_OBSERVED_ID_RE = /^obs_/i;
+const RESERVED_ENGINE_MANAGED_ID_RE = /^(?:session:|turn_)/i;
 
 function toCoarseStatus(state: ProcessState): FleetNodeRecord['status'] {
   switch (state) {
@@ -496,6 +513,96 @@ export function computeFleetAggregateUsage(nodes: readonly FleetProcessNode[]): 
   };
 }
 
+function isPeerVisibleFleetNode(node: FleetNodeRecord): boolean {
+  return (
+    Boolean(node.sessionId)
+    && !node.isBackgroundService
+    && !RESERVED_OBSERVED_ID_RE.test(node.id)
+    && !node.id.startsWith('svc_')
+    && node.kind !== 'external-harness'
+    && node.kind !== 'background-service'
+  );
+}
+
+/**
+ * Filter and redact raw `FleetNodeRecord` items according to caller principal boundaries
+ * (peer host-process isolation, continuation-token session scoping, and tier-appropriate redaction).
+ */
+export function filterFleetNodesForPrincipal(
+  nodes: readonly FleetNodeRecord[],
+  filter: FleetReadFilterOptions,
+): FleetNodeRecord[] {
+  const out: FleetNodeRecord[] = [];
+  for (const node of nodes) {
+    if (filter.isPeer && !isPeerVisibleFleetNode(node)) continue;
+    if (filter.sessionId && node.sessionId !== filter.sessionId) continue;
+    const safeLabel = scrubInlineCredentials(node.label, filter.redactText);
+    out.push(safeLabel === node.label ? node : { ...node, label: safeLabel });
+  }
+  return out;
+}
+
+/**
+ * Filter and redact rich `FleetProcessNode` items according to caller principal boundaries
+ * (peer host-process isolation, non-admin approval hiding, continuation-token session scoping,
+ * and tier-appropriate redaction of labels, activity text, attention details, and control failures).
+ */
+export function filterFleetProcessNodesForPrincipal(
+  nodes: readonly FleetProcessNode[],
+  filter: FleetReadFilterOptions,
+): FleetProcessNode[] {
+  const hideApprovals = filter.hideApprovalDetails === true || filter.isPeer === true;
+  const out: FleetProcessNode[] = [];
+  for (const node of nodes) {
+    if (filter.isPeer && !isPeerVisibleFleetNode(node)) continue;
+    if (filter.sessionId && node.sessionId !== filter.sessionId) continue;
+
+    const safeLabel = scrubInlineCredentials(node.label, filter.redactText);
+    const safeActivity: ProcessActivity | undefined = node.activity
+      ? {
+          ...node.activity,
+          text: scrubInlineCredentials(node.activity.text, filter.redactText),
+        }
+      : undefined;
+    const safeControlFailure: ProcessControlFailure | undefined = node.controlFailure
+      ? {
+          ...node.controlFailure,
+          message: scrubInlineCredentials(node.controlFailure.message, filter.redactText),
+        }
+      : undefined;
+
+    let safeAttention: ProcessAttention | undefined = node.needsAttention;
+    if (safeAttention) {
+      if (hideApprovals && safeAttention.reason === 'approval') {
+        safeAttention = undefined;
+      } else if (safeAttention.detail !== undefined) {
+        safeAttention = {
+          ...safeAttention,
+          detail: scrubInlineCredentials(safeAttention.detail, filter.redactText),
+        };
+      }
+    }
+
+    const {
+      needsAttention: _origAttn,
+      activity: _origAct,
+      controlFailure: _origFail,
+      observedPid: origPid,
+      ...base
+    } = node;
+
+    out.push({
+      ...base,
+      label: safeLabel,
+      ...(safeAttention !== undefined ? { needsAttention: safeAttention } : {}),
+      ...(safeActivity !== undefined ? { activity: safeActivity } : {}),
+      ...(safeControlFailure !== undefined ? { controlFailure: safeControlFailure } : {}),
+      ...(!filter.isPeer && origPid !== undefined ? { observedPid: origPid } : {}),
+    });
+  }
+  return out;
+}
+
 /**
  * Fleet Coordinator: tracks active subagents, open external CLI harnesses, and
  * background platform services with fine-grained process states, capabilities,
@@ -509,6 +616,7 @@ export class FleetCoordinator {
   private readonly pausingNodeIds = new Set<string>();
   private readonly resumingNodeIds = new Set<string>();
   private readonly terminatingNodeIds = new Set<string>();
+  private readonly internalUpsertingIds = new Set<string>();
   private readonly archive: FleetProcessNode[] = [];
   private readonly maxArchivedNodes: number;
 
@@ -529,13 +637,15 @@ export class FleetCoordinator {
     readonly kind?: FleetNodeRecord['kind'] | undefined;
     readonly sessionId?: string | undefined;
   }): string | undefined {
-    const isSessionNode = node.kind === 'session' || node.id.startsWith('session:');
-    if (!isSessionNode) return undefined;
-    if (node.sessionId !== undefined && node.sessionId.length > 0) return node.sessionId;
-    if (node.id.startsWith('session:') && node.id.length > 'session:'.length) {
-      return node.id.slice('session:'.length);
+    // Only canonical engine-managed `session:<sessionId>` nodes represent authoritative session tombstones.
+    if (!node.id.startsWith('session:') || node.id.length <= 'session:'.length) {
+      return undefined;
     }
-    return undefined;
+    const sidFromId = node.id.slice('session:'.length);
+    if (node.sessionId !== undefined && node.sessionId.length > 0 && node.sessionId !== sidFromId) {
+      return undefined;
+    }
+    return sidFromId;
   }
 
   /**
@@ -543,9 +653,9 @@ export class FleetCoordinator {
    * even after `cleanFinishedNodes()` has archived and removed its `session:<id>` node.
    */
   isSessionTerminated(sessionId: string): boolean {
-    const liveState = this.getProcessNode(`session:${sessionId}`)?.state;
-    if (liveState === 'killed' || liveState === 'interrupted') return true;
-    return this.terminatedSessionStates.has(sessionId);
+    if (this.terminatedSessionStates.has(sessionId)) return true;
+    const liveMetaState = this.metaById.get(`session:${sessionId}`)?.state;
+    return liveMetaState === 'killed' || liveMetaState === 'interrupted';
   }
 
   /** Clear an operator termination tombstone for `sessionId` (e.g. when the owner explicitly starts a new turn). */
@@ -557,12 +667,14 @@ export class FleetCoordinator {
     const terminal = TERMINAL_STATES.has(meta.state);
     const live = !terminal;
     const isConversational = record.kind === 'session' || record.kind === 'subagent';
+    const boundSessionId = record.sessionId ?? meta.sessionId ?? this.resolveSessionNodeSessionId(record);
+    const sessionTerminated = boundSessionId !== undefined && this.isSessionTerminated(boundSessionId);
     return {
       interruptible: live,
       killable: live,
       pausable: live && meta.state !== 'paused' && Boolean(this.handlers.onPauseNode),
-      resumable: meta.state === 'paused' && Boolean(this.handlers.onResumeNode),
-      steerable: live && isConversational && Boolean(this.handlers.onSteerNode),
+      resumable: meta.state === 'paused' && !sessionTerminated && Boolean(this.handlers.onResumeNode),
+      steerable: live && isConversational && !sessionTerminated && Boolean(this.handlers.onSteerNode),
     };
   }
 
@@ -642,7 +754,11 @@ export class FleetCoordinator {
     }
     const node = ev.node;
     const existingMeta = this.metaById.get(node.id);
-    if (node.status === 'running' && !this.terminatingNodeIds.has(node.id)) {
+    if (
+      node.status === 'running'
+      && !this.terminatingNodeIds.has(node.id)
+      && !this.internalUpsertingIds.has(node.id)
+    ) {
       const sid = this.resolveSessionNodeSessionId(node);
       if (sid !== undefined && (!existingMeta || (existingMeta.state !== 'killed' && existingMeta.state !== 'interrupted'))) {
         this.terminatedSessionStates.delete(sid);
@@ -855,6 +971,22 @@ export class FleetCoordinator {
       }
     }
 
+    const boundSessionId =
+      input.sessionId
+      ?? existingRecord?.sessionId
+      ?? prevMeta?.sessionId
+      ?? this.resolveSessionNodeSessionId({ id, kind: input.kind, sessionId: input.sessionId });
+    if (
+      boundSessionId !== undefined
+      && (input.kind === 'session' || input.kind === 'subagent')
+      && !TERMINAL_STATES.has(requestedState)
+      && this.isSessionTerminated(boundSessionId)
+    ) {
+      throw new Error(
+        `Cannot register or revive live ${input.kind} fleet node "${id}" for terminated session "${boundSessionId}"`,
+      );
+    }
+
     // Enforce one-way operator lifecycle invariants:
     // - Never overwrite state/generation while pause/interrupt/kill critical section is in flight.
     // - Never revive one-way terminal (`killed` / `interrupted`) nodes.
@@ -891,10 +1023,26 @@ export class FleetCoordinator {
       && !inControlCriticalSection
       && effectiveState === 'running'
       && (input.state === 'running' || input.status === 'running');
+    const sanitizedInputAttention: ProcessAttention | undefined = input.needsAttention !== undefined
+      ? {
+          ...input.needsAttention,
+          ...(input.needsAttention.detail !== undefined
+            ? { detail: scrubInlineCredentials(input.needsAttention.detail, this.handlers.redactText) }
+            : {}),
+        }
+      : undefined;
+    const sanitizedInputActivity: ProcessActivity | undefined = input.activity !== undefined
+      ? {
+          ...input.activity,
+          text: scrubInlineCredentials(input.activity.text, this.handlers.redactText),
+        }
+      : undefined;
+    const safeLabel = scrubInlineCredentials(input.label, this.handlers.redactText);
+
     const nextAttention: ProcessAttention | undefined = TERMINAL_STATES.has(effectiveState)
       ? undefined
-      : input.needsAttention !== undefined
-        ? input.needsAttention
+      : sanitizedInputAttention !== undefined
+        ? sanitizedInputAttention
         : effectiveState === 'awaiting-approval'
           ? (prevMeta?.needsAttention ?? { reason: 'approval', at: Date.now() })
           : stateChanged && (effectiveState === 'running' || effectiveState === 'idle')
@@ -923,7 +1071,7 @@ export class FleetCoordinator {
       prevMeta.costState = costState;
       prevMeta.costUsd = costUsd;
       if (input.costSource !== undefined) prevMeta.costSource = input.costSource;
-      if (input.activity !== undefined) prevMeta.activity = input.activity;
+      if (sanitizedInputActivity !== undefined) prevMeta.activity = sanitizedInputActivity;
       if (input.observedPid !== undefined) prevMeta.observedPid = input.observedPid;
     } else {
       this.metaById.set(id, {
@@ -937,7 +1085,7 @@ export class FleetCoordinator {
         costState,
         costUsd,
         costSource: input.costSource,
-        activity: input.activity,
+        activity: sanitizedInputActivity,
         controlFailure: undefined,
         observedPid: input.observedPid,
       });
@@ -947,14 +1095,19 @@ export class FleetCoordinator {
       id,
       ...(resolvedParentId !== undefined ? { parentId: resolvedParentId } : {}),
       ...(resolvedSessionId !== undefined ? { sessionId: resolvedSessionId } : {}),
-      label: input.label,
+      label: safeLabel,
       kind: input.kind,
       ...(resolvedDriverId !== undefined ? { driverId: resolvedDriverId } : {}),
       status: resolvedStatus,
       isBackgroundService: resolvedIsBackground,
       updatedAt: Date.now(),
     };
-    this.sink.commit([{ event: { type: 'fleet.upserted', node } }]);
+    this.internalUpsertingIds.add(id);
+    try {
+      this.sink.commit([{ event: { type: 'fleet.upserted', node } }]);
+    } finally {
+      this.internalUpsertingIds.delete(id);
+    }
     return node;
   }
 
@@ -964,8 +1117,26 @@ export class FleetCoordinator {
     return includeBackground ? all : all.filter((n) => !n.isBackgroundService);
   }
 
+  listNodesForPrincipal(includeBackground: boolean, filter: FleetReadFilterOptions): FleetNodeRecord[] {
+    return filterFleetNodesForPrincipal(this.listNodes(includeBackground), filter);
+  }
+
   listProcessNodes(includeBackground = false): FleetProcessNode[] {
     return this.listNodes(includeBackground).map((n) => this.project(n));
+  }
+
+  listProcessNodesForPrincipal(
+    includeBackground: boolean,
+    filter: FleetReadFilterOptions,
+  ): {
+    readonly nodes: FleetProcessNode[];
+    readonly aggregate: ReturnType<typeof computeFleetAggregateUsage>;
+  } {
+    const nodes = filterFleetProcessNodesForPrincipal(this.listProcessNodes(includeBackground), filter);
+    return {
+      nodes,
+      aggregate: computeFleetAggregateUsage(nodes),
+    };
   }
 
   getProcessNode(nodeId: string): FleetProcessNode | undefined {
@@ -983,13 +1154,17 @@ export class FleetCoordinator {
     return [...this.archive];
   }
 
+  listArchivedNodesForPrincipal(filter: FleetReadFilterOptions): FleetProcessNode[] {
+    return filterFleetProcessNodesForPrincipal(this.archive, filter);
+  }
+
   recordActivity(nodeId: string, activity: Omit<ProcessActivity, 'at'> & { readonly at?: number | undefined }): FleetProcessNode | undefined {
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
     meta.activity = {
       kind: activity.kind,
-      text: activity.text,
+      text: scrubInlineCredentials(activity.text, this.handlers.redactText),
       ...(activity.toolName ? { toolName: activity.toolName } : {}),
       at: activity.at ?? Date.now(),
     };
@@ -1000,14 +1175,18 @@ export class FleetCoordinator {
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
+    // Never stamp persistent attention onto already-terminal (`done` / `error` / `interrupted` / `killed`) nodes.
+    if (TERMINAL_STATES.has(meta.state)) {
+      return this.project(existing);
+    }
     meta.needsAttention = {
       reason: attention.reason,
-      ...(attention.detail ? { detail: attention.detail } : {}),
+      ...(attention.detail ? { detail: scrubInlineCredentials(attention.detail, this.handlers.redactText) } : {}),
       at: attention.at ?? Date.now(),
     };
-    // Never overwrite `'paused'` or terminal states into `'awaiting-approval'` (prevents
+    // Never overwrite `'paused'` states into `'awaiting-approval'` (prevents
     // `clearAttention()` from silently unpausing a paused node into `'running'`).
-    if (attention.reason === 'approval' && !TERMINAL_STATES.has(meta.state) && meta.state !== 'paused') {
+    if (attention.reason === 'approval' && meta.state !== 'paused') {
       if (meta.state !== 'awaiting-approval') {
         meta.state = 'awaiting-approval';
         meta.generation += 1;
@@ -1734,6 +1913,10 @@ export class FleetCoordinator {
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
+    const boundSessionId = existing.sessionId ?? meta.sessionId ?? this.resolveSessionNodeSessionId(existing);
+    if (boundSessionId !== undefined && this.isSessionTerminated(boundSessionId)) {
+      throw new Error(`Node ${nodeId} is bound to terminated session "${boundSessionId}" and is not steerable`);
+    }
     const projected = this.project(existing);
     if (!projected.capabilities.steerable || !this.handlers.onSteerNode) {
       throw new Error(`Node ${nodeId} is not steerable`);
@@ -1761,6 +1944,10 @@ export class FleetCoordinator {
     const existing = this.sink.listFleetNodes().find((n) => n.id === nodeId);
     if (!existing) return undefined;
     const meta = this.ensureMeta(existing);
+    const boundSessionId = existing.sessionId ?? meta.sessionId ?? this.resolveSessionNodeSessionId(existing);
+    if (boundSessionId !== undefined && this.isSessionTerminated(boundSessionId)) {
+      throw new Error(`Node ${nodeId} is bound to terminated session "${boundSessionId}" and is not steerable`);
+    }
     const projected = this.project(existing);
     if (!projected.capabilities.steerable || !this.handlers.onSteerNode) {
       throw new Error(`Node ${nodeId} is not steerable`);
@@ -1854,7 +2041,10 @@ export class FleetCoordinator {
   }
 }
 
-export function createFleetModule(fleet: FleetCoordinator): GoodVibesModule {
+export function createFleetModule(
+  fleet: FleetCoordinator,
+  options?: CreateFleetModuleOptions,
+): GoodVibesModule {
   return defineModule({
     manifest: {
       id: 'fleet',
@@ -1882,17 +2072,32 @@ export function createFleetModule(fleet: FleetCoordinator): GoodVibesModule {
         riskClass: 'read',
         description: 'List active fleet nodes (hiding background services unless requested)',
         inputSchema: z.object({ includeBackground: z.boolean().optional() }).optional(),
-        handler: async (p) => ({ nodes: fleet.listNodes(p?.includeBackground ?? false) }),
+        handler: async (p) => {
+          const readFilter = options?.resolveReadFilter?.();
+          const includeBackground = p?.includeBackground ?? false;
+          return {
+            nodes: readFilter
+              ? fleet.listNodesForPrincipal(includeBackground, readFilter)
+              : fleet.listNodes(includeBackground),
+          };
+        },
       });
       ctx.registerRpc({
         method: 'fleet.inspect',
         riskClass: 'read',
         description: 'List rich fleet process nodes including states, capabilities, attention, usage, and cost',
         inputSchema: z.object({ includeBackground: z.boolean().optional() }).optional(),
-        handler: async (p) => ({
-          nodes: fleet.listProcessNodes(p?.includeBackground ?? false),
-          aggregate: fleet.getAggregateUsage(p?.includeBackground ?? false),
-        }),
+        handler: async (p) => {
+          const readFilter = options?.resolveReadFilter?.();
+          const includeBackground = p?.includeBackground ?? false;
+          if (readFilter) {
+            return fleet.listProcessNodesForPrincipal(includeBackground, readFilter);
+          }
+          return {
+            nodes: fleet.listProcessNodes(includeBackground),
+            aggregate: fleet.getAggregateUsage(includeBackground),
+          };
+        },
       });
       ctx.registerRpc({
         method: 'fleet.register',
@@ -1913,8 +2118,17 @@ export function createFleetModule(fleet: FleetCoordinator): GoodVibesModule {
           if (p.id !== undefined && RESERVED_OBSERVED_ID_RE.test(p.id)) {
             throw new Error(`Fleet node id "${p.id}" uses reserved "obs_" prefix`);
           }
+          if (p.id !== undefined && RESERVED_ENGINE_MANAGED_ID_RE.test(p.id)) {
+            throw new Error(`Fleet node id "${p.id}" uses reserved engine-managed prefix`);
+          }
           if (p.isBackgroundService === true && p.kind !== 'background-service') {
             throw new Error('Only background-service fleet nodes may set isBackgroundService=true');
+          }
+          if (p.kind === 'session') {
+            const existing = p.id !== undefined ? fleet.getProcessNode(p.id) : undefined;
+            if (!existing) {
+              throw new Error('Session fleet nodes are engine-managed and cannot be created via fleet.register');
+            }
           }
           return fleet.upsertNode(p);
         },
@@ -1991,7 +2205,14 @@ export function createFleetModule(fleet: FleetCoordinator): GoodVibesModule {
         riskClass: 'read',
         description: 'List archived terminal fleet nodes',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ nodes: fleet.listArchivedNodes() }),
+        handler: async () => {
+          const readFilter = options?.resolveReadFilter?.();
+          return {
+            nodes: readFilter
+              ? fleet.listArchivedNodesForPrincipal(readFilter)
+              : fleet.listArchivedNodes(),
+          };
+        },
       });
     },
   });

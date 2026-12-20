@@ -1037,8 +1037,72 @@ process.stdout.write(Buffer.alloc(640));
       const resDefault = (await rpcs.get('voice.spoken.finish')!({ sessionId: sDefault.sessionId })) as { chunks: Array<{ audioBase64: string }> };
       expect(resDefault.chunks).toHaveLength(1);
       expect(calledUrls.at(-1)).toBe('http://127.0.0.1:5000/tts');
+
+      // 4. Direct voice.synthesize also accepts provider: 'auto' and falls back to default
+      const synthAuto = (await rpcs.get('voice.synthesize')!({ text: 'Direct auto synthesis.', provider: 'auto' })) as { audioBase64: string };
+      expect(synthAuto.audioBase64.length).toBeGreaterThan(0);
+      expect(calledUrls.at(-1)).toBe('http://127.0.0.1:5000/tts');
     } finally {
       await mod.dispose?.();
+    }
+  });
+
+  test('derives OpenAI STT multipart filename and Google Cloud STT encoding from browser MediaRecorder mimeType', async () => {
+    const openAiFilenames: string[] = [];
+    const googleConfigs: Array<Record<string, unknown>> = [];
+
+    const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url.includes('/audio/transcriptions')) {
+        const form = init?.body as FormData;
+        const file = form.get('file') as File | null;
+        openAiFilenames.push(file?.name ?? '');
+        return Response.json({ text: `openai:${file?.name ?? ''}` });
+      }
+      if (url.includes('speech.googleapis.com')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { config?: Record<string, unknown> };
+        googleConfigs.push(parsed.config ?? {});
+        return Response.json({ results: [{ alternatives: [{ transcript: 'google-ok' }] }] });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const svc = new VoiceService(fakeFetch, {
+      OPENAI_API_KEY: 'sk-voice-mime-test-1234',
+      GOOGLE_CLOUD_SPEECH_API_KEY: 'goog-voice-mime-test-1234',
+    });
+    const audioBase64 = Buffer.from('fake-audio-bytes').toString('base64');
+
+    try {
+      await svc.transcribe({ audioBase64, mimeType: 'audio/webm;codecs=opus', provider: 'openai' });
+      await svc.transcribe({ audioBase64, mimeType: 'audio/ogg;codecs=opus', provider: 'openai' });
+      await svc.transcribe({ audioBase64, mimeType: 'audio/mp4', provider: 'openai' });
+      await svc.transcribe({ audioBase64, mimeType: 'audio/mpeg', provider: 'openai' });
+      await svc.transcribe({ audioBase64, mimeType: 'audio/flac', provider: 'openai' });
+      await svc.transcribe({ audioBase64, provider: 'openai' });
+      expect(openAiFilenames).toEqual([
+        'audio.webm',
+        'audio.ogg',
+        'audio.m4a',
+        'audio.mp3',
+        'audio.flac',
+        'audio.wav',
+      ]);
+
+      await svc.transcribe({ audioBase64, mimeType: 'audio/webm;codecs=opus', provider: 'google' });
+      await svc.transcribe({ audioBase64, mimeType: 'audio/ogg;codecs=opus', provider: 'google' });
+      await svc.transcribe({ audioBase64, mimeType: 'audio/mpeg', provider: 'google' });
+      await svc.transcribe({ audioBase64, mimeType: 'audio/flac', provider: 'google' });
+      await svc.transcribe({ audioBase64, mimeType: 'audio/wav', provider: 'google' });
+      expect(googleConfigs).toEqual([
+        { languageCode: 'en-US', encoding: 'WEBM_OPUS' },
+        { languageCode: 'en-US', encoding: 'OGG_OPUS' },
+        { languageCode: 'en-US', encoding: 'MP3' },
+        { languageCode: 'en-US', encoding: 'FLAC' },
+        { languageCode: 'en-US' },
+      ]);
+    } finally {
+      await svc.dispose();
     }
   });
 });

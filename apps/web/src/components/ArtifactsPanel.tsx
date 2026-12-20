@@ -126,11 +126,10 @@ export function ArtifactsPanel(props: {
   const modal = (
     <div className="gv-modal-backdrop" onClick={onClose}>
       <div
-        className="gv-modal"
+        className="gv-modal gv-artifacts-modal"
         role="dialog"
         aria-modal="true"
         aria-label="Session Artifacts"
-        style={{ maxWidth: 920, width: '92vw', maxHeight: '84vh', display: 'flex', flexDirection: 'column', gap: 12, padding: 18 }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="gv-row-between">
@@ -149,8 +148,8 @@ export function ArtifactsPanel(props: {
             No code, JSON, Markdown, or SVG artifacts generated in this chat yet.
           </div>
         ) : (
-          <div style={{ display: 'grid', gridTemplateColumns: '220px 1fr', gap: 12, minHeight: 0, flex: 1, overflow: 'hidden' }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, overflowY: 'auto' }}>
+          <div className="gv-artifacts-layout">
+            <div className="gv-artifacts-list">
               {artifacts.map((art) => (
                 <button
                   key={art.id}
@@ -164,10 +163,10 @@ export function ArtifactsPanel(props: {
               ))}
             </div>
             {active && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0, overflow: 'hidden' }}>
-                <div className="gv-row-between">
-                  <strong>{active.title}</strong>
-                  <div className="gv-row">
+              <div className="gv-artifacts-detail">
+                <div className="gv-artifacts-detail-head">
+                  <strong className="gv-artifacts-detail-title" title={active.title}>{active.title}</strong>
+                  <div className="gv-artifacts-detail-actions">
                     <button
                       type="button"
                       className="gv-btn"
@@ -192,7 +191,7 @@ export function ArtifactsPanel(props: {
                     <img src={svgDataUri} alt={active.title} style={{ maxHeight: 220, maxWidth: '100%' }} />
                   </div>
                 )}
-                <div style={{ overflow: 'auto', flex: 1 }}>
+                <div className="gv-artifacts-preview">
                   {isImageDataUri ? (
                     <div className="gv-card" style={{ alignItems: 'center', justifyContent: 'center', padding: 16 }}>
                       <img src={active.content} alt={active.title} style={{ maxHeight: '60vh', maxWidth: '100%', borderRadius: 6 }} />

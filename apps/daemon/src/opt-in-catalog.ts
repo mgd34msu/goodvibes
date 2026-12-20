@@ -1626,26 +1626,44 @@ export function createDefaultOptInCatalog(deps: {
               if (payload['type'] === 'url_verification' && typeof payload['challenge'] === 'string') {
                 return { status: 200, body: { challenge: payload['challenge'] } };
               }
+              const SLACK_WEBHOOK_ALLOWED_SUBTYPES: ReadonlySet<string> = new Set(['file_share', 'thread_broadcast']);
               let accepted = 0;
-              if (payload['type'] === 'event_callback' && payload['event'] && typeof payload['event'] === 'object') {
+              if (payload['type'] === 'event_callback' && payload['event'] && typeof payload['event'] === 'object' && !Array.isArray(payload['event'])) {
                 const ev = payload['event'] as Record<string, unknown>;
                 const evType = typeof ev['type'] === 'string' ? ev['type'] : '';
                 const text = typeof ev['text'] === 'string' ? ev['text'].trim() : '';
-                const isBot = Boolean(ev['bot_id']) || ev['subtype'] === 'bot_message';
-                if (!isBot && text && (evType === 'message' || evType === 'app_mention')) {
-                  const slackChannel = typeof ev['channel'] === 'string' ? ev['channel'] : '';
-                  const sender = typeof ev['user'] === 'string' ? ev['user'] : 'slack-user';
-                  const eventId = typeof payload['event_id'] === 'string' ? payload['event_id'] : undefined;
+                const rawSubtype = ev['subtype'];
+                const disallowedSubtype =
+                  rawSubtype !== undefined
+                  && (typeof rawSubtype !== 'string' || !SLACK_WEBHOOK_ALLOWED_SUBTYPES.has(rawSubtype));
+                const isBot = Boolean(ev['bot_id']) || disallowedSubtype;
+                const slackChannel = typeof ev['channel'] === 'string' ? ev['channel'].trim() : '';
+                const sender = typeof ev['user'] === 'string' ? ev['user'].trim() : '';
+                if (!isBot && text && slackChannel && sender && (evType === 'message' || evType === 'app_mention')) {
+                  const clientMsgId = typeof ev['client_msg_id'] === 'string' ? ev['client_msg_id'].trim() : '';
+                  const eventTs = typeof ev['ts'] === 'string' ? ev['ts'].trim() : '';
+                  const eventId = typeof payload['event_id'] === 'string' ? payload['event_id'].trim() : '';
+                  // Prioritize client_msg_id -> (channel, ts) -> event_id so dual `message` + `app_mention`
+                  // deliveries for the same Slack message deduplicate cleanly (matching startSlackSocketMode).
+                  const stableExternalId = clientMsgId
+                    ? `slack_cmsg_${clientMsgId}`
+                    : eventTs
+                      ? `slack_ts_${slackChannel}_${eventTs}`
+                      : eventId
+                        ? `slack_ev_${eventId}`
+                        : undefined;
                   if (activeChannels) {
-                    const profiles = activeChannels.listProfiles().filter((p) => p.kind === 'slack' && p.enabled);
-                    const matched = profiles.find((p) => p.target === slackChannel) ?? profiles[0];
+                    const profiles = activeChannels
+                      .listProfiles()
+                      .filter((p) => p.kind === 'slack' && p.enabled && !/^https?:\/\//i.test(p.target.trim()));
+                    const matched = profiles.find((p) => p.target.trim() === slackChannel);
                     if (matched) {
                       try {
                         activeChannels.receiveInbound({
                           channelId: matched.id,
                           sender,
                           content: text,
-                          ...(eventId ? { externalMessageId: `slack_ev_${eventId}` } : {}),
+                          ...(stableExternalId ? { externalMessageId: stableExternalId } : {}),
                         });
                         accepted += 1;
                       } catch (err) {
@@ -1801,6 +1819,10 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-ssh', () => createSshModule(deps.db, undefined, {
       getExtraSecrets: deps.getExtraSecrets,
       isNonOwnerSession: deps.isNonOwnerSession,
+      exposure: effectiveExposure,
+      isSessionExposed: (sid: string) => effectiveExposure.isExposed(sid),
+      hasAnyExposedSession: () => effectiveExposure.hasAnyExposed(),
+      taintLedger: deps.taintLedger,
     })),
     entry('mod-peer-links', () => {
       let activePeerStore: PeerLinkStore | null = null;
@@ -1812,6 +1834,7 @@ export function createDefaultOptInCatalog(deps: {
           deps.onPeerLinksReady?.(st);
         },
         deps.onDeviceRevoked ? (linkId) => deps.onDeviceRevoked!(linkId, 'peer') : undefined,
+        deps.getCallerPrincipal,
       );
       const resolveStoredPeerOutboundToken = async (link: PeerLinkRecord): Promise<string | undefined> => {
         for (const key of peerOutboundTokenCandidateKeys(link)) {
@@ -1954,6 +1977,10 @@ export function createDefaultOptInCatalog(deps: {
               { message: 'Provide bearerToken or set clear: true' },
             ),
             handler: async (p) => {
+              const caller = deps.getCallerPrincipal?.();
+              if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
+                throw new Error('Forbidden: short-lived or continuation credentials cannot modify peer outbound credentials');
+              }
               if (!deps.secretPort) {
                 throw new Error('Encrypted secrets store is unavailable');
               }

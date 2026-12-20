@@ -932,9 +932,9 @@ export class NativeAgentDriver implements AgentDriver {
         const dynamicFallbacks = typeof this.options.fallbackModels === 'function'
           ? this.options.fallbackModels()
           : (this.options.fallbackModels ?? []);
-        const expandCandidate = (modelRef: string): string[] => {
+        const expandCandidate = async (modelRef: string): Promise<string[]> => {
           if (modelRef.trim().toLowerCase().startsWith('multi/')) {
-            const backends = this.modelCatalog.resolveSyntheticBackends(modelRef);
+            const backends = await this.modelCatalog.resolveSyntheticBackendsAsync(modelRef);
             if (backends.length > 0) return backends;
           }
           return [modelRef];
@@ -954,11 +954,17 @@ export class NativeAgentDriver implements AgentDriver {
             tierPreferredModel = mapped.trim();
           }
         }
+        const expandedTier = tierPreferredModel ? await expandCandidate(tierPreferredModel) : [];
+        const expandedActive = await expandCandidate(activeModel);
+        const expandedFallbacks: string[] = [];
+        for (const m of dynamicFallbacks) {
+          expandedFallbacks.push(...(await expandCandidate(m)));
+        }
         const candidateModels = Array.from(
           new Set([
-            ...(tierPreferredModel ? expandCandidate(tierPreferredModel) : []),
-            ...expandCandidate(activeModel),
-            ...dynamicFallbacks.flatMap((m) => expandCandidate(m)),
+            ...expandedTier,
+            ...expandedActive,
+            ...expandedFallbacks,
           ]),
         );
         const judgeReadiness = candidateModels.length > 1 && resolveJudgmentPort() !== undefined;

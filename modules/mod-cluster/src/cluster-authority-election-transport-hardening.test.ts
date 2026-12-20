@@ -608,7 +608,7 @@ describe('cluster authority, election, and transport security hardening', () => 
         state: 'holding',
         fencingToken: MAX_FENCING_TOKEN,
       });
-      // 1-frame attack from older version peer even within MAX_FENCING_TOKEN_JUMP -> ignored while holding!
+      // 1-frame attack from older version peer exceeding MAX_FENCING_TOKEN_JUMP -> rejected!
       holder.handleMessage({
         type: 'announce',
         nodeId: 'node-b',
@@ -616,7 +616,7 @@ describe('cluster authority, election, and transport security hardening', () => 
         surfaceId: sid,
         holdings: 0,
         state: 'holding',
-        fencingToken: 500,
+        fencingToken: 1 + MAX_FENCING_TOKEN_JUMP + 1,
       });
       // 1-frame attack from same version peer exceeding MAX_FENCING_TOKEN_JUMP -> rejected!
       holder.handleMessage({
@@ -632,6 +632,21 @@ describe('cluster authority, election, and transport security hardening', () => 
       expect(holder.fencingTokenOf(sid)).toBe(1);
       expect(holder.getFencingTokens()[sid]).toBe(1);
       expect(persistedTokens.length).toBe(advancesBeforeAttack);
+
+      // Legitimate split-brain heal against an older-version leader within jump bounds MUST advance fencing token
+      holder.handleMessage({
+        type: 'announce',
+        nodeId: 'node-b',
+        version: '1.0.0',
+        surfaceId: sid,
+        holdings: 0,
+        state: 'holding',
+        fencingToken: 5,
+      });
+      expect(holder.holdsSurface(sid)).toBe(true);
+      expect(holder.fencingTokenOf(sid)).toBe(6);
+      expect(holder.validateFencingToken(sid, 6)).toBe(true);
+      expect(holder.validateFencingToken(sid, 5)).toBe(false);
 
       // Fresh uninitialized standby legitimately catches up to 50_000 (<= MAX_CATCHUP_FENCING_TOKEN)
       freshJoiner.start();

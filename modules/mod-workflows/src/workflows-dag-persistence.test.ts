@@ -1444,4 +1444,237 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       db.close();
     }
   });
+
+  test('propagates callerSessionId, parentRunId, and ancestorRunIds across workflows_run, nested sub-workflows, approval resumes, and interrupted restarts', async () => {
+    const db = new Database(':memory:');
+    try {
+      const observedSteps: Array<{
+        workflowId: string;
+        stepId: string;
+        runId: string;
+        callerSessionId?: string | undefined;
+        parentRunId?: string | undefined;
+        ancestorRunIds?: readonly string[] | undefined;
+      }> = [];
+      const tools = new Map<string, (input: unknown, ctx: { cwd: string; workspaceRoot: string; sessionId: string }) => Promise<{ output: string; isError?: boolean; detail?: string }>>();
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      let engineRef: WorkflowEngine | null = null;
+
+      const mod = createWorkflowsModule(
+        db,
+        async (step, _prior, _sig, ctx) => {
+          observedSteps.push({
+            workflowId: ctx?.workflowId ?? '',
+            stepId: step.id,
+            runId: ctx?.runId ?? '',
+            callerSessionId: ctx?.callerSessionId,
+            parentRunId: ctx?.parentRunId,
+            ancestorRunIds: ctx?.ancestorRunIds,
+          });
+          if (step.id === 'invoke_grandchild') {
+            const subRes = await tools.get('workflows_run')!(
+              { workflowId: 'wf_grandchild' },
+              { cwd: '.', workspaceRoot: '.', sessionId: 'sess_child_step' },
+            );
+            if (subRes.isError) throw new Error(subRes.output);
+            return subRes.detail ?? subRes.output;
+          }
+          return `ok:${step.id}`;
+        },
+        {
+          onReady: (e) => { engineRef = e; },
+          toolRunner: async (step, ctx) => {
+            observedSteps.push({
+              workflowId: ctx.workflowId,
+              stepId: step.id,
+              runId: ctx.runId,
+              callerSessionId: ctx.callerSessionId,
+              parentRunId: ctx.parentRunId,
+              ancestorRunIds: ctx.ancestorRunIds,
+            });
+            const tool = tools.get(step.toolName ?? '');
+            if (!tool) throw new Error(`Unknown tool ${step.toolName}`);
+            const res = await tool(step.toolInput ?? {}, { cwd: '.', workspaceRoot: '.', sessionId: 'sess_parent_tool_step' });
+            if (res.isError) throw new Error(res.output);
+            return res.detail ?? res.output;
+          },
+        },
+      );
+      mod.setup({
+        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
+        registerTool: (t) => { tools.set(t.name, t.execute); },
+        publishEvent: () => ({ seq: 0, eventId: 'e0', ts: Date.now(), event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+
+      await rpcs.get('workflows.define')!({
+        id: 'wf_grandchild',
+        name: 'Grandchild',
+        steps: [
+          { id: 'gc_gate', name: 'Approve GC', kind: 'approval', prompt: 'Approve grandchild' },
+          { id: 'gc_after', name: 'After GC', prompt: 'finish gc', dependsOn: ['gc_gate'] },
+        ],
+      });
+      await rpcs.get('workflows.define')!({
+        id: 'wf_child',
+        name: 'Child',
+        steps: [
+          { id: 'invoke_grandchild', name: 'Run GC', prompt: 'run gc' },
+        ],
+      });
+      await rpcs.get('workflows.define')!({
+        id: 'wf_parent',
+        name: 'Parent',
+        steps: [
+          {
+            id: 'call_child',
+            name: 'Call Child',
+            kind: 'tool',
+            prompt: 'call child',
+            toolName: 'workflows_run',
+            toolInput: { workflowId: 'wf_child' },
+          },
+        ],
+      });
+
+      // Trigger parent via workflows_run from an exposed owner session
+      const topToolRes = await tools.get('workflows_run')!(
+        { workflowId: 'wf_parent' },
+        { cwd: '.', workspaceRoot: '.', sessionId: 'sess_exposed_owner' },
+      );
+      expect(topToolRes.isError).toBeFalsy();
+      const parentRunId = topToolRes.detail!;
+      const parentRun = engineRef!.getRunDetail(parentRunId)!;
+      expect(parentRun.callerSessionId).toBe('sess_exposed_owner');
+
+      // Parent tool step saw callerSessionId='sess_exposed_owner'
+      const parentStepObs = observedSteps.find((o) => o.workflowId === 'wf_parent' && o.stepId === 'call_child')!;
+      expect(parentStepObs.callerSessionId).toBe('sess_exposed_owner');
+      expect(parentStepObs.parentRunId).toBeUndefined();
+
+      // Child prompt step saw callerSessionId='sess_parent_tool_step', parentRunId=parentRunId, ancestorRunIds=[parentRunId]
+      const childStepObs = observedSteps.find((o) => o.workflowId === 'wf_child' && o.stepId === 'invoke_grandchild')!;
+      expect(childStepObs.callerSessionId).toBe('sess_parent_tool_step');
+      expect(childStepObs.parentRunId).toBe(parentRunId);
+      expect(childStepObs.ancestorRunIds).toEqual([parentRunId]);
+      const childRunId = childStepObs.runId;
+
+      // Grandchild paused at waiting_approval; reload on a fresh WorkflowEngine (simulating daemon restart)
+      // and approve -> downstream step MUST still receive persisted callerSessionId, parentRunId, and full ancestorRunIds!
+      const gcRun = engineRef!.listRuns('wf_grandchild', 5)[0]!;
+      expect(gcRun.status).toBe('waiting_approval');
+      expect(gcRun.callerSessionId).toBe('sess_child_step');
+      expect(gcRun.parentRunId).toBe(childRunId);
+
+      const restarted = new WorkflowEngine(db);
+      const resumedObserved: Array<{
+        callerSessionId?: string | undefined;
+        parentRunId?: string | undefined;
+        ancestorRunIds?: readonly string[] | undefined;
+      }> = [];
+      const approvedGc = await restarted.approveStep(
+        { runId: gcRun.runId, stepId: 'gc_gate', decision: 'approve' },
+        async (_step, _prior, _sig, ctx) => {
+          resumedObserved.push({
+            callerSessionId: ctx?.callerSessionId,
+            parentRunId: ctx?.parentRunId,
+            ancestorRunIds: ctx?.ancestorRunIds,
+          });
+          return 'gc-done';
+        },
+      );
+      expect(approvedGc.status).toBe('completed');
+      expect(approvedGc.callerSessionId).toBe('sess_child_step');
+      expect(approvedGc.parentRunId).toBe(childRunId);
+      expect(resumedObserved).toEqual([
+        {
+          callerSessionId: 'sess_child_step',
+          parentRunId: childRunId,
+          ancestorRunIds: [parentRunId, childRunId],
+        },
+      ]);
+
+      mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('retention pruning never deletes active waiting_approval or interrupted runs or evicts their immutable snapshots after 500+ terminal runs', async () => {
+    const db = new Database(':memory:');
+    try {
+      const eng = new WorkflowEngine(db);
+      eng.define({
+        id: 'wf_retain_active',
+        name: 'Retention Safety',
+        steps: [
+          { id: 'gate', name: 'Approval Gate', kind: 'approval', prompt: 'Original v1 approval prompt' },
+          { id: 'after', name: 'After Gate', prompt: 'Original v1 downstream step', dependsOn: ['gate'] },
+        ],
+      });
+
+      // 1. Create a paused waiting_approval run with v1 snapshot
+      const paused = await eng.run('wf_retain_active', async (s) => `v1:${s.id}`);
+      expect(paused.status).toBe('waiting_approval');
+
+      // 2. Also insert an interrupted run
+      const interruptedRunId = 'wfrun_keep_interrupted';
+      const oldTs = Date.now() - 10_000;
+      db.query(`
+        INSERT INTO mod_workflow_runs (run_id, workflow_id, status, started_at, finished_at, results_json, context_json)
+        VALUES (?, 'wf_retain_active', 'interrupted', ?, NULL, '[]', '{}')
+      `).run(interruptedRunId, oldTs);
+
+      // 3. Mutate the live workflow definition to v2 (fast single-step completed runs)
+      eng.define({
+        id: 'wf_retain_active',
+        name: 'Retention Safety v2',
+        steps: [{ id: 'fast', name: 'Fast v2', prompt: 'v2 fast step' }],
+      });
+
+      // 4. Bulk-insert 505 completed runs and execute 2 more to trigger SQLite + in-memory pruning past MAX_RETAINED_RUNS (500)
+      const insertTx = db.transaction(() => {
+        for (let i = 0; i < 505; i += 1) {
+          const rid = `wfrun_term_${i}`;
+          const ts = oldTs + 100 + i;
+          db.query(`
+            INSERT INTO mod_workflow_runs (run_id, workflow_id, status, started_at, finished_at, results_json, context_json)
+            VALUES (?, 'wf_retain_active', 'completed', ?, ?, '[]', '{}')
+          `).run(rid, ts, ts + 1);
+        }
+      });
+      insertTx();
+      for (let i = 0; i < 2; i += 1) {
+        const res = await eng.run('wf_retain_active', async () => 'ok');
+        expect(res.status).toBe('completed');
+      }
+
+      // Active waiting_approval run and interrupted run MUST still exist intact!
+      const stillPaused = eng.getRunDetail(paused.runId);
+      expect(stillPaused).not.toBeNull();
+      expect(stillPaused?.status).toBe('waiting_approval');
+      expect(stillPaused?.pendingApprovals?.length).toBe(1);
+      expect(eng.getRunDetail(interruptedRunId)?.status).toBe('interrupted');
+
+      // Terminal runs are bounded at 500
+      const terminalCount = db.query<{ c: number }, []>(
+        "SELECT COUNT(*) AS c FROM mod_workflow_runs WHERE workflow_id = 'wf_retain_active' AND status IN ('completed', 'failed', 'cancelled')",
+      ).get()!.c;
+      expect(terminalCount).toBe(500);
+
+      // Approving the old waiting_approval run STILL executes its original v1 immutable snapshot (NOT v2!)
+      const executedStepIds: string[] = [];
+      const approved = await eng.approveStep(
+        { runId: paused.runId, stepId: 'gate', decision: 'approve' },
+        async (step) => {
+          executedStepIds.push(step.id);
+          return `ran:${step.prompt}`;
+        },
+      );
+      expect(approved.status).toBe('completed');
+      expect(executedStepIds).toEqual(['after']);
+      expect(approved.results.find((r) => r.stepId === 'after')?.output).toBe('ran:Original v1 downstream step');
+    } finally {
+      db.close();
+    }
+  });
 });

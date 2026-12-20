@@ -55,6 +55,7 @@ import {
   hasBlockingApprovalOverlay,
   isApprovalCardVisibleInViewport,
   isApprovalHotkeyTargetBlocked,
+  nextApprovalVisibilityState,
 } from '../lib/approval-hotkey-guard.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -311,6 +312,9 @@ export function ChatView(props: {
   const retryingTurnRef = useRef(false);
   const retryGenRef = useRef(0);
   const [retryingTurn, setRetryingTurn] = useState(false);
+  const branchActionInFlightRef = useRef(false);
+  const branchActionGenRef = useRef(0);
+  const [branchActionBusy, setBranchActionBusy] = useState(false);
   const inFlightApprovalIdsRef = useRef<Set<string>>(new Set());
   const unmountedRef = useRef(false);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -372,6 +376,9 @@ export function ChatView(props: {
     retryGenRef.current += 1;
     retryingTurnRef.current = false;
     setRetryingTurn(false);
+    branchActionGenRef.current += 1;
+    branchActionInFlightRef.current = false;
+    setBranchActionBusy(false);
     inFlightApprovalIdsRef.current.clear();
     editingQueueSessionIdRef.current = undefined;
     setEditingQueueId(null);
@@ -410,23 +417,29 @@ export function ChatView(props: {
     return () => {
       unmountedRef.current = true;
       sendInFlightRef.current = false;
+      branchActionGenRef.current += 1;
+      branchActionInFlightRef.current = false;
       stopBrowserVoiceResources();
       voiceStreamRef.current?.dispose();
     };
   }, []);
 
-  // Reset per-session editing/search/draft state whenever active session changes so drafts
-  // or edit buffers from Session A can never leak into Session B.
+  // Reset per-session editing/search/draft/rewind state whenever active session changes so drafts,
+  // edit buffers, or rewind confirmations from Session A can never leak into Session B.
   useEffect(() => {
     const currentSessionId = activeSession?.id;
     if (prevSessionIdRef.current !== currentSessionId) {
       prevSessionIdRef.current = currentSessionId;
+      branchActionGenRef.current += 1;
+      branchActionInFlightRef.current = false;
+      setBranchActionBusy(false);
       editingQueueSessionIdRef.current = undefined;
       setEditingQueueId(null);
       setEditingQueueText('');
       setSentWhileEditingDraft(null);
       setEditingMsgId(null);
       setEditingMsgText('');
+      setConfirmRewind(null);
       setSearchQuery('');
       setSearchCursor(0);
     }
@@ -635,46 +648,102 @@ export function ChatView(props: {
     [activeSessionId, sortedApprovals],
   );
 
-  // Track viewport visibility and arrival grace window for the active hotkey approval card (H1).
+  // Track effective user visibility (viewport + foreground tab + focused window + no blocking modal)
+  // and arrival grace window for the active hotkey approval card (M1).
   useEffect(() => {
     hotkeyCardObservedVisibleRef.current = false;
     hotkeyApprovalShownAtRef.current = 0;
     const cardEl = hotkeyCardRef.current;
     if (!hotkeyApproval || !cardEl) return undefined;
 
-    const markVisibility = (visible: boolean): void => {
-      if (visible) {
-        if (!hotkeyCardObservedVisibleRef.current) {
-          hotkeyApprovalShownAtRef.current = Date.now();
-        }
-        hotkeyCardObservedVisibleRef.current = true;
-      } else {
-        hotkeyCardObservedVisibleRef.current = false;
-        hotkeyApprovalShownAtRef.current = 0;
-      }
+    let viewportVisible = isApprovalCardVisibleInViewport(cardEl);
+    let windowFocused = typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+      ? document.hasFocus()
+      : true;
+
+    const syncVisibility = (): void => {
+      const doc = typeof document !== 'undefined' ? document : null;
+      const docVisible = doc ? doc.visibilityState === 'visible' : true;
+      const blockingOverlay = hasBlockingApprovalOverlay(doc);
+      const next = nextApprovalVisibilityState(
+        {
+          visible: hotkeyCardObservedVisibleRef.current,
+          shownAt: hotkeyApprovalShownAtRef.current,
+        },
+        {
+          viewportVisible,
+          documentVisible: docVisible,
+          windowFocused,
+          hasBlockingOverlay: blockingOverlay,
+        },
+        Date.now(),
+      );
+      hotkeyCardObservedVisibleRef.current = next.visible;
+      hotkeyApprovalShownAtRef.current = next.shownAt;
     };
 
-    if (isApprovalCardVisibleInViewport(cardEl)) {
-      markVisibility(true);
+    syncVisibility();
+
+    const onVisibilityChange = (): void => {
+      viewportVisible = isApprovalCardVisibleInViewport(cardEl);
+      syncVisibility();
+    };
+    const onWindowFocus = (): void => {
+      windowFocused = true;
+      viewportVisible = isApprovalCardVisibleInViewport(cardEl);
+      syncVisibility();
+    };
+    const onWindowBlur = (): void => {
+      windowFocused = false;
+      syncVisibility();
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onWindowFocus);
+      window.addEventListener('blur', onWindowBlur);
     }
 
+    let intersectionObs: IntersectionObserver | null = null;
     if (typeof IntersectionObserver !== 'undefined') {
-      const obs = new IntersectionObserver(
+      intersectionObs = new IntersectionObserver(
         (entries) => {
           const entry = entries[entries.length - 1];
           if (!entry) return;
-          markVisibility(entry.isIntersecting && entry.intersectionRatio >= 0.5);
+          viewportVisible = entry.isIntersecting && entry.intersectionRatio >= 0.5;
+          syncVisibility();
         },
         { threshold: [0, 0.5, 1] },
       );
-      obs.observe(cardEl);
-      return () => {
-        obs.disconnect();
-        hotkeyCardObservedVisibleRef.current = false;
-        hotkeyApprovalShownAtRef.current = 0;
-      };
+      intersectionObs.observe(cardEl);
     }
+
+    let overlayObs: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.body) {
+      overlayObs = new MutationObserver(() => {
+        viewportVisible = isApprovalCardVisibleInViewport(cardEl);
+        syncVisibility();
+      });
+      overlayObs.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['role', 'aria-modal', 'class'],
+      });
+    }
+
     return () => {
+      intersectionObs?.disconnect();
+      overlayObs?.disconnect();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onWindowFocus);
+        window.removeEventListener('blur', onWindowBlur);
+      }
       hotkeyCardObservedVisibleRef.current = false;
       hotkeyApprovalShownAtRef.current = 0;
     };
@@ -686,10 +755,17 @@ export function ChatView(props: {
     if (!client || !hotkeyApproval) return;
     const onApprovalKey = (e: KeyboardEvent): void => {
       const target = e.target as Element | null;
-      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-      const docVisible = typeof document === 'undefined' ? true : document.visibilityState !== 'hidden';
+      const doc = typeof document !== 'undefined' ? document : null;
+      const activeEl = doc ? doc.activeElement : null;
+      const docVisible = doc ? doc.visibilityState === 'visible' : true;
+      const blockingOverlay = hasBlockingApprovalOverlay(doc);
       const cardEl = hotkeyCardRef.current;
       const liveRectVisible = isApprovalCardVisibleInViewport(cardEl);
+      if (!docVisible || blockingOverlay || !liveRectVisible) {
+        hotkeyCardObservedVisibleRef.current = false;
+        hotkeyApprovalShownAtRef.current = 0;
+        return;
+      }
       const cardVisible = hotkeyCardObservedVisibleRef.current && liveRectVisible;
       const decision = evaluateApprovalHotkey({
         key: e.key,
@@ -701,7 +777,7 @@ export function ChatView(props: {
         altKey: e.altKey,
         shiftKey: e.shiftKey,
         inFlight: inFlightApprovalIdsRef.current.size > 0 || inFlightApprovalIdsRef.current.has(hotkeyApproval.id),
-        hasBlockingOverlay: hasBlockingApprovalOverlay(typeof document !== 'undefined' ? document : null),
+        hasBlockingOverlay: blockingOverlay,
         focusOrTargetBlocked: isApprovalHotkeyTargetBlocked(target) || isApprovalHotkeyTargetBlocked(activeEl),
         documentVisible: docVisible,
         cardVisible,
@@ -1241,19 +1317,44 @@ export function ChatView(props: {
 
   const handleForkAt = async (msg: MessageRecord): Promise<void> => {
     const reqClient = client;
-    if (!reqClient || !activeSessionId) return;
+    const reqSessionId = activeSessionId;
+    if (!reqClient || !reqSessionId || branchActionInFlightRef.current) return;
     const reqHostGen = hostGenRef.current;
+    const reqBranchGen = ++branchActionGenRef.current;
+    branchActionInFlightRef.current = true;
+    setBranchActionBusy(true);
     try {
       const forked = await callWithStepUp<SessionRecord>('session.fork', {
-        sessionId: activeSessionId,
+        sessionId: reqSessionId,
         upToMessageId: msg.id,
         title: `${activeSession?.title ?? 'Chat'} (fork)`,
       });
-      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+      if (
+        unmountedRef.current
+        || activeClientRef.current !== reqClient
+        || hostGenRef.current !== reqHostGen
+        || activeSessionIdRef.current !== reqSessionId
+      ) {
+        return;
+      }
       onSelectSession(forked.id, { freshlyCreated: true });
       onNotify('Forked session from selected message', 'success');
     } catch (err) {
-      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) notifyRpcErr(err);
+      if (
+        !unmountedRef.current
+        && activeClientRef.current === reqClient
+        && hostGenRef.current === reqHostGen
+        && activeSessionIdRef.current === reqSessionId
+      ) {
+        notifyRpcErr(err);
+      }
+    } finally {
+      if (branchActionGenRef.current === reqBranchGen) {
+        branchActionInFlightRef.current = false;
+        if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+          setBranchActionBusy(false);
+        }
+      }
     }
   };
 
@@ -1285,16 +1386,20 @@ export function ChatView(props: {
 
   const handleEditAndResend = async (msgIndex: number, newText: string): Promise<void> => {
     const reqClient = client;
-    if (!reqClient || !activeSessionId || !newText.trim()) return;
+    const reqSessionId = activeSessionId;
+    if (!reqClient || !reqSessionId || !newText.trim() || branchActionInFlightRef.current) return;
     const reqHostGen = hostGenRef.current;
+    const reqBranchGen = ++branchActionGenRef.current;
+    branchActionInFlightRef.current = true;
+    setBranchActionBusy(true);
     try {
       const prevMsg = msgIndex > 0 ? messages[msgIndex - 1] : undefined;
-      const rootParentId = activeSession?.parentSessionId ?? activeSessionId;
+      const rootParentId = activeSession?.parentSessionId ?? reqSessionId;
       let targetBranch: SessionRecord;
       if (prevMsg) {
         // Non-destructive branch fork up to the message BEFORE the edited turn, preserving original branch history
         targetBranch = await callWithStepUp<SessionRecord>('session.fork', {
-          sessionId: activeSessionId,
+          sessionId: reqSessionId,
           upToMessageId: prevMsg.id,
           title: `${activeSession?.title ?? 'Chat'} (branch)`,
         });
@@ -1308,19 +1413,40 @@ export function ChatView(props: {
           ...(activeSession?.model ? { model: activeSession.model } : {}),
         });
       }
-      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+      if (
+        unmountedRef.current
+        || activeClientRef.current !== reqClient
+        || hostGenRef.current !== reqHostGen
+        || activeSessionIdRef.current !== reqSessionId
+      ) {
+        return;
+      }
       setEditingMsgId(null);
       onSelectSession(targetBranch.id, { freshlyCreated: true });
       await callWithStepUp('turn.send', { sessionId: targetBranch.id, content: newText.trim() });
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       onNotify('Branched & re-sent non-destructively (original thread preserved)', 'success');
     } catch (err) {
-      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) notifyRpcErr(err);
+      if (
+        !unmountedRef.current
+        && activeClientRef.current === reqClient
+        && hostGenRef.current === reqHostGen
+        && (activeSessionIdRef.current === reqSessionId || branchActionGenRef.current === reqBranchGen)
+      ) {
+        notifyRpcErr(err);
+      }
+    } finally {
+      if (branchActionGenRef.current === reqBranchGen) {
+        branchActionInFlightRef.current = false;
+        if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
+          setBranchActionBusy(false);
+        }
+      }
     }
   };
 
   const handleRegenerate = async (assistantIndex: number): Promise<void> => {
-    if (!client || !activeSessionId) return;
+    if (!client || !activeSessionId || branchActionInFlightRef.current) return;
     // Find nearest preceding user message
     let userIdx = -1;
     for (let i = assistantIndex - 1; i >= 0; i -= 1) {
@@ -1599,12 +1725,19 @@ export function ChatView(props: {
                         type="button"
                         className="gv-icon-btn"
                         title="Regenerate response"
+                        disabled={branchActionBusy}
                         onClick={() => void handleRegenerate(idx)}
                       >
                         <RefreshCw size={13} />
                       </button>
                     )}
-                    <button type="button" className="gv-icon-btn" title="Fork session from here" onClick={() => void handleForkAt(m)}>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      title="Fork session from here"
+                      disabled={branchActionBusy}
+                      onClick={() => void handleForkAt(m)}
+                    >
                       <GitBranch size={13} />
                     </button>
                     <button
@@ -1718,10 +1851,15 @@ export function ChatView(props: {
                           onChange={(e) => setEditingMsgText(e.target.value)}
                         />
                         <div className="gv-row">
-                          <button type="button" className="gv-btn gv-btn-accent" onClick={() => void handleEditAndResend(idx, editingMsgText)}>
+                          <button
+                            type="button"
+                            className="gv-btn gv-btn-accent"
+                            disabled={branchActionBusy}
+                            onClick={() => void handleEditAndResend(idx, editingMsgText)}
+                          >
                             Save &amp; Resend
                           </button>
-                          <button type="button" className="gv-btn" onClick={() => setEditingMsgId(null)}>Cancel</button>
+                          <button type="button" className="gv-btn" disabled={branchActionBusy} onClick={() => setEditingMsgId(null)}>Cancel</button>
                         </div>
                       </div>
                     ) : (displayContent.trim().length > 0 || m.deliveryState === 'streaming' || m.role === 'user') ? (

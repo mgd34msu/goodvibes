@@ -267,7 +267,8 @@ export function pidIsOwnedAndAlive(pid: number): boolean {
 /**
  * Decide whether a power child's stamped owner is dead or its PID was recycled:
  * 1. `!isAlive(ownerPid)` -> dead (or different-UID under `pidIsOwnedAndAlive`).
- * 2. Stamped `ownerStartTime` mismatches live `liveOwnerStartTime` -> recycled PID.
+ * 2. Stamped `ownerStartTime` mismatches live `liveOwnerStartTime` (outside
+ *    `startTimeSkewTolerance` when tolerance > 0 and both are decimal integers) -> recycled PID.
  * 3. Numeric `liveOwnerStartTime > childStartTime + startTimeSkewTolerance` -> current
  *    holder of `ownerPid` started after the child -> recycled PID.
  */
@@ -282,8 +283,26 @@ export function isOwnerDeadOrRecycled(input: {
   if (!input.isAlive(input.ownerPid)) return true;
   const liveStart = input.liveOwnerStartTime;
   if (liveStart !== undefined && liveStart !== null) {
+    const tolerance = BigInt(Math.max(0, Math.floor(input.startTimeSkewTolerance ?? 0)));
     if (input.ownerStartTime !== undefined && input.ownerStartTime !== liveStart) {
-      return true;
+      if (
+        tolerance > 0n
+        && /^\d+$/.test(input.ownerStartTime)
+        && /^\d+$/.test(liveStart)
+      ) {
+        try {
+          const stamped = BigInt(input.ownerStartTime);
+          const live = BigInt(liveStart);
+          const diff = live >= stamped ? live - stamped : stamped - live;
+          if (diff > tolerance) {
+            return true;
+          }
+        } catch {
+          return true;
+        }
+      } else {
+        return true;
+      }
     }
     if (
       input.childStartTime !== undefined
@@ -291,7 +310,6 @@ export function isOwnerDeadOrRecycled(input: {
       && /^\d+$/.test(liveStart)
     ) {
       try {
-        const tolerance = BigInt(Math.max(0, Math.floor(input.startTimeSkewTolerance ?? 0)));
         if (BigInt(liveStart) > BigInt(input.childStartTime) + tolerance) {
           return true;
         }

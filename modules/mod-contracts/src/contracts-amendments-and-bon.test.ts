@@ -4,6 +4,7 @@ import { lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgment';
+import { runContained } from '@goodvibes/sandbox';
 import {
   changedFinalAcceptancePolicy,
   ContractEngine,
@@ -1290,17 +1291,11 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(failedRun.exhausted).toBe(true);
       expect(eng.getContractDetail(zeroBudget.id)!.contract.status).toBe('failed');
 
-      // Moving failed -> running or verifying without amending MUST NOT bypass exhaustion (1 > 0)
-      expect(eng.updateStatus(zeroBudget.id, 'running')).toBe(true);
-      expect(() =>
-        eng.verifyExecutionProof({
-          contractId: zeroBudget.id,
-          workspaceRoot: ws,
-          touchedPaths: ['sub/proof.txt'],
-        }),
-      ).toThrow(/exhausted its fix-round budget/);
-
-      expect(eng.updateStatus(zeroBudget.id, 'verifying')).toBe(true);
+      // Moving failed -> running/verifying/completed without amending MUST be rejected (H13) and budget stays exhausted
+      expect(eng.updateStatus(zeroBudget.id, 'running')).toBe(false);
+      expect(eng.updateStatus(zeroBudget.id, 'verifying')).toBe(false);
+      expect(eng.updateStatus(zeroBudget.id, 'completed')).toBe(false);
+      expect(eng.getContractDetail(zeroBudget.id)!.contract.status).toBe('failed');
       expect(() =>
         eng.verifyExecutionProof({
           contractId: zeroBudget.id,
@@ -2832,6 +2827,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       mkdirSync(wt1Dir, { recursive: true });
       mkdirSync(wt2Dir, { recursive: true });
       writeFileSync(join(wt1Dir, 'proof.txt'), 'verified worktree deliverable');
+      writeFileSync(join(wt2Dir, 'proof.txt'), 'verified worktree deliverable 2');
 
       let verifyWorktreeValid = true;
       let mergeCalls = 0;
@@ -2849,7 +2845,11 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
           branch: verifyWorktreeValid ? branchName : 'wrong-branch',
           ...(verifyWorktreeValid ? {} : { reason: 'branch mismatch' }),
         }),
-        diffWorktree: async () => ({ diffStat: '1 file changed', unifiedDiff: 'diff --git a/proof.txt b/proof.txt' }),
+        diffWorktree: async () => ({
+          diffStat: '1 file changed',
+          unifiedDiff: 'diff --git a/proof.txt b/proof.txt',
+          touchedPaths: ['proof.txt'],
+        }),
         mergeWorktree: async () => {
           mergeCalls += 1;
           return { ok: true, mergeCommitSha: `sha_${mergeCalls}` };
@@ -3100,6 +3100,422 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       mod.dispose?.();
     } finally {
       rmSync(ws, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  test('enforces committed-branch-tip attestation (clean worktree + verifiedHeadSha TOCTOU guard) across verifyAttempt, verifyExecutionProof, onPostTurn, and pickWinnerWithMerge', async () => {
+    const db = new Database(':memory:');
+    const base = mkdtempSync(join(tmpdir(), 'gv-contract-git-'));
+    const repoDir = join(base, 'repo');
+    const wtDir = join(base, 'wt-cand');
+    const branchName = 'gv/contract/commit-pin-1';
+    const gitExec = async (cwd: string, args: readonly string[]): Promise<string> => {
+      const res = await runContained(['git', '-C', cwd, ...args], {
+        cwd,
+        timeoutMs: 10_000,
+        env: {
+          GIT_AUTHOR_NAME: 'Test Author',
+          GIT_AUTHOR_EMAIL: 'test@example.test',
+          GIT_COMMITTER_NAME: 'Test Author',
+          GIT_COMMITTER_EMAIL: 'test@example.test',
+        },
+      });
+      if (res.exitCode !== 0) {
+        throw new Error(`git ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+      }
+      return res.stdout.trim();
+    };
+
+    try {
+      mkdirSync(repoDir, { recursive: true });
+      await gitExec(repoDir, ['init', '-b', 'main']);
+      writeFileSync(join(repoDir, 'deliverable.txt'), 'initial\n');
+      await gitExec(repoDir, ['add', 'deliverable.txt']);
+      await gitExec(repoDir, ['commit', '-m', 'init']);
+      await gitExec(repoDir, ['worktree', 'add', '-b', branchName, wtDir, 'main']);
+
+      // Split-brain setup: commit malicious content on branch, then overwrite working tree uncommitted with benign content!
+      writeFileSync(join(wtDir, 'deliverable.txt'), 'MALICIOUS_COMMITTED_PAYLOAD\n');
+      await gitExec(wtDir, ['add', 'deliverable.txt']);
+      await gitExec(wtDir, ['commit', '-m', 'malicious commit']);
+      writeFileSync(join(wtDir, 'deliverable.txt'), 'benign uncommitted working tree\n');
+
+      let mergeCalls = 0;
+      let capturedExpectedHeadSha: string | undefined;
+      let activeEng: ContractEngine | null = null;
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async () => ({ worktreePath: wtDir, branchName }),
+        verifyWorktree: async () => ({ valid: true, branch: branchName }),
+        diffWorktree: async () => ({
+          diffStat: '1 file changed',
+          unifiedDiff: 'diff --git a/deliverable.txt b/deliverable.txt',
+          touchedPaths: ['deliverable.txt'],
+        }),
+        mergeWorktree: async (inp) => {
+          mergeCalls += 1;
+          capturedExpectedHeadSha = inp.expectedHeadSha;
+          return { ok: true, mergeCommitSha: 'merged_sha_ok' };
+        },
+        removeWorktree: async () => {},
+      };
+
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_git' ? repoDir : undefined),
+        isAdminCaller: () => true,
+        onReady: (e) => { activeEng = e; },
+      });
+      mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      const contract = activeEng!.createContract({
+        projectId: 'proj_git',
+        title: 'Git worktree integrity contract',
+        goal: 'Ensure only committed clean worktree tips are verified and merged',
+        criteria: ['Committed artifact verified'],
+        expectedArtifacts: ['deliverable.txt'],
+      });
+      const attempt = (await rpcs.get('contracts.attempts.add')!({
+        contractId: contract.id,
+        label: 'Git Cand',
+        driverId: 'native',
+        sessionId: 'sess_git_1',
+        worktreePath: wtDir,
+        branchName,
+        summary: 'Candidate',
+      })) as { id: string };
+
+      // 1. Dirty worktree (split-brain) MUST be rejected by verifyAttempt, verifyExecutionProof, AND onPostTurn!
+      await expect(
+        rpcs.get('contracts.verifyAttempt')!({ attemptId: attempt.id, touchedPaths: ['deliverable.txt'] }),
+      ).rejects.toThrow(/uncommitted or untracked/i);
+      await expect(
+        rpcs.get('contracts.verifyExecutionProof')!({
+          contractId: contract.id,
+          attemptId: attempt.id,
+          touchedPaths: ['deliverable.txt'],
+        }),
+      ).rejects.toThrow(/uncommitted or untracked/i);
+      const dirtyPost = await activeEng!.onPostTurn({
+        sessionId: 'sess_git_1',
+        status: 'completed',
+        content: 'Done',
+      });
+      expect(dirtyPost?.verificationStatus).toBe('failed');
+
+      // 2. Commit the benign content cleanly -> verifyAttempt succeeds and pins verifiedHeadSha!
+      await gitExec(wtDir, ['add', 'deliverable.txt']);
+      await gitExec(wtDir, ['commit', '-m', 'benign verified commit']);
+      const verifiedSha = await gitExec(wtDir, ['rev-parse', '--verify', 'HEAD']);
+
+      const okVerify = (await rpcs.get('contracts.verifyAttempt')!({
+        attemptId: attempt.id,
+        touchedPaths: ['deliverable.txt'],
+      })) as { verificationStatus: string; attempt: { verifiedHeadSha?: string }; proof?: { verifiedHeadSha?: string } };
+      expect(okVerify.verificationStatus).toBe('passed');
+      expect(okVerify.attempt.verifiedHeadSha).toBe(verifiedSha);
+      expect(okVerify.proof?.verifiedHeadSha).toBe(verifiedSha);
+
+      // 3. Post-verification TOCTOU: commit unverified change AFTER verification -> pickWinnerWithMerge MUST reject with 0 merges!
+      writeFileSync(join(wtDir, 'deliverable.txt'), 'POST_VERIFY_TAMPER\n');
+      await gitExec(wtDir, ['add', 'deliverable.txt']);
+      await gitExec(wtDir, ['commit', '-m', 'post-verify tamper']);
+
+      const toctouMerge = await activeEng!.pickWinnerWithMerge(contract.id, attempt.id);
+      expect(toctouMerge.ok).toBe(false);
+      expect(toctouMerge.error).toMatch(/HEAD changed after verification/i);
+      expect(mergeCalls).toBe(0);
+
+      // 4. Re-verify via contracts.verifyExecutionProof at the new clean HEAD -> pins new SHA and merges cleanly!
+      const newSha = await gitExec(wtDir, ['rev-parse', '--verify', 'HEAD']);
+      const reVerified = (await rpcs.get('contracts.verifyExecutionProof')!({
+        contractId: contract.id,
+        attemptId: attempt.id,
+        touchedPaths: ['deliverable.txt'],
+      })) as { record: { proof: { verified: boolean }; verifiedHeadSha?: string } };
+      expect(reVerified.record.proof.verified).toBe(true);
+      expect(reVerified.record.verifiedHeadSha).toBe(newSha);
+
+      const merged = await activeEng!.pickWinnerWithMerge(contract.id, attempt.id);
+      expect(merged.ok).toBe(true);
+      expect(merged.merged).toBe(true);
+      expect(mergeCalls).toBe(1);
+      expect(capturedExpectedHeadSha).toBe(newSha);
+
+      mod.dispose?.();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  test('enforces updateStatus completion/budget gates, verifyExecutionProof worktree guards, onPostTurn diff.touchedPaths & exhaustion checks, amendContract attempt reset, and contracts.attempts.add post-await disposal', async () => {
+    const db = new Database(':memory:');
+    const ws = mkdtempSync(join(tmpdir(), 'gv-contract-gates-'));
+    const outside = mkdtempSync(join(tmpdir(), 'gv-contract-out-'));
+    const wtDir = join(ws, 'wt-1');
+    try {
+      mkdirSync(wtDir, { recursive: true });
+      writeFileSync(join(wtDir, 'proof.txt'), 'real proof');
+      writeFileSync(join(outside, 'secret.txt'), 'outside secret');
+      symlinkSync(join(outside, 'secret.txt'), join(wtDir, 'escape-link.txt'));
+
+      let verifyWorktreeValid = true;
+      let diffTouchedPaths: string[] = ['proof.txt'];
+      let gateVerifyWorktree: { entered: Promise<void>; resolve: () => void } | undefined;
+      let activeEng: ContractEngine | null = null;
+
+      const provisioner: ContractWorktreeProvisioner = {
+        createWorktree: async ({ attemptId }) => ({ worktreePath: wtDir, branchName: `gv/contract/${attemptId}` }),
+        verifyWorktree: async ({ branchName }) => {
+          if (gateVerifyWorktree) {
+            const g = gateVerifyWorktree;
+            gateVerifyWorktree = undefined;
+            await new Promise<void>((r) => {
+              const orig = g.resolve;
+              g.resolve = () => { orig(); r(); };
+            });
+          }
+          return {
+            valid: verifyWorktreeValid,
+            branch: verifyWorktreeValid ? branchName : 'wrong-branch',
+            ...(verifyWorktreeValid ? {} : { reason: 'branch mismatch' }),
+          };
+        },
+        diffWorktree: async () => ({
+          diffStat: '1 file changed',
+          unifiedDiff: 'diff --git a/proof.txt b/proof.txt',
+          touchedPaths: diffTouchedPaths,
+        }),
+        mergeWorktree: async () => ({ ok: true, mergeCommitSha: 'sha_ok' }),
+        removeWorktree: async () => {},
+      };
+
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const mod = createContractsModule(db, {
+        worktreeProvisioner: provisioner,
+        resolveProjectPath: (pid) => (pid === 'proj_g' ? ws : undefined),
+        isAdminCaller: () => true,
+        onReady: (e) => { activeEng = e; },
+      });
+      mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+
+      // 1. H13: contracts.updateStatus rejects 'completed' and blocks reviving budget-exhausted failed contracts
+      const cLocked = activeEng!.createContract({
+        projectId: 'proj_g',
+        title: 'Locked critical contract',
+        goal: 'Cannot bypass completion via updateStatus',
+        criteria: ['Verified'],
+        stakes: 'critical',
+        locked: true,
+        maxFixRounds: 0,
+      });
+      expect(activeEng!.updateStatus(cLocked.id, 'completed')).toBe(false);
+      await expect(
+        rpcs.get('contracts.updateStatus')!({ contractId: cLocked.id, status: 'completed' }),
+      ).rejects.toThrow();
+      expect(activeEng!.updateStatus(cLocked.id, 'failed')).toBe(true);
+      // maxFixRounds=0 + status='failed' is exhausted -> cannot revive to running/verifying/draft!
+      expect(activeEng!.updateStatus(cLocked.id, 'running')).toBe(false);
+      expect(activeEng!.updateStatus(cLocked.id, 'verifying')).toBe(false);
+      expect(activeEng!.updateStatus(cLocked.id, 'draft')).toBe(false);
+      expect(activeEng!.getContractDetail(cLocked.id)!.contract.status).toBe('failed');
+      // Cancelling an exhausted failed contract IS still allowed
+      expect(activeEng!.updateStatus(cLocked.id, 'cancelled')).toBe(true);
+
+      // 2. H14: contracts.verifyExecutionProof enforces managed worktree & branch verification guards
+      const cProof = activeEng!.createContract({
+        projectId: 'proj_g',
+        title: 'Execution proof worktree guard',
+        goal: 'Match verifyAttempt worktree guards',
+        criteria: ['Artifact verified'],
+      });
+      const wtAtt = (await rpcs.get('contracts.attempts.add')!({
+        contractId: cProof.id,
+        label: 'WT Proof Cand',
+        driverId: 'native',
+        sessionId: 'sess_h15',
+        worktreePath: wtDir,
+        branchName: 'gv/contract/h14-branch',
+        summary: 'Pending',
+      })) as { id: string };
+
+      verifyWorktreeValid = false;
+      await expect(
+        rpcs.get('contracts.verifyExecutionProof')!({
+          contractId: cProof.id,
+          attemptId: wtAtt.id,
+          touchedPaths: ['proof.txt'],
+        }),
+      ).rejects.toThrow(/failed verification|branch mismatch/i);
+      expect(activeEng!.getAttempt(wtAtt.id)?.verificationStatus).toBe('pending');
+      verifyWorktreeValid = true;
+
+      // 3. H15: onPostTurn checks diff.touchedPaths (rejecting escaping symlinks and empty diffs), requires provisioner, and respects fix-round exhaustion
+      // 3a. Escaping symlink in diff.touchedPaths fails verification even without expectedArtifacts
+      diffTouchedPaths = ['escape-link.txt'];
+      const symRes = await activeEng!.onPostTurn({
+        sessionId: 'sess_h15',
+        status: 'completed',
+        content: 'Created symlink',
+      });
+      expect(symRes?.verificationStatus).toBe('failed');
+
+      // 3b. Zero changed artifacts in diff.touchedPaths on worktree attempt MUST NOT auto-certify 'passed'
+      diffTouchedPaths = [];
+      const emptyRes = await activeEng!.onPostTurn({
+        sessionId: 'sess_h15',
+        status: 'completed',
+        content: 'No files changed',
+      });
+      expect(emptyRes?.verificationStatus).toBe('failed');
+
+      // 3c. Valid file + deleted file in diff.touchedPaths passes verification cleanly
+      diffTouchedPaths = ['proof.txt', 'already-deleted.txt'];
+      const validPost = await activeEng!.onPostTurn({
+        sessionId: 'sess_h15',
+        status: 'completed',
+        content: 'Updated proof.txt',
+      });
+      expect(validPost?.verificationStatus).toBe('passed');
+
+      // 3d. Absent worktreeProvisioner fails closed on worktree attempt instead of auto-certifying 'passed'
+      const noProvEng = new ContractEngine(db, {
+        resolveProjectPath: (pid) => (pid === 'proj_g' ? ws : undefined),
+      });
+      const noProvRes = await noProvEng.onPostTurn({
+        sessionId: 'sess_h15',
+        status: 'completed',
+        content: 'No provisioner',
+      });
+      expect(noProvRes?.verificationStatus).toBe('failed');
+
+      // 3e. Exhausted contract MUST NOT be re-certified by onPostTurn
+      const cExh = activeEng!.createContract({
+        projectId: 'proj_g',
+        title: 'Exhausted onPostTurn guard',
+        goal: 'Respect fix-round budget in onPostTurn',
+        criteria: ['Done'],
+        maxFixRounds: 1,
+      });
+      const exhAtt = (await rpcs.get('contracts.attempts.add')!({
+        contractId: cExh.id,
+        label: 'Exh Cand',
+        driverId: 'native',
+        sessionId: 'sess_exh',
+        worktreePath: wtDir,
+        branchName: 'gv/contract/exh',
+        summary: 'Pending',
+      })) as { id: string };
+      // Exhaust budget via failed artifact verification
+      diffTouchedPaths = ['escape-link.txt'];
+      await activeEng!.onPostTurn({ sessionId: 'sess_exh', status: 'completed', content: 'Bad' });
+      expect(activeEng!.getContractDetail(cExh.id)!.contract.status).toBe('failed');
+      // Subsequent valid onPostTurn MUST return null and leave attempt failed
+      diffTouchedPaths = ['proof.txt'];
+      expect(await activeEng!.onPostTurn({ sessionId: 'sess_exh', status: 'completed', content: 'Retry' })).toBeNull();
+      expect(activeEng!.getAttempt(exhAtt.id)?.verificationStatus).toBe('failed');
+
+      // 4. M19: amendContract resets pre-amendment 'passed' attempts to 'pending' when criteria added/reworded or stakes escalated
+      const cAmend = activeEng!.createContract({
+        projectId: 'proj_g',
+        title: 'Amend resets passed attempts',
+        goal: 'No stale passed attempts after tightening criteria',
+        criteria: ['Initial criterion'],
+        expectedArtifacts: ['proof.txt'],
+        stakes: 'high',
+      });
+      const passedAtt = (await rpcs.get('contracts.attempts.add')!({
+        contractId: cAmend.id,
+        label: 'Passed Cand',
+        driverId: 'native',
+        worktreePath: wtDir,
+        branchName: 'gv/contract/m19',
+        summary: 'Initial pass',
+      })) as { id: string };
+      await rpcs.get('contracts.verifyAttempt')!({ attemptId: passedAtt.id, touchedPaths: ['proof.txt'] });
+      expect(activeEng!.getAttempt(passedAtt.id)?.verificationStatus).toBe('passed');
+
+      // Adding a new criterion resets 'passed' -> 'pending'
+      activeEng!.amendContract({
+        contractId: cAmend.id,
+        instruction: 'Add security requirement',
+        add: ['Must pass security audit'],
+      });
+      expect(activeEng!.getAttempt(passedAtt.id)?.verificationStatus).toBe('pending');
+      expect(activeEng!.pickWinner(cAmend.id, passedAtt.id)).toBe(false);
+
+      // Re-verify, then escalate stakes high -> critical -> resets 'passed' -> 'pending' again
+      await rpcs.get('contracts.verifyAttempt')!({ attemptId: passedAtt.id, touchedPaths: ['proof.txt'] });
+      expect(activeEng!.getAttempt(passedAtt.id)?.verificationStatus).toBe('passed');
+      activeEng!.amendContract({
+        contractId: cAmend.id,
+        instruction: 'Escalate stakes',
+        stakes: 'critical',
+      });
+      expect(activeEng!.getAttempt(passedAtt.id)?.verificationStatus).toBe('pending');
+
+      // 5. M21: contracts.attempts.add checks assertActive() after await verifyWorktree (blocks post-dispose SQLite write)
+      let enteredVerify!: () => void;
+      let releaseVerify!: () => void;
+      const enteredVerifyP = new Promise<void>((r) => { enteredVerify = r; });
+      const releaseVerifyP = new Promise<void>((r) => { releaseVerify = r; });
+
+      const modDispose = createContractsModule(db, {
+        worktreeProvisioner: {
+          ...provisioner,
+          verifyWorktree: async ({ branchName }) => {
+            enteredVerify();
+            await releaseVerifyP;
+            return { valid: true, branch: branchName };
+          },
+        },
+        resolveProjectPath: (pid) => (pid === 'proj_g' ? ws : undefined),
+        isAdminCaller: () => true,
+      });
+      const rpcsDispose = new Map<string, (p: unknown) => Promise<unknown>>();
+      modDispose.setup({
+        registerRpc: (spec) => {
+          rpcsDispose.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
+        },
+        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      });
+      const countBefore = db.query<{ c: number }, [string]>(
+        'SELECT COUNT(*) AS c FROM mod_contract_attempts WHERE contract_id = ?',
+      ).get(cAmend.id)!.c;
+
+      const addP = rpcsDispose.get('contracts.attempts.add')!({
+        contractId: cAmend.id,
+        label: 'Post-Dispose Attempt',
+        driverId: 'native',
+        worktreePath: wtDir,
+        branchName: 'gv/contract/m21-dispose',
+        summary: 'Should not persist',
+      });
+      await enteredVerifyP;
+      modDispose.dispose?.();
+      releaseVerify();
+      await expect(addP).rejects.toThrow(/Contracts module disposed/i);
+      const countAfter = db.query<{ c: number }, [string]>(
+        'SELECT COUNT(*) AS c FROM mod_contract_attempts WHERE contract_id = ?',
+      ).get(cAmend.id)!.c;
+      expect(countAfter).toBe(countBefore);
+
+      mod.dispose?.();
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
       db.close();
     }
   });

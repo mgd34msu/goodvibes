@@ -868,17 +868,19 @@ export async function callAnthropic(
                 chargeAccumulatedChars(JSON.stringify(inputRec).length);
                 initialInput = inputRec;
               }
-            } else if (typeof rawInitialInput === 'string' && rawInitialInput.trim().length > 0) {
-              chargeAccumulatedChars(rawInitialInput.length);
-              try {
-                const parsed = JSON.parse(rawInitialInput) as unknown;
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                  initialInput = parsed as Record<string, unknown>;
-                } else {
+            } else if (typeof rawInitialInput === 'string') {
+              if (rawInitialInput.trim().length > 0) {
+                chargeAccumulatedChars(rawInitialInput.length);
+                try {
+                  const parsed = JSON.parse(rawInitialInput) as unknown;
+                  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    initialInput = parsed as Record<string, unknown>;
+                  } else {
+                    initialInputMalformed = true;
+                  }
+                } catch {
                   initialInputMalformed = true;
                 }
-              } catch {
-                initialInputMalformed = true;
               }
             } else {
               initialInputMalformed = true;
@@ -1021,12 +1023,33 @@ export async function callAnthropic(
               throw new Error(`${anthropicLabel} response exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
             }
             const rawInput = blockRec['input'];
-            const inputRec = rawInput === undefined ? {} : asRecord(rawInput);
-            const malformedArgs = rawInput !== undefined && !inputRec;
+            let args: Record<string, unknown> = {};
+            let malformedArgs = false;
+            if (rawInput !== undefined && rawInput !== null) {
+              const inputRec = asRecord(rawInput);
+              if (inputRec) {
+                args = inputRec;
+              } else if (typeof rawInput === 'string') {
+                if (rawInput.trim().length > 0) {
+                  try {
+                    const parsed = JSON.parse(rawInput) as unknown;
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                      args = parsed as Record<string, unknown>;
+                    } else {
+                      malformedArgs = true;
+                    }
+                  } catch {
+                    malformedArgs = true;
+                  }
+                }
+              } else {
+                malformedArgs = true;
+              }
+            }
             toolCalls.push({
               id: typeof blockRec['id'] === 'string' && blockRec['id'] ? blockRec['id'] : randomUUID(),
               name: blockRec['name'],
-              args: inputRec ?? {},
+              args,
               ...(malformedArgs ? { malformedArgs: true } : {}),
             });
           }

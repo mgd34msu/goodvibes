@@ -47,8 +47,11 @@ export async function verifyThenEscalate<O extends JsonValue>(
   if (tiers.length === 0) throw new RangeError('a cascade needs at least one tier');
   const attempts: CascadeAttempt<O>[] = [];
   for (const tier of tiers) {
+    options.signal?.throwIfAborted();
     const output = await tier.produce(options.signal);
+    options.signal?.throwIfAborted();
     const evidence = task.evidence === undefined ? undefined : await task.evidence(output);
+    options.signal?.throwIfAborted();
     const judgment = await judge.judge(
       port,
       { goal: task.goal, criteria: task.criteria, output, ...(evidence === undefined ? {} : { evidence }) },

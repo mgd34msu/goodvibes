@@ -24,6 +24,7 @@ import {
 } from './capture/recorder.ts';
 import {
   SAFE_VOICE_AUDIO_MIME_RE,
+  audioFilenameForMimeType,
   sanitizeTtsResponseMimeType,
   synthesizeAzureSpeech,
   synthesizeElevenLabs,
@@ -148,11 +149,13 @@ export class VoiceService {
   ) {
     this.extraSecrets = extraSecrets;
     const validateSpokenProvider = (raw?: string): VoiceTtsProvider | undefined => {
-      if (raw === undefined || raw.trim() === '') return undefined;
-      const normalized = normalizeVoiceTtsProvider(raw);
+      if (raw === undefined) return undefined;
+      const trimmed = raw.trim().toLowerCase();
+      if (!trimmed || trimmed === 'auto') return undefined;
+      const normalized = normalizeVoiceTtsProvider(trimmed);
       if (!normalized) {
         throw new Error(
-          `Unsupported voice TTS provider "${raw}" (expected one of: openai, elevenlabs, google, azure, local-piper)`,
+          `Unsupported voice TTS provider "${raw}" (expected one of: auto, openai, elevenlabs, google, azure, local-piper)`,
         );
       }
       return normalized;
@@ -392,7 +395,7 @@ export class VoiceService {
   async synthesize(input: {
     readonly text: string;
     readonly voice?: string | undefined;
-    readonly provider?: 'openai' | 'elevenlabs' | 'google' | 'azure' | 'local-piper' | undefined;
+    readonly provider?: VoiceTtsProvider | 'auto' | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
     this.assertNotDisposed();
@@ -411,7 +414,7 @@ export class VoiceService {
       }
     }
 
-    let provider = input.provider;
+    let provider: VoiceTtsProvider | undefined = input.provider === 'auto' ? undefined : input.provider;
     if (!provider) {
       if (await this.lookupAsync('GOODVIBES_PIPER_URL')) provider = 'local-piper';
       else if (await this.lookupAsync('ELEVENLABS_API_KEY')) provider = 'elevenlabs';
@@ -541,7 +544,7 @@ export class VoiceService {
   async transcribe(input: {
     readonly audioBase64: string;
     readonly mimeType?: string | undefined;
-    readonly provider?: 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
+    readonly provider?: 'auto' | 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
   }): Promise<{ readonly text: string }> {
     this.assertNotDisposed();
     const cleanB64 = input.audioBase64.replace(/\s+/g, '');
@@ -555,7 +558,8 @@ export class VoiceService {
       }
     }
 
-    let provider = input.provider;
+    let provider: 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined =
+      input.provider === 'auto' ? undefined : input.provider;
     if (!provider) {
       if (await this.lookupAsync('GOODVIBES_WHISPER_URL')) provider = 'local-whisper';
       else if (await this.lookupAsync('DEEPGRAM_API_KEY')) provider = 'deepgram';
@@ -573,6 +577,7 @@ export class VoiceService {
         const res = await transcribeGoogleCloud({
           apiKey,
           audioBase64: cleanB64,
+          ...(input.mimeType ? { mimeType: input.mimeType } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
           signal: this.disposeController.signal,
@@ -658,7 +663,12 @@ export class VoiceService {
       this.assertNotDisposed();
       const form = new FormData();
       form.append('model', 'gpt-4o-mini-transcribe');
-      form.append('file', new Blob([Buffer.from(cleanB64, 'base64')], { type: input.mimeType ?? 'audio/wav' }), 'audio.wav');
+      const uploadMime = input.mimeType?.trim() || 'audio/wav';
+      form.append(
+        'file',
+        new Blob([Buffer.from(cleanB64, 'base64')], { type: uploadMime }),
+        audioFilenameForMimeType(uploadMime),
+      );
       try {
         const resp = await this.postServiceEndpoint(openaiDest, '/audio/transcriptions', {
           headers: { authorization: `Bearer ${apiKey}` },
@@ -849,7 +859,7 @@ export function createVoiceModule(
         inputSchema: z.object({
           text: z.string().trim().min(1).max(4096),
           voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
-          provider: z.enum(['openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
+          provider: z.enum(['auto', 'openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
         }),
         handler: async (p) => getService().synthesize(p),
       });
@@ -860,7 +870,7 @@ export function createVoiceModule(
         inputSchema: z.object({
           audioBase64: z.string().min(1).max(MAX_AUDIO_INPUT_B64_CHARS),
           mimeType: z.string().trim().min(1).max(128).regex(SAFE_VOICE_AUDIO_MIME_RE, 'Invalid audio MIME type').optional(),
-          provider: z.enum(['openai', 'deepgram', 'google', 'azure', 'local-whisper']).optional(),
+          provider: z.enum(['auto', 'openai', 'deepgram', 'google', 'azure', 'local-whisper']).optional(),
         }),
         handler: async (p) => getService().transcribe(p),
       });
@@ -948,7 +958,7 @@ export function createVoiceModule(
         description: 'Start a streaming spoken-turn TTS session',
         inputSchema: z.object({
           voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
-          provider: z.enum(['openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
+          provider: z.enum(['auto', 'openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
         }).optional(),
         handler: async (p) => ({
           sessionId: getService().spokenSessions.start({

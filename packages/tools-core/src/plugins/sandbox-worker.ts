@@ -2382,8 +2382,8 @@ export async function loadLimitedPluginInSandbox(
   };
 
   const callVmFunction = async (fnHandle: QuickJSHandle, args: readonly unknown[]): Promise<unknown> => {
-    if (disposed || cpuQuarantined) {
-      throw new Error(cpuQuarantineReason ?? `Plugin "${options.pluginId}" is disposed`);
+    if (disposed || cpuQuarantined || hostOom) {
+      throw new Error(cpuQuarantineReason ?? (hostOom ? `Plugin "${options.pluginId}" exceeded memory limit` : `Plugin "${options.pluginId}" is disposed`));
     }
     const prevDeadline = activeDeadline;
     const callStart = performance.now();
@@ -2575,8 +2575,8 @@ export async function loadLimitedPluginInSandbox(
       name,
       description,
       execute: async (args, print, cmdCtx) => {
-        if (disposed || cpuQuarantined) {
-          throw new Error(cpuQuarantineReason ?? `Plugin "${options.pluginId}" is disposed`);
+        if (disposed || cpuQuarantined || hostOom) {
+          throw new Error(cpuQuarantineReason ?? (hostOom ? `Plugin "${options.pluginId}" exceeded memory limit` : `Plugin "${options.pluginId}" is disposed`));
         }
         if (unregistered) throw new Error(`Command "${name}" has been unregistered`);
         const prevDeadline = activeDeadline;
@@ -2631,7 +2631,11 @@ export async function loadLimitedPluginInSandbox(
             if (trippedBeforeDump) timedOutSync = true;
             let dumped: unknown;
             try {
-              dumped = trippedBeforeDump ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms` : dumpVm(res.error);
+              dumped = hostOom
+                ? `Plugin "${options.pluginId}" exceeded memory limit`
+                : trippedBeforeDump
+                  ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`
+                  : dumpVm(res.error);
             } finally {
               res.error.dispose();
             }
@@ -2650,7 +2654,9 @@ export async function loadLimitedPluginInSandbox(
           if (prevDeadline === 0) {
             const callEnd = performance.now();
             recordCpuBurn(callEnd, Math.max(0, callEnd - callStart), false);
-            if (timedOutSync && (pendingDeferreds.size > 0 || getRemainingWindowCpuMs(callEnd) <= 0)) {
+            if (hostOom) {
+              quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" exceeded memory limit`);
+            } else if (timedOutSync && (pendingDeferreds.size > 0 || runtime.hasPendingJob() || getRemainingWindowCpuMs(callEnd) <= 0)) {
               quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`);
             }
           }

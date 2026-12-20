@@ -175,7 +175,14 @@ function parseStrictIsoTimestamp(raw: string, label: string): { readonly ms: num
       }
     }
   }
-  const normalized = trimmed.includes(' ') ? trimmed.replace(' ', 'T') : trimmed;
+  let normalized = trimmed.includes(' ') ? trimmed.replace(' ', 'T') : trimmed;
+  // Unify UTC handling: date-only strings parse as UTC midnight, so naive datetimes (no Z or ±HH:MM offset)
+  // must also be interpreted deterministically in UTC rather than host-local time.
+  if (m[4] === undefined) {
+    normalized = `${normalized}T00:00:00.000Z`;
+  } else if (m[8] === undefined && m[9] === undefined) {
+    normalized = `${normalized}Z`;
+  }
   const ms = Date.parse(normalized);
   if (Number.isNaN(ms)) {
     throw new Error(`Invalid ${label} timestamp: "${raw}"`);
@@ -939,16 +946,16 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Save a recurring date or occasion (auto-classifies subject & interest via System One when configured)',
         inputSchema: z.object({
-          title: z.string().trim().min(1),
+          title: z.string().trim().min(1).max(512),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           month: z.number().int().min(1).max(12),
           day: z.number().int().min(1).max(31),
           year: z.number().int().min(1900).max(2100).optional(),
-          notes: z.string().optional(),
+          notes: z.string().max(16_384).optional(),
           actionKind: z.enum(['gift-giving', 'remember-only', 'neither']).optional(),
           subjectAttribution: z.enum(['owner', 'other', 'unattributed']).optional(),
-          recipientName: z.string().optional(),
-          sessionId: z.string().trim().min(1).optional(),
+          recipientName: z.string().max(512).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const active = assertActive();
@@ -963,17 +970,17 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Edit an existing recurring date or occasion',
         inputSchema: z.object({
-          id: z.string().min(1),
-          title: z.string().trim().min(1).optional(),
+          id: z.string().min(1).max(128),
+          title: z.string().trim().min(1).max(512).optional(),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           month: z.number().int().min(1).max(12).optional(),
           day: z.number().int().min(1).max(31).optional(),
           year: z.number().int().min(1900).max(2100).optional(),
-          notes: z.string().optional(),
+          notes: z.string().max(16_384).optional(),
           actionKind: z.enum(['gift-giving', 'remember-only', 'neither']).optional(),
           subjectAttribution: z.enum(['owner', 'other', 'unattributed']).optional(),
-          recipientName: z.string().optional(),
-          sessionId: z.string().trim().min(1).optional(),
+          recipientName: z.string().max(512).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const active = assertActive();
@@ -987,10 +994,10 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Classify an occasion subject attribution and gift/remember interest',
         inputSchema: z.object({
-          title: z.string().min(1),
-          notes: z.string().optional(),
+          title: z.string().min(1).max(512),
+          notes: z.string().max(16_384).optional(),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
-          sessionId: z.string().trim().min(1).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const active = assertActive();
@@ -1004,7 +1011,7 @@ export function createOccasionsModule(
         method: 'occasions.list',
         riskClass: 'admin',
         description: 'List all occasions',
-        inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
           const active = assertActive();
           assertOwnerSession('occasions.list', p?.sessionId);
@@ -1017,9 +1024,9 @@ export function createOccasionsModule(
         description: 'List upcoming occasions within N days',
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
-          fromIso: z.string().trim().refine(isValidStrictIso, 'Invalid ISO date').optional(),
-          timezone: z.string().trim().min(1).refine((tz) => isValidIanaTimeZone(tz), 'Invalid IANA timezone').optional(),
-          sessionId: z.string().trim().min(1).optional(),
+          fromIso: z.string().trim().max(128).refine(isValidStrictIso, 'Invalid ISO date').optional(),
+          timezone: z.string().trim().min(1).max(128).refine((tz) => isValidIanaTimeZone(tz), 'Invalid IANA timezone').optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
           const active = assertActive();
@@ -1036,9 +1043,9 @@ export function createOccasionsModule(
         description: 'Return actionable upcoming occasions (excludes owner own milestones and already acknowledged years)',
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
-          fromIso: z.string().trim().refine(isValidStrictIso, 'Invalid ISO date').optional(),
-          timezone: z.string().trim().min(1).refine((tz) => isValidIanaTimeZone(tz), 'Invalid IANA timezone').optional(),
-          sessionId: z.string().trim().min(1).optional(),
+          fromIso: z.string().trim().max(128).refine(isValidStrictIso, 'Invalid ISO date').optional(),
+          timezone: z.string().trim().min(1).max(128).refine((tz) => isValidIanaTimeZone(tz), 'Invalid IANA timezone').optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
           const active = assertActive();
@@ -1053,7 +1060,12 @@ export function createOccasionsModule(
         method: 'occasions.ack',
         riskClass: 'admin',
         description: 'Acknowledge an occasion for a given calendar year',
-        inputSchema: z.object({ occasionId: z.string().min(1), year: z.number().int().min(2000).max(2200), note: z.string().optional(), sessionId: z.string().trim().min(1).optional() }),
+        inputSchema: z.object({
+          occasionId: z.string().min(1).max(128),
+          year: z.number().int().min(2000).max(2200),
+          note: z.string().max(16_384).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
         handler: async (p) => {
           const active = assertActive();
           const sessionId = assertOwnerSession('occasions.ack', p.sessionId);
@@ -1065,12 +1077,12 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Record a gift given for an occasion',
         inputSchema: z.object({
-          occasionId: z.string().min(1),
+          occasionId: z.string().min(1).max(128),
           year: z.number().int().min(2000).max(2200),
-          item: z.string().trim().min(1),
+          item: z.string().trim().min(1).max(512),
           priceUsd: z.number().nonnegative().optional(),
-          notes: z.string().optional(),
-          sessionId: z.string().trim().min(1).optional(),
+          notes: z.string().max(16_384).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const active = assertActive();
@@ -1082,7 +1094,10 @@ export function createOccasionsModule(
         method: 'occasions.gifts.list',
         riskClass: 'admin',
         description: 'List past gifts recorded for an occasion',
-        inputSchema: z.object({ occasionId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        inputSchema: z.object({
+          occasionId: z.string().min(1).max(128),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
         handler: async (p) => {
           const active = assertActive();
           assertOwnerSession('occasions.gifts.list', p.sessionId);
@@ -1094,12 +1109,12 @@ export function createOccasionsModule(
         riskClass: 'admin',
         description: 'Save an ambient travel or personal event plan',
         inputSchema: z.object({
-          title: z.string().trim().min(1),
-          startIso: z.string().trim().min(1),
-          endIso: z.string().trim().min(1).optional(),
-          destination: z.string().optional(),
-          notes: z.string().optional(),
-          sessionId: z.string().trim().min(1).optional(),
+          title: z.string().trim().min(1).max(512),
+          startIso: z.string().trim().min(1).max(128),
+          endIso: z.string().trim().min(1).max(128).optional(),
+          destination: z.string().max(512).optional(),
+          notes: z.string().max(16_384).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const active = assertActive();
@@ -1111,7 +1126,7 @@ export function createOccasionsModule(
         method: 'occasions.plans.list',
         riskClass: 'admin',
         description: 'List saved travel and personal plans',
-        inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
           const active = assertActive();
           assertOwnerSession('occasions.plans.list', p?.sessionId);
@@ -1122,7 +1137,10 @@ export function createOccasionsModule(
         method: 'occasions.plans.delete',
         riskClass: 'admin',
         description: 'Delete a saved travel or personal plan',
-        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        inputSchema: z.object({
+          id: z.string().min(1).max(128),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
         handler: async (p) => {
           const active = assertActive();
           const sessionId = assertOwnerSession('occasions.plans.delete', p.sessionId);
@@ -1133,7 +1151,10 @@ export function createOccasionsModule(
         method: 'occasions.delete',
         riskClass: 'admin',
         description: 'Delete an occasion',
-        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        inputSchema: z.object({
+          id: z.string().min(1).max(128),
+          sessionId: z.string().trim().min(1).max(256).optional(),
+        }),
         handler: async (p) => {
           const active = assertActive();
           const sessionId = assertOwnerSession('occasions.delete', p.sessionId);
@@ -1171,11 +1192,11 @@ export function createOccasionsModule(
         description: 'Save a recurring birthday, anniversary, or important occasion.',
         riskClass: 'write',
         inputSchema: z.object({
-          title: z.string().min(1),
+          title: z.string().min(1).max(512),
           kind: z.enum(['birthday', 'anniversary', 'holiday', 'other']).optional(),
           month: z.number().int().min(1).max(12),
           day: z.number().int().min(1).max(31),
-          notes: z.string().optional(),
+          notes: z.string().max(16_384).optional(),
         }),
         activityLabel: (i) => redactLocalText(`Saving occasion ${(i as { title?: string }).title ?? ''}`, options?.getExtraSecrets?.()),
         execute: async (input, toolCtx) => {

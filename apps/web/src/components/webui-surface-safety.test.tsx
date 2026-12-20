@@ -9,6 +9,7 @@ import {
   APPROVAL_HOTKEY_GRACE_MS,
   evaluateApprovalHotkey,
   isApprovalCardVisibleInViewport,
+  nextApprovalVisibilityState,
 } from '../lib/approval-hotkey-guard.ts';
 import {
   bootstrapLocalLoopbackSessionDetailed,
@@ -17,8 +18,10 @@ import {
   resolveDaemonConnection,
   triggerGuardedLocalReauthReload,
 } from '../lib/desktop-bridge.ts';
+import { ArtifactsPanel } from './ArtifactsPanel.tsx';
 import { ChatView } from './ChatView.tsx';
-import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+import { ModelPicker } from './ModelPicker.tsx';
+import { ConfirmDialog, ConnectionGate, StepUpVerificationModal } from './Overlays.tsx';
 
 class MemoryStorage {
   private readonly map = new Map<string, string>();
@@ -525,5 +528,173 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
     expect(personalSrc).toContain("if (tab !== 'home') {\n      setHaToken('');");
     expect(settingsSrc).toContain("if (section !== 'providers')");
     expect(settingsSrc).toContain("if (section !== 'permissions')");
+  });
+
+  test('Approval hotkey grace window resets when obscured by background tab, blur, or blocking modal', () => {
+    // Approval arrives in a background tab -> shownAt remains 0
+    const hidden = nextApprovalVisibilityState(
+      { visible: false, shownAt: 0 },
+      { viewportVisible: true, documentVisible: false, windowFocused: true, hasBlockingOverlay: false },
+      1_000,
+    );
+    expect(hidden).toEqual({ visible: false, shownAt: 0 });
+
+    // Approval arrives behind a blocking modal in a foreground tab -> shownAt remains 0
+    const behindModal = nextApprovalVisibilityState(
+      hidden,
+      { viewportVisible: true, documentVisible: true, windowFocused: true, hasBlockingOverlay: true },
+      2_000,
+    );
+    expect(behindModal).toEqual({ visible: false, shownAt: 0 });
+
+    // User closes modal at t=5000 -> grace window starts fresh at 5000
+    const uncovered = nextApprovalVisibilityState(
+      behindModal,
+      { viewportVisible: true, documentVisible: true, windowFocused: true, hasBlockingOverlay: false },
+      5_000,
+    );
+    expect(uncovered).toEqual({ visible: true, shownAt: 5_000 });
+
+    // Pressing 'y' 100ms after closing modal is blocked by the 600ms grace window
+    expect(
+      evaluateApprovalHotkey({
+        key: 'y',
+        inFlight: false,
+        hasBlockingOverlay: false,
+        focusOrTargetBlocked: false,
+        documentVisible: true,
+        cardVisible: uncovered.visible,
+        shownAt: uncovered.shownAt,
+        now: 5_100,
+        graceMs: APPROVAL_HOTKEY_GRACE_MS,
+      }),
+    ).toBeNull();
+
+    // Switching tabs resets shownAt to 0; returning restarts the 600ms grace window
+    const blurred = nextApprovalVisibilityState(
+      uncovered,
+      { viewportVisible: true, documentVisible: true, windowFocused: false, hasBlockingOverlay: false },
+      5_900,
+    );
+    expect(blurred).toEqual({ visible: false, shownAt: 0 });
+
+    const refocused = nextApprovalVisibilityState(
+      blurred,
+      { viewportVisible: true, documentVisible: true, windowFocused: true, hasBlockingOverlay: false },
+      7_000,
+    );
+    expect(refocused).toEqual({ visible: true, shownAt: 7_000 });
+
+    const chatSrc = readWebFile('components/ChatView.tsx');
+    expect(chatSrc).toContain('nextApprovalVisibilityState');
+    expect(chatSrc).toContain("document.addEventListener('visibilitychange'");
+    expect(chatSrc).toContain('new MutationObserver');
+  });
+
+  test('ConnectionGate stays open for #pair= handoff even when connected, with explicit dismiss, and App.tsx isolates manualExplicitTokenRef per host and gates push auto-deny', () => {
+    const html = renderToStaticMarkup(
+      <ConnectionGate
+        connection="connected"
+        initialPairCode="ABCD-1234"
+        initialDaemonUrl="https://peer.tailnet.ts.net"
+        crossOriginWarning
+        onDismissPair={() => {}}
+        onReconnect={() => {}}
+      />,
+    );
+    expect(html).toContain('ABCD-1234');
+    expect(html).toContain('Dismiss &amp; Keep Current Daemon');
+    expect(html).toContain('Pairing handoff ready');
+
+    // Same-origin #pair= while connected also renders dismiss action
+    const sameOriginHtml = renderToStaticMarkup(
+      <ConnectionGate
+        connection="connected"
+        initialPairCode="LOCAL-9999"
+        onDismissPair={() => {}}
+        onReconnect={() => {}}
+      />,
+    );
+    expect(sameOriginHtml).toContain('LOCAL-9999');
+    expect(sameOriginHtml).toContain('Dismiss &amp; Keep Current Daemon');
+
+    // Without pending pair or notice, connected ConnectionGate stays hidden
+    const connectedQuiet = renderToStaticMarkup(
+      <ConnectionGate connection="connected" onReconnect={() => {}} />,
+    );
+    expect(connectedQuiet).toBe('');
+
+    const appSrc = readWebFile('App.tsx');
+    // M2: App.tsx requires explicit action === 'deny' before skipping ConfirmDialog on SW push
+    expect(appSrc).toContain("opts?.originatingPush === true && opts?.originatingPushAction === 'deny'");
+    // M5: handleSignOut clears pendingPair and blockedExternalNotice
+    expect(appSrc).toContain('setPendingPair(null);\n        setBlockedExternalNotice(undefined);');
+    // M6: manualExplicitTokenRef is keyed per environmentId Set, never a single global boolean
+    expect(appSrc).toContain('const manualExplicitTokenRef = useRef<Set<string>>(new Set())');
+    expect(appSrc).toContain("manualExplicitTokenRef.current.has('default')");
+    expect(appSrc).toContain('setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken))');
+  });
+
+  test('ArtifactsPanel and ModelPicker use responsive mobile-safe layout classes without hardcoded mobile clipping', () => {
+    const artifactsHtml = renderToStaticMarkup(
+      <ArtifactsPanel
+        open
+        messages={[
+          {
+            id: 'm1',
+            sessionId: 's1',
+            role: 'assistant',
+            content: '```ts demo.ts\nexport const answer = 42;\n```',
+            createdAt: 1,
+            updatedAt: 1,
+            deliveryState: 'sent',
+          },
+        ]}
+        onClose={() => {}}
+        onNotify={() => {}}
+      />,
+    );
+    expect(artifactsHtml).toContain('gv-artifacts-modal');
+    expect(artifactsHtml).toContain('gv-artifacts-layout');
+    expect(artifactsHtml).toContain('gv-artifacts-detail-actions');
+    expect(artifactsHtml).not.toContain('grid-template-columns:220px 1fr');
+
+    const modelPickerHtml = renderToStaticMarkup(
+      <ModelPicker
+        open
+        onClose={() => {}}
+        client={null}
+        currentModel="openai/gpt-5"
+        reasoningEffort="medium"
+        onSelectModel={() => {}}
+        onChangeReasoningEffort={() => {}}
+      />,
+    );
+    expect(modelPickerHtml).toContain('gv-model-picker-modal');
+    expect(modelPickerHtml).toContain('gv-model-picker-footer');
+    expect(modelPickerHtml).toContain('3. Reasoning Effort:');
+
+    const overlaysCss = readWebFile('styles/overlays.css');
+    const mobileCss = readWebFile('styles/mobile.css');
+    const modelPickerSrc = readWebFile('components/ModelPicker.tsx');
+    expect(overlaysCss).toContain('.gv-artifacts-layout');
+    expect(mobileCss).toContain('.gv-artifacts-layout');
+    expect(mobileCss).toContain('grid-template-columns: minmax(0, 1fr);');
+    expect(mobileCss).toContain('.gv-model-picker-modal {\n    max-height: 92dvh;\n    overflow-y: auto;');
+    expect(mobileCss).toContain('grid-template-rows: minmax(110px, 1fr) minmax(140px, 1.3fr);');
+    expect(modelPickerSrc).toContain('shouldAutoFocusModelSearch()');
+  });
+
+  test('ChatView guards branch actions against double-submit/session-switch and clears confirmRewind; LibraryView forwards projectId on templates.render', () => {
+    const chatSrc = readWebFile('components/ChatView.tsx');
+    expect(chatSrc).toContain('branchActionInFlightRef');
+    expect(chatSrc).toContain('activeSessionIdRef.current !== reqSessionId');
+    expect(chatSrc).toMatch(/prevSessionIdRef\.current !== currentSessionId[\s\S]{0,600}setConfirmRewind\(null\)/);
+
+    const librarySrc = readWebFile('components/LibraryView.tsx');
+    expect(librarySrc).toContain("readonly scope?: 'global' | 'project' | undefined;");
+    expect(librarySrc).toContain('readonly projectId?: string | undefined;');
+    expect(librarySrc).toContain('const tplProjectId = renderModalTpl.projectId?.trim() || undefined;');
+    expect(librarySrc).toContain('...(tplProjectId ? { projectId: tplProjectId } : {}),');
   });
 });

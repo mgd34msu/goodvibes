@@ -5,6 +5,7 @@ import {
   constants,
   existsSync,
   fchmodSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -89,8 +90,6 @@ export function ensurePrivateDir(dirPath: string): void {
     }
   }
 
-  mkdirSync(abs, { recursive: true, mode: 0o700 });
-
   const tightenPrivateDir = (target: string): void => {
     if (process.platform !== 'win32' && constants.O_NOFOLLOW !== undefined && constants.O_DIRECTORY !== undefined) {
       const fd = openSync(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -136,12 +135,23 @@ export function ensurePrivateDir(dirPath: string): void {
     }
   };
 
-  for (const createdDir of newlyExpected) {
-    if (createdDir !== abs) {
-      verifyPrivateLevel(createdDir);
+  // Create newly expected levels shallow-to-deep with non-recursive mkdirSync and immediately
+  // verify each level via lstatSync so a raced intermediate symlink under a shared sticky
+  // directory cannot cause subdirectories to be created inside an attacker-chosen target.
+  for (const level of newlyExpected) {
+    try {
+      mkdirSync(level, { mode: 0o700 });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') {
+        throw err;
+      }
     }
+    verifyPrivateLevel(level);
   }
-  verifyPrivateLevel(abs);
+  if (!newlyExpected.includes(abs)) {
+    verifyPrivateLevel(abs);
+  }
 
   const postCustodyRefusal = verifyHomeCustody(dirPath);
   if (postCustodyRefusal !== null) {
@@ -154,8 +164,11 @@ export function chmodPrivateFile(filePath: string): void {
   if (!existsSync(filePath)) return;
   if (process.platform !== 'win32' && constants.O_NOFOLLOW !== undefined) {
     try {
-      const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const openFlags = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0);
+      const fd = openSync(filePath, openFlags);
       try {
+        const st = fstatSync(fd);
+        if (!st.isFile()) return;
         fchmodSync(fd, 0o600);
       } finally {
         closeSync(fd);
@@ -163,12 +176,12 @@ export function chmodPrivateFile(filePath: string): void {
       return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ELOOP' || code === 'EMLINK' || code === 'ENOENT') return;
+      if (code === 'ELOOP' || code === 'EMLINK' || code === 'ENOENT' || code === 'ENXIO') return;
     }
   }
   try {
     const st = lstatSync(filePath);
-    if (!st.isSymbolicLink()) {
+    if (!st.isSymbolicLink() && st.isFile()) {
       chmodSync(filePath, 0o600);
     }
   } catch {

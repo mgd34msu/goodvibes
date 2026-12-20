@@ -534,6 +534,8 @@ export class EventSink {
     readonly unknownOutbox: number;
   } {
     const now = Date.now();
+    // Prune any legacy completed outbox rows left from earlier daemon versions.
+    this.db.query("DELETE FROM outbox WHERE status = 'done'").run();
     const eventsToCommit: Array<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }> = [];
 
     const pendingApprovals = this.db.query<
@@ -1210,7 +1212,7 @@ export class EventSink {
         this.db.query('DELETE FROM session_exposure WHERE session_id = ?').run(event.sessionId);
         this.db.query('DELETE FROM permission_rules WHERE session_id = ?').run(event.sessionId);
         this.db.query(
-          "DELETE FROM outbox WHERE status IN ('pending', 'dead_letter', 'unknown', 'abandoned', 'failed') AND (session_id = ? OR INSTR(payload_json, ?) > 0)",
+          'DELETE FROM outbox WHERE session_id = ? OR INSTR(payload_json, ?) > 0',
         ).run(event.sessionId, `"sessionId":"${event.sessionId}"`);
         break;
       case 'session.rewound': {
@@ -1491,18 +1493,18 @@ export class EventSink {
 
   markOutboxDone(id: number): void {
     if (this.closed) return;
-    this.db.query('UPDATE outbox SET status = \'done\', last_error = NULL WHERE id = ?').run(id);
+    this.db.query('DELETE FROM outbox WHERE id = ?').run(id);
   }
 
-  markOutboxFailed(id: number, error?: string): void {
+  markOutboxFailed(id: number, error?: string, secretValues?: readonly string[]): void {
     if (this.closed) return;
-    const safeError = error !== undefined ? redactLocalText(error) : null;
+    const safeError = error !== undefined ? redactLocalText(error, secretValues) : null;
     this.db.query('UPDATE outbox SET status = \'failed\', last_error = ? WHERE id = ?').run(safeError, id);
   }
 
-  deadLetterOutbox(id: number, error: string, now = Date.now()): void {
+  deadLetterOutbox(id: number, error: string, now = Date.now(), secretValues?: readonly string[]): void {
     if (this.closed) return;
-    const safeError = redactLocalText(error);
+    const safeError = redactLocalText(error, secretValues);
     this.db.query(
       'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
     ).run(safeError, now, id);
@@ -1517,9 +1519,10 @@ export class EventSink {
     error: string,
     backoffMs: number,
     now = Date.now(),
+    secretValues?: readonly string[],
   ): { readonly status: 'pending' | 'dead_letter'; readonly nextAttemptAt?: number | undefined } {
     if (this.closed) return { status: 'dead_letter' as const };
-    const safeError = redactLocalText(error);
+    const safeError = redactLocalText(error, secretValues);
     return this.db.transaction(() => {
       const row = this.db.query<{ attempts: number; max_attempts: number }, [number]>(
         'SELECT attempts, max_attempts FROM outbox WHERE id = ?',
@@ -1556,8 +1559,9 @@ export class EventSink {
     return Math.max(0, row.next_at - now);
   }
 
-  listDeadLetterOutbox(limit = 50): OutboxRow[] {
+  listDeadLetterOutbox(limit = 50, secretValues?: readonly string[]): OutboxRow[] {
     const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
+    const redactionCtx = secretValues && secretValues.length > 0 ? { secretValues } : {};
     return this.db.query<
       {
         id: number;
@@ -1580,21 +1584,22 @@ export class EventSink {
         id: r.id,
         eventSeq: r.event_seq,
         kind: r.kind,
-        payload: redactValue(JSON.parse(r.payload_json), 'local') as Record<string, unknown>,
+        payload: redactValue(JSON.parse(r.payload_json), 'local', redactionCtx) as Record<string, unknown>,
         ...(r.session_id ? { sessionId: r.session_id } : {}),
         replayClass: normalizeReplayClass(r.replay_class),
         ...(r.owner_epoch !== null ? { ownerEpoch: r.owner_epoch } : {}),
         attempts: r.attempts,
         maxAttempts: r.max_attempts,
         nextAttemptAt: r.next_attempt_at,
-        ...(r.last_error ? { lastError: redactLocalText(r.last_error) } : {}),
+        ...(r.last_error ? { lastError: redactLocalText(r.last_error, secretValues) } : {}),
         ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
       }));
   }
 
   /** List `process_bound` outbox rows whose prior-epoch execution outcome is unknown after an unclean restart. */
-  listUnknownOutboxRows(limit = 50): OutboxRow[] {
+  listUnknownOutboxRows(limit = 50, secretValues?: readonly string[]): OutboxRow[] {
     const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
+    const redactionCtx = secretValues && secretValues.length > 0 ? { secretValues } : {};
     return this.db.query<
       {
         id: number;
@@ -1617,14 +1622,14 @@ export class EventSink {
         id: r.id,
         eventSeq: r.event_seq,
         kind: r.kind,
-        payload: redactValue(JSON.parse(r.payload_json), 'local') as Record<string, unknown>,
+        payload: redactValue(JSON.parse(r.payload_json), 'local', redactionCtx) as Record<string, unknown>,
         ...(r.session_id ? { sessionId: r.session_id } : {}),
         replayClass: normalizeReplayClass(r.replay_class),
         ...(r.owner_epoch !== null ? { ownerEpoch: r.owner_epoch } : {}),
         attempts: r.attempts,
         maxAttempts: r.max_attempts,
         nextAttemptAt: r.next_attempt_at,
-        ...(r.last_error ? { lastError: redactLocalText(r.last_error) } : {}),
+        ...(r.last_error ? { lastError: redactLocalText(r.last_error, secretValues) } : {}),
         ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
       }));
   }
@@ -1634,8 +1639,13 @@ export class EventSink {
     if (this.closed) return false;
     if (resolution === 'abandon') {
       const res = this.db.query(
-        "UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, last_error = 'Abandoned after unknown daemon restart outcome' WHERE id = ? AND status = 'unknown'",
+        "UPDATE outbox SET status = 'abandoned', owner_epoch = NULL, payload_json = '{}', last_error = 'Abandoned after unknown daemon restart outcome' WHERE id = ? AND status = 'unknown'",
       ).run(id);
+      if (res.changes > 0) {
+        this.db.query(
+          "DELETE FROM outbox WHERE status = 'abandoned' AND id NOT IN (SELECT id FROM outbox WHERE status = 'abandoned' ORDER BY id DESC LIMIT 200)",
+        ).run();
+      }
       return res.changes > 0;
     }
     return this.requeueOutboxRowFromStatus(id, 'unknown');

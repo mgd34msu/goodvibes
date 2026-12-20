@@ -41,6 +41,9 @@ const STALE_MTIME_TOLERANCE_MS = 1;
 const MAX_LEXICAL_SOURCE_BYTES = 1024 * 1024;
 const MAX_RERANK_CHUNK_CHARS = 24_000;
 const RERANK_OVERLAP_CHARS = 1_000;
+const MAX_RERANK_CANDIDATES = 20;
+const MAX_RERANK_SLICES_PER_CHUNK = 4;
+const MAX_RERANK_CALLS_PER_SEARCH = 32;
 
 function escapesRelativePath(rel: string): boolean {
   return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
@@ -399,6 +402,7 @@ export class CodeIndexStore {
   private vectorBackend: VectorBackend = 'pure-ts-cosine';
   private vectorDims: number = CODE_VECTOR_DIMS;
   private epoch = 0;
+  private mutationEpoch = 0;
   private activeBuild: Promise<CodeIndexBuildReport> | null = null;
   private lastBuild?: CodeIndexBuildReport | undefined;
   private keepCurrentFlag: boolean;
@@ -419,68 +423,74 @@ export class CodeIndexStore {
       mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 });
     }
     const db = new Database(this.dbPath, { create: true });
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
-    this.vectorBackend = loadSqliteVecOrFallback(db);
+    try {
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+      this.vectorBackend = loadSqliteVecOrFallback(db);
 
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS code_chunks (
-        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-        chunk_id TEXT NOT NULL UNIQUE,
-        path TEXT NOT NULL,
-        lang TEXT NOT NULL,
-        symbol TEXT NOT NULL DEFAULT '',
-        kind TEXT NOT NULL DEFAULT '',
-        start_line INTEGER NOT NULL,
-        end_line INTEGER NOT NULL,
-        mtime INTEGER NOT NULL,
-        file_revision TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS code_chunks_path_idx ON code_chunks(path);
-      CREATE TABLE IF NOT EXISTS code_index_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-      PRAGMA user_version = ${CODE_INDEX_SCHEMA_VERSION};
-    `);
-
-    const initialDims = Math.max(1, Math.floor(this.embeddings.getActive().dimensions || CODE_VECTOR_DIMS));
-    const storedDimsRaw = this.readMeta(db, 'vector_dims');
-    const storedDims = storedDimsRaw ? Number.parseInt(storedDimsRaw, 10) : NaN;
-    this.vectorDims = Number.isInteger(storedDims) && storedDims > 0 ? storedDims : initialDims;
-
-    if (this.vectorBackend === 'sqlite-vec') {
-      try {
-        db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS code_vectors USING vec0(embedding float[${this.vectorDims}]);`);
-      } catch {
-        this.vectorBackend = 'pure-ts-cosine';
-      }
-    }
-    if (this.vectorBackend === 'pure-ts-cosine') {
       db.exec(`
-        CREATE TABLE IF NOT EXISTS code_vectors_fallback (
-          rowid INTEGER PRIMARY KEY,
-          embedding BLOB NOT NULL
+        CREATE TABLE IF NOT EXISTS code_chunks (
+          rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          chunk_id TEXT NOT NULL UNIQUE,
+          path TEXT NOT NULL,
+          lang TEXT NOT NULL,
+          symbol TEXT NOT NULL DEFAULT '',
+          kind TEXT NOT NULL DEFAULT '',
+          start_line INTEGER NOT NULL,
+          end_line INTEGER NOT NULL,
+          mtime INTEGER NOT NULL,
+          file_revision TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS code_chunks_path_idx ON code_chunks(path);
+        CREATE TABLE IF NOT EXISTS code_index_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        PRAGMA user_version = ${CODE_INDEX_SCHEMA_VERSION};
       `);
-    }
 
-    // Reconcile vector backend switches: auto-clear stale chunks when backend changed
-    const storedBackend = this.readMeta(db, 'vector_backend');
-    if (storedBackend && storedBackend !== this.vectorBackend) {
-      db.exec('DELETE FROM code_chunks;');
+      const initialDims = Math.max(1, Math.floor(this.embeddings.getActive().dimensions || CODE_VECTOR_DIMS));
+      const storedDimsRaw = this.readMeta(db, 'vector_dims');
+      const storedDims = storedDimsRaw ? Number.parseInt(storedDimsRaw, 10) : NaN;
+      this.vectorDims = Number.isInteger(storedDims) && storedDims > 0 ? storedDims : initialDims;
+
       if (this.vectorBackend === 'sqlite-vec') {
-        try { db.exec('DELETE FROM code_vectors;'); } catch { /* ignore */ }
-      } else {
-        try { db.exec('DELETE FROM code_vectors_fallback;'); } catch { /* ignore */ }
+        try {
+          db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS code_vectors USING vec0(embedding float[${this.vectorDims}]);`);
+        } catch {
+          this.vectorBackend = 'pure-ts-cosine';
+        }
       }
-      db.query('DELETE FROM code_index_meta WHERE key = ?').run('embedding_space');
+      if (this.vectorBackend === 'pure-ts-cosine') {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS code_vectors_fallback (
+            rowid INTEGER PRIMARY KEY,
+            embedding BLOB NOT NULL
+          );
+        `);
+      }
+
+      // Reconcile vector backend switches: auto-clear stale chunks & build markers when backend changed
+      const storedBackend = this.readMeta(db, 'vector_backend');
+      if (storedBackend && storedBackend !== this.vectorBackend) {
+        db.exec('DELETE FROM code_chunks;');
+        if (this.vectorBackend === 'sqlite-vec') {
+          try { db.exec('DELETE FROM code_vectors;'); } catch { /* ignore */ }
+        } else {
+          try { db.exec('DELETE FROM code_vectors_fallback;'); } catch { /* ignore */ }
+        }
+        db.query('DELETE FROM code_index_meta WHERE key IN (?, ?)').run('embedding_space', 'built_at');
+      }
+      this.writeMeta(db, 'vector_backend', this.vectorBackend);
+      this.writeMeta(db, 'vector_dims', String(this.vectorDims));
+      this.db = db;
+    } catch (err) {
+      try { db.close(); } catch { /* ignore */ }
+      throw err;
     }
-    this.writeMeta(db, 'vector_backend', this.vectorBackend);
-    this.writeMeta(db, 'vector_dims', String(this.vectorDims));
-    this.db = db;
   }
 
   private resetIndexForProvider(db: Database, dims: number): void {
+    this.mutationEpoch += 1;
     const safeDims = Math.max(1, Math.floor(dims || CODE_VECTOR_DIMS));
     db.exec('DELETE FROM code_chunks;');
     db.query('DELETE FROM code_index_meta WHERE key IN (?, ?)').run('embedding_space', 'built_at');
@@ -545,6 +555,7 @@ export class CodeIndexStore {
 
   close(): void {
     this.epoch += 1;
+    this.mutationEpoch += 1;
     if (this.db) {
       this.db.close();
       this.db = null;
@@ -646,7 +657,9 @@ export class CodeIndexStore {
    * Re-index a single workspace-relative file (atomic per-file transaction with concurrent-edit verification).
    */
   async indexSingleFile(relPathRaw: string, options?: { readonly forceReembed?: boolean | undefined; readonly signal?: AbortSignal | undefined }): Promise<'indexed' | 'unchanged' | 'removed' | 'skipped'> {
+    if (this.activeBuild !== null) return 'skipped';
     const startEpoch = this.epoch;
+    const startMutationEpoch = this.mutationEpoch;
     const db = this.requireDb();
     if (!relPathRaw || relPathRaw.includes('\0')) return 'skipped';
     const absRoot = resolve(this.workspaceRoot);
@@ -660,21 +673,30 @@ export class CodeIndexStore {
     if (!relCandidate) {
       return 'skipped';
     }
+    const hasParentTraversal = relCandidate.split('/').includes('..');
     const lexRelPath = relative(rootReal, resolve(rootReal, relCandidate)).replace(/\\/g, '/');
     if (!lexRelPath || escapesRelativePath(lexRelPath)) {
       return 'skipped';
     }
     const lexSegments = lexRelPath.split('/').filter(Boolean);
     if (lexSegments.some((seg) => ALWAYS_IGNORE_DIRS.has(seg))) {
-      this.removeFileChunks(db, lexRelPath);
+      if (!hasParentTraversal) {
+        this.removeFileChunks(db, lexRelPath);
+      }
       return 'skipped';
     }
     const checked = resolveSafeNonSymlinkFile(this.workspaceRoot, relPathRaw);
     if (checked.kind === 'missing') {
+      if (hasParentTraversal && resolveSafeNonSymlinkFile(this.workspaceRoot, lexRelPath).kind === 'ok') {
+        return 'skipped';
+      }
       this.removeFileChunks(db, lexRelPath);
       return 'removed';
     }
     if (checked.kind !== 'ok') {
+      if (hasParentTraversal) {
+        return 'skipped';
+      }
       this.removeFileChunks(db, lexRelPath);
       return 'skipped';
     }
@@ -732,14 +754,28 @@ export class CodeIndexStore {
     }
 
     const chunked = await chunkCodeFile(relPath, read.content);
-    if (this.epoch !== startEpoch || !this.db) return 'skipped';
+    if (
+      this.epoch !== startEpoch
+      || this.mutationEpoch !== startMutationEpoch
+      || this.activeBuild !== null
+      || !this.db
+    ) {
+      return 'skipped';
+    }
     if (chunked.mode === 'empty' || chunked.chunks.length === 0) {
       this.removeFileChunks(db, relPath);
       return 'removed';
     }
 
     const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), options?.signal);
-    if (this.epoch !== startEpoch || !this.db) return 'skipped';
+    if (
+      this.epoch !== startEpoch
+      || this.mutationEpoch !== startMutationEpoch
+      || this.activeBuild !== null
+      || !this.db
+    ) {
+      return 'skipped';
+    }
 
     // Re-verify non-symlink directory/file path AND physical stat identity after embedding
     const postChecked = resolveSafeNonSymlinkFile(this.workspaceRoot, relPath);
@@ -761,6 +797,9 @@ export class CodeIndexStore {
       return 'skipped';
     }
 
+    if (embeddingSpaceKey(this.embeddings.getActive()) !== activeSpace) {
+      return 'skipped';
+    }
     const currentStoredSpace = this.readMeta(db, 'embedding_space');
     if (currentStoredSpace !== null && currentStoredSpace !== activeSpace) {
       return 'skipped';
@@ -828,6 +867,7 @@ export class CodeIndexStore {
       // Clear old-space chunks & embedding_space upfront so aborted/partial builds NEVER mix spaces or dims
       this.resetIndexForProvider(db, provider.dimensions);
     }
+    const buildMutationEpoch = ++this.mutationEpoch;
 
     const skipped: CodeIndexSkipReport = {
       tooLarge: 0,
@@ -894,7 +934,7 @@ export class CodeIndexStore {
     let aborted = false;
 
     for (let idx = 0; idx < discovered.length; idx += 1) {
-      if (signal?.aborted || this.epoch !== startEpoch || !this.db) {
+      if (signal?.aborted || this.epoch !== startEpoch || this.mutationEpoch !== buildMutationEpoch || !this.db) {
         aborted = true;
         break;
       }
@@ -936,13 +976,26 @@ export class CodeIndexStore {
 
       try {
         const chunked = await chunkCodeFile(rel, read.content);
-        if (this.epoch !== startEpoch || !this.db) { aborted = true; break; }
+        if (this.epoch !== startEpoch || this.mutationEpoch !== buildMutationEpoch || !this.db) { aborted = true; break; }
         if (chunked.mode === 'window') skipped.chunkedByWindow += 1;
         if (chunked.mode === 'empty' || chunked.chunks.length === 0) {
           this.removeFileChunks(db, rel);
         } else {
           const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), signal);
-          if (this.epoch !== startEpoch || !this.db) { aborted = true; break; }
+          if (
+            this.epoch !== startEpoch
+            || this.mutationEpoch !== buildMutationEpoch
+            || !this.db
+            || provider.dimensions !== this.vectorDims
+          ) {
+            aborted = true;
+            break;
+          }
+          const curStoredSpace = this.readMeta(db, 'embedding_space');
+          if (curStoredSpace !== null && curStoredSpace !== activeSpace) {
+            aborted = true;
+            break;
+          }
           // Re-verify non-symlink path and physical stat identity after async embedding
           let postChanged = false;
           const postChecked = resolveSafeNonSymlinkFile(this.workspaceRoot, rel);
@@ -992,7 +1045,13 @@ export class CodeIndexStore {
     }
 
     let removedFiles = 0;
-    if (!aborted && this.epoch === startEpoch && this.db) {
+    if (
+      !aborted
+      && this.epoch === startEpoch
+      && this.mutationEpoch === buildMutationEpoch
+      && this.db
+      && provider.dimensions === this.vectorDims
+    ) {
       for (const oldPath of existingByPath.keys()) {
         if (!discoveredSet.has(oldPath)) {
           this.removeFileChunks(db, oldPath);
@@ -1049,7 +1108,9 @@ export class CodeIndexStore {
   }> {
     const startEpoch = this.epoch;
     const db = this.requireDb();
-    const limit = Math.max(1, Math.min(50, options?.limit ?? 10));
+    const rawLimit = options?.limit;
+    const normalizedLimit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 10;
+    const limit = Math.max(1, Math.min(50, normalizedLimit));
     const provider = this.embeddings.getActive();
     const activeSpace = embeddingSpaceKey(provider);
     const storedSpace = this.readMeta(db, 'embedding_space');
@@ -1206,7 +1267,12 @@ export class CodeIndexStore {
     }
 
     const redactedQuery = redactLocalText(boundedQuery, secretValues);
-    const scored: CodeIndexSearchHit[] = [];
+    const preScored: Array<{
+      readonly candidate: (typeof candidates)[number];
+      readonly redactedFullSnippet: string;
+      readonly snippet: string;
+      score: number;
+    }> = [];
     for (const c of candidates) {
       if (signal?.aborted) {
         throw new Error('Code index search aborted.');
@@ -1223,22 +1289,44 @@ export class CodeIndexStore {
       for (const t of terms) {
         if (hay.includes(t)) overlap += 1;
       }
-      let score = terms.length > 0 ? overlap / terms.length : 0.5;
-      if (judgmentPort) {
+      const score = terms.length > 0 ? overlap / terms.length : 0.5;
+      preScored.push({
+        candidate: c,
+        redactedFullSnippet,
+        snippet,
+        score,
+      });
+    }
+
+    // Pre-rank lexically so optional System One reranking only inspects the top bounded subset
+    preScored.sort((a, b) => b.score - a.score);
+
+    if (judgmentPort) {
+      const rerankCandidateCap = Math.min(preScored.length, MAX_RERANK_CANDIDATES, Math.max(limit * 2, 1));
+      let totalRerankCalls = 0;
+      for (let idx = 0; idx < rerankCandidateCap && totalRerankCalls < MAX_RERANK_CALLS_PER_SEARCH; idx += 1) {
+        const entry = preScored[idx]!;
+        const c = entry.candidate;
         // Split very large chunks with overlap so System One rerank sees bounded, REDACTED context
         const slices: string[] = [];
-        for (let off = 0; off < redactedFullSnippet.length; off += MAX_RERANK_CHUNK_CHARS - RERANK_OVERLAP_CHARS) {
-          slices.push(redactedFullSnippet.slice(off, off + MAX_RERANK_CHUNK_CHARS));
-          if (off + MAX_RERANK_CHUNK_CHARS >= redactedFullSnippet.length) break;
+        for (
+          let off = 0;
+          off < entry.redactedFullSnippet.length && slices.length < MAX_RERANK_SLICES_PER_CHUNK;
+          off += MAX_RERANK_CHUNK_CHARS - RERANK_OVERLAP_CHARS
+        ) {
+          slices.push(entry.redactedFullSnippet.slice(off, off + MAX_RERANK_CHUNK_CHARS));
+          if (off + MAX_RERANK_CHUNK_CHARS >= entry.redactedFullSnippet.length) break;
         }
         let maxProb = 0;
         for (const sl of slices) {
+          if (totalRerankCalls >= MAX_RERANK_CALLS_PER_SEARCH) break;
           if (signal?.aborted) {
             throw new Error('Code index search aborted.');
           }
           if (this.epoch !== startEpoch || !this.db) {
             throw new Error('CodeIndexStore was closed during search.');
           }
+          totalRerankCalls += 1;
           try {
             const run = await withBatteryAbortSignal(
               signal,
@@ -1272,21 +1360,22 @@ export class CodeIndexStore {
             void err;
           }
         }
-        if (maxProb > 0) score = maxProb;
+        if (maxProb > 0) entry.score = maxProb;
       }
-      scored.push({
-        chunkId: c.chunk_id,
-        path: c.path,
-        lang: c.lang,
-        symbol: c.symbol,
-        kind: c.kind,
-        startLine: c.start_line,
-        endLine: c.end_line,
-        score,
-        retrieval: 'lexical',
-        snippet,
-      });
     }
+
+    const scored: CodeIndexSearchHit[] = preScored.map((entry) => ({
+      chunkId: entry.candidate.chunk_id,
+      path: entry.candidate.path,
+      lang: entry.candidate.lang,
+      symbol: entry.candidate.symbol,
+      kind: entry.candidate.kind,
+      startLine: entry.candidate.start_line,
+      endLine: entry.candidate.end_line,
+      score: entry.score,
+      retrieval: 'lexical',
+      snippet: entry.snippet,
+    }));
     scored.sort((a, b) => b.score - a.score);
     return scored.slice(0, limit);
   }

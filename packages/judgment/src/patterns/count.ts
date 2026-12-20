@@ -42,8 +42,14 @@ export function defineCounter(spec: CounterSpec): Counter {
       if (items.length === 0) return { count: 0, uncertain: [], readings: [] };
       const questions = Object.fromEntries(items.map((_, index) => [`item_${index}`, itemQuestion(spec.condition, index)]));
       const result = await askAs(port, spec, 'count', { items: [...items] }, questions, options);
-      const answers = result.answers as Record<string, { type: 'noul'; noul: number }>;
-      const readings = items.map((_, index) => readYesNo(answers[`item_${index}`]!, spec.band));
+      const rawAnswers = result.answers && typeof result.answers === 'object'
+        ? (result.answers as Readonly<Record<string, unknown>>)
+        : undefined;
+      const readings = items.map((_, index) => {
+        const key = `item_${index}`;
+        const raw = rawAnswers && Object.hasOwn(rawAnswers, key) ? rawAnswers[key] : undefined;
+        return readYesNo(raw as Parameters<typeof readYesNo>[0], spec.band);
+      });
       const count = readings.filter((reading) => reading.verdict === 'yes').length;
       const uncertain = readings.flatMap((reading, index) => (reading.verdict === 'uncertain' ? [index] : []));
       recordReadings(port, result, { count, uncertain });

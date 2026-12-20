@@ -144,7 +144,27 @@ export function pinServerKey(serverName: string, endpoint: string): string {
   return `${serverName}::${canonicalizeMcpPinEndpoint(endpoint)}`;
 }
 
+const FORBIDDEN_MCP_ID_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MCP_SERVER_ID_RE = /^[^\s:\x00-\x1f\x7f]{1,128}$/;
+const MCP_TOOL_NAME_RE = /^[^\s:\x00-\x1f\x7f]{1,256}$/;
+
+export function validateMcpServerId(serverId: string): string {
+  if (typeof serverId !== 'string' || !MCP_SERVER_ID_RE.test(serverId) || FORBIDDEN_MCP_ID_KEYS.has(serverId)) {
+    throw new Error(`Invalid MCP serverId "${String(serverId)}": must be 1-128 printable chars without whitespace or ":"`);
+  }
+  return serverId;
+}
+
+export function validateMcpToolName(toolName: string): string {
+  if (typeof toolName !== 'string' || !MCP_TOOL_NAME_RE.test(toolName) || FORBIDDEN_MCP_ID_KEYS.has(toolName)) {
+    throw new Error(`Invalid MCP tool name "${String(toolName)}": must be 1-256 printable chars without whitespace or ":"`);
+  }
+  return toolName;
+}
+
 export function formatMcpToolName(serverId: string, toolName: string): string {
+  validateMcpServerId(serverId);
+  validateMcpToolName(toolName);
   return `mcp:${serverId}:${toolName}`;
 }
 

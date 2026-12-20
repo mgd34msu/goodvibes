@@ -108,7 +108,7 @@ function readQuickJsStringBounded(
   maxStringChars: number,
 ): string {
   const lenHandle = ctx.getProp(handle, 'length');
-  let strLen = 0;
+  let strLen = Number.NaN;
   try {
     if (ctx.typeof(lenHandle) === 'number') {
       strLen = ctx.getNumber(lenHandle);
@@ -117,6 +117,7 @@ function readQuickJsStringBounded(
     lenHandle.dispose();
   }
   if (!Number.isFinite(strLen) || strLen < 0) {
+    budget.remainingChars = Math.max(0, budget.remainingChars - 32);
     return '[UnserializableString]';
   }
   if (strLen > maxStringChars) {
@@ -127,8 +128,17 @@ function readQuickJsStringBounded(
     budget.remainingChars = 0;
     return '[MaxBytes]';
   }
-  budget.remainingChars -= strLen;
-  return ctx.getString(handle);
+  const raw = ctx.getString(handle);
+  if (raw.length > maxStringChars) {
+    budget.remainingChars = Math.max(0, budget.remainingChars - 32);
+    return `[StringTooLarge:${raw.length}]`;
+  }
+  if (raw.length > budget.remainingChars) {
+    budget.remainingChars = 0;
+    return '[MaxBytes]';
+  }
+  budget.remainingChars -= raw.length;
+  return raw;
 }
 
 function sanitizeValue(
@@ -371,7 +381,12 @@ function dumpHandleBounded(
             }
             if (budget.remaining <= 0 || budget.remainingChars <= 0) break;
             const keyStr = readQuickJsStringBounded(ctx, keys[i]!, budget, Math.min(maxStringChars, MAX_SAFE_DUMP_KEY_CHARS));
-            if (FORBIDDEN_DUMP_KEYS.has(keyStr) || keyStr.startsWith('[StringTooLarge:') || keyStr === '[MaxBytes]') continue;
+            if (
+              FORBIDDEN_DUMP_KEYS.has(keyStr)
+              || keyStr.startsWith('[StringTooLarge:')
+              || keyStr === '[MaxBytes]'
+              || keyStr === '[UnserializableString]'
+            ) continue;
             enumeratedCount += 1;
             const propVal = ctx.getProp(current, keyStr);
             try {
@@ -505,6 +520,10 @@ export function toQuickJSValue(ctx: QuickJSContext, val: unknown, depth = 0, see
   }
 }
 
+const MAX_BM25_QUERY_CHARS = 2_048;
+const MAX_BM25_TERMS = 32;
+const CODEMODE_MAX_CONSOLE_ARGS = 64;
+
 /**
  * BM25 (`k1=1.5`, `b=0.75`, `+3` substring boost) tool catalog search inside QuickJS codemode.
  */
@@ -512,42 +531,80 @@ export function bm25SearchTools(
   descriptors: readonly CodemodeToolDescriptor[],
   query: string,
   limit = 10,
+  checkStopped?: () => boolean,
 ): CodemodeToolDescriptor[] {
-  const maxLimit = Math.max(1, Math.min(50, Math.floor(limit)));
-  const qLower = query.trim().toLowerCase();
+  if (checkStopped?.()) return [];
+  const maxLimit = Math.max(1, Math.min(50, Number.isFinite(limit) ? Math.floor(limit) : 10));
+  const qLower = query.slice(0, MAX_BM25_QUERY_CHARS).trim().toLowerCase();
   if (!qLower) return descriptors.slice(0, maxLimit);
-  const terms = qLower.split(/[^a-z0-9_.-]+/).filter((t) => t.length > 0);
+  const rawTerms = qLower.split(/[^a-z0-9_.-]+/).filter((t) => t.length > 0);
+  const terms: string[] = [];
+  const seenTerms = new Set<string>();
+  for (const term of rawTerms) {
+    if (seenTerms.has(term)) continue;
+    seenTerms.add(term);
+    terms.push(term);
+    if (terms.length >= MAX_BM25_TERMS) break;
+  }
   if (terms.length === 0) return descriptors.slice(0, maxLimit);
 
-  const docs = descriptors.map((d) => {
-    const text = `${d.name} ${d.description} ${JSON.stringify(d.schema)}`.toLowerCase();
+  const docs: Array<{
+    readonly d: CodemodeToolDescriptor;
+    readonly nameLower: string;
+    readonly text: string;
+    readonly len: number;
+    readonly freq: Map<string, number>;
+  }> = [];
+  const dfByTerm = new Map<string, number>();
+  let totalDocLen = 0;
+
+  for (const d of descriptors) {
+    if (checkStopped?.()) return [];
+    const nameLower = d.name.toLowerCase();
+    const text = `${nameLower} ${d.description} ${JSON.stringify(d.schema)}`.toLowerCase();
     const toks = text.split(/[^a-z0-9_.-]+/).filter((t) => t.length > 0);
     const freq = new Map<string, number>();
-    for (const tok of toks) freq.set(tok, (freq.get(tok) ?? 0) + 1);
-    return { d, text, len: Math.max(1, toks.length), freq };
-  });
-  const avgLen = docs.reduce((s, doc) => s + doc.len, 0) / Math.max(1, docs.length);
+    for (const tok of toks) {
+      if (seenTerms.has(tok)) {
+        freq.set(tok, (freq.get(tok) ?? 0) + 1);
+      }
+    }
+    for (const term of freq.keys()) {
+      dfByTerm.set(term, (dfByTerm.get(term) ?? 0) + 1);
+    }
+    const len = Math.max(1, toks.length);
+    totalDocLen += len;
+    docs.push({ d, nameLower, text, len, freq });
+  }
+
+  const avgLen = totalDocLen / Math.max(1, docs.length);
   const N = docs.length;
   const k1 = 1.5;
   const b = 0.75;
+  const idfByTerm = new Map<string, number>();
+  for (const term of terms) {
+    const df = dfByTerm.get(term) ?? 0;
+    idfByTerm.set(term, Math.log((N - df + 0.5) / (df + 0.5) + 1));
+  }
 
-  const scored = docs
-    .map((doc) => {
-      let score = 0;
-      for (const term of terms) {
-        const df = docs.filter((other) => other.freq.has(term)).length;
-        const idf = Math.log((N - df + 0.5) / (df + 0.5) + 1);
-        const tf = doc.freq.get(term) ?? 0;
-        if (tf > 0) {
-          score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (doc.len / avgLen))));
-        }
-        if (doc.d.name.toLowerCase().includes(term) || doc.text.includes(term)) {
-          score += 3;
-        }
+  const scored: Array<{ readonly d: CodemodeToolDescriptor; readonly score: number }> = [];
+  for (const doc of docs) {
+    if (checkStopped?.()) return [];
+    let score = 0;
+    for (const term of terms) {
+      const idf = idfByTerm.get(term) ?? 0;
+      const tf = doc.freq.get(term) ?? 0;
+      if (tf > 0) {
+        score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (doc.len / avgLen))));
       }
-      return { d: doc.d, score };
-    })
-    .filter((entry) => entry.score > 0);
+      if (doc.nameLower.includes(term) || doc.text.includes(term)) {
+        score += 3;
+      }
+    }
+    if (score > 0) {
+      scored.push({ d: doc.d, score });
+    }
+  }
 
   scored.sort((a, b2) => b2.score - a.score);
   return scored.slice(0, maxLimit).map((s) => s.d);
@@ -907,14 +964,51 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
 
     // 2. Host output functions (`console.*`, `text`, `image`)
+    let consoleCalls = 0;
+    let textCalls = 0;
     const makeConsoleFn = (level: string): QuickJSHandle =>
       ctx.newFunction(level, (...args) => {
-        if (consoleLines.length >= CODEMODE_MAX_CONSOLE_LINES) return;
-        const parts = args.map((a) => {
-          const d = dumpQjs(a);
-          return typeof d === 'string' ? d : (JSON.stringify(d) ?? 'undefined');
-        });
-        const line = level === 'log' ? parts.join(' ') : `[${level}] ${parts.join(' ')}`;
+        if (
+          checkStopped()
+          || consoleLines.length >= CODEMODE_MAX_CONSOLE_LINES
+          || consoleCalls >= CODEMODE_MAX_CONSOLE_LINES
+          || bufferedChars >= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS
+        ) {
+          return;
+        }
+        consoleCalls += 1;
+        const prefix = level === 'log' ? '' : `[${level}] `;
+        let remaining = CODEMODE_MAX_BUFFERED_OUTPUT_CHARS - bufferedChars - prefix.length;
+        if (remaining <= 0) return;
+
+        const argCount = Math.min(args.length, CODEMODE_MAX_CONSOLE_ARGS);
+        const parts: string[] = [];
+        for (let i = 0; i < argCount; i += 1) {
+          if (checkStopped()) return;
+          const sepCost = i > 0 ? 1 : 0;
+          if (remaining <= sepCost) return;
+          const argBudget = remaining - sepCost;
+          const d = safeDumpQuickJS(ctx, args[i]!, {
+            intrinsicIsArray: intrinsicIsArrayHandle,
+            checkStopped,
+            maxStringChars: Math.min(MAX_SAFE_DUMP_STRING_CHARS, argBudget),
+            maxTotalChars: argBudget,
+          });
+          if (checkStopped()) return;
+          const str = typeof d === 'string' ? d : (JSON.stringify(d) ?? 'undefined');
+          if (str.length > argBudget) {
+            return;
+          }
+          parts.push(str);
+          remaining -= sepCost + str.length;
+        }
+        if (args.length > CODEMODE_MAX_CONSOLE_ARGS) {
+          const suffix = ` [...+${args.length - CODEMODE_MAX_CONSOLE_ARGS} args]`;
+          if (suffix.length <= remaining) {
+            parts.push(suffix.trimStart());
+          }
+        }
+        const line = `${prefix}${parts.join(' ')}`;
         if (bufferedChars + line.length <= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS) {
           consoleLines.push(line);
           bufferedChars += line.length;
@@ -936,8 +1030,23 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
 
     const textFn = ctx.newFunction('text', (valHandle) => {
-      if (textOutputs.length >= CODEMODE_MAX_TEXT_OUTPUTS) return;
-      const d = dumpQjs(valHandle);
+      if (
+        checkStopped()
+        || textOutputs.length >= CODEMODE_MAX_TEXT_OUTPUTS
+        || textCalls >= CODEMODE_MAX_TEXT_OUTPUTS
+        || bufferedChars >= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS
+      ) {
+        return;
+      }
+      textCalls += 1;
+      const remaining = CODEMODE_MAX_BUFFERED_OUTPUT_CHARS - bufferedChars;
+      const d = safeDumpQuickJS(ctx, valHandle, {
+        intrinsicIsArray: intrinsicIsArrayHandle,
+        checkStopped,
+        maxStringChars: Math.min(MAX_SAFE_DUMP_STRING_CHARS, remaining),
+        maxTotalChars: remaining,
+      });
+      if (checkStopped()) return;
       const str = typeof d === 'string' ? d : (JSON.stringify(d, null, 2) ?? 'undefined');
       if (bufferedChars + str.length <= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS) {
         textOutputs.push(str);
@@ -1081,9 +1190,19 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
     }
 
     const searchToolsFn = ctx.newFunction('searchTools', (qHandle, limitHandle) => {
-      const q = String(dumpQjs(qHandle) ?? '');
+      if (checkStopped()) return ctx.undefined;
+      const dumpedQ = safeDumpQuickJS(ctx, qHandle, {
+        intrinsicIsArray: intrinsicIsArrayHandle,
+        checkStopped,
+        maxStringChars: 32_768,
+        maxTotalChars: 32_768,
+      });
+      if (checkStopped()) return ctx.undefined;
+      const q = typeof dumpedQ === 'string' && !dumpedQ.startsWith('[StringTooLarge:') && dumpedQ !== '[MaxBytes]' && dumpedQ !== '[UnserializableString]'
+        ? dumpedQ
+        : '';
       const lim = limitHandle ? Number(dumpQjs(limitHandle)) : 10;
-      return toQuickJSValueNoThrow(bm25SearchTools(params.toolDescriptors, q, Number.isFinite(lim) ? lim : 10));
+      return toQuickJSValueNoThrow(bm25SearchTools(params.toolDescriptors, q, Number.isFinite(lim) ? lim : 10, checkStopped));
     });
     try {
       ctx.setProp(ctx.global, 'searchTools', searchToolsFn);

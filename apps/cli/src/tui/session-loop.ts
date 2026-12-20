@@ -1502,6 +1502,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(before);
     if (atMatch) {
+      if (tui.deps.sshActive) {
+        setTransientStatus('Local @file completion is disabled while --ssh is active');
+        return;
+      }
       const partial = atMatch[1] ?? '';
       const entries = completeAtFileCandidates(partial, tui.cwd, { rejectUnsafe: false });
       if (entries.length === 1) {
@@ -1735,6 +1739,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.streamedRawMarkdown = '';
       tui.mdStream.reset();
       tui.compositor.scrollToBottom();
+      if (tui.pendingPluginPrompts.length > 0) {
+        appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
+      }
       renderNow();
     },
     openPalette: async () => {
@@ -2116,6 +2123,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             `[plugin:${activePrompt.pluginId}] Prompt response failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`,
             true,
           );
+          if (tui.pendingPluginPrompts.length > 0) {
+            appendTextToTranscript(tui, formatPluginPromptLines(tui.pendingPluginPrompts[0]!));
+          }
           renderNow();
         });
       renderNow();
@@ -2498,14 +2508,22 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.lineChain = tui.lineChain
         .then(async () => {
           if (tui.closed) return;
-          const expanded = expandAtFileMentions(promptText, tui.cwd);
-          for (const w of expanded.warnings) {
-            ioHooks.errOut(`${stripAllAnsi(w)}\n`);
+          let contentToSend = promptText;
+          if (tui.deps.sshActive) {
+            if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptText)) {
+              ioHooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+            }
+          } else {
+            const expanded = expandAtFileMentions(promptText, tui.cwd);
+            for (const w of expanded.warnings) {
+              ioHooks.errOut(`${stripAllAnsi(w)}\n`);
+            }
+            if (expanded.attachedFiles.length > 0 && !deps.quiet) {
+              ioHooks.out(`[attached ${expanded.attachedFiles.map((f) => `@${sanitizeDisplayText(f)}`).join(', ')}]\n`);
+            }
+            contentToSend = expanded.expanded;
           }
-          if (expanded.attachedFiles.length > 0 && !deps.quiet) {
-            ioHooks.out(`[attached ${expanded.attachedFiles.map((f) => `@${sanitizeDisplayText(f)}`).join(', ')}]\n`);
-          }
-          await tui.client.call('turn.send', { sessionId: targetSid, content: expanded.expanded });
+          await tui.client.call('turn.send', { sessionId: targetSid, content: contentToSend });
         })
         .catch((err) => {
           if (tui.closed) return;

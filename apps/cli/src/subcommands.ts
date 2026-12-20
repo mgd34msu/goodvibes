@@ -82,7 +82,7 @@ export function resolveServiceFilePath(kind: 'systemd' | 'launchd'): string {
   return join(homedir(), '.config', 'systemd', 'user', 'goodvibes-daemon.service');
 }
 
-async function confirmDestructiveCliAction(opts: {
+export async function confirmDestructiveCliAction(opts: {
   readonly yes?: boolean | undefined;
   readonly isTty?: boolean | undefined;
   readonly output?: 'text' | 'json' | 'stream-json' | undefined;
@@ -120,7 +120,7 @@ async function confirmDestructiveCliAction(opts: {
   return false;
 }
 
-async function readHiddenSecretFromTty(
+export async function readHiddenSecretFromTty(
   keyName: string,
   out: (s: string) => void,
   stdinStream?: NodeJS.ReadableStream,

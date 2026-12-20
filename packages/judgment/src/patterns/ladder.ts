@@ -79,10 +79,12 @@ export function defineRuleLadder<const Q extends string, const R extends string>
     climb,
     async route(port, state, options = {}) {
       const result = await askAs(port, spec, 'ladder', state, questions, options);
-      const rawAnswers = result.answers as Readonly<Record<string, unknown>>;
+      const rawAnswers = result.answers && typeof result.answers === 'object'
+        ? (result.answers as Readonly<Record<string, unknown>>)
+        : undefined;
       const probabilities: Record<string, number> = Object.create(null) as Record<string, number>;
       for (const name of names) {
-        const raw = Object.hasOwn(rawAnswers, name) ? rawAnswers[name] : undefined;
+        const raw = rawAnswers && Object.hasOwn(rawAnswers, name) ? rawAnswers[name] : undefined;
         probabilities[name] = captureNoulAnswer(raw as Parameters<typeof captureNoulAnswer>[0]);
       }
       const typed = probabilities as Record<Q, number>;

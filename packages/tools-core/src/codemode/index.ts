@@ -261,15 +261,35 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         void Promise.resolve()
           .then(() => options.callTool(msg.name, msg.args))
           .then(
-            (value) => { if (!settled) worker.postMessage({ type: 'tool-result', callId: msg.callId, ok: true, value }); },
+            (value) => {
+              if (settled) return;
+              try {
+                worker.postMessage({ type: 'tool-result', callId: msg.callId, ok: true, value });
+              } catch (postErr: unknown) {
+                if (settled) return;
+                try {
+                  worker.postMessage({
+                    type: 'tool-result',
+                    callId: msg.callId,
+                    ok: false,
+                    error: `Tool result is not structured-cloneable: ${postErr instanceof Error ? postErr.message : String(postErr)}`,
+                  });
+                } catch {
+                  // Worker already terminated
+                }
+              }
+            },
             (err: unknown) => {
-              if (!settled) {
+              if (settled) return;
+              try {
                 worker.postMessage({
                   type: 'tool-result',
                   callId: msg.callId,
                   ok: false,
                   error: err instanceof Error ? err.message : String(err),
                 });
+              } catch {
+                // Worker already terminated
               }
             },
           )

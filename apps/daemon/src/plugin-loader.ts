@@ -97,6 +97,44 @@ export type DaemonPluginUiPromptEvent = PluginRuntimeUiPromptRequest & {
   readonly promptId: string;
 };
 
+const BLOCKED_MODULE_HTTP_ROUTE_HEADERS: ReadonlySet<string> = new Set([
+  'cookie',
+  'set-cookie',
+  'proxy-authorization',
+  'x-forwarded-authorization',
+  'sec-websocket-protocol',
+]);
+
+/**
+ * Strip daemon-internal session/auth headers (`cookie`, `set-cookie`, `x-goodvibes-*`,
+ * `cf-access-*`, etc.) before dispatching first-party module HTTP routes WITHOUT redacting
+ * inbound webhook signature/token headers (e.g. `X-Gitlab-Token`) against vault secrets.
+ * For authenticated module routes (`stripAuthorization: true`), also strips `authorization`
+ * since the daemon has already authenticated the caller and exposed `req.principal`.
+ */
+export function sanitizeModuleHttpRouteHeaders(
+  headers: Readonly<Record<string, string>>,
+  opts?: { readonly stripAuthorization?: boolean | undefined },
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const stripAuth = opts?.stripAuthorization === true;
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    const key = rawKey.toLowerCase().trim();
+    if (!key) continue;
+    if (
+      BLOCKED_MODULE_HTTP_ROUTE_HEADERS.has(key)
+      || (stripAuth && key === 'authorization')
+      || key.startsWith('x-goodvibes-')
+      || key.startsWith('cf-access-')
+    ) {
+      continue;
+    }
+    if (typeof rawVal !== 'string') continue;
+    out[key] = rawVal;
+  }
+  return out;
+}
+
 const BLOCKED_PLUGIN_WEBHOOK_HEADERS: ReadonlySet<string> = new Set([
   'cookie',
   'set-cookie',
@@ -714,7 +752,6 @@ export class DaemonPluginHost {
 
   private handleActivateSkillBundle(bundle: ActivatedSkillBundle): void {
     const previouslyOwnedIds = new Set(this.skillBundleSkillIds.get(bundle.id) ?? []);
-    this.handleDeactivateSkillBundle(bundle.id);
     this.activatedSkillBundles.set(bundle.id, bundle);
     const skillsReg = this.getSkillsRegistry?.();
     if (skillsReg) {

@@ -1,6 +1,12 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { intersectModeCeiling, PeerLinkStore } from './index.ts';
+import type { ModuleContext } from '@goodvibes/contracts';
+import {
+  createPeerLinksModule,
+  intersectModeCeiling,
+  PeerLinkStore,
+  type PeerLinksCallerPrincipal,
+} from './index.ts';
 
 describe('mod-peer-links', () => {
   test('never elevates above host ceiling, verifies hashed tokens in constant time, and supports revocation', () => {
@@ -28,6 +34,55 @@ describe('mod-peer-links', () => {
       expect(store.revokeLink(link.id)).toBe(true);
       expect(store.verifyToken(link.id, bearerToken, 'yolo').valid).toBe(false);
     } finally {
+      db.close();
+    }
+  });
+
+  test('peers.createLink rejects expiring and continuation callers while allowing permanent callers', async () => {
+    const db = new Database(':memory:');
+    let caller: PeerLinksCallerPrincipal | undefined;
+    const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
+    const mod = createPeerLinksModule(
+      db,
+      () => 'ask',
+      undefined,
+      undefined,
+      () => caller,
+    );
+    const ctx: ModuleContext = {
+      registerRpc: (def) => {
+        rpcs.set(def.method, async (raw: unknown) => {
+          const parsed = def.inputSchema ? def.inputSchema.parse(raw) : raw;
+          return def.handler(parsed as never);
+        });
+      },
+      publishEvent: () => { throw new Error('Unexpected publishEvent'); },
+    };
+    void mod.setup(ctx);
+    const createLink = rpcs.get('peers.createLink')!;
+    const payload = {
+      label: 'peer-host',
+      url: 'https://peer.example.test:4410',
+      linkOrigin: 'tailnet:peer-host',
+      requestedCeiling: 'ask',
+    };
+    try {
+      caller = { kind: 'owner', authSource: 'token', credentialExpiresAt: Date.now() + 300_000 };
+      await expect(createLink(payload)).rejects.toThrow(/short-lived or continuation/i);
+
+      caller = { kind: 'owner', authSource: 'continuation', credentialExpiresAt: Date.now() + 60_000 };
+      await expect(createLink(payload)).rejects.toThrow(/short-lived or continuation/i);
+
+      caller = { kind: 'device', deviceId: 'dev-1', scopes: ['admin'], authSource: 'continuation' };
+      await expect(createLink(payload)).rejects.toThrow(/short-lived or continuation/i);
+
+      // Permanent owner caller succeeds
+      caller = { kind: 'owner', authSource: 'token' };
+      const res = (await createLink(payload)) as { readonly bearerToken: string; readonly link: { readonly id: string } };
+      expect(res.bearerToken.startsWith('gvpeer_')).toBe(true);
+      expect(res.link.id).toBeTruthy();
+    } finally {
+      void mod.dispose?.();
       db.close();
     }
   });

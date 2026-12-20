@@ -8493,4 +8493,338 @@ describe('mod-payments', () => {
       db.close();
     }
   });
+
+  test('checkout binding enforcement blocks cross-profile submits after Phase-1 failed fillCard or unbound live-material SPA pages', async () => {
+    const db = new Database(':memory:');
+    const secrets = memorySecrets();
+    const redactor = new CardMaterialRedactor();
+    const cardStore = new CardMaterialStore(secrets);
+    let submitClicks = 0;
+
+    const fakeEngine: CheckoutBrowserEngine = {
+      cardFieldGuard: () => redactor,
+      getPageUrl: () => 'https://checkout.acme.test/pay',
+      getLivePageUrl: async () => 'https://checkout.acme.test/pay',
+      snapshotControls: async (pageId) => ({
+        pageId,
+        url: 'https://checkout.acme.test/pay',
+        title: 'Acme Checkout',
+        textExcerpt: 'Order Total: $20.00',
+        controls: [
+          { ref: 'e1', tag: 'input', name: 'card_number', selector: '#card_number', cardField: true, inputType: 'text', submits: false },
+          { ref: 'e2', tag: 'button', name: 'Place Order', selector: '#place', submits: true },
+        ],
+      }),
+      observeCheckoutSnapshot: async () => ({
+        url: 'https://checkout.acme.test/pay',
+        title: 'Acme Checkout',
+        textExcerpt: 'Order Total: $20.00',
+        controls: [
+          { ref: 'e1', tag: 'input', name: 'card_number', selector: '#card_number', cardField: true, inputType: 'text', submits: false },
+          { ref: 'e2', tag: 'button', name: 'Place Order', selector: '#place', submits: true },
+        ],
+      }),
+      fillSecretBatch: async (_pageId, entries) => {
+        if (entries.some((e) => e.selector === '#nonexistent')) {
+          return { ok: false, filled: [], typedAny: false, failedField: 'cardholderName' };
+        }
+        return { ok: true, filled: entries.map((e) => e.fieldName), typedAny: true };
+      },
+      submitApprovedCheckoutRef: async () => {
+        submitClicks += 1;
+        return { ok: true, url: 'https://checkout.acme.test/done', title: 'Thank you for your order' };
+      },
+    };
+
+    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+    const mod = createPaymentsModule(db, {
+      cardSecrets: secrets,
+      redactor,
+      browserEngine: () => fakeEngine,
+      resolveEntryTransport: () => 'local-cli',
+    });
+    try {
+      await mod.setup({
+        registerRpc: (spec) => {
+          rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
+        },
+        registerTool: () => {},
+        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
+      });
+
+      const profA = (await rpcs.get('payments.registerProfile')!({
+        label: 'Card A',
+        brand: 'Visa',
+        last4: '1112',
+        expMonth: 12,
+        expYear: 2029,
+        spendLimitUsd: 200,
+      })) as { id: string };
+      const profB = (await rpcs.get('payments.registerProfile')!({
+        label: 'Card B',
+        brand: 'Mastercard',
+        last4: '2223',
+        expMonth: 12,
+        expYear: 2029,
+        spendLimitUsd: 200,
+      })) as { id: string };
+
+      await rpcs.get('payments.card.set')!({
+        profileId: profA.id,
+        transport: 'local-cli',
+        number: ['4111', '1111', '1111', '1112'].join(''),
+        cardholderName: 'Alice A',
+        expMonth: 12,
+        expYear: 2029,
+      });
+      await rpcs.get('payments.card.set')!({
+        profileId: profB.id,
+        transport: 'local-cli',
+        number: ['5500', '0000', '0000', '2223'].join(''),
+        cardholderName: 'Bob B',
+        expMonth: 12,
+        expYear: 2029,
+      });
+
+      const openApprovedWindow = async (profileId: string, item: string): Promise<string> => {
+        const ver = (await rpcs.get('payments.verifyCheckout')!({
+          sessionId: 'sess-h2',
+          requestedStore: 'Acme',
+          merchantName: 'Acme',
+          domain: 'checkout.acme.test',
+          requestedItem: item,
+          item,
+          requestedQuantity: 1,
+          quantity: 1,
+          unitPrice: '$20.00',
+          total: '$20.00',
+          terms: 'Order Total: $20.00',
+          currency: 'USD',
+        })) as { verificationId: string };
+        const win = (await rpcs.get('payments.windows.open')!({
+          sessionId: 'sess-h2',
+          profileId,
+          merchantName: 'Acme',
+          merchantDomain: 'checkout.acme.test',
+          item,
+          quantity: 1,
+          summary: item,
+          totalMinor: 2000,
+          currency: 'USD',
+          verificationId: ver.verificationId,
+        })) as { id: string };
+        await rpcs.get('payments.windows.approve')!({ windowId: win.id, transport: 'local-cli' });
+        return win.id;
+      };
+
+      const winA = await openApprovedWindow(profA.id, 'Widget A');
+      const winB = await openApprovedWindow(profB.id, 'Widget B');
+
+      // 1. Fill Card A under Window A -> binding is { winA, profA }
+      const fillA = (await rpcs.get('payments.checkout.fillCard')!({
+        windowId: winA,
+        sessionId: 'sess-h2',
+        pageId: 'p1',
+        selectors: { number: '#card_number' },
+      })) as { ok: boolean };
+      expect(fillA.ok).toBe(true);
+      expect(redactor.getFilledCardBinding('sess-h2', 'p1')).toEqual({ windowId: winA, profileId: profA.id });
+
+      // 2. Phase-1 failed fillCard for Window B (non-existent optional selector, typedAny: false) MUST NOT clear Window A's binding
+      const fillBFail = (await rpcs.get('payments.checkout.fillCard')!({
+        windowId: winB,
+        sessionId: 'sess-h2',
+        pageId: 'p1',
+        selectors: { number: '#card_number', cardholderName: '#nonexistent' },
+      })) as { ok: boolean };
+      expect(fillBFail.ok).toBe(false);
+      expect(redactor.getFilledCardBinding('sess-h2', 'p1')).toEqual({ windowId: winA, profileId: profA.id });
+
+      // 3. Submit Window B with requireLiveCardFilled: false MUST be refused (Card A is live on p1)
+      const submitBRefused = (await rpcs.get('payments.checkout.submit')!({
+        windowId: winB,
+        sessionId: 'sess-h2',
+        pageId: 'p1',
+        submitRef: 'e2',
+        requireLiveCardFilled: false,
+      })) as { status: string; reason: string };
+      expect(submitBRefused.status).toBe('refused');
+      expect(submitClicks).toBe(0);
+
+      // 4. Even if binding is cleared while live material remains armed (e.g. post-confirmed SPA tab),
+      // submitting Window B with requireLiveCardFilled: false MUST still be refused.
+      redactor.clearFilledCardBinding('sess-h2', 'p1');
+      expect(redactor.hasLiveMaterial('sess-h2', 'p1')).toBe(true);
+      const submitUnboundRefused = (await rpcs.get('payments.checkout.submit')!({
+        windowId: winB,
+        sessionId: 'sess-h2',
+        pageId: 'p1',
+        submitRef: 'e2',
+        requireLiveCardFilled: false,
+      })) as { status: string; reason: string };
+      expect(submitUnboundRefused.status).toBe('refused');
+      expect(submitClicks).toBe(0);
+
+      // 5. Direct BrowserCheckoutDriver.submitOrder with requireWindowCardBinding: true also refuses unbound live material
+      const driver = new BrowserCheckoutDriver(fakeEngine, redactor, cardStore);
+      const driverRefused = await driver.submitOrder({
+        decision: {
+          decisionId: winB,
+          sessionId: 'sess-h2',
+          profileId: profB.id,
+          approvedDomain: 'checkout.acme.test',
+          approvedTotalMinor: 2000,
+          currency: 'USD',
+          expiresAt: Date.now() + 60_000,
+          active: true,
+        },
+        sessionId: 'sess-h2',
+        pageId: 'p1',
+        submitRef: 'e2',
+        requireLiveCardFilled: false,
+        requireWindowCardBinding: true,
+      });
+      expect(driverRefused.status).toBe('refused');
+      expect(submitClicks).toBe(0);
+
+      await mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('pageShowsApprovedTerms catches punctuated foreign currencies and signed surcharges while allowing English ISO words and multi-line parenthetical totals', async () => {
+    const redactor = new CardMaterialRedactor();
+    const cardStore = new CardMaterialStore(memorySecrets());
+    const makeDriver = (textExcerpt: string) =>
+      new BrowserCheckoutDriver(
+        {
+          cardFieldGuard: () => redactor,
+          getPageUrl: () => 'https://checkout.acme.test/pay',
+          getLivePageUrl: async () => 'https://checkout.acme.test/pay',
+          fillSecretBatch: async () => ({ ok: true, filled: [] }),
+          snapshotControls: async (pageId) => ({
+            pageId,
+            url: 'https://checkout.acme.test/pay',
+            title: 'Checkout',
+            textExcerpt,
+            controls: [],
+          }),
+        },
+        redactor,
+        cardStore,
+      );
+
+    const usd20: ApprovedCheckoutDecision = {
+      decisionId: 'win-usd-20',
+      sessionId: 'sess-terms',
+      profileId: 'pay-terms',
+      approvedDomain: 'checkout.acme.test',
+      approvedTotalMinor: 2000,
+      currency: 'USD',
+      expiresAt: Date.now() + 60_000,
+      active: true,
+    };
+    const jpy2000: ApprovedCheckoutDecision = {
+      ...usd20,
+      decisionId: 'win-jpy-2000',
+      approvedTotalMinor: 2000,
+      currency: 'JPY',
+    };
+
+    // Punctuated foreign-currency & signed-surcharge bypasses MUST fail closed
+    for (const badUsdPage of [
+      'Order Total: GBP: 20.00',
+      'Order Total: EUR: 20.00',
+      'Order Total: £+20.00',
+      'Order Total: €+20.00',
+      'Order Total: EUR +20.00',
+      'Order Total: 20.00 [GBP]',
+      'Order Total: GBP/20.00',
+      'Order Total: 20.00/EUR',
+      'Order Total: $20.00\nAdditional charge: $+500',
+      'Order Total: $20.00\nAdditional charge: €+500',
+      'Order Total: TRY 20.00',
+      'Order Total: ALL 20.00',
+    ]) {
+      const check = await makeDriver(badUsdPage).pageShowsApprovedTerms({ pageId: 'pg-bad', decision: usd20 });
+      expect(check.ok).toBe(false);
+    }
+
+    const badJpySurcharge = await makeDriver('Order Total: ¥2000\nAdditional charge: ¥+50000').pageShowsApprovedTerms({
+      pageId: 'pg-jpy',
+      decision: jpy2000,
+    });
+    expect(badJpySurcharge.ok).toBe(false);
+
+    // Everyday English copy containing lowercase/Titlecase ISO-4217 words MUST NOT cause false refusals
+    for (const benignEnglishPage of [
+      'Deliver all 2 items together\nOrder Total: $20.00',
+      'Try 30 days free shipping\nOrder Total: $20.00',
+      'Pyrex 2 cup measuring bowl\nOrder Total: $20.00',
+      'Ballpoint Pen 3 pack\nOrder Total: $20.00',
+      'Aloe Gel 100 ml\nOrder Total: $20.00',
+      'Top 10 customer favorites\nOrder Total: $20.00',
+    ]) {
+      const check = await makeDriver(benignEnglishPage).pageShowsApprovedTerms({ pageId: 'pg-ok-en', decision: usd20 });
+      expect(check.ok).toBe(true);
+    }
+
+    // Multi-line totals with parenthetical digits MUST succeed while real mismatched/ambiguous digits fail closed
+    for (const multiLineOk of [
+      'Order Total (2 items):\n$20.00',
+      'Total (incl. 8% tax):\n$20.00',
+      'Total (2 items, incl. 8.25% tax):\n$20.00',
+    ]) {
+      const check = await makeDriver(multiLineOk).pageShowsApprovedTerms({ pageId: 'pg-ml-ok', decision: usd20 });
+      expect(check.ok).toBe(true);
+    }
+    for (const multiLineBad of [
+      'Order Total: 999\n$20.00',
+      'Order Total ($50.00):\n$20.00',
+      'Order Total (GBP 20.00):\n$20.00',
+    ]) {
+      const check = await makeDriver(multiLineBad).pageShowsApprovedTerms({ pageId: 'pg-ml-bad', decision: usd20 });
+      expect(check.ok).toBe(false);
+    }
+  });
+
+  test('CardMaterialRedactor redacts generic Luhn PANs adjacent to expiry/CVV/item digits and sanitizePaymentLedgerText aligns with assertNoRawCardOrCvv', () => {
+    const redactor = new CardMaterialRedactor();
+    const panSpaced = ['4111', '1111', '1111', '1111'].join(' ');
+    const panDashed = ['4111', '1111', '1111', '1111'].join('-');
+    const panRaw = ['4111', '1111', '1111', '1111'].join('');
+    const panPct = ['4111', '1111', '1111', '1111'].join('%20');
+    for (const sample of [
+      `${panSpaced} 12/28`,
+      `${panSpaced} 742`,
+      `${panDashed} 08/29 742`,
+      `${panRaw} 12/28 742`,
+      `${panPct}%2012%2F28`,
+      `Card 1 ${panSpaced}`,
+    ]) {
+      const out = redactor.redact(sample);
+      expect(out).toContain('[REDACTED_CARD_FIELD]');
+      expect(out).not.toContain('4111');
+    }
+
+    // sanitizePaymentLedgerText output ALWAYS satisfies assertNoRawCardOrCvv and never corrupts [REDACTED_CVV]
+    for (const tricky of [
+      'cvv123',
+      '%63%76%76123',
+      'cvv cvv',
+      '[REDACTED_CVV]',
+      'Order cvv: 742 / cvc=839 / cid 1234',
+      `Charge ${panSpaced} cvv123`,
+    ]) {
+      const sanitized = sanitizePaymentLedgerText(tricky);
+      expect(() => assertNoRawCardOrCvv(sanitized, 'note')).not.toThrow();
+      expect(sanitized).not.toContain('[REDACTED_[REDACTED_CODE]]');
+      expect(sanitized).not.toContain('742');
+      expect(sanitized).not.toContain('839');
+      expect(sanitized).not.toContain('1234');
+      expect(sanitized).not.toContain('4111');
+    }
+    expect(sanitizePaymentLedgerText('[REDACTED_CVV]')).toBe('[REDACTED_CODE]');
+  });
 });

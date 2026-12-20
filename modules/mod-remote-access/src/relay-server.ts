@@ -176,6 +176,7 @@ interface ActivePipeSlot {
   readonly openedAt: number;
   hasBinaryActivity: boolean;
   hasDaemonBinaryActivity: boolean;
+  c2dBytesBeforeDaemonReply: number;
   lastBinaryActivityAt: number;
   c2dWindowResetAt: number;
   c2dBytesInWindow: number;
@@ -431,7 +432,7 @@ export class RelayServer {
       }
     }
     for (const pipe of [...this.pipes.values()]) {
-      if (!pipe.hasBinaryActivity && pipe.openedAt + this.pipeHandshakeTimeoutMs <= now) {
+      if (!pipe.hasDaemonBinaryActivity && pipe.openedAt + this.pipeHandshakeTimeoutMs <= now) {
         this.evictSocket(pipe.clientSocket, 1008, 'pipe-handshake-timeout');
       } else if (this.pipeIdleTimeoutMs > 0 && pipe.lastBinaryActivityAt + this.pipeIdleTimeoutMs <= now) {
         this.evictSocket(pipe.clientSocket, 1000, 'pipe-idle-timeout');
@@ -656,8 +657,12 @@ export class RelayServer {
       const clientPipe = this.pipeByClient.get(socket);
       if (role === 'client' && clientPipe) {
         const firstFrameCap = Math.min(this.maxMessageBytes, MAX_PIPE_HANDSHAKE_FRAME_BYTES);
-        if (!clientPipe.hasBinaryActivity && bytes.byteLength > firstFrameCap) {
-          this.sendError(socket, 'message-too-large', `Initial handshake frame exceeds ${firstFrameCap} bytes`);
+        const preHandshakeCharge = Math.max(1, bytes.byteLength);
+        if (
+          !clientPipe.hasDaemonBinaryActivity
+          && clientPipe.c2dBytesBeforeDaemonReply + preHandshakeCharge > firstFrameCap
+        ) {
+          this.sendError(socket, 'message-too-large', `Pre-handshake client traffic exceeds ${firstFrameCap} bytes`);
           this.evictSocket(socket, 1009, 'message-too-large');
           return;
         }
@@ -727,6 +732,9 @@ export class RelayServer {
             return;
           }
           clientPipe.hasBinaryActivity = true;
+          if (!clientPipe.hasDaemonBinaryActivity) {
+            clientPipe.c2dBytesBeforeDaemonReply += preHandshakeCharge;
+          }
           clientPipe.lastBinaryActivityAt = now;
           clientPipe.c2dBytesInWindow += bytes.byteLength;
           clientPipe.recentC2dBytes += frameWireBytes;
@@ -970,6 +978,7 @@ export class RelayServer {
         openedAt: now,
         hasBinaryActivity: false,
         hasDaemonBinaryActivity: false,
+        c2dBytesBeforeDaemonReply: 0,
         lastBinaryActivityAt: now,
         c2dWindowResetAt: now + DEFAULT_PIPE_FORWARD_WINDOW_MS,
         c2dBytesInWindow: 0,

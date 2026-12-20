@@ -8,6 +8,7 @@ import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertNotGoodVibesProductHome,
+  ensurePrivateSafeTmpCwd,
   isCloudMetadataHost,
   resolveSafeServiceDestination,
   runContained,
@@ -45,9 +46,23 @@ export type SshRunner = (
   readonly truncated?: boolean | undefined;
 }>;
 
+export interface SshExposurePort {
+  record(sessionId: string, source: string, detail?: string): void;
+  isExposed?(sessionId: string): boolean;
+  hasAnyExposed?(): boolean;
+}
+
+export interface SshTaintLedgerPort {
+  recordRead(sessionId: string, source: string, origin: string, text: string): unknown;
+}
+
 export interface SshServiceOptions {
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
+  readonly exposure?: SshExposurePort | undefined;
+  readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+  readonly hasAnyExposedSession?: (() => boolean) | undefined;
+  readonly taintLedger?: SshTaintLedgerPort | undefined;
   readonly homeDir?: string | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
@@ -212,7 +227,7 @@ export class SshService {
     this.isDefaultRunner = runner === undefined;
     this.runner = runner ?? (async (args, timeoutMs, signal) => {
       const res = await runContained(['ssh', ...args], {
-        cwd: process.cwd(),
+        cwd: ensurePrivateSafeTmpCwd('goodvibes-ssh'),
         timeoutMs,
         maxOutputBytes: 512 * 1024,
         ...(signal ? { signal } : {}),
@@ -248,6 +263,38 @@ export class SshService {
     return this.options?.getExtraSecrets?.();
   }
 
+  private assertNotExposed(method: string, sessionId?: string): string | undefined {
+    const normalized = sessionId !== undefined ? sessionId.trim() : '';
+    if (sessionId !== undefined && !normalized) {
+      throw new Error('sessionId cannot be empty or whitespace-only.');
+    }
+    const checkSessionExposed =
+      this.options?.isSessionExposed
+      ?? (this.options?.exposure?.isExposed ? (sid: string) => this.options!.exposure!.isExposed!(sid) : undefined);
+    const checkAnyExposed =
+      this.options?.hasAnyExposedSession
+      ?? (this.options?.exposure?.hasAnyExposed ? () => this.options!.exposure!.hasAnyExposed!() : undefined);
+    if (normalized) {
+      if (checkSessionExposed?.(normalized)) {
+        throw new Error(
+          `Refused ${method}: session "${normalized}" has been exposed to untrusted external content; refusing SSH operation.`,
+        );
+      }
+      return normalized;
+    }
+    if (checkSessionExposed?.('')) {
+      throw new Error(
+        `Refused ${method}: unattributed call refused by exposed-session policy; supply a clean sessionId.`,
+      );
+    }
+    if (checkAnyExposed?.()) {
+      throw new Error(
+        `Refused ${method}: unattributed call while another session is exposed to untrusted external content; supply a clean sessionId.`,
+      );
+    }
+    return undefined;
+  }
+
   dispose(): void {
     this.disposed = true;
     for (const controller of this.activeControllers) {
@@ -263,8 +310,10 @@ export class SshService {
     readonly port?: number | undefined;
     readonly username: string;
     readonly identityFile?: string | undefined;
+    readonly sessionId?: string | undefined;
   }): SshHostProfile {
     this.assertNotDisposed();
+    this.assertNotExposed('ssh.hosts.upsert', input.sessionId);
     const id = input.id?.trim() || `ssh_${randomUUID().slice(0, 10)}`;
     const label = redactLocalText(input.label.trim(), this.extraSecrets());
     if (!label) throw new Error('SSH host label cannot be empty');
@@ -315,8 +364,9 @@ export class SshService {
     }));
   }
 
-  deleteHost(id: string): boolean {
+  deleteHost(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
+    this.assertNotExposed('ssh.hosts.delete', sessionId);
     return this.db.query('DELETE FROM mod_ssh_hosts WHERE id = ?').run(id).changes > 0;
   }
 
@@ -325,8 +375,10 @@ export class SshService {
     readonly command: string;
     readonly timeoutMs?: number | undefined;
     readonly acceptNewHostKey?: boolean | undefined;
+    readonly sessionId?: string | undefined;
   }): Promise<SshExecResult> {
     this.assertNotDisposed();
+    const cleanSessionId = this.assertNotExposed('ssh.exec', input.sessionId);
     const r = this.db.query<
       { id: string; host: string; port: number; username: string; identity_file: string | null },
       [string]
@@ -401,11 +453,19 @@ export class SshService {
       throw new Error('SSH service disposed');
     }
     const extra = this.extraSecrets();
+    const stdout = redactLocalText(res.stdout, extra);
+    const stderr = redactLocalText(res.stderr, extra);
+    const combinedOutput = [stdout, stderr].filter(Boolean).join('\n');
+    if (cleanSessionId && combinedOutput) {
+      const origin = `ssh:${r.id}:${username}@${host}:${r.port}`;
+      this.options?.exposure?.record(cleanSessionId, 'ssh', origin);
+      this.options?.taintLedger?.recordRead(cleanSessionId, 'ssh', origin, combinedOutput);
+    }
     return {
       hostId: r.id,
       exitCode: res.exitCode,
-      stdout: redactLocalText(res.stdout, extra),
-      stderr: redactLocalText(res.stderr, extra),
+      stdout,
+      stderr,
       ...(res.timedOut !== undefined ? { timedOut: res.timedOut } : {}),
       ...(res.truncated !== undefined ? { truncated: res.truncated } : {}),
     };
@@ -473,7 +533,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         method: 'ssh.hosts.list',
         riskClass: 'admin',
         description: 'List configured SSH host profiles',
-        inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
           assertOwnerSession('ssh.hosts.list', p?.sessionId);
           return { hosts: assertActive().listHosts() };
@@ -483,10 +543,10 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         method: 'ssh.hosts.delete',
         riskClass: 'admin',
         description: 'Remove an SSH host profile',
-        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).max(256).optional() }),
         handler: async (p) => {
           assertOwnerSession('ssh.hosts.delete', p.sessionId);
-          return { deleted: assertActive().deleteHost(p.id) };
+          return { deleted: assertActive().deleteHost(p.id, p.sessionId) };
         },
       });
       ctx.registerRpc({
@@ -498,7 +558,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
           command: z.string().trim().min(1).max(8192),
           timeoutMs: z.number().int().min(1000).max(120000).optional(),
           acceptNewHostKey: z.boolean().optional(),
-          sessionId: z.string().trim().min(1).optional(),
+          sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           assertOwnerSession('ssh.exec', p.sessionId);

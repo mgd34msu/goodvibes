@@ -176,6 +176,7 @@ export interface SignedOutGateProps {
   readonly initialDaemonUrl?: string | undefined;
   readonly crossOriginWarning?: boolean | undefined;
   readonly blockedExternalNotice?: ResolvedDaemonConnection['blockedExternalWs'];
+  readonly onDismissPair?: (() => void) | undefined;
   readonly onDismissBlockedExternal: () => void;
   readonly onReconnect: (wsUrl: string, token: string) => void;
   readonly onReconnectRelay?: ((relay: ParsedRelayPairingPayload, token: string) => void) | undefined;
@@ -202,6 +203,7 @@ export function SignedOutGate(props: SignedOutGateProps) {
           initialDaemonUrl={props.initialDaemonUrl}
           crossOriginWarning={props.crossOriginWarning}
           blockedExternalNotice={props.blockedExternalNotice}
+          onDismissPair={props.onDismissPair}
           onDismissBlockedExternal={props.onDismissBlockedExternal}
           onReconnect={props.onReconnect}
           onReconnectRelay={props.onReconnectRelay}
@@ -768,7 +770,13 @@ export function App() {
   const prevApprovalsRef = useRef<number>(0);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const manualRemoteOverrideRef = useRef<boolean>(false);
-  const manualExplicitTokenRef = useRef<boolean>(false);
+  // Track explicit manual bearer-token logins per environment ID so multi-host reconnects
+  // never clobber 'default' loopback auth isolation (M6).
+  const manualExplicitTokenRef = useRef<Set<string>>(new Set());
+  const setManualExplicitTokenForEnv = (envId: string, hasExplicitToken: boolean): void => {
+    if (hasExplicitToken) manualExplicitTokenRef.current.add(envId);
+    else manualExplicitTokenRef.current.delete(envId);
+  };
   const reconciledPushRef = useRef<boolean>(false);
   const deepLinkSeqRef = useRef<number>(1);
   const initialPairPendingRef = useRef<boolean>(false);
@@ -1156,6 +1164,7 @@ export function App() {
         readonly targetHostScope?: string | null | undefined;
         readonly targetEnvId?: string | undefined;
         readonly originatingPush?: boolean | undefined;
+        readonly originatingPushAction?: string | undefined;
       },
     ): void => {
       const stripped = normalizeDeepLinkPath(rawHash);
@@ -1194,7 +1203,7 @@ export function App() {
         if (parsed.pendingApproval) {
           setFocusApprovalId(parsed.pendingApproval.approvalId);
           if (parsed.pendingApproval.action === 'deny') {
-            const fromSwPush = opts?.originatingPush === true;
+            const fromSwPush = opts?.originatingPush === true && opts?.originatingPushAction === 'deny';
             const pushOwnerScope = getPushOwnerScope();
             const rawParamHostScope = params.get('hostScope')?.trim();
             const paramHostScope = rawParamHostScope ? resolvePushHostScope(rawParamHostScope) : null;
@@ -1301,6 +1310,7 @@ export function App() {
       const data = ev.data as {
         type?: string;
         route?: string;
+        action?: string;
         hostScope?: string;
         swScope?: string;
         originatingPush?: boolean;
@@ -1334,6 +1344,7 @@ export function App() {
           targetHostScope: effectiveTargetScope ?? activeScope,
           targetEnvId: activeEnvIdRef.current,
           originatingPush: Boolean(data.originatingPush),
+          originatingPushAction: typeof data.action === 'string' ? data.action : undefined,
         });
         return;
       }
@@ -1616,7 +1627,6 @@ export function App() {
           return;
         }
       }
-      manualExplicitTokenRef.current = Boolean(cfg.token?.trim());
       manualRemoteOverrideRef.current = !cfg.discoveryPending && !isDefaultLocalTarget;
       const savedEnvId = safeGetSessionStorage('gv_env_id')?.trim();
       const savedEnvLabel = safeGetSessionStorage('gv_env_label')?.trim();
@@ -1625,6 +1635,7 @@ export function App() {
         : (savedEnvId && savedEnvId.toLowerCase() !== 'default'
           ? savedEnvId
           : (initialValidated.ok ? `direct:${initialValidated.httpBaseUrl.toLowerCase()}` : 'remote:custom'));
+      setManualExplicitTokenForEnv(initialEnvId, Boolean(cfg.token?.trim()));
       const initialLabel = isPrimaryDefaultOrigin
         ? (isDefaultLocalTarget || isTauriDesktop() ? 'Local Daemon' : 'Primary Daemon')
         : (savedEnvLabel || (initialValidated.ok ? initialValidated.httpBaseUrl : 'Remote Daemon'));
@@ -1816,7 +1827,7 @@ export function App() {
       || signedOut
       || pendingPair !== null
       || manualRemoteOverrideRef.current
-      || manualExplicitTokenRef.current
+      || manualExplicitTokenRef.current.has('default')
       || activeEnvId !== 'default'
       || activeEnvIdRef.current !== 'default'
       || state.connection !== 'disconnected'
@@ -1837,7 +1848,7 @@ export function App() {
         || hostEpochRef.current !== reqEpoch
         || signedOutRef.current
         || manualRemoteOverrideRef.current
-        || manualExplicitTokenRef.current
+        || manualExplicitTokenRef.current.has('default')
         || activeEnvIdRef.current !== 'default'
       ) {
         return;
@@ -2306,6 +2317,7 @@ export function App() {
     }
 
     setSignedOut(false);
+    initialPairPendingRef.current = false;
     setPendingPair(null);
     setBlockedExternalNotice(undefined);
     setConfirmDeleteId(null);
@@ -2323,9 +2335,9 @@ export function App() {
     // Keep manualRemoteOverrideRef active whenever connecting to any secondary environment
     // or any URL other than the browser's own origin (web) / auto-discovered local daemon (Tauri).
     manualRemoteOverrideRef.current = targetEnvId !== 'default' || !isDefaultLocal;
-    // Track explicit manual bearer-token logins so loopback 401 auto-reauth never silently
-    // overrides a user-submitted bearer credential with an owner loopback cookie (M1).
-    manualExplicitTokenRef.current = Boolean(cleanToken);
+    // Track explicit manual bearer-token logins per environment ID so loopback 401 auto-reauth
+    // never silently overrides an explicit bearer login on 'default' and remote connects never clobber it (M6).
+    setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken));
     safeSetSessionStorage('gv_ws_url', validated.wsUrl);
     if (targetEnvId !== 'default') {
       safeSetSessionStorage('gv_env_id', targetEnvId);
@@ -2366,6 +2378,7 @@ export function App() {
     const targetLabel = opts?.label?.trim() || relay.label || 'Relay Daemon';
 
     setSignedOut(false);
+    initialPairPendingRef.current = false;
     setPendingPair(null);
     setBlockedExternalNotice(undefined);
     setConfirmDeleteId(null);
@@ -2386,6 +2399,7 @@ export function App() {
     safeRemoveSessionStorage('gv_env_id');
     safeRemoveSessionStorage('gv_env_label');
     const cleanToken = token.trim();
+    setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken));
     const relayOpts: ClientRelayOptions = {
       relayUrl: relay.relayUrl,
       rendezvousId: relay.rendezvousId,
@@ -2486,6 +2500,7 @@ export function App() {
     };
     setActiveClientState(client);
     setSignedOut(false);
+    initialPairPendingRef.current = false;
     setPendingPair(null);
     setBlockedExternalNotice(undefined);
     setActiveSessionId(undefined);
@@ -2663,13 +2678,16 @@ export function App() {
       resetUiState: () => {
         initialBootstrapAbortRef.current?.abort();
         signedOutRef.current = true;
-        manualExplicitTokenRef.current = false;
+        manualExplicitTokenRef.current.clear();
+        initialPairPendingRef.current = false;
         recentlyCreatedSessionRef.current = null;
         activeEnvIdRef.current = 'default';
         setActiveEnvId('default');
         hostEpochRef.current += 1;
         setHostEpoch(hostEpochRef.current);
         setSignedOut(true);
+        setPendingPair(null);
+        setBlockedExternalNotice(undefined);
         setSettingsOpen(false);
         setInspectorOpen(false);
         setArtifactsOpen(false);
@@ -2724,6 +2742,10 @@ export function App() {
           initialDaemonUrl={pendingPair?.daemonUrl}
           crossOriginWarning={pendingPair?.crossOriginWarning}
           blockedExternalNotice={blockedExternalNotice}
+          onDismissPair={() => {
+            initialPairPendingRef.current = false;
+            setPendingPair(null);
+          }}
           onDismissBlockedExternal={() => setBlockedExternalNotice(undefined)}
           onReconnect={handleReconnect}
           onReconnectRelay={handleReconnectRelay}
@@ -3365,6 +3387,10 @@ export function App() {
               notify('Passkey step-up verified — connection resumed', 'success');
             }}
             onDismissStepUp={state.connection !== 'connected' && activeStepUpPrompt ? handleActiveStepUpCancel : undefined}
+            onDismissPair={() => {
+              initialPairPendingRef.current = false;
+              setPendingPair(null);
+            }}
             onDismissBlockedExternal={() => setBlockedExternalNotice(undefined)}
             onReconnect={handleReconnect}
             onReconnectRelay={handleReconnectRelay}

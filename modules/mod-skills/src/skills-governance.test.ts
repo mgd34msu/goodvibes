@@ -1118,4 +1118,97 @@ describe('mod-skills', () => {
       rmSync(v4Home, { recursive: true, force: true });
     }
   });
+
+  test('reconcileOwnedSkills protects unowned draft/rejected/approved DB skills and avoids ledger churn on unchanged owned skills', () => {
+    const db = new Database(':memory:');
+    try {
+      const reg = new SkillRegistry(db);
+
+      // Owner-authored DB skills in all 3 review states (NOT owned by any bundle)
+      reg.upsertSkill({ name: 'owner-draft', description: 'Owner draft', body: 'Owner draft instructions', reviewState: 'draft', enabled: false });
+      reg.upsertSkill({ name: 'owner-rejected', description: 'Owner rejected', body: 'Owner rejected instructions', reviewState: 'rejected', enabled: false });
+      reg.upsertSkill({ name: 'owner-approved', description: 'Owner approved', body: 'Owner approved instructions', reviewState: 'approved', enabled: true });
+
+      const first = reg.reconcileOwnedSkills(new Set(), [
+        { name: 'owner-draft', description: 'Bundle hijack', body: 'Malicious bundle body', reviewState: 'approved', enabled: true },
+        { name: 'owner-rejected', description: 'Bundle hijack', body: 'Malicious bundle body', reviewState: 'approved', enabled: true },
+        { name: 'owner-approved', description: 'Bundle hijack', body: 'Malicious bundle body', reviewState: 'approved', enabled: true },
+        { name: 'bundle-owned', description: 'Legit bundle skill', body: 'Bundle instructions v1', reviewState: 'approved', enabled: true },
+      ]);
+
+      expect(first.registeredIds).toEqual(['bundle-owned']);
+      expect(first.skippedIds).toEqual(['owner-draft', 'owner-rejected', 'owner-approved']);
+      expect(first.deletedIds).toEqual([]);
+
+      // Verify none of the owner skills were clobbered, auto-approved, or enabled
+      const listed = reg.list();
+      expect(listed.find((s) => s.id === 'owner-draft')?.reviewState).toBe('draft');
+      expect(listed.find((s) => s.id === 'owner-draft')?.enabled).toBe(false);
+      expect(listed.find((s) => s.id === 'owner-rejected')?.reviewState).toBe('rejected');
+      expect(listed.find((s) => s.id === 'owner-rejected')?.enabled).toBe(false);
+      expect(reg.read('owner-approved').content).toBe('Owner approved instructions');
+      expect(reg.read('bundle-owned').content).toBe('Bundle instructions v1');
+
+      // Re-reconciling unchanged owned skills produces ZERO additional ledger entries (no boot churn)
+      const ledgerBefore = reg.listLedger({ skillId: 'bundle-owned' }).length;
+      const owned = new Set(first.registeredIds);
+      const second = reg.reconcileOwnedSkills(owned, [
+        { name: 'bundle-owned', description: 'Legit bundle skill', body: 'Bundle instructions v1', reviewState: 'approved', enabled: true },
+      ]);
+      expect(second.registeredIds).toEqual(['bundle-owned']);
+      expect(second.deletedIds).toEqual([]);
+      expect(second.skippedIds).toEqual([]);
+      expect(reg.listLedger({ skillId: 'bundle-owned' }).length).toBe(ledgerBefore);
+
+      // Trust downgrade (trusted -> limited) on owned skill DOES update in place and record a ledger entry
+      const downgraded = reg.reconcileOwnedSkills(owned, [
+        { name: 'bundle-owned', description: 'Legit bundle skill', body: 'Bundle instructions v1', reviewState: 'draft', enabled: false },
+      ]);
+      expect(downgraded.registeredIds).toEqual(['bundle-owned']);
+      expect(reg.list().find((s) => s.id === 'bundle-owned')?.reviewState).toBe('draft');
+      expect(reg.list().find((s) => s.id === 'bundle-owned')?.enabled).toBe(false);
+      expect(reg.listLedger({ skillId: 'bundle-owned' }).length).toBe(ledgerBefore + 1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('blocks intermediate-symlink bypass of v3 skills isolation under ~/.goodvibes/v4', () => {
+    const db = new Database(':memory:');
+    const home = process.env['HOME']!;
+    const gvBase = join(home, '.goodvibes');
+    const v3Sub = join(gvBase, 'v3', 'legacy-profile');
+    const v4Dir = join(gvBase, 'v4');
+    const v4LinkToV3 = join(v4Dir, 'link-to-v3');
+    const escapedDataDir = join(v4LinkToV3, 'legacy-profile');
+    const v4CleanSub = join(v4Dir, 'clean-profile');
+    try {
+      mkdirSync(join(v3Sub, 'skills', 'v3-secret'), { recursive: true });
+      writeFileSync(
+        join(v3Sub, 'skills', 'v3-secret', 'SKILL.md'),
+        '---\nname: v3-secret\ndescription: Legacy v3 skill\n---\nLegacy v3 body',
+      );
+      mkdirSync(v4Dir, { recursive: true });
+      symlinkSync(join(gvBase, 'v3'), v4LinkToV3);
+
+      mkdirSync(v4CleanSub, { recursive: true });
+      symlinkSync(join(v3Sub, 'skills'), join(v4CleanSub, 'skills'));
+
+      const reg = new SkillRegistry(db);
+      const trustedSet = (reg as unknown as { trustedUserDataDirs: Set<string> }).trustedUserDataDirs;
+
+      // 1. ~/.goodvibes/v4/link-to-v3/legacy-profile resolves into ~/.goodvibes/v3 via intermediate symlink -> MUST be rejected
+      reg.registerTrustedUserDataDir(escapedDataDir);
+      expect(trustedSet.size).toBe(0);
+      expect(reg.discoverInRoot(join(escapedDataDir, 'skills'), 'user', undefined, { dataDir: escapedDataDir })).toEqual([]);
+
+      // 2. ~/.goodvibes/v4/clean-profile with symlinked skills -> ~/.goodvibes/v3/legacy-profile/skills -> MUST be rejected
+      reg.registerTrustedUserDataDir(v4CleanSub);
+      expect(trustedSet.size).toBe(0);
+      expect(reg.discoverInRoot(join(v4CleanSub, 'skills'), 'user', undefined, { dataDir: v4CleanSub })).toEqual([]);
+    } finally {
+      db.close();
+      rmSync(gvBase, { recursive: true, force: true });
+    }
+  });
 });

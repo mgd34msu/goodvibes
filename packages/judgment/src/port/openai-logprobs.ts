@@ -44,9 +44,10 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
 
 function chatCompletionsPath(baseURL: string): string {
-  const clean = baseURL.replace(/\/+$/, '');
-  if (clean.endsWith('/chat/completions')) return '';
-  if (clean.endsWith('/v1')) return '/chat/completions';
+  const parsed = new URL(baseURL);
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  if (cleanPath.endsWith('/chat/completions')) return '';
+  if (cleanPath.endsWith('/v1')) return '/chat/completions';
   return '/v1/chat/completions';
 }
 

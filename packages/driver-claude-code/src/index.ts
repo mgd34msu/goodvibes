@@ -596,7 +596,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       cleanupMcpConfig();
       let mcpConfigPath: string | undefined;
       let mcpBindDir: string | undefined;
-      const sanitizedMcpServers = sanitizeMcpServers(sessionOpts.mcpServers);
+      const isReadOnlySession = isPlanMode || isNonOwnerSession;
+      const sanitizedMcpServers = isReadOnlySession ? [] : sanitizeMcpServers(sessionOpts.mcpServers);
       if (sanitizedMcpServers.length > 0) {
         const servers = Object.create(null) as Record<string, unknown>;
         for (const s of sanitizedMcpServers) {

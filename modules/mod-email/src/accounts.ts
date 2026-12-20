@@ -179,8 +179,98 @@ function validateMailPort(port: number | undefined, label: string): number | nul
   return port;
 }
 
+export interface SingleFlightEntry<T> {
+  readonly promise: Promise<T>;
+  readonly controller: AbortController;
+  activeCallers: number;
+}
+
+/**
+ * Deduplicates concurrent async operations by key while isolating each caller's AbortSignal.
+ * The shared underlying work is only aborted when ALL attached callers abort (or externally via dispose).
+ */
+export function runSingleFlight<T>(
+  map: Map<string, SingleFlightEntry<T>>,
+  key: string,
+  startFn: (sharedSignal: AbortSignal) => Promise<T>,
+  callerSignal?: AbortSignal,
+): Promise<T> {
+  if (callerSignal?.aborted) {
+    const reason = callerSignal.reason;
+    return Promise.reject(reason instanceof Error ? reason : new Error('Operation aborted'));
+  }
+  let entry = map.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    let resolvePromise!: (p: Promise<T>) => void;
+    const outerPromise = new Promise<T>((res, rej) => {
+      resolvePromise = (p) => {
+        p.then(res, rej);
+      };
+    });
+    // Prevent unhandled rejection if every caller aborts before the shared promise settles
+    outerPromise.catch(() => {});
+    const storedEntry: SingleFlightEntry<T> = {
+      promise: outerPromise,
+      controller,
+      activeCallers: 0,
+    };
+    map.set(key, storedEntry);
+    let rawPromise: Promise<T>;
+    try {
+      rawPromise = startFn(controller.signal);
+    } catch (syncErr) {
+      rawPromise = Promise.reject(syncErr);
+    }
+    const inner = rawPromise.finally(() => {
+      if (map.get(key) === storedEntry) {
+        map.delete(key);
+      }
+    });
+    resolvePromise(inner);
+    entry = storedEntry;
+  }
+  const target = entry;
+  target.activeCallers += 1;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      if (settled) return;
+      settled = true;
+      if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+    };
+    const onCallerAbort = (): void => {
+      if (settled) return;
+      cleanup();
+      target.activeCallers -= 1;
+      if (target.activeCallers <= 0) {
+        try {
+          target.controller.abort(callerSignal?.reason ?? new Error('All callers aborted'));
+        } catch { /* ignore */ }
+      }
+      const reason = callerSignal?.reason;
+      reject(reason instanceof Error ? reason : new Error('Operation aborted'));
+    };
+    if (callerSignal) {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    target.promise.then(
+      (value) => {
+        if (settled) return;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 export class EmailAccountRegistry {
-  private readonly inflightRefresh = new Map<string, Promise<string>>();
+  private readonly inflightRefresh = new Map<string, SingleFlightEntry<string>>();
   private readonly accountGen = new Map<string, number>();
 
   constructor(
@@ -348,8 +438,18 @@ export class EmailAccountRegistry {
       throw err;
     }
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
-    this.inflightRefresh.delete(id);
+    this.evictInflightRefreshes(id);
     return this.getAccount(id)!;
+  }
+
+  private evictInflightRefreshes(accountId: string): void {
+    const prefix = `${accountId}:`;
+    for (const [key, entry] of this.inflightRefresh.entries()) {
+      if (key.startsWith(prefix)) {
+        this.inflightRefresh.delete(key);
+        try { entry.controller.abort(new Error(`Account "${accountId}" was removed or rotated`)); } catch { /* ignore */ }
+      }
+    }
   }
 
   getAccountGeneration(id: string): number {
@@ -389,7 +489,7 @@ export class EmailAccountRegistry {
 
   removeAccount(id: string): boolean {
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
-    this.inflightRefresh.delete(id);
+    this.evictInflightRefreshes(id);
     this.secretStore?.delete(`email.account.${id}`);
     this.purgeAccountCursors(id);
     return this.db.query('DELETE FROM mod_email_accounts WHERE id = ?').run(id).changes > 0;
@@ -564,15 +664,14 @@ export class EmailAccountRegistry {
     if (expectedProvider) {
       this.assertAccountProvider(accountId, expectedProvider);
     }
-    const existing = this.inflightRefresh.get(accountId);
-    if (existing) return existing;
-    const task = this.resolveFreshAccessTokenInner(accountId, nowMs, signal).finally(() => {
-      if (this.inflightRefresh.get(accountId) === task) {
-        this.inflightRefresh.delete(accountId);
-      }
-    });
-    this.inflightRefresh.set(accountId, task);
-    return task;
+    const gen = this.accountGen.get(accountId) ?? 0;
+    const key = `${accountId}:${gen}`;
+    return runSingleFlight(
+      this.inflightRefresh,
+      key,
+      (sharedSignal) => this.resolveFreshAccessTokenInner(accountId, nowMs, sharedSignal),
+      signal,
+    );
   }
 
   private async publicHttpsRequest(
@@ -1021,6 +1120,27 @@ export class EmailAccountRegistry {
     }
 
     if (!abortedMidLoop && !isAborted()) {
+      // If initial sync or 404 history reset yielded no newly fetched messages with a historyId
+      // (e.g., all listed messages were already ingested or mailbox is empty), re-seed the
+      // watermark via Gmail users/me/profile so history_id is not stuck at NULL across polls.
+      if (!startHistoryId && !candidateHistoryId && !truncated && failedFetches === 0) {
+        try {
+          const profResp = await this.publicHttpsRequest(
+            'https://gmail.googleapis.com/gmail/v1/users/me/profile',
+            { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, options?.signal) },
+          );
+          if (profResp.ok) {
+            const profData = (await readBoundedJsonStrict(profResp, 64 * 1024, 'Gmail profile')) as { historyId?: unknown };
+            if (typeof profData.historyId === 'string' && /^\d+$/.test(profData.historyId)) {
+              candidateHistoryId = maxHistoryId(candidateHistoryId, profData.historyId);
+            }
+          } else {
+            await profResp.body?.cancel().catch(() => {});
+          }
+        } catch {
+          // Best-effort watermark seed; leave cursor unset if profile call is unavailable
+        }
+      }
       if (!truncated && failedFetches === 0 && candidateHistoryId) {
         nextHistoryId = candidateHistoryId;
       } else if (usedHistoryApi) {

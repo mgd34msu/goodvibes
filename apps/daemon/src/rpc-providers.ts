@@ -44,12 +44,12 @@ import {
   requestPrincipalStorage,
   requestRpcTransportStorage,
   validateWorkspacePath,
-  withKeyedLock,
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext } from './daemon-context.ts';
 import {
   findUntrustedMcpSecretRef,
   resolveMcpRecordSecretRefs,
+  runWithMcpServerLock,
   valueContainsMcpSecretRef,
 } from './mcp-manager.ts';
 
@@ -228,7 +228,7 @@ export function registerProviderRpcs(
 
   ctx.registerRpc({
     method: 'drivers.auth.flow',
-    riskClass: 'read',
+    riskClass: 'admin',
     description: 'Inspect an in-progress or recently finished CLI harness OAuth login flow snapshot',
     inputSchema: z.object({
       driverId: DriverIdSchema,
@@ -308,29 +308,32 @@ export function registerProviderRpcs(
     riskClass: 'read',
     description: 'List connected out-of-process MCP servers and their pinned tool digests',
     inputSchema: z.object({}).optional(),
-    handler: async () => ({
-      servers: [...mcpClients.entries()].map(([id, entry]) => {
-        let target = '';
-        if (entry.client.config.url) {
-          try {
-            const u = new URL(entry.client.config.url);
-            target = `${u.origin}${u.pathname}`;
-          } catch {
-            target = redactLocalText(entry.client.config.url);
+    handler: async () => {
+      const secretValues = daemon.secretValuesProvider();
+      return {
+        servers: [...mcpClients.entries()].map(([id, entry]) => {
+          let target = '';
+          if (entry.client.config.url) {
+            try {
+              const u = new URL(entry.client.config.url);
+              target = redactLocalText(`${u.origin}${u.pathname}`, secretValues);
+            } catch {
+              target = redactLocalText(entry.client.config.url, secretValues);
+            }
+          } else if (entry.client.config.command && entry.client.config.command.length > 0) {
+            target = redactLocalText(entry.client.config.command.join(' '), secretValues);
           }
-        } else if (entry.client.config.command && entry.client.config.command.length > 0) {
-          target = redactLocalText(entry.client.config.command.join(' '));
-        }
-        return {
-          id,
-          transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
-          target,
-          toolCount: entry.toolNames.length,
-          tools: entry.toolNames,
-          digest: entry.client.getToolsDigest(),
-        };
-      }),
-    }),
+          return {
+            id,
+            transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
+            target,
+            toolCount: entry.toolNames.length,
+            tools: entry.toolNames,
+            digest: entry.client.getToolsDigest(),
+          };
+        }),
+      };
+    },
   });
 
   ctx.registerRpc({
@@ -452,7 +455,7 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Disconnect an MCP server, remove persisted config & secrets, and unregister its tools',
     inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/) }),
-    handler: async (p) => withKeyedLock(mcpServerLocks, p.id, async () => {
+    handler: async (p) => runWithMcpServerLock(mcpServerLocks, p.id, async () => {
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
@@ -489,9 +492,8 @@ export function registerProviderRpcs(
       })).optional(),
       reconnect: z.boolean().optional(),
     }),
-    handler: async (p) => {
-      const { pinResult, reconnectCfg } = await withKeyedLock(mcpServerLocks, p.id, async () => {
-        const liveClient = mcpClients.get(p.id);
+    handler: async (p) => runWithMcpServerLock(mcpServerLocks, p.id, async () => {
+      const liveClient = mcpClients.get(p.id);
         const persisted = sink.db.query<{
           id: string;
           transport: string;
@@ -667,15 +669,12 @@ export function registerProviderRpcs(
             }
           : null;
 
-        return { pinResult: pin, reconnectCfg: nextReconnectCfg };
-      });
-
-      if (reconnectCfg) {
-        const reconnected = await daemon.connectAndPersistMcpServer(reconnectCfg);
-        return { ok: true, ...pinResult, reconnected: true, toolNames: reconnected.toolNames };
-      }
-      return { ok: true, ...pinResult, reconnected: false };
-    },
+        if (nextReconnectCfg) {
+          const reconnected = await daemon.connectAndPersistMcpServer(nextReconnectCfg);
+          return { ok: true, ...pin, reconnected: true, toolNames: reconnected.toolNames };
+        }
+        return { ok: true, ...pin, reconnected: false };
+      }),
   });
 
   ctx.registerRpc({
@@ -1052,7 +1051,7 @@ export function registerProviderRpcs(
     }).optional(),
     handler: async (p) => {
       const base = nativeDriver
-        ? nativeDriver.modelCatalog.getSnapshot({
+        ? await nativeDriver.modelCatalog.getSnapshotAsync({
             ...(p?.providerId ? { providerId: p.providerId } : {}),
             ...(p?.includeUnconfigured !== undefined ? { includeUnconfigured: p.includeUnconfigured } : {}),
           })
@@ -1362,6 +1361,17 @@ export function registerProviderRpcs(
     },
   });
 
+  const cancelHarnessSubscriptionFlow = (flow: ActiveSubscriptionFlow | undefined): void => {
+    if (
+      flow
+      && flow.kind === 'harness'
+      && flow.harnessFlowId
+      && (flow.provider === 'claude-code' || flow.provider === 'codex')
+    ) {
+      void harnessProviderService.cancelAuthLogin(flow.provider, flow.harnessFlowId).catch(() => {});
+    }
+  };
+
   const pruneSubscriptionFlows = (nowMs = Date.now(), reserveSlot = false): void => {
     for (const [id, flow] of activeSubscriptionFlows.entries()) {
       if (flow.status === 'pending' && nowMs > flow.expiresAt) {
@@ -1369,6 +1379,7 @@ export function registerProviderRpcs(
         flow.completedAt = flow.completedAt ?? nowMs;
         flow.message = flow.message ?? 'Sign-in flow expired; restart to try again.';
         cleanupSubscriptionFlow(id);
+        cancelHarnessSubscriptionFlow(flow);
       }
     }
     for (const [id, flow] of activeSubscriptionFlows.entries()) {
@@ -1394,11 +1405,15 @@ export function registerProviderRpcs(
       }
       if (!evictId) break;
       const evicted = activeSubscriptionFlows.get(evictId);
-      if (evicted && evicted.status === 'pending') {
+      const wasPending = Boolean(evicted && evicted.status === 'pending');
+      if (evicted && wasPending) {
         evicted.status = 'expired';
         evicted.completedAt = nowMs;
       }
       cleanupSubscriptionFlow(evictId);
+      if (wasPending) {
+        cancelHarnessSubscriptionFlow(evicted);
+      }
       activeSubscriptionFlows.delete(evictId);
     }
   };
@@ -1410,12 +1425,16 @@ export function registerProviderRpcs(
   ): void => {
     const clampedTtl = Math.max(1_000, Math.min(30 * 60 * 1000, Math.floor(ttlMs)));
     rec.timeoutTimer = setTimeout(() => {
-      if (rec.status === 'pending') {
+      const wasPending = rec.status === 'pending';
+      if (wasPending) {
         rec.status = 'expired';
         rec.completedAt = Date.now();
         rec.message = 'Sign-in flow expired; restart to try again.';
       }
       cleanupSubscriptionFlow(flowId);
+      if (wasPending) {
+        cancelHarnessSubscriptionFlow(rec);
+      }
       pruneSubscriptionFlows();
     }, clampedTtl);
     (rec.timeoutTimer as unknown as { unref?: () => void }).unref?.();
@@ -1672,6 +1691,7 @@ export function registerProviderRpcs(
         rec.completedAt = Date.now();
         rec.message = 'Sign-in flow expired.';
         cleanupSubscriptionFlow(p.flowId);
+        cancelHarnessSubscriptionFlow(rec);
       }
       if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode && !rec.completing) {
         const expectedEpoch = flowEpochs.get(rec) ?? (providerFlowEpochs.get(rec.provider) ?? 0);
@@ -1759,6 +1779,7 @@ export function registerProviderRpcs(
           rec.completedAt = Date.now();
           rec.message = 'Sign-in flow expired; restart to try again.';
           cleanupSubscriptionFlow(p.flowId);
+          cancelHarnessSubscriptionFlow(rec);
         }
         throw new Error('Sign-in flow has expired; restart to try again');
       }

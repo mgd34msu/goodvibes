@@ -383,7 +383,11 @@ function buildMacOsAddCommandStdin(service: string, account: string, keyHex: str
 
 function validateMacOsAddResult(res: KeychainCommandResult, backendName: string): void {
   const stderr = res.stderr.trim();
-  const hasSecError = /security:\s*SecKeychain/i.test(stderr) || /error:\s*0x/i.test(stderr);
+  const hasSecError =
+    isMacOsLockedOrDenied(res)
+    || /security:\s*SecKeychain/i.test(stderr)
+    || /^security:\s+/im.test(stderr)
+    || /error:\s*0x/i.test(stderr);
   if (res.exitCode !== 0 || hasSecError) {
     throw classifyMacOsKeychainFailure(res, backendName, 'add-generic-password');
   }

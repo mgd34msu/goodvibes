@@ -440,10 +440,12 @@ export async function findContentTaint(
             const reading = res.readings[i]!;
             const drv = reading[itemKey];
             const boiler = reading.boilerplate_only;
-            // Clean ONLY on confident `derives === 'no'` OR confident `boilerplate_only === 'yes'`.
+            // Clean ONLY on confident `derives === 'no'`, OR confident `boilerplate_only === 'yes'`
+            // when `derives` did NOT confidently assert `'yes'`.
+            const confidentDerived = drv.outcome === 'act' && drv.verdict === 'yes';
             const confidentClean =
               (drv.outcome === 'act' && drv.verdict === 'no')
-              || (boiler.outcome === 'act' && boiler.verdict === 'yes');
+              || (!confidentDerived && boiler.outcome === 'act' && boiler.verdict === 'yes');
             const sp = sourcePieces[i]!;
             if (!confidentClean) {
               finding = true;

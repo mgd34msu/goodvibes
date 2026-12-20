@@ -995,18 +995,20 @@ export class CodexAgentDriver implements AgentDriver {
       writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
 
       const mcpServersCfg = Object.create(null) as Record<string, unknown>;
-      for (const s of sanitizeMcpServers(sessionOpts.mcpServers)) {
-        if (s.command && s.command.length > 0 && s.command[0]) {
-          mcpServersCfg[s.id] = {
-            command: s.command[0],
-            args: s.command.slice(1),
-            ...(s.env && Object.keys(s.env).length > 0 ? { env: s.env } : {}),
-          };
-        } else if (s.url) {
-          mcpServersCfg[s.id] = {
-            url: s.url,
-            ...(s.headers && Object.keys(s.headers).length > 0 ? { http_headers: s.headers } : {}),
-          };
+      if (!isReadOnlySession) {
+        for (const s of sanitizeMcpServers(sessionOpts.mcpServers)) {
+          if (s.command && s.command.length > 0 && s.command[0]) {
+            mcpServersCfg[s.id] = {
+              command: s.command[0],
+              args: s.command.slice(1),
+              ...(s.env && Object.keys(s.env).length > 0 ? { env: s.env } : {}),
+            };
+          } else if (s.url) {
+            mcpServersCfg[s.id] = {
+              url: s.url,
+              ...(s.headers && Object.keys(s.headers).length > 0 ? { http_headers: s.headers } : {}),
+            };
+          }
         }
       }
       const developerInstructions = buildConciseHarnessAppendPrompt({

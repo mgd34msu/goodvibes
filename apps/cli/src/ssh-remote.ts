@@ -1539,22 +1539,26 @@ export class SshToolShimClient {
   }
 }
 
-const LOCAL_ONLY_TOOLS_DISABLED_OVER_SSH = [
-  'undo_edit',
-  'bg_exec',
-  'repo_map',
-  'repl',
-  'artifacts',
-  'delegate',
-  'delegate_wait',
-  'codebase_status',
-  'codebase_build',
-  'codebase_search',
-  'codebase_keep_current',
-  'codemode',
-  'codemode_classify',
-  'codemode_generate_images',
-] as const;
+/**
+ * Strict allowlist of tools permitted in an `--ssh` remote session:
+ * - Workspace/shell tools (`read`, `write`, `edit`, `multi_edit`, `exec`, `glob`, `grep`) are
+ *   rewritten below to dispatch exclusively through `sshClient` on the remote host.
+ * - `fetch`, `web_search`, and `todo` have no local filesystem or shell execution surface.
+ * Every other registered tool (local builtins, restored MCP tools, plugin tools, opt-in module
+ * tools) is unregistered fail-closed so `--ssh` can NEVER silently execute locally.
+ */
+const SSH_SAFE_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
+  'read',
+  'write',
+  'edit',
+  'multi_edit',
+  'exec',
+  'glob',
+  'grep',
+  'fetch',
+  'web_search',
+  'todo',
+]);
 
 /**
  * Override daemon `ToolRegistry` workspace/shell tools (`read`, `write`, `edit`, `multi_edit`,
@@ -1756,8 +1760,10 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
     return { ok: true, output: matches.join('\n') || '(no matches)', summary: `${matches.length} matches over SSH` };
   });
 
-  for (const localOnly of LOCAL_ONLY_TOOLS_DISABLED_OVER_SSH) {
-    registry.unregister(localOnly);
+  for (const tool of registry.list()) {
+    if (!SSH_SAFE_TOOL_ALLOWLIST.has(tool.name)) {
+      registry.unregister(tool.name);
+    }
   }
 
   return overridden;

@@ -54,6 +54,7 @@ export {
   evaluateHostedHarnessPolicyDeny,
   extractHarnessApprovalTargets,
   hasHarnessWritePayload,
+  hasRawInputCommandPayload,
   normalizeHarnessRawInputForPolicy,
   resolveEffectiveHarnessRiskClass,
   type CreateHarnessApprovalRouterOptions,

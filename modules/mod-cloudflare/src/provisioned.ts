@@ -273,8 +273,19 @@ export function describeDeployedResources(
       out.push({ kind: 'dead-letter-queue', id: record.queues.deadLetterQueueId, message: `Dead-letter queue ${record.queues.deadLetterQueueName}` });
     }
   }
-  if (record.tunnel?.id) {
-    out.push({ kind: 'tunnel', id: record.tunnel.id, message: `Zero Trust Tunnel ${record.tunnel.name}` });
+  if (record.tunnel) {
+    if (record.tunnel.id) {
+      out.push({ kind: 'tunnel', id: record.tunnel.id, message: `Zero Trust Tunnel ${record.tunnel.name}` });
+    }
+    for (const retiredId of record.tunnel.retiredTunnelIds ?? []) {
+      if (retiredId && retiredId !== record.tunnel.id) {
+        out.push({
+          kind: 'tunnel',
+          id: retiredId,
+          message: `Retired Zero Trust Tunnel ${retiredId}`,
+        });
+      }
+    }
   }
   if (record.access) {
     if (record.access.appId) {

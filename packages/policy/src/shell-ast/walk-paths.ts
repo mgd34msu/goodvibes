@@ -12,13 +12,18 @@ import {
 import {
   cloneChildProcessState,
   cloneWalkState,
+  FIND_TWO_ARG_PREDICATES,
   findAssignmentEquals,
+  isFindOneArgPredicate,
   markDynamicVarMutation,
   markOpaqueControlFlow,
   MAX_TRACKED_VAR_VALUE_CHARS,
   MAX_TRACKED_VARS,
   mergeFilesystemWrites,
+  splitSocatAddressParamAndOptions,
+  splitSocatDualAddresses,
   stripArraySubscript,
+  unquoteSocatArg,
   type WalkContext,
   type WalkState,
 } from './walk-types.ts';
@@ -501,53 +506,161 @@ export function createPathWalkHelpers(ctx: WalkContext) {
 
   /** Linear-time scanner for GNU/POSIX sed `e` / `w` / `W` and `s<d>...<d>...<d><flags>[ewW]` (no regex backtracking). */
   const hasSedExecOrWriteCommand = (script: string): boolean => {
-    if (/(?:^|[;\n{}\s!0-9$/])(?:e(?:\s|$|;)|[wW]\s+\S)/.test(script)) {
+    // Trailing unescaped backslash can join a subsequent `-e` script into `e`/`w`.
+    if (/(?:^|[^\\])(?:\\\\)*\\$/.test(script)) {
       return true;
     }
-    const exhaustedDelims = new Set<string>();
     const n = script.length;
-    for (let i = 0; i + 2 < n; i += 1) {
-      if (script[i] !== 's') continue;
-      const delim = script[i + 1]!;
-      if (delim === '\\' || /\s/.test(delim) || exhaustedDelims.has(delim)) continue;
-      // Scan pattern to 2nd unescaped delimiter
-      let p = i + 2;
+    let i = 0;
+    let atCmdStart = true;
+    const skipDelimited = (start: number, delim: string): number => {
+      let p = start;
       while (p < n) {
         const ch = script[p]!;
         if (ch === '\\') {
           p += 2;
           continue;
         }
-        if (ch === delim) break;
-        p += 1;
-      }
-      if (p >= n) {
-        exhaustedDelims.add(delim);
-        continue;
-      }
-      // Scan replacement to 3rd unescaped delimiter
-      p += 1;
-      while (p < n) {
-        const ch = script[p]!;
-        if (ch === '\\') {
-          p += 2;
+        if (ch === '[') {
+          p += 1;
+          if (p < n && script[p] === '^') p += 1;
+          if (p < n && script[p] === ']') p += 1;
+          while (p < n && script[p] !== ']') {
+            if (script[p] === '[' && p + 1 < n && (script[p + 1] === ':' || script[p + 1] === '.' || script[p + 1] === '=')) {
+              const closeIdx = script.indexOf(`${script[p + 1]!}]`, p + 2);
+              if (closeIdx >= 0) {
+                p = closeIdx + 2;
+                continue;
+              }
+              return n;
+            }
+            p += 1;
+          }
+          if (p < n) p += 1;
           continue;
         }
-        if (ch === delim) break;
+        if (ch === delim) return p;
         p += 1;
       }
-      if (p >= n) {
-        exhaustedDelims.add(delim);
+      return -1;
+    };
+    while (i < n) {
+      const ch = script[i]!;
+      if (ch === ' ' || ch === '\t' || ch === '\r') {
+        i += 1;
         continue;
       }
-      // Inspect trailing substitution flags (`[0-9gipImM]*[ewW]`)
-      p += 1;
-      while (p < n && /[0-9gipImM]/.test(script[p]!)) {
-        p += 1;
+      if (ch === ';' || ch === '\n' || ch === '{' || ch === '}') {
+        atCmdStart = true;
+        i += 1;
+        continue;
       }
-      if (p < n && (script[p] === 'e' || script[p] === 'w' || script[p] === 'W')) {
+      if (ch === '#') {
+        const nl = script.indexOf('\n', i);
+        if (nl < 0) break;
+        i = nl + 1;
+        atCmdStart = true;
+        continue;
+      }
+      if (!atCmdStart) {
+        i += 1;
+        continue;
+      }
+      // Consume optional sed addresses: numbers, `$`, `,`, `~`, `+`, `!`, `/regex/`, `\<d>regex<d>`
+      if (/[0-9$,~+!]/.test(ch)) {
+        i += 1;
+        continue;
+      }
+      if (ch === '/') {
+        const end = skipDelimited(i + 1, '/');
+        if (end < 0) return true;
+        i = end + 1;
+        while (i < n && /[IM]/.test(script[i]!)) i += 1;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < n) {
+        const delim = script[i + 1]!;
+        const end = skipDelimited(i + 2, delim);
+        if (end < 0) return true;
+        i = end + 1;
+        while (i < n && /[IM]/.test(script[i]!)) i += 1;
+        continue;
+      }
+      if (ch === 'e') {
         return true;
       }
+      if (ch === 'w' || ch === 'W') {
+        // GNU/POSIX sed allows `w/path` (no space) AND `w /path`.
+        const restAfterW = script.slice(i + 1).replace(/^[ \t]+/, '');
+        if (restAfterW.length > 0 && restAfterW[0] !== '\n') {
+          return true;
+        }
+        atCmdStart = false;
+        i += 1;
+        continue;
+      }
+      if (ch === 's' && i + 1 < n) {
+        const delim = script[i + 1]!;
+        if (delim === '\\' || /\s/.test(delim)) return true;
+        const patEnd = skipDelimited(i + 2, delim);
+        if (patEnd < 0) return true;
+        let repEnd = patEnd + 1;
+        while (repEnd < n) {
+          const rch = script[repEnd]!;
+          if (rch === '\\') {
+            repEnd += 2;
+            continue;
+          }
+          if (rch === delim) break;
+          repEnd += 1;
+        }
+        if (repEnd >= n) return true;
+        let f = repEnd + 1;
+        while (f < n && /[0-9gipImM]/.test(script[f]!)) f += 1;
+        if (f < n && (script[f] === 'e' || script[f] === 'w' || script[f] === 'W')) {
+          return true;
+        }
+        i = f;
+        atCmdStart = false;
+        continue;
+      }
+      if (ch === 'y' && i + 1 < n) {
+        const delim = script[i + 1]!;
+        if (delim === '\\' || /\s/.test(delim)) return true;
+        let p1 = i + 2;
+        while (p1 < n) {
+          if (script[p1] === '\\') { p1 += 2; continue; }
+          if (script[p1] === delim) break;
+          p1 += 1;
+        }
+        if (p1 >= n) return true;
+        let p2 = p1 + 1;
+        while (p2 < n) {
+          if (script[p2] === '\\') { p2 += 2; continue; }
+          if (script[p2] === delim) break;
+          p2 += 1;
+        }
+        if (p2 >= n) return true;
+        i = p2 + 1;
+        atCmdStart = false;
+        continue;
+      }
+      if ((ch === 'a' || ch === 'i' || ch === 'c') && i + 1 < n) {
+        // Text commands consume through end of line (and continued lines ending with `\`).
+        let p = i + 1;
+        while (p < n) {
+          const nl = script.indexOf('\n', p);
+          if (nl < 0) { p = n; break; }
+          const prevNonCr = nl > 0 && script[nl - 1] === '\r' ? nl - 2 : nl - 1;
+          p = nl + 1;
+          if (prevNonCr < 0 || script[prevNonCr] !== '\\') break;
+        }
+        i = p;
+        atCmdStart = true;
+        continue;
+      }
+      atCmdStart = false;
+      i += 1;
     }
     return false;
   };
@@ -588,9 +701,10 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       return;
     }
     if (prog === 'cp' || prog === 'mv' || prog === 'install' || prog === 'ln') {
-      const CP_VALUE_FLAGS = new Set(['-t', '--target-directory', '-S', '--suffix', '-Z', '-m', '-o', '-g', '-b']);
+      const CP_VALUE_FLAGS = new Set(['-t', '--target-directory', '-S', '--suffix', '-m', '--mode', '-o', '--owner', '-g', '--group']);
       const CP_SHORT_VALUE_CHARS = new Set(['t', 'S', 'm', 'o', 'g']);
       let afterDash = false;
+      let isRecursiveCp = false;
       let targetDirWord: ShellWord | undefined;
       const positionals: ShellWord[] = [];
       for (let idx = 0; idx < rest.length; idx += 1) {
@@ -599,6 +713,10 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
           if (w.built) {
             targetState.opaqueWrite = true;
+            continue;
+          }
+          if (prog === 'cp' && (w.value === '-r' || w.value === '-R' || w.value === '-a' || w.value === '--recursive' || w.value === '--archive')) {
+            isRecursiveCp = true;
             continue;
           }
           if (w.value === '-t' || w.value === '--target-directory') {
@@ -620,6 +738,10 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           if (!w.value.startsWith('--') && w.value.length > 2) {
             for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
               const ch = w.value[cIdx]!;
+              if (prog === 'cp' && (ch === 'r' || ch === 'R' || ch === 'a')) {
+                isRecursiveCp = true;
+                continue;
+              }
               if (ch === 't') {
                 const rem = w.value.slice(cIdx + 1);
                 if (rem.length > 0) {
@@ -649,6 +771,35 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           continue;
         }
         positionals.push(w);
+      }
+      if (isRecursiveCp) {
+        targetState.opaqueWrite = true;
+      }
+      if (prog === 'mv') {
+        const sources = targetDirWord ? positionals : positionals.slice(0, -1);
+        for (const src of sources) {
+          if (src.value.endsWith('/')) {
+            targetState.opaqueWrite = true;
+            break;
+          }
+          if (!src.built && !src.hasUnquotedGlob && !targetState.cwdOpaque) {
+            const cSrc = classifyShellPath(src, homeDir);
+            if (cSrc.kind !== 'opaque-tilde' && !(cSrc.kind === 'home' && targetState.homeMutated)) {
+              const resolvedSrc =
+                cSrc.kind === 'home' || cSrc.kind === 'absolute'
+                  ? cSrc.resolved
+                  : resolve(targetState.cwd, cSrc.value);
+              try {
+                if (statSync(resolvedSrc).isDirectory()) {
+                  targetState.opaqueWrite = true;
+                  break;
+                }
+              } catch {
+                // ignore nonexistent source
+              }
+            }
+          }
+        }
       }
       if (targetDirWord) {
         if (targetDirWord.built || targetDirWord.hasUnquotedGlob || targetState.cwdOpaque) {
@@ -726,6 +877,27 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           } else {
             targetState.opaqueWrite = true;
           }
+          continue;
+        }
+        if (w.value === '-exec' || w.value === '-execdir' || w.value === '-ok' || w.value === '-okdir') {
+          let j = idx + 1;
+          let prevVal = '';
+          while (j < rest.length) {
+            const v = rest[j]!.value;
+            if (v === ';' || (v === '+' && prevVal === '{}')) break;
+            prevVal = v;
+            j += 1;
+          }
+          idx = j;
+          continue;
+        }
+        if (FIND_TWO_ARG_PREDICATES.has(w.value)) {
+          idx += 2;
+          continue;
+        }
+        if (isFindOneArgPredicate(w.value)) {
+          idx += 1;
+          continue;
         }
       }
       return;
@@ -869,7 +1041,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       const WGET_SHORT_VALUE_CHARS = new Set(['a', 'B', 'D', 'e', 'i', 'l', 'o', 'O', 'P', 'Q', 't', 'T', 'U', 'w', 'X']);
       const WGET_LONG_VALUE_FLAGS = new Set([
         '--output-document', '--directory-prefix', '--output-file', '--append-output', '--save-cookies',
-        '--input-file', '--execute', '--header', '--post-data', '--post-file', '--user', '--password',
+        '--input-file', '--execute', '--config', '--header', '--post-data', '--post-file', '--user', '--password',
         '--http-user', '--http-password', '--user-agent', '--referer', '--timeout', '--tries', '--wait',
         '--limit-rate', '--load-cookies', '--ca-certificate', '--certificate', '--private-key', '--method', '--body-data',
       ]);
@@ -918,6 +1090,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
               || flagName === '--content-disposition'
               || flagName === '--input-file'
               || flagName === '--execute'
+              || flagName === '--config'
             ) {
               sawRecursiveOrDynamicDest = true;
             }
@@ -1187,11 +1360,9 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         scriptBodies.push(positionals[0]!.value);
       }
       // GNU sed `e` / `s///e` executes arbitrary shell commands and `w`/`W` writes arbitrary files.
-      for (const script of scriptBodies) {
-        if (hasSedExecOrWriteCommand(script)) {
-          targetState.opaqueWrite = true;
-          break;
-        }
+      // Join `-e` fragments with `\n` (matching GNU sed) so multi-`-e` backslash continuations are caught.
+      if (scriptBodies.length > 0 && hasSedExecOrWriteCommand(scriptBodies.join('\n'))) {
+        targetState.opaqueWrite = true;
       }
       if (isInPlace) {
         const fileOperands = sawScriptOpt ? positionals : positionals.slice(1);
@@ -1202,6 +1373,11 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       return;
     }
     if (prog === 'sort') {
+      const SORT_SHORT_VALUE_CHARS = new Set(['k', 't', 'T', 'S', 'o']);
+      const SORT_LONG_VALUE_FLAGS = new Set([
+        '--key', '--field-separator', '--temporary-directory', '--buffer-size', '--output',
+        '--batch-size', '--compress-program', '--files0-from', '--parallel', '--random-source', '--sort',
+      ]);
       let afterDash = false;
       for (let idx = 0; idx < rest.length; idx += 1) {
         const w = rest[idx]!;
@@ -1229,19 +1405,30 @@ export function createPathWalkHelpers(ctx: WalkContext) {
             );
             continue;
           }
-          if (!w.value.startsWith('--')) {
-            const oIdx = w.value.indexOf('o', 1);
-            if (oIdx > 0) {
-              const attached = w.value.slice(oIdx + 1);
+          if (w.value.startsWith('--')) {
+            if (!w.value.includes('=') && SORT_LONG_VALUE_FLAGS.has(w.value) && idx + 1 < rest.length) {
+              idx += 1;
+            }
+            continue;
+          }
+          for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+            const ch = w.value[cIdx]!;
+            if (ch === 'o') {
+              const attached = w.value.slice(cIdx + 1);
               if (attached.length > 0) {
                 recordWriteWord(
-                  { raw: w.raw.slice(oIdx + 1), value: attached, built: w.built, substitutions: w.substitutions },
+                  { raw: w.raw.slice(cIdx + 1), value: attached, built: w.built, substitutions: w.substitutions },
                   targetState,
                 );
               } else {
                 recordWriteWord(rest[idx + 1], targetState);
                 if (idx + 1 < rest.length) idx += 1;
               }
+              break;
+            }
+            if (SORT_SHORT_VALUE_CHARS.has(ch)) {
+              if (cIdx === w.value.length - 1 && idx + 1 < rest.length) idx += 1;
+              break;
             }
           }
         }
@@ -1272,14 +1459,80 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       return;
     }
     if (prog === 'unzip') {
-      const isReadOnlyUnzip = rest.some((w) => !w.built && (w.value === '-l' || w.value === '-t' || w.value === '-v' || w.value === '-p' || w.value === '-Z'));
+      const UNZIP_VALUE_FLAGS = new Set(['-d', '-P', '-O', '-I']);
+      let isReadOnlyUnzip = false;
+      for (let idx = 0; idx < rest.length; idx += 1) {
+        const w = rest[idx]!;
+        if (w.built) {
+          isReadOnlyUnzip = false;
+          break;
+        }
+        if (w.value === '--' || !w.value.startsWith('-') || w.value === '-') {
+          // Options after the archive operand (e.g. `-x -l`) are exclusion/member specs, NOT unzip mode flags.
+          break;
+        }
+        if (UNZIP_VALUE_FLAGS.has(w.value)) {
+          idx += 1;
+          continue;
+        }
+        if (w.value === '-l' || w.value === '-t' || w.value === '-v' || w.value === '-p' || w.value === '-Z') {
+          isReadOnlyUnzip = true;
+        } else if (!w.value.startsWith('--') && w.value.length > 2) {
+          for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+            const ch = w.value[cIdx]!;
+            if (ch === 'd' || ch === 'P' || ch === 'O' || ch === 'I') {
+              if (cIdx === w.value.length - 1) idx += 1;
+              break;
+            }
+            if (ch === 'l' || ch === 't' || ch === 'v' || ch === 'p' || ch === 'Z') {
+              isReadOnlyUnzip = true;
+            }
+          }
+        }
+      }
       if (!isReadOnlyUnzip) {
         targetState.opaqueWrite = true;
       }
       return;
     }
     if (prog === 'patch') {
-      const isDryRun = rest.some((w) => !w.built && (w.value === '--dry-run' || w.value === '-C'));
+      const PATCH_SHORT_VALUE_CHARS = new Set(['p', 'F', 'i', 'o', 'r', 'D', 'B', 'Y', 'z', 'V', 'd', 'g']);
+      const PATCH_LONG_VALUE_FLAGS = new Set([
+        '--strip', '--fuzz', '--input', '--output', '--reject-file', '--ifdef', '--prefix',
+        '--basename-prefix', '--suffix', '--version-control', '--directory', '--get',
+        '--reject-format', '--quoting-style', '--read-only',
+      ]);
+      let isDryRun = false;
+      for (let idx = 0; idx < rest.length; idx += 1) {
+        const w = rest[idx]!;
+        if (w.value === '--') break;
+        if (w.built) {
+          isDryRun = false;
+          break;
+        }
+        if (!w.value.startsWith('-') || w.value === '-') continue;
+        if (w.value === '--dry-run' || w.value === '-C') {
+          isDryRun = true;
+          continue;
+        }
+        if (w.value.startsWith('--')) {
+          if (!w.value.includes('=') && PATCH_LONG_VALUE_FLAGS.has(w.value)) {
+            idx += 1;
+          }
+          continue;
+        }
+        for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+          const ch = w.value[cIdx]!;
+          if (ch === 'C') {
+            isDryRun = true;
+            continue;
+          }
+          if (PATCH_SHORT_VALUE_CHARS.has(ch)) {
+            if (cIdx === w.value.length - 1) idx += 1;
+            break;
+          }
+        }
+      }
       if (!isDryRun) {
         targetState.opaqueWrite = true;
       }
@@ -1292,16 +1545,120 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           targetState.opaqueWrite = true;
           continue;
         }
-        for (const segment of w.value.split('!!')) {
-          const m = /^(?:OPEN|CREATE|GOPEN|FILE):([^,]+)/i.exec(segment.trim());
+        for (const segment of splitSocatDualAddresses(w.value)) {
+          const m = /^(?:OPEN|CREATE|GOPEN|FILE):(.+)$/i.exec(segment.trim());
           if (m?.[1]) {
-            recordWriteWord(
-              { raw: m[1], value: m[1], built: w.built, substitutions: w.substitutions },
-              targetState,
-            );
+            const { param } = splitSocatAddressParamAndOptions(m[1]);
+            const unquotedPath = unquoteSocatArg(param);
+            if (unquotedPath.length > 0) {
+              recordWriteWord(
+                { raw: unquotedPath, value: unquotedPath, built: w.built, substitutions: w.substitutions },
+                targetState,
+              );
+            }
           }
         }
       }
+      return;
+    }
+    if (prog === 'git') {
+      const GIT_GLOBAL_VALS = new Set([
+        '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--super-prefix',
+      ]);
+      const GIT_WRITE_SUBCMDS = new Set([
+        'apply', 'checkout', 'restore', 'reset', 'switch', 'merge', 'rebase', 'cherry-pick',
+        'stash', 'pull', 'am', 'revert', 'clean', 'rm', 'mv', 'submodule',
+      ]);
+      let gi = 0;
+      while (gi < rest.length) {
+        const w = rest[gi]!;
+        if (w.built) {
+          targetState.opaqueWrite = true;
+          return;
+        }
+        if (w.value === '--') { gi += 1; break; }
+        if (!w.value.startsWith('-') || w.value === '-') break;
+        if (!w.value.includes('=') && GIT_GLOBAL_VALS.has(w.value)) {
+          gi += 2;
+          continue;
+        }
+        gi += 1;
+      }
+      const sub = rest[gi];
+      if (sub && (sub.built || GIT_WRITE_SUBCMDS.has(sub.value))) {
+        targetState.opaqueWrite = true;
+      }
+      return;
+    }
+    if (prog === 'link') {
+      const positionals = rest.filter((w) => !w.value.startsWith('-'));
+      if (positionals.length >= 2) {
+        recordWriteWord(positionals[1], targetState);
+      } else {
+        targetState.opaqueWrite = true;
+      }
+      return;
+    }
+    if (prog === 'gawk' || prog === 'awk' || prog === 'mawk' || prog === 'nawk') {
+      for (const w of rest) {
+        if (w.value === '--') break;
+        if (w.built || w.value === '-i' || w.value === '--include' || w.value.startsWith('--include=') || (w.value.startsWith('-i') && !w.value.startsWith('--'))) {
+          targetState.opaqueWrite = true;
+          break;
+        }
+      }
+      return;
+    }
+    if (prog === '7z' || prog === '7za' || prog === '7zr' || prog === 'unrar' || prog === 'rar') {
+      const first = rest[0];
+      if (!first || first.built || (first.value !== 'l' && first.value !== 't')) {
+        targetState.opaqueWrite = true;
+      }
+      return;
+    }
+    if (
+      prog === 'gunzip'
+      || prog === 'bunzip2'
+      || prog === 'unxz'
+      || prog === 'unzstd'
+      || prog === 'unlz4'
+      || prog === 'cpio'
+      || prog === 'ar'
+      || prog === 'pax'
+      || prog === 'shar'
+      || prog === 'split'
+      || prog === 'csplit'
+      || prog === 'ed'
+      || prog === 'ex'
+      || prog === 'red'
+    ) {
+      targetState.opaqueWrite = true;
+      return;
+    }
+    if (prog === 'gzip' || prog === 'bzip2' || prog === 'xz' || prog === 'zstd' || prog === 'lz4') {
+      const isReadOnly = rest.some(
+        (w) => !w.built && (w.value === '-c' || w.value === '--stdout' || w.value === '--to-stdout' || w.value === '-t' || w.value === '--test' || w.value === '-l' || w.value === '--list'),
+      );
+      if (!isReadOnly) {
+        targetState.opaqueWrite = true;
+      }
+      return;
+    }
+    if (prog === 'truncate') {
+      let afterDash = false;
+      for (let idx = 0; idx < rest.length; idx += 1) {
+        const w = rest[idx]!;
+        if (!afterDash && w.value === '--') { afterDash = true; continue; }
+        if (!afterDash && w.value.startsWith('-') && w.value.length > 1) {
+          if (w.built) { targetState.opaqueWrite = true; continue; }
+          if (w.value === '-s' || w.value === '--size' || w.value === '-r' || w.value === '--reference') {
+            idx += 1;
+          }
+          continue;
+        }
+        recordWriteWord(w, targetState);
+      }
+      return;
     }
   };
 
@@ -1361,6 +1718,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         noteUnread(`Assignment to nameref variable "${name}"`);
       }
       if (name) {
+        targetState.envRevision += 1;
         if (exportAssigned || targetState.allexport) {
           targetState.exportedVars.add(name);
         }
@@ -1456,6 +1814,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     target: ShellWord,
     isInlineFlagValue = false,
     honorCdpath = false,
+    physical = true,
   ): void => {
     state.mutations += 1;
     if (state.exitedEarly || state.cwdBuiltinsOpaque) {
@@ -1489,12 +1848,44 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         state.cwdOpaque = true;
         return;
       }
-      state.cwd = classified.resolved;
+      const logicalDest = target.raw === '~' ? homeDir : resolve(homeDir, target.value.slice(2));
+      const physicalDest = classified.resolved;
+      if (!physical) {
+        const physicalOfLogical = resolvePathFollowSymlinks('/', logicalDest);
+        if (physicalOfLogical !== physicalDest) {
+          state.cwd = physicalOfLogical;
+          state.logicalCwd = logicalDest;
+          state.cwdOpaque = true;
+          return;
+        }
+        state.cwd = physicalDest;
+        state.logicalCwd = logicalDest;
+        state.cwdOpaque = false;
+        return;
+      }
+      state.cwd = physicalDest;
+      state.logicalCwd = physicalDest;
       state.cwdOpaque = false;
       return;
     }
     if (classified.kind === 'absolute') {
-      state.cwd = classified.resolved;
+      const logicalDest = resolve('/', target.value);
+      const physicalDest = classified.resolved;
+      if (!physical) {
+        const physicalOfLogical = resolvePathFollowSymlinks('/', logicalDest);
+        if (physicalOfLogical !== physicalDest) {
+          state.cwd = physicalOfLogical;
+          state.logicalCwd = logicalDest;
+          state.cwdOpaque = true;
+          return;
+        }
+        state.cwd = physicalDest;
+        state.logicalCwd = logicalDest;
+        state.cwdOpaque = false;
+        return;
+      }
+      state.cwd = physicalDest;
+      state.logicalCwd = physicalDest;
       state.cwdOpaque = false;
       return;
     }
@@ -1511,10 +1902,23 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       return;
     }
     // Only advance concrete `cwd` if `cwd` is known; never clear `cwdOpaque`.
-    // Follow symlinks component-by-component BEFORE `..` so `cd -P /workspace/link && cd ..`
-    // and `cd /workspace/link && ls ..` track the physical kernel directory accurately.
     if (!state.cwdOpaque) {
-      state.cwd = resolvePathFollowSymlinks(state.cwd, classified.value);
+      const physicalDest = resolvePathFollowSymlinks(state.cwd, classified.value);
+      if (!physical) {
+        const logicalDest = resolve(state.logicalCwd, classified.value);
+        const physicalOfLogical = resolvePathFollowSymlinks('/', logicalDest);
+        if (physicalOfLogical !== physicalDest) {
+          state.cwd = physicalOfLogical;
+          state.logicalCwd = logicalDest;
+          state.cwdOpaque = true;
+          return;
+        }
+        state.cwd = physicalDest;
+        state.logicalCwd = logicalDest;
+      } else {
+        state.cwd = physicalDest;
+        state.logicalCwd = physicalDest;
+      }
     }
   };
 
@@ -1586,7 +1990,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         return;
       }
     } else {
-      const visitKey = `${resolved}\0${state.cwd}\0${state.cwdOpaque ? '1' : '0'}\0${pipedStdin ? '1' : '0'}`;
+      const visitKey = `${resolved}\0${state.cwd}\0${state.cwdOpaque ? '1' : '0'}\0${pipedStdin ? '1' : '0'}\0${state.mutations}\0${state.envRevision}`;
       if (visitedScripts.has(visitKey)) return;
       visitedScripts.add(visitKey);
     }

@@ -1090,6 +1090,21 @@ function removeRecurrenceOverrideFromIcs(
   return { kind: 'put', icsData: outLines.join('\r\n') };
 }
 
+function normalizeCalendarSessionId(
+  sessionId?: string,
+  opts?: { readonly rejectBlank?: boolean | undefined },
+): string | undefined {
+  if (sessionId === undefined) return undefined;
+  const trimmed = sessionId.trim();
+  if (!trimmed) {
+    if (opts?.rejectBlank) {
+      throw new Error('sessionId cannot be empty or whitespace-only.');
+    }
+    return undefined;
+  }
+  return trimmed;
+}
+
 export class CalendarStore {
   readonly accounts: CalendarAccountRegistry;
 
@@ -1291,10 +1306,11 @@ export class CalendarStore {
   }
 
   private recordReadExposure(ev: CalendarEventRecord, sessionId?: string): void {
-    if (!sessionId) return;
+    const cleanSessionId = normalizeCalendarSessionId(sessionId);
+    if (!cleanSessionId) return;
     if (ev.untrustedExternal || ev.organizer) {
       const origin = ev.organizer ? `calendar:${ev.organizer}` : `calendar:${ev.calendarId}`;
-      this.options?.exposure?.record(sessionId, 'calendar', origin);
+      this.options?.exposure?.record(cleanSessionId, 'calendar', origin);
       const taintText = [
         ev.title,
         ev.location,
@@ -1302,7 +1318,7 @@ export class CalendarStore {
         ev.organizer,
         ...(ev.attendees ?? []).flatMap((a) => [a.name, a.email]),
       ].filter(Boolean).join('\n');
-      this.options?.taintLedger?.recordRead(sessionId, 'calendar', origin, taintText);
+      this.options?.taintLedger?.recordRead(cleanSessionId, 'calendar', origin, taintText);
     }
   }
 
@@ -2457,13 +2473,14 @@ export function createCalendarModule(
       requireStore();
       // H-25: Fail closed — ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId?.trim() ?? '';
+        const clean = normalizeCalendarSessionId(sessionId, { rejectBlank: true });
+        const normalized = clean ?? '';
         if (options?.isNonOwnerSession?.(normalized)) {
           throw new Error(
             `Refused ${method}: non-owner / peer-exposed session${normalized ? ` "${normalized}"` : ''} cannot access private owner calendar.`,
           );
         }
-        return normalized || undefined;
+        return clean;
       };
       ctx.registerRpc({
         method: 'calendar.upsert',
@@ -2725,14 +2742,15 @@ export function createCalendarModule(
         activityLabel: (input) => `Checking calendar ${(input as { fromIso?: string }).fromIso ?? ''}`,
         execute: async (input, toolCtx) => {
           const active = requireStore();
-          if (options?.isNonOwnerSession?.((toolCtx?.sessionId ?? '').trim())) {
+          const sid = normalizeCalendarSessionId(toolCtx?.sessionId);
+          if (options?.isNonOwnerSession?.(sid ?? '')) {
             return {
               output: 'Refused calendar_range: non-owner / peer-exposed session cannot read private owner data.',
               isError: true,
             };
           }
           const p = input as { fromIso: string; toIso: string };
-          const evs = active.range(p.fromIso, p.toIso, undefined, 500, toolCtx.sessionId);
+          const evs = active.range(p.fromIso, p.toIso, undefined, 500, sid);
           return {
             output: evs.map((e) => `- ${e.startIso} → ${e.endIso}: ${e.title}${e.location ? ` (${e.location})` : ''}`).join('\n') || '(no events)',
             detail: `${evs.length} events`,
@@ -2755,7 +2773,7 @@ export function createCalendarModule(
         activityLabel: (input) => `Scheduling ${redactLocalText((input as { title?: string }).title ?? 'event', options?.getExtraSecrets?.())}`,
         execute: async (input, toolCtx) => {
           const active = requireStore();
-          const sid = (toolCtx?.sessionId ?? '').trim();
+          const sid = normalizeCalendarSessionId(toolCtx?.sessionId) ?? '';
           if (options?.isNonOwnerSession?.(sid)) {
             return {
               output: 'Refused calendar_upsert: non-owner / peer-exposed session cannot modify private owner calendar.',

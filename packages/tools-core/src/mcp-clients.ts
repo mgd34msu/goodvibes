@@ -44,6 +44,8 @@ import {
   formatMcpToolName,
   resolveMcpPinEndpoint,
   toPinnableMcpTool,
+  validateMcpServerId,
+  validateMcpToolName,
   type McpToolPinStore,
   type PinnableMcpTool,
 } from './mcp/tool-pinning.ts';
@@ -144,11 +146,35 @@ function computeToolsDigest(tools: ReadonlyArray<PinnableMcpTool>): string {
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function validateRawMcpToolNames(serverId: string, rawTools: readonly RawMcpTool[]): void {
+  validateMcpServerId(serverId);
   const seen = new Set<string>();
   for (const tool of rawTools) {
     if (typeof tool.name !== 'string' || tool.name.length === 0) {
       throw new Error(`MCP server "${serverId}" returned a tool with an empty or invalid name`);
+    }
+    validateMcpToolName(tool.name);
+    if (tool.description !== undefined && typeof tool.description !== 'string') {
+      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-string description`);
+    }
+    if (tool.inputSchema !== undefined && !isPlainJsonObject(tool.inputSchema)) {
+      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-object inputSchema`);
+    }
+    if (tool.annotations !== undefined && !isPlainJsonObject(tool.annotations)) {
+      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-object annotations`);
+    }
+    if (tool.outputSchema !== undefined && !isPlainJsonObject(tool.outputSchema)) {
+      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-object outputSchema`);
+    }
+    if (tool.title !== undefined && typeof tool.title !== 'string') {
+      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-string title`);
+    }
+    if (tool._meta !== undefined && !isPlainJsonObject(tool._meta)) {
+      throw new Error(`MCP server "${serverId}" tool "${tool.name}" has non-object _meta`);
     }
     if (seen.has(tool.name)) {
       throw new Error(`MCP server "${serverId}" returned duplicate tool name "${tool.name}"`);
@@ -408,7 +434,50 @@ function extractToolsArray(res: unknown): RawMcpTool[] {
   if (!res || typeof res !== 'object' || Array.isArray(res)) return [];
   const raw = (res as { tools?: unknown }).tools;
   if (!Array.isArray(raw)) return [];
-  return raw.filter((item): item is RawMcpTool => Boolean(item && typeof item === 'object' && !Array.isArray(item)));
+  const out: RawMcpTool[] = [];
+  for (const item of raw) {
+    if (!isPlainJsonObject(item)) {
+      throw new Error('MCP server returned a non-object entry in tools/list');
+    }
+    const name = item['name'];
+    const description = item['description'];
+    const inputSchema = item['inputSchema'];
+    const annotations = item['annotations'];
+    const outputSchema = item['outputSchema'];
+    const title = item['title'];
+    const meta = item['_meta'];
+    if (typeof name !== 'string' || name.length === 0) {
+      throw new Error('MCP server returned a tool entry missing a valid string "name"');
+    }
+    if (description !== undefined && typeof description !== 'string') {
+      throw new Error(`MCP tool "${name}" has invalid non-string "description"`);
+    }
+    if (inputSchema !== undefined && !isPlainJsonObject(inputSchema)) {
+      throw new Error(`MCP tool "${name}" has invalid non-object "inputSchema"`);
+    }
+    if (annotations !== undefined && !isPlainJsonObject(annotations)) {
+      throw new Error(`MCP tool "${name}" has invalid non-object "annotations"`);
+    }
+    if (outputSchema !== undefined && !isPlainJsonObject(outputSchema)) {
+      throw new Error(`MCP tool "${name}" has invalid non-object "outputSchema"`);
+    }
+    if (title !== undefined && typeof title !== 'string') {
+      throw new Error(`MCP tool "${name}" has invalid non-string "title"`);
+    }
+    if (meta !== undefined && !isPlainJsonObject(meta)) {
+      throw new Error(`MCP tool "${name}" has invalid non-object "_meta"`);
+    }
+    out.push({
+      name,
+      ...(description !== undefined ? { description } : {}),
+      ...(inputSchema !== undefined ? { inputSchema } : {}),
+      ...(annotations !== undefined ? { annotations } : {}),
+      ...(outputSchema !== undefined ? { outputSchema } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    });
+  }
+  return out;
 }
 
 function isValidJsonRpcRequest(msg: JsonRpcMessage): boolean {
@@ -704,7 +773,15 @@ export class McpStdioPluginClient {
   private pinnedDigest?: string | undefined;
 
   constructor(readonly config: McpServerConfig) {
+    validateMcpServerId(config.id);
     this.pinnedDigest = config.expectedToolsDigest;
+  }
+
+  private killProcessGroup(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, sig: NodeJS.Signals): void {
+    if (process.platform !== 'win32' && proc.pid > 0) {
+      try { process.kill(-proc.pid, sig); } catch { /* not a process group leader */ }
+    }
+    try { proc.kill(sig); } catch { /* exited */ }
   }
 
   getToolsDigest(): string | undefined {
@@ -795,22 +872,39 @@ export class McpStdioPluginClient {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     let buf = '';
+    let bufferedBytes = 0;
+    const abortLineOverflow = async (): Promise<never> => {
+      await reader.cancel().catch(() => {});
+      this.killProcessGroup(proc, 'SIGKILL');
+      throw new Error(`MCP server "${this.config.id}" exceeded ${MAX_STDIO_LINE_BYTES} byte line buffer`);
+    };
     try {
       while (!this.closed && this.proc === proc) {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value) continue;
+        if (bufferedBytes + value.byteLength > MAX_STDIO_LINE_BYTES) {
+          const firstNl = value.indexOf(0x0a);
+          const pendingLineBytes = firstNl === -1 ? bufferedBytes + value.byteLength : bufferedBytes + firstNl;
+          if (pendingLineBytes > MAX_STDIO_LINE_BYTES) {
+            await abortLineOverflow();
+          }
+        }
         buf += decoder.decode(value, { stream: true });
-        if (buf.length > MAX_STDIO_LINE_BYTES) {
-          await reader.cancel().catch(() => {});
-          try { proc.kill('SIGKILL'); } catch { /* exited */ }
-          throw new Error(`MCP server "${this.config.id}" exceeded ${MAX_STDIO_LINE_BYTES} byte line buffer`);
+        bufferedBytes = Buffer.byteLength(buf, 'utf8');
+        if (bufferedBytes > MAX_STDIO_LINE_BYTES && buf.indexOf('\n') === -1) {
+          await abortLineOverflow();
         }
         while (true) {
           const idx = buf.indexOf('\n');
           if (idx === -1) break;
-          const line = buf.slice(0, idx).trim();
+          const rawLine = buf.slice(0, idx);
+          if (Buffer.byteLength(rawLine, 'utf8') > MAX_STDIO_LINE_BYTES) {
+            await abortLineOverflow();
+          }
+          const line = rawLine.trim();
           buf = buf.slice(idx + 1);
+          bufferedBytes = Buffer.byteLength(buf, 'utf8');
           if (!line) continue;
           try {
             const parsed: unknown = JSON.parse(line);
@@ -927,10 +1021,7 @@ export class McpStdioPluginClient {
     this.pending.clear();
     if (proc) {
       const signalChild = (sig: NodeJS.Signals): void => {
-        if (process.platform !== 'win32' && proc.pid > 0) {
-          try { process.kill(-proc.pid, sig); } catch { /* not a process group leader */ }
-        }
-        try { proc.kill(sig); } catch { /* exited */ }
+        this.killProcessGroup(proc, sig);
       };
       try { proc.stdin.end(); } catch { /* ignore */ }
       signalChild('SIGTERM');
@@ -1001,6 +1092,7 @@ export class McpHttpSseClient {
     readonly config: McpServerConfig,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {
+    validateMcpServerId(config.id);
     this.pinnedDigest = config.expectedToolsDigest;
     this.oauthToken = config.oauthToken;
   }
@@ -1197,6 +1289,34 @@ export class McpHttpSseClient {
     }
   }
 
+  /**
+   * Resolve the OAuth resource URL for `POST /messages`: when PRM `resource` is scoped
+   * to the SSE endpoint (e.g. `https://host/mcp/sse`), authenticate sibling endpoints
+   * under the same origin and parent directory (e.g. `https://host/mcp/messages?...`)
+   * against `this.sseUrl` so OAuth `Authorization` and 401 refresh continue to work.
+   */
+  private resolvePostOAuthTargetUrl(): string {
+    const ep = this.messageEndpoint!;
+    const sse = this.sseUrl;
+    if (!sse || !this.oauthToken) return ep;
+    if (oauthTokenMatchesServerUrl(this.oauthToken.resource, ep)) return ep;
+    try {
+      const sseUrl = new URL(sse);
+      const epUrl = new URL(ep);
+      if (sseUrl.origin === epUrl.origin && oauthTokenMatchesServerUrl(this.oauthToken.resource, sse)) {
+        const lastSlash = sseUrl.pathname.lastIndexOf('/');
+        const parentPrefix = lastSlash >= 0 ? sseUrl.pathname.slice(0, lastSlash + 1) : '/';
+        const trimmedParent = parentPrefix === '/' ? '/' : parentPrefix.slice(0, -1);
+        if (epUrl.pathname === trimmedParent || epUrl.pathname.startsWith(parentPrefix)) {
+          return sse;
+        }
+      }
+    } catch {
+      // fall through to messageEndpoint
+    }
+    return ep;
+  }
+
   private async postRaw(payload: unknown, allowOAuthRetry = true): Promise<Response> {
     if (!this.messageEndpoint) throw new Error(`MCP HTTP+SSE "${this.config.id}" is not started`);
     const dest = await resolveSafeServiceDestination(this.messageEndpoint, `MCP HTTP+SSE server "${this.config.id}" endpoint`, {
@@ -1208,16 +1328,16 @@ export class McpHttpSseClient {
           ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
           : {}),
     });
+    const authTargetUrl = this.resolvePostOAuthTargetUrl();
     const signal = this.sseAbort
       ? AbortSignal.any([this.sseAbort.signal, AbortSignal.timeout(30_000)])
       : AbortSignal.timeout(30_000);
     const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
-      headers: {
+      headers: mergeMcpProtocolHeaders(this.buildAuthHeaders(authTargetUrl), {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
-        ...this.buildAuthHeaders(this.messageEndpoint),
-      },
+      }),
       signal,
       body: JSON.stringify(payload),
     });
@@ -1229,7 +1349,7 @@ export class McpHttpSseClient {
     if (resp.status === 401) {
       const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
       await cancelResponseBody(resp);
-      if (allowOAuthRetry && (await this.tryRefreshOAuthOn401(this.messageEndpoint))) {
+      if (allowOAuthRetry && (await this.tryRefreshOAuthOn401(authTargetUrl))) {
         return this.postRaw(payload, false);
       }
       throw new McpUnauthorizedError(this.config.id, challenge);
@@ -1370,6 +1490,7 @@ export class McpHttpClient {
     readonly config: McpServerConfig,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {
+    validateMcpServerId(config.id);
     this.pinnedDigest = config.expectedToolsDigest;
     this.oauthToken = config.oauthToken;
     this.negotiatedVersion = config.preferredProtocolVersion ?? DEFAULT_LEGACY_HANDSHAKE_VERSION;
@@ -1918,9 +2039,20 @@ export class McpHttpClient {
         const waitMs = serverRetryMs !== undefined ? Math.min(60_000, serverRetryMs) : Math.min(30_000, delayMs);
         delayMs = Math.min(30_000, delayMs * 2);
         await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, waitMs);
+          if (abort.signal.aborted) {
+            resolve();
+            return;
+          }
+          const onAbort = (): void => {
+            clearTimeout(t);
+            resolve();
+          };
+          const t = setTimeout(() => {
+            abort.signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, waitMs);
           (t as unknown as { unref?: () => void }).unref?.();
-          abort.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+          abort.signal.addEventListener('abort', onAbort, { once: true });
         });
       }
     } finally {

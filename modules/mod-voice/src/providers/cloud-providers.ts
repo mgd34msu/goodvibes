@@ -69,6 +69,58 @@ function sanitizeVoiceAudioMimeType(raw?: string): string {
   return candidate;
 }
 
+export function audioFilenameForMimeType(rawMime?: string): string {
+  const base = rawMime?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  switch (base) {
+    case 'audio/webm':
+    case 'video/webm':
+      return 'audio.webm';
+    case 'audio/ogg':
+    case 'audio/opus':
+      return 'audio.ogg';
+    case 'audio/mp4':
+    case 'video/mp4':
+    case 'audio/m4a':
+    case 'audio/x-m4a':
+      return 'audio.m4a';
+    case 'audio/mpeg':
+    case 'audio/mp3':
+      return 'audio.mp3';
+    case 'audio/flac':
+    case 'audio/x-flac':
+      return 'audio.flac';
+    case 'audio/wav':
+    case 'audio/wave':
+    case 'audio/x-wav':
+    default:
+      return 'audio.wav';
+  }
+}
+
+export function googleSttEncodingForMimeType(rawMime?: string): string | undefined {
+  const base = rawMime?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  switch (base) {
+    case 'audio/webm':
+    case 'video/webm':
+      return 'WEBM_OPUS';
+    case 'audio/ogg':
+    case 'audio/opus':
+      return 'OGG_OPUS';
+    case 'audio/flac':
+    case 'audio/x-flac':
+      return 'FLAC';
+    case 'audio/mpeg':
+    case 'audio/mp3':
+      return 'MP3';
+    case 'audio/amr':
+      return 'AMR';
+    case 'audio/amr-wb':
+      return 'AMR_WB';
+    default:
+      return undefined;
+  }
+}
+
 function assertResolvedCloudApiKey(apiKey: string, label: string): string {
   const trimmed = apiKey.trim();
   if (!trimmed || /[\r\n\0]/.test(trimmed) || UNRESOLVED_CLOUD_SECRET_REF_RE.test(trimmed)) {
@@ -284,6 +336,7 @@ export async function synthesizeGoogleCloud(params: {
 export async function transcribeGoogleCloud(params: {
   readonly apiKey: string;
   readonly audioBase64: string;
+  readonly mimeType?: string | undefined;
   readonly languageCode?: string | undefined;
   readonly fetchImpl?: CloudVoiceFetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -291,6 +344,8 @@ export async function transcribeGoogleCloud(params: {
 }): Promise<{ readonly text: string }> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google Cloud STT API key');
   const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Google Cloud STT');
+  const safeMimeType = params.mimeType !== undefined ? sanitizeVoiceAudioMimeType(params.mimeType) : undefined;
+  const encoding = googleSttEncodingForMimeType(safeMimeType);
   const fetchImpl = params.fetchImpl ?? fetch;
   try {
     const resp = await cloudVoicePost(
@@ -303,7 +358,10 @@ export async function transcribeGoogleCloud(params: {
           'content-type': 'application/json',
         },
         body: JSON.stringify({
-          config: { languageCode: params.languageCode ?? 'en-US' },
+          config: {
+            languageCode: params.languageCode ?? 'en-US',
+            ...(encoding ? { encoding } : {}),
+          },
           audio: { content: cleanB64 },
         }),
         signal: buildVoiceSignal(params.signal),

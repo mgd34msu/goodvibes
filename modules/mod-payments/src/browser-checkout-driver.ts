@@ -214,6 +214,22 @@ export class BrowserCheckoutDriver {
     let sawUnparseableTotalLine = false;
     let labeledTotalMismatch: number | undefined;
 
+    // Strip benign parenthetical label qualifiers like "(2 items)" or "(incl. 8% tax)" when
+    // checking whether a total line still needs next-line lookahead (never stripping parentheticals
+    // that carry a currency symbol, foreign currency, valid monetary value, or unparseable monetary token).
+    const stripBenignLabelQualifiers = (text: string): string =>
+      text.replace(/\([^()]*\)/g, (paren) => {
+        if (
+          /\p{Sc}/u.test(paren)
+          || hasForeignCurrencyAmount(paren, params.decision.currency)
+          || hasUnparseableMonetaryToken(paren, params.decision.currency)
+          || extractMonetaryMinorValues(paren, params.decision.currency).length > 0
+        ) {
+          return paren;
+        }
+        return ' ';
+      });
+
     for (let i = 0; i < bodyLines.length; i += 1) {
       const line = bodyLines[i]!.trim();
       if (!line) continue;
@@ -225,9 +241,13 @@ export class BrowserCheckoutDriver {
 
       const candidateLine = hasPrefixBreakdown ? line.slice(payableAnchor) : line;
       let candidate = candidateLine;
-      if (!/\d/.test(candidate)) {
+      if (!/\d/.test(stripBenignLabelQualifiers(candidate))) {
         let added = 0;
-        for (let j = i + 1; j < bodyLines.length && added < 2 && !/\d/.test(candidate); j += 1) {
+        for (
+          let j = i + 1;
+          j < bodyLines.length && added < 2 && !/\d/.test(stripBenignLabelQualifiers(candidate));
+          j += 1
+        ) {
           const next = bodyLines[j]!.trim();
           if (!next) continue;
           const nextHasNonPayable = nonPayableLineRe.test(next) || standaloneBreakdownLineRe.test(next);
@@ -259,7 +279,7 @@ export class BrowserCheckoutDriver {
           labeledTotalMismatch ??= vals[0]!;
         }
         labeledTotals.push(...vals);
-      } else if (/\d/.test(candidate) || /\p{Sc}/u.test(candidate)) {
+      } else if (/\d/.test(stripBenignLabelQualifiers(candidate)) || /\p{Sc}/u.test(candidate)) {
         sawUnparseableTotalLine = true;
       }
     }
@@ -484,14 +504,26 @@ export class BrowserCheckoutDriver {
     if (this.engine.cardFieldGuard() !== this.redactor) {
       return { status: 'refused', evaluatedBy: 'deterministic', reason: 'Browser CardFieldGuard identity mismatch.' };
     }
-    // H-5: ALWAYS enforce live card-to-window/profile binding whenever a card IS armed on this page,
-    // even if `requireLiveCardFilled: false`, so a filled Card A can never be charged under Window B / Profile B.
+    // H-5: ALWAYS enforce live card-to-window/profile binding whenever live material IS armed on
+    // this page, even if `requireLiveCardFilled: false`, so a filled Card A (or unbound live tab)
+    // can never be charged under Window B / Profile B.
     const binding = this.redactor.getFilledCardBinding?.(sessionId, pageId);
     if (binding && (binding.windowId !== decision.decisionId || binding.profileId !== decision.profileId)) {
       return {
         status: 'refused',
         evaluatedBy: 'deterministic',
         reason: 'Card material armed on this checkout page belongs to a different purchase window or payment profile; run payments.checkout.fillCard for this window first.',
+      };
+    }
+    if (
+      params.requireWindowCardBinding
+      && this.redactor.hasLiveMaterial(sessionId, pageId)
+      && (!binding || binding.windowId !== decision.decisionId || binding.profileId !== decision.profileId)
+    ) {
+      return {
+        status: 'refused',
+        evaluatedBy: 'deterministic',
+        reason: 'Card material armed on this checkout page is not bound to this purchase window and payment profile; run payments.checkout.fillCard for this window first.',
       };
     }
     if (params.requireLiveCardFilled ?? true) {

@@ -219,6 +219,7 @@ export class RemoteAccessService {
       readonly isStepUpRequired?: (() => boolean) | undefined;
       readonly pushDnsLookupFn?: DnsLookupFn | undefined;
       readonly pushRequestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
+      readonly authoritySigningKey?: Uint8Array | string | undefined;
     },
   ) {
     this.secretStore = options?.secretStore;
@@ -271,7 +272,12 @@ export class RemoteAccessService {
       getExtraSecrets: options?.getExtraSecrets,
     });
     this.stepUp = new StepUpService(this.db, this.nowFn, options?.isStepUpRequired, options?.getExtraSecrets);
-    this.authority = new PairingAuthorityStore(this.db, this.nowFn, options?.getExtraSecrets);
+    this.authority = new PairingAuthorityStore(
+      this.db,
+      this.nowFn,
+      options?.getExtraSecrets,
+      options?.authoritySigningKey,
+    );
     this.companionTokens = new CompanionTokenManager(this.db, this.nowFn, options?.getExtraSecrets);
     this.continuations = new NativeContinuationStore(this.db, this.nowFn, options?.getExtraSecrets);
     this.authority.onPairingCodesInvalidated((ev) => {
@@ -1720,6 +1726,8 @@ export function createRemoteAccessModule(
     readonly onRelayIdentityRotated?: (() => void) | undefined;
     readonly resolveWebAuthnPolicy?: (() => { readonly rpId: string; readonly expectedOrigins: readonly string[] }) | undefined;
     readonly isStepUpRequired?: (() => boolean) | undefined;
+    readonly authoritySigningKey?: Uint8Array | string | undefined;
+    readonly trustedAuthorityIds?: readonly string[] | undefined;
   },
 ): GoodVibesModule {
   let service: RemoteAccessService | null = null;
@@ -1731,6 +1739,7 @@ export function createRemoteAccessModule(
         secretStore: options?.secretStore,
         getExtraSecrets: options?.getExtraSecrets,
         isStepUpRequired: options?.isStepUpRequired,
+        authoritySigningKey: options?.authoritySigningKey,
       });
     }
     return service;
@@ -2057,6 +2066,7 @@ export function createRemoteAccessModule(
         inputSchema: z.object({}).optional(),
         handler: async () => {
           assertOwnerOnly('rotate the daemon relay identity');
+          assertNonContinuationCaller('rotate the daemon relay identity');
           const id = await getService().relayIdentity.rotate();
           options?.onRelayIdentityRotated?.();
           return { rendezvousId: id.rendezvousId, publicKeyBase64Url: id.publicKeyBase64Url };
@@ -2437,8 +2447,11 @@ export function createRemoteAccessModule(
         }),
         handler: async (p) => {
           const caller = getCallerPrincipal?.();
-          if (p.passkey !== undefined && caller && caller.kind !== 'owner') {
-            throw new Error('Forbidden: paired devices must complete the WebAuthn registration ceremony (stepup.registration.begin / stepup.registration.complete)');
+          if (p.passkey !== undefined) {
+            assertNonContinuationCaller('register passkey credentials');
+            if (caller && caller.kind !== 'owner') {
+              throw new Error('Forbidden: paired devices must complete the WebAuthn registration ceremony (stepup.registration.begin / stepup.registration.complete)');
+            }
           }
           return getService().completePairingHandoff({
             ...p,
@@ -2532,7 +2545,13 @@ export function createRemoteAccessModule(
         }),
         handler: async (p) => {
           assertOwnerOnly('apply pairing authority snapshots');
-          const res = getService().authority.applySnapshot(p as PairingAuthoritySnapshot);
+          assertNonContinuationCaller('apply pairing authority snapshots');
+          const res = getService().authority.applySnapshot(
+            p as PairingAuthoritySnapshot,
+            options?.trustedAuthorityIds !== undefined
+              ? { trustedAuthorityIds: options.trustedAuthorityIds }
+              : undefined,
+          );
           if (res.relayCodesRevoked > 0 || res.revocationsPropagated.length > 0) {
             options?.onRelayCodeRevoked?.({});
           }
@@ -2546,6 +2565,7 @@ export function createRemoteAccessModule(
         inputSchema: z.object({ surface: z.string().min(1), peerId: z.string().optional() }),
         handler: async (p) => {
           assertOwnerOnly('mint companion operator tokens');
+          assertNonContinuationCaller('mint companion operator tokens');
           return getService().companionTokens.mint(p);
         },
       });
@@ -2556,6 +2576,7 @@ export function createRemoteAccessModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           assertOwnerOnly('rotate companion operator tokens');
+          assertNonContinuationCaller('rotate companion operator tokens');
           return getService().companionTokens.rotate(p.id);
         },
       });

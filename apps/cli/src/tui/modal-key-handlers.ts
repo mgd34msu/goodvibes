@@ -10,6 +10,7 @@ import {
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertWithinWorkspace, runContained, runInteractiveTtyCommand } from '@goodvibes/sandbox';
+import { mcpOAuthSecretKey } from '@goodvibes/tools-core';
 import type { ResourceInspectorModalKind, WorkspaceModalKind } from '../commands.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { parseEditorCommand } from './composer.ts';
@@ -676,9 +677,9 @@ function checkOrArmModalConfirm(wm: ActiveWorkspaceModal, key: string): boolean 
 }
 
 function clearModalConfirm(wm: ActiveWorkspaceModal): boolean {
-  const had = modalConfirmMap.has(wm);
+  const cur = modalConfirmMap.get(wm);
   modalConfirmMap.delete(wm);
-  return had;
+  return cur !== undefined && Date.now() <= cur.expiresAt;
 }
 
 function bumpMcpFormGen(wm: ActiveWorkspaceModal): number {
@@ -984,8 +985,7 @@ export function handleWorkspaceModalKey(
       return;
     }
     if (
-      (wm.kind === 'permissions' || wm.kind === 'providers' || wm.kind === 'bookmarks' || wm.kind === 'inspector' || wm.kind === 'changes')
-      && !(ev.ctrl && ev.name === 'c')
+      !(ev.ctrl && ev.name === 'c')
       && clearModalConfirm(wm)
     ) {
       if ('statusNotice' in wm) {
@@ -1875,12 +1875,14 @@ export function handleWorkspaceModalKey(
                   `Cannot verify vault credentials for "${editingId}" before renaming; refusing destructive rename`,
                 );
               }
-              const oauthSuffix = editingId.toUpperCase().replace(/[^A-Z0-9]/g, '_');
+              const expectedOAuthKey = mcpOAuthSecretKey(editingId);
+              const legacyOAuthKey = `GOODVIBES_MCP_OAUTH_${editingId.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
               const hasOldSecrets = secretsRes.secrets.some(
                 (s) =>
                   s.key === `mcp.${editingId}.headers`
                   || s.key === `mcp.${editingId}.env`
-                  || s.key === `GOODVIBES_MCP_OAUTH_${oauthSuffix}`,
+                  || s.key === expectedOAuthKey
+                  || s.key === legacyOAuthKey,
               );
               if (hasOldSecrets) {
                 throw new Error(
@@ -2317,6 +2319,24 @@ export function handleWorkspaceModalKey(
               // Guard against stale OAuth callbacks hijacking another active OAuth flow or switching
               // out of `set-key` mode (which would leak subsequent API key keystrokes into `wm.query`!).
               const stillSameOAuthFlow = wm.mode === 'oauth-pending' && wm.oauthInfo?.flowId === flowId;
+              if (res.status === 'pending') {
+                if (stillSameOAuthFlow) {
+                  wm.statusNotice = res.message ?? `Code submitted for ${oi.provider}; waiting for sign-in confirmation…`;
+                  actions.renderNow();
+                }
+                return;
+              }
+              if (res.status !== 'authorized') {
+                if (stillSameOAuthFlow) {
+                  actions.cancelSubscriptionAuth(false);
+                  wm.mode = 'browse';
+                  wm.oauthInfo = undefined;
+                  wm.codeDraft = '';
+                  wm.statusNotice = `Sign-in failed: ${res.message ?? `unexpected status "${res.status}"`}`;
+                  actions.renderNow();
+                }
+                return;
+              }
               if (stillSameOAuthFlow) {
                 actions.cancelSubscriptionAuth(false);
                 wm.mode = 'browse';
@@ -2811,7 +2831,9 @@ export function handleWorkspaceModalKey(
       wm.statusNotice = undefined;
       actions.renderNow();
     } else if ((nav === 'choose' || ev.name === 'return') && focused) {
-      clearModalConfirm(wm);
+      if (wm.resourceKind !== 'checkpoints') {
+        clearModalConfirm(wm);
+      }
       const hostGen = tui.hostGen;
       if (wm.resourceKind === 'schedules') {
         const nextEnabled = focused.status !== 'ok';
@@ -2886,7 +2908,13 @@ export function handleWorkspaceModalKey(
           }
           setModalInFlight(wm, opKey, true);
           actions.closeModal(null);
-          void tui.client.call('git.checkpoint.restore', { cwd: tui.cwd, checkpoint: target })
+          const st = tui.client.getState();
+          const activeSess = st.sessions.find((s) => s.id === tui.activeSessionId);
+          const activeProj = activeSess?.projectId
+            ? st.projects.find((p) => p.id === activeSess.projectId)
+            : undefined;
+          const restoreCwd = activeSess?.worktreePath ?? activeProj?.path ?? tui.cwd;
+          void tui.client.call('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
             .then(() => {
               if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`Restored checkpoint ${target.id}`);
             })

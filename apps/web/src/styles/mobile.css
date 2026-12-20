@@ -5,7 +5,42 @@
 }
 
 @media (max-width: 900px) {
-  .gv-model-picker-steps { grid-template-columns: 1fr; }
+  .gv-model-picker-modal {
+    max-height: 92dvh;
+    overflow-y: auto;
+  }
+
+  .gv-model-picker-steps {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(110px, 1fr) minmax(140px, 1.3fr);
+    min-height: 0;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .gv-model-col:first-child {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .gv-artifacts-modal {
+    width: min(calc(100vw - 24px), 920px);
+    max-height: 92dvh;
+    padding: 14px;
+  }
+
+  .gv-artifacts-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    overflow-y: auto;
+  }
+
+  .gv-artifacts-list {
+    max-height: 150px;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 8px;
+  }
+
   .gv-shell,
   .gv-shell.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
 

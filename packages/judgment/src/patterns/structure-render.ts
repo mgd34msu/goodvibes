@@ -27,7 +27,18 @@ const literal = (text: string): string =>
 
 /** A code fence longer than any run of backticks inside the code, so the code cannot close it early. */
 function fenceFor(lines: readonly string[]): string {
-  const longestRun = Math.max(0, ...lines.flatMap((line) => line.match(/`+/g) ?? []).map((run) => run.length));
+  let longestRun = 0;
+  for (const line of lines) {
+    let run = 0;
+    for (let i = 0; i < line.length; i += 1) {
+      if (line.charCodeAt(i) === 96 /* '`' */) {
+        run += 1;
+        if (run > longestRun) longestRun = run;
+      } else {
+        run = 0;
+      }
+    }
+  }
   return '`'.repeat(Math.max(3, longestRun + 1));
 }
 

@@ -10,6 +10,8 @@ import {
   expandShellBraces,
   extractArithmeticExprsFromWord,
   extractCompoundArraySubscripts,
+  extractEmbeddedSubstitutions,
+  extractNamedFdRedirectParts,
   extractPromptTransformVars,
   extractUnquotedHeredocSubstitutions,
   findAnsiCQuoteClose,
@@ -422,6 +424,30 @@ export function walkShellCommand(
                 }
                 if (state.allexport) {
                   state.exportedVars.add(loopVar.value);
+                  state.envRevision += 1;
+                }
+                if (state.namerefs.has(loopVar.value)) {
+                  if (inIdx >= 1) {
+                    for (const hw of node.headerWords.slice(inIdx + 1)) {
+                      scanArraySubscripts(hw.value, hw.raw, state, depth);
+                    }
+                  }
+                  markDynamicVarMutation(state);
+                  noteUnread(`Loop variable "${loopVar.value}" is a nameref`);
+                }
+                if (state.integers.has(loopVar.value)) {
+                  if (inIdx >= 1 && inIdx + 1 < node.headerWords.length) {
+                    for (const hw of node.headerWords.slice(inIdx + 1)) {
+                      inspectArithmeticExpr(hw.value, state, depth);
+                      if (hw.built || hw.value.includes('$') || hw.value.includes('`') || hw.hasUnquotedGlob || hw.hasUnquotedBrace) {
+                        markDynamicVarMutation(state);
+                        noteUnread(`Dynamic arithmetic assignment to integer ${node.keyword} variable "${loopVar.value}"`);
+                      }
+                    }
+                  } else if (inIdx < 0) {
+                    markDynamicVarMutation(state);
+                    noteUnread(`Dynamic positional-parameter arithmetic assignment to integer ${node.keyword} variable "${loopVar.value}"`);
+                  }
                 }
                 if (loopVar.value === 'CDPATH') {
                   state.cdpathSet = true;
@@ -435,6 +461,18 @@ export function walkShellCommand(
                 } else if (loopVar.value === 'PATH') {
                   state.pathMutated = true;
                   state.mutations += 1;
+                } else if (loopVar.value === 'BASH_ENV' || loopVar.value === 'ENV') {
+                  if (inIdx >= 1 && inIdx + 1 < node.headerWords.length) {
+                    for (const hw of node.headerWords.slice(inIdx + 1)) {
+                      if (hw.value.length > 0 || hw.built) {
+                        state.bashEnvWords.push(hw);
+                      }
+                    }
+                  } else if (inIdx < 0) {
+                    state.bashEnvWords.push({ raw: '"$@"', value: '', built: true, substitutions: [] });
+                  }
+                  state.mutations += 1;
+                  state.envRevision += 1;
                 }
               }
               if (node.keyword === 'select') {
@@ -443,6 +481,11 @@ export function walkShellCommand(
                 state.opaqueVars.add('REPLY');
                 if (state.allexport) {
                   state.exportedVars.add('REPLY');
+                  state.envRevision += 1;
+                }
+                if (state.integers.has('REPLY') || state.namerefs.has('REPLY')) {
+                  markDynamicVarMutation(state);
+                  noteUnread('select assigns runtime input to integer/nameref REPLY variable');
                 }
               }
             }
@@ -585,6 +628,27 @@ export function walkShellCommand(
         }
         if (state.allexport) {
           state.exportedVars.add(varName);
+          state.envRevision += 1;
+        }
+        if (state.namerefs.has(varName)) {
+          if (!unclosed && rhs.length > 0) {
+            scanArraySubscripts(parseShellWord(rhs).value, rhs, state, depth);
+          }
+          markDynamicVarMutation(state);
+          noteUnread(`Parameter default assignment targets nameref variable "${varName}"`);
+        }
+        if (state.integers.has(varName)) {
+          if (unclosed) {
+            markDynamicVarMutation(state);
+            noteUnread(`Unclosed parameter default arithmetic assignment to integer variable "${varName}"`);
+          } else {
+            const rhsWord = parseShellWord(rhs);
+            inspectArithmeticExpr(rhsWord.value, state, depth);
+            if (rhsWord.built || rhsWord.value.includes('$') || rhsWord.value.includes('`')) {
+              markDynamicVarMutation(state);
+              noteUnread(`Dynamic parameter default arithmetic assignment to integer variable "${varName}"`);
+            }
+          }
         }
         if (varName === 'CDPATH') {
           state.cdpathSet = true;
@@ -606,6 +670,7 @@ export function walkShellCommand(
             if (rhs.length > 0 || rhsWord.built) {
               state.bashEnvWords.push(rhsWord);
               state.mutations += 1;
+              state.envRevision += 1;
             }
           } else {
             state.bashEnvWords.push({
@@ -615,6 +680,7 @@ export function walkShellCommand(
               substitutions: [],
             });
             state.mutations += 1;
+            state.envRevision += 1;
           }
         }
       };
@@ -766,16 +832,51 @@ export function walkShellCommand(
 
   const inspectRedirectsForSubstitutions = (redirects: readonly ShellRedirect[], state: WalkState, depth: number): void => {
     for (const r of redirects) {
-      // Bash named fd redirection `{var}>file` assigns the allocated fd number to `var`.
-      const namedFdMatch = /^\{([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\}/.exec(r.operator);
-      if (namedFdMatch) {
-        const fdVar = namedFdMatch[1]!;
+      // Bash named fd redirection `{var}>file` / `{arr[expr]}>file` assigns the allocated fd number to `var`
+      // and evaluates `[expr]` in arithmetic context (executing embedded `$(...)`/backticks and indirections).
+      const namedFd = extractNamedFdRedirectParts(r.operator);
+      if (namedFd) {
+        const fdVar = namedFd.varName;
         allAssignments.push(`${fdVar}=`);
+        state.opaqueVars.add(fdVar);
+        if (state.allexport) {
+          state.exportedVars.add(fdVar);
+          state.envRevision += 1;
+        }
         if (fdVar === 'CDPATH') { state.cdpathSet = true; state.mutations += 1; }
         else if (fdVar === 'HOME') { state.homeMutated = true; state.mutations += 1; }
         else if (fdVar === 'DIRSTACK') { markOpaqueControlFlow(state); state.mutations += 1; }
         else if (fdVar === 'PATH') { state.pathMutated = true; state.mutations += 1; }
         else if (fdVar === 'IFS') { state.mutations += 1; }
+        else if (fdVar === 'BASH_ENV' || fdVar === 'ENV') {
+          state.bashEnvWords.push({ raw: r.operator, value: '', built: true, substitutions: [] });
+          state.mutations += 1;
+          state.envRevision += 1;
+        }
+        if (state.namerefs.has(fdVar)) {
+          markDynamicVarMutation(state);
+          noteUnread(`Named-FD redirection targets nameref variable "${fdVar}"`);
+        }
+        if (namedFd.rawSubscript !== undefined) {
+          const subWord = parseShellWord(namedFd.rawSubscript);
+          const subs: string[] = [...subWord.substitutions];
+          const overflow = { truncated: false };
+          extractEmbeddedSubstitutions(subWord.value, subs, 0, false, overflow);
+          if (overflow.truncated) {
+            noteUnread(`Named-FD subscript "${namedFd.rawSubscript.slice(0, 80)}" exceeded substitution scan limit`);
+          }
+          for (const sub of subs) {
+            const subState = cloneWalkState(state);
+            walkText(sub, subState, depth + 1);
+            mergeFilesystemWrites(state, subState);
+          }
+          inspectArithmeticExpr(subWord.value, state, depth);
+          scanArraySubscripts(`${fdVar}[${subWord.value}]`, `${fdVar}[${namedFd.rawSubscript}]`, state, depth);
+          if (subWord.built || subWord.value.includes('$') || subWord.value.includes('`')) {
+            markDynamicVarMutation(state);
+            noteUnread(`Dynamic named-FD array subscript "${r.operator.slice(0, 80)}"`);
+          }
+        }
       }
       inspectWordsForSubstitutions([r.target], state, depth);
     }
@@ -796,34 +897,43 @@ export function walkShellCommand(
     }
 
     let effectiveWords = words;
-    const initialHead = words[0]!;
-    if (initialHead.hasUnquotedBrace && !initialHead.built) {
-      const expanded = expandShellBraces(initialHead.value, 16);
-      if (expanded.truncated) {
-        noteUnread(`Brace-expanded program name "${initialHead.value}" exceeded expansion cap`);
-      }
-      if (expanded.values.length === 1 && expanded.values[0] !== initialHead.value) {
-        effectiveWords = [
-          { ...initialHead, value: expanded.values[0]!, hasUnquotedBrace: false },
-          ...words.slice(1),
-        ];
-      } else if (expanded.values.length > 1) {
-        for (const cand of expanded.values) {
-          const branchState = cloneWalkState(state);
-          walkProgramWords(
-            [{ ...initialHead, value: cand, hasUnquotedBrace: false }, ...words.slice(1)],
-            redirects,
-            branchState,
-            depth + 1,
-            optionsWalk,
-          );
-          mergeConservativeBranchFlags(state, branchState);
-          if (didStateChange(state, branchState)) {
-            markOpaqueControlFlow(state);
-            state.mutations += Math.max(1, branchState.mutations - state.mutations);
+    if (words.some((w) => w.hasUnquotedBrace)) {
+      const MAX_BRACE_EXPANDED_WORDS = 128;
+      const expandedWords: ShellWord[] = [];
+      let braceTruncated = false;
+      for (const w of words) {
+        if (!w.hasUnquotedBrace) {
+          expandedWords.push(w);
+          continue;
+        }
+        if (w.built) {
+          noteUnread(`Brace-expanded dynamic word "${w.value}"`);
+        }
+        const remainingBudget = Math.max(1, MAX_BRACE_EXPANDED_WORDS - expandedWords.length);
+        const expanded = expandShellBraces(w.raw, Math.min(64, remainingBudget), { quoteAware: true });
+        if (expanded.truncated) {
+          braceTruncated = true;
+        }
+        if (expanded.values.length === 1 && expanded.values[0] === w.raw) {
+          expandedWords.push({ ...w, hasUnquotedBrace: false });
+        } else {
+          for (const rawCand of expanded.values) {
+            if (rawCand.length === 0) continue;
+            if (expandedWords.length >= MAX_BRACE_EXPANDED_WORDS) {
+              braceTruncated = true;
+              break;
+            }
+            const parsed = parseShellWord(rawCand);
+            expandedWords.push({ ...parsed, hasUnquotedBrace: false });
           }
         }
-        return;
+        if (expandedWords.length >= MAX_BRACE_EXPANDED_WORDS && braceTruncated) break;
+      }
+      if (braceTruncated) {
+        noteUnread(`Brace-expanded command "${words.map((w) => w.raw).join(' ').slice(0, 80)}" exceeded expansion cap`);
+      }
+      if (expandedWords.length > 0) {
+        effectiveWords = expandedWords;
       }
     }
 
@@ -987,36 +1097,63 @@ export function walkShellCommand(
           const trimmedBody = rawBody.trim();
           if (name && trimmedBody) {
             state.aliases.set(name, rawBody.trimStart());
+            state.aliasAlternatives.delete(name);
+            state.opaqueAliases.delete(name);
             state.mutations += 1;
             walkText(trimmedBody, cloneWalkState(state), depth + 1);
           }
         }
       }
-    } else if (!head.built && state.aliases.has(rawProgram)) {
+    } else if (!head.built && (state.aliases.has(rawProgram) || state.aliasAlternatives.has(rawProgram))) {
       // Alias expansion depends on interactive/`expand_aliases` & line boundaries: walk on a clone so
       // commands inside the alias are inspected, and if it mutates cwd/state, mark parent opaque (NEVER reset `cwd`).
       // Preserve original raw word quoting (`w.raw`) so whitespace/quotes in arguments are never stripped on re-parse.
-      const body = state.aliases.get(rawProgram)!;
       const formatAliasArg = (w: ShellWord): string => {
         if (w.raw.length === 0) return "''";
         if (w.raw === '<xargs-stdin>') return "'<xargs-stdin>'";
         return w.raw;
       };
-      const aliasState = cloneWalkState(state);
-      let expandedArgs: string[];
-      if (/[ \t]$/.test(body) && rest.length > 0 && !rest[0]!.built && state.aliases.has(rest[0]!.value)) {
-        const nextAliasBody = state.aliases.get(rest[0]!.value)!;
-        expandedArgs = [nextAliasBody, ...rest.slice(1).map(formatAliasArg)];
-      } else {
-        expandedArgs = rest.map(formatAliasArg);
+      const candidateBodies = new Set<string>();
+      const primaryBody = state.aliases.get(rawProgram);
+      if (primaryBody !== undefined) candidateBodies.add(primaryBody);
+      for (const alt of state.aliasAlternatives.get(rawProgram) ?? []) {
+        candidateBodies.add(alt);
       }
-      const expanded = expandedArgs.length > 0 ? `${body.trimEnd()} ${expandedArgs.join(' ')}` : body.trimEnd();
-      walkText(expanded, aliasState, depth + 1, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
-      if (aliasState.exitedEarly) state.exitedEarly = true;
-      mergeConservativeBranchFlags(state, aliasState);
-      if (didStateChange(state, aliasState)) {
-        markOpaqueControlFlow(state);
-        state.mutations += Math.max(1, aliasState.mutations - state.mutations);
+      const aliasPiped = optionsWalk?.pipedStdin === true || hasInputRedirect(redirects);
+      for (const initialBody of candidateBodies) {
+        const aliasState = cloneWalkState(state);
+        const seenChain = new Set<string>([rawProgram]);
+        const expandedParts: string[] = [initialBody.trimEnd()];
+        let prevEndedWithSpace = /[ \t]$/.test(initialBody);
+        let argIdx = 0;
+        let chainSteps = 0;
+        while (
+          prevEndedWithSpace
+          && argIdx < rest.length
+          && chainSteps < 16
+          && !rest[argIdx]!.built
+          && state.aliases.has(rest[argIdx]!.value)
+          && !seenChain.has(rest[argIdx]!.value)
+        ) {
+          const nextName = rest[argIdx]!.value;
+          const nextBody = state.aliases.get(nextName)!;
+          seenChain.add(nextName);
+          expandedParts.push(nextBody.trimEnd());
+          prevEndedWithSpace = /[ \t]$/.test(nextBody);
+          argIdx += 1;
+          chainSteps += 1;
+        }
+        for (let k = argIdx; k < rest.length; k += 1) {
+          expandedParts.push(formatAliasArg(rest[k]!));
+        }
+        const expanded = expandedParts.filter((part) => part.length > 0).join(' ');
+        walkText(expanded, aliasState, depth + 1, aliasPiped);
+        if (aliasState.exitedEarly) state.exitedEarly = true;
+        mergeConservativeBranchFlags(state, aliasState);
+        if (didStateChange(state, aliasState)) {
+          markOpaqueControlFlow(state);
+          state.mutations += Math.max(1, aliasState.mutations - state.mutations);
+        }
       }
     }
 
@@ -1140,9 +1277,7 @@ export function walkShellCommand(
     }
     inspectWordsForSubstitutions(node.assignments, state, depth);
     inspectWordsForSubstitutions(node.words, state, depth);
-    for (const r of node.redirects) {
-      inspectWordsForSubstitutions([r.target], state, depth);
-    }
+    inspectRedirectsForSubstitutions(node.redirects, state, depth);
     if (node.words.length > 0) {
       if (node.assignments.length > 0) {
         for (const a of node.assignments) {
@@ -1204,10 +1339,12 @@ export function walkShellCommand(
     }
   };
 
+  const initialCwd = resolve(options.cwd);
   walkText(
     command,
     {
-      cwd: resolve(options.cwd),
+      cwd: initialCwd,
+      logicalCwd: initialCwd,
       cwdOpaque: false,
       dirStack: [],
       cdpathSet: Boolean(options.env?.['CDPATH']),
@@ -1216,12 +1353,15 @@ export function walkShellCommand(
       exportedFunctions: false,
       exitedEarly: false,
       mutations: 0,
+      envRevision: 0,
       cwdFnMutations: 0,
       fnMutationSeq: new Map(),
       functions: new Map(),
       opaqueFunctions: new Set(),
       pendingConditionalFns: new Set(),
       aliases: new Map(),
+      aliasAlternatives: new Map(),
+      opaqueAliases: new Set(),
       stdinRedirected: false,
       lastpipeEnabled: false,
       pathMutated: false,

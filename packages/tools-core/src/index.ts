@@ -189,16 +189,28 @@ function inspectWorkspacePathNoSymlinks(
   let cur = canonicalRoot;
   let leafStat: ReturnType<typeof lstatSync> | undefined;
   let seenMissing = !rootExists;
+  const isDotOnlyPath = rawParts.length === 0 || rawParts.every((p) => p === '.');
+  const targetsDirectorySyntax = isDotOnlyPath || rawParts[rawParts.length - 1] === '.' || rawRel.endsWith('/');
 
-  if (rawParts.length === 0) {
+  if (isDotOnlyPath) {
     let rootSt: ReturnType<typeof lstatSync>;
     try {
       rootSt = lstatSync(absRoot);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' && !opts?.requireExisting) {
-        const fullPath = assertWithinWorkspace(workspaceRoot, rawPath);
-        return { ok: true, fullPath };
+      if (code === 'ENOENT') {
+        if (opts?.requireExisting) {
+          return {
+            ok: false,
+            reason: 'missing',
+            error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
+          };
+        }
+        return {
+          ok: false,
+          reason: 'directory',
+          error: `"${label}" is the workspace root directory, not a file.`,
+        };
       }
       throw err;
     }
@@ -329,6 +341,13 @@ function inspectWorkspacePathNoSymlinks(
         ok: false,
         reason: 'missing',
         error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`,
+      };
+    }
+    if (targetsDirectorySyntax) {
+      return {
+        ok: false,
+        reason: 'directory',
+        error: `"${label}" refers to a directory path, not a file.`,
       };
     }
     return { ok: true, fullPath };
@@ -1003,6 +1022,17 @@ export function createBuiltinCoreTools(options?: {
     if (!preCheck.ok) {
       return { ok: false, error: preCheck.error };
     }
+    const absRoot = resolve(workspaceRoot);
+    let canonicalRoot = absRoot;
+    try {
+      canonicalRoot = realpathSync(absRoot);
+    } catch {
+      // Workspace root may not exist yet
+    }
+    const preResolved = resolve(preCheck.fullPath);
+    if (preResolved === absRoot || preResolved === canonicalRoot) {
+      return { ok: false, error: `"${label}" is the workspace root directory, not a file.` };
+    }
     mkdirSync(dirname(preCheck.fullPath), { recursive: true });
     const postMkdirCheck = inspectWorkspacePathNoSymlinks(workspaceRoot, rawPath, {
       displayPath: label,
@@ -1010,6 +1040,10 @@ export function createBuiltinCoreTools(options?: {
     });
     if (!postMkdirCheck.ok) {
       return { ok: false, error: postMkdirCheck.error };
+    }
+    const postResolved = resolve(postMkdirCheck.fullPath);
+    if (postResolved === absRoot || postResolved === canonicalRoot) {
+      return { ok: false, error: `"${label}" is the workspace root directory, not a file.` };
     }
     if (opts?.expectedIdentity) {
       const idCheck = verifyFileIdentityNoFollow(postMkdirCheck.fullPath, opts.expectedIdentity, label);

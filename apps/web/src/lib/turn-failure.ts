@@ -26,12 +26,14 @@ export interface ClassifiedTurnFailure {
   readonly canSignIn: boolean;
 }
 
+const MAX_CLASSIFY_CHARS = 8192;
+
 export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   const text = rawError.trim() || 'Unknown turn error';
-  const lower = text.toLowerCase();
+  const lower = text.slice(0, MAX_CLASSIFY_CHARS).toLowerCase();
 
   if (
-    /\b(401|403|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication|not logged in|oauth|token expired|missing.*api.?key)\b/.test(lower)
+    /\b(401|403|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication|not logged in|oauth|token expired|missing\b[^\n]{0,80}api[_\s-]?key)\b/.test(lower)
   ) {
     return {
       category: 'auth',

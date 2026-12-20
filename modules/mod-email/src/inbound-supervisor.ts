@@ -196,6 +196,7 @@ export class InboundMailSupervisor {
     readonly accountId: string;
     readonly mailbox?: string | undefined;
     readonly historyId?: string | null | undefined;
+    readonly resetHistoryId?: boolean | undefined;
     readonly uidValidity?: number | null | undefined;
     readonly lastUid?: number | null | undefined;
   }): EmailSyncCursor {
@@ -204,14 +205,15 @@ export class InboundMailSupervisor {
     const existing = this.getCursor(input.accountId, mailbox);
 
     // Prevent backward cursor races on concurrent/out-of-order sync completions:
-    // - Numeric Gmail historyId only moves forward unless explicitly cleared (`null` on 404 reset).
+    // - Numeric Gmail historyId only moves forward unless explicitly cleared (`null`) or reset (`resetHistoryId: true` on 404).
     // - IMAP lastUid only moves forward unless uidValidity rotated or explicitly cleared (`null`).
     let effectiveHistoryId: string | null = existing?.historyId ?? null;
     if (input.historyId !== undefined) {
       if (input.historyId === null) {
         effectiveHistoryId = null;
       } else if (
-        existing?.historyId
+        !input.resetHistoryId
+        && existing?.historyId
         && /^\d+$/.test(existing.historyId)
         && /^\d+$/.test(input.historyId)
       ) {

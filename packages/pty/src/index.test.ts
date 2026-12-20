@@ -549,4 +549,112 @@ describe('pty', () => {
     expect(qState.buffer).not.toContain(quotedSecretLine);
     expect(qState.totalChars).toBe(qAll.length);
   });
+
+  test('strips invisible C0/DEL/C1 controls, syncs >16KB lines and multiline quoted escapes, and simulates CSI Z/J/H/f edits', () => {
+    const ghPrefix = `${'ghp'}_`;
+    const ghTail36 = 'AbCdEf1234567890GhIjKlMnOpQrStUvWxYz';
+    const vaultSecret = 'my-super-vault-secret-987654';
+
+    // 1. Invisible C0, DEL, and non-introducer C1 bytes cannot split/bypass live streaming redaction
+    for (const ctrl of ['\x00', '\x07', '\x0f', '\x7f', '\x85', '\x92']) {
+      const ctrlState = { buffer: '', rawTail: '', totalChars: 0 };
+      const out1 = applyStreamingChunkRedaction(
+        ctrlState,
+        `${ghPrefix}${ctrl}${ghTail36}\n${vaultSecret.slice(0, 10)}${ctrl}${vaultSecret.slice(10)}\n`,
+        64 * 1024,
+        [vaultSecret],
+      );
+      const out2 = flushStreamingChunkRedaction(ctrlState, 64 * 1024, [vaultSecret]);
+      const combined = out1 + out2;
+      expect(combined).not.toContain(ghTail36);
+      expect(combined).not.toContain('vault-secret-987654');
+      expect(ctrlState.buffer).not.toContain(ghTail36);
+      expect(ctrlState.buffer).not.toContain('vault-secret-987654');
+    }
+
+    // 2. Lines > 16,384 chars ending with a PEM private key header stay synced with lineStartScrubber across split-chunk VT edits
+    const pemBegin = `${'-----BEGIN '}PRIVATE KEY-----`;
+    const pemEnd = `${'-----END '}PRIVATE KEY-----`;
+    const pemBody1 = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwLONGPEMBODY1';
+    const pemBody2 = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwLONGPEMBODY2';
+
+    // 2a. Single-chunk >16KB line followed by split-chunk \b\n edit inside PEM body
+    const longSingleState = { buffer: '', rawTail: '', totalChars: 0 };
+    const ls1 = applyStreamingChunkRedaction(longSingleState, `${'a'.repeat(16_400)}${pemBegin}\n`, 128 * 1024);
+    const ls2 = applyStreamingChunkRedaction(longSingleState, pemBody1, 128 * 1024);
+    const ls3 = applyStreamingChunkRedaction(longSingleState, 'x\b\n', 128 * 1024);
+    const ls4 = applyStreamingChunkRedaction(longSingleState, `${pemBody2}\n${pemEnd}\nAFTER_LONG_PEM\n`, 128 * 1024);
+    const ls5 = flushStreamingChunkRedaction(longSingleState, 128 * 1024);
+    const lsAll = ls1 + ls2 + ls3 + ls4 + ls5;
+    expect(lsAll).toContain('[REDACTED_PRIVATE_KEY]');
+    expect(lsAll).toContain('AFTER_LONG_PEM');
+    expect(lsAll).not.toContain(pemBody1);
+    expect(lsAll).not.toContain(pemBody2);
+    expect(longSingleState.buffer).not.toContain(pemBody1);
+    expect(longSingleState.buffer).not.toContain(pemBody2);
+
+    // 2b. Multi-chunk >16KB line with opener at the START of the line followed by split-chunk VT edit on line 2
+    const longMultiQuoteState = { buffer: '', rawTail: '', totalChars: 0 };
+    const lmq1 = applyStreamingChunkRedaction(longMultiQuoteState, `password = "${'a'.repeat(10_000)}`, 128 * 1024);
+    const lmq2 = applyStreamingChunkRedaction(longMultiQuoteState, `${'b'.repeat(7_000)}`, 128 * 1024);
+    const lmq3 = applyStreamingChunkRedaction(longMultiQuoteState, 'tail\n', 128 * 1024);
+    const lmq4 = applyStreamingChunkRedaction(longMultiQuoteState, 'LONG_MULTICHUNK_QUOTED_SECRET', 128 * 1024);
+    const lmq5 = applyStreamingChunkRedaction(longMultiQuoteState, 'x\b"\nAFTER_LONG_QUOTE\n', 128 * 1024);
+    const lmq6 = flushStreamingChunkRedaction(longMultiQuoteState, 128 * 1024);
+    const lmqAll = lmq1 + lmq2 + lmq3 + lmq4 + lmq5 + lmq6;
+    expect(lmqAll).toContain('AFTER_LONG_QUOTE');
+    expect(lmqAll).not.toContain('LONG_MULTICHUNK_QUOTED_SECRET');
+    expect(longMultiQuoteState.buffer).not.toContain('LONG_MULTICHUNK_QUOTED_SECRET');
+
+    // 3. Multiline quoted string ending with `\\\n` resets escaped state at newline, and >8KB tail with nested opposite-quote stays synced
+    const escState = { buffer: '', rawTail: '', totalChars: 0 };
+    const e1 = applyStreamingChunkRedaction(escState, 'password = "abc\\\n', 128 * 1024);
+    const e2 = applyStreamingChunkRedaction(escState, '" ; token = "LINE2_AFTER_BS_SECRET', 128 * 1024);
+    const e3 = applyStreamingChunkRedaction(escState, 'z\b\n', 128 * 1024);
+    const e4 = applyStreamingChunkRedaction(escState, 'LINE3_STILL_IN_TOKEN_SECRET"\nDONE_BS\n', 128 * 1024);
+    const e5 = flushStreamingChunkRedaction(escState, 128 * 1024);
+    const escAll = e1 + e2 + e3 + e4 + e5;
+    expect(escAll).toContain('DONE_BS');
+    expect(escAll).not.toContain('LINE2_AFTER_BS_SECRET');
+    expect(escAll).not.toContain('LINE3_STILL_IN_TOKEN_SECRET');
+
+    // >8KB multiline double-quoted secret with nested single-quoted assignment in tail
+    const nestedState = { buffer: '', rawTail: '', totalChars: 0 };
+    const n1 = applyStreamingChunkRedaction(nestedState, `password = "${'p'.repeat(9000)}\n`, 128 * 1024);
+    const n2 = applyStreamingChunkRedaction(nestedState, "token = 'nested_single_quote\n", 128 * 1024);
+    const n3 = applyStreamingChunkRedaction(nestedState, 'OUTER_DQUOTE_SECRET_AFTER_NESTED', 128 * 1024);
+    const n4 = applyStreamingChunkRedaction(nestedState, 'x\b\n', 128 * 1024);
+    const n5 = applyStreamingChunkRedaction(nestedState, "STILL_DQUOTE_AFTER_SQUOTE'\"\nDONE_NESTED\n", 128 * 1024);
+    const n6 = flushStreamingChunkRedaction(nestedState, 128 * 1024);
+    const nestedAll = n1 + n2 + n3 + n4 + n5 + n6;
+    expect(nestedAll).toContain('DONE_NESTED');
+    expect(nestedAll).not.toContain('OUTER_DQUOTE_SECRET_AFTER_NESTED');
+    expect(nestedAll).not.toContain('STILL_DQUOTE_AFTER_SQUOTE');
+
+    // 4. CSI H/f (CUP/HVP), CSI Z (CBT), and CSI J (ED) cursor/erase sequences cannot bypass streaming redaction
+    const cupState = { buffer: '', rawTail: '', totalChars: 0 };
+    const cup1 = applyStreamingChunkRedaction(cupState, `xxxx${ghTail36}\x1b[1;1H${ghPrefix}\n`, 64 * 1024);
+    const cup2 = flushStreamingChunkRedaction(cupState, 64 * 1024);
+    expect(cup1 + cup2).not.toContain(ghTail36);
+    expect(cupState.buffer).not.toContain(ghTail36);
+
+    const hvpState = { buffer: '', rawTail: '', totalChars: 0 };
+    const hvp1 = applyStreamingChunkRedaction(hvpState, `xxxx${ghTail36}\x1b[1;1f${ghPrefix}\n`, 64 * 1024);
+    const hvp2 = flushStreamingChunkRedaction(hvpState, 64 * 1024);
+    expect(hvp1 + hvp2).not.toContain(ghTail36);
+    expect(hvpState.buffer).not.toContain(ghTail36);
+
+    const cbtState = { buffer: '', rawTail: '', totalChars: 0 };
+    const cbtTail32 = ghTail36.slice(4);
+    const cbt1 = applyStreamingChunkRedaction(cbtState, `${ghPrefix}${ghTail36.slice(0, 4)}!!!!\x1b[1Z${cbtTail32}\n`, 64 * 1024);
+    const cbt2 = flushStreamingChunkRedaction(cbtState, 64 * 1024);
+    expect(cbt1 + cbt2).not.toContain(cbtTail32);
+    expect(cbtState.buffer).not.toContain(cbtTail32);
+
+    const edState = { buffer: '', rawTail: '', totalChars: 0 };
+    const ed1 = applyStreamingChunkRedaction(edState, `${ghPrefix}XXXX\x1b[4D\x1b[0J${ghTail36}\n`, 64 * 1024);
+    const ed2 = flushStreamingChunkRedaction(edState, 64 * 1024);
+    expect(ed1 + ed2).not.toContain(ghTail36);
+    expect(edState.buffer).not.toContain(ghTail36);
+  });
 });

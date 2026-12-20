@@ -961,6 +961,7 @@ export function handleTerminalEvent(
   }
 
   // 4. Live Work Tree keyboard focus (`Alt+Up` or rebound `work-tree.focus`)
+  let exitedWorkTreeThisEvent = false;
   if (tui.workTreeFocus.isFocused()) {
     const blocks = tui.cachedWorkTree.blocks;
     const wtAction = tui.workTreeFocus.handleKey(keyInput, blocks);
@@ -1004,13 +1005,18 @@ export function handleTerminalEvent(
     }
     if (wtAction.handled) {
       persistSessionFolds(tui, tui.activeSessionId);
-      if (tui.workTreeFocus.isFocused()) {
+      if (wtAction.statusNotice) {
+        actions.setTransientStatus(wtAction.statusNotice);
+      } else if (tui.workTreeFocus.isFocused()) {
         actions.setTransientStatus(`Work Tree: ${tui.workTreeFocus.getFocusedId() ?? ''} — ↑/↓ nav · ←/→/Enter fold · y copy · s save · b bookmark · Esc exit`);
       } else {
         actions.setTransientStatus('Exited Work Tree focus');
       }
       actions.renderNow();
       return;
+    }
+    if (wtAction.passThrough) {
+      exitedWorkTreeThisEvent = true;
     }
   }
 
@@ -1068,6 +1074,7 @@ export function handleTerminalEvent(
     approvalVisible
     && tui.pendingPluginPrompts.length === 0
     && !clearedSelectionThisEvent
+    && !exitedWorkTreeThisEvent
     && tui.composer.isEmpty()
     && !ev.ctrl
     && !ev.alt
@@ -1086,6 +1093,7 @@ export function handleTerminalEvent(
     approvalReady
     && tui.pendingPluginPrompts.length === 0
     && !clearedSelectionThisEvent
+    && !exitedWorkTreeThisEvent
     && tui.composer.isEmpty()
     && !ev.ctrl
     && !ev.alt

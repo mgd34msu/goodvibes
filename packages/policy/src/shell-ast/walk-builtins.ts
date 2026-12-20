@@ -7,14 +7,19 @@ import {
   CWD_BUILTIN_FN_NAMES,
   didCwdBuiltinFunctionChange,
   didStateChange,
+  FIND_TWO_ARG_PREDICATES,
   findAssignmentEquals,
   hasInputRedirect,
+  isFindOneArgPredicate,
   markDynamicVarMutation,
   markOpaqueControlFlow,
   MAX_PARALLEL_JOBS_TOTAL,
   mergeConservativeBranchFlags,
   mergeFilesystemWrites,
+  splitSocatAddressParamAndOptions,
+  splitSocatDualAddresses,
   stripArraySubscript,
+  unquoteSocatArg,
   type WalkContext,
   type WalkProgramCallContext,
   type WalkState,
@@ -44,9 +49,9 @@ export function handleVarAndOptionBuiltins(
     inspectArithmeticExpr,
     scanArraySubscripts,
   } = ctx;
-  const { state, depth, prog, rest } = call;
+  const { redirects, state, depth, prog, rest } = call;
 
-  const recordTargetVar = (w: ShellWord | undefined): void => {
+  const recordTargetVar = (w: ShellWord | undefined, literalValues?: readonly ShellWord[]): void => {
     if (!w) return;
     if (w.built) {
       markDynamicVarMutation(state);
@@ -61,9 +66,23 @@ export function handleVarAndOptionBuiltins(
         state.varValues.delete(baseName);
       }
       state.opaqueVars.add(baseName);
+      state.envRevision += 1;
       if (state.allexport) {
         state.exportedVars.add(baseName);
       }
+    }
+    if (baseName && state.namerefs.has(baseName)) {
+      markDynamicVarMutation(state);
+      noteUnread(`Builtin "${prog}" assigns to nameref variable "${baseName}"`);
+    }
+    if (baseName && state.integers.has(baseName)) {
+      if (literalValues) {
+        for (const lv of literalValues) {
+          if (lv.value.length > 0) inspectArithmeticExpr(lv.value, state, depth);
+        }
+      }
+      markDynamicVarMutation(state);
+      noteUnread(`Builtin "${prog}" assigns arithmetic-evaluated value to integer variable "${baseName}"`);
     }
     if (baseName === 'CDPATH') {
       state.cdpathSet = true;
@@ -77,6 +96,10 @@ export function handleVarAndOptionBuiltins(
     } else if (baseName === 'PATH') {
       state.pathMutated = true;
       state.mutations += 1;
+    } else if (baseName === 'BASH_ENV' || baseName === 'ENV') {
+      state.bashEnvWords.push({ raw: w.raw, value: '', built: true, substitutions: [] });
+      state.mutations += 1;
+      state.envRevision += 1;
     }
   };
   if (prog === 'export' || prog === 'declare' || prog === 'typeset' || prog === 'local' || prog === 'readonly') {
@@ -109,9 +132,13 @@ export function handleVarAndOptionBuiltins(
       afterOpts = true;
       operandWords.push(w);
     }
-    if ((prog === 'export' && (hasF || hasDynamicOpt)) || ((prog === 'declare' || prog === 'typeset') && ((hasF && hasX) || hasDynamicOpt))) {
+    if (
+      (prog === 'export' && (hasF || hasDynamicOpt))
+      || ((prog === 'declare' || prog === 'typeset' || prog === 'local') && ((hasF && hasX) || hasDynamicOpt))
+    ) {
       state.exportedFunctions = true;
       state.mutations += 1;
+      state.envRevision += 1;
     }
     if ((prog === 'declare' || prog === 'typeset' || prog === 'local') && (hasN || hasDynamicOpt)) {
       markDynamicVarMutation(state);
@@ -144,12 +171,15 @@ export function handleVarAndOptionBuiltins(
         }
       }
     }
-    if (prog === 'export' || ((prog === 'declare' || prog === 'typeset') && hasX)) {
+    if (prog === 'export' || ((prog === 'declare' || prog === 'typeset' || prog === 'local') && hasX)) {
       for (const w of operandWords) {
         const eq = findAssignmentEquals(w.value);
         const lhs = (eq >= 0 ? w.value.slice(0, eq) : w.value).replace(/\+$/, '');
         const varName = stripArraySubscript(lhs);
-        if (varName) state.exportedVars.add(varName);
+        if (varName) {
+          state.exportedVars.add(varName);
+          state.envRevision += 1;
+        }
       }
     }
     if (acceptsPlusOpts && hasI) {
@@ -173,6 +203,12 @@ export function handleVarAndOptionBuiltins(
       inspectArithmeticExpr(w.value, state, depth);
     }
   } else if (prog === 'read') {
+    const readLiteralValues: ShellWord[] = [];
+    for (const r of redirects) {
+      if (stripRedirectFdPrefix(r.operator) === '<<<') {
+        readLiteralValues.push(r.target);
+      }
+    }
     const READ_VALUE_CHARS = new Set(['p', 'd', 'n', 'N', 't', 'u', 'i']);
     let ri = 0;
     let sawDynamicReadOpt = false;
@@ -195,9 +231,9 @@ export function handleVarAndOptionBuiltins(
           if (ch === 'a') {
             recordedExplicitTarget = true;
             if (rem.length > 0) {
-              recordTargetVar({ ...w, raw: w.raw.slice(cIdx + 1), value: rem });
+              recordTargetVar({ ...w, raw: w.raw.slice(cIdx + 1), value: rem }, readLiteralValues);
             } else {
-              recordTargetVar(rest[ri + 1]);
+              recordTargetVar(rest[ri + 1], readLiteralValues);
               if (rest[ri + 1]) consumedNext = true;
             }
             break;
@@ -215,16 +251,16 @@ export function handleVarAndOptionBuiltins(
     }
     for (; ri < rest.length; ri += 1) {
       recordedExplicitTarget = true;
-      recordTargetVar(rest[ri]);
+      recordTargetVar(rest[ri], readLiteralValues);
     }
     if (sawDynamicReadOpt) {
       for (const w of rest) {
-        if (!w.built && !w.value.startsWith('-')) recordTargetVar(w);
+        if (!w.built && !w.value.startsWith('-')) recordTargetVar(w, readLiteralValues);
       }
     }
     if (!recordedExplicitTarget || sawDynamicReadOpt) {
       // Bare `read` (no variable names / `-a`) assigns stdin to `REPLY` in Bash.
-      recordTargetVar({ raw: 'REPLY', value: 'REPLY', built: false, substitutions: [] });
+      recordTargetVar({ raw: 'REPLY', value: 'REPLY', built: false, substitutions: [] }, readLiteralValues);
     }
   } else if (prog === 'mapfile' || prog === 'readarray') {
     const MAPFILE_VALUE_CHARS = new Set(['d', 'n', 'O', 's', 'u', 'C', 'c']);
@@ -301,6 +337,11 @@ export function handleVarAndOptionBuiltins(
       noteUnread('shopt -s extglob enables extended glob syntax');
       state.mutations += 1;
     }
+    if (hasSetFlag && rest.some((w) => w.built || w.value === 'cdable_vars')) {
+      state.cdpathSet = true;
+      state.cwdBuiltinsOpaque = true;
+      state.mutations += 1;
+    }
     const hasUnsetFlag = rest.some(
       (w) => w.built || (w.value.startsWith('-') && !w.value.startsWith('--') && w.value.includes('u')),
     );
@@ -314,7 +355,8 @@ export function handleVarAndOptionBuiltins(
       if (w.value === '--' || w.value === '-') break;
       if (w.built) {
         state.allexport = true;
-        state.mutations += 1;
+        markDynamicVarMutation(state);
+        noteUnread(`set uses dynamic option "${w.value}"`);
         continue;
       }
       if (!w.value.startsWith('-') && !w.value.startsWith('+')) break;
@@ -327,16 +369,23 @@ export function handleVarAndOptionBuiltins(
         if (ch === 'a') {
           state.allexport = enable;
           state.mutations += 1;
+        } else if (ch === 'k' && enable) {
+          markDynamicVarMutation(state);
+          noteUnread('set -k promotes argument assignments to environment variables');
         } else if (ch === 'o') {
           oCount += 1;
           const optWord = rest[si + oCount];
           if (optWord) {
             if (optWord.built) {
               state.allexport = true;
-              state.mutations += 1;
+              markDynamicVarMutation(state);
+              noteUnread(`set -o uses dynamic option "${optWord.value}"`);
             } else if (optWord.value === 'allexport') {
               state.allexport = enable;
               state.mutations += 1;
+            } else if (enable && optWord.value === 'keyword') {
+              markDynamicVarMutation(state);
+              noteUnread('set -o keyword promotes argument assignments to environment variables');
             }
           }
         }
@@ -423,9 +472,11 @@ export function handleVarAndOptionBuiltins(
       }
     }
   } else if (prog === 'printf') {
-    for (let pi = 0; pi < rest.length; pi += 1) {
+    const printfTargets: ShellWord[] = [];
+    let pi = 0;
+    for (; pi < rest.length; pi += 1) {
       const w = rest[pi]!;
-      if (w.value === '--') break;
+      if (w.value === '--') { pi += 1; break; }
       if (w.built) {
         markDynamicVarMutation(state);
         noteUnread(`printf uses dynamic option "${w.value}"`);
@@ -438,7 +489,7 @@ export function handleVarAndOptionBuiltins(
           markDynamicVarMutation(state);
           noteUnread('printf -v missing variable target');
         } else {
-          recordTargetVar(varWord);
+          printfTargets.push(varWord);
           if (isSeparate) pi += 1;
         }
         continue;
@@ -447,6 +498,10 @@ export function handleVarAndOptionBuiltins(
         continue;
       }
       break;
+    }
+    const printfValueWords = rest.slice(pi);
+    for (const target of printfTargets) {
+      recordTargetVar(target, printfValueWords);
     }
   } else if (prog === 'getopts') {
     let gi = 0;
@@ -466,6 +521,7 @@ export function handleVarAndOptionBuiltins(
       if (w.built) {
         markDynamicVarMutation(state);
         state.cwdBuiltinsOpaque = true;
+        noteUnread(`unset uses dynamic target "${w.value}"`);
         continue;
       }
       if (!afterOpts && w.value.startsWith('-')) {
@@ -520,12 +576,19 @@ export function handleDirectoryBuiltins(
       let destWord: ShellWord | undefined;
       let afterOpts = false;
       let unknownOpt = false;
+      let physicalMode = false;
       for (const w of rest) {
         if (!afterOpts && w.value === '--') {
           afterOpts = true;
           continue;
         }
-        if (!afterOpts && /^-[PLe@]+$/.test(w.value)) continue;
+        if (!afterOpts && /^-[PLe@]+$/.test(w.value)) {
+          for (let ci = 1; ci < w.value.length; ci += 1) {
+            if (w.value[ci] === 'P') physicalMode = true;
+            else if (w.value[ci] === 'L') physicalMode = false;
+          }
+          continue;
+        }
         if (!afterOpts && w.value.startsWith('-') && w.value !== '-') {
           unknownOpt = true;
           break;
@@ -540,12 +603,14 @@ export function handleDirectoryBuiltins(
           cdState.cwdOpaque = true;
         } else {
           cdState.cwd = homeDir;
+          cdState.logicalCwd = homeDir;
           cdState.cwdOpaque = false;
         }
       } else {
-        applyDirectoryChange(cdState, destWord, false, true);
+        applyDirectoryChange(cdState, destWord, false, true, physicalMode);
       }
       state.cwd = cdState.cwd;
+      state.logicalCwd = cdState.logicalCwd;
       state.cwdOpaque = cdState.cwdOpaque;
     }
   } else if (prog === 'pushd') {
@@ -591,12 +656,13 @@ export function handleDirectoryBuiltins(
       } else if (noChdir) {
         // `pushd -n <dir>` pushes onto stack WITHOUT changing current working directory.
         const pushed = cloneWalkState(pushState);
-        applyDirectoryChange(pushed, destWord, false, true);
-        state.dirStack.push({ cwd: pushed.cwd, opaque: true });
+        applyDirectoryChange(pushed, destWord, false, true, false);
+        state.dirStack.push({ cwd: pushed.cwd, logicalCwd: pushed.logicalCwd, opaque: true });
       } else {
-        state.dirStack.push({ cwd: state.cwd, opaque: state.cwdOpaque });
-        applyDirectoryChange(pushState, destWord, false, true);
+        state.dirStack.push({ cwd: state.cwd, logicalCwd: state.logicalCwd, opaque: state.cwdOpaque });
+        applyDirectoryChange(pushState, destWord, false, true, false);
         state.cwd = pushState.cwd;
+        state.logicalCwd = pushState.logicalCwd;
         state.cwdOpaque = pushState.cwdOpaque;
       }
     }
@@ -630,6 +696,7 @@ export function handleDirectoryBuiltins(
         const prev = state.dirStack.pop();
         if (prev) {
           state.cwd = prev.cwd;
+          state.logicalCwd = prev.logicalCwd ?? prev.cwd;
           state.cwdOpaque = prev.opaque;
         } else {
           state.cwdOpaque = true;
@@ -701,8 +768,12 @@ export function handleShellInterpreter(
       i += 1;
       continue;
     }
-    // Handle `fish` `--command`, `--command=...`, `--init-command`, `--init-command=...`, `-C`, `-c`
+    // Handle `fish` `--command`, `--command=...`, `--init-command`, `--init-command=...`, `-C`, `-c`,
+    // plus value-taking options (`-d`/`--debug`, `-p`/`--profile`, `-o`/`--profile-startup`, `--features`, `--debug-output`).
     if (prog === 'fish') {
+      const FISH_VALUE_LONG = new Set(['--debug', '--profile', '--profile-startup', '--features', '--debug-output']);
+      const FISH_VALUE_SHORT = new Set(['d', 'p', 'o']);
+      const FISH_BOOL_SHORT = new Set(['P', 'l', 'i', 'n', 'N', 'v', 'h']);
       if (w.value === '--init-command' || w.value === '--command') {
         const isMain = w.value === '--command';
         const cmdWord = rest[i + 1];
@@ -727,8 +798,17 @@ export function handleShellInterpreter(
         i += 1;
         continue;
       }
+      if (w.value.startsWith('--')) {
+        const eq = w.value.indexOf('=');
+        const flagLabel = eq > 0 ? w.value.slice(0, eq) : w.value;
+        if (FISH_VALUE_LONG.has(flagLabel)) {
+          i += eq > 0 ? 1 : (i + 1 < rest.length ? 2 : 1);
+          continue;
+        }
+      }
       if (w.value.startsWith('-') && !w.value.startsWith('--') && w.value.length > 1) {
         let handledFishShort = false;
+        let consumedNext = false;
         for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
           const ch = w.value[cIdx]!;
           if (ch === 'C' || ch === 'c') {
@@ -744,32 +824,56 @@ export function handleShellInterpreter(
                 },
                 ch === 'c',
               );
-              i += 1;
             } else {
               const cmdWord = rest[i + 1];
               runShellCommandWord(`-${ch}`, cmdWord, ch === 'c');
-              i += cmdWord ? 2 : 1;
+              if (cmdWord) consumedNext = true;
             }
             handledFishShort = true;
             break;
           }
+          if (FISH_VALUE_SHORT.has(ch)) {
+            if (cIdx === w.value.length - 1 && i + 1 < rest.length) consumedNext = true;
+            handledFishShort = true;
+            break;
+          }
+          if (!FISH_BOOL_SHORT.has(ch)) {
+            noteUnread(`fish uses unrecognized short option "-${ch}"`);
+            subShellState.cwdOpaque = true;
+            subShellState.mutations += 1;
+            handledFishShort = true;
+            break;
+          }
         }
-        if (handledFishShort) continue;
+        if (handledFishShort) {
+          i += consumedNext ? 2 : 1;
+          continue;
+        }
+        i += 1;
+        continue;
       }
     }
-    // Handle `nu` / `nushell` `--commands` / `--commands=...`
+    // Handle `nu` / `nushell` `--commands`/`-c`, `--execute`/`-e`, and value-taking options (`-I`, `-t`, `-m`, `--config`, etc.)
     if (prog === 'nu' || prog === 'nushell') {
-      if (w.value === '--commands') {
+      const NU_VALUE_LONG = new Set([
+        '--include-path', '--threads', '--table-mode', '--log-level', '--log-target',
+        '--error-style', '--config', '--env-config', '--plugin-config',
+      ]);
+      const NU_CONFIG_LONG = new Set(['--config', '--env-config', '--plugin-config']);
+      const NU_VALUE_SHORT = new Set(['I', 't', 'm']);
+      const NU_BOOL_SHORT = new Set(['i', 'l', 'n', 'v', 'h']);
+      if (w.value === '--commands' || w.value === '--execute') {
         const cmdWord = rest[i + 1];
         runShellCommandWord(w.value, cmdWord, true);
         i += cmdWord ? 2 : 1;
         continue;
       }
-      if (w.value.startsWith('--commands=')) {
+      if (w.value.startsWith('--commands=') || w.value.startsWith('--execute=')) {
         const eq = w.value.indexOf('=');
         const rawEq = w.raw.indexOf('=');
+        const flagLabel = w.value.slice(0, eq);
         runShellCommandWord(
-          '--commands',
+          flagLabel,
           {
             raw: rawEq >= 0 ? w.raw.slice(rawEq + 1) : w.value.slice(eq + 1),
             value: w.value.slice(eq + 1),
@@ -780,6 +884,108 @@ export function handleShellInterpreter(
         );
         i += 1;
         continue;
+      }
+      if (w.value.startsWith('--')) {
+        const eq = w.value.indexOf('=');
+        const flagLabel = eq > 0 ? w.value.slice(0, eq) : w.value;
+        if (NU_VALUE_LONG.has(flagLabel)) {
+          if (NU_CONFIG_LONG.has(flagLabel)) {
+            noteUnread(`${prog} ${flagLabel} loads external startup config`);
+          }
+          i += eq > 0 ? 1 : (i + 1 < rest.length ? 2 : 1);
+          continue;
+        }
+      }
+      if (w.value.startsWith('-') && !w.value.startsWith('--') && w.value.length > 1) {
+        let consumedNext = false;
+        for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+          const ch = w.value[cIdx]!;
+          if (ch === 'c' || ch === 'e') {
+            const rem = w.value.slice(cIdx + 1);
+            if (rem.length > 0) {
+              runShellCommandWord(
+                `-${ch}`,
+                {
+                  raw: w.raw.slice(cIdx + 1),
+                  value: rem,
+                  built: w.built,
+                  substitutions: w.substitutions,
+                },
+                true,
+              );
+            } else {
+              const cmdWord = rest[i + 1];
+              runShellCommandWord(`-${ch}`, cmdWord, true);
+              if (cmdWord) consumedNext = true;
+            }
+            break;
+          }
+          if (NU_VALUE_SHORT.has(ch)) {
+            if (cIdx === w.value.length - 1 && i + 1 < rest.length) consumedNext = true;
+            break;
+          }
+          if (!NU_BOOL_SHORT.has(ch)) {
+            noteUnread(`${prog} uses unrecognized short option "-${ch}"`);
+            subShellState.cwdOpaque = true;
+            subShellState.mutations += 1;
+            break;
+          }
+        }
+        i += consumedNext ? 2 : 1;
+        continue;
+      }
+    }
+    // Handle `xonsh` short value flags (`-D`) and `--rc`
+    if (prog === 'xonsh') {
+      const XONSH_BOOL_SHORT = new Set(['i', 'l', 'v', 'h']);
+      if (w.value === '--rc' || w.value.startsWith('--rc=')) {
+        noteUnread(`xonsh ${w.value} loads external startup rc file`);
+        i += w.value === '--rc' && i + 1 < rest.length ? 2 : 1;
+        continue;
+      }
+      if (w.value.startsWith('-') && !w.value.startsWith('--') && w.value.length > 1) {
+        let consumedNext = false;
+        for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+          const ch = w.value[cIdx]!;
+          if (ch === 'c') {
+            const rem = w.value.slice(cIdx + 1);
+            if (rem.length > 0) {
+              runShellCommandWord(
+                '-c',
+                { raw: w.raw.slice(cIdx + 1), value: rem, built: w.built, substitutions: w.substitutions },
+                true,
+              );
+            } else {
+              const cmdWord = rest[i + 1];
+              runShellCommandWord('-c', cmdWord, true);
+              if (cmdWord) consumedNext = true;
+            }
+            break;
+          }
+          if (ch === 'D') {
+            if (cIdx === w.value.length - 1 && i + 1 < rest.length) consumedNext = true;
+            break;
+          }
+          if (!XONSH_BOOL_SHORT.has(ch)) {
+            noteUnread(`xonsh uses unrecognized short option "-${ch}"`);
+            subShellState.cwdOpaque = true;
+            subShellState.mutations += 1;
+            break;
+          }
+        }
+        i += consumedNext ? 2 : 1;
+        continue;
+      }
+    }
+    if ((prog === 'elvish' || prog === 'ion') && w.value.startsWith('-') && !w.value.startsWith('--') && w.value.length > 1) {
+      const NON_POSIX_ALLOWED = new Set(['c', 'i', 's', 'v', 'h', 'n']);
+      for (let cIdx = 1; cIdx < w.value.length; cIdx += 1) {
+        if (!NON_POSIX_ALLOWED.has(w.value[cIdx]!)) {
+          noteUnread(`${prog} uses unrecognized short option "-${w.value[cIdx]!}"`);
+          subShellState.cwdOpaque = true;
+          subShellState.mutations += 1;
+          break;
+        }
       }
     }
     if (w.built) {
@@ -800,6 +1006,10 @@ export function handleShellInterpreter(
           subShellState.allexport = true;
           subShellState.mutations += 1;
         }
+        if (valWord.built || valWord.value === 'keyword') {
+          markDynamicVarMutation(subShellState);
+          noteUnread(`${prog} -o ${valWord.value} enables keyword environment assignments`);
+        }
       } else if (w.value === '-O' && valWord) {
         if (valWord.built || valWord.value === 'extglob') {
           noteUnread(`${prog} -O ${valWord.value} enables extended glob syntax`);
@@ -807,6 +1017,11 @@ export function handleShellInterpreter(
         }
         if (valWord.built || valWord.value === 'lastpipe') {
           subShellState.lastpipeEnabled = true;
+          subShellState.mutations += 1;
+        }
+        if (valWord.built || valWord.value === 'cdable_vars') {
+          subShellState.cdpathSet = true;
+          subShellState.cwdBuiltinsOpaque = true;
           subShellState.mutations += 1;
         }
       } else if (w.value === '+O' && valWord) {
@@ -849,13 +1064,23 @@ export function handleShellInterpreter(
           subShellState.allexport = enableFlag;
           subShellState.mutations += 1;
         }
+        if (enableFlag && ch === 'k') {
+          markDynamicVarMutation(subShellState);
+          noteUnread(`${prog} -k enables keyword environment assignments`);
+        }
         if (ch === 'o' || ch === 'O') {
           valueCount += 1;
           const optWord = rest[i + valueCount];
           if (optWord) {
-            if (ch === 'o' && enableFlag && (optWord.built || optWord.value === 'allexport')) {
-              subShellState.allexport = true;
-              subShellState.mutations += 1;
+            if (ch === 'o' && enableFlag) {
+              if (optWord.built || optWord.value === 'allexport') {
+                subShellState.allexport = true;
+                subShellState.mutations += 1;
+              }
+              if (optWord.built || optWord.value === 'keyword') {
+                markDynamicVarMutation(subShellState);
+                noteUnread(`${prog} -o ${optWord.value} enables keyword environment assignments`);
+              }
             } else if (ch === 'O' && enableFlag) {
               if (optWord.built || optWord.value === 'extglob') {
                 noteUnread(`${prog} -O ${optWord.value} enables extended glob syntax`);
@@ -863,6 +1088,11 @@ export function handleShellInterpreter(
               }
               if (optWord.built || optWord.value === 'lastpipe') {
                 subShellState.lastpipeEnabled = true;
+                subShellState.mutations += 1;
+              }
+              if (optWord.built || optWord.value === 'cdable_vars') {
+                subShellState.cdpathSet = true;
+                subShellState.cwdBuiltinsOpaque = true;
                 subShellState.mutations += 1;
               }
             } else if (ch === 'O' && !enableFlag && (optWord.built || optWord.value === 'globskipdots')) {
@@ -1032,6 +1262,18 @@ export function handleBusyboxAndRunners(
             targetState.cwdOpaque = true;
           }
           at += target ? 2 : 1;
+          continue;
+        }
+        if (
+          arg.value === '--config'
+          || arg.value === '-c'
+          || arg.value === '--shell'
+          || arg.value.startsWith('--config=')
+          || arg.value.startsWith('--shell=')
+        ) {
+          const flagLabel = arg.value.includes('=') ? arg.value.slice(0, arg.value.indexOf('=')) : arg.value;
+          noteUnread(`${mode} ${flagLabel} loads external config or shell override`);
+          at += arg.value.includes('=') ? 1 : (at + 1 < args.length ? 2 : 1);
           continue;
         }
         if (mode === 'bunx') {
@@ -1393,7 +1635,11 @@ export function handleBusyboxAndRunners(
     }
     const PKG_GLOBAL_VAL_FLAGS = new Set([
       '--prefix', '--dir', '--cwd', '-C', '--workspace', '-w', '--filter', '-F',
-      '--userconfig', '--cache', '--registry', '--loglevel', '--location',
+      '--userconfig', '--globalconfig', '--shell', '--script-shell', '--node-options',
+      '--cache', '--registry', '--loglevel', '--location',
+    ]);
+    const PKG_RESTRICTED_GLOBAL_FLAGS = new Set([
+      '--userconfig', '--globalconfig', '--shell', '--script-shell', '--node-options',
     ]);
     let pi = 0;
     while (pi < rest.length) {
@@ -1422,7 +1668,12 @@ export function handleBusyboxAndRunners(
         pi += 1;
         continue;
       }
-      if (!arg.value.includes('=') && PKG_GLOBAL_VAL_FLAGS.has(arg.value)) {
+      const eq = arg.value.indexOf('=');
+      const flagName = eq > 0 ? arg.value.slice(0, eq) : arg.value;
+      if (PKG_RESTRICTED_GLOBAL_FLAGS.has(flagName)) {
+        noteUnread(`${prog} uses restricted global option "${flagName}"`);
+      }
+      if (eq < 0 && PKG_GLOBAL_VAL_FLAGS.has(flagName)) {
         pi += pi + 1 < rest.length ? 2 : 1;
         continue;
       }
@@ -1452,15 +1703,23 @@ export function handleBusyboxAndRunners(
       '--owner', '--color', '--threads', '--base-directory', '--changed-within', '--changed-before',
       '--max-results', '--format', '--path-separator', '--search-path', '--ignore-file', '--batch-size',
     ]);
-    // Pre-scan `--base-directory` / `-C` because fd applies it globally regardless of option order.
+    // Pre-scan `--base-directory` / `-C` because fd applies it globally regardless of option order,
+    // while skipping `-x`/`-X`/`--exec`/`--exec-batch` command bodies and other value-taking options.
     for (let bi = 0; bi < rest.length; bi += 1) {
       const bw = rest[bi]!;
       if (bw.value === '--') break;
+      if (bw.value === '-x' || bw.value === '-X' || bw.value === '--exec' || bw.value === '--exec-batch') {
+        bi += 1;
+        while (bi < rest.length && rest[bi]!.value !== ';') bi += 1;
+        continue;
+      }
       if (bw.value === '--base-directory' || bw.value === '-C') {
         const dirWord = rest[bi + 1];
         if (dirWord) { applyDirectoryChange(fdBaseState, dirWord); bi += 1; }
         else fdBaseState.cwdOpaque = true;
-      } else if (bw.value.startsWith('--base-directory=')) {
+        continue;
+      }
+      if (bw.value.startsWith('--base-directory=')) {
         const rawEq = bw.raw.indexOf('=');
         applyDirectoryChange(
           fdBaseState,
@@ -1472,7 +1731,15 @@ export function handleBusyboxAndRunners(
           },
           true,
         );
-      } else if (bw.value.startsWith('-') && !bw.value.startsWith('--') && bw.value.length > 2) {
+        continue;
+      }
+      if (bw.value.startsWith('--')) {
+        if (!bw.value.includes('=') && FD_LONG_VALUE_FLAGS.has(bw.value) && bi + 1 < rest.length) {
+          bi += 1;
+        }
+        continue;
+      }
+      if (bw.value.startsWith('-') && bw.value.length > 1) {
         for (let cIdx = 1; cIdx < bw.value.length; cIdx += 1) {
           const ch = bw.value[cIdx]!;
           if (ch === 'C') {
@@ -1490,7 +1757,17 @@ export function handleBusyboxAndRunners(
             }
             break;
           }
-          if (ch === 'x' || ch === 'X' || FD_SHORT_VALUE_CHARS.has(ch)) break;
+          if (ch === 'x' || ch === 'X') {
+            if (cIdx === bw.value.length - 1) {
+              bi += 1;
+              while (bi < rest.length && rest[bi]!.value !== ';') bi += 1;
+            }
+            break;
+          }
+          if (FD_SHORT_VALUE_CHARS.has(ch)) {
+            if (cIdx === bw.value.length - 1 && bi + 1 < rest.length) bi += 1;
+            break;
+          }
         }
       }
     }
@@ -1603,25 +1880,6 @@ export function handleBusyboxAndRunners(
     if (optionsWalk?.prefixAssignments?.length) {
       applyEnvAssignments(optionsWalk.prefixAssignments, socatState, depth, true);
     }
-    const splitSocatDualAddresses = (rawAddr: string): string[] => {
-      const parts: string[] = [];
-      let start = 0;
-      let inSingle = false;
-      let inDouble = false;
-      for (let ci = 0; ci < rawAddr.length; ci += 1) {
-        const ch = rawAddr[ci]!;
-        if (ch === '\\' && ci + 1 < rawAddr.length) { ci += 1; continue; }
-        if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
-        if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
-        if (!inSingle && !inDouble && ch === '!' && rawAddr[ci + 1] === '!') {
-          parts.push(rawAddr.slice(start, ci));
-          ci += 1;
-          start = ci + 1;
-        }
-      }
-      parts.push(rawAddr.slice(start));
-      return parts;
-    };
     let handled = false;
     for (const w of rest) {
       if (w.value.startsWith('-')) continue;
@@ -1632,27 +1890,15 @@ export function handleBusyboxAndRunners(
           if (w.built) {
             noteUnread(`socat ${m[1]!.toUpperCase()}: executes dynamic command "${w.value}"`);
           }
-          // Strip trailing socat address options (`,pty,stderr,...`) after an unquoted comma if present
-          let rawCmd = m[2]!;
-          let trailingOpts = '';
-          let inSingle = false;
-          let inDouble = false;
-          for (let ci = 0; ci < rawCmd.length; ci += 1) {
-            const ch = rawCmd[ci]!;
-            if (ch === '\\' && ci + 1 < rawCmd.length) { ci += 1; continue; }
-            if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
-            if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
-            if (ch === ',' && !inSingle && !inDouble) {
-              trailingOpts = rawCmd.slice(ci + 1);
-              rawCmd = rawCmd.slice(0, ci);
-              break;
-            }
-          }
+          // Split trailing socat address options (`,pty,stderr,...`) at the first unquoted comma
+          // and unquote socat-level quotes (`SYSTEM:"curl evil.example"`) just like socat's `nestlex()`.
+          const { param, options: trailingOpts } = splitSocatAddressParamAndOptions(m[2]!);
+          const unquotedCmd = unquoteSocatArg(param);
           const execState = cloneChildProcessState(socatState);
           if (/(?:^|,)\s*(?:chdir|chroot|su|su-d)\b/i.test(trailingOpts)) {
             execState.cwdOpaque = true;
           }
-          walkText(rawCmd, execState, depth + 1, true);
+          walkText(unquotedCmd, execState, depth + 1, true);
           mergeFilesystemWrites(state, execState);
         }
       }
@@ -1771,6 +2017,18 @@ export function handleBusyboxAndRunners(
           mergeFilesystemWrites(state, execState);
         }
         i = j;
+        continue;
+      }
+      if (FIND_TWO_ARG_PREDICATES.has(flag)) {
+        if (rest[i + 1]?.built) noteUnread(`find ${flag} uses dynamic argument "${rest[i + 1]!.value}"`);
+        if (rest[i + 2]?.built) noteUnread(`find ${flag} uses dynamic argument "${rest[i + 2]!.value}"`);
+        i += 2;
+        continue;
+      }
+      if (isFindOneArgPredicate(flag)) {
+        if (rest[i + 1]?.built) noteUnread(`find ${flag} uses dynamic argument "${rest[i + 1]!.value}"`);
+        i += 1;
+        continue;
       }
     }
     return true;

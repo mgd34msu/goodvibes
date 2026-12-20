@@ -148,4 +148,60 @@ describe('secrets-1password', () => {
     await standalone.setup(createStubModuleContext().ctx);
     await standalone.dispose?.();
   });
+
+  test('scrubs ambient OP_SESSION_* and OP_* config vars from process.env and redacts explicit OP_SESSION_* in errors', async () => {
+    const { chmodSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { delimiter, join } = await import('node:path');
+    const binDir = mkdtempSync(join(tmpdir(), 'gv-op-env-iso-'));
+    const origPath = process.env['PATH'];
+    const origSession = process.env['OP_SESSION_ambient'];
+    const origAccount = process.env['OP_ACCOUNT'];
+    const origVault = process.env['OP_VAULT'];
+    const origConfigDir = process.env['OP_CONFIG_DIR'];
+    try {
+      const fakeOp = join(binDir, 'op');
+      writeFileSync(
+        fakeOp,
+        '#!/bin/sh\nenv | grep "^OP_" | sort\nexit 0\n',
+        'utf8',
+      );
+      chmodSync(fakeOp, 0o755);
+      process.env['PATH'] = `${binDir}${delimiter}${origPath ?? ''}`;
+      process.env['OP_SESSION_ambient'] = ['ambient', 'session', 'secret', '9999'].join('_');
+      process.env['OP_ACCOUNT'] = 'ambient.1password.com';
+      process.env['OP_VAULT'] = 'AmbientVault';
+      process.env['OP_CONFIG_DIR'] = '/tmp/ambient-op-config';
+
+      // Default service with empty explicit env must NOT leak any ambient OP_* vars
+      const isolatedSvc = new OnePasswordService(undefined, {});
+      const isolatedOut = await isolatedSvc.readSecret('op://Ops/App/field');
+      expect(isolatedOut).toBe('');
+
+      // Explicit OP_SESSION_* is passed through AND redacted from error messages
+      const explicitSession = ['explicit', 'session', 'secret', '4242'].join('_');
+      const redactingSvc = new OnePasswordService(
+        async () => ({ exitCode: 1, stdout: '', stderr: `auth failed for ${explicitSession}` }),
+        { OP_SESSION_team: explicitSession },
+      );
+      await expect(redactingSvc.readSecret('op://Ops/App/field')).rejects.toThrow(/\[REDACTED\]/);
+      try {
+        await redactingSvc.readSecret('op://Ops/App/field');
+      } catch (err) {
+        expect(String(err)).not.toContain(explicitSession);
+      }
+    } finally {
+      if (origPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = origPath;
+      if (origSession === undefined) delete process.env['OP_SESSION_ambient'];
+      else process.env['OP_SESSION_ambient'] = origSession;
+      if (origAccount === undefined) delete process.env['OP_ACCOUNT'];
+      else process.env['OP_ACCOUNT'] = origAccount;
+      if (origVault === undefined) delete process.env['OP_VAULT'];
+      else process.env['OP_VAULT'] = origVault;
+      if (origConfigDir === undefined) delete process.env['OP_CONFIG_DIR'];
+      else process.env['OP_CONFIG_DIR'] = origConfigDir;
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -155,7 +155,8 @@ export const RECURSIVE_SEARCH_CMD_NAMES = new Set([
   'tree', 'du', 'tar', 'gtar', 'bsdtar', 'zip', 'unzip', '7z', '7za', '7zz',
   'patch', 'rsync', 'cp', 'scp',
 ]);
-export const FLAG_GATED_RECURSIVE_CMDS = new Set(['ls', 'chmod', 'chown', 'chgrp']);
+export const FLAG_GATED_RECURSIVE_CMDS = new Set(['ls', 'dir', 'vdir', 'chmod', 'chown', 'chgrp']);
+export const ANCESTOR_TARGET_CMD_NAMES = new Set(['ln', 'mv', 'rm']);
 
 /**
  * Matches a GNU `getopt_long` or Git `parse-options` long option token (`--opt`, `--opt=val`,
@@ -201,13 +202,19 @@ export function lineHasOrderedMatch(text: string, headRe: RegExp, tailRe: RegExp
   return false;
 }
 
-export function hasRecursiveFlag(args: readonly string[]): boolean {
-  for (const raw of args) {
-    const clean = raw.replace(/^["']|["']$/g, '');
+export function hasRecursiveFlag(args: readonly string[], argBuiltFlags?: readonly boolean[]): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const clean = args[i]!.replace(/^["']|["']$/g, '');
     if (clean === '--') break;
-    // In GNU ls/chmod/chown/chgrp, `--rec` is the shortest unambiguous prefix of `--recursive`
+    // Dynamic pre-`--` token (e.g. `F=-R; ls "$F" ~`) may expand to `-R` / `--recursive`: fail closed.
+    if (argBuiltFlags?.[i]) return true;
+    // In GNU ls/dir/vdir/chmod/chown/chgrp, `--rec` is the shortest unambiguous prefix of `--recursive`
     // (avoiding `--reverse` in ls and `--reference` in chmod/chown/chgrp).
-    if (matchesBoolLongOpt(clean, '--recursive', 5) || /^-[a-zA-Z]*R[a-zA-Z]*$/.test(clean)) {
+    // Short clusters may include digits or symbols (e.g. `ls -1R`, `ls -R1`, macOS `ls -@R`).
+    if (
+      matchesBoolLongOpt(clean, '--recursive', 5)
+      || (!clean.startsWith('--') && /^-[^\s-]*R/.test(clean))
+    ) {
       return true;
     }
   }
@@ -399,6 +406,8 @@ export const GIT_RUNNING_KEY_PATTERN =
   + '|sendemail\\.'
   + '|submodule\\.(?:[^\\s"\'=]+\\.)?update'
   + '|maintenance\\.'
+  + '|trailer\\.'
+  + '|imap\\.'
   + '|http\\.'
   + '|url\\.'
   + '|safe\\.';
@@ -407,7 +416,7 @@ export const GIT_RUNNING_SECTIONS: ReadonlySet<string> = new Set([
   'core', 'alias', 'filter', 'diff', 'difftool', 'merge', 'mergetool', 'init', 'credential', 'fsmonitor', 'gpg',
   'hook', 'ssh', 'http', 'url', 'include', 'includeif', 'safe', 'uploadpack', 'receive',
   'sequence', 'protocol', 'remote', 'gc', 'pager', 'interactive', 'instaweb', 'web',
-  'browser', 'guitool', 'man', 'sendemail', 'submodule', 'maintenance',
+  'browser', 'guitool', 'man', 'sendemail', 'submodule', 'maintenance', 'trailer', 'imap',
 ]);
 const GIT_HEAD_RE = /\bgit\b/i;
 const GIT_EXEC_CONFIG_TAIL_RE = new RegExp(
@@ -421,19 +430,20 @@ export const GIT_EXEC_ENV_RE = /\b(?:GIT_SSH_COMMAND|GIT_SSH|GIT_PAGER|GIT_EDITO
 const RUNS_MORE_CODE_ENV_CORE =
   'LD_[A-Z0-9_]+|DYLD_[A-Z0-9_]+|GCONV_PATH|GLIBC_TUNABLES|BASH_FUNC_[^\\s=]+'
   + '|PYTHONPATH|PYTHONHOME|PYTHONINSPECT|PYTHONUSERBASE|PYTHONSTARTUP|PYTHONBREAKPOINT|PYTHONPLATLIBDIR'
-  + '|NODE_PATH|NODE_OPTIONS|NODE_INSPECT[A-Z0-9_]*'
+  + '|NODE_PATH|NODE_OPTIONS|NODE_INSPECT[A-Z0-9_]*|NODE_EXTRA_CA_CERTS|NODE_TLS_REJECT_UNAUTHORIZED'
   + '|BUN_OPTIONS|BUN_BE_BUN|BUN_INSPECT[A-Z0-9_]*|BUN_JSC_[A-Z0-9_]*|JSC_[A-Z0-9_]*'
   + '|PERL5LIB|PERLLIB|PERL5OPT|PERL5DB|PERL5DB_CMD'
-  + '|RUBYLIB|RUBYOPT'
+  + '|RUBYLIB|RUBYOPT|GEM_PATH|GEM_HOME'
+  + '|PHPRC|PHP_INI_SCAN_DIR|AWKPATH|AWKLIBPATH'
   + '|LUA_INIT(?:_5_[0-9]+)?|LUA_PATH(?:_5_[0-9]+)?|LUA_CPATH(?:_5_[0-9]+)?'
-  + '|CARGO_BUILD_RUSTC_WRAPPER|RUSTC_WRAPPER|RUSTC|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_TARGET_[A-Z0-9_]+_(?:RUNNER|LINKER)'
+  + '|CARGO_BUILD_RUSTC_WRAPPER|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC|CARGO_BUILD_RUSTDOC|CARGO_HOME|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|RUSTC|RUSTDOC|RUSTFLAGS|RUSTDOCFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_ENCODED_RUSTDOCFLAGS|CARGO_TARGET_[A-Z0-9_]+_(?:RUNNER|LINKER)'
   + '|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS'
   + '|DOTNET_STARTUP_HOOKS|CORECLR_PROFILER(?:_PATH)?'
   + '|BASH_ENV|ENV|ZDOTDIR|FPATH|SHELLOPTS|BASHOPTS|PS4|IFS|PROMPT_COMMAND'
   + '|TAR_OPTIONS|MAKEFLAGS|GNUMAKEFLAGS|MAKEFILES|GOFLAGS|GOENV'
   + '|WGETRC|CURL_HOME|LESSOPEN|LESSCLOSE|PAGER|EDITOR|VISUAL|SSH_ASKPASS|SUDO_ASKPASS'
   + '|R_PROFILE|R_PROFILE_USER|R_ENVIRON|R_ENVIRON_USER'
-  + '|OPENSSL_CONF|OPENSSL_ENGINES|OPENSSL_MODULES'
+  + '|OPENSSL_CONF|OPENSSL_ENGINES|OPENSSL_MODULES|SSL_CERT_FILE|SSL_CERT_DIR'
   + '|NPM_CONFIG_SCRIPT_SHELL|NPM_CONFIG_USERCONFIG|NPM_CONFIG_GLOBALCONFIG|NPM_CONFIG_ONLOAD_SCRIPT'
   + '|HOSTALIASES|RIPGREP_CONFIG_PATH|RSYNC_RSH|RSYNC_CONNECT_PROG'
   + '|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\\d+|GIT_CONFIG_VALUE_\\d+|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG|GIT_DIR|GIT_COMMON_DIR|GIT_EXEC_PATH|GIT_SSH|GIT_SSH_COMMAND|GIT_PAGER|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_ASKPASS|GIT_PROXY_COMMAND|GIT_EXTERNAL_DIFF|GIT_TEMPLATE_DIR';
@@ -1039,6 +1049,8 @@ const MAX_ASSIGNED_VAR_PASSES = 16;
  * Build a map of variable names to their tracked concrete assignment values from shell-AST
  * assignments (`VAR=val`, `VAR+=val`) and optional environment entries.
  */
+const OPAQUE_ASSIGNED_VAR_MARKER = '$(__gv_opaque_var__)';
+
 export function buildShellAssignedVarMap(
   assignments: readonly string[],
   env?: Readonly<Record<string, string | undefined>>,
@@ -1069,7 +1081,14 @@ export function buildShellAssignedVarMap(
     const bracket = lhs.indexOf('[');
     const varName = (bracket >= 0 ? lhs.slice(0, bracket) : lhs).trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) continue;
-    let val = rawAssign.slice(eq + 1);
+    const rawRhs = rawAssign.slice(eq + 1);
+    if (rawRhs.length === 0) {
+      // Bare `VAR=` placeholders emitted by `for`/`select`/`read`/`printf -v`/`mapfile`/`getopts`/`${var:=...}`
+      // represent dynamically populated variables, never a provably empty literal.
+      addVal(varName, OPAQUE_ASSIGNED_VAR_MARKER);
+      continue;
+    }
+    let val = rawRhs;
     if (
       val.length >= 2
       && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
@@ -1091,11 +1110,13 @@ export function buildShellAssignedVarMap(
 }
 
 /**
- * Expand tracked shell variable references (`$VAR`, `${VAR}`, `${VAR:-def}`, `${VAR%/}`, etc.)
- * across multiple bounded passes so dynamic variable-built paths like
- * `H="$HOME"; G=.good; V=vibes; cat "$H/$G$V/v4/config.json"` resolve to concrete path candidates.
+ * Expand tracked shell variable references (`$VAR`, `${VAR}`, `${VAR:-def}`, `${VAR%/}`,
+ * `${VAR:off:len}`, `${!REF}`, `${VAR,,}`, etc.) across multiple bounded passes so dynamic
+ * variable-built paths like `H="$HOME"; G=.good; V=vibes; cat "$H/$G$V/v4/config.json"`
+ * resolve to concrete path candidates and unsupported/opaque expansions fail closed.
  */
 const EMPTY_ASSIGNED_VAR_MAP: ReadonlyMap<string, readonly string[]> = new Map();
+const POSITIONAL_OR_SPECIAL_VAR_RE = /\$(?:[0-9@*]|\{(?:[0-9]+|[@*])(?:[^}]*)\})/;
 
 export function expandShellAssignedVars(
   raw: string,
@@ -1107,21 +1128,58 @@ export function expandShellAssignedVars(
   readonly truncated: boolean;
   readonly hasOpaqueAssignedVar: boolean;
   readonly hasUnresolvedVar: boolean;
+  readonly hasUnsupportedExpansion: boolean;
 } {
   if (!raw.includes('$')) {
-    return { values: [raw], truncated: false, hasOpaqueAssignedVar: false, hasUnresolvedVar: false };
+    return {
+      values: [raw],
+      truncated: false,
+      hasOpaqueAssignedVar: false,
+      hasUnresolvedVar: false,
+      hasUnsupportedExpansion: false,
+    };
   }
   let current: string[] = [raw];
   let truncated = false;
   let hasOpaqueAssignedVar = false;
   let hasUnresolvedVar = false;
-  const bracedVarRefRe = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(?:([:#%/+?=^,@-])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/;
+  let hasUnsupportedExpansion = POSITIONAL_OR_SPECIAL_VAR_RE.test(raw);
+  const bracedVarRefRe = /\$\{(!)?([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(?:([:#%/+?=^,@-])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/;
   const simpleVarRefRe = /\$([A-Za-z_][A-Za-z0-9_]*)/;
+
+  const lookupVarValues = (name: string): string[] | null => {
+    const out: string[] = [];
+    const push = (v: string): void => {
+      if (!out.includes(v)) out.push(v);
+    };
+    let found = false;
+    if (name === 'HOME' && homeDir) {
+      found = true;
+      push(homeDir);
+    } else if (name === 'PWD' && baseDir) {
+      found = true;
+      push(baseDir);
+    }
+    const tracked = assignedValues.get(name);
+    if (tracked && tracked.length > 0) {
+      found = true;
+      for (const v of tracked) {
+        if (v.includes('$(') || v.includes('`')) {
+          hasOpaqueAssignedVar = true;
+        }
+        push(v);
+      }
+    }
+    return found ? out : null;
+  };
 
   for (let pass = 0; pass < MAX_ASSIGNED_VAR_PASSES; pass += 1) {
     const nextSet = new Set<string>();
     let anyChanged = false;
     for (const cand of current) {
+      if (POSITIONAL_OR_SPECIAL_VAR_RE.test(cand)) {
+        hasUnsupportedExpansion = true;
+      }
       const hasClosingBrace = cand.includes('}');
       const varRefRe = hasClosingBrace ? bracedVarRefRe : simpleVarRefRe;
       let searchFrom = 0;
@@ -1132,59 +1190,120 @@ export function expandShellAssignedVars(
         if (!m) break;
         const matchStart = searchFrom + m.index;
         const matchEnd = matchStart + m[0].length;
-        const varName = (hasClosingBrace ? (m[1] ?? m[4]) : m[1])!;
-        const op = hasClosingBrace ? m[2] : undefined;
-        const opArg = hasClosingBrace ? m[3] : undefined;
+        const isIndirect = hasClosingBrace && m[1] === '!';
+        const varName = (hasClosingBrace ? (m[2] ?? m[5]) : m[1])!;
+        const op = hasClosingBrace ? m[3] : undefined;
+        const opArg = hasClosingBrace ? m[4] : undefined;
         const replacements: string[] = [];
         const pushRep = (val: string): void => {
           if (!replacements.includes(val)) replacements.push(val);
         };
         const applyParamOp = (baseVal: string): void => {
           pushRep(baseVal);
-          if (op === '%' && opArg !== undefined) {
+          if (op === undefined || opArg === undefined) return;
+          if (op === ':' && !opArg.startsWith('-') && !opArg.startsWith('=') && !opArg.startsWith('+') && !opArg.startsWith('?')) {
+            // Substring slicing `${var:offset}` or `${var:offset:length}`
+            const sliceParts = opArg.split(':');
+            const rawOff = sliceParts[0]?.trim() ?? '';
+            const rawLen = sliceParts[1]?.trim();
+            if (sliceParts.length <= 2 && /^-?\d+$/.test(rawOff) && (rawLen === undefined || /^-?\d+$/.test(rawLen))) {
+              const offNum = Number.parseInt(rawOff, 10);
+              const startIdx = offNum < 0 ? Math.max(0, baseVal.length + offNum) : offNum;
+              if (rawLen === undefined) {
+                pushRep(baseVal.slice(startIdx));
+              } else {
+                const lenNum = Number.parseInt(rawLen, 10);
+                const endIdx = lenNum < 0 ? Math.max(startIdx, baseVal.length + lenNum) : startIdx + lenNum;
+                pushRep(baseVal.slice(startIdx, endIdx));
+              }
+            } else {
+              hasUnsupportedExpansion = true;
+            }
+            return;
+          }
+          if (op === '%') {
             const pat = opArg.startsWith('%') ? opArg.slice(1) : opArg;
-            if (pat && baseVal.endsWith(pat)) {
+            if (/[*?[$`]/.test(pat)) {
+              hasUnsupportedExpansion = true;
+            } else if (pat && baseVal.endsWith(pat)) {
               pushRep(baseVal.slice(0, baseVal.length - pat.length));
             }
-          } else if (op === '#' && opArg !== undefined) {
+          } else if (op === '#') {
             const pat = opArg.startsWith('#') ? opArg.slice(1) : opArg;
-            if (pat && baseVal.startsWith(pat)) {
+            if (/[*?[$`]/.test(pat)) {
+              hasUnsupportedExpansion = true;
+            } else if (pat && baseVal.startsWith(pat)) {
               pushRep(baseVal.slice(pat.length));
             }
-          } else if (op === '/' && opArg !== undefined) {
+          } else if (op === '/') {
             const isAll = opArg.startsWith('/');
             const rest = isAll ? opArg.slice(1) : opArg;
             const slashIdx = rest.indexOf('/');
             const pat = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
             const sub = slashIdx >= 0 ? rest.slice(slashIdx + 1) : '';
-            if (pat) {
+            if (/[*?[$`]/.test(pat)) {
+              hasUnsupportedExpansion = true;
+            } else if (pat) {
               pushRep(isAll ? baseVal.split(pat).join(sub) : baseVal.replace(pat, sub));
             }
+          } else if (op === ',') {
+            if (opArg === ',' || opArg === '') {
+              pushRep(opArg === ',' ? baseVal.toLowerCase() : (baseVal.length > 0 ? baseVal[0]!.toLowerCase() + baseVal.slice(1) : baseVal));
+            } else {
+              hasUnsupportedExpansion = true;
+            }
+          } else if (op === '^') {
+            if (opArg === '^' || opArg === '') {
+              pushRep(opArg === '^' ? baseVal.toUpperCase() : (baseVal.length > 0 ? baseVal[0]!.toUpperCase() + baseVal.slice(1) : baseVal));
+            } else {
+              hasUnsupportedExpansion = true;
+            }
+          } else if (op === '@') {
+            hasUnsupportedExpansion = true;
           }
         };
+
         let resolvedConcrete = false;
-        if (varName === 'HOME' && homeDir) {
-          resolvedConcrete = true;
-          applyParamOp(homeDir);
-        } else if (varName === 'PWD' && baseDir) {
-          resolvedConcrete = true;
-          applyParamOp(baseDir);
-        }
-        const tracked = assignedValues.get(varName);
-        if (tracked && tracked.length > 0) {
-          resolvedConcrete = true;
-          for (const v of tracked) {
-            if (v.includes('$(') || v.includes('`')) {
-              hasOpaqueAssignedVar = true;
+        if (isIndirect) {
+          const refTargets = lookupVarValues(varName);
+          if (!refTargets || refTargets.length === 0) {
+            hasUnsupportedExpansion = true;
+          } else {
+            for (const targetName of refTargets) {
+              const trimmedTarget = targetName.trim();
+              if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmedTarget)) {
+                hasUnsupportedExpansion = true;
+                continue;
+              }
+              const targetVals = lookupVarValues(trimmedTarget);
+              if (targetVals && targetVals.length > 0) {
+                resolvedConcrete = true;
+                for (const tv of targetVals) {
+                  applyParamOp(tv);
+                }
+              } else {
+                hasUnsupportedExpansion = true;
+              }
             }
-            applyParamOp(v);
+          }
+        } else {
+          const directVals = lookupVarValues(varName);
+          if (directVals && directVals.length > 0) {
+            resolvedConcrete = true;
+            for (const v of directVals) {
+              applyParamOp(v);
+            }
           }
         }
         if ((op === ':' || op === '-' || op === '=' || op === '+') && opArg !== undefined) {
-          const fallbackVal = op === ':' && (opArg.startsWith('-') || opArg.startsWith('=') || opArg.startsWith('+'))
-            ? opArg.slice(1)
-            : opArg;
-          pushRep(fallbackVal);
+          const isFallbackOp =
+            op !== ':' || opArg.startsWith('-') || opArg.startsWith('=') || opArg.startsWith('+');
+          if (isFallbackOp) {
+            const fallbackVal = op === ':' && (opArg.startsWith('-') || opArg.startsWith('=') || opArg.startsWith('+'))
+              ? opArg.slice(1)
+              : opArg;
+            pushRep(fallbackVal);
+          }
         }
         if (!resolvedConcrete) {
           hasUnresolvedVar = true;
@@ -1223,7 +1342,7 @@ export function expandShellAssignedVars(
       truncated = true;
     }
   }
-  return { values: current, truncated, hasOpaqueAssignedVar, hasUnresolvedVar };
+  return { values: current, truncated, hasOpaqueAssignedVar, hasUnresolvedVar, hasUnsupportedExpansion };
 }
 
 /**
@@ -1240,26 +1359,51 @@ export function shellPathCandidateReachesHomes(
   enclosingAncestorCounts: boolean,
   isBuilt?: boolean,
   assignedValues?: ReadonlyMap<string, readonly string[]>,
+  failClosedOnDynamicBase = true,
 ): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
   if (GOODVIBES_HOME_VAR_RE.test(trimmed)) return true;
 
-  const candidateInputs: string[] = [trimmed];
+  if (failClosedOnDynamicBase && isBuilt !== false && (trimmed.includes('$(') || trimmed.includes('`'))) {
+    return true;
+  }
+
+  const candidateInputs: string[] = [];
   if (isBuilt !== false && trimmed.includes('$')) {
     const varExp = expandShellAssignedVars(trimmed, assignedValues ?? EMPTY_ASSIGNED_VAR_MAP, homeDir, baseDir);
     if (varExp.truncated) return true;
     if (
       varExp.hasOpaqueAssignedVar
-      && (trimmed.includes('/') || trimmed.includes('\\') || trimmed.startsWith('~') || HARNESS_DOT_DOT_SEGMENT_RE.test(trimmed))
+      && (
+        failClosedOnDynamicBase
+        || trimmed.includes('/')
+        || trimmed.includes('\\')
+        || trimmed.startsWith('~')
+        || HARNESS_DOT_DOT_SEGMENT_RE.test(trimmed)
+      )
     ) {
       return true;
+    }
+    if (failClosedOnDynamicBase && varExp.hasUnsupportedExpansion) {
+      return true;
+    }
+    const fullyResolvedConcrete =
+      !varExp.hasOpaqueAssignedVar
+      && !varExp.hasUnresolvedVar
+      && !varExp.hasUnsupportedExpansion
+      && !trimmed.includes('$(')
+      && !trimmed.includes('`');
+    if (!fullyResolvedConcrete) {
+      candidateInputs.push(trimmed);
     }
     for (const v of varExp.values) {
       if (v && !candidateInputs.includes(v)) {
         candidateInputs.push(v);
       }
     }
+  } else {
+    candidateInputs.push(trimmed);
   }
 
   for (const candidateInput of candidateInputs) {
@@ -1296,6 +1440,15 @@ export function shellPathCandidateReachesHomes(
         const rawPrefix = text.slice(0, metaMatch.index);
         const rawSuffix = text.slice(metaMatch.index);
         if (/(?:^|[/=:])~/.test(rawSuffix)) return true;
+        // An unresolved variable or command substitution at index 0 can expand to any absolute or `~` path
+        // outside `baseDir` (e.g. `cat "$(printf ...)"`, `cat "$UNKNOWN/v4/config.json"`).
+        if (
+          failClosedOnDynamicBase
+          && rawPrefix.length === 0
+          && (metaMatch[0] === '$' || metaMatch[0] === '`')
+        ) {
+          return true;
+        }
         let prefixDir: string;
         let followedPrefixDir: string;
         if (rawPrefix.length === 0) {
@@ -1344,7 +1497,7 @@ export function createSameCommandWriteState(): SameCommandWriteState {
 }
 
 const WRITE_REDIRECT_FD_PREFIX_RE = /^\d+>&$/;
-const CP_MV_LN_VALUE_SHORT_FLAGS = new Set(['-S', '-b', '-m', '-o', '-g', '-Z']);
+const CP_MV_LN_VALUE_SHORT_FLAGS = new Set(['-S', '-m', '-o', '-g']);
 const CP_MV_LN_VALUE_LONG_SPECS: ReadonlyArray<readonly [string, number]> = [
   ['--suffix', 4],
   ['--backup', 3],

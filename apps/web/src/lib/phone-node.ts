@@ -36,6 +36,7 @@ export interface MediaCaptureOptions {
   readonly maxHeight?: number | undefined;
   readonly quality?: number | undefined;
   readonly maxBytes?: number | undefined;
+  readonly timeoutMs?: number | undefined;
 }
 
 export interface MediaCaptureResult {
@@ -140,6 +141,8 @@ const DEFAULT_CAPTURE_MAX_HEIGHT = 1280;
 const DEFAULT_CAPTURE_MAX_BYTES = 512 * 1024; // 512 KiB
 const DEFAULT_CAMERA_QUALITY = 0.82;
 const DEFAULT_SCREEN_QUALITY = 0.9;
+const DEFAULT_VIDEO_READY_TIMEOUT_MS = 5_000;
+const MAX_RETAINED_RESULT_STRING_CHARS = 4_096;
 
 export const DEFAULT_DEVICE_GRANTS: DeviceGrants = {
   camera: 'ask',
@@ -521,22 +524,50 @@ async function renderBoundedFrame(
   };
 }
 
-async function waitForVideoReady(video: VideoElementLike): Promise<void> {
-  if (video.readyState >= 2) return;
+interface TrackEndedLike {
+  readonly readyState?: string | undefined;
+  addEventListener?: ((type: string, listener: () => void, options?: { readonly once?: boolean }) => void) | undefined;
+  removeEventListener?: ((type: string, listener: () => void) => void) | undefined;
+}
+
+async function waitForVideoReady(
+  video: VideoElementLike,
+  opts?: { readonly track?: TrackEndedLike | undefined; readonly timeoutMs?: number | undefined },
+): Promise<void> {
+  if (video.readyState >= 2 || (video.videoWidth > 0 && video.videoHeight > 0)) return;
+  const track = opts?.track;
+  if (track?.readyState === 'ended') return;
   if (typeof video.addEventListener !== 'function') return;
+  const rawTimeout = opts?.timeoutMs;
+  const timeoutMs =
+    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.min(30_000, Math.max(10, Math.trunc(rawTimeout)))
+      : DEFAULT_VIDEO_READY_TIMEOUT_MS;
   await new Promise<void>((resolve) => {
     let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const finish = (): void => {
       if (done) return;
       done = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
       video.removeEventListener?.('loadeddata', finish);
       video.removeEventListener?.('loadedmetadata', finish);
       video.removeEventListener?.('error', finish);
+      track?.removeEventListener?.('ended', finish);
       resolve();
     };
+    timer = setTimeout(finish, timeoutMs);
     video.addEventListener?.('loadeddata', finish, { once: true });
     video.addEventListener?.('loadedmetadata', finish, { once: true });
     video.addEventListener?.('error', finish, { once: true });
+    track?.addEventListener?.('ended', finish, { once: true });
+    if (track?.readyState === 'ended' || video.readyState >= 2 || (video.videoWidth > 0 && video.videoHeight > 0)) {
+      finish();
+      return;
+    }
     if (typeof video.play === 'function') {
       void Promise.resolve(video.play()).then(
         () => {
@@ -545,7 +576,7 @@ async function waitForVideoReady(video: VideoElementLike): Promise<void> {
           }
         },
         () => {
-          // Ignore autoplay restriction errors; loadedmetadata/loadeddata will still fire
+          // Ignore autoplay restriction errors; loadedmetadata/loadeddata/track ended/timeout will settle
         },
       );
     }
@@ -590,7 +621,10 @@ async function captureFrameFromStream(
         video.playsInline = true;
         video.srcObject = stream;
         try {
-          await waitForVideoReady(video);
+          await waitForVideoReady(video, {
+            track: track as unknown as TrackEndedLike | undefined,
+            ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          });
           const srcW = video.videoWidth || fallbackWidth;
           const srcH = video.videoHeight || fallbackHeight;
           if (srcW <= 0 || srcH <= 0) {
@@ -873,6 +907,47 @@ export class PhoneNodeExecutor {
     this.persistMarkers(entries.slice(-MAX_EXECUTED_MARKERS));
   }
 
+  private compactRetainedResult(result: unknown): unknown {
+    if (result === undefined || result === null) return result;
+    if (typeof result === 'string') {
+      return result.length <= MAX_RETAINED_RESULT_STRING_CHARS ? result : undefined;
+    }
+    if (typeof result === 'object' && !Array.isArray(result)) {
+      const compact: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(result as Record<string, unknown>)) {
+        if (key === 'imageDataUrl') continue;
+        if (typeof val === 'string' && (val.length > MAX_RETAINED_RESULT_STRING_CHARS || val.startsWith('data:'))) {
+          continue;
+        }
+        compact[key] = val;
+      }
+      return compact;
+    }
+    return result;
+  }
+
+  private recordExecuted(
+    workId: string,
+    record: { readonly status: ExecutedWorkStatus; readonly result?: unknown; readonly error?: string | undefined },
+  ): void {
+    const retainedResult = record.result !== undefined ? this.compactRetainedResult(record.result) : undefined;
+    const retainedEntry: { readonly status: ExecutedWorkStatus; readonly result?: unknown; readonly error?: string | undefined } = {
+      status: record.status,
+      ...(retainedResult !== undefined ? { result: retainedResult } : {}),
+      ...(record.error !== undefined ? { error: record.error } : {}),
+    };
+    if (this.executed.has(workId)) {
+      this.executed.delete(workId);
+    }
+    this.executed.set(workId, retainedEntry);
+    while (this.executed.size > MAX_EXECUTED_MARKERS) {
+      const oldest = this.executed.keys().next();
+      if (oldest.done) break;
+      this.executed.delete(oldest.value);
+    }
+    this.saveMarkers();
+  }
+
   async executeWork(
     item: PhoneNodeWorkItem,
     confirmAsk?: (cap: DeviceCapabilityId) => Promise<boolean>,
@@ -880,6 +955,9 @@ export class PhoneNodeExecutor {
   ): Promise<PhoneNodeWorkOutcome> {
     const existing = this.executed.get(item.workId);
     if (existing) {
+      // Refresh LRU recency on deduplication hit
+      this.executed.delete(item.workId);
+      this.executed.set(item.workId, existing);
       return {
         workId: item.workId,
         status: existing.status,
@@ -896,8 +974,7 @@ export class PhoneNodeExecutor {
     const grant = this.grants[item.capability];
     if (grant === 'deny') {
       const error = `Capability "${item.capability}" is denied by local device grants.`;
-      this.executed.set(item.workId, { status: 'failed', error });
-      this.saveMarkers();
+      this.recordExecuted(item.workId, { status: 'failed', error });
       this.recordActivity({ at: Date.now(), workId: item.workId, capability: item.capability, ok: false, detail: error });
       return { workId: item.workId, status: 'failed', deduplicated: false, error };
     }
@@ -906,8 +983,7 @@ export class PhoneNodeExecutor {
       const approved = confirmAsk ? await confirmAsk(item.capability) : false;
       if (!approved) {
         const error = `Capability "${item.capability}" requires operator confirmation on this device.`;
-        this.executed.set(item.workId, { status: 'failed', error });
-        this.saveMarkers();
+        this.recordExecuted(item.workId, { status: 'failed', error });
         this.recordActivity({ at: Date.now(), workId: item.workId, capability: item.capability, ok: false, detail: error });
         return { workId: item.workId, status: 'failed', deduplicated: false, error };
       }
@@ -933,8 +1009,7 @@ export class PhoneNodeExecutor {
       } else {
         throw new Error(`Unsupported device capability "${String(item.capability)}"`);
       }
-      this.executed.set(item.workId, { status: 'completed', result });
-      this.saveMarkers();
+      this.recordExecuted(item.workId, { status: 'completed', result });
       this.recordActivity({
         at: Date.now(),
         workId: item.workId,
@@ -945,8 +1020,7 @@ export class PhoneNodeExecutor {
       return { workId: item.workId, status: 'completed', deduplicated: false, result };
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
-      this.executed.set(item.workId, { status: 'failed', error });
-      this.saveMarkers();
+      this.recordExecuted(item.workId, { status: 'failed', error });
       this.recordActivity({
         at: Date.now(),
         workId: item.workId,

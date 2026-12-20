@@ -1,3 +1,4 @@
+import { JudgmentError } from '../port/errors.ts';
 import { resolveYesNoBandForPort, type EntryType, type JudgmentPort, type JudgmentResult, type Question, type Questions } from '../port/types.ts';
 import { prefixInstructions } from '../port/shared-context.ts';
 import { askAs, recordAction, recordReadings, type CallOptions } from './asking.ts';
@@ -120,20 +121,27 @@ export function composeBatteries<const Parts extends ComposedBatteryParts>(confi
     parts: config.parts,
     async run(port, state, options = {}) {
       const result = await askAs(port, header, 'composite', state, questions, options);
+      const rawAnswers = result.answers && typeof result.answers === 'object'
+        ? (result.answers as Readonly<Record<string, unknown>>)
+        : undefined;
       const decoded: Record<string, Record<string, unknown>> = {};
       for (const alias of aliases) {
         const battery = config.parts[alias]!;
         const partReadings: Record<string, unknown> = {};
         for (const [itemKey, item] of Object.entries(battery.items)) {
           const wireKey = `${alias}__${itemKey}`;
-          const answer = result.answers[wireKey];
-          if (!answer) {
-            throw new Error(`Composed battery "${config.name}" missing wire answer "${wireKey}"`);
+          const answer = rawAnswers && Object.hasOwn(rawAnswers, wireKey) ? rawAnswers[wireKey] : undefined;
+          if (!answer || typeof answer !== 'object') {
+            throw new JudgmentError(
+              'invalid-response',
+              `Composed battery "${config.name}" missing wire answer "${wireKey}"`,
+              { reason: 'malformed-response' },
+            );
           }
           const bandOverride = item.kind === 'yes-no'
             ? resolveYesNoBandForPort(port, battery.name, itemKey, item.band)
             : undefined;
-          partReadings[itemKey] = readItem(item, answer, bandOverride);
+          partReadings[itemKey] = readItem(item, answer as Parameters<typeof readItem>[1], bandOverride);
         }
         decoded[alias] = partReadings;
       }

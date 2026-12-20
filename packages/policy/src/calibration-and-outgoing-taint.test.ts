@@ -11,6 +11,7 @@ import {
   extractOutgoingFieldsForTool,
   extractOutgoingTaintSpecForTool,
   findContentTaint,
+  gateRegistry,
   loadActiveCalibrationRecord,
   loadAllActiveCalibrationRecords,
   PolicyGate,
@@ -64,17 +65,15 @@ function makeCalibratedRecord(overrides: Partial<GateCalibrationRecord> = {}): G
     endpoint: 'http://127.0.0.1:8080',
     model: 'local-sys1-7b',
     observedModels: ['local-sys1-7b'],
-    decisions: [
-      {
-        name: 'engine.gate.side-effect',
-        version: 3,
-        accuracy: 0.95,
-        automaticAccuracy: 0.96,
-        accuracyFloor: 0.85,
-        checks: 40,
-        passed: true,
-      },
-    ],
+    decisions: gateRegistry.list().map((d) => ({
+      name: d.name,
+      version: d.version,
+      accuracy: Math.max(0.95, d.accuracyFloor),
+      automaticAccuracy: Math.max(0.96, d.accuracyFloor),
+      accuracyFloor: d.accuracyFloor,
+      checks: 40,
+      passed: true,
+    })),
     passed: true,
     bands: {
       byDecision: {

@@ -168,8 +168,18 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           auth.bindResolvedAuthToHeaders(localReq.headers, cachedAuth);
         }
       }
+      const pathnameOnly = normalizedPath.split('?')[0] ?? normalizedPath;
+      const isStepUpExemptRoute =
+        upperMethod === 'POST'
+        && (pathnameOnly === '/api/logout' || pathnameOnly === '/api/stepup/challenge');
+      const isReadOnlyHttpMethod =
+        upperMethod === 'GET' || upperMethod === 'HEAD' || upperMethod === 'OPTIONS';
+      const stepUpVerifiedByRelay =
+        sink.getSetting<boolean>('remote.requireStepUpForMutations', false) === true
+        && !isStepUpExemptRoute
+        && !isReadOnlyHttpMethod;
       const resp = await requestRelayedStorage.run(true, () =>
-        relayStepUpVerifiedStorage.run(true, () => localHttpDispatch(localReq)),
+        relayStepUpVerifiedStorage.run(stepUpVerifiedByRelay, () => localHttpDispatch(localReq)),
       );
       if (req.signal.aborted) {
         void resp.body?.cancel().catch(() => {});

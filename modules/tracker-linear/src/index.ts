@@ -23,6 +23,7 @@ export interface LinearIssueRecord {
 export type LinearFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const MAX_LINEAR_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_LINEAR_ERROR_CHARS = 512;
 const TEAM_KEY_RE = /^[A-Z0-9_-]{1,20}$/;
 const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -138,12 +139,15 @@ export class LinearTrackerService {
         errors?: unknown;
       };
       if (!resp.ok || (Array.isArray(parsed.errors) && parsed.errors.length > 0)) {
-        const msg = Array.isArray(parsed.errors)
+        const rawMsg = Array.isArray(parsed.errors)
           ? parsed.errors
               .map((e) => (e && typeof e === 'object' && typeof (e as { message?: unknown }).message === 'string' ? (e as { message: string }).message : ''))
               .filter(Boolean)
               .join('; ') || `HTTP ${resp.status}`
           : `HTTP ${resp.status}`;
+        const msg = rawMsg.length > MAX_LINEAR_ERROR_CHARS
+          ? `${rawMsg.slice(0, MAX_LINEAR_ERROR_CHARS)}…`
+          : rawMsg;
         throw new Error(`Linear API error: ${msg}`);
       }
       return redactValue(parsed.data ?? {}, 'local', { secretValues: [apiKey] }) as T;
@@ -363,7 +367,10 @@ export function createLinearTrackerModule(
         handler: async (p) => {
           assertOwnerSession('linear.issues.update', p.sessionId);
           assertNotExposed('linear.issues.update', p.sessionId);
-          return service.updateIssue(p);
+          const updated = await service.updateIssue(p);
+          const summary = `${updated.identifier} [${updated.state}] ${updated.title} ${updated.url}`.trim();
+          recordRead(p.sessionId, `linear:issue:${updated.id || p.id}`, summary);
+          return updated;
         },
       });
       ctx.registerTool?.({

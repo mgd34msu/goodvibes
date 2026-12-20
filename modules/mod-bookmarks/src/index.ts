@@ -30,8 +30,9 @@ const MAX_NESTED_URL_DEPTH = 4;
 const SCHEME_OR_ROOT_URL_RE = /^(?:https?:\/\/|\/\/[^/\s]|\/[^\r\n"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)|[a-z][a-z0-9+.-]*:\/\/)/i;
 const BARE_RELATIVE_NO_SPACE_RE = /^[a-zA-Z0-9._~:/@!$'()*+,;%-]+(?:[?#][^\r\n"'<>]*|;[a-zA-Z0-9_.%-]+=[^\r\n"'<>]*)$/;
 const BARE_RELATIVE_WITH_SLASH_RE = /^[a-zA-Z0-9._~:@!$'()*+,;% -]+\/[a-zA-Z0-9._~:/@!$'()*+,;% -]*(?:\?[^\r\n"'<>]*=|#[^\r\n"'<>]*|;[a-zA-Z0-9_.%-]+=[^\r\n"'<>]*)$/;
-const SCHEMELESS_URL_FULL_RE = /^(?:[a-zA-Z0-9._~%+-]+(?::[^@\s/?#]*)?@)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d{1,5})?(?:\/[^\s"'<>]*)?(?:[?#][^\s"'<>]*|;[a-zA-Z0-9_.%-]+=[^\s"'<>]*)$/i;
-const EMBEDDED_SCHEMELESS_URL_RE = /\b(?:[a-zA-Z0-9._~%+-]+(?::[^@\s/?#]*)?@)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d{1,5})?(?:\/[^\s"'<>]*)?(?:[?#][^\s"'<>]*|;[a-zA-Z0-9_.%-]+=[^\s"'<>]*)/gi;
+const ANY_SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const ENCODED_HASH_RE = /%(?:25)*23/i;
+const ENCODED_QUERY_RE = /%(?:25)*3f/i;
 const MAX_BOOKMARK_QUERY_CHARS = 2_000;
 const MAX_BOOKMARK_SEARCH_TERMS = 24;
 const MAX_BOOKMARK_URL_CHARS = 4_096;
@@ -110,18 +111,69 @@ function decodeUntilUrlOrDone(value: string, maxPasses = MAX_URL_DECODE_PASSES):
   return current;
 }
 
-function replaceEmbeddedHttpUrls(
+function isValidHostLabel(label: string): boolean {
+  if (label.length === 0 || label.length > 63) return false;
+  const isAlnum = (c: number): boolean =>
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+  if (!isAlnum(label.charCodeAt(0)) || !isAlnum(label.charCodeAt(label.length - 1))) return false;
+  for (let i = 1; i < label.length - 1; i += 1) {
+    const c = label.charCodeAt(i);
+    if (!isAlnum(c) && c !== 45) return false;
+  }
+  return true;
+}
+
+function isValidHostname(host: string, allowSingleLabel: boolean): boolean {
+  if (host.length === 0 || host.length > 253) return false;
+  const labels = host.split('.');
+  if (!allowSingleLabel && labels.length < 2) return false;
+  for (const label of labels) {
+    if (!isValidHostLabel(label)) return false;
+  }
+  return true;
+}
+
+function findNextSchemeUrlStart(text: string, fromIndex: number): { readonly start: number; readonly sepIdx: number } | null {
+  let searchFrom = fromIndex;
+  while (searchFrom < text.length) {
+    const sepIdx = text.indexOf('://', searchFrom);
+    if (sepIdx === -1) return null;
+    let start = sepIdx;
+    const minStart = Math.max(fromIndex, sepIdx - 32);
+    while (start > minStart) {
+      const ch = text.charCodeAt(start - 1);
+      const isSchemeChar =
+        (ch >= 65 && ch <= 90)
+        || (ch >= 97 && ch <= 122)
+        || (ch >= 48 && ch <= 57)
+        || ch === 43 || ch === 45 || ch === 46;
+      if (!isSchemeChar) break;
+      start -= 1;
+    }
+    while (start < sepIdx) {
+      const ch = text.charCodeAt(start);
+      if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) break;
+      start += 1;
+    }
+    if (start < sepIdx) {
+      return { start, sepIdx };
+    }
+    searchFrom = sepIdx + 3;
+  }
+  return null;
+}
+
+function replaceEmbeddedSchemeUrls(
   text: string,
   replacer: (rawUrl: string) => string,
 ): string {
-  const startRe = /https?:\/\//gi;
+  if (!text.includes('://')) return text;
   let out = '';
   let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = startRe.exec(text)) !== null) {
-    const start = match.index;
-    if (start < lastIndex) continue;
-    let end = start + match[0].length;
+  let found: { readonly start: number; readonly sepIdx: number } | null;
+  while ((found = findNextSchemeUrlStart(text, lastIndex)) !== null) {
+    const start = found.start;
+    let end = found.sepIdx + 3;
     while (end < text.length && !/[\s"'<>]/.test(text.charAt(end))) {
       end += 1;
     }
@@ -133,8 +185,8 @@ function replaceEmbeddedHttpUrls(
         lookEnd += 1;
       }
       const lookaheadRaw = text.slice(end, lookEnd);
-      const nextUrlIdx = lookaheadRaw.search(/https?:\/\//i);
-      const lookahead = nextUrlIdx >= 0 ? lookaheadRaw.slice(0, nextUrlIdx) : lookaheadRaw;
+      const nextUrl = findNextSchemeUrlStart(lookaheadRaw, 0);
+      const lookahead = nextUrl ? lookaheadRaw.slice(0, nextUrl.start) : lookaheadRaw;
       if (token.includes('?') || token.includes(';')) {
         const contRe = /(?:[&;][a-zA-Z0-9_.%-]+=[^\s"'<>]*|#[^\s"'<>]*)/g;
         let contMatch: RegExpExecArray | null;
@@ -157,7 +209,6 @@ function replaceEmbeddedHttpUrls(
     out += text.slice(lastIndex, start);
     out += replacer(token);
     lastIndex = end;
-    startRe.lastIndex = end;
   }
   if (lastIndex === 0) return text;
   out += text.slice(lastIndex);
@@ -207,37 +258,88 @@ function scrubMatrixParamsInSegment(rawSegment: string, depth: number): string {
   return kept.join(';');
 }
 
+function scrubEncodedQueryInSegment(rawSegment: string, depth: number): string {
+  const qMatch = ENCODED_QUERY_RE.exec(rawSegment);
+  if (!qMatch || qMatch.index === undefined) return rawSegment;
+  const prefix = rawSegment.slice(0, qMatch.index);
+  const rawQueryPart = rawSegment.slice(qMatch.index);
+  const decodedQuery = decodePercentIteratively(rawQueryPart);
+  if (!decodedQuery.startsWith('?') || !decodedQuery.includes('=')) return rawSegment;
+  if (depth >= MAX_NESTED_URL_DEPTH) return `${prefix}[REDACTED_NESTED_URL]`;
+  const cleanQuery = scrubUrlQueryString(decodedQuery, depth + 1);
+  return cleanQuery ? `${prefix}${encodeURIComponent(cleanQuery)}` : prefix;
+}
+
 function scrubUrlPath(pathname: string, depth: number): string {
-  return pathname
-    .split('/')
-    .map((segment) => {
-      const decodedRaw = decodePercentIteratively(segment);
-      const decodedTrimmed = decodedRaw.trim();
-      const isFullNestedPathUrl =
-        /^https?:\/\//i.test(decodedTrimmed)
-        || /^\/\/[^/\s]/.test(decodedTrimmed)
-        || /^[a-z][a-z0-9+.-]*:\/\//i.test(decodedTrimmed);
-      const hasMatrixBeforeQuery = (() => {
-        const norm = /%3b/i.test(segment) ? segment.replace(/%3b/gi, ';') : segment;
-        const qIdx = norm.indexOf('?');
-        const semiIdx = norm.indexOf(';');
-        return semiIdx >= 0 && (qIdx === -1 || semiIdx < qIdx);
-      })();
-      const isRelativeNestedPathUrl = !hasMatrixBeforeQuery
-        && ((decodedTrimmed.includes('?') && decodedTrimmed.includes('=')) || decodedTrimmed.includes('#'));
-      if (isFullNestedPathUrl || isRelativeNestedPathUrl) {
-        if (depth >= MAX_NESTED_URL_DEPTH) {
-          return '[REDACTED_NESTED_URL]';
-        }
-        return encodeURIComponent(sanitizeQueryParamValue(segment, depth + 1));
+  const segments = pathname.split('/');
+  const scrubbedSegments: string[] = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i] ?? '';
+    const decodedRaw = decodePercentIteratively(segment);
+    const decodedTrimmed = decodedRaw.trim();
+    const isFullNestedPathUrl =
+      /^https?:\/\//i.test(decodedTrimmed)
+      || /^\/\/[^/\s]/.test(decodedTrimmed)
+      || ANY_SCHEME_PREFIX_RE.test(decodedTrimmed);
+    if (isFullNestedPathUrl) {
+      if (depth >= MAX_NESTED_URL_DEPTH) {
+        scrubbedSegments.push('[REDACTED_NESTED_URL]');
+      } else {
+        scrubbedSegments.push(encodeURIComponent(sanitizeQueryParamValue(segment, depth + 1)));
       }
-      const matrixScrubbed = scrubMatrixParamsInSegment(segment, depth);
-      const decoded = decodePercentIteratively(matrixScrubbed);
-      const redacted = redactLocalText(decoded);
-      if (redacted !== decoded) return redacted;
-      return redactLocalText(matrixScrubbed);
-    })
-    .join('/');
+      continue;
+    }
+
+    const hasMatrixBeforeQuery = (() => {
+      const norm = /%3b/i.test(segment) ? segment.replace(/%3b/gi, ';') : segment;
+      const qIdx = norm.indexOf('?');
+      const semiIdx = norm.indexOf(';');
+      return semiIdx >= 0 && (qIdx === -1 || semiIdx < qIdx);
+    })();
+    if (!hasMatrixBeforeQuery) {
+      if (decodedTrimmed.includes('#')) {
+        const hashMatch = ENCODED_HASH_RE.exec(segment);
+        const beforeHash = hashMatch && hashMatch.index !== undefined ? segment.slice(0, hashMatch.index) : segment;
+        const beforeDecoded = decodePercentIteratively(beforeHash);
+        const cleanedBefore = beforeDecoded.includes('?') && beforeDecoded.includes('=')
+          ? (depth >= MAX_NESTED_URL_DEPTH ? '[REDACTED_NESTED_URL]' : encodeURIComponent(sanitizeQueryParamValue(beforeHash, depth + 1)))
+          : redactLocalText(beforeHash);
+        scrubbedSegments.push(cleanedBefore);
+        break;
+      }
+      if (decodedTrimmed.includes('?') && decodedTrimmed.includes('=')) {
+        if (depth >= MAX_NESTED_URL_DEPTH) {
+          scrubbedSegments.push('[REDACTED_NESTED_URL]');
+        } else {
+          scrubbedSegments.push(encodeURIComponent(sanitizeQueryParamValue(segment, depth + 1)));
+        }
+        continue;
+      }
+    }
+
+    const matrixScrubbed = scrubMatrixParamsInSegment(segment, depth);
+    const decodedAfterMatrix = decodePercentIteratively(matrixScrubbed);
+    if (decodedAfterMatrix.includes('#')) {
+      const hashMatch = ENCODED_HASH_RE.exec(matrixScrubbed);
+      const literalHashIdx = matrixScrubbed.indexOf('#');
+      const cutIdx = hashMatch && hashMatch.index !== undefined
+        ? (literalHashIdx >= 0 ? Math.min(hashMatch.index, literalHashIdx) : hashMatch.index)
+        : literalHashIdx;
+      const beforeHash = cutIdx >= 0 ? matrixScrubbed.slice(0, cutIdx) : matrixScrubbed;
+      const queryScrubbed = scrubEncodedQueryInSegment(beforeHash, depth);
+      const decodedBefore = decodePercentIteratively(queryScrubbed);
+      const redactedBefore = redactLocalText(decodedBefore);
+      scrubbedSegments.push(redactedBefore !== decodedBefore ? redactedBefore : redactLocalText(queryScrubbed));
+      break;
+    }
+    const finalSeg = decodedAfterMatrix.includes('?') && decodedAfterMatrix.includes('=')
+      ? scrubEncodedQueryInSegment(matrixScrubbed, depth)
+      : matrixScrubbed;
+    const decoded = decodePercentIteratively(finalSeg);
+    const redacted = redactLocalText(decoded);
+    scrubbedSegments.push(redacted !== decoded ? redacted : redactLocalText(finalSeg));
+  }
+  return scrubbedSegments.join('/');
 }
 
 function scrubUrlQueryString(rawSearch: string, depth: number): string {
@@ -354,6 +456,13 @@ function sanitizeQueryParamValue(rawValue: string, depth: number): string {
     }
   }
 
+  if (!/\s/.test(stepTrimmed)) {
+    const singleTokenScrubbed = tryScrubSingleUrlToken(stepTrimmed, depth + 1);
+    if (singleTokenScrubbed !== null) {
+      return singleTokenScrubbed;
+    }
+  }
+
   const fullyDecoded = decodePercentIteratively(stepDecoded);
   const fullTrimmed = fullyDecoded.trim();
   const tolerantPairs = parseTolerantQuerySegments(fullTrimmed);
@@ -385,19 +494,135 @@ function sanitizeQueryParamValue(rawValue: string, depth: number): string {
   }
 
   let sanitized = fullyDecoded;
-  if (/https?:\/\//i.test(sanitized)) {
+  if (sanitized.includes('://')) {
     if (depth >= MAX_NESTED_URL_DEPTH) {
       return '[REDACTED_NESTED_URL]';
     }
-    sanitized = replaceEmbeddedHttpUrls(sanitized, (match) => {
-      return sanitizeBookmarkUrlInternal(match, depth + 1) ?? '[REDACTED_NESTED_URL]';
+    sanitized = replaceEmbeddedSchemeUrls(sanitized, (match) => {
+      return sanitizeAnySchemeUrlInternal(match, depth + 1) ?? '[REDACTED_NESTED_URL]';
     });
+  }
+  if (/[@?#;/]/.test(sanitized)) {
+    sanitized = scrubEmbeddedUrlTokens(sanitized, depth + 1);
   }
   const redacted = redactLocalText(sanitized);
   if (sanitized !== fullyDecoded || redacted !== sanitized) {
     return redacted;
   }
   return redactLocalText(rawValue);
+}
+
+function sanitizeAnySchemeUrlInternal(raw: string, depth: number): string | null {
+  const trimmed = raw.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return sanitizeBookmarkUrlInternal(trimmed, depth);
+  }
+  if (!ANY_SCHEME_PREFIX_RE.test(trimmed)) return null;
+  try {
+    const custom = new URL(trimmed);
+    custom.username = '';
+    custom.password = '';
+    custom.hash = '';
+    custom.pathname = scrubUrlPath(custom.pathname, depth);
+    custom.search = scrubUrlQueryString(custom.search, depth);
+    return redactLocalText(custom.toString());
+  } catch {
+    return null;
+  }
+}
+
+function tryScrubSingleUrlToken(token: string, depth: number): string | null {
+  if (!token) return null;
+  if (ANY_SCHEME_PREFIX_RE.test(token)) {
+    if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
+    return sanitizeAnySchemeUrlInternal(token, depth) ?? '[REDACTED_URL]';
+  }
+  if (token.startsWith('//') && token.length > 2 && token[2] !== '/') {
+    if (token.includes('@') || /\?[^?\s]/.test(token) || token.includes('#') || /;[a-zA-Z0-9_.%-]+=/.test(token)) {
+      if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
+      const clean = sanitizeBookmarkUrlInternal(`https:${token}`, depth);
+      return clean ? clean.replace(/^https:/i, '') : null;
+    }
+    return null;
+  }
+  if (token.startsWith('/') && !token.startsWith('//')) {
+    if (/[?#]|;[a-zA-Z0-9_.%-]+=/.test(token)) {
+      return sanitizeQueryParamValue(token, depth);
+    }
+    return null;
+  }
+  if (!token.includes('@') && !token.includes('?') && !token.includes('#') && !token.includes(';')) {
+    return null;
+  }
+  if (/^mailto:/i.test(token)) return null;
+
+  let authEnd = token.length;
+  for (let i = 0; i < token.length; i += 1) {
+    const ch = token.charCodeAt(i);
+    if (ch === 47 || ch === 63 || ch === 35 || ch === 59) {
+      authEnd = i;
+      break;
+    }
+  }
+  const authority = token.slice(0, authEnd);
+  const rest = token.slice(authEnd);
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx === 0) return null;
+  const userinfo = atIdx > 0 ? authority.slice(0, atIdx) : '';
+  const hasBasicAuthPassword = atIdx > 0 && userinfo.indexOf(':') > 0;
+  const hostPort = atIdx > 0 ? authority.slice(atIdx + 1) : authority;
+  const colonIdx = hostPort.indexOf(':');
+  let host = hostPort;
+  let hasPort = false;
+  if (colonIdx >= 0) {
+    const portStr = hostPort.slice(colonIdx + 1);
+    if (!/^\d{1,5}$/.test(portStr)) return null;
+    const portNum = Number(portStr);
+    if (portNum < 1 || portNum > 65535) return null;
+    host = hostPort.slice(0, colonIdx);
+    hasPort = true;
+  }
+  const hasPath = rest.startsWith('/');
+  const hasNonEmptyQuery = /\?[^?\s]/.test(rest);
+  const hasHash = rest.includes('#');
+  const hasMatrixKv = rest.includes(';') && /;[a-zA-Z0-9_.%-]+=/.test(rest);
+  const hasQueryOrHashOrMatrix = hasNonEmptyQuery || hasHash || hasMatrixKv;
+  if (!hasBasicAuthPassword && !hasQueryOrHashOrMatrix) return null;
+  const isLocalhost = host.toLowerCase() === 'localhost';
+  const allowSingleLabel = isLocalhost || hasBasicAuthPassword || ((hasPort || hasPath) && hasQueryOrHashOrMatrix);
+  if (!isValidHostname(host, allowSingleLabel)) return null;
+  if (depth >= MAX_NESTED_URL_DEPTH) return '[REDACTED_NESTED_URL]';
+  const clean = sanitizeBookmarkUrlInternal(`https://${token}`, depth);
+  if (!clean) return null;
+  const stripped = clean.replace(/^https:\/\//i, '');
+  return !rest && stripped.endsWith('/') ? stripped.slice(0, -1) : stripped;
+}
+
+function scrubEmbeddedUrlTokens(text: string, depth: number): string {
+  return text.replace(/[^\s"'<>]+/g, (rawToken) => {
+    if (rawToken.includes('://')) return rawToken;
+    let lead = '';
+    let trail = '';
+    let core = rawToken;
+    if (core.length >= 2) {
+      const first = core.charAt(0);
+      const last = core.charAt(core.length - 1);
+      if ((first === '(' && last === ')') || (first === '[' && last === ']') || (first === '{' && last === '}')) {
+        lead = first;
+        trail = last;
+        core = core.slice(1, -1);
+      }
+    }
+    const scrubbed = tryScrubSingleUrlToken(core, depth);
+    if (scrubbed !== null) return `${lead}${scrubbed}${trail}`;
+    if (!core.includes('?') && !core.includes('#') && /[.,;:!]$/.test(core)) {
+      const punct = core.charAt(core.length - 1);
+      const trimmedCore = core.slice(0, -1);
+      const scrubbedTrimmed = tryScrubSingleUrlToken(trimmedCore, depth);
+      if (scrubbedTrimmed !== null) return `${lead}${scrubbedTrimmed}${punct}${trail}`;
+    }
+    return rawToken;
+  });
 }
 
 function sanitizeBookmarkUrlInternal(raw: string, depth: number): string | null {
@@ -437,33 +662,16 @@ function sanitizeBookmarkText(raw: string): string {
   if (!trimmed) return '';
   let out = trimmed;
   if (!/\s/.test(trimmed)) {
-    if (/^https?:\/\//i.test(trimmed)) {
-      const clean = sanitizeBookmarkUrlInternal(trimmed, 0);
-      if (clean) return clean;
-    } else if (/^\/\/[^/\s]/.test(trimmed)) {
-      const clean = sanitizeBookmarkUrlInternal(`https:${trimmed}`, 0);
-      if (clean) return clean.replace(/^https:/i, '');
-    } else if (SCHEMELESS_URL_FULL_RE.test(trimmed)) {
-      const clean = sanitizeBookmarkUrlInternal(`https://${trimmed}`, 0);
-      if (clean) return clean.replace(/^https:\/\//i, '');
-    } else if (/^\/[^\s"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)/.test(trimmed)) {
-      return sanitizeQueryParamValue(trimmed, 0);
+    const single = tryScrubSingleUrlToken(trimmed, 0);
+    if (single !== null) {
+      return redactLocalText(single).trim();
     }
   }
-  if (/https?:\/\//i.test(out)) {
-    out = replaceEmbeddedHttpUrls(out, (match) => sanitizeBookmarkUrlInternal(match, 0) ?? '[REDACTED_URL]');
+  if (out.includes('://')) {
+    out = replaceEmbeddedSchemeUrls(out, (match) => sanitizeAnySchemeUrlInternal(match, 0) ?? '[REDACTED_URL]');
   }
-  if (/[?#;]/.test(out)) {
-    out = out.replace(EMBEDDED_SCHEMELESS_URL_RE, (match, offset: number, full: string) => {
-      if (offset >= 3 && full.slice(offset - 3, offset) === '://') return match;
-      const clean = sanitizeBookmarkUrlInternal(`https://${match}`, 0);
-      return clean ? clean.replace(/^https:\/\//i, '') : match;
-    });
-  }
-  if (/(?:^|\s)\/[^\s"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)/.test(out)) {
-    out = out.replace(/(^|\s)(\/[^\s"'<>]*(?:[?#]|;[a-zA-Z0-9_.%-]+=)[^\s"'<>]*)/g, (_m, lead: string, rel: string) => {
-      return `${lead}${sanitizeQueryParamValue(rel, 0)}`;
-    });
+  if (/[@?#;/]/.test(out)) {
+    out = scrubEmbeddedUrlTokens(out, 0);
   }
   return redactLocalText(out).trim();
 }

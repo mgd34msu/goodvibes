@@ -574,10 +574,14 @@ export async function fillCard(params: {
     const safeFilled = res.filled.filter((f) => ALLOWED_CARD_FIELD_NAMES.has(f));
     const mayHaveTyped = res.filled.length > 0 || res.typedAny !== false;
     if (!res.ok) {
-      redactor.clearFilledCardBinding?.(sessionId, pageId);
-      // Fail-closed: NEVER disarm CardMaterialRedactor unless the browser driver explicitly proved
-      // zero typing occurred (typedAny === false && filled.length === 0) and page was not previously armed.
-      if (!mayHaveTyped && !wasAlreadyArmed) {
+      // H-5: Only clear a prior card binding if typing may have actually touched the DOM.
+      // A Phase-1 preflight failure (mayHaveTyped === false) leaves any previously filled card
+      // untouched, so its binding MUST remain intact to block cross-window/cross-profile submits.
+      if (mayHaveTyped) {
+        redactor.clearFilledCardBinding?.(sessionId, pageId);
+      } else if (!wasAlreadyArmed) {
+        // Fail-closed: NEVER disarm CardMaterialRedactor unless the browser driver explicitly proved
+        // zero typing occurred (typedAny === false && filled.length === 0) and page was not previously armed.
         redactor.disarm(sessionId, pageId);
       }
     } else if (safeFilled.length > 0) {
@@ -586,8 +590,9 @@ export async function fillCard(params: {
         profileId: decision.profileId,
       });
     } else {
-      redactor.clearFilledCardBinding?.(sessionId, pageId);
-      if (!mayHaveTyped && !wasAlreadyArmed) {
+      if (mayHaveTyped) {
+        redactor.clearFilledCardBinding?.(sessionId, pageId);
+      } else if (!wasAlreadyArmed) {
         redactor.disarm(sessionId, pageId);
       }
     }

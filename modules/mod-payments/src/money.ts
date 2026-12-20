@@ -332,6 +332,21 @@ const ISO_CURRENCY_CODES = new Set([
   'ZWL',
 ]);
 
+// ISO-4217 codes that are also everyday English words/abbreviations; require ALL-UPPERCASE
+// (e.g. "TRY 20.00", "20.00 ALL") so normal copy ("Deliver all 2 items", "Try 30 days free",
+// "2 cup", "Pen 3 pack", "Aloe Gel 100 ml") never triggers false currency mismatches.
+const ISO_ENGLISH_WORD_CODES = new Set([
+  'ALL', 'BAM', 'BOB', 'BTN', 'COP', 'CUP', 'GEL', 'MAD', 'MOP', 'PEN', 'RON', 'RUB', 'SOS', 'SVC', 'TOP', 'TRY',
+]);
+
+function matchIsoCode(raw: string | undefined, expectedCode: string): string | undefined {
+  if (!raw) return undefined;
+  const upper = raw.toUpperCase();
+  if (!ISO_CURRENCY_CODES.has(upper) && upper !== expectedCode) return undefined;
+  if (ISO_ENGLISH_WORD_CODES.has(upper) && raw !== upper) return undefined;
+  return upper;
+}
+
 const DOLLAR_PREFIX_CODES: Readonly<Record<string, string>> = {
   'US$': 'USD',
   'CA$': 'CAD',
@@ -417,12 +432,15 @@ const GROUP_WS = '[ \\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
 const INLINE_WS = '[ \\t\\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000]';
 const INLINE_WS_GLOBAL_RE = new RegExp(INLINE_WS, 'g');
 const INLINE_WS_CHAR_RE = new RegExp(`^${INLINE_WS}$`);
+const LEAD_CURRENCY_SEP = `${INLINE_WS}*(?:[:/~≈—]${INLINE_WS}*)?(?:[+＋]${INLINE_WS}*)?`;
+const LEAD_REM_PUNCT = `${INLINE_WS}*(?:[:/~≈—]${INLINE_WS}*)?(?:[-−–+＋]${INLINE_WS}*)?`;
+const TRAIL_CURRENCY_SEP = `${INLINE_WS}*(?:\\/${INLINE_WS}*)?`;
 
 const LEAD_LOCAL_MARKER_RE = new RegExp(`^(${LOCAL_CURRENCY_MARKER_PATTERN})(?![\\p{L}])\\s*`, 'iu');
 const TRAIL_LOCAL_MARKER_RE = new RegExp(`(?:\\s+|(?<=[\\d]))(${LOCAL_CURRENCY_MARKER_PATTERN})$`, 'iu');
-const ADJACENT_BEFORE_LOCAL_MARKER_RE = new RegExp(`(?:^|(?<![\\p{L}]))(${LOCAL_CURRENCY_MARKER_PATTERN})(${INLINE_WS}*)$`, 'iu');
-const ADJACENT_AFTER_LOCAL_MARKER_RE = new RegExp(`^(${INLINE_WS}*)(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])`, 'iu');
-const ADJACENT_PAREN_LOCAL_MARKER_RE = new RegExp(`^(${INLINE_WS}*\\(${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\))`, 'iu');
+const ADJACENT_BEFORE_LOCAL_MARKER_RE = new RegExp(`(?:^|(?<![\\p{L}]))(${LOCAL_CURRENCY_MARKER_PATTERN})(${LEAD_CURRENCY_SEP})$`, 'iu');
+const ADJACENT_AFTER_LOCAL_MARKER_RE = new RegExp(`^(${TRAIL_CURRENCY_SEP})(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])`, 'iu');
+const ADJACENT_PAREN_LOCAL_MARKER_RE = new RegExp(`^(${INLINE_WS}*(?:\\(${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\)|\\[${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\]))`, 'iu');
 const NUMBER_BODY_PATTERN = '(?:'
   + '[1-9]\\d{0,2}(?:,\\d{3})+\\.\\d+'
   + '|[1-9]\\d{0,2}(?:\\.\\d{3})+,\\d+'
@@ -435,13 +453,13 @@ const NUMBER_BODY_PATTERN = '(?:'
   + '|\\d+'
   + ')';
 const LOCAL_CURRENCY_DIRECT_RE = new RegExp(
-  `(?<![\\p{L}])(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*(${NUMBER_BODY_PATTERN})(?![\\d]|[.,][\\d.,]|${INLINE_WS}*%)`
-  + `|(?<![\\d.,\\p{L}\\p{Sc}])(${NUMBER_BODY_PATTERN})${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])`,
+  `(?<![\\p{L}])(${LOCAL_CURRENCY_MARKER_PATTERN})${LEAD_CURRENCY_SEP}(${NUMBER_BODY_PATTERN})(?![\\d]|[.,][\\d.,]|${INLINE_WS}*%)`
+  + `|(?<![\\d.,\\p{L}\\p{Sc}])(${NUMBER_BODY_PATTERN})${TRAIL_CURRENCY_SEP}(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])`,
   'giu',
 );
-const REMAINDER_LEAD_LOCAL_RE = new RegExp(`(?<![\\p{L}])(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'giu');
+const REMAINDER_LEAD_LOCAL_RE = new RegExp(`(?<![\\p{L}])(${LOCAL_CURRENCY_MARKER_PATTERN})${LEAD_REM_PUNCT}[.,]?\\d`, 'giu');
 const REMAINDER_TRAIL_LOCAL_RE = new RegExp(
-  `\\d(?:(?:[eE][+-]?\\d+|[kKmMbB](?![A-Za-z])|[xX][0-9a-fA-F]+))?${INLINE_WS}*(?:(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])|\\(${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\))`,
+  `\\d(?:(?:[eE][+-]?\\d+|[kKmMbB](?![A-Za-z])|[xX][0-9a-fA-F]+))?(?:${TRAIL_CURRENCY_SEP}(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])|${INLINE_WS}*(?:\\(${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\)|\\[${INLINE_WS}*(${LOCAL_CURRENCY_MARKER_PATTERN})${INLINE_WS}*\\]))`,
   'giu',
 );
 
@@ -503,16 +521,16 @@ const SPACE_GROUP_SPLIT_RE = new RegExp(`^([1-9]\\d{0,2}(?:${GROUP_WS}\\d{3})+)(
 const LEADING_GROUP_WS_DIGIT_RE = new RegExp(`^${GROUP_WS}\\d`);
 const PERCENT_TOKEN_RE = new RegExp(`(?<![\\p{Sc}\\d.,])\\d+(?:[.,]\\d+)?${INLINE_WS}*%`, 'gu');
 const GLUED_NUM_SUFFIX = '(?:[eE][+-]?\\d+|[kKmMbB](?![A-Za-z])|[xX][0-9a-fA-F]+)';
-const REMAINDER_LEAD_SYM_RE = new RegExp(`\\p{Sc}${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'u');
+const REMAINDER_LEAD_SYM_RE = new RegExp(`\\p{Sc}${LEAD_REM_PUNCT}[.,]?\\d`, 'u');
 const REMAINDER_TRAIL_SYM_RE = new RegExp(
-  `\\d(?:${GLUED_NUM_SUFFIX})?${INLINE_WS}*(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc}|\\(${INLINE_WS}*(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc})${INLINE_WS}*\\))`,
+  `\\d(?:${GLUED_NUM_SUFFIX})?(?:${TRAIL_CURRENCY_SEP}(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc})|${INLINE_WS}*(?:\\(${INLINE_WS}*(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc})${INLINE_WS}*\\)|\\[${INLINE_WS}*(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc})${INLINE_WS}*\\]))`,
   'iu',
 );
 const ISO_CODE_PATTERN = [...ISO_CURRENCY_CODES].join('|');
-const LEAD_ISO_DIGIT_RE = new RegExp(`(?<![A-Za-z])(?:${ISO_CODE_PATTERN})${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'i');
+const LEAD_ISO_DIGIT_RE = new RegExp(`(?<![A-Za-z])(${ISO_CODE_PATTERN})${LEAD_REM_PUNCT}[.,]?\\d`, 'gi');
 const TRAIL_DIGIT_ISO_RE = new RegExp(
-  `\\d(?:${GLUED_NUM_SUFFIX})?${INLINE_WS}*(?:(?:${ISO_CODE_PATTERN})(?![A-Za-z])|\\(${INLINE_WS}*(?:${ISO_CODE_PATTERN})${INLINE_WS}*\\))`,
-  'i',
+  `\\d(?:${GLUED_NUM_SUFFIX})?(?:${TRAIL_CURRENCY_SEP}(${ISO_CODE_PATTERN})(?![A-Za-z])|${INLINE_WS}*(?:\\(${INLINE_WS}*(${ISO_CODE_PATTERN})${INLINE_WS}*\\)|\\[${INLINE_WS}*(${ISO_CODE_PATTERN})${INLINE_WS}*\\]))`,
+  'gi',
 );
 
 const NOT_NON_PERCENT_DIGIT = `(?!\\d+(?:[.,]\\d+)*${INLINE_WS}*%)\\d`;
@@ -520,11 +538,11 @@ const NOT_NON_PERCENT_DIGIT = `(?!\\d+(?:[.,]\\d+)*${INLINE_WS}*%)\\d`;
 const MONETARY_TOKEN_RE = new RegExp(
   `(?<!(?:^|[^\\w])[-−–]|(?<![A-Za-z])(?:${ISO_CODE_PATTERN})[-−–]|(?:^|[^\\w])[-−–](?:${ISO_CODE_PATTERN})${INLINE_WS}+)`
   + '(?:'
-    + `(?<![A-Za-z])(${DOLLAR_PREFIX_PATTERN})${INLINE_WS}*`
-    + `|(?<![A-Za-z])([A-Za-z]{1,3})\\$${INLINE_WS}*`
-    + `|(?<![A-Za-z])([A-Za-z]{3})(?:(${INLINE_WS}*)(\\p{Sc}))?(${INLINE_WS}*)`
-    + `|(?:(?<![A-Za-z])(\\$)|((?!\\$)\\p{Sc}))${INLINE_WS}*`
-    + `|(?<![\\d.,A-Za-z\\p{Sc}]|\\d(?:['\\u2019_]|[eE][+-])|(?<!\\d[.,]\\d*)\\d${GROUP_WS}|\\p{Sc}${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?|(?<![A-Za-z])(?:${ISO_CODE_PATTERN})${INLINE_WS}*[-−–]${INLINE_WS}*|(?:^|[^\\w])[-−–][A-Za-z]{3}${INLINE_WS}+)`
+    + `(?<![A-Za-z])(${DOLLAR_PREFIX_PATTERN})${LEAD_CURRENCY_SEP}`
+    + `|(?<![A-Za-z])([A-Za-z]{1,3})\\$${LEAD_CURRENCY_SEP}`
+    + `|(?<![A-Za-z])([A-Za-z]{3})(?:(${INLINE_WS}*(?:[:/~≈—]${INLINE_WS}*)?)(\\p{Sc}))?(${LEAD_CURRENCY_SEP})`
+    + `|(?:(?<![A-Za-z])(\\$)|((?!\\$)\\p{Sc}))${LEAD_CURRENCY_SEP}`
+    + `|(?<![\\d.,A-Za-z\\p{Sc}]|\\d(?:['\\u2019_]|[eE][+-])|(?<!\\d[.,]\\d*)\\d${GROUP_WS}|\\p{Sc}${LEAD_REM_PUNCT}|(?<![A-Za-z])(?:${ISO_CODE_PATTERN})${INLINE_WS}*[-−–+＋:/~≈—]${INLINE_WS}*|(?:^|[^\\w])[-−–][A-Za-z]{3}${INLINE_WS}+)`
   + ')'
   + '('
     + '(?:'
@@ -542,7 +560,7 @@ const MONETARY_TOKEN_RE = new RegExp(
     + `)(?![\\d]|[.,][\\d.,]|${INLINE_WS}*%|${GROUP_WS}\\d|['\\u2019_]\\d)`
   + ')'
   + '(?:'
-    + `(${INLINE_WS}*)(?:`
+    + `(${TRAIL_CURRENCY_SEP})(?:`
       + `(${DOLLAR_PREFIX_PATTERN})(?!${INLINE_WS}*${NOT_NON_PERCENT_DIGIT})`
       + `|([A-Za-z]{1,3}\\$)(?!${INLINE_WS}*${NOT_NON_PERCENT_DIGIT})`
       + `|(\\p{Sc})(?!${INLINE_WS}*${NOT_NON_PERCENT_DIGIT})`
@@ -550,7 +568,7 @@ const MONETARY_TOKEN_RE = new RegExp(
     + ')'
     + '|(?![A-Za-z])'
   + ')'
-  + `(?:${INLINE_WS}*\\(${INLINE_WS}*(?:(${DOLLAR_PREFIX_PATTERN})|([A-Za-z]{1,3}\\$)|(\\p{Sc})|([A-Za-z]{3}))${INLINE_WS}*\\))?`,
+  + `(?:${INLINE_WS}*([(\\[])(${INLINE_WS}*)(?:(${DOLLAR_PREFIX_PATTERN})|([A-Za-z]{1,3}\\$)|(\\p{Sc})|([A-Za-z]{3}))${INLINE_WS}*([)\\]]))?`,
   'giu',
 );
 
@@ -637,13 +655,12 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
   for (const m of cleanText.matchAll(MONETARY_TOKEN_RE)) {
     const prefDollar = normalizeDollarPrefix(m[1]);
     const unlistedPrefDollar = m[2]?.toUpperCase();
-    const rawPrefCode = m[3]?.toUpperCase();
+    const rawPrefCodeOrig = m[3];
+    const rawPrefCode = rawPrefCodeOrig?.toUpperCase();
     const isoSymSpace = m[4] ?? '';
     const prefSymAfterIso = m[5];
     const prefSpace = m[6] ?? '';
-    const prefCode = rawPrefCode && (ISO_CURRENCY_CODES.has(rawPrefCode) || rawPrefCode === expectedCode)
-      ? rawPrefCode
-      : undefined;
+    const prefCode = matchIsoCode(rawPrefCodeOrig, expectedCode);
     let unlistedGluedDollar = Boolean(
       unlistedPrefDollar && !isMatchingUnlistedDollarAffix(unlistedPrefDollar, expectedCode),
     );
@@ -663,19 +680,22 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
     const suffDollar = normalizeDollarPrefix(m[11]);
     const unlistedSuffDollar = m[12]?.toUpperCase();
     const suffSym = m[13];
-    const rawSuffCode = m[14]?.toUpperCase();
-    const suffCode = rawSuffCode && (ISO_CURRENCY_CODES.has(rawSuffCode) || rawSuffCode === expectedCode)
-      ? rawSuffCode
-      : undefined;
+    const rawSuffCodeOrig = m[14];
+    const rawSuffCode = rawSuffCodeOrig?.toUpperCase();
+    const suffCode = matchIsoCode(rawSuffCodeOrig, expectedCode);
     // Refuse unrecognized 3-letter suffixes glued directly onto digits (e.g. "$10.00foo", "$10xFF")
     if (rawSuffCode && !suffCode && suffSpace.length === 0) continue;
-    const parenDollar = normalizeDollarPrefix(m[15]);
-    const unlistedParenDollar = m[16]?.toUpperCase();
-    const parenSym = m[17];
-    const rawParenCode = m[18]?.toUpperCase();
-    const parenCode = rawParenCode && (ISO_CURRENCY_CODES.has(rawParenCode) || rawParenCode === expectedCode)
-      ? rawParenCode
-      : undefined;
+    const openBracket = m[15];
+    const closeBracket = m[21];
+    const bracketsMatch =
+      (openBracket === '(' && closeBracket === ')')
+      || (openBracket === '[' && closeBracket === ']');
+    const parenDollar = bracketsMatch ? normalizeDollarPrefix(m[17]) : undefined;
+    const unlistedParenDollar = bracketsMatch ? m[18]?.toUpperCase() : undefined;
+    const parenSym = bracketsMatch ? m[19] : undefined;
+    const rawParenCodeOrig = m[20];
+    const rawParenCode = rawParenCodeOrig?.toUpperCase();
+    const parenCode = bracketsMatch ? matchIsoCode(rawParenCodeOrig, expectedCode) : undefined;
 
     let isForeign = false;
     if (unlistedGluedDollar) isForeign = true;
@@ -713,7 +733,7 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
     const hasTrailingMarker = Boolean(
       suffDollar || unlistedSuffDollar || suffSym || suffCode || parenDollar || unlistedParenDollar || parenSym || parenCode,
     );
-    const hasConsumedTrailingText = Boolean(hasTrailingMarker || rawSuffCode || rawParenCode);
+    const hasConsumedTrailingText = Boolean(hasTrailingMarker || rawSuffCode || rawParenCode || openBracket);
     if (split.fracStr.length === 0 && !hasConsumedTrailingText && LEADING_GROUP_WS_DIGIT_RE.test(cleanText.slice(end))) {
       continue;
     }
@@ -730,8 +750,8 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
     }
     let effectiveEnd = end;
     const hasMatchedParenCurrency = Boolean(parenDollar || unlistedParenDollar || parenSym || parenCode);
-    if (rawParenCode && !parenCode && !hasMatchedParenCurrency) {
-      const parenTrimRe = new RegExp(`${INLINE_WS}*\\(${INLINE_WS}*[A-Za-z]{3}${INLINE_WS}*\\)$`);
+    if (openBracket && !hasMatchedParenCurrency) {
+      const parenTrimRe = new RegExp(`${INLINE_WS}*[(\\[]${INLINE_WS}*(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc}|[A-Za-z]{3})${INLINE_WS}*[)\\]]$`, 'iu');
       const parenMatch = parenTrimRe.exec(m[0]);
       if (parenMatch) effectiveEnd -= parenMatch[0].length;
     }
@@ -743,7 +763,8 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
     const hasMatchingLocalAfter = ADJACENT_AFTER_LOCAL_MARKER_RE.exec(cleanText.slice(effectiveEnd));
     const localAfterCodes = hasMatchingLocalAfter ? lookupLocalCurrencyMarker(hasMatchingLocalAfter[2]!) : undefined;
     const hasMatchingLocalParen = ADJACENT_PAREN_LOCAL_MARKER_RE.exec(cleanText.slice(effectiveEnd));
-    const localParenCodes = hasMatchingLocalParen ? lookupLocalCurrencyMarker(hasMatchingLocalParen[2]!) : undefined;
+    const localParenMarker = hasMatchingLocalParen ? (hasMatchingLocalParen[2] ?? hasMatchingLocalParen[3]) : undefined;
+    const localParenCodes = localParenMarker ? lookupLocalCurrencyMarker(localParenMarker) : undefined;
 
     let tokenStart = start;
     let tokenEnd = end;
@@ -866,6 +887,11 @@ function scanSignedNegativeCurrencyTokens(
       continue;
     }
     const tok = innerTokens[0]!;
+    // Ignore non-currency English-word matches (e.g. "Try - 30", "Pen - 3", "- 6 ft") where
+    // scanMonetaryTokens rejected the putative marker as non-currency.
+    if (!tok.hasCurrencyMarker && !/\p{Sc}/u.test(unsigned)) {
+      continue;
+    }
     if (tok.start !== 0 || tok.end !== unsigned.length || !tok.hasCurrencyMarker) {
       out.push({ start, end, minor: null, isForeign: tok.isForeign, isMalformed: !tok.isForeign });
       continue;
@@ -1004,20 +1030,24 @@ export function hasUnparseableMonetaryToken(
   ) {
     return true;
   }
-  if (LEAD_ISO_DIGIT_RE.test(remainder) || TRAIL_DIGIT_ISO_RE.test(remainder)) {
-    return true;
+  for (const rm of remainder.matchAll(LEAD_ISO_DIGIT_RE)) {
+    if (matchIsoCode(rm[1], code)) return true;
+  }
+  for (const rm of remainder.matchAll(TRAIL_DIGIT_ISO_RE)) {
+    const iso = rm[1] ?? rm[2] ?? rm[3];
+    if (matchIsoCode(iso, code)) return true;
   }
   for (const rm of remainder.matchAll(REMAINDER_LEAD_LOCAL_RE)) {
     if (rm[1] && lookupLocalCurrencyMarker(rm[1])) return true;
   }
   for (const rm of remainder.matchAll(REMAINDER_TRAIL_LOCAL_RE)) {
-    const marker = rm[1] ?? rm[2];
+    const marker = rm[1] ?? rm[2] ?? rm[3];
     if (marker && lookupLocalCurrencyMarker(marker)) return true;
   }
   if (!ISO_CURRENCY_CODES.has(code) && /^[A-Z]+$/.test(code)) {
-    const customLeadIsoRe = new RegExp(`(?<![A-Za-z])${code}${INLINE_WS}*(?:[-−–]${INLINE_WS}*)?[.,]?\\d`, 'i');
+    const customLeadIsoRe = new RegExp(`(?<![A-Za-z])${code}${LEAD_REM_PUNCT}[.,]?\\d`, 'i');
     const customTrailIsoRe = new RegExp(
-      `\\d(?:${GLUED_NUM_SUFFIX})?${INLINE_WS}*(?:${code}(?![A-Za-z])|\\(${INLINE_WS}*${code}${INLINE_WS}*\\))`,
+      `\\d(?:${GLUED_NUM_SUFFIX})?(?:${TRAIL_CURRENCY_SEP}${code}(?![A-Za-z])|${INLINE_WS}*(?:\\(${INLINE_WS}*${code}${INLINE_WS}*\\)|\\[${INLINE_WS}*${code}${INLINE_WS}*\\]))`,
       'i',
     );
     if (customLeadIsoRe.test(remainder) || customTrailIsoRe.test(remainder)) {

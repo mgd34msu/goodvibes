@@ -1363,6 +1363,7 @@ export class BrowserController {
   private secretContainmentEpochSeq = 0;
   private readonly controlSnapshots = new Map<string, BrowserPageControlSnapshot>();
   private readonly secretFilledPages = new Set<string>();
+  private readonly secretFilledSelectorsByPage = new Map<string, Set<string>>();
   private readonly secretContainmentEpochByPage = new Map<string, number>();
   private readonly secretFillChainsByPage = new Map<string, Promise<void>>();
   private readonly armedSessionsByPage = new Map<string, Set<string>>();
@@ -3320,6 +3321,8 @@ export class BrowserController {
       rawControls: enrichedControls,
       guard: this.guard,
       extraSecrets: this.secretValuesProvider?.(),
+      secretContained: postContained,
+      extraSensitiveSelectors: this.secretFilledSelectorsByPage.get(pageId),
     });
     // Store raw internal DOM selectors in a private controller-only map keyed by (pageId, ref) so
     // CardFieldGuard CVV redaction on public snapshot selectors never breaks submitApprovedCheckoutRef.
@@ -4348,6 +4351,10 @@ export class BrowserController {
                 return false;
               }
               typedAny = true;
+              const filledSelectors = this.secretFilledSelectorsByPage.get(pageId) ?? new Set<string>();
+              filledSelectors.add(selector);
+              filledSelectors.add(resolvedSel);
+              this.secretFilledSelectorsByPage.set(pageId, filledSelectors);
               const expr = `(() => {
               ${buildSecretTargetCheckExpr(resolvedSel, fieldName)}
               el.focus();
@@ -4693,6 +4700,7 @@ export class BrowserController {
     }
     this.guard.disarm('', pageId);
     this.secretFilledPages.delete(pageId);
+    this.secretFilledSelectorsByPage.delete(pageId);
     // C1: Never delete secretContainmentEpochByPage on close(pageId) so in-flight readers
     // (screenshot/evaluate/cookies/snapshotControls) can never observe (undefined ?? 0) === 0;
     // bump monotonically if secrets were contained and retain a bounded tombstone.
@@ -4825,6 +4833,7 @@ export class BrowserController {
     this.pageCleanupCallbacks.clear();
     this.internalControlSelectors.clear();
     this.secretFilledPages.clear();
+    this.secretFilledSelectorsByPage.clear();
     this.secretContainmentEpochSeq += 1;
     this.secretContainmentEpochByPage.clear();
     this.controlSnapshots.clear();

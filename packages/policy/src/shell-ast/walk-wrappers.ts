@@ -1,4 +1,4 @@
-import { isEnvAssignmentToken, type ShellWord } from './tokenizer.ts';
+import { isEnvAssignmentToken, stripRedirectFdPrefix, tokenizeShell, type ShellWord } from './tokenizer.ts';
 import {
   cloneChildProcessState,
   cloneWalkState,
@@ -14,72 +14,101 @@ import {
 
 const flags = (...names: string[]): ReadonlySet<string> => new Set(names);
 
+const SETARCH_ARCH_RE =
+  /^(?:linux32|linux64|uname26|i[3-6]86|i[3-6]86-linux|x86_64|x86_64-linux|amd64|aarch64|arm64|arm(?:v[4-8][bl]?|h|l)?|ppc(?:32|64|64le)?|powerpc(?:32|64|64le)?|s390x?|sparc(?:32(?:bash)?|64)?|mips(?:32|64)?|riscv(?:32|64)|loongarch(?:32|64)|alpha|ia64|parisc(?:32|64)?|hppa(?:32|64)?|m68k|sh[34][a-z]*|xtensa)$/i;
+
+const SETARCH_BOOL_LONG_FLAGS = flags(
+  '--verbose', '--addr-no-randomize', '--fdpic-funcptrs', '--mmap-page-zero',
+  '--addr-compat-layout', '--read-implies-exec', '--addr-limit-32bit', '--32bit',
+  '--short-inode', '--whole-seconds', '--sticky-timeouts', '--addr-limit-3gb', '--3gb', '--4gb',
+  '--uname-2.6', '--list', '--help', '--version',
+);
+const SETARCH_BOOL_SHORT_FLAGS = flags('-B', '-F', '-I', '-L', '-R', '-S', '-T', '-X', '-Z', '-3', '-v', '-h', '-V');
+
 export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
   sudo: {
-    valueFlags: flags('-u', '--user', '-g', '--group', '-C', '--close-from', '-h', '--host', '-p', '--prompt', '-r', '--role', '-t', '--type', '-T', '--command-timeout', '-U', '--other-user', '-R', '--chroot'),
+    valueFlags: flags('-a', '--auth-type', '-u', '--user', '-g', '--group', '-C', '--close-from', '-h', '--host', '-p', '--prompt', '-r', '--role', '-t', '--type', '-T', '--command-timeout', '-U', '--other-user', '-R', '--chroot'),
     boolLongFlags: flags(
       '--askpass', '--background', '--bell', '--edit', '--help', '--invalid-timestamp', '--kill', '--list',
       '--login', '--non-interactive', '--remove-timestamp', '--reset-timestamp', '--set-home', '--shell',
       '--stdin', '--validate', '--version',
     ),
+    boolShortFlags: flags('-A', '-b', '-B', '-e', '-E', '-H', '-i', '-k', '-K', '-l', '-n', '-N', '-P', '-s', '-S', '-v', '-V'),
     optionalLongFlags: flags('--preserve-env'),
     chdirFlags: flags('-D', '--chdir'),
   },
   doas: {
-    valueFlags: flags('-u', '-C'),
+    valueFlags: flags('-u', '-C', '-a'),
+    boolShortFlags: flags('-L', '-n', '-s'),
   },
   env: {
-    valueFlags: flags('-u', '--unset', '-a', '--argv0'),
+    valueFlags: flags('-u', '--unset', '-a', '--argv0', '-P'),
     boolLongFlags: flags('--ignore-environment', '--null', '--debug', '--list-signal-handling', '--help', '--version'),
+    boolShortFlags: flags('-i', '-0', '-v', '-h', '-V'),
     optionalLongFlags: flags('--default-signal', '--ignore-signal', '--block-signal'),
     commandFlags: flags('-S', '--split-string'),
     chdirFlags: flags('-C', '--chdir'),
   },
   nohup: {
     boolLongFlags: flags('--help', '--version'),
+    boolShortFlags: flags(),
   },
   nice: {
     valueFlags: flags('-n', '--adjustment'),
     boolLongFlags: flags('--help', '--version'),
+    boolShortFlags: flags(),
   },
   time: {
     valueFlags: flags('-f', '--format', '-o', '--output'),
     boolLongFlags: flags('--portability', '--verbose', '--append', '--quiet', '--help', '--version'),
+    boolShortFlags: flags('-p', '-v', '-a', '-q', '-h', '-V'),
     sameShell: true,
   },
   command: {
+    boolShortFlags: flags('-p', '-v', '-V'),
     sameShell: true,
     bypassFunctions: true,
   },
   builtin: {
+    boolShortFlags: flags(),
     sameShell: true,
     bypassFunctions: true,
   },
   exec: {
     valueFlags: flags('-a'),
+    boolShortFlags: flags('-c', '-l'),
   },
   setsid: {
     boolLongFlags: flags('--ctty', '--fork', '--wait', '--help', '--version'),
+    boolShortFlags: flags('-c', '-f', '-w', '-h', '-V'),
   },
-  chronic: {},
-  unbuffer: {},
+  chronic: {
+    boolShortFlags: flags('-v', '-e'),
+  },
+  unbuffer: {
+    boolShortFlags: flags('-p'),
+  },
   caffeinate: {
     valueFlags: flags('-w', '-t'),
+    boolShortFlags: flags('-d', '-i', '-m', '-s', '-u'),
   },
   timeout: {
     valueFlags: flags('-k', '--kill-after', '-s', '--signal'),
     boolLongFlags: flags('--preserve-status', '--foreground', '--verbose', '--help', '--version'),
+    boolShortFlags: flags('-v', '-h', '-V'),
     positionals: 1,
   },
   flock: {
     valueFlags: flags('-w', '--wait', '--timeout', '-E', '--conflict-exit-code', '--start', '--length'),
     boolLongFlags: flags('--shared', '--exclusive', '--unlock', '--nonblock', '--nb', '--no-fork', '--close', '--verbose', '--help', '--version'),
+    boolShortFlags: flags('-s', '-x', '-e', '-u', '-n', '-F', '-o', '-v', '-h', '-V'),
     commandFlags: flags('-c', '--command'),
     positionals: 1,
   },
   watch: {
     valueFlags: flags('-n', '--interval', '-q', '--equexit', '-s', '--shotsdir'),
     boolLongFlags: flags('--beep', '--color', '--errexit', '--chgexit', '--exec', '--precise', '--no-title', '--no-wrap', '--no-rerun', '--help', '--version'),
+    boolShortFlags: flags('-b', '-c', '-e', '-g', '-p', '-t', '-w', '-x', '-r', '-h', '-v'),
     optionalLongFlags: flags('--differences'),
     attachedOptionalFlags: flags('-d'),
   },
@@ -96,40 +125,47 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
       '--no-block', '--wait', '--pipe', '--pty', '--shell', '--collect', '--same-dir', '--slice-inherit',
       '--no-ask-password', '--help', '--version',
     ),
+    boolShortFlags: flags('-G', '-t', '-P', '-S', '-d', '-q', '-r', '-h', '-V'),
     chdirFlags: flags('--working-directory'),
   },
   script: {
     valueFlags: flags('-T', '--log-timing', '-I', '--log-in', '-O', '--log-out', '-B', '--log-io', '-E', '--echo', '-m', '--logging-format', '-o', '--output-limit'),
     boolLongFlags: flags('--append', '--return', '--flush', '--force', '--quiet', '--help', '--version'),
+    boolShortFlags: flags('-a', '-e', '-f', '-q', '-h', '-V'),
     optionalLongFlags: flags('--timing'),
     attachedOptionalFlags: flags('-t'),
     commandFlags: flags('-c', '--command'),
     runsRest: false,
   },
   xargs: {
-    valueFlags: flags('-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '-L', '-n', '--max-args', '-P', '--max-procs', '-s', '--max-chars', '--process-slot-var'),
+    valueFlags: flags('-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '-J', '-L', '-n', '--max-args', '-P', '--max-procs', '-R', '-s', '-S', '--max-chars', '--process-slot-var'),
     boolLongFlags: flags('--null', '--no-run-if-empty', '--interactive', '--verbose', '--exit', '--open-tty', '--show-limits', '--help', '--version'),
+    boolShortFlags: flags('-0', '-o', '-p', '-r', '-t', '-x', '-h', '-V'),
     optionalLongFlags: flags('--replace', '--eof', '--max-lines'),
     attachedOptionalFlags: flags('-i', '-e', '-l'),
   },
   taskset: {
     boolLongFlags: flags('--pid', '--cpu-list', '--all-tasks', '--help', '--version'),
+    boolShortFlags: flags('-p', '-c', '-a', '-h', '-V'),
     positionals: 1,
     positionalPattern: /^(?:0x)?[0-9a-fA-F]+$/,
   },
   chrt: {
     valueFlags: flags('-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline'),
     boolLongFlags: flags('--batch', '--deadline', '--fifo', '--idle', '--other', '--rr', '--reset-on-fork', '--all-tasks', '--pid', '--verbose', '--max', '--help', '--version'),
+    boolShortFlags: flags('-b', '-d', '-f', '-i', '-o', '-r', '-R', '-a', '-p', '-v', '-m', '-h', '-V'),
     positionals: 1,
     positionalPattern: /^\d+$/,
   },
   ionice: {
     valueFlags: flags('-c', '--class', '-n', '--classdata', '-p', '--pid', '-P', '--pgid', '-u', '--uid'),
     boolLongFlags: flags('--ignore', '--help', '--version'),
+    boolShortFlags: flags('-t', '-h', '-V'),
   },
   stdbuf: {
     valueFlags: flags('-i', '--input', '-o', '--output', '-e', '--error'),
     boolLongFlags: flags('--help', '--version'),
+    boolShortFlags: flags('-h', '-V'),
   },
   strace: {
     valueFlags: flags(
@@ -146,9 +182,10 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
       '--relative-timestamps', '--syscall-times', '--summary-only', '--summary', '--no-abbrev',
       '--successful-only', '--failed-only', '--seccomp-bpf', '--debug', '--help', '--version',
     ),
+    boolShortFlags: flags('-c', '-C', '-d', '-D', '-f', '-h', '-i', '-k', '-n', '-q', '-r', '-t', '-T', '-v', '-V', '-w', '-x', '-y', '-z', '-Z'),
     optionalLongFlags: flags(
       '--timestamps', '--decode-fds', '--absolute-timestamps', '--always-show-pid',
-      '--daemonize', '--stack-traces', '--strings-in-hex',
+      '--daemonize', '--stack-traces', '--strings-in-hex', '--quiet', '--verbose',
     ),
   },
   ltrace: {
@@ -158,16 +195,19 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
       '--config', '--align', '--library', '--output',
     ),
     boolLongFlags: flags('--demangle', '--follow', '--count', '--syscalls', '--no-signals', '--help', '--version'),
+    boolShortFlags: flags('-b', '-c', '-C', '-f', '-g', '-h', '-i', '-L', '-r', '-S', '-t', '-T', '-V'),
   },
   su: {
     valueFlags: flags('-s', '--shell', '-g', '--group', '-G', '--supp-group', '-w', '--whitelist-environment'),
     boolLongFlags: flags('--login', '--fast', '--preserve-environment', '--pty', '--help', '--version'),
+    boolShortFlags: flags('-l', '-m', '-p', '-f', '-P', '-h', '-V'),
     commandFlags: flags('-c', '--command', '--session-command'),
     runsRest: false,
   },
   runuser: {
     valueFlags: flags('-u', '--user', '-g', '--group', '-G', '--supp-group', '-s', '--shell', '-w', '--whitelist-environment'),
     boolLongFlags: flags('--login', '--fast', '--preserve-environment', '--pty', '--help', '--version'),
+    boolShortFlags: flags('-l', '-m', '-p', '-f', '-P', '-h', '-V'),
     commandFlags: flags('-c', '--command', '--session-command'),
     runsRest: false,
   },
@@ -181,10 +221,12 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
       '--dump', '--clear-groups', '--init-groups', '--keep-groups', '--list-caps',
       '--no-new-privs', '--reset-env', '--help', '--version',
     ),
+    boolShortFlags: flags('-d', '-h', '-V'),
   },
   prlimit: {
     valueFlags: flags('-p', '--pid', '-o', '--output'),
     boolLongFlags: flags('--raw', '--noheadings', '--verbose', '--help', '--version'),
+    boolShortFlags: flags('-h', '-V'),
     optionalLongFlags: flags(
       '--core', '--data', '--nice', '--fsize', '--sigpending', '--memlock', '--rss',
       '--nofile', '--msgqueue', '--rtprio', '--stack', '--cpu', '--nproc', '--as', '--locks', '--rttime',
@@ -192,75 +234,78 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
     attachedOptionalFlags: flags('-c', '-d', '-e', '-f', '-i', '-l', '-m', '-n', '-q', '-r', '-s', '-t', '-u', '-v', '-x', '-y'),
   },
   setarch: {
-    boolLongFlags: flags(
-      '--verbose', '--addr-no-randomize', '--fdpic-funcptrs', '--mmap-page-zero',
-      '--addr-compat-layout', '--read-implies-exec', '--addr-limit-32bit',
-      '--short-inode', '--whole-seconds', '--sticky-timeouts', '--addr-limit-3gb',
-      '--uname-2.6', '--list', '--show', '--help', '--version',
-    ),
+    valueFlags: flags('-p', '--pid'),
+    optionalLongFlags: flags('--show'),
+    boolLongFlags: SETARCH_BOOL_LONG_FLAGS,
+    boolShortFlags: SETARCH_BOOL_SHORT_FLAGS,
     positionals: 1,
+    positionalPattern: SETARCH_ARCH_RE,
   },
   linux64: {
-    boolLongFlags: flags(
-      '--verbose', '--addr-no-randomize', '--fdpic-funcptrs', '--mmap-page-zero',
-      '--addr-compat-layout', '--read-implies-exec', '--addr-limit-32bit',
-      '--short-inode', '--whole-seconds', '--sticky-timeouts', '--addr-limit-3gb',
-      '--uname-2.6', '--list', '--show', '--help', '--version',
-    ),
+    valueFlags: flags('-p', '--pid'),
+    optionalLongFlags: flags('--show'),
+    boolLongFlags: SETARCH_BOOL_LONG_FLAGS,
+    boolShortFlags: SETARCH_BOOL_SHORT_FLAGS,
   },
   linux32: {
-    boolLongFlags: flags(
-      '--verbose', '--addr-no-randomize', '--fdpic-funcptrs', '--mmap-page-zero',
-      '--addr-compat-layout', '--read-implies-exec', '--addr-limit-32bit',
-      '--short-inode', '--whole-seconds', '--sticky-timeouts', '--addr-limit-3gb',
-      '--uname-2.6', '--list', '--show', '--help', '--version',
-    ),
+    valueFlags: flags('-p', '--pid'),
+    optionalLongFlags: flags('--show'),
+    boolLongFlags: SETARCH_BOOL_LONG_FLAGS,
+    boolShortFlags: SETARCH_BOOL_SHORT_FLAGS,
   },
   uname26: {
-    boolLongFlags: flags(
-      '--verbose', '--addr-no-randomize', '--fdpic-funcptrs', '--mmap-page-zero',
-      '--addr-compat-layout', '--read-implies-exec', '--addr-limit-32bit',
-      '--short-inode', '--whole-seconds', '--sticky-timeouts', '--addr-limit-3gb',
-      '--uname-2.6', '--list', '--show', '--help', '--version',
-    ),
+    valueFlags: flags('-p', '--pid'),
+    optionalLongFlags: flags('--show'),
+    boolLongFlags: SETARCH_BOOL_LONG_FLAGS,
+    boolShortFlags: SETARCH_BOOL_SHORT_FLAGS,
   },
   unshare: {
     valueFlags: flags(
-      '-S', '--setuid', '-G', '--setgid', '-R', '--root', '--propagation',
-      '--setgroups', '--map-user', '--map-group', '--map-users', '--map-groups', '--load-interp',
+      '-S', '--setuid', '-G', '--setgid', '-R', '--root', '-l', '--load-interp', '--propagation',
+      '--setgroups', '--map-user', '--map-group', '--map-users', '--map-groups', '--owner',
+      '--monotonic', '--boottime',
     ),
     optionalLongFlags: flags(
       '--mount', '--uts', '--ipc', '--net', '--pid', '--user', '--cgroup', '--time',
-      '--kill-child', '--monotonic', '--boottime', '--mount-proc',
+      '--kill-child', '--mount-proc', '--mount-binfmt',
     ),
+    attachedOptionalFlags: flags('-m', '-u', '-i', '-n', '-p', '-U', '-C', '-T'),
     boolLongFlags: flags(
-      '--fork', '--map-root-user', '--map-current-user', '--map-auto', '--keep-caps', '--help', '--version',
+      '--fork', '--map-root-user', '--map-current-user', '--map-auto', '--map-subids',
+      '--forward-signals', '--keep-caps', '--help', '--version',
     ),
+    boolShortFlags: flags('-f', '-r', '-c', '-h', '-V'),
     chdirFlags: flags('-w', '--wd'),
   },
   nsenter: {
-    valueFlags: flags('-t', '--target', '-S', '--setuid', '-G', '--setgid', '-W', '--wdns'),
+    valueFlags: flags('-t', '--target', '-N', '--net-socket', '-W', '--wdns'),
     optionalLongFlags: flags(
       '--mount', '--uts', '--ipc', '--net', '--pid', '--user', '--cgroup', '--time',
-      '--root', '--wd', '--wdns', '--setuid', '--setgid',
+      '--root', '--wd', '--setuid', '--setgid',
     ),
-    boolLongFlags: flags('--all', '--preserve-credentials', '--no-fork', '--follow-context', '--keep-caps', '--help', '--version'),
-    attachedOptionalFlags: flags('-r'),
-    chdirFlags: flags('-w', '--wd'),
+    boolLongFlags: flags(
+      '--all', '--user-parent', '--preserve-credentials', '--no-fork', '--follow-context',
+      '--keep-caps', '--env', '--join-cgroup', '--help', '--version',
+    ),
+    boolShortFlags: flags('-a', '-e', '-F', '-c', '-Z', '-h', '-V'),
+    attachedOptionalFlags: flags('-m', '-u', '-i', '-n', '-p', '-C', '-U', '-T', '-r', '-w', '-S', '-G'),
   },
   chroot: {
     valueFlags: flags('--userspec', '--groups'),
     boolLongFlags: flags('--skip-chdir', '--help', '--version'),
+    boolShortFlags: flags('-h', '-V'),
     positionals: 1,
   },
   sg: {
     commandFlags: flags('-c'),
+    boolShortFlags: flags(),
     positionals: 1,
     runsRest: false,
   },
   pkexec: {
     valueFlags: flags('--user'),
     boolLongFlags: flags('--disable-internal-agent', '--keep-cwd', '--help', '--version'),
+    boolShortFlags: flags(),
   },
   bwrap: {
     valueFlags: flags(
@@ -294,10 +339,12 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
       '--unshare-cgroup-try', '--disable-userns', '--assert-userns-disabled', '--clearenv',
       '--new-session', '--die-with-parent', '--as-pid-1', '--level-prefix',
     ),
+    boolShortFlags: flags(),
     chdirFlags: flags('--chdir'),
   },
   'sandbox-exec': {
     valueFlags: flags('-f', '-n', '-p', '-D'),
+    boolShortFlags: flags(),
   },
   firejail: {
     boolLongFlags: flags(
@@ -311,6 +358,7 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
       '--writable-etc', '--writable-run-user', '--writable-var', '--writable-var-log',
       '--x11', '--help', '--version',
     ),
+    boolShortFlags: flags('-c'),
     optionalLongFlags: flags(
       '--profile', '--chroot', '--private', '--private-home', '--private-cwd', '--private-bin',
       '--private-etc', '--private-lib', '--private-opt', '--private-srv', '--bind', '--whitelist',
@@ -335,6 +383,7 @@ export const WRAPPER_SPECS: Readonly<Record<string, WrapperSpec>> = {
     boolLongFlags: flags(
       '--root-id', '--link2symlink', '--kill-on-exit', '--mixed-mode', '--help', '--version',
     ),
+    boolShortFlags: flags('-0', '-l', '-h', '-V'),
     chdirFlags: flags('-w', '--pwd', '--cwd'),
   },
   gdb: {
@@ -441,6 +490,9 @@ const PROOT_MOUNT_FLAGS = flags('-r', '--rootfs', '-R', '-S', '-b', '--bind', '-
 const GDB_PROGS = flags('gdb', 'gdb-multiarch', 'rust-gdb', 'cgdb');
 const GDB_SCRIPT_FLAGS = flags('-x', '-command', '--command', '-ix', '-init-command', '--init-command');
 const LLDB_SCRIPT_FLAGS = flags('-s', '--source', '-S', '--source-before-file', '-K', '--source-on-crash');
+const DEFAULT_SHELL_STDIN_WRAPPERS = flags(
+  'unshare', 'setarch', 'linux64', 'linux32', 'uname26', 'nsenter', 'chroot', 'firejail', 'proot', 'pkexec',
+);
 
 /**
  * Returns the canonical value-taking option flags (`valueFlags` + `chdirFlags`) for a known
@@ -1027,6 +1079,36 @@ export function createWrapperHelpers(ctx: WalkContext) {
             targetState.cwdOpaque = true;
             return;
           }
+          if (
+            matchesAbbrev(cmdTok, 'run', 1)
+            || matchesAbbrev(cmdTok, 'start', 4)
+            || matchesAbbrev(cmdTok, 'starti', 6)
+          ) {
+            noteUnread(`${prog} ${flagName} launches target program via "${line.slice(0, 64)}"`);
+            if (cmdRest && /[$`<>]/.test(cmdRest)) {
+              // GDB defaults to `startup-with-shell on`: shell substitutions/redirections in `run` args execute in `/bin/sh`.
+              walkText(`: ${cmdRest}`, targetState, depth + 1, pipedStdin);
+            }
+            return;
+          }
+          const isBenignGdbQuery =
+            matchesAbbrev(cmdTok, 'quit', 1)
+            || matchesAbbrev(cmdTok, 'backtrace', 2)
+            || cmdTok.toLowerCase() === 'bt'
+            || matchesAbbrev(cmdTok, 'where', 2)
+            || matchesAbbrev(cmdTok, 'frame', 1)
+            || matchesAbbrev(cmdTok, 'up', 2)
+            || matchesAbbrev(cmdTok, 'down', 2)
+            || matchesAbbrev(cmdTok, 'info', 1)
+            || matchesAbbrev(cmdTok, 'show', 2)
+            || matchesAbbrev(cmdTok, 'help', 1)
+            || matchesAbbrev(cmdTok, 'list', 1)
+            || matchesAbbrev(cmdTok, 'disassemble', 4)
+            || (matchesAbbrev(cmdTok, 'set', 3) && /^(?:pagination|confirm|width|height|print)\b/i.test(cmdRest));
+          if (!isBenignGdbQuery) {
+            noteUnread(`${prog} ${flagName} executes unverified debugger command "${line.slice(0, 64)}"`);
+          }
+          return;
         } else {
           if (matchesAbbrev(cmdTok, 'shell', 2)) {
             const shellCmd = stripLldbShellOptions(cmdRest);
@@ -1067,6 +1149,27 @@ export function createWrapperHelpers(ctx: WalkContext) {
               noteUnread(`lldb ${flagName} sources/defines external command "${line.slice(0, 64)}"`);
               return;
             }
+          }
+          if (matchesAbbrev(cmdTok, 'run', 1)) {
+            noteUnread(`lldb ${flagName} launches target program via "${line.slice(0, 64)}"`);
+            return;
+          }
+          if (matchesAbbrev(cmdTok, 'process', 2)) {
+            const [subTok] = splitFirstWord(cmdRest);
+            if (matchesAbbrev(subTok, 'launch', 1) || matchesAbbrev(subTok, 'attach', 1)) {
+              noteUnread(`lldb ${flagName} launches/attaches process via "${line.slice(0, 64)}"`);
+              return;
+            }
+          }
+          const isBenignLldbQuery =
+            matchesAbbrev(cmdTok, 'quit', 1)
+            || cmdTok.toLowerCase() === 'bt'
+            || matchesAbbrev(cmdTok, 'help', 1)
+            || matchesAbbrev(cmdTok, 'version', 3)
+            || matchesAbbrev(cmdTok, 'frame', 2)
+            || matchesAbbrev(cmdTok, 'disassemble', 3);
+          if (!isBenignLldbQuery) {
+            noteUnread(`lldb ${flagName} executes unverified debugger command "${line.slice(0, 64)}"`);
           }
         }
       };
@@ -1142,7 +1245,7 @@ export function handleWrapperSpec(
   const isChrootOrRootFlag = (flag: string): boolean =>
     (prog === 'sudo' && (flag === '-R' || flag === '--chroot'))
     || (prog === 'unshare' && (flag === '-R' || flag === '--root'))
-    || (prog === 'nsenter' && (flag === '-r' || flag === '--root' || flag === '-W' || flag === '--wdns'));
+    || (prog === 'nsenter' && (flag === '-r' || flag === '--root' || flag === '-W' || flag === '--wdns' || flag === '-m' || flag === '--mount' || flag === '-a' || flag === '--all'));
   try {
   // Mutable working copy of `rest` so `env -S` / `--split-string` can splice its split tokens
   // directly into the same `env` argument stream (preserving `-C`/`-u`/`VAR=val` for trailing operands!).
@@ -1181,6 +1284,8 @@ export function handleWrapperSpec(
   let watchExecMode = false;
   let wrapperShellMode = false;
   let systemdOpaqueTarget = false;
+  let systemdPreservesOrSetsCwd = false;
+  let wrapperQueryOnly = false;
   let runuserDirectUser = false;
   let ranCommandFlag = false;
   let sawDoubleDash = false;
@@ -1189,6 +1294,35 @@ export function handleWrapperSpec(
   let debuggerQueryOnly = false;
   let gdbArgsMode = false;
   const isGdbProg = GDB_PROGS.has(prog);
+  const debuggerTargetWords: ShellWord[] = [];
+  const debuggerRunArgLines: string[] = [];
+  const collectDebuggerRunArgs = (rawText: string): void => {
+    for (const rawLine of rawText.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      if (isGdbProg) {
+        const m = /^(?:r(?:u(?:n)?)?|starti?)(?:\s+([\s\S]*))?$/i.exec(line);
+        if (m) {
+          debuggerRunArgLines.push((m[1] ?? '').trim());
+        }
+      } else if (prog === 'lldb') {
+        const rm = /^r(?:u(?:n)?)?(?:\s+([\s\S]*))?$/i.exec(line);
+        if (rm) {
+          debuggerRunArgLines.push((rm[1] ?? '').trim());
+          continue;
+        }
+        const lm = /^pr(?:o(?:c(?:e(?:s(?:s)?)?)?)?)?\s+l(?:a(?:u(?:n(?:c(?:h)?)?)?)?)?(?:\s+([\s\S]*))?$/i.exec(line);
+        if (lm) {
+          let launchRest = (lm[1] ?? '').trim();
+          const ddIdx = launchRest.indexOf('--');
+          if (ddIdx >= 0 && (ddIdx === 0 || /\s/.test(launchRest[ddIdx - 1]!))) {
+            launchRest = launchRest.slice(ddIdx + 2).trim();
+          }
+          debuggerRunArgLines.push(launchRest);
+        }
+      }
+    }
+  };
   while (i < workRest.length) {
     const w = workRest[i]!;
     if (w.value === '--') {
@@ -1295,6 +1429,7 @@ export function handleWrapperSpec(
         };
         if (spec.commandFlags?.has(flagName)) {
           ranCommandFlag = true;
+          collectDebuggerRunArgs(valWord.value);
           runWrapperCommandFlag(prog, flagName, valWord, childState, depth, optionsWalk?.pipedStdin === true || hasInputRedirect(redirects));
           i += 1;
           continue;
@@ -1307,6 +1442,11 @@ export function handleWrapperSpec(
         if (GDB_SCRIPT_FLAGS.has(flagName)) {
           ranCommandFlag = true;
           noteUnread(`${prog} ${flagName} executes commands from external script file "${valWord.value}"`);
+          i += 1;
+          continue;
+        }
+        if (flagName === '-e' || flagName === '--exec' || flagName === '-se') {
+          debuggerTargetWords.push(valWord);
           i += 1;
           continue;
         }
@@ -1369,11 +1509,39 @@ export function handleWrapperSpec(
       i += 1;
       continue;
     }
-    if (prog === 'nsenter' && w.value === '-r') {
+    if (prog === 'nsenter' && (w.value === '-r' || w.value === '-w' || w.value === '-m' || w.value === '-a')) {
       childState.cwdOpaque = true;
       childState.mutations += 1;
       i += 1;
       continue;
+    }
+    if (prog === 'nsenter' && (w.value === '-e' || w.value === '--env')) {
+      childState.homeMutated = true;
+      childState.pathMutated = true;
+      childState.mutations += 1;
+      i += 1;
+      continue;
+    }
+    if (prog === 'systemd-run' && !w.built && (w.value === '-d' || w.value === '--same-dir' || w.value === '--scope')) {
+      systemdPreservesOrSetsCwd = true;
+      i += 1;
+      continue;
+    }
+    if ((prog === 'su' || prog === 'runuser') && !w.built && (w.value === '-' || w.value === '-l' || w.value === '--login')) {
+      childState.cwdOpaque = true;
+      childState.mutations += 1;
+      i += 1;
+      continue;
+    }
+    if (
+      !w.built
+      && (
+        w.value === '--help'
+        || w.value === '--version'
+        || ((prog === 'setarch' || prog === 'linux64' || prog === 'linux32' || prog === 'uname26') && (w.value === '--list' || w.value === '--show' || w.value.startsWith('--show=')))
+      )
+    ) {
+      wrapperQueryOnly = true;
     }
     if (prog === 'taskset' && !w.built && (w.value === '-c' || w.value === '--cpu-list')) {
       activePositionalPattern = /^[0-9,:-]+$/;
@@ -1389,6 +1557,13 @@ export function handleWrapperSpec(
       )
     ) {
       wrapperShellMode = true;
+      if (prog === 'sudo' && (w.value === '-i' || w.value === '--login')) {
+        childState.cwdOpaque = true;
+        childState.mutations += 1;
+      }
+      if (prog === 'systemd-run') {
+        systemdPreservesOrSetsCwd = true;
+      }
       i += 1;
       continue;
     }
@@ -1401,6 +1576,7 @@ export function handleWrapperSpec(
       continue;
     }
     if (spec.chdirFlags?.has(w.value)) {
+      if (prog === 'systemd-run') systemdPreservesOrSetsCwd = true;
       const dirWord = workRest[i + 1];
       if (dirWord) {
         applyDirectoryChange(
@@ -1418,6 +1594,9 @@ export function handleWrapperSpec(
       i += cmdWord ? 2 : 1;
       if (cmdWord) {
         ranCommandFlag = true;
+        if (isGdbProg || prog === 'lldb') {
+          collectDebuggerRunArgs(cmdWord.value);
+        }
         if (prog === 'env' && (w.value === '-S' || w.value === '--split-string')) {
           spliceEnvSplit(w.value, cmdWord, i);
         } else {
@@ -1440,6 +1619,20 @@ export function handleWrapperSpec(
       childState.pathMutated = true;
       childState.mutations += 1;
       i += 1;
+      continue;
+    }
+    if (prog === 'strace' && (w.value === '--quiet' || w.value === '--verbose')) {
+      // `strace --quiet[=set]` and `--verbose[=set]` take optional qualifiers (e.g. `attach`, `all`, `none`, `read`)
+      // when given as a separate token in older/compat forms, or no arg when followed directly by a command (`strace --quiet curl ...`).
+      const nextWord = workRest[i + 1];
+      const STRACE_QUIET_QUAL_RE = /^(?:none|all|attach|exit|path-resolution|personality|thread-execve)(?:,(?:none|all|attach|exit|path-resolution|personality|thread-execve))*$/;
+      const STRACE_VERBOSE_QUAL_RE = /^(?:none|all|read|write|open|openat|close|stat|fstat|lstat|execve|clone|fork|vfork|socket|connect|send|recv|%[a-z]+|![a-z%]+)(?:,[a-z0-9_%!+-]+)*$/;
+      const consumesNext =
+        nextWord !== undefined
+        && !nextWord.built
+        && i + 2 < workRest.length
+        && (w.value === '--quiet' ? STRACE_QUIET_QUAL_RE.test(nextWord.value) : STRACE_VERBOSE_QUAL_RE.test(nextWord.value));
+      i += consumesNext ? 2 : 1;
       continue;
     }
     if (spec.valueFlags?.has(w.value)) {
@@ -1494,6 +1687,16 @@ export function handleWrapperSpec(
           }
         }
       }
+      if (prog === 'env' && w.value === '-P') {
+        childState.pathMutated = true;
+        childState.mutations += 1;
+      }
+      if (isGdbProg && valWord && (w.value === '-e' || w.value === '--exec' || w.value === '-se')) {
+        debuggerTargetWords.push(valWord);
+      }
+      if (prog === 'lldb' && valWord && (w.value === '-f' || w.value === '--file')) {
+        debuggerTargetWords.push(valWord);
+      }
       if (isGdbProg && GDB_SCRIPT_FLAGS.has(w.value)) {
         ranCommandFlag = true;
         noteUnread(`${prog} ${w.value} executes commands from external script file "${valWord?.value ?? ''}"`);
@@ -1516,6 +1719,9 @@ export function handleWrapperSpec(
         systemdOpaqueTarget = true;
       }
       if (prog === 'systemd-run' && valWord && (w.value === '-p' || w.value === '--property')) {
+        if (/^WorkingDirectory=/i.test(valWord.value)) {
+          systemdPreservesOrSetsCwd = true;
+        }
         inspectSystemdProperty(valWord, childState);
       }
       if (
@@ -1556,13 +1762,48 @@ export function handleWrapperSpec(
             || (prog === 'systemd-run' && shortFlag === '-S')
           ) {
             wrapperShellMode = true;
+            if (prog === 'sudo' && shortFlag === '-i') {
+              childState.cwdOpaque = true;
+              childState.mutations += 1;
+            }
+            if (prog === 'systemd-run') {
+              systemdPreservesOrSetsCwd = true;
+            }
+          }
+          if (prog === 'systemd-run' && shortFlag === '-d') {
+            systemdPreservesOrSetsCwd = true;
+          }
+          if ((prog === 'su' || prog === 'runuser') && shortFlag === '-l') {
+            childState.cwdOpaque = true;
+            childState.mutations += 1;
+          }
+          if (prog === 'nsenter' && shortFlag === '-e') {
+            childState.homeMutated = true;
+            childState.pathMutated = true;
+            childState.mutations += 1;
           }
           if (isChrootOrRootFlag(shortFlag)) {
             childState.cwdOpaque = true;
             childState.mutations += 1;
           }
           if (spec.attachedOptionalFlags?.has(shortFlag)) {
-            // Remainder of this token is the optional attached argument (e.g. `xargs -iI`, `nsenter -mr/dir`), NOT more flags!
+            // Remainder of this token is the optional attached argument (e.g. `xargs -iI`, `nsenter -m/proc/1/ns/mnt`, `nsenter -w/tmp`), NOT more flags!
+            if (prog === 'nsenter' && shortFlag === '-m') {
+              childState.cwdOpaque = true;
+              childState.mutations += 1;
+            }
+            if (prog === 'nsenter' && shortFlag === '-w') {
+              if (remVal.length > 0) {
+                applyDirectoryChange(
+                  childState,
+                  { raw: w.raw.slice(cIdx + 1), value: remVal, built: w.built, substitutions: w.substitutions },
+                  true,
+                );
+              } else {
+                childState.cwdOpaque = true;
+                childState.mutations += 1;
+              }
+            }
             break;
           }
           if (prog === 'watch' && shortFlag === '-x') {
@@ -1604,6 +1845,9 @@ export function handleWrapperSpec(
             if (remVal.length === 0 && cmdWord) consumedNext = true;
             if (cmdWord) {
               ranCommandFlag = true;
+              if (isGdbProg || prog === 'lldb') {
+                collectDebuggerRunArgs(cmdWord.value);
+              }
               if (prog === 'env' && shortFlag === '-S') {
                 pendingEnvSplit = { flag: shortFlag, word: cmdWord };
               } else {
@@ -1615,8 +1859,18 @@ export function handleWrapperSpec(
             break;
           }
           if (spec.valueFlags?.has(shortFlag)) {
+            if (prog === 'env' && shortFlag === '-P') {
+              childState.pathMutated = true;
+              childState.mutations += 1;
+            }
             if (prog === 'runuser' && shortFlag === '-u') {
               runuserDirectUser = true;
+            }
+            if ((isGdbProg && shortFlag === '-e') || (prog === 'lldb' && shortFlag === '-f')) {
+              const targetWord: ShellWord | undefined = remVal.length > 0
+                ? { raw: w.raw.slice(cIdx + 1), value: remVal, built: w.built, substitutions: w.substitutions }
+                : workRest[i + 1];
+              if (targetWord) debuggerTargetWords.push(targetWord);
             }
             if (prog === 'proot' && PROOT_MOUNT_FLAGS.has(shortFlag)) {
               childState.cwdOpaque = true;
@@ -1664,6 +1918,7 @@ export function handleWrapperSpec(
                 substitutions: w.substitutions,
               };
               if (prog === 'systemd-run' && shortFlag === '-p') {
+                if (/^WorkingDirectory=/i.test(attachedWord.value)) systemdPreservesOrSetsCwd = true;
                 inspectSystemdProperty(attachedWord, childState);
               } else if ((prog === 'systemd-run' || prog === 'strace') && shortFlag === '-E') {
                 recordWrapperEnvWord(attachedWord, childState);
@@ -1684,6 +1939,7 @@ export function handleWrapperSpec(
               const valWord = workRest[i + 1];
               if (valWord) {
                 if (prog === 'systemd-run' && shortFlag === '-p') {
+                  if (/^WorkingDirectory=/i.test(valWord.value)) systemdPreservesOrSetsCwd = true;
                   inspectSystemdProperty(valWord, childState);
                 } else if ((prog === 'systemd-run' || prog === 'strace') && shortFlag === '-E') {
                   recordWrapperEnvWord(valWord, childState);
@@ -1707,6 +1963,12 @@ export function handleWrapperSpec(
                 childState.mutations += 1;
               }
             }
+            break;
+          }
+          if (spec.boolShortFlags && !spec.boolShortFlags.has(shortFlag)) {
+            noteUnread(`${prog} uses unrecognized short option "${shortFlag}" in "${w.value}"`);
+            childState.cwdOpaque = true;
+            childState.mutations += 1;
             break;
           }
         }
@@ -1735,10 +1997,16 @@ export function handleWrapperSpec(
           }
           if (spec.chdirFlags?.has(flagName)) {
             if (prog === 'systemd-run') {
+              systemdPreservesOrSetsCwd = true;
               applyDirectoryChange(childState, normalizeSystemdWorkingDirWord(valWord), false);
             } else {
               applyDirectoryChange(childState, valWord, true);
             }
+            i += 1;
+            continue;
+          }
+          if (prog === 'nsenter' && flagName === '--wd') {
+            applyDirectoryChange(childState, valWord, true);
             i += 1;
             continue;
           }
@@ -1751,6 +2019,7 @@ export function handleWrapperSpec(
             continue;
           }
           if (prog === 'systemd-run' && flagName === '--property') {
+            if (/^WorkingDirectory=/i.test(valWord.value)) systemdPreservesOrSetsCwd = true;
             inspectSystemdProperty(valWord, childState);
             i += 1;
             continue;
@@ -1763,6 +2032,9 @@ export function handleWrapperSpec(
           if (spec.commandFlags?.has(flagName)) {
             i += 1;
             ranCommandFlag = true;
+            if (isGdbProg || prog === 'lldb') {
+              collectDebuggerRunArgs(valWord.value);
+            }
             if (prog === 'env' && flagName === '--split-string') {
               spliceEnvSplit(flagName, valWord, i);
             } else {
@@ -1771,6 +2043,12 @@ export function handleWrapperSpec(
             continue;
           }
           if (spec.valueFlags?.has(flagName) || spec.optionalLongFlags?.has(flagName)) {
+            if (isGdbProg && flagName === '--exec') {
+              debuggerTargetWords.push(valWord);
+            }
+            if (prog === 'lldb' && flagName === '--file') {
+              debuggerTargetWords.push(valWord);
+            }
             if (isChrootOrRootFlag(flagName)) {
               childState.cwdOpaque = true;
               childState.mutations += 1;
@@ -1863,6 +2141,15 @@ export function handleWrapperSpec(
           if (prog === 'pkexec' && w.value === '--keep-cwd') {
             pkexecKeepCwd = true;
           }
+          if (prog === 'setpriv' && w.value === '--reset-env') {
+            childState.homeMutated = true;
+            childState.pathMutated = true;
+            childState.mutations += 1;
+          }
+          if (prog === 'nsenter' && (w.value === '--wd' || w.value === '--mount' || w.value === '--all')) {
+            childState.cwdOpaque = true;
+            childState.mutations += 1;
+          }
           if (prog === 'bwrap' && w.value === '--clearenv') {
             childState.homeMutated = true;
             childState.pathMutated = true;
@@ -1887,6 +2174,17 @@ export function handleWrapperSpec(
         }
         noteUnread(`${prog} uses unrecognized or abbreviated long option "${w.value}"`);
         return;
+      }
+      // Single-char short option (`-x`): enforce `boolShortFlags` / `attachedOptionalFlags` allowlist (fail closed on unknown short flags).
+      if (
+        w.value.length === 2
+        && spec.boolShortFlags
+        && !spec.boolShortFlags.has(w.value)
+        && !spec.attachedOptionalFlags?.has(w.value)
+      ) {
+        noteUnread(`${prog} uses unrecognized short option "${w.value}"`);
+        childState.cwdOpaque = true;
+        childState.mutations += 1;
       }
       i += 1;
       continue;
@@ -1917,6 +2215,8 @@ export function handleWrapperSpec(
       sawPositionalBeforeDash = true;
       if (prog === 'sg') {
         sgExtraPositionals.push(w);
+      } else if (isGdbProg || prog === 'lldb') {
+        debuggerTargetWords.push(w);
       }
       if (w.built) {
         noteUnread(`${prog} uses dynamic argument/option "${w.value}"`);
@@ -1926,12 +2226,16 @@ export function handleWrapperSpec(
     }
     break;
   }
-  if (systemdOpaqueTarget || (prog === 'pkexec' && !pkexecKeepCwd)) {
+  if (
+    systemdOpaqueTarget
+    || (prog === 'systemd-run' && !systemdPreservesOrSetsCwd)
+    || (prog === 'pkexec' && !pkexecKeepCwd)
+  ) {
     childState.cwdOpaque = true;
   }
   const inspectWrapperStdinShell = (wrapperName: string, unreadMessage?: string): void => {
     for (const redir of redirects) {
-      const op = redir.operator.replace(/^\d+/, '');
+      const op = stripRedirectFdPrefix(redir.operator);
       if (op === '<' || op === '<>') {
         inspectScriptFile(redir.target, childState, depth, false, false, true);
       } else if (op === '<<<') {
@@ -2045,6 +2349,34 @@ export function handleWrapperSpec(
         depth + 1,
         { externalExec: true, ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}) },
       );
+    } else if (debuggerTargetWords.length > 0) {
+      const targetBin = debuggerTargetWords[0]!;
+      if (debuggerRunArgLines.length > 0) {
+        for (const argLine of debuggerRunArgLines) {
+          const parsedArgs: ShellWord[] = [];
+          if (argLine.length > 0) {
+            const tokRes = tokenizeShell(argLine, 256);
+            for (const t of tokRes.tokens) {
+              if (t.kind === 'word') parsedArgs.push(t.word);
+            }
+          }
+          walkProgramWords(
+            [targetBin, ...parsedArgs],
+            redirects,
+            cloneChildProcessState(childState),
+            depth + 1,
+            { externalExec: true, ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}) },
+          );
+        }
+      } else {
+        walkProgramWords(
+          [targetBin],
+          redirects,
+          childState,
+          depth + 1,
+          { externalExec: true, ...(optionsWalk?.pipedStdin ? { pipedStdin: true } : {}) },
+        );
+      }
     }
     if (!debuggerQueryOnly && (!debuggerBatchMode || optionsWalk?.pipedStdin === true || hasInputRedirect(redirects))) {
       inspectWrapperStdinShell(prog, `${prog} session reads commands from standard input`);
@@ -2192,6 +2524,8 @@ export function handleWrapperSpec(
         Object.keys(nextOpts).length > 0 ? nextOpts : undefined,
       );
     }
+  } else if (effectiveRunsRest && i >= workRest.length && DEFAULT_SHELL_STDIN_WRAPPERS.has(prog) && !wrapperQueryOnly) {
+    inspectWrapperStdinShell(prog);
   }
   } finally {
     if (!runInSameShell) {

@@ -31,6 +31,7 @@ import {
   isHighRiskCapability,
   isPluginCapability,
   PLUGIN_NAME_RE,
+  readRegularFileNoFollow,
   type PluginCapability,
   type PluginTrustTier,
   resolveCapabilityManifest,
@@ -653,10 +654,16 @@ function normalizeAndCheckArchivePath(rawPath: string, isDir: boolean): string {
     if (isDir) return '';
     throw new Error(`Unsafe archive file path: "${rawPath}"`);
   }
+  if (/^[A-Za-z]:/.test(stripped) || stripped.startsWith('/')) {
+    throw new Error(`Refused absolute or drive-prefixed archive path: "${rawPath}"`);
+  }
   const segments = stripped.split('/');
   for (const seg of segments) {
     if (!seg || seg === '.' || seg === '..') {
       throw new Error(`Refused path traversal in archive entry: "${rawPath}"`);
+    }
+    if (/^[A-Za-z]:/.test(seg)) {
+      throw new Error(`Refused drive-prefixed path segment in archive entry: "${rawPath}"`);
     }
     if (seg.toLowerCase() === '.git') {
       throw new Error(`Refused ".git" path segment in archive entry: "${rawPath}"`);
@@ -868,9 +875,14 @@ export function installVerifiedBundle(params: {
   const backupDir = join(bundlesRoot, `.backup-${m.kind}-${m.id}-${randomUUID().slice(0, 12)}`);
 
   mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+  const stageRoot = resolve(stageDir);
   try {
     for (const [relPath, content] of params.unpacked.files.entries()) {
-      const dest = join(stageDir, relPath);
+      const dest = resolve(stageRoot, relPath);
+      const rel = relative(stageRoot, dest);
+      if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
+        throw new Error(`Refused bundle file escaping staging directory: "${relPath}"`);
+      }
       mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
       writeFileSync(dest, content);
     }
@@ -935,34 +947,68 @@ export function installVerifiedBundle(params: {
   return receipt;
 }
 
-export function listInstalledBundles(ecosystemDir: string): InstalledBundleReceipt[] {
+const MAX_BUNDLE_RECEIPT_BYTES = 256 * 1024;
+
+interface InstalledBundleRecordWithFile {
+  readonly receipt: InstalledBundleReceipt;
+  readonly receiptFile: string;
+}
+
+function listInstalledBundleRecords(ecosystemDir: string): InstalledBundleRecordWithFile[] {
   const receiptsDir = join(ecosystemDir, 'installed');
   if (!existsSync(receiptsDir)) return [];
-  const out: InstalledBundleReceipt[] = [];
+  let receiptsLst: ReturnType<typeof lstatSync>;
+  try {
+    receiptsLst = lstatSync(receiptsDir);
+  } catch {
+    return [];
+  }
+  if (receiptsLst.isSymbolicLink() || !receiptsLst.isDirectory()) return [];
+  const out: InstalledBundleRecordWithFile[] = [];
   for (const file of readdirSync(receiptsDir).sort()) {
     if (!file.endsWith('.json')) continue;
+    if (file.includes('/') || file.includes('\\') || file.includes('\0') || file === '.' || file === '..') continue;
     try {
-      out.push(JSON.parse(readFileSync(join(receiptsDir, file), 'utf8')) as InstalledBundleReceipt);
-    } catch { /* skip corrupt */ }
+      const parsed = JSON.parse(
+        readRegularFileNoFollow(join(receiptsDir, file), MAX_BUNDLE_RECEIPT_BYTES).toString('utf8'),
+      ) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const rec = parsed as Record<string, unknown>;
+      const id = rec['id'];
+      const kind = rec['kind'];
+      const installDir = rec['installDir'];
+      if (typeof id !== 'string' || !PLUGIN_NAME_RE.test(id)) continue;
+      if (typeof kind !== 'string' || !ALLOWED_BUNDLE_KINDS.has(kind)) continue;
+      if (typeof installDir !== 'string' || installDir.trim().length === 0) continue;
+      out.push({ receipt: parsed as InstalledBundleReceipt, receiptFile: file });
+    } catch { /* skip corrupt or symlinked receipt */ }
   }
   return out;
 }
 
+export function listInstalledBundles(ecosystemDir: string): InstalledBundleReceipt[] {
+  return listInstalledBundleRecords(ecosystemDir).map((entry) => entry.receipt);
+}
+
 export function uninstallBundle(ecosystemDir: string, bundleId: string, kind?: BundleKind): boolean {
-  const installed = listInstalledBundles(ecosystemDir);
-  let matches: InstalledBundleReceipt[];
+  const installed = listInstalledBundleRecords(ecosystemDir);
+  let matches: InstalledBundleRecordWithFile[];
   if (kind) {
-    matches = installed.filter((r) => r.id === bundleId && r.kind === kind);
+    matches = installed.filter((r) => r.receipt.id === bundleId && r.receipt.kind === kind);
   } else {
-    matches = installed.filter((r) => r.id === bundleId || `${r.kind}-${r.id}` === bundleId);
+    matches = installed.filter((r) => r.receipt.id === bundleId || `${r.receipt.kind}-${r.receipt.id}` === bundleId);
     if (matches.length > 1) {
       throw new Error(
-        `Multiple installed bundles match "${bundleId}" (${matches.map((m) => `${m.kind}-${m.id}`).join(', ')}); specify kind.`,
+        `Multiple installed bundles match "${bundleId}" (${matches.map((m) => `${m.receipt.kind}-${m.receipt.id}`).join(', ')}); specify kind.`,
       );
     }
   }
-  const match = matches[0];
-  if (!match) return false;
+  const matchedEntry = matches[0];
+  if (!matchedEntry) return false;
+  const match = matchedEntry.receipt;
+  if (!PLUGIN_NAME_RE.test(match.id) || !ALLOWED_BUNDLE_KINDS.has(match.kind)) {
+    throw new Error(`Refused to uninstall bundle with invalid receipt identity: "${match.kind}:${match.id}"`);
+  }
   const escapesRoot = (root: string, candidate: string): boolean => {
     const rel = relative(root, candidate);
     return !rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
@@ -996,7 +1042,40 @@ export function uninstallBundle(ecosystemDir: string, bundleId: string, kind?: B
       rmSync(realInstall, { recursive: true, force: true });
     }
   }
-  rmSync(join(ecosystemDir, 'installed', `${match.kind}-${match.id}.json`), { force: true });
+  const receiptsRoot = resolve(ecosystemDir, 'installed');
+  if (existsSync(receiptsRoot)) {
+    const receiptsRootLst = lstatSync(receiptsRoot);
+    if (receiptsRootLst.isSymbolicLink() || !receiptsRootLst.isDirectory()) {
+      throw new Error(`Refused to remove bundle receipt: receipts root "${receiptsRoot}" is not a real directory.`);
+    }
+    const receiptsRootReal = realpathSync(receiptsRoot);
+    const removeConfinedReceipt = (fileName: string): void => {
+      if (!fileName.endsWith('.json') || fileName.includes('/') || fileName.includes('\\') || fileName.includes('\0')) {
+        throw new Error(`Refused to remove invalid bundle receipt filename: "${fileName}"`);
+      }
+      const candidate = resolve(receiptsRootReal, fileName);
+      if (dirname(candidate) !== receiptsRootReal || escapesRoot(receiptsRootReal, candidate)) {
+        throw new Error(`Refused to remove bundle receipt outside "${receiptsRootReal}": "${fileName}"`);
+      }
+      let lst: ReturnType<typeof lstatSync> | undefined;
+      try {
+        lst = lstatSync(candidate);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') return;
+        throw err;
+      }
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        throw new Error(`Refused to remove non-regular or symlinked bundle receipt: "${fileName}"`);
+      }
+      rmSync(candidate, { force: true });
+    };
+    removeConfinedReceipt(matchedEntry.receiptFile);
+    const canonicalName = `${match.kind}-${match.id}.json`;
+    if (canonicalName !== matchedEntry.receiptFile) {
+      removeConfinedReceipt(canonicalName);
+    }
+  }
   return true;
 }
 

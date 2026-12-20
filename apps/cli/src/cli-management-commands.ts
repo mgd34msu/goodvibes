@@ -2,7 +2,6 @@ import { Database } from 'bun:sqlite';
 import { closeSync, constants, existsSync, fchmodSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 
 function writeRestrictedExportFile(dest: string, content: string): void {
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
@@ -36,7 +35,12 @@ import {
   readLiveDiscovery,
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
+import {
+  createBoundedStdioLineReader,
+  DEFAULT_MAX_STDIO_LINE_CHARS,
+} from './cli-mcp-commands.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
+import { confirmDestructiveCliAction, readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 export async function handleDoctorCommand(input: {
@@ -199,12 +203,14 @@ export async function handleDaemonManagementCommand(input: {
   readonly client: GoodVibesClient;
   readonly snapshot: ShellSnapshot;
   readonly isTty?: boolean | undefined;
+  readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly stdinText?: string | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<DaemonManagementResult> {
-  const { parsed, cwd, wsUrl, client, snapshot, isTty, stdinText, out, errOut } = input;
-  const options = { isTty, stdinText };
+  const { parsed, cwd, wsUrl, client, snapshot, isTty, stdin, stdinText, out, errOut } = input;
+  const effectiveIsTty = isTty ?? Boolean(process.stdin.isTTY);
+  const options = { isTty: effectiveIsTty, stdin, stdinText };
 
   const run = async (): Promise<number | { readonly resumeTui: string } | null> => {
   if (parsed.command === 'status') {
@@ -360,26 +366,65 @@ export async function handleDaemonManagementCommand(input: {
     const sub = parsed.subArgs[0];
     if (sub === 'set') {
       if (!parsed.subArgs[1]) {
-        return emitUsageError('Usage: goodvibes secrets set <KEY> <VALUE> (or --stdin)', parsed.output, out, errOut);
+        return emitUsageError(
+          'Usage: goodvibes secrets set <KEY> [--stdin] (or omit <VALUE> for a hidden TTY prompt)',
+          parsed.output,
+          out,
+          errOut,
+        );
       }
-      const val = parsed.readStdin
-        ? (options.stdinText ?? await new Response(Bun.stdin.stream()).text()).trim()
-        : parsed.subArgs.slice(2).join(' ');
-      if (!val) return emitUsageError('Usage: goodvibes secrets set <KEY> <VALUE> (or --stdin)', parsed.output, out, errOut);
+      const positionalVal = parsed.subArgs.slice(2).join(' ').trim();
+      let val = '';
+      if (parsed.readStdin) {
+        val = (options.stdinText ?? await new Response(Bun.stdin.stream()).text()).trim();
+      } else if (positionalVal) {
+        errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes secrets set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
+        val = positionalVal;
+      } else if (effectiveIsTty && parsed.output === 'text') {
+        const entered = await readHiddenSecretFromTty(parsed.subArgs[1], out, options.stdin);
+        if (entered === null) return 130;
+        val = entered;
+      }
+      if (!val) {
+        return emitUsageError(
+          'Usage: goodvibes secrets set <KEY> [--stdin] (or omit <VALUE> for a hidden TTY prompt)',
+          parsed.output,
+          out,
+          errOut,
+        );
+      }
       await client.call('secrets.set', { key: parsed.subArgs[1], value: val });
-      out(`Stored encrypted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`);
+      out(
+        parsed.output === 'json'
+          ? `${JSON.stringify({ ok: true, key: parsed.subArgs[1] })}\n`
+          : `Stored encrypted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`,
+      );
       return 0;
     }
     if (sub === 'delete') {
       if (!parsed.subArgs[1]) {
-        return emitUsageError('Usage: goodvibes secrets delete <KEY>', parsed.output, out, errOut);
+        return emitUsageError('Usage: goodvibes secrets delete <KEY> [--yes]', parsed.output, out, errOut);
       }
+      const confirmed = await confirmDestructiveCliAction({
+        yes: Boolean(parsed.yes || parsed.subArgs.includes('--yes') || parsed.subArgs.includes('-y')),
+        isTty: effectiveIsTty,
+        output: parsed.output,
+        stdin: options.stdin,
+        out,
+        errOut,
+        prompt: `Delete encrypted secret "${sanitizeDisplayText(parsed.subArgs[1])}"?`,
+      });
+      if (!confirmed) return 2;
       await client.call('secrets.delete', { key: parsed.subArgs[1] });
-      out(`Deleted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`);
+      out(
+        parsed.output === 'json'
+          ? `${JSON.stringify({ ok: true, deleted: parsed.subArgs[1] })}\n`
+          : `Deleted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`,
+      );
       return 0;
     }
     if (sub !== undefined && sub !== 'list') {
-      return emitUsageError(`Unknown secrets subcommand "${sub}". Usage: goodvibes secrets [list|set <KEY> <VALUE>|delete <KEY>]`, parsed.output, out, errOut);
+      return emitUsageError(`Unknown secrets subcommand "${sub}". Usage: goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]]`, parsed.output, out, errOut);
     }
     const res = await client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
     out(parsed.output === 'json'
@@ -617,9 +662,12 @@ function validateAcpMcpServers(mcpServers: readonly DriverMcpServerSpec[]): void
 export async function handleAcpCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly client: GoodVibesClient;
+  readonly stdin?: NodeJS.ReadableStream | undefined;
+  readonly maxLineChars?: number | undefined;
   readonly out: (s: string) => void;
 }): Promise<number> {
-  const { parsed, client, out } = input;
+  const { parsed, client, stdin, out } = input;
+  const maxLineChars = input.maxLineChars ?? DEFAULT_MAX_STDIO_LINE_CHARS;
   // Protect ACP JSON-RPC stdout framing by diverting stray console logs to stderr
   const origLog = console.log;
   const origInfo = console.info;
@@ -939,35 +987,50 @@ export async function handleAcpCommand(input: {
     }
   };
   await new Promise<void>((resolveAcp) => {
-    const rl = createInterface({ input: process.stdin });
+    let drainStarted = false;
     const onSig = (): void => {
       acpShuttingDown = true;
       abortActiveTurns();
-      rl.close();
+      reader.close();
     };
+    const reader = createBoundedStdioLineReader(stdin ?? process.stdin, {
+      maxLineChars,
+      onLine: (line) => {
+        if (acpShuttingDown) return;
+        // Dispatch concurrently so `session/cancel` and bidirectional `session/request_permission`
+        // responses are processed immediately while `session/prompt` is in flight.
+        const p = host.handleLine(line).catch(() => {}).finally(() => {
+          inflightLines.delete(p);
+        });
+        inflightLines.add(p);
+      },
+      onOversizedLine: (limit) => {
+        if (acpShuttingDown) return;
+        out(`${JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: `Line exceeds ${limit} character limit` },
+        })}\n`);
+      },
+      onClose: () => {
+        if (drainStarted) return;
+        drainStarted = true;
+        acpShuttingDown = true;
+        process.off('SIGINT', onSig);
+        process.off('SIGTERM', onSig);
+        process.off('SIGHUP', onSig);
+        abortActiveTurns();
+        const shutdownDrain = host.dispose().catch(() => {}).then(() => Promise.allSettled([...inflightLines]));
+        const shutdownTimeout = new Promise<void>((r) => {
+          const t = setTimeout(r, 2500);
+          t.unref?.();
+        });
+        void Promise.race([shutdownDrain, shutdownTimeout]).finally(resolveAcp);
+      },
+    });
     process.on('SIGINT', onSig);
     process.on('SIGTERM', onSig);
-    rl.on('line', (line) => {
-      if (acpShuttingDown) return;
-      // Dispatch concurrently so `session/cancel` and bidirectional `session/request_permission`
-      // responses are processed immediately while `session/prompt` is in flight.
-      const p = host.handleLine(line).catch(() => {}).finally(() => {
-        inflightLines.delete(p);
-      });
-      inflightLines.add(p);
-    });
-    rl.on('close', () => {
-      acpShuttingDown = true;
-      process.off('SIGINT', onSig);
-      process.off('SIGTERM', onSig);
-      abortActiveTurns();
-      const shutdownDrain = host.dispose().catch(() => {}).then(() => Promise.allSettled([...inflightLines]));
-      const shutdownTimeout = new Promise<void>((r) => {
-        const t = setTimeout(r, 2500);
-        t.unref?.();
-      });
-      void Promise.race([shutdownDrain, shutdownTimeout]).finally(resolveAcp);
-    });
+    process.on('SIGHUP', onSig);
   });
   return 0;
   } finally {

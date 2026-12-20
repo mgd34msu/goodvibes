@@ -192,57 +192,33 @@ export function stripAwkLiteralsAndComments(
   return { stripped: out, unterminated: false };
 }
 
-function skipBalancedAwkGroup(stripped: string, start: number, openCh: string, closeCh: string): number {
-  let idx = start;
-  let depth = 0;
-  while (idx < stripped.length) {
-    if (stripped[idx] === openCh) depth += 1;
-    else if (stripped[idx] === closeCh) {
-      depth -= 1;
-      if (depth === 0) return idx + 1;
-    }
-    idx += 1;
-  }
-  return idx;
-}
-
-function skipAwkSubscripts(stripped: string, start: number): number {
-  let idx = start;
-  while (idx < stripped.length) {
-    let ws = idx;
-    while (ws < stripped.length && (stripped[ws] === ' ' || stripped[ws] === '\t')) ws += 1;
-    if (stripped[ws] !== '[') break;
-    idx = skipBalancedAwkGroup(stripped, ws, '[', ']');
-  }
-  return idx;
-}
-
 function hasAwkGetlineFileInput(stripped: string): boolean {
   const re = /\bgetline\b/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(stripped)) !== null) {
+    // Fail closed whenever `<` (not `<=`) appears after `getline` before the next statement boundary
+    // or closing parenthesis of an enclosing `(getline ...)` expression (handles unary field expressions
+    // like `$+1`, `$++i`, `$!0`, multidimensional subscripts, and gawk namespaces like `awk::x`).
     let idx = m.index + m[0].length;
-    while (idx < stripped.length && (stripped[idx] === ' ' || stripped[idx] === '\t')) idx += 1;
-    // Skip optional lvalue target: `var`, `arr[expr][expr]` (gawk multidimensional),
-    // `$0`, `$ident`, `$arr[expr]`, `$(expr)`, `$$expr`
-    if (idx < stripped.length && stripped[idx] === '$') {
-      while (idx < stripped.length && (stripped[idx] === '$' || stripped[idx] === ' ' || stripped[idx] === '\t')) {
+    let parenDepth = 0;
+    while (idx < stripped.length) {
+      const ch = stripped[idx]!;
+      if (ch === ';' || ch === '}' || ch === '{' || ch === '\n') break;
+      if (ch === '(') {
+        parenDepth += 1;
         idx += 1;
+        continue;
       }
-      if (idx < stripped.length && stripped[idx] === '(') {
-        idx = skipBalancedAwkGroup(stripped, idx, '(', ')');
-      } else if (idx < stripped.length && /[A-Za-z0-9_]/.test(stripped[idx]!)) {
-        while (idx < stripped.length && /[A-Za-z0-9_]/.test(stripped[idx]!)) idx += 1;
-        idx = skipAwkSubscripts(stripped, idx);
+      if (ch === ')') {
+        if (parenDepth === 0) break;
+        parenDepth -= 1;
+        idx += 1;
+        continue;
       }
-    } else if (idx < stripped.length && /[A-Za-z_]/.test(stripped[idx]!)) {
+      if (parenDepth === 0 && ch === '<' && stripped[idx + 1] !== '=') {
+        return true;
+      }
       idx += 1;
-      while (idx < stripped.length && /[A-Za-z0-9_]/.test(stripped[idx]!)) idx += 1;
-      idx = skipAwkSubscripts(stripped, idx);
-    }
-    while (idx < stripped.length && (stripped[idx] === ' ' || stripped[idx] === '\t')) idx += 1;
-    if (stripped[idx] === '<' && stripped[idx + 1] !== '=') {
-      return true;
     }
   }
   return false;
@@ -456,47 +432,91 @@ export function checkAwkArgs(
 
 export interface SedScriptAnalysis {
   readonly hasExec: boolean;
+  readonly unterminated: boolean;
   readonly readFiles: readonly string[];
   readonly writeFiles: readonly string[];
 }
 
 /**
  * Statement-level GNU/POSIX `sed` script analyzer.
- * Detects GNU shell execution (`e` command, `s///e` substitute flag) and file read/write directives
- * (`r`, `R`, `w`, `W`, `s///w`) without false positives on `s/e/x/g`, `y/e/E/`, `:end`, or comments.
+ * Detects GNU shell execution (`e` command, `s///e` substitute flag), unterminated delimiters or
+ * trailing escapes, and file read/write directives (`r`, `R`, `w`, `W`, `s///w`) in strictly O(N) time
+ * without false positives on `s/e/x/g`, `y/e/E/`, `:end`, or comments.
  */
 export function analyzeSedScript(script: string): SedScriptAnalysis {
   let hasExec = false;
+  let unterminated = false;
   const readFiles: string[] = [];
   const writeFiles: string[] = [];
   const len = script.length;
   let i = 0;
 
+  // Detect trailing unescaped backslash at EOF (can continue into another `-e`/`-f` fragment).
+  let trailingSlashes = 0;
+  for (let k = len - 1; k >= 0 && script[k] === '\\'; k -= 1) {
+    trailingSlashes += 1;
+  }
+  if (trailingSlashes % 2 === 1) {
+    unterminated = true;
+  }
+
+  // Per-script negative caches for POSIX bracket class close markers (`:]`, `.]`, `=]`) so
+  // pathological `[:[:[:...` inputs never degrade to O(N^2) scanning.
+  let noColonClose = false;
+  let noDotClose = false;
+  let noEqClose = false;
+
   const skipWs = (): void => {
     while (i < len && (script[i] === ' ' || script[i] === '\t')) i += 1;
   };
-  const skipRegex = (delim: string): void => {
+  const skipRegex = (delim: string): boolean => {
     while (i < len) {
       const ch = script[i]!;
       if (ch === '\\' && i + 1 < len) { i += 2; continue; }
-      if (ch === delim) { i += 1; return; }
+      if (ch === '\\') { unterminated = true; i += 1; return false; }
+      if (ch === delim) { i += 1; return true; }
       if (ch === '[') {
         i += 1;
         if (i < len && script[i] === '^') i += 1;
         if (i < len && script[i] === ']') i += 1;
-        while (i < len && script[i] !== ']') {
-          if (script[i] === '[' && (script[i + 1] === ':' || script[i + 1] === '.' || script[i + 1] === '=')) {
-            const closeMarker = `${script[i + 1]}]`;
-            const closeIdx = script.indexOf(closeMarker, i + 2);
-            if (closeIdx >= 0) { i = closeIdx + 2; continue; }
+        let closedBracket = false;
+        while (i < len) {
+          if (script[i] === ']') {
+            i += 1;
+            closedBracket = true;
+            break;
+          }
+          if (script[i] === '[' && i + 1 < len) {
+            const nextCh = script[i + 1]!;
+            if (nextCh === ':' || nextCh === '.' || nextCh === '=') {
+              const alreadyMissing =
+                nextCh === ':' ? noColonClose : nextCh === '.' ? noDotClose : noEqClose;
+              if (!alreadyMissing) {
+                const closeIdx = script.indexOf(`${nextCh}]`, i + 2);
+                if (closeIdx >= 0) {
+                  i = closeIdx + 2;
+                  continue;
+                }
+                if (nextCh === ':') noColonClose = true;
+                else if (nextCh === '.') noDotClose = true;
+                else noEqClose = true;
+              }
+              i += 2;
+              continue;
+            }
           }
           i += 1;
         }
-        if (i < len) i += 1;
+        if (!closedBracket) {
+          unterminated = true;
+          return false;
+        }
         continue;
       }
       i += 1;
     }
+    unterminated = true;
+    return false;
   };
   const consumeLineRest = (): string => {
     const start = i;
@@ -534,12 +554,12 @@ export function analyzeSedScript(script: string): SedScriptAnalysis {
         while (i < len && script[i]! >= '0' && script[i]! <= '9') i += 1;
       } else if (ch === '/') {
         i += 1;
-        skipRegex('/');
+        if (!skipRegex('/')) break;
         while (i < len && /[IMim]/.test(script[i]!)) i += 1;
       } else if (ch === '\\' && i + 1 < len) {
         const delim = script[i + 1]!;
         i += 2;
-        skipRegex(delim);
+        if (!skipRegex(delim)) break;
         while (i < len && /[IMim]/.test(script[i]!)) i += 1;
       } else {
         break;
@@ -570,15 +590,21 @@ export function analyzeSedScript(script: string): SedScriptAnalysis {
       continue;
     }
     if (cmd === 's') {
-      if (i >= len) break;
+      if (i >= len) { unterminated = true; break; }
       const delim = script[i]!;
       i += 1;
-      skipRegex(delim);
+      if (!skipRegex(delim)) break;
       // Replacement text up to unescaped delim
+      let closedRepl = false;
       while (i < len) {
         if (script[i] === '\\' && i + 1 < len) { i += 2; continue; }
-        if (script[i] === delim) { i += 1; break; }
+        if (script[i] === '\\') { unterminated = true; i += 1; break; }
+        if (script[i] === delim) { i += 1; closedRepl = true; break; }
         i += 1;
+      }
+      if (!closedRepl) {
+        unterminated = true;
+        break;
       }
       // Flags after 3rd delimiter
       while (i < len && script[i] !== ';' && script[i] !== '\n' && script[i] !== '}') {
@@ -595,16 +621,25 @@ export function analyzeSedScript(script: string): SedScriptAnalysis {
       continue;
     }
     if (cmd === 'y') {
-      if (i >= len) break;
+      if (i >= len) { unterminated = true; break; }
       const delim = script[i]!;
       i += 1;
+      let closedY = true;
       for (let half = 0; half < 2; half += 1) {
+        let closedHalf = false;
         while (i < len) {
           if (script[i] === '\\' && i + 1 < len) { i += 2; continue; }
-          if (script[i] === delim) { i += 1; break; }
+          if (script[i] === '\\') { unterminated = true; i += 1; break; }
+          if (script[i] === delim) { i += 1; closedHalf = true; break; }
           i += 1;
         }
+        if (!closedHalf) {
+          closedY = false;
+          unterminated = true;
+          break;
+        }
       }
+      if (!closedY) break;
       continue;
     }
     if (cmd === 'r' || cmd === 'R') {
@@ -630,7 +665,7 @@ export function analyzeSedScript(script: string): SedScriptAnalysis {
       continue;
     }
   }
-  return { hasExec, readFiles, writeFiles };
+  return { hasExec, unterminated, readFiles, writeFiles };
 }
 
 export function checkSedArgs(
@@ -642,8 +677,10 @@ export function checkSedArgs(
   writeState?: SameCommandWriteState,
   assignedValues?: ReadonlyMap<string, readonly string[]>,
 ): ProductReachResult | null {
-  const scriptFiles: Array<{ readonly path: string; readonly built: boolean }> = [];
-  const expressions: Array<{ readonly text: string; readonly built: boolean }> = [];
+  type SedFragment =
+    | { readonly kind: 'expr'; readonly text: string; readonly built: boolean }
+    | { readonly kind: 'file'; readonly path: string; readonly built: boolean };
+  const scriptEntries: SedFragment[] = [];
   const positionals: Array<{ readonly text: string; readonly built: boolean }> = [];
   let sawScriptOpt = false;
   let sawBareShortInPlace = false;
@@ -666,6 +703,7 @@ export function checkSedArgs(
             !exp.truncated
             && !exp.hasOpaqueAssignedVar
             && !exp.hasUnresolvedVar
+            && !exp.hasUnsupportedExpansion
             && exp.values.length > 0
             && exp.values.every((v) => !v.includes('$') && !v.includes('`') && (!v.startsWith('-') || v === '-'))
           ) {
@@ -696,11 +734,11 @@ export function checkSedArgs(
       if (flag.length >= 3 && '--expression'.startsWith(flag)) {
         sawScriptOpt = true;
         if (eq > 0) {
-          expressions.push({ text: word.slice(eq + 1), built });
+          scriptEntries.push({ kind: 'expr', text: word.slice(eq + 1), built });
         } else {
           const val = args[at + 1];
           if (val === undefined) return { reachesProduct: true, reason: `sed ${word} missing script.` };
-          expressions.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
+          scriptEntries.push({ kind: 'expr', text: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
         continue;
@@ -708,11 +746,11 @@ export function checkSedArgs(
       if (flag.length >= 3 && '--file'.startsWith(flag)) {
         sawScriptOpt = true;
         if (eq > 0) {
-          scriptFiles.push({ path: word.slice(eq + 1), built });
+          scriptEntries.push({ kind: 'file', path: word.slice(eq + 1), built });
         } else {
           const val = args[at + 1];
           if (val === undefined) return { reachesProduct: true, reason: `sed ${word} missing script path.` };
-          scriptFiles.push({ path: val, built: argBuiltFlags?.[at + 1] === true });
+          scriptEntries.push({ kind: 'file', path: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
         continue;
@@ -739,11 +777,11 @@ export function checkSedArgs(
         sawScriptOpt = true;
         const attached = word.slice(pos + 1);
         if (attached.length > 0) {
-          expressions.push({ text: attached, built });
+          scriptEntries.push({ kind: 'expr', text: attached, built });
         } else {
           const val = args[at + 1];
           if (val === undefined) return { reachesProduct: true, reason: 'sed -e missing script.' };
-          expressions.push({ text: val, built: argBuiltFlags?.[at + 1] === true });
+          scriptEntries.push({ kind: 'expr', text: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
         break;
@@ -752,11 +790,11 @@ export function checkSedArgs(
         sawScriptOpt = true;
         const attached = word.slice(pos + 1);
         if (attached.length > 0) {
-          scriptFiles.push({ path: attached, built });
+          scriptEntries.push({ kind: 'file', path: attached, built });
         } else {
           const val = args[at + 1];
           if (val === undefined) return { reachesProduct: true, reason: 'sed -f missing script path.' };
-          scriptFiles.push({ path: val, built: argBuiltFlags?.[at + 1] === true });
+          scriptEntries.push({ kind: 'file', path: val, built: argBuiltFlags?.[at + 1] === true });
           at += 1;
         }
         break;
@@ -772,58 +810,79 @@ export function checkSedArgs(
       }
     }
   }
-  if (!sawScriptOpt && positionals.length > 0) {
-    expressions.push(positionals[0]!);
-    if (sawBareShortInPlace && positionals.length >= 2) {
-      expressions.push(positionals[1]!);
-    }
-  }
 
   const checkOneScript = (scriptText: string, label: string): ProductReachResult | null => {
     const analysis = analyzeSedScript(scriptText);
     if (analysis.hasExec) {
       return { reachesProduct: true, reason: `GNU sed ${label} executes arbitrary shell commands via e / s///e.` };
     }
+    if (analysis.unterminated) {
+      return { reachesProduct: true, reason: `sed ${label} contains unterminated delimiters or trailing continuation backslash.` };
+    }
     for (const f of [...analysis.readFiles, ...analysis.writeFiles]) {
-      if (PRODUCT_HOME_LITERAL_RE.test(f) || shellPathCandidateReachesHomes(f, cmdBase, gvHomes, homeDir, false, undefined, assignedValues)) {
+      if (PRODUCT_HOME_LITERAL_RE.test(f) || shellPathCandidateReachesHomes(f, cmdBase, gvHomes, homeDir, false, undefined, assignedValues, true)) {
         return { reachesProduct: true, reason: `sed ${label} accesses GoodVibes state file "${f}".` };
       }
     }
     return null;
   };
 
-  for (const expr of expressions) {
-    if (expr.built) {
+  if (!sawScriptOpt && positionals.length > 0) {
+    const firstPos = positionals[0]!;
+    if (firstPos.built) {
       return { reachesProduct: true, reason: 'sed executes dynamic expression.' };
     }
-    const hit = checkOneScript(expr.text, 'expression');
-    if (hit) return hit;
-  }
-  for (const sf of scriptFiles) {
-    if (sf.built || sf.path === '-') {
-      return { reachesProduct: true, reason: `sed script file "${sf.path}" is dynamic or read from stdin.` };
+    const hit0 = checkOneScript(firstPos.text, 'expression');
+    if (hit0) return hit0;
+    if (sawBareShortInPlace && positionals.length >= 2) {
+      const secondPos = positionals[1]!;
+      if (secondPos.built) {
+        return { reachesProduct: true, reason: 'sed executes dynamic expression.' };
+      }
+      const hit1 = checkOneScript(secondPos.text, 'expression');
+      if (hit1) return hit1;
     }
-    const norm = normalizeCandidatePath(sf.path, cmdBase, homeDir);
+    return null;
+  }
+
+  // GNU sed concatenates `-e` and `-f` script fragments in CLI order with `\n`, allowing a trailing `\`
+  // in one `-e` to continue an `s///` replacement into the next `-e` (e.g. `sed -e 's/a/id\' -e '/e'`).
+  const orderedTexts: string[] = [];
+  for (const entry of scriptEntries) {
+    if (entry.kind === 'expr') {
+      if (entry.built) {
+        return { reachesProduct: true, reason: 'sed executes dynamic expression.' };
+      }
+      orderedTexts.push(entry.text);
+      continue;
+    }
+    if (entry.built || entry.path === '-') {
+      return { reachesProduct: true, reason: `sed script file "${entry.path}" is dynamic or read from stdin.` };
+    }
+    const norm = normalizeCandidatePath(entry.path, cmdBase, homeDir);
     if (!norm) {
-      return { reachesProduct: true, reason: `sed script file "${sf.path}" could not be resolved.` };
+      return { reachesProduct: true, reason: `sed script file "${entry.path}" could not be resolved.` };
     }
     if (wasPathWrittenInCommand(norm, writeState)) {
       return {
         reachesProduct: true,
-        reason: `sed script file "${sf.path}" was written or modified in the same command and cannot be trusted from disk.`,
+        reason: `sed script file "${entry.path}" was written or modified in the same command and cannot be trusted from disk.`,
       };
     }
     try {
       const st = statSync(norm);
       if (!st.isFile() || st.size > 256 * 1024) {
-        return { reachesProduct: true, reason: `sed script file "${sf.path}" cannot be safely inspected.` };
+        return { reachesProduct: true, reason: `sed script file "${entry.path}" cannot be safely inspected.` };
       }
-      const text = readFileSync(norm, 'utf8');
-      const hit = checkOneScript(text, `script file "${sf.path}"`);
-      if (hit) return hit;
+      orderedTexts.push(readFileSync(norm, 'utf8'));
     } catch {
-      return { reachesProduct: true, reason: `sed script file "${sf.path}" could not be read.` };
+      return { reachesProduct: true, reason: `sed script file "${entry.path}" could not be read.` };
     }
+  }
+  if (orderedTexts.length > 0) {
+    const combined = orderedTexts.join('\n');
+    const hit = checkOneScript(combined, orderedTexts.length > 1 ? 'combined script' : 'script');
+    if (hit) return hit;
   }
   return null;
 }
@@ -882,12 +941,10 @@ export const BUN_BENIGN_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'why', 'patch', 'patch-commit', 'publish', 'whoami', 'login', 'logout', 'feedback', 'ci',
 ]);
 export const DENO_BENIGN_SUBCOMMANDS: ReadonlySet<string> = new Set([
-  'test', 'check', 'fmt', 'lint', 'doc', 'info', 'bench', 'compile', 'bundle', 'cache',
-  'install', 'add', 'remove', 'outdated', 'update', 'uninstall', 'init', 'completions',
-  'types', 'upgrade', 'help', 'task', 'publish', 'clean', 'coverage', 'jupyter', 'serve', 'lsp',
+  'check', 'fmt', 'lint', 'doc', 'info', 'types', 'help', 'completions', 'outdated', 'clean', 'coverage',
 ]);
 
-export const CODE_HOME_RE = /expanduser\s*\(|\bhomedir\s*\(|Path\.home\s*\(|Dir\.home\b|getpwuid|expand_path\s*\(\s*['"]~|['"`]~\/|getenv\s*\(\s*['"]HOME['"]|environ(?:\.get)?\s*[[(]\s*['"]HOME['"]|process\.env\.HOME\b|process\.env\[\s*['"]HOME['"]|Bun\.env\.HOME\b|Deno\.env\.get\s*\(\s*['"]HOME|ENV\[\s*['"]HOME['"]|\$ENV\{\s*['"]?HOME|UserHomeDir|\$HOME\b/;
+export const CODE_HOME_RE = /expanduser\s*\(|\bhomedir\s*\(|Path\.home\s*\(|Dir\.home\b|getpwuid|expand_path\s*\(\s*['"]~|(?:^|[\s'"`])~\/|getenv\s*\(\s*['"]HOME['"]|environ(?:\.get)?\s*[[(]\s*['"]HOME['"]|process\.env\.HOME\b|process\.env\[\s*['"]HOME['"]|Bun\.env\.HOME\b|Deno\.env\.get\s*\(\s*['"]HOME|ENV\[\s*['"]HOME['"]|\$ENV\{\s*['"]?HOME|UserHomeDir|\$HOME\b/;
 const CODE_PROC_LITERAL_RE = /['"`]\/proc\/?['"`]/;
 const CODE_PROC_TAIL_RE = /(?:environ|cmdline|\/mem\b)/;
 
@@ -910,29 +967,36 @@ export function codeReferencesProc(text: string): boolean {
 }
 
 export const CODE_RUNS_RE = /\b(?:os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|subprocess\b|pty\.spawn|commands\.getoutput|child_process|execSync|spawnSync|execFile\w*|Bun\.spawn\w*|Bun\.\$|Deno\.(?:run|Command)|IO\.popen|Open3\b|Process\.spawn|Kernel\.(?:system|exec|spawn)|shell_exec|passthru|proc_open|Runtime\.getRuntime)\b|\bsystem\s*\(|\bpopen\s*\(|\bexec[lv]?p?e?\s*\(|%x[({[]|\bqx\s*[({[/]/;
+export const CODE_GLOB_WALK_RE = /\b(?:glob\.i?glob|fs\.glob(?:Sync)?|Dir\.glob|Bun\.Glob|File::Find|filepath\.(?:Glob|Walk(?:Dir)?)|Deno\.readDir(?:Sync)?|os\.(?:walk|scandir|listdir))\b|\.\s*r?glob\s*\(|\bDir\s*\[/;
 export const CODE_IO_OR_ENV_RE = /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|Bun\.file|Bun\.write|Deno\.(?:read\w*|write\w*|open\w*|stat\w*|env)|pathlib|Path|shutil|os\.environ|os\.getenv|os\.walk|os\.listdir|os\.scandir|os\.path|process\.env|Bun\.env|File\.(?:read|open|write|readlines|binread)|IO\.(?:read|foreach|readlines|binread)|file_get_contents|file_put_contents|fopen|readfile|io\.open)\b|\$ENV\s*\{|\bENV\s*\[/;
 export const CODE_CHDIR_RE = /\b(?:os\.|process\.|Dir\.|Deno\.)?(?:f?chdir)(?:\s*\(\s*(?:['"`][^'"`\n]*(?:\.\.|~|\/)|[^'"`\s)])|\s+['"`][^'"`\n]*(?:\.\.|~|\/))/;
-export const CODE_BUILT_RE = /(['"])[^'"\n]*\1\s*(?:\+|\.\.?|,)?\s*(['"])|['"`][^'"`\n]*['"`]\s*(?:\+|\.\.?)\s*[A-Za-z_$]|\b[A-Za-z_][A-Za-z0-9_]*\s*(?:\+|\.\.?)\s*['"`]|#\{|\.join\s*\(|\bchr\s*\(|fromCharCode|\bbytes\s*\(|\bbytearray\s*\(|Buffer\.from\s*\(|\bb64decode|base64|\batob\s*\(|\.decode\s*\(|fromhex|unhexlify|\[::-1\]|\.reverse\s*\(|\bcodecs\b|rot13|\bpack\s*\(|\$\{|%\s*\(|\bf['"]|\.format\s*\(|\bsprintf\b|\bconcat\s*\(|\beval\s*\(|new Function\s*\(|\bcompile\s*\(|\bgetattr\s*\(|\b__import__\s*\(|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\}|\\U[0-9a-fA-F]{8}|\\o\{[0-7]+\}|\\[0-7]{2,3}|\b(?:os\.|process\.|Dir\.|Deno\.)?f?chdir(?:\s*\(|\s+['"`])/;
+export const CODE_BUILT_RE = /(['"])[^'"\n]*\1\s*(?:(?:\+|\.\.?|,)\s*)?(['"])|['"`][^'"`\n]*['"`]\s*(?:\+|\.\.?)\s*[A-Za-z_$]|\b[A-Za-z_][A-Za-z0-9_]*\s*(?:\+|\.\.?)\s*['"`]|#\{|\.join\s*\(|\bchr\s*\(|fromCharCode|\bbytes\s*\(|\bbytearray\s*\(|Buffer\.from\s*\(|\bb64decode|base64|\batob\s*\(|\.decode\s*\(|fromhex|unhexlify|\[::-1\]|\.reverse\s*\(|\bcodecs\b|rot13|\bpack\s*\(|\$\{|%\s*\(|\bf['"]|\.format\s*\(|\bsprintf\b|\bconcat\s*\(|\beval\s*\(|new Function\s*\(|\bcompile\s*\(|\bgetattr\s*\(|\b__import__\s*\(|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\}|\\U[0-9a-fA-F]{8}|\\o\{[0-7]+\}|\\[0-7]{2,3}|\b(?:os\.|process\.|Dir\.|Deno\.)?f?chdir(?:\s*\(|\s+['"`])/;
 
 const DYNAMIC_IO_CALL_HEAD_RE =
   /\b(?:open|readFile\w*|writeFile\w*|appendFile\w*|createReadStream|createWriteStream|readdir\w*|unlink\w*|rename\w*|copyFile\w*|stat\w*|lstat\w*|realpath\w*|readlink\w*|mkdir\w*|rmdir\w*|rmSync|system|popen|exec\w*|spawn\w*|File\.\w+|IO\.\w+|Path|file_get_contents|file_put_contents|fopen|readfile|io\.open)\s*\(/g;
 const DYNAMIC_IO_CALL_OP_RE = /\+|\.\.?|<<|#\{/;
 
-/** Single-pass O(N) per-line scanner for dynamic operators (`+`, `.`, `..`, `<<`, `#{`) inside IO/exec call args. */
+/** Single-pass O(N) multi-line scanner for dynamic operators (`+`, `.`, `..`, `<<`, `#{`) inside IO/exec call args. */
 function hasDynamicIoCallArg(text: string): boolean {
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.includes('(') || !DYNAMIC_IO_CALL_OP_RE.test(line)) continue;
-    DYNAMIC_IO_CALL_HEAD_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let scannedUntil = 0;
-    while ((m = DYNAMIC_IO_CALL_HEAD_RE.exec(line)) !== null) {
-      const openAfter = m.index + m[0].length;
-      if (openAfter < scannedUntil) continue;
-      const closeIdx = line.indexOf(')', openAfter);
-      const endIdx = closeIdx >= 0 ? closeIdx : line.length;
-      if (DYNAMIC_IO_CALL_OP_RE.test(line.slice(openAfter, endIdx))) return true;
-      scannedUntil = endIdx;
+  if (!text.includes('(') || !DYNAMIC_IO_CALL_OP_RE.test(text)) return false;
+  DYNAMIC_IO_CALL_HEAD_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  let scannedUntil = 0;
+  while ((m = DYNAMIC_IO_CALL_HEAD_RE.exec(text)) !== null) {
+    const openAfter = m.index + m[0].length;
+    if (openAfter < scannedUntil) continue;
+    let depth = 1;
+    let idx = openAfter;
+    const limit = Math.min(text.length, openAfter + 1024);
+    while (idx < limit && depth > 0) {
+      const ch = text[idx]!;
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      idx += 1;
     }
+    const sliceEnd = depth === 0 ? idx - 1 : idx;
+    if (DYNAMIC_IO_CALL_OP_RE.test(text.slice(openAfter, sliceEnd))) return true;
+    scannedUntil = idx;
   }
   return false;
 }
@@ -988,8 +1052,9 @@ export function codeReachesProduct(code: string, gvHomes: readonly string[]): bo
       return true;
     }
     if (CODE_HOME_RE.test(text) || codeReferencesProc(text) || CODE_CHDIR_RE.test(text)) return true;
+    if (CODE_RUNS_RE.test(text) || CODE_GLOB_WALK_RE.test(text)) return true;
   }
-  if ((CODE_RUNS_RE.test(code) || CODE_IO_OR_ENV_RE.test(code)) && codeHasBuiltExpression(code)) return true;
+  if (CODE_IO_OR_ENV_RE.test(code) && codeHasBuiltExpression(code)) return true;
   return false;
 }
 
@@ -1044,7 +1109,7 @@ export function checkBunXArgs(
   gvHomes: readonly string[],
   argBuiltFlags?: readonly boolean[],
 ): ProductReachResult | null {
-  if (args.length > 0 && args.every((w) => BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
+  if (args.length > 0 && args.every((w, idx) => !argBuiltFlags?.[idx] && BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
     return null;
   }
   let at = 0;
@@ -1054,10 +1119,10 @@ export function checkBunXArgs(
       at += 1;
       break;
     }
-    if (!word.startsWith('-') || word === '-') break;
     if (argBuiltFlags?.[at]) {
-      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option "${word}".` };
+      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option or package "${word}".` };
     }
+    if (!word.startsWith('-') || word === '-') break;
     if (
       word === '-p'
       || word === '--package'
@@ -1118,7 +1183,7 @@ export function checkNpxArgs(
   argBuiltFlags?: readonly boolean[],
   label = 'npx',
 ): ProductReachResult | null {
-  if (args.length > 0 && args.every((w) => BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
+  if (args.length > 0 && args.every((w, idx) => !argBuiltFlags?.[idx] && BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
     return null;
   }
   const isPnpmOrYarn = label.startsWith('pnpm') || label.startsWith('yarn') || label === 'pnpx';
@@ -1130,10 +1195,10 @@ export function checkNpxArgs(
       at += 1;
       break;
     }
-    if (!word.startsWith('-') || word === '-') break;
     if (argBuiltFlags?.[at]) {
-      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option "${word}".` };
+      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option or package "${word}".` };
     }
+    if (!word.startsWith('-') || word === '-') break;
     if (
       word === '-p'
       || word === '--package'
@@ -1250,10 +1315,10 @@ function scanPkgRunnerOptions(
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
     if (arg === '--') break;
-    if (!arg.startsWith('-') || arg === '-') continue;
     if (argBuiltFlags?.[i] && !postCommandOnly) {
-      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option "${arg}".` };
+      return { reachesProduct: true, reason: `Command "${label}" uses dynamic option or argument "${arg}".` };
     }
+    if (!arg.startsWith('-') || arg === '-') continue;
     const eq = arg.indexOf('=');
     const flagName = eq > 0 ? arg.slice(0, eq) : arg;
     if (PKG_RESTRICTED_LONG_OPTS.has(flagName) || PKG_RESTRICTED_CONFIG_KEY_RE.test(flagName)) {
@@ -1322,7 +1387,10 @@ export function checkPackageRunnerArgs(
     pi += 1;
   }
   const sub = args[pi];
-  if (!sub || argBuiltFlags?.[pi]) return null;
+  if (!sub) return null;
+  if (argBuiltFlags?.[pi]) {
+    return { reachesProduct: true, reason: `Command "${name}" uses dynamic subcommand "${sub}".` };
+  }
   if (
     (name === 'npm' && (sub === 'exec' || sub === 'x'))
     || ((name === 'pnpm' || name === 'yarn') && (sub === 'exec' || sub === 'dlx'))
@@ -1454,6 +1522,7 @@ export function checkInlineInterpreterArgs(
     || (isBunOrDeno && (
       word === '--config' || word.startsWith('--config=')
       || word === '--shell' || word.startsWith('--shell=')
+      || word === '-c' || (!word.startsWith('--') && /^-[A-Za-z]*c/.test(word))
     ))
     || (isPerl && !word.startsWith('--') && /^-[A-Za-z]*E/.test(word))
     || (isLua && !word.startsWith('--') && /^-[A-Za-z]*l/.test(word))
@@ -1511,7 +1580,9 @@ export function checkInlineInterpreterArgs(
             ? PHP_BOOL_FLAGS
             : INTERPRETER_SHARED_BOOL_FLAGS;
 
-  if (args.length > 0 && args.every((w) => BENIGN_INTERPRETER_QUERY_FLAGS.has(w))) {
+  const isBenignQueryFlag = (w: string): boolean =>
+    BENIGN_INTERPRETER_QUERY_FLAGS.has(w) && !(w === '-v' && (isPython || isErl));
+  if (args.length > 0 && args.every((w, idx) => !argBuiltFlags?.[idx] && isBenignQueryFlag(w))) {
     return null;
   }
 
@@ -1525,12 +1596,12 @@ export function checkInlineInterpreterArgs(
     if (word === '-') {
       return { reachesProduct: true, reason: `Interpreter "${name}" reads code from standard input (-).` };
     }
+    if (argBuiltFlags?.[i]) {
+      return { reachesProduct: true, reason: `Interpreter "${name}" uses dynamic option or operand "${word}".` };
+    }
     if (!word.startsWith('-')) {
       firstPositionalIdx = i;
       break;
-    }
-    if (argBuiltFlags?.[i]) {
-      return { reachesProduct: true, reason: `Interpreter "${name}" uses dynamic option "${word}" before operand.` };
     }
     if (
       ((isPython || isLua || isNode || isJulia) && (word === '--interactive' || (!word.startsWith('--') && /^-[A-Za-z]*i/.test(word))))
@@ -1610,6 +1681,9 @@ export function checkInlineInterpreterArgs(
     };
   }
   if (isBunOrDeno) {
+    if (argBuiltFlags?.[firstPositionalIdx]) {
+      return { reachesProduct: true, reason: `Interpreter "${name}" uses dynamic subcommand or target "${firstPos}".` };
+    }
     if (firstPos === 'repl' || (name === 'deno' && firstPos === 'eval')) {
       return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" executes inline or interactive code.` };
     }
@@ -1634,12 +1708,12 @@ export function checkInlineInterpreterArgs(
         if (w === '-') {
           return { reachesProduct: true, reason: 'Interpreter "bun exec" reads code from standard input (-).' };
         }
+        if (argBuiltFlags?.[j]) {
+          return { reachesProduct: true, reason: `Interpreter "bun exec" uses dynamic option or command "${w}".` };
+        }
         if (!w.startsWith('-')) {
           targetIdx = j;
           break;
-        }
-        if (argBuiltFlags?.[j]) {
-          return { reachesProduct: true, reason: `Interpreter "bun exec" uses dynamic option "${w}".` };
         }
         if (isInlineOrPreload(w)) {
           return { reachesProduct: true, reason: `Interpreter "bun exec" executes inline or preloaded code (${w}).` };
@@ -1686,12 +1760,12 @@ export function checkInlineInterpreterArgs(
         if (w === '-') {
           return { reachesProduct: true, reason: `Interpreter "${name} run" reads code from standard input (-).` };
         }
+        if (argBuiltFlags?.[j]) {
+          return { reachesProduct: true, reason: `Interpreter "${name} run" uses dynamic option or target "${w}".` };
+        }
         if (!w.startsWith('-')) {
           targetIdx = j;
           break;
-        }
-        if (argBuiltFlags?.[j]) {
-          return { reachesProduct: true, reason: `Interpreter "${name} run" uses dynamic option "${w}".` };
         }
         if (isInlineOrPreload(w)) {
           return { reachesProduct: true, reason: `Interpreter "${name} run" executes inline or preloaded code (${w}).` };
@@ -1743,32 +1817,44 @@ export function checkInlineInterpreterArgs(
       return { reachesProduct: true, reason: `Interpreter "${name}" subcommand "${firstPos}" cannot be verified.` };
     }
     if (benign.has(firstPos)) {
-      // Inspect post-subcommand flags (`bun test --config=./evil.toml`, `bun test --shell=...`, `--preload`, `--cwd`)
+      // Inspect post-subcommand flags (`bun test --config=./evil.toml`, `bun test --shell=...`, `--preload`, `--cwd`, `deno check -c ...`)
+      let afterDoubleDash = false;
       for (let j = firstPositionalIdx + 1; j < args.length; j += 1) {
         const w = args[j]!;
-        if (w === '--') break;
-        if (!w.startsWith('-') || w === '-') continue;
-        if (argBuiltFlags?.[j]) {
-          return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses dynamic option "${w}".` };
+        if (!afterDoubleDash && w === '--') {
+          afterDoubleDash = true;
+          continue;
         }
-        if (
-          isInlineOrPreload(w)
-          || (name === 'bun' && !w.startsWith('--') && /^-[A-Za-z]*c/.test(w))
-        ) {
-          return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses restricted config/preload/code option (${w}).` };
+        if (!afterDoubleDash && argBuiltFlags?.[j]) {
+          return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses dynamic option or argument "${w}".` };
         }
-        if (w === '--cwd' || w.startsWith('--cwd=')) {
-          const targetDir = w === '--cwd' ? args[j + 1] : w.slice('--cwd='.length);
-          const isDyn = w === '--cwd' ? argBuiltFlags?.[j + 1] : argBuiltFlags?.[j];
-          const chdirHit = checkInterpreterChdirTarget(`${name} ${firstPos}`, targetDir, cmdBase, homeDir, gvHomes, isDyn);
-          if (chdirHit) return chdirHit;
-          if (w === '--cwd') j += 1;
+        if (!afterDoubleDash && w.startsWith('-') && w !== '-') {
+          if (
+            isInlineOrPreload(w)
+            || (!w.startsWith('--') && /^-[A-Za-z]*c/.test(w))
+          ) {
+            return { reachesProduct: true, reason: `Interpreter "${name} ${firstPos}" uses restricted config/preload/code option (${w}).` };
+          }
+          if (w === '--cwd' || w.startsWith('--cwd=')) {
+            const targetDir = w === '--cwd' ? args[j + 1] : w.slice('--cwd='.length);
+            const isDyn = w === '--cwd' ? argBuiltFlags?.[j + 1] : argBuiltFlags?.[j];
+            const chdirHit = checkInterpreterChdirTarget(`${name} ${firstPos}`, targetDir, cmdBase, homeDir, gvHomes, isDyn);
+            if (chdirHit) return chdirHit;
+            if (w === '--cwd') j += 1;
+          }
+          continue;
+        }
+        if (name === 'deno' && w.includes(':')) {
+          return { reachesProduct: true, reason: `Interpreter "deno ${firstPos}" remote/specifier target "${w}" cannot be verified.` };
         }
       }
     }
   }
 
   if (isSwift) {
+    if (argBuiltFlags?.[firstPositionalIdx]) {
+      return { reachesProduct: true, reason: `Interpreter "swift" uses dynamic subcommand "${firstPos}".` };
+    }
     if (firstPos === 'repl') {
       return { reachesProduct: true, reason: 'Interpreter "swift repl" executes interactive code.' };
     }
@@ -1790,12 +1876,23 @@ export const MAKE_OTHER_SHORT_VALUE_FLAGS_FOR_C = new Set(['I', 'W', 'o', 'O', '
 export const MAKE_LONG_VALUE_FLAGS_SAFE = new Set(['--include-dir', '--old-file', '--assume-old', '--what-if', '--new-file', '--assume-new']);
 export const MAKE_SHORT_VALUE_FLAGS_SAFE = new Set(['I', 'W', 'o']);
 
-export function checkUnsandboxedBuildRun(name: string, args: readonly string[], unsandboxed: boolean): ProductReachResult | null {
+export function checkUnsandboxedBuildRun(
+  name: string,
+  args: readonly string[],
+  unsandboxed: boolean,
+  argBuiltFlags?: readonly boolean[],
+): ProductReachResult | null {
   if (!unsandboxed) return null;
   if (name === 'make' || name === 'gmake' || name === 'bmake') {
     for (let i = 0; i < args.length; i += 1) {
       const w = args[i]!;
       if (w === '--') break;
+      if (argBuiltFlags?.[i]) {
+        return {
+          reachesProduct: true,
+          reason: `Unsandboxed "${name}" uses dynamic option or target "${w}" that cannot be verified clear of GoodVibes state.`,
+        };
+      }
       const eq = w.indexOf('=');
       const longFlag = w.startsWith('--') ? (eq > 0 ? w.slice(0, eq) : w) : '';
       if (
@@ -1842,29 +1939,40 @@ export function checkUnsandboxedBuildRun(name: string, args: readonly string[], 
     }
   }
   if (name === 'go') {
-    if (args.includes('run') || args.includes('generate')) {
-      return {
-        reachesProduct: true,
-        reason: `Unsandboxed "go ${args.includes('generate') ? 'generate' : 'run'}" executes arbitrary code that cannot be verified clear of GoodVibes state.`,
-      };
-    }
-    if (
-      args.some(
-        (a) =>
-          a === '-exec'
-          || a === '--exec'
-          || a.startsWith('-exec=')
-          || a.startsWith('--exec=')
-          || a === '-toolexec'
-          || a === '--toolexec'
-          || a.startsWith('-toolexec=')
-          || a.startsWith('--toolexec='),
-      )
-    ) {
-      return {
-        reachesProduct: true,
-        reason: 'Go command uses -exec/-toolexec to execute an arbitrary binary outside the gate.',
-      };
+    for (let gi = 0; gi < args.length; gi += 1) {
+      const a = args[gi]!;
+      if (a === '--') break;
+      if (argBuiltFlags?.[gi]) {
+        return {
+          reachesProduct: true,
+          reason: `Unsandboxed "go" uses dynamic subcommand or option "${a}" that cannot be verified clear of GoodVibes state.`,
+        };
+      }
+      if (a === 'run' || a === 'generate') {
+        return {
+          reachesProduct: true,
+          reason: `Unsandboxed "go ${a}" executes arbitrary code that cannot be verified clear of GoodVibes state.`,
+        };
+      }
+      if (
+        a === '-exec'
+        || a === '--exec'
+        || a.startsWith('-exec=')
+        || a.startsWith('--exec=')
+        || a === '-toolexec'
+        || a === '--toolexec'
+        || a.startsWith('-toolexec=')
+        || a.startsWith('--toolexec=')
+        || a === '-overlay'
+        || a === '--overlay'
+        || a.startsWith('-overlay=')
+        || a.startsWith('--overlay=')
+      ) {
+        return {
+          reachesProduct: true,
+          reason: `Go command uses ${a} to execute or redirect code outside the gate.`,
+        };
+      }
     }
   }
   if (name === 'cargo') {
@@ -1873,10 +1981,22 @@ export function checkUnsandboxedBuildRun(name: string, args: readonly string[], 
     for (let ci = 0; ci < args.length; ci += 1) {
       const a = args[ci]!;
       if (a === '--') break;
+      if (argBuiltFlags?.[ci]) {
+        return {
+          reachesProduct: true,
+          reason: `Unsandboxed "cargo" uses dynamic subcommand or option "${a}" that cannot be verified clear of GoodVibes state.`,
+        };
+      }
       if (a === '--config' || a.startsWith('--config=')) {
         return {
           reachesProduct: true,
           reason: 'Unsandboxed "cargo --config" can override rustc-wrapper or build commands outside the gate.',
+        };
+      }
+      if (a === '--manifest-path' || a.startsWith('--manifest-path=')) {
+        return {
+          reachesProduct: true,
+          reason: 'Unsandboxed "cargo --manifest-path" targets an unverified project manifest outside the gate.',
         };
       }
       if (cargoSub === undefined) {
@@ -1901,11 +2021,23 @@ export function checkUnsandboxedBuildRun(name: string, args: readonly string[], 
       };
     }
   }
-  if (name === 'swift' && args.includes('run')) {
-    return {
-      reachesProduct: true,
-      reason: 'Unsandboxed "swift run" executes arbitrary built code that cannot be verified clear of GoodVibes state.',
-    };
+  if (name === 'swift') {
+    for (let si = 0; si < args.length; si += 1) {
+      const a = args[si]!;
+      if (a === '--') break;
+      if (argBuiltFlags?.[si]) {
+        return {
+          reachesProduct: true,
+          reason: `Unsandboxed "swift" uses dynamic subcommand or option "${a}" that cannot be verified clear of GoodVibes state.`,
+        };
+      }
+      if (a === 'run') {
+        return {
+          reachesProduct: true,
+          reason: 'Unsandboxed "swift run" executes arbitrary built code that cannot be verified clear of GoodVibes state.',
+        };
+      }
+    }
   }
   return null;
 }

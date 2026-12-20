@@ -347,6 +347,7 @@ export interface CloudflareProvisionedResources {
     readonly name: string;
     readonly hostname?: string | undefined;
     readonly serviceUrl?: string | undefined;
+    readonly retiredTunnelIds?: readonly string[] | undefined;
     readonly adopted?: boolean | undefined;
   } | undefined;
   readonly access?: {

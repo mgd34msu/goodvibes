@@ -1092,16 +1092,24 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           for (const cp of cps) ctx.write(`  ${sanitizeDisplayText(cp.id)}  ${sanitizeDisplayText(cp.commitSha.slice(0, 8))}  ${sanitizeDisplayText(cp.label)}\n`);
           return;
         }
+        const resolveSessionCwd = (): string => {
+          const st = ctx.client.getState();
+          const activeSess = st.sessions.find((s) => s.id === ctx.sessionId);
+          const activeProj = activeSess?.projectId
+            ? st.projects.find((p) => p.id === activeSess.projectId)
+            : undefined;
+          return activeSess?.worktreePath ?? activeProj?.path ?? ctx.cwd;
+        };
         if (args[0] === 'restore' && args[1]) {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          await ctx.client.call('git.checkpoint.restore', { cwd: ctx.cwd, checkpoint: target });
+          await ctx.client.call('git.checkpoint.restore', { cwd: resolveSessionCwd(), checkpoint: target });
           ctx.write(`Restored checkpoint ${sanitizeDisplayText(target.id)} (${sanitizeDisplayText(target.commitSha.slice(0, 8))}).\n`);
           return;
         }
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
-          cwd: ctx.cwd,
+          cwd: resolveSessionCwd(),
           sessionId: ctx.sessionId,
           turnNumber: ctx.nextCheckpointNum(),
         });
@@ -1126,7 +1134,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
         const target = cps.find((c) => c.id === id || c.commitSha.startsWith(id));
         if (!target) { ctx.write(`No matching checkpoint to roll back to: ${sanitizeDisplayText(id)}\n`); return; }
-        await ctx.client.call('git.checkpoint.restore', { cwd: ctx.cwd, checkpoint: target });
+        const st = ctx.client.getState();
+        const activeSess = st.sessions.find((s) => s.id === ctx.sessionId);
+        const activeProj = activeSess?.projectId
+          ? st.projects.find((p) => p.id === activeSess.projectId)
+          : undefined;
+        const restoreCwd = activeSess?.worktreePath ?? activeProj?.path ?? ctx.cwd;
+        await ctx.client.call('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target });
         ctx.write(`Restored workspace to checkpoint ${sanitizeDisplayText(target.id)} (${sanitizeDisplayText(target.commitSha.slice(0, 8))}).\n`);
       },
     }),
@@ -1489,9 +1503,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'templates',
       category: 'modules',
       summary: 'List, render, or delete prompt templates',
-      usage: '/templates [list|render <nameOrId> [k=v...]|delete <id>]',
+      usage: '/templates [list|render <nameOrId> [--project <projectId>] [k=v...]|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'render', 'delete'] : []),
       async run(args, ctx) {
+        const activeSessionProjectId =
+          ctx.client.getState().sessions.find((s) => s.id === ctx.sessionId)?.projectId
+          ?? ctx.projectId;
         if (args[0] === 'delete' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-templates', 'templates.delete', { id: args[1] });
           ctx.write(`Deleted template ${sanitizeDisplayText(args[1])}.\n`);
@@ -1499,11 +1516,28 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'render' && args[1]) {
           const values: Record<string, string> = {};
-          for (const kv of args.slice(2)) {
-            const idx = kv.indexOf('=');
-            if (idx > 0) values[kv.slice(0, idx)] = kv.slice(idx + 1);
+          let explicitProjectId: string | undefined;
+          const tail = args.slice(2);
+          for (let i = 0; i < tail.length; i += 1) {
+            const tok = tail[i]!;
+            if (tok === '--project' && tail[i + 1]) {
+              explicitProjectId = tail[i + 1]!.trim() || undefined;
+              i += 1;
+              continue;
+            }
+            if (tok.startsWith('--project=')) {
+              explicitProjectId = tok.slice('--project='.length).trim() || undefined;
+              continue;
+            }
+            const idx = tok.indexOf('=');
+            if (idx > 0) values[tok.slice(0, idx)] = tok.slice(idx + 1);
           }
-          const res = await callWithAutoEnable<{ rendered: string }>(ctx, 'mod-templates', 'templates.render', { nameOrId: args[1], values });
+          const resolvedProjectId = explicitProjectId ?? activeSessionProjectId;
+          const res = await callWithAutoEnable<{ rendered: string }>(ctx, 'mod-templates', 'templates.render', {
+            nameOrId: args[1],
+            values,
+            ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+          });
           ctx.write(`${stripAllAnsi(res.rendered)}\n`);
           return;
         }
@@ -1511,9 +1545,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('templates');
           return;
         }
-        const res = await callWithAutoEnable<{ templates: Array<{ id: string; name: string; variables: readonly string[] }> }>(ctx, 'mod-templates', 'templates.list', {});
+        const res = await callWithAutoEnable<{
+          templates: Array<{ id: string; name: string; scope?: string; projectId?: string; variables: readonly string[] }>;
+        }>(ctx, 'mod-templates', 'templates.list', {
+          ...(activeSessionProjectId ? { projectId: activeSessionProjectId } : {}),
+        });
         if (res.templates.length === 0) { ctx.write('No templates saved.\n'); return; }
-        for (const t of res.templates) ctx.write(`  ${sanitizeDisplayText(t.id)}  ${sanitizeDisplayText(t.name)} (${t.variables.map(sanitizeDisplayText).join(', ') || 'no vars'})\n`);
+        for (const t of res.templates) {
+          const scopeTag = t.scope === 'project' && t.projectId ? ` [project:${sanitizeDisplayText(t.projectId)}]` : '';
+          ctx.write(`  ${sanitizeDisplayText(t.id)}  ${sanitizeDisplayText(t.name)}${scopeTag} (${t.variables.map(sanitizeDisplayText).join(', ') || 'no vars'})\n`);
+        }
       },
     }),
     defineCommand({
@@ -1678,21 +1719,25 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/reload',
       async run(_args, ctx) {
         let pluginSummary = '';
-        try {
-          const res = await ctx.client.call<Record<string, unknown>>('plugins.reload', {});
-          const parsed = summarizePluginsReloadResponse(res);
-          const detailParts: string[] = [];
-          if (parsed.failedCount > 0) detailParts.push(`${parsed.failedCount} failed`);
-          if (parsed.quarantinedCount > 0) detailParts.push(`${parsed.quarantinedCount} quarantined`);
-          const statusExtras = detailParts.length > 0 ? `, ${detailParts.join(', ')}` : '';
-          const detail = parsed.detail ? ` (${parsed.detail})` : '';
-          pluginSummary = parsed.count !== undefined
-            ? `plugins: ${parsed.count} reloaded${statusExtras}${detail}; `
-            : `plugins reloaded${detail}; `;
-        } catch (err) {
-          const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-          if (!msg.includes('unknown rpc') && !msg.includes('unknown method') && !msg.includes('method not found')) {
-            throw err;
+        if (ctx.sshActive) {
+          pluginSummary = 'plugins reload refused while --ssh is active; ';
+        } else {
+          try {
+            const res = await ctx.client.call<Record<string, unknown>>('plugins.reload', {});
+            const parsed = summarizePluginsReloadResponse(res);
+            const detailParts: string[] = [];
+            if (parsed.failedCount > 0) detailParts.push(`${parsed.failedCount} failed`);
+            if (parsed.quarantinedCount > 0) detailParts.push(`${parsed.quarantinedCount} quarantined`);
+            const statusExtras = detailParts.length > 0 ? `, ${detailParts.join(', ')}` : '';
+            const detail = parsed.detail ? ` (${parsed.detail})` : '';
+            pluginSummary = parsed.count !== undefined
+              ? `plugins: ${parsed.count} reloaded${statusExtras}${detail}; `
+              : `plugins reloaded${detail}; `;
+          } catch (err) {
+            const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+            if (!msg.includes('unknown rpc') && !msg.includes('unknown method') && !msg.includes('method not found')) {
+              throw err;
+            }
           }
         }
         const snap = await ctx.client.call<{ cursor?: number; sessions?: unknown[]; permissionMode?: string }>('shell.snapshot', {});

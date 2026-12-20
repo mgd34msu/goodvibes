@@ -189,8 +189,15 @@ export function defineJudge(spec: JudgeSpec): Judge {
         options.signal?.throwIfAborted();
         try {
           const result = await askAs(port, header, 'judge', structuredClone(state), structuredClone(questions), asked);
-          if (JSON.stringify(Object.keys(result.answers).sort()) !== JSON.stringify(Object.keys(questions).sort())) {
-            throw new JudgmentError('invalid-response', 'The judge response does not match its exact question batch.');
+          if (
+            !result.answers
+            || typeof result.answers !== 'object'
+            || Array.isArray(result.answers)
+            || JSON.stringify(Object.keys(result.answers).sort()) !== JSON.stringify(Object.keys(questions).sort())
+          ) {
+            throw new JudgmentError('invalid-response', 'The judge response does not match its exact question batch.', {
+              reason: 'malformed-response',
+            });
           }
           return [result];
         }

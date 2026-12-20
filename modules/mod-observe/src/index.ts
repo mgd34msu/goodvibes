@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { DecisionLog } from '@goodvibes/judgment';
 import { platformDecisionRegistry } from '@goodvibes/policy';
-import { redactExportText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   computeJudgmentAccuracy,
   computeJudgmentDrift,
@@ -340,9 +340,10 @@ export class ObserveService {
     }
     const id = `usg_${randomUUID().slice(0, 10)}`;
     const recordedAt = Date.now();
-    const safeSessionId = input.sessionId.trim().slice(0, 256) || 'unknown';
-    const safeDriverId = input.driverId.trim().slice(0, 128) || 'unknown';
-    const safeModel = input.model.trim().slice(0, 256) || 'unknown';
+    const extra = this.getExtraSecrets?.();
+    const safeSessionId = redactLocalText(input.sessionId.trim(), extra).slice(0, 256) || 'unknown';
+    const safeDriverId = redactLocalText(input.driverId.trim(), extra).slice(0, 128) || 'unknown';
+    const safeModel = redactLocalText(input.model.trim(), extra).slice(0, 256) || 'unknown';
     const safeInputTokens = clampTokenCount(input.inputTokens);
     const safeOutputTokens = clampTokenCount(input.outputTokens);
     const safeCacheTokens = clampTokenCount(input.cacheReadTokens ?? 0);
@@ -569,9 +570,10 @@ export class ObserveService {
       LIMIT 100
     `).all(cutoff);
 
+    const extra = this.getExtraSecrets?.();
     const safeNum = (v: number | null | undefined): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
     const byModel = rows.map((r) => ({
-      model: r.model,
+      model: redactLocalText(r.model, extra),
       turns: r.turns,
       inputTokens: safeNum(r.inp),
       outputTokens: safeNum(r.out),

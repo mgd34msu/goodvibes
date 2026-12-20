@@ -108,6 +108,10 @@ function distributionProblem(question: Question, answer: RawAnswer): string | un
       return 'a choice outside its criteria';
     }
     if (values.some((value) => value > selected)) return 'a choice below the highest probability';
+    const confidenceTolerance = roundingRadius(answer.confidence!) + roundingRadius(selected) + roundoff;
+    if (answer.confidence! > selected + confidenceTolerance) {
+      return 'a confidence higher than the selected choice probability';
+    }
   } else {
     let [minimumMean, maximumMean] = scoreMeanBounds(lower, upper);
     // Rounding each entry and then restoring unit mass at one entry can move

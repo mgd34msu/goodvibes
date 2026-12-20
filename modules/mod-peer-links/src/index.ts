@@ -345,11 +345,20 @@ export class PeerLinkStore {
   }
 }
 
+export interface PeerLinksCallerPrincipal {
+  readonly kind: 'owner' | 'device';
+  readonly deviceId?: string | undefined;
+  readonly scopes?: readonly string[] | undefined;
+  readonly authSource?: 'cookie' | 'token' | 'continuation' | undefined;
+  readonly credentialExpiresAt?: number | undefined;
+}
+
 export function createPeerLinksModule(
   db: Database,
   getHostCeiling: () => PermissionMode = () => 'ask',
   onStoreReady?: (store: PeerLinkStore | null) => void,
   onLinkRevoked?: (linkId: string) => void,
+  getCallerPrincipal?: () => PeerLinksCallerPrincipal | undefined,
 ): GoodVibesModule {
   let store: PeerLinkStore | null = null;
   const getStore = (): PeerLinkStore => {
@@ -393,6 +402,10 @@ export function createPeerLinksModule(
           allowInsecureHttp: z.boolean().optional(),
         }),
         handler: async (p) => {
+          const caller = getCallerPrincipal?.();
+          if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
+            throw new Error('Forbidden: short-lived or continuation credentials cannot create peer links');
+          }
           const liveHostCeiling = getHostCeiling();
           const effectiveHostCeiling = p.hostCeiling
             ? intersectModeCeiling(liveHostCeiling, p.hostCeiling)
@@ -429,6 +442,10 @@ export function createPeerLinksModule(
           currentHostCeiling: PermissionModeSchema.optional(),
         }),
         handler: async (p) => {
+          const caller = getCallerPrincipal?.();
+          if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
+            throw new Error('Forbidden: short-lived or continuation credentials cannot create peer links');
+          }
           const liveHostCeiling = getHostCeiling();
           const effectiveHostCeiling = p.currentHostCeiling
             ? intersectModeCeiling(liveHostCeiling, p.currentHostCeiling)

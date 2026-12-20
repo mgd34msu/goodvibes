@@ -3211,4 +3211,241 @@ describe('mod-email', () => {
       db.close();
     }
   });
+
+  test('Gmail 404 history reset replaces higher expired cursor and re-seeds watermark via profile when messages are already ingested', async () => {
+    const db = new Database(':memory:');
+    const secrets = memorySecrets();
+    let historyCalls = 0;
+    let profileCalls = 0;
+
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/gmail/v1/users/me/history')) {
+        historyCalls += 1;
+        // Expired cursor returns 404
+        return new Response('history expired', { status: 404 });
+      }
+      if (url.includes('/gmail/v1/users/me/messages?')) {
+        return Response.json({ messages: [{ id: 'msg-older-1' }] });
+      }
+      if (url.includes('/gmail/v1/users/me/messages/msg-older-1')) {
+        return Response.json({
+          id: 'msg-older-1',
+          historyId: '42000',
+          internalDate: String(Date.now()),
+          snippet: 'Hello world',
+          payload: {
+            headers: [
+              { name: 'From', value: 'alice@example.test' },
+              { name: 'To', value: 'me@gmail.com' },
+              { name: 'Subject', value: 'Reset Test' },
+            ],
+          },
+        });
+      }
+      if (url.includes('/gmail/v1/users/me/profile')) {
+        profileCalls += 1;
+        return Response.json({ emailAddress: 'me@gmail.com', historyId: '55000' });
+      }
+      return new Response('not found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const svc = new EmailService(db, undefined, undefined, { secretStore: secrets, fetchImpl: fakeFetch });
+    try {
+      svc.accounts.registerAccount({
+        id: 'gm-reset',
+        label: 'Gmail Reset',
+        provider: 'gmail-oauth',
+        emailAddress: 'me@gmail.com',
+        credentials: { accessToken: 'gm-tok-reset', expiresAt: Date.now() + 600_000 },
+      });
+
+      // Seed an expired cursor higher than the latest message's historyId ("50000" > "42000")
+      svc.supervisor.saveCursor({ accountId: 'gm-reset', mailbox: 'INBOX', historyId: '50000' });
+
+      // Sync 1: 404 triggers reset; msg-older-1 has historyId "42000" -> cursor MUST reset to "42000" (not stay at "50000")
+      const r1 = await svc.syncAccount('gm-reset', 20);
+      expect(r1.synced).toBe(1);
+      expect(historyCalls).toBe(1);
+      expect(svc.supervisor.getCursor('gm-reset', 'INBOX')?.historyId).toBe('42000');
+
+      // Sync 2: simulate another 404 when msg-older-1 is already ingested locally -> profile re-seeds cursor to "55000" instead of NULL
+      const r2 = await svc.syncAccount('gm-reset', 20);
+      expect(r2.synced).toBe(0);
+      expect(profileCalls).toBe(1);
+      expect(svc.supervisor.getCursor('gm-reset', 'INBOX')?.historyId).toBe('55000');
+    } finally {
+      svc.dispose();
+      db.close();
+    }
+  });
+
+  test('single-flight OAuth refresh and syncAccount decouple caller AbortSignals and account rotations', async () => {
+    const db = new Database(':memory:');
+    const secrets = memorySecrets();
+    let releaseTokenFetch!: () => void;
+    let markTokenFetchStarted!: () => void;
+    const tokenFetchStarted = new Promise<void>((r) => { markTokenFetchStarted = r; });
+    let tokenFetchCount = 0;
+    let tokenFetchAborted = false;
+    let releaseSyncFetch!: () => void;
+    let markSync1Started!: () => void;
+    const sync1Started = new Promise<void>((r) => { markSync1Started = r; });
+    let syncFetchStartedCount = 0;
+    const syncFetchGate = new Promise<void>((r) => { releaseSyncFetch = r; });
+
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('oauth2.googleapis.com/token')) {
+        tokenFetchCount += 1;
+        const gate = new Promise<void>((r) => { releaseTokenFetch = r; });
+        init?.signal?.addEventListener('abort', () => { tokenFetchAborted = true; }, { once: true });
+        markTokenFetchStarted();
+        await gate;
+        if (init?.signal?.aborted) throw new Error('token fetch aborted');
+        return Response.json({ access_token: `refreshed-tok-${tokenFetchCount}`, expires_in: 3600 });
+      }
+      if (url.includes('/gmail/v1/users/me/messages?')) {
+        syncFetchStartedCount += 1;
+        const myCall = syncFetchStartedCount;
+        if (myCall === 1) {
+          markSync1Started();
+          await syncFetchGate;
+          return Response.json({ messages: [{ id: 'stale-msg' }] });
+        }
+        return Response.json({ messages: [{ id: 'fresh-msg' }] });
+      }
+      if (url.includes('/gmail/v1/users/me/messages/')) {
+        const id = url.split('/messages/')[1]!.split('?')[0]!;
+        return Response.json({
+          id,
+          historyId: '100',
+          internalDate: String(Date.now()),
+          snippet: `body ${id}`,
+          payload: {
+            headers: [
+              { name: 'From', value: 'sender@example.test' },
+              { name: 'To', value: 'me@gmail.com' },
+              { name: 'Subject', value: `Msg ${id}` },
+            ],
+          },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const svc = new EmailService(db, undefined, undefined, { secretStore: secrets, fetchImpl: fakeFetch });
+    try {
+      svc.accounts.registerAccount({
+        id: 'gm-sf',
+        label: 'Gmail SF',
+        provider: 'gmail-oauth',
+        emailAddress: 'me@gmail.com',
+        credentials: {
+          accessToken: 'expired-tok',
+          refreshToken: 'refresh-1',
+          clientId: 'cid-1',
+          clientSecret: 'csec-1',
+          expiresAt: Date.now() - 10_000,
+        },
+      });
+
+      // 1. Caller 1 starts token refresh with its own AbortController; Caller 2 joins; Caller 1 aborts.
+      const caller1Ac = new AbortController();
+      const p1 = svc.accounts.resolveFreshAccessToken('gm-sf', Date.now(), 'gmail-oauth', caller1Ac.signal);
+      const p2 = svc.accounts.resolveFreshAccessToken('gm-sf', Date.now(), 'gmail-oauth');
+      await tokenFetchStarted;
+      caller1Ac.abort(new Error('background timeout'));
+      await expect(p1).rejects.toThrow(/background timeout/i);
+      expect(tokenFetchAborted).toBe(false);
+      releaseTokenFetch();
+      expect(await p2).toBe('refreshed-tok-1');
+      expect(tokenFetchCount).toBe(1);
+
+      // 2. Account rotation while sync 1 is in flight allows sync 2 to run immediately under new generation
+      const sync1Promise = svc.syncAccount('gm-sf', 10);
+      await sync1Started;
+      svc.accounts.removeAccount('gm-sf');
+      svc.accounts.registerAccount({
+        id: 'gm-sf',
+        label: 'Gmail SF Rotated',
+        provider: 'gmail-oauth',
+        emailAddress: 'me2@gmail.com',
+        credentials: {
+          accessToken: 'fresh-rotated-tok',
+          expiresAt: Date.now() + 600_000,
+        },
+      });
+      const sync2Res = await svc.syncAccount('gm-sf', 10);
+      expect(sync2Res.synced).toBe(1);
+      releaseSyncFetch();
+      const sync1Res = await sync1Promise;
+      expect(sync1Res.synced).toBe(0);
+    } finally {
+      svc.dispose();
+      db.close();
+    }
+  });
+
+  test('fetchRecentViaImap stops A4P enrichment on buffer-limit socket destroy and preserves already-fetched A3 records', async () => {
+    const server = net.createServer((sock) => {
+      sock.write('* OK IMAP ready\r\n');
+      let buf = '';
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        while (buf.includes('\r\n')) {
+          const idx = buf.indexOf('\r\n');
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const tag = line.split(' ')[0] ?? '';
+          if (tag === 'A1') {
+            sock.write('A1 OK LOGIN completed\r\n');
+          } else if (tag === 'A2') {
+            sock.write('* 2 EXISTS\r\n* OK [UIDVALIDITY 77]\r\nA2 OK SELECT completed\r\n');
+          } else if (tag === 'A3') {
+            const hdr1 = 'From: one@example.test\r\nTo: me@example.test\r\nSubject: First\r\nContent-Type: multipart/alternative; boundary=b1\r\n\r\n';
+            const body1 = 'Fallback body one';
+            const hdr2 = 'From: two@example.test\r\nTo: me@example.test\r\nSubject: Second\r\nContent-Type: multipart/alternative; boundary=b2\r\n\r\n';
+            const body2 = 'Fallback body two';
+            const bs = '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 100 2)("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "7BIT" 100 2) "ALTERNATIVE")';
+            sock.write(
+              `* 1 FETCH (UID 10 FLAGS () BODYSTRUCTURE ${bs} BODY[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {${Buffer.byteLength(hdr1)}}\r\n${hdr1} BODY[TEXT]<0> {${Buffer.byteLength(body1)}}\r\n${body1})\r\n` +
+              `* 2 FETCH (UID 11 FLAGS () BODYSTRUCTURE ${bs} BODY[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] {${Buffer.byteLength(hdr2)}}\r\n${hdr2} BODY[TEXT]<0> {${Buffer.byteLength(body2)}}\r\n${body2})\r\n` +
+              'A3 OK FETCH completed\r\n',
+            );
+          } else if (tag === 'A4P1') {
+            // Misbehaving server ignores <0.16384> and advertises a literal exceeding MAX_MAIL_LINE_BUFFER (1 MiB)
+            sock.write('* 1 FETCH (BODY[1]<0> {2000000}\r\n');
+          } else if (tag === 'A9') {
+            sock.write('A9 OK LOGOUT completed\r\n');
+            sock.end();
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as net.AddressInfo;
+    try {
+      const msgs = await fetchRecentViaImap({
+        host: 'mail.example.test',
+        port: addr.port,
+        user: 'me@example.test',
+        pass: 'pw',
+        socketFactory: async () => new Promise<net.Socket>((resolve, reject) => {
+          const s = net.connect({ host: '127.0.0.1', port: addr.port });
+          s.once('connect', () => resolve(s));
+          s.once('error', reject);
+        }),
+      });
+      // Both A3 records are preserved cleanly without aborting on A4P2!
+      expect(msgs).toHaveLength(2);
+      expect(msgs[0]?.subject).toBe('First');
+      expect(msgs[0]?.body).toContain('Fallback body one');
+      expect(msgs[1]?.subject).toBe('Second');
+      expect(msgs[1]?.body).toContain('Fallback body two');
+    } finally {
+      server.close();
+    }
+  });
 });

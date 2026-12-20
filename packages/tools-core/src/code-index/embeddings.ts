@@ -217,7 +217,7 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
               await res.body?.cancel().catch(() => {});
               return { text: '', truncated: false };
             });
-            const safeErr = redactLocalText(errBody.text.slice(0, 240), cfg.apiKey ? [cfg.apiKey] : undefined);
+            const safeErr = redactLocalText(errBody.text, cfg.apiKey ? [cfg.apiKey] : undefined).slice(0, 240);
             throw new Error(`Embedding HTTP ${res.status}: ${safeErr}`);
           } else {
             const parsed = await readBoundedJsonStrict(res, 16 * 1024 * 1024, 'Embedding response');

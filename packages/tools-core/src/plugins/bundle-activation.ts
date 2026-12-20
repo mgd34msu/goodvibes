@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 import {
@@ -13,11 +13,12 @@ import {
   type InstalledBundleReceipt,
 } from './bundles.ts';
 import {
-  computePluginDirectorySnapshot,
+  capturePluginDirectorySnapshot,
   MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
   PluginTrustStore,
   readRegularFileNoFollow,
+  type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
 
@@ -654,7 +655,21 @@ function readConfinedTextFile(rootReal: string, relPath: string): string {
   if (escapesDir(rootReal, real)) {
     throw new Error(`Bundle file "${relPath}" escapes bundle directory.`);
   }
-  return readFileSync(real, 'utf8');
+  return readRegularFileNoFollow(real, MAX_BUNDLE_DOC_BYTES).toString('utf8');
+}
+
+function readVerifiedSnapshotText(snapshot: CapturedPluginDirectorySnapshot, relPath: string): string {
+  if (Object.hasOwn(snapshot.fileContents, relPath)) {
+    return snapshot.fileContents[relPath]!.toString('utf8');
+  }
+  if (Object.hasOwn(snapshot.files, relPath)) {
+    throw new Error(`Bundle file "${relPath}" exceeds ${MAX_BUNDLE_DOC_BYTES} byte limit.`);
+  }
+  throw new Error(`Bundle file "${relPath}" is missing from verified snapshot.`);
+}
+
+function hasVerifiedSnapshotFile(snapshot: CapturedPluginDirectorySnapshot, relPath: string): boolean {
+  return Object.hasOwn(snapshot.fileContents, relPath) || Object.hasOwn(snapshot.files, relPath);
 }
 
 function parseMarkdownFrontmatter(raw: string): {
@@ -738,20 +753,32 @@ export function parseSkillBundleFromDir(
   installDir: string,
   manifest: BundleManifestV1,
   rawBundleManifest: Readonly<Record<string, unknown>>,
+  verifiedSnapshot?: CapturedPluginDirectorySnapshot,
 ): readonly ActivatedSkillEntry[] {
-  const rootReal = realpathSync(resolve(installDir));
+  const rootReal = verifiedSnapshot ? verifiedSnapshot.rootRealpath : realpathSync(resolve(installDir));
+  const readDoc = (relPath: string): string =>
+    verifiedSnapshot ? readVerifiedSnapshotText(verifiedSnapshot, relPath) : readConfinedTextFile(rootReal, relPath);
+  const hasDoc = (relPath: string): boolean =>
+    verifiedSnapshot ? hasVerifiedSnapshotFile(verifiedSnapshot, relPath) : existsSync(join(rootReal, relPath));
   const entries: ActivatedSkillEntry[] = [];
 
   const mdPaths: string[] = [];
-  if (existsSync(join(rootReal, 'SKILL.md'))) {
+  if (hasDoc('SKILL.md')) {
     mdPaths.push('SKILL.md');
   }
-  if (existsSync(join(rootReal, 'skills'))) {
+  if (verifiedSnapshot) {
+    const allRel = Object.keys(verifiedSnapshot.files).sort((a, b) => a.localeCompare(b));
+    for (const rel of allRel) {
+      if (rel.startsWith('skills/') && extname(rel).toLowerCase() === '.md') {
+        mdPaths.push(rel);
+      }
+    }
+  } else if (existsSync(join(rootReal, 'skills'))) {
     collectMarkdownPaths(rootReal, 'skills', mdPaths);
   }
 
   for (const relPath of mdPaths) {
-    const raw = readConfinedTextFile(rootReal, relPath);
+    const raw = readDoc(relPath);
     const { frontmatter, body } = parseMarkdownFrontmatter(raw);
     const fmName = typeof frontmatter['name'] === 'string' && frontmatter['name'].trim()
       ? frontmatter['name'].trim()
@@ -771,8 +798,8 @@ export function parseSkillBundleFromDir(
   }
 
   for (const jsonName of ['skills.json', 'skill.json'] as const) {
-    if (!existsSync(join(rootReal, jsonName))) continue;
-    const parsed = sanitizeJsonValue(JSON.parse(readConfinedTextFile(rootReal, jsonName)));
+    if (!hasDoc(jsonName)) continue;
+    const parsed = sanitizeJsonValue(JSON.parse(readDoc(jsonName)));
     const items = Array.isArray(parsed)
       ? parsed
       : parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>)['skills'])
@@ -835,12 +862,17 @@ export function parseHookPackBundleFromDir(
   rawBundleManifest: Readonly<Record<string, unknown>>,
   guard: BundleCapabilityGuard,
   trustTier?: PluginTrustTier,
+  verifiedSnapshot?: CapturedPluginDirectorySnapshot,
 ): readonly ActivatedHookPackEntry[] {
-  const rootReal = realpathSync(resolve(installDir));
+  const rootReal = verifiedSnapshot ? verifiedSnapshot.rootRealpath : realpathSync(resolve(installDir));
+  const readDoc = (relPath: string): string =>
+    verifiedSnapshot ? readVerifiedSnapshotText(verifiedSnapshot, relPath) : readConfinedTextFile(rootReal, relPath);
+  const hasDoc = (relPath: string): boolean =>
+    verifiedSnapshot ? hasVerifiedSnapshotFile(verifiedSnapshot, relPath) : existsSync(join(rootReal, relPath));
   let rawHooks: unknown;
 
-  if (existsSync(join(rootReal, 'hooks.json'))) {
-    const parsed = sanitizeJsonValue(JSON.parse(readConfinedTextFile(rootReal, 'hooks.json')));
+  if (hasDoc('hooks.json')) {
+    const parsed = sanitizeJsonValue(JSON.parse(readDoc('hooks.json')));
     if (Array.isArray(parsed)) {
       rawHooks = parsed;
     } else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>)['hooks'])) {
@@ -884,9 +916,9 @@ export function parseHookPackBundleFromDir(
       throw new Error(`Hook-pack bundle "${manifest.id}" entry #${i} has invalid hook type "${rawType}".`);
     }
     const type = rawType as HookPackEntryType;
-    if ((type === 'command' || type === 'prompt') && trustTier !== undefined && trustTier !== 'trusted') {
+    if ((type === 'command' || type === 'prompt') && trustTier !== 'trusted') {
       throw new PluginTierRefusalError(
-        `Hook-pack bundle "${manifest.id}" entry #${i} of type "${type}" requires "trusted" tier (current tier: ${trustTier}).`,
+        `Hook-pack bundle "${manifest.id}" entry #${i} of type "${type}" requires "trusted" tier (current tier: ${trustTier ?? 'untrusted'}).`,
         `register.hook:${type}`,
         'trusted',
       );
@@ -958,21 +990,26 @@ export function parsePolicyPackBundleFromDir(
   installDir: string,
   manifest: BundleManifestV1,
   rawBundleManifest: Readonly<Record<string, unknown>>,
+  verifiedSnapshot?: CapturedPluginDirectorySnapshot,
 ): {
   readonly policy: Readonly<Record<string, unknown>>;
   readonly rules: readonly Readonly<Record<string, unknown>>[];
 } {
-  const rootReal = realpathSync(resolve(installDir));
+  const rootReal = verifiedSnapshot ? verifiedSnapshot.rootRealpath : realpathSync(resolve(installDir));
+  const readDoc = (relPath: string): string =>
+    verifiedSnapshot ? readVerifiedSnapshotText(verifiedSnapshot, relPath) : readConfinedTextFile(rootReal, relPath);
+  const hasDoc = (relPath: string): boolean =>
+    verifiedSnapshot ? hasVerifiedSnapshotFile(verifiedSnapshot, relPath) : existsSync(join(rootReal, relPath));
   let policyObj: Record<string, unknown> | undefined;
 
-  if (existsSync(join(rootReal, 'policy.json'))) {
-    const parsed = sanitizeJsonValue(JSON.parse(readConfinedTextFile(rootReal, 'policy.json')));
+  if (hasDoc('policy.json')) {
+    const parsed = sanitizeJsonValue(JSON.parse(readDoc('policy.json')));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error(`Policy-pack bundle "${manifest.id}" policy.json must be a JSON object.`);
     }
     policyObj = parsed as Record<string, unknown>;
-  } else if (existsSync(join(rootReal, 'rules.json'))) {
-    const parsed = sanitizeJsonValue(JSON.parse(readConfinedTextFile(rootReal, 'rules.json')));
+  } else if (hasDoc('rules.json')) {
+    const parsed = sanitizeJsonValue(JSON.parse(readDoc('rules.json')));
     if (Array.isArray(parsed)) {
       policyObj = { rules: parsed };
     } else if (parsed && typeof parsed === 'object') {
@@ -1011,15 +1048,18 @@ function bundleMapKey(kind: NonPluginBundleKind, id: string): string {
   return `${kind}:${id}`;
 }
 
-function readBundleManifestFromInstallDir(
-  installDir: string,
+function readBundleManifestFromSnapshot(
+  snapshot: CapturedPluginDirectorySnapshot,
 ): { readonly ok: true; readonly manifest: BundleManifestV1; readonly raw: Record<string, unknown> } | { readonly ok: false; readonly reason: string } {
-  const manifestPath = join(installDir, 'goodvibes-bundle.json');
-  if (!existsSync(manifestPath)) {
+  if (!hasVerifiedSnapshotFile(snapshot, 'goodvibes-bundle.json')) {
     return { ok: false, reason: 'Missing goodvibes-bundle.json in installed bundle directory.' };
   }
+  const bytes = snapshot.fileContents['goodvibes-bundle.json'];
+  if (!bytes || bytes.byteLength > MAX_MANIFEST_BYTES) {
+    return { ok: false, reason: `goodvibes-bundle.json exceeded ${MAX_MANIFEST_BYTES} byte limit.` };
+  }
   try {
-    const parsed = JSON.parse(readRegularFileNoFollow(manifestPath, MAX_MANIFEST_BYTES).toString('utf8')) as unknown;
+    const parsed = JSON.parse(bytes.toString('utf8')) as unknown;
     const validated = validateBundleManifest(parsed);
     if (!validated.ok) {
       return { ok: false, reason: `Invalid bundle manifest: ${validated.errors.join('; ')}` };
@@ -1043,6 +1083,7 @@ export class BundleActivationLoader {
 
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
   private readonly statuses = new Map<string, BundleRuntimeStatusEntry>();
+  private pendingOp: Promise<void> = Promise.resolve();
   private disposed = false;
 
   constructor(options: BundleActivationLoaderOptions) {
@@ -1051,6 +1092,12 @@ export class BundleActivationLoader {
     this.allowThirdPartyPlugins = options.allowThirdPartyPlugins !== false;
     this.allowUnverifiedTrusted = options.allowUnverifiedTrusted === true;
     this.callbacks = options.callbacks ?? {};
+  }
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.pendingOp.then(fn, fn);
+    this.pendingOp = next.then(() => undefined, () => undefined);
+    return next;
   }
 
   getStatuses(): readonly BundleRuntimeStatusEntry[] {
@@ -1082,6 +1129,10 @@ export class BundleActivationLoader {
   }
 
   async unloadBundle(bundleId: string): Promise<boolean> {
+    return this.serialize(() => this.performUnloadBundle(bundleId));
+  }
+
+  private async performUnloadBundle(bundleId: string): Promise<boolean> {
     if (this.disposed) return false;
     let found = false;
     for (const [key, rec] of [...this.activeBundles.entries()]) {
@@ -1105,6 +1156,10 @@ export class BundleActivationLoader {
   }
 
   async reload(): Promise<readonly BundleRuntimeStatusEntry[]> {
+    return this.serialize(() => this.performReload());
+  }
+
+  private async performReload(): Promise<readonly BundleRuntimeStatusEntry[]> {
     if (this.disposed) {
       throw new Error('BundleActivationLoader has been disposed.');
     }
@@ -1175,7 +1230,34 @@ export class BundleActivationLoader {
         continue;
       }
 
-      const manifestRead = readBundleManifestFromInstallDir(installDir);
+      const snapshotMain = receipt.kind === 'skill'
+        ? 'SKILL.md'
+        : receipt.kind === 'hook-pack'
+          ? 'hooks.json'
+          : 'policy.json';
+      let snapshot: CapturedPluginDirectorySnapshot;
+      try {
+        snapshot = capturePluginDirectorySnapshot(installDir, snapshotMain, {
+          maxFileBytes: MAX_BUNDLE_DOC_BYTES,
+        });
+      } catch (err) {
+        await this.deactivateKeyIfActive(key);
+        if (this.disposed) break;
+        this.statuses.set(key, {
+          id: receipt.id,
+          name: receipt.id,
+          displayName: receipt.name,
+          kind: receipt.kind,
+          version: receipt.version,
+          trustTier: 'untrusted',
+          state: 'quarantined',
+          reason: `snapshot_failed: ${err instanceof Error ? err.message : String(err)}`,
+          hooks: [],
+        });
+        continue;
+      }
+
+      const manifestRead = readBundleManifestFromSnapshot(snapshot);
       if (!manifestRead.ok || manifestRead.manifest.id !== receipt.id || manifestRead.manifest.kind !== receipt.kind) {
         await this.deactivateKeyIfActive(key);
         if (this.disposed) break;
@@ -1196,32 +1278,7 @@ export class BundleActivationLoader {
       }
       const manifest = manifestRead.manifest;
 
-      const snapshotMain = receipt.kind === 'skill'
-        ? 'SKILL.md'
-        : receipt.kind === 'hook-pack'
-          ? 'hooks.json'
-          : 'policy.json';
-      let snapshot;
-      try {
-        snapshot = computePluginDirectorySnapshot(installDir, snapshotMain);
-      } catch (err) {
-        await this.deactivateKeyIfActive(key);
-        if (this.disposed) break;
-        this.statuses.set(key, {
-          id: manifest.id,
-          name: manifest.id,
-          displayName: manifest.name,
-          kind: receipt.kind,
-          version: manifest.version,
-          trustTier: 'untrusted',
-          state: 'quarantined',
-          reason: `snapshot_failed: ${err instanceof Error ? err.message : String(err)}`,
-          hooks: [],
-        });
-        continue;
-      }
-
-      const resolvedTrust = trustStore.tierFor(manifest.id, installDir, snapshotMain, receipt.kind);
+      const resolvedTrust = trustStore.tierForSnapshot(manifest.id, snapshot, receipt.kind);
       if (resolvedTrust.effectiveTier === 'untrusted') {
         await this.deactivateKeyIfActive(key);
         if (this.disposed) break;
@@ -1307,10 +1364,11 @@ export class BundleActivationLoader {
       }
 
       const guard = createBundleCapabilityGuard(manifest.id, plan.activeCapabilities);
+      let activationEntered = false;
       try {
         let nextRecord: ActiveBundleRecord;
         if (receipt.kind === 'skill') {
-          const skills = parseSkillBundleFromDir(installDir, manifest, manifestRead.raw);
+          const skills = parseSkillBundleFromDir(installDir, manifest, manifestRead.raw, snapshot);
           const bundle: ActivatedSkillBundle = {
             id: manifest.id,
             manifest,
@@ -1323,6 +1381,7 @@ export class BundleActivationLoader {
             await this.deactivateRecord(key, prior);
             if (this.disposed) break;
           }
+          activationEntered = true;
           await this.callbacks.onActivateSkillBundle?.(bundle);
           if (this.disposed) {
             try { await this.callbacks.onDeactivateSkillBundle?.(bundle.id); } catch { /* ignore */ }
@@ -1338,7 +1397,7 @@ export class BundleActivationLoader {
             bundle,
           };
         } else if (receipt.kind === 'hook-pack') {
-          const hooks = parseHookPackBundleFromDir(installDir, manifest, manifestRead.raw, guard, effectiveTier);
+          const hooks = parseHookPackBundleFromDir(installDir, manifest, manifestRead.raw, guard, effectiveTier, snapshot);
           const bundle: ActivatedHookPackBundle = {
             id: manifest.id,
             manifest,
@@ -1351,6 +1410,7 @@ export class BundleActivationLoader {
             await this.deactivateRecord(key, prior);
             if (this.disposed) break;
           }
+          activationEntered = true;
           await this.callbacks.onActivateHookPackBundle?.(bundle);
           if (this.disposed) {
             try { await this.callbacks.onDeactivateHookPackBundle?.(bundle.id); } catch { /* ignore */ }
@@ -1366,7 +1426,7 @@ export class BundleActivationLoader {
             bundle,
           };
         } else {
-          const { policy, rules } = parsePolicyPackBundleFromDir(installDir, manifest, manifestRead.raw);
+          const { policy, rules } = parsePolicyPackBundleFromDir(installDir, manifest, manifestRead.raw, snapshot);
           const bundle: ActivatedPolicyPackBundle = {
             id: manifest.id,
             manifest,
@@ -1380,6 +1440,7 @@ export class BundleActivationLoader {
             await this.deactivateRecord(key, prior);
             if (this.disposed) break;
           }
+          activationEntered = true;
           await this.callbacks.onActivatePolicyPackBundle?.(bundle);
           if (this.disposed) {
             try { await this.callbacks.onDeactivatePolicyPackBundle?.(bundle.id); } catch { /* ignore */ }
@@ -1409,6 +1470,19 @@ export class BundleActivationLoader {
           hooks: nextRecord.kind === 'hook-pack' ? nextRecord.bundle.hooks.map((h) => h.pattern) : [],
         });
       } catch (err) {
+        if (activationEntered) {
+          try {
+            if (receipt.kind === 'skill') {
+              await this.callbacks.onDeactivateSkillBundle?.(manifest.id);
+            } else if (receipt.kind === 'hook-pack') {
+              await this.callbacks.onDeactivateHookPackBundle?.(manifest.id);
+            } else {
+              await this.callbacks.onDeactivatePolicyPackBundle?.(manifest.id);
+            }
+          } catch {
+            // best-effort rollback on partial activation failure
+          }
+        }
         if (this.disposed) break;
         const errMsg = err instanceof Error ? err.message : String(err);
         if (prior && !downgraded && this.activeBundles.has(key)) {

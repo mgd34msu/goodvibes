@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
@@ -11,7 +11,6 @@ import {
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
   type DriverId,
-  type FleetNodeRecord,
   type GoodVibesModule,
   type PermissionMode,
   type ProjectRecord,
@@ -39,7 +38,6 @@ import {
   createFleetModule,
   detectObservedExternalProcesses,
   FleetCoordinator,
-  type FleetProcessNode,
 } from '@goodvibes/fleet';
 import {
   createForgeGitHubModule,
@@ -77,14 +75,16 @@ import {
 } from '@goodvibes/policy';
 import { createPreviewModule, PreviewRegistry } from '@goodvibes/preview';
 import { createPtyModule, PtyManager, type PtyAccessContext } from '@goodvibes/pty';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
+  buildSanitizedEnv,
   chmodPrivateFile,
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  runContained,
   verifyHomeCustody,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
@@ -101,10 +101,13 @@ import {
   type EmbeddingProvider,
 } from '@goodvibes/tools-core';
 import {
+  buildHardenedGitArgs,
+  buildHardenedGitEnv,
   createVcsGitModule,
   createWorktree,
   DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
   diffWorktree,
+  getGitStatus,
   isMarkedProductWorktree,
   listWorktrees,
   mergeWorktreeBranch,
@@ -116,13 +119,18 @@ import {
   authorizePrincipalSessionScope,
   bindDualStackLoopbackCallbackServer,
   buildDefaultExportRedactionContext,
-  computeFleetAggregateForNodes,
+  buildFleetReadFilterForPrincipal,
   createDaemonAuthManager,
   createSessionScopeLookup,
   createWorkspaceContainmentTools,
+  deleteSessionCeiling,
   isLoopbackHostName,
+  isPeerPrincipal,
   isValidWildcardOriginPattern,
+  LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
+  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   ownBrowserOrigins,
+  reclampAllSessionCeilingsForLiveGlobal,
   requestOriginStorage,
   requestPrincipalStorage,
   requestRelayedStorage,
@@ -801,19 +809,102 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       });
     };
 
+    const resolveBoundEmbeddingsApiKey = (
+      cfg: NonNullable<ReturnType<typeof resolveEffectiveEmbeddingConfig>>,
+      explicitKey: string | undefined,
+      providerVaultKey: string | undefined,
+    ): string | undefined => {
+      // Never forward any API key to local Ollama endpoints.
+      if (cfg.providerId === 'ollama') {
+        return undefined;
+      }
+      const isHttps = (() => {
+        try {
+          return new URL(cfg.baseUrl).protocol === 'https:';
+        } catch {
+          return false;
+        }
+      })();
+      const fromCluster = sink.getSetting<boolean>(LOCAL_EMBEDDINGS_REPLICATED_SETTING, false) === true;
+      const allowInsecureHttp = !fromCluster
+        && sink.getSetting<boolean>('embeddings.allowInsecureHttpApiKey', false) === true;
+
+      if (explicitKey) {
+        const canonicalOrigin = CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId];
+        const canonicalMatch = canonicalOrigin === undefined || cfg.origin === canonicalOrigin;
+        const explicitOriginBind = sink.getSetting<unknown>('embeddings.apiKeyOrigin', null);
+        const explicitProviderBind = sink.getSetting<unknown>('embeddings.apiKeyProvider', null);
+        const matchesExplicitOrigin =
+          typeof explicitOriginBind !== 'string' || !explicitOriginBind.trim()
+            ? true
+            : explicitOriginBind.trim() === cfg.origin;
+        const matchesExplicitProvider =
+          typeof explicitProviderBind !== 'string' || !explicitProviderBind.trim()
+            ? true
+            : explicitProviderBind.trim() === cfg.providerId;
+
+        if ((isHttps || allowInsecureHttp) && canonicalMatch && matchesExplicitOrigin && matchesExplicitProvider) {
+          const keyHash = createHash('sha256').update(explicitKey).digest('hex').slice(0, 16);
+          const storedBinding = sink.getSetting<unknown>(LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, null);
+          const binding =
+            storedBinding && typeof storedBinding === 'object' && !Array.isArray(storedBinding)
+              ? (storedBinding as { providerId?: unknown; origin?: unknown; keyHash?: unknown })
+              : undefined;
+          const bindingMatchesCurrent = Boolean(
+            binding
+            && binding.keyHash === keyHash
+            && binding.providerId === cfg.providerId
+            && binding.origin === cfg.origin,
+          );
+          const hasExplicitPin =
+            (typeof explicitOriginBind === 'string' && explicitOriginBind.trim().length > 0)
+            || (typeof explicitProviderBind === 'string' && explicitProviderBind.trim().length > 0);
+          if (fromCluster) {
+            // Cluster config replication may NEVER redirect EMBEDDINGS_API_KEY to a new origin/provider.
+            if (bindingMatchesCurrent) {
+              return explicitKey;
+            }
+          } else if (bindingMatchesCurrent || hasExplicitPin) {
+            if (!bindingMatchesCurrent && !sink.isClosed()) {
+              sink.setSetting(LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, {
+                providerId: cfg.providerId,
+                origin: cfg.origin,
+                keyHash,
+              });
+            }
+            return explicitKey;
+          } else if (!binding || binding.keyHash !== keyHash) {
+            // First local use (or newly rotated key): bind this key hash to the locally configured provider+origin.
+            if (!sink.isClosed()) {
+              sink.setSetting(LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, {
+                providerId: cfg.providerId,
+                origin: cfg.origin,
+                keyHash,
+              });
+            }
+            return explicitKey;
+          }
+          // Existing local key hash is bound to a different provider/origin: do NOT leak it here.
+        }
+      }
+      return providerVaultKey;
+    };
+
     const resolveEmbeddingProvider = (): EmbeddingProvider => {
       const cfg = resolveEffectiveEmbeddingConfig();
       if (!cfg) return HASHED_EMBEDDING_PROVIDER;
       // Bind default provider API keys (OPENAI/GEMINI/MISTRAL) strictly to their canonical origins
-      // so a custom `embeddings.baseUrl` can never exfiltrate unrelated local provider vault keys.
+      // and bind EMBEDDINGS_API_KEY / embeddings.apiKey strictly to its locally configured provider/origin.
       const canonicalOrigin = CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId];
       const allowProviderVaultKey = canonicalOrigin !== undefined && cfg.origin === canonicalOrigin;
-      const apiKey =
+      const explicitKey =
         secrets.resolveRef('EMBEDDINGS_API_KEY')
-        ?? secrets.resolveRef('embeddings.apiKey')
-        ?? (allowProviderVaultKey && cfg.providerId === 'openai' ? secrets.resolveRef('OPENAI_API_KEY') : undefined)
+        ?? secrets.resolveRef('embeddings.apiKey');
+      const providerVaultKey =
+        (allowProviderVaultKey && cfg.providerId === 'openai' ? secrets.resolveRef('OPENAI_API_KEY') : undefined)
         ?? (allowProviderVaultKey && cfg.providerId === 'gemini' ? secrets.resolveRef('GEMINI_API_KEY') : undefined)
         ?? (allowProviderVaultKey && cfg.providerId === 'mistral' ? secrets.resolveRef('MISTRAL_API_KEY') : undefined);
+      const apiKey = resolveBoundEmbeddingsApiKey(cfg, explicitKey, providerVaultKey);
       return buildEmbeddingProviderWithApiKey(cfg, apiKey);
     };
 
@@ -822,12 +913,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       if (!cfg) return HASHED_EMBEDDING_PROVIDER;
       const canonicalOrigin = CANONICAL_EMBEDDING_PROVIDER_ORIGINS[cfg.providerId];
       const allowProviderVaultKey = canonicalOrigin !== undefined && cfg.origin === canonicalOrigin;
-      const apiKey =
+      const explicitKey =
         (await secrets.resolveRefAsync('EMBEDDINGS_API_KEY').catch(() => undefined))
-        ?? (await secrets.resolveRefAsync('embeddings.apiKey').catch(() => undefined))
-        ?? (allowProviderVaultKey && cfg.providerId === 'openai' ? await secrets.resolveRefAsync('OPENAI_API_KEY').catch(() => undefined) : undefined)
+        ?? (await secrets.resolveRefAsync('embeddings.apiKey').catch(() => undefined));
+      const providerVaultKey =
+        (allowProviderVaultKey && cfg.providerId === 'openai' ? await secrets.resolveRefAsync('OPENAI_API_KEY').catch(() => undefined) : undefined)
         ?? (allowProviderVaultKey && cfg.providerId === 'gemini' ? await secrets.resolveRefAsync('GEMINI_API_KEY').catch(() => undefined) : undefined)
         ?? (allowProviderVaultKey && cfg.providerId === 'mistral' ? await secrets.resolveRefAsync('MISTRAL_API_KEY').catch(() => undefined) : undefined);
+      const apiKey = resolveBoundEmbeddingsApiKey(cfg, explicitKey, providerVaultKey);
       return buildEmbeddingProviderWithApiKey(cfg, apiKey);
     };
 
@@ -1175,6 +1268,40 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         };
       },
       mergeWorktree: async (input) => {
+        if (input.expectedHeadSha !== undefined) {
+          const expectedSha = input.expectedHeadSha.trim().toLowerCase();
+          if (!/^[0-9a-f]{7,64}$/.test(expectedSha)) {
+            return {
+              ok: false,
+              conflicted: false,
+              conflictFiles: [],
+              error: `Invalid expectedHeadSha for branch "${input.branchName}"`,
+            };
+          }
+          const safeProjectPath = assertSafeWorkspaceDir(input.projectPath, 'projectPath');
+          const hardenedArgs = buildHardenedGitArgs(safeProjectPath, [
+            'rev-parse',
+            '--verify',
+            `${input.branchName}^{commit}`,
+          ]);
+          const hardenedEnv = buildHardenedGitEnv(buildSanitizedEnv(process.env));
+          const revRes = await runContained(['git', ...hardenedArgs], {
+            cwd: safeProjectPath,
+            workspaceRoot: safeProjectPath,
+            timeoutMs: 15_000,
+            env: hardenedEnv,
+            replaceEnv: true,
+          });
+          const actualSha = revRes.exitCode === 0 ? revRes.stdout.trim().toLowerCase() : '';
+          if (!actualSha || actualSha !== expectedSha) {
+            return {
+              ok: false,
+              conflicted: false,
+              conflictFiles: [],
+              error: `Branch "${input.branchName}" HEAD SHA mismatch before merge (expected ${expectedSha}, got ${actualSha || 'unresolvable'})`,
+            };
+          }
+        }
         const res = await mergeWorktreeBranch(input.projectPath, input.branchName, {
           strategy: 'merge',
           commitMessage: `Merge contract ${input.contractId} winner (${input.attemptId})`,
@@ -1218,11 +1345,31 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (!matched || !matched.markedByProduct) {
             return { valid: false, reason: 'Worktree is not a registered GoodVibes-managed worktree of the project' };
           }
-          const valid = Boolean(matched.branch && matched.branch !== 'detached' && matched.branch === input.branchName);
+          const wtStatus = await getGitStatus(safeWorktreePath);
+          const clean = !wtStatus.dirty;
+          const headSha = (wtStatus.headSha || matched.headSha).trim() || undefined;
+          const branchMatches = Boolean(
+            matched.branch
+            && matched.branch !== 'detached'
+            && matched.branch === input.branchName
+            && (!wtStatus.branch || wtStatus.branch === input.branchName),
+          );
+          const shaMatches = !matched.headSha || !wtStatus.headSha || matched.headSha.trim() === wtStatus.headSha.trim();
+          const valid = branchMatches && shaMatches && Boolean(headSha);
           return {
             valid,
             branch: matched.branch,
-            ...(!valid ? { reason: `Branch mismatch: expected "${matched.branch}", got "${input.branchName}"` } : {}),
+            ...(headSha ? { headSha } : {}),
+            clean,
+            ...(!valid
+              ? {
+                  reason: !branchMatches
+                    ? `Branch mismatch: expected "${matched.branch}", got "${input.branchName}"`
+                    : !shaMatches
+                      ? `Worktree HEAD SHA mismatch between list (${matched.headSha}) and status (${wtStatus.headSha})`
+                      : 'Worktree has no committed HEAD SHA',
+                }
+              : {}),
           };
         } catch (err) {
           return {
@@ -1971,12 +2118,47 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     });
     autoUpdaterCleanupRef = autoUpdater;
 
+    const dispatchScopedPush = (input: {
+      readonly title: string;
+      readonly body: string;
+      readonly data?: Readonly<Record<string, unknown>> | undefined;
+      readonly requiredAnyScopes: readonly ('admin' | 'session:read')[];
+    }): void => {
+      const remote = live.remoteAccessService;
+      if (!remote || live.daemonStopped || sink.isClosed()) return;
+      const exportCtx = buildDefaultExportRedactionContext({
+        secretValues: secretValuesProvider(),
+        profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+      });
+      const safeTitle = redactExportText(input.title, exportCtx);
+      const safeBody = redactExportText(input.body, exportCtx);
+      const safeData = input.data
+        ? (redactValue(input.data, 'export', exportCtx) as Readonly<Record<string, unknown>>)
+        : undefined;
+      const authorizedDevices = remote.listDevices(500, { includeRevoked: false }).filter((d) => {
+        if (d.revokedAt !== undefined) return false;
+        return input.requiredAnyScopes.some((scope) => d.scopes.includes(scope));
+      });
+      if (authorizedDevices.length === 0) return;
+      void Promise.all(
+        authorizedDevices.map((d) =>
+          remote.dispatchPush({
+            deviceId: d.id,
+            title: safeTitle,
+            body: safeBody,
+            ...(safeData ? { data: safeData } : {}),
+          }).catch(() => 0),
+        ),
+      ).catch(() => {});
+    };
+
     const handleCiFailure = (
       target: import('@goodvibes/mod-ci-watch').CiWatchTarget,
       checks?: readonly import('@goodvibes/forge-github').GitHubCheckRun[],
     ): void => {
       if (live.daemonStopped || sink.isClosed()) return;
       if (!isSurfaceLeader('ci-watch')) return;
+      const capturedCiWatch = live.ciWatchService;
       let project: ProjectRecord | undefined;
       try {
         project = resolveTargetProject(target.projectId, `handle CI failure for ${target.owner}/${target.repo}`);
@@ -1992,16 +2174,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const summary = screenedSummary.held
           ? `[CI failure summary quarantined by security screening: ${screenedSummary.holdReason ?? 'protected-input'}]`
           : screenedSummary.text;
-        if (live.remoteAccessService) {
-          void live.remoteAccessService.dispatchPushToAll({
-            title: `CI failed: ${target.owner}/${target.repo}@${target.ref}`,
-            body: summary.slice(0, 180),
-          }).catch(() => {});
-        }
+        dispatchScopedPush({
+          title: `CI failed: ${target.owner}/${target.repo}@${target.ref}`,
+          body: summary.slice(0, 180),
+          requiredAnyScopes: ['admin', 'session:read'],
+        });
         if (screenedSummary.held) {
           return;
         }
         if (project) {
+          if (!capturedCiWatch || live.ciWatchService !== capturedCiWatch) {
+            return;
+          }
           const contractDetail = target.contractId ? live.contractsEngine?.getContractDetail(target.contractId) : undefined;
           if (contractDetail?.contract.status === 'cancelled') {
             return;
@@ -2011,14 +2195,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           const projectedChecks: string[] = [];
           for (const rawCheckName of target.failingChecks) {
             const screenedName = await screenUntrustedContent(`ci-check-name:${target.owner}/${target.repo}`, rawCheckName);
-            if (live.daemonStopped || sink.isClosed()) return;
+            if (live.daemonStopped || sink.isClosed() || live.ciWatchService !== capturedCiWatch) return;
             if (screenedName.held) {
               return;
             }
             const cleanName = screenedName.text.replace(/[\r\n]+/g, ' ').trim();
             if (cleanName) projectedChecks.push(cleanName);
           }
-          const contRes = live.ciWatchService?.beginContinuation({
+          // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
+          const contRes = capturedCiWatch.beginContinuation({
             watchId: target.id,
             failingChecks: projectedChecks,
             logs: summary,
@@ -2026,9 +2211,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             ...(contractDetail?.contract.goal ? { contractGoal: contractDetail.contract.goal } : {}),
             ...(contractDetail?.contract.criteria?.length ? { acceptanceCriteria: contractDetail.contract.criteria } : {}),
           });
-          if (contRes && !contRes.allowed) {
+          if (!contRes.allowed || !contRes.continuation || !contRes.repairPrompt) {
             return;
           }
+          let createdSessionId: string | undefined;
           try {
             await runPreSessionHooks({
               projectId: project.id,
@@ -2036,21 +2222,26 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               cwd: project.path,
               source: 'ci-watch',
             });
-            if (live.daemonStopped || sink.isClosed()) return;
+            if (live.daemonStopped || sink.isClosed() || live.ciWatchService !== capturedCiWatch) {
+              capturedCiWatch.completeContinuation(contRes.continuation.id, 'failed');
+              return;
+            }
             const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
+            createdSessionId = s.id;
             markTriggerOrigin(s.id);
-            if (contRes?.continuation && live.ciWatchService) {
-              live.ciWatchService.completeContinuation(contRes.continuation.id, 'running', s.id);
+            const bound = capturedCiWatch.completeContinuation(contRes.continuation.id, 'running', s.id);
+            if (!bound) {
+              try { engine.deleteSession(s.id); } catch { /* ignore */ }
+              return;
             }
             exposure.record(s.id, 'ci', `${target.owner}/${target.repo}`);
             policy.taintLedger.recordRead(s.id, 'ci', `${target.owner}/${target.repo}`, summary);
-            const prompt = contRes?.repairPrompt
-              ?? `CI watch detected a failing check on ${target.owner}/${target.repo} (${target.ref}):\n${summary}\n\nInspect the failure and summarize root cause and recommended fix.`;
-            engine.sendMessage(s.id, prompt, { explicitOwnerTurn: false });
+            engine.sendMessage(s.id, contRes.repairPrompt, { explicitOwnerTurn: false });
           } catch {
-            if (contRes?.continuation && live.ciWatchService) {
-              live.ciWatchService.completeContinuation(contRes.continuation.id, 'failed');
+            if (createdSessionId && !sink.isClosed() && sink.getSession(createdSessionId)) {
+              try { engine.deleteSession(createdSessionId); } catch { /* ignore */ }
             }
+            capturedCiWatch.completeContinuation(contRes.continuation.id, 'failed');
           }
         }
       })();
@@ -2374,15 +2565,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (!registry.has(modId)) {
             try {
               await registry.ensureRegistered(modId, () => createContainedOptInModule(entry));
+              if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+                await registry.unregister(modId).catch(() => {});
+                return;
+              }
               failedBootModules.delete(modId);
-              if (!sink.isClosed()) {
+              if (!live.daemonStopped && !daemonShutdownAbort.signal.aborted && !sink.isClosed()) {
                 const enabledSet = new Set(getEnabledModules());
                 if (!enabledSet.has(modId)) {
                   enabledSet.add(modId);
                   sink.setSetting('modules.enabled', [...enabledSet]);
                 }
               }
-              if (modId === 'mod-remote-access') {
+              if (modId === 'mod-remote-access' && !live.daemonStopped && !daemonShutdownAbort.signal.aborted && !sink.isClosed()) {
                 await reconcileRelayReachability().catch(() => {});
               }
             } catch (err) {
@@ -2394,14 +2589,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         } else if (registry.has(modId)) {
           try {
             await registry.unregister(modId);
+            if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+              return;
+            }
             failedBootModules.delete(modId);
-            if (!sink.isClosed()) {
+            if (!live.daemonStopped && !daemonShutdownAbort.signal.aborted && !sink.isClosed()) {
               const enabledSet = new Set(getEnabledModules());
               if (enabledSet.delete(modId)) {
                 sink.setSetting('modules.enabled', [...enabledSet]);
               }
             }
-            if (modId === 'mod-remote-access') {
+            if (modId === 'mod-remote-access' && !live.daemonStopped && !daemonShutdownAbort.signal.aborted && !sink.isClosed()) {
               await reconcileRelayReachability().catch(() => {});
             }
           } catch {
@@ -2696,11 +2894,46 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             }
           }
 
+          if (
+            entry.path === 'embeddings.apiKeyOrigin'
+            || entry.path === 'embeddings.apiKeyProvider'
+            || entry.path === 'embeddings.allowInsecureHttpApiKey'
+            || entry.path === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING
+            || entry.path === LOCAL_EMBEDDINGS_REPLICATED_SETTING
+          ) {
+            continue;
+          }
+
+          if (entry.path === 'embeddings.provider' && !entry.deleted) {
+            if (
+              entry.value !== 'openai'
+              && entry.value !== 'gemini'
+              && entry.value !== 'mistral'
+              && entry.value !== 'ollama'
+            ) {
+              continue;
+            }
+          }
+
           if (entry.path === 'embeddings.baseUrl' && !entry.deleted) {
             if (typeof entry.value !== 'string' || !entry.value.trim()) continue;
             try {
               const safeUrl = assertSafeServiceBaseUrl(entry.value.trim(), 'embeddings.baseUrl');
-              if (!ALLOWED_REPLICATED_EMBEDDING_ORIGINS.has(new URL(safeUrl).origin)) {
+              const safeOrigin = new URL(safeUrl).origin;
+              if (!ALLOWED_REPLICATED_EMBEDDING_ORIGINS.has(safeOrigin)) {
+                continue;
+              }
+              const replicatedProv = entries['embeddings.provider']?.deleted
+                ? undefined
+                : entries['embeddings.provider']?.value;
+              const effectiveProv = typeof replicatedProv === 'string'
+                ? replicatedProv
+                : sink.getSetting<unknown>('embeddings.provider', null);
+              if (typeof effectiveProv === 'string' && effectiveProv in CANONICAL_EMBEDDING_PROVIDER_ORIGINS) {
+                if (CANONICAL_EMBEDDING_PROVIDER_ORIGINS[effectiveProv] !== safeOrigin) {
+                  continue;
+                }
+              } else if (effectiveProv === 'ollama' && safeOrigin !== 'http://127.0.0.1:11434' && safeOrigin !== 'http://localhost:11434') {
                 continue;
               }
             } catch {
@@ -2734,6 +2967,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               notifySettingChanged(entry.path, entry.value);
               changed = true;
             }
+          }
+
+          if (changed && (entry.path === 'embeddings.provider' || entry.path === 'embeddings.baseUrl')) {
+            sink.setSetting(LOCAL_EMBEDDINGS_REPLICATED_SETTING, true);
           }
 
           const modToggleMatch = modulePerKeyRe.exec(entry.path);
@@ -2791,8 +3028,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           try {
             policy.clearSemanticCache();
           } catch { /* ignore */ }
+          const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy, isPeerExposedRef);
           for (const [sid, active] of [...activeDriverSessions.entries()]) {
-            if (active.session.driverId !== 'native') {
+            if (active.session.driverId !== 'native' || reclampedSessions.has(sid)) {
               if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
               void active.session.stop().catch(() => {});
             }
@@ -3124,6 +3362,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             }
             const sess = engine.createSession({ projectId: project.id, title: `Trigger: ${outcome.rule.name}` });
             if (!tryAcquireTriggerSlotForSession(sess.id)) {
+              capturedTrigEngine.markFiringStormCapped(outcome.firingId);
               try { engine.deleteSession(sess.id); } catch { /* ignore */ }
               continue;
             }
@@ -3180,6 +3419,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           summary: `Session ${ev.sessionId} deleted`,
         }).catch(() => {});
         turnPipeline.clearPeerExposed(ev.sessionId);
+        deleteSessionCeiling(sink, ev.sessionId);
         turnPipeline.clearCoreToolSession(ev.sessionId);
         triggerOriginSessions.delete(ev.sessionId);
         releaseTriggerSlotForSession(ev.sessionId);
@@ -3217,15 +3457,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         return;
       }
       if (ev.type === 'approval.requested') {
+        const safeApprovalSummary = redactLocalText(ev.approval.summary, secretValuesProvider());
         for (const fn of fleet.listNodes(false)) {
           if (fn.sessionId === ev.approval.sessionId) {
-            fleet.setAttention(fn.id, { reason: 'approval', detail: ev.approval.summary });
+            fleet.setAttention(fn.id, { reason: 'approval', detail: safeApprovalSummary });
           }
         }
       } else if (ev.type === 'approval.resolved') {
+        const remainingApproval = sink.listApprovals(true).find((a) => a.sessionId === ev.approval.sessionId);
+        const safeRemainingSummary = remainingApproval
+          ? redactLocalText(remainingApproval.summary, secretValuesProvider())
+          : undefined;
         for (const fn of fleet.listNodes(false)) {
           if (fn.sessionId === ev.approval.sessionId) {
-            fleet.clearAttention(fn.id);
+            if (remainingApproval) {
+              fleet.setAttention(fn.id, { reason: 'approval', detail: safeRemainingSummary });
+            } else {
+              fleet.clearAttention(fn.id);
+            }
           }
         }
       }
@@ -3259,7 +3508,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
       if (live.remoteAccessService) {
         if (ev.type === 'approval.requested') {
-          void live.remoteAccessService.dispatchPushToAll({
+          dispatchScopedPush({
             title: `Approval needed: ${ev.approval.toolName}`,
             body: ev.approval.summary,
             data: {
@@ -3269,9 +3518,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               toolName: ev.approval.toolName,
               riskClass: ev.approval.riskClass,
             },
-          }).catch(() => {});
+            requiredAnyScopes: ['admin'],
+          });
         } else if (ev.type === 'turn.completed') {
-          void live.remoteAccessService.dispatchPushToAll({
+          dispatchScopedPush({
             title: 'GoodVibes turn completed',
             body: ev.content.slice(0, 140) || 'Completed',
             data: {
@@ -3279,7 +3529,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               sessionId: ev.sessionId,
               turnId: ev.turnId,
             },
-          }).catch(() => {});
+            requiredAnyScopes: ['admin', 'session:read'],
+          });
         }
       }
     });
@@ -3520,6 +3771,25 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             }
             for (const outcome of outcomes) {
               if (outcome.rule.grantId) continue; // Executed via pinned Action Grant
+              const sanitizedRawPath = redactLocalText(
+                resolvedChangePath.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ').trim(),
+                secretValuesProvider(),
+              );
+              const screenedPath = await screenUntrustedContent(`watcher-path:${ch.watcherId}`, sanitizedRawPath);
+              if (
+                live.daemonStopped
+                || sink.isClosed()
+                || live.triggersEngine !== capturedWatcherTrigEngine
+                || capturedWatcherTrigEngine.isDisposed()
+              ) {
+                return;
+              }
+              if (screenedPath.held) {
+                continue;
+              }
+              const safeChangePath = screenedPath.text
+                .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ')
+                .trim();
               try {
                 await runPreSessionHooks({
                   projectId: project.id,
@@ -3540,12 +3810,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               }
               const s = engine.createSession({ projectId: project.id, title: `Watcher: ${outcome.rule.name}` });
               if (!tryAcquireTriggerSlotForSession(s.id)) {
+                capturedWatcherTrigEngine.markFiringStormCapped(outcome.firingId);
                 try { engine.deleteSession(s.id); } catch { /* ignore */ }
                 continue;
               }
               markTriggerOrigin(s.id);
+              exposure.record(s.id, 'watcher', ch.watcherId);
+              policy.taintLedger.recordRead(s.id, 'watcher', ch.watcherId, safeChangePath);
               try {
-                engine.sendMessage(s.id, outcome.rule.actionPrompt.replace(/\{\{path\}\}/g, () => resolvedChangePath), { explicitOwnerTurn: false });
+                engine.sendMessage(s.id, outcome.rule.actionPrompt.replace(/\{\{path\}\}/g, () => safeChangePath), { explicitOwnerTurn: false });
               } catch {
                 releaseTriggerSlotForSession(s.id);
               }
@@ -3911,49 +4184,46 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       },
       onConsolidationReceipt: (receipt, formatted) => {
         if (live.daemonStopped || sink.isClosed()) return;
-        if (live.remoteAccessService) {
-          void live.remoteAccessService.dispatchPushToAll({
-            title: 'Memory consolidation completed',
-            body: (formatted || `Merged ${receipt.merged}, archived ${receipt.archived}, proposed ${receipt.proposalsCreated}`).slice(0, 180),
-          }).catch(() => {});
-        }
+        dispatchScopedPush({
+          title: 'Memory consolidation completed',
+          body: (formatted || `Merged ${receipt.merged}, archived ${receipt.archived}, proposed ${receipt.proposalsCreated}`).slice(0, 180),
+          requiredAnyScopes: ['admin'],
+        });
       },
       onEmailTriageNotice: (notice) => {
         if (live.daemonStopped || sink.isClosed()) return;
         if (!isSurfaceLeader('email')) return;
-        if (live.remoteAccessService) {
-          void live.remoteAccessService.dispatchPushToAll({
-            title: `Expected email arrived: ${notice.subject.slice(0, 100)}`,
-            body: `From ${notice.fromAddr} (${notice.matchedExpectationIds.length} expectation${notice.matchedExpectationIds.length === 1 ? '' : 's'} matched)`.slice(0, 180),
-            data: {
-              kind: 'email-triage',
-              emailId: notice.emailId,
-              accountId: notice.accountId,
-            },
-          }).catch(() => {});
-        }
+        dispatchScopedPush({
+          title: `Expected email arrived: ${notice.subject.slice(0, 100)}`,
+          body: `From ${notice.fromAddr} (${notice.matchedExpectationIds.length} expectation${notice.matchedExpectationIds.length === 1 ? '' : 's'} matched)`.slice(0, 180),
+          data: {
+            kind: 'email-triage',
+            emailId: notice.emailId,
+            accountId: notice.accountId,
+          },
+          requiredAnyScopes: ['admin'],
+        });
       },
       onOccasionDue: (due) => {
         if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
-        if (live.remoteAccessService) {
-          const first = due[0]!;
-          const title = due.length === 1
-            ? `Upcoming occasion: ${first.title}`
-            : `${due.length} upcoming occasions (${first.title} + ${due.length - 1} more)`;
-          const body = due
-            .slice(0, 3)
-            .map((o) => `${o.title} (${o.month}/${o.day}, ${o.daysUntil === 0 ? 'today' : `in ${o.daysUntil}d`}, ${o.cadenceStage})`)
-            .join('; ')
-            .slice(0, 180);
-          void live.remoteAccessService.dispatchPushToAll({
-            title: title.slice(0, 120),
-            body,
-            data: {
-              kind: 'occasion-due',
-              occasionIds: due.map((o) => o.id),
-            },
-          }).catch(() => {});
-        }
+        const first = due[0]!;
+        const title = due.length === 1
+          ? `Upcoming occasion: ${first.title}`
+          : `${due.length} upcoming occasions (${first.title} + ${due.length - 1} more)`;
+        const body = due
+          .slice(0, 3)
+          .map((o) => `${o.title} (${o.month}/${o.day}, ${o.daysUntil === 0 ? 'today' : `in ${o.daysUntil}d`}, ${o.cadenceStage})`)
+          .join('; ')
+          .slice(0, 180);
+        dispatchScopedPush({
+          title: title.slice(0, 120),
+          body,
+          data: {
+            kind: 'occasion-due',
+            occasionIds: due.map((o) => o.id),
+          },
+          requiredAnyScopes: ['admin'],
+        });
       },
       resolveEntryTransport: () => {
         const currentTransport = requestTransportStorage.getStore();
@@ -4111,30 +4381,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       },
       onVolumeAlert: (alert) => {
         if (live.daemonStopped || sink.isClosed()) return;
-        if (!live.remoteAccessService) return;
         if (alert.kind === 'budget-exceeded') {
           const detail = alert.breaches
             .map((b) => `${b.budget} (${b.kind}) ${b.actual}/${b.maximum}`)
             .join('; ');
-          void live.remoteAccessService.dispatchPushToAll({
+          dispatchScopedPush({
             title: `Judgment volume budget exceeded (${alert.breaches.length})`,
             body: (detail || 'Judgment volume budget exceeded').slice(0, 180),
-          }).catch(() => {});
+            requiredAnyScopes: ['admin'],
+          });
         } else if (alert.kind === 'incomplete-window') {
-          void live.remoteAccessService.dispatchPushToAll({
+          dispatchScopedPush({
             title: 'Judgment volume window truncated',
             body: `Decision log query hit limit (${alert.limit}); volume counts may be incomplete.`,
-          }).catch(() => {});
+            requiredAnyScopes: ['admin'],
+          });
         } else if (alert.kind === 'unavailable') {
-          void live.remoteAccessService.dispatchPushToAll({
+          dispatchScopedPush({
             title: 'Judgment volume monitor unavailable',
             body: alert.reason.slice(0, 180),
-          }).catch(() => {});
+            requiredAnyScopes: ['admin'],
+          });
         } else {
-          void live.remoteAccessService.dispatchPushToAll({
+          dispatchScopedPush({
             title: 'Judgment volume monitor recovered',
             body: 'Judgment call volume returned within configured budgets.',
-          }).catch(() => {});
+            requiredAnyScopes: ['admin'],
+          });
         }
       },
       onChannelInbound: handleChannelInbound,
@@ -4348,7 +4621,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ),
     );
     await registry.register(createPreviewModule(preview));
-    const rawFleetModule = createFleetModule(fleet);
+    const rawFleetModule = createFleetModule(fleet, {
+      resolveReadFilter: () =>
+        buildFleetReadFilterForPrincipal(
+          requestPrincipalStorage.getStore(),
+          buildDefaultExportRedactionContext({
+            secretValues: secretValuesProvider(),
+            profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+          }),
+        ),
+    });
     await registry.register({
       manifest: rawFleetModule.manifest,
       ...(rawFleetModule.dispose ? { dispose: () => rawFleetModule.dispose!() } : {}),
@@ -4360,13 +4642,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               ctx.registerRpc({
                 ...reg,
                 handler: async (input) => {
-                  await syncObservedFleetProcesses();
-                  const res = (await reg.handler(input)) as { readonly nodes: readonly FleetNodeRecord[] };
-                  const scopedSid = requestPrincipalStorage.getStore()?.sessionId;
-                  if (scopedSid) {
-                    return { nodes: res.nodes.filter((n) => n.sessionId === scopedSid) };
+                  const caller = requestPrincipalStorage.getStore();
+                  if (!isPeerPrincipal(caller)) {
+                    await syncObservedFleetProcesses();
                   }
-                  return res;
+                  return reg.handler(input);
                 },
               });
               return;
@@ -4375,20 +4655,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
               ctx.registerRpc({
                 ...reg,
                 handler: async (input) => {
-                  await syncObservedFleetProcesses();
-                  const res = (await reg.handler(input)) as {
-                    readonly nodes: readonly FleetProcessNode[];
-                    readonly aggregate: unknown;
-                  };
-                  const scopedSid = requestPrincipalStorage.getStore()?.sessionId;
-                  if (scopedSid) {
-                    const scopedNodes = res.nodes.filter((n) => n.sessionId === scopedSid);
-                    return {
-                      nodes: scopedNodes,
-                      aggregate: computeFleetAggregateForNodes(scopedNodes),
-                    };
+                  const caller = requestPrincipalStorage.getStore();
+                  if (!isPeerPrincipal(caller)) {
+                    await syncObservedFleetProcesses();
                   }
-                  return res;
+                  return reg.handler(input);
                 },
               });
               return;
@@ -4396,14 +4667,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             if (reg.method === 'fleet.archive') {
               ctx.registerRpc({
                 ...reg,
-                handler: async (input) => {
-                  const res = (await reg.handler(input)) as { readonly nodes: readonly FleetProcessNode[] };
-                  const scopedSid = requestPrincipalStorage.getStore()?.sessionId;
-                  if (scopedSid) {
-                    return { nodes: res.nodes.filter((n) => n.sessionId === scopedSid) };
-                  }
-                  return res;
-                },
+                handler: async (input) => reg.handler(input),
               });
               return;
             }

@@ -511,6 +511,7 @@ export const AuthorityEntrySchema = z.object({
   id: z.string().min(1).max(256),
   revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   origin: StrictActorIdSchema,
+  createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   parentKey: z.string().min(1).optional(),
   parentKeys: z.array(z.string().min(1)).optional(),
   state: z.record(z.unknown()),

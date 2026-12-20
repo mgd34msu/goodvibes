@@ -95,16 +95,21 @@ function readParts(
   parts: Readonly<Record<string, BatteryItems>>,
   answers: WireAnswers,
 ): PartReadings {
+  const rawAnswers = answers && typeof answers === 'object'
+    ? (answers as Readonly<Record<string, unknown>>)
+    : undefined;
   return Object.fromEntries(
     Object.entries(parts).map(([part, items]) => {
       const batteryName = batteries[part]!.name;
       return [
         part,
         Object.fromEntries(Object.entries(items).map(([item, spec]) => {
+          const wireKey = questionKey(part, item);
+          const rawAnswer = rawAnswers && Object.hasOwn(rawAnswers, wireKey) ? rawAnswers[wireKey] : undefined;
           const bandOverride = spec.kind === 'yes-no'
             ? resolveYesNoBandForPort(port, batteryName, item, spec.band)
             : undefined;
-          return [item, readItem(spec, answers[questionKey(part, item)], bandOverride)];
+          return [item, readItem(spec, rawAnswer as Parameters<typeof readItem>[1], bandOverride)];
         })),
       ];
     }),

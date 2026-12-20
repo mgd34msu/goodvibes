@@ -155,9 +155,11 @@ function wrapApprovalTextLines(raw: string, maxWidth: number, maxLines: number):
   const out: string[] = [];
   let truncated = false;
   for (const part of redacted.split('\n')) {
-    const clean = sanitizeDisplayText(part);
-    const wrapped = clean.length > 0 ? wrapAnsiLine(clean, safeWidth) : [''];
+    const clean = sanitizeDisplayText(part).trim();
+    if (!clean) continue;
+    const wrapped = wrapAnsiLine(clean, safeWidth);
     for (const seg of wrapped) {
+      if (!seg.trim()) continue;
       if (out.length >= maxLines) {
         truncated = true;
         break;
@@ -180,9 +182,11 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const safeRiskClass = sanitizeDisplayText(approval.riskClass);
   const headerLine = `│ ${ansiWrap(theme.warning, `[${safeRiskClass}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeRiskClass.length - 4)))}`;
   const summaryWrapped = wrapApprovalTextLines(approval.summary, innerW, 8);
-  const summaryBlock = summaryWrapped.lines
-    .map((line) => `│ ${line}`)
-    .join('\n');
+  const summaryLines = summaryWrapped.lines.map((line) => `│ ${line}`);
+  if (summaryWrapped.truncated) {
+    summaryLines.push(`│ ${ansiWrap(theme.muted, '… (summary truncated)')}`);
+  }
+  const summaryBlock = summaryLines.join('\n');
   let detailBlock = '';
   if (approval.detail && approval.detail.trim().length > 0) {
     const detailWrapped = wrapApprovalTextLines(approval.detail, innerW, 20);

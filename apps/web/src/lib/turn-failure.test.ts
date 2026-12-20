@@ -26,4 +26,16 @@ describe('classifyTurnFailure', () => {
 
     expect(classifyTurnFailure('Unexpected internal failure').category).toBe('unknown');
   });
+
+  test('classifies missing API key messages without quadratic backtracking on large failed assistant payloads', () => {
+    expect(classifyTurnFailure('Error: Missing OpenAI API key for provider').category).toBe('auth');
+    expect(classifyTurnFailure('missing ANTHROPIC_API_KEY').category).toBe('auth');
+
+    const pathological = 'missing '.repeat(30_000);
+    const t0 = performance.now();
+    const res = classifyTurnFailure(pathological);
+    const elapsedMs = performance.now() - t0;
+    expect(res.category).toBe('unknown');
+    expect(elapsedMs).toBeLessThan(100);
+  });
 });

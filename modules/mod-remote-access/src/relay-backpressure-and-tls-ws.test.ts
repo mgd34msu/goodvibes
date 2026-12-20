@@ -184,8 +184,9 @@ describe('mod-remote-access: Cycle 8 hardening (#7, #8, #31, #32, #33, #52, #53)
 
     const forwardedSizes: number[] = [];
     d1.left.onBinary((frame) => { forwardedSizes.push(frame.byteLength); });
-    // Handshake first frame (<= 128B), then full default maxMessageBytes (4 MiB) frame
+    // Handshake first frame (<= 128B), daemon handshake reply, then full default maxMessageBytes (4 MiB) frame
     c1.left.sendBinary(new Uint8Array(32));
+    d1.left.sendBinary(encodeDaemonPipeFrame(c1PipeId, new Uint8Array(32)));
     c1.left.sendBinary(new Uint8Array(4 * 1024 * 1024));
     expect(c1Closed).toBe(false);
     expect(forwardedSizes).toEqual([32 + 16, 4 * 1024 * 1024 + 16]);
@@ -197,10 +198,17 @@ describe('mod-remote-access: Cycle 8 hardening (#7, #8, #31, #32, #33, #52, #53)
     bigSrv.attach(dBig.right);
     await registerManualDaemon(dBig.left, identity);
     bigSrv.attach(cBig.right);
+    let cBigPipeId = '';
     let cBigClosed = false;
+    cBig.left.onText((raw) => {
+      const f = parseRelayControlFrame(raw);
+      if (f?.type === 'connected') cBigPipeId = f.pipeId;
+    });
     cBig.left.onClose(() => { cBigClosed = true; });
     cBig.left.sendText(JSON.stringify({ type: 'connect', version: RELAY_PROTOCOL_VERSION, rid: identity.rendezvousId } satisfies RelayControlFrame));
+    expect(cBigPipeId).toHaveLength(32);
     cBig.left.sendBinary(new Uint8Array(32));
+    dBig.left.sendBinary(encodeDaemonPipeFrame(cBigPipeId, new Uint8Array(32)));
     cBig.left.sendBinary(new Uint8Array(6 * 1024 * 1024));
     expect(cBigClosed).toBe(false);
 
@@ -245,8 +253,7 @@ describe('mod-remote-access: Cycle 8 hardening (#7, #8, #31, #32, #33, #52, #53)
     expect(pGoodClosed).toBe(false);
 
     // Unauthenticated attacker pipe P_evil connects, sends 17B first frame (no daemon reply),
-    // then sends a 120 KiB burst frame pushing daemonBuffered + frameWireBytes > 192 KiB.
-    // P_evil MUST be evicted (not P_good)!
+    // then tries to send a 120 KiB burst frame -> blocked immediately by pre-handshake byte cap!
     const pEvil = createMemoryRelaySocketPair('10.0.0.11');
     let pEvilClosedReason = '';
     pEvil.left.onClose((_code, reason) => { pEvilClosedReason = reason ?? ''; });
@@ -254,7 +261,26 @@ describe('mod-remote-access: Cycle 8 hardening (#7, #8, #31, #32, #33, #52, #53)
     pEvil.left.sendText(JSON.stringify({ type: 'connect', version: RELAY_PROTOCOL_VERSION, rid: identity.rendezvousId } satisfies RelayControlFrame));
     pEvil.left.sendBinary(new Uint8Array(17));
     pEvil.left.sendBinary(new Uint8Array(120 * 1024));
-    expect(pEvilClosedReason).toBe('pipe-backpressure');
+    expect(pEvilClosedReason).toBe('message-too-large');
+    expect(pGoodClosed).toBe(false);
+    expect(bpSrv.stats().activePipes).toBe(1);
+
+    // Bursting established pipe P_burst pushes daemonBuffered + frameWireBytes > 192 KiB;
+    // P_burst (120 KiB > 100 KiB) MUST be evicted with pipe-backpressure (not P_good)!
+    const pBurst = createMemoryRelaySocketPair('10.0.0.12');
+    let pBurstPipeId = '';
+    let pBurstClosedReason = '';
+    pBurst.left.onText((raw) => {
+      const f = parseRelayControlFrame(raw);
+      if (f?.type === 'connected') pBurstPipeId = f.pipeId;
+    });
+    pBurst.left.onClose((_code, reason) => { pBurstClosedReason = reason ?? ''; });
+    bpSrv.attach(pBurst.right);
+    pBurst.left.sendText(JSON.stringify({ type: 'connect', version: RELAY_PROTOCOL_VERSION, rid: identity.rendezvousId } satisfies RelayControlFrame));
+    pBurst.left.sendBinary(new Uint8Array(32));
+    dBp.left.sendBinary(encodeDaemonPipeFrame(pBurstPipeId, new Uint8Array(32)));
+    pBurst.left.sendBinary(new Uint8Array(120 * 1024));
+    expect(pBurstClosedReason).toBe('pipe-backpressure');
     expect(pGoodClosed).toBe(false);
     expect(bpSrv.stats().activePipes).toBe(1);
   });

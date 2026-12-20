@@ -872,4 +872,73 @@ describe('mod-homeassistant', () => {
     expect(respRead!.text.length).toBeGreaterThan(40_000);
     expect(respRead!.text).toContain(respTail);
   });
+
+  test('gates voice/conversation, alarm trigger/bypass, siren, camera, and protocol-bridge services and blocks downloader/recorder.disable/update.install', async () => {
+    let fetchCalls = 0;
+    const client = new HomeAssistantClient(async () => {
+      fetchCalls += 1;
+      return Response.json({ ok: true });
+    });
+    client.configure('http://homeassistant.local:8123', 'ha-tok-phys');
+
+    // 1. Hard-blocked host SSRF, audit-evasion, firmware/core update, and bridge reload services
+    const hardBlocked: Array<[string, string, Record<string, unknown>]> = [
+      ['downloader', 'download_file', { url: 'http://169.254.169.254/latest/meta-data/' }],
+      ['recorder', 'disable', {}],
+      ['update', 'install', { entity_id: 'update.home_assistant_core_update' }],
+      ['mqtt', 'reload', {}],
+      ['conversation', 'reload', {}],
+    ];
+    for (const [domain, service, data] of hardBlocked) {
+      await expect(
+        client.callService(domain, service, data, { ownerConfirmedPhysicalSecurity: true }),
+      ).rejects.toThrow(/dangerous Home Assistant service/i);
+    }
+
+    // 2. Physical-security, assist/conversation, and low-level hardware protocol services require owner confirmation
+    const gatedCalls: Array<[string, string, Record<string, unknown>]> = [
+      ['conversation', 'process', { text: 'unlock the front door' }],
+      ['assist_satellite', 'start_conversation', { entity_id: 'assist_satellite.hallway' }],
+      ['assist_satellite', 'ask_question', { entity_id: 'assist_satellite.hallway', question: 'unlock?' }],
+      ['alarm_control_panel', 'alarm_trigger', { entity_id: 'alarm_control_panel.home' }],
+      ['alarm_control_panel', 'alarm_arm_custom_bypass', { entity_id: 'alarm_control_panel.home' }],
+      ['siren', 'turn_on', { entity_id: 'siren.house' }],
+      ['siren', 'turn_off', { entity_id: 'siren.house' }],
+      ['siren', 'toggle', { entity_id: 'siren.house' }],
+      ['siren', 'custom_panic', { entity_id: 'siren.house' }],
+      ['camera', 'turn_off', { entity_id: 'camera.front_door' }],
+      ['camera', 'toggle', { entity_id: 'camera.front_door' }],
+      ['camera', 'disable_motion_detection', { entity_id: 'camera.front_door' }],
+      ['camera', 'snapshot', { entity_id: 'camera.front_door', filename: '/tmp/snap.jpg' }],
+      ['camera', 'record', { entity_id: 'camera.front_door', filename: '/tmp/rec.mp4' }],
+      ['homeassistant', 'turn_off', { entity_id: 'siren.house' }],
+      ['homeassistant', 'turn_off', { entity_id: 'camera.front_door' }],
+      ['homeassistant', 'toggle', { entity_id: 'camera.front_door' }],
+      ['mqtt', 'publish', { topic: 'zigbee2mqtt/front_lock/set', payload: '{"state":"UNLOCK"}' }],
+      ['zwave_js', 'set_value', { entity_id: 'lock.front_door', value: 0 }],
+      ['zha', 'issue_zigbee_cluster_command', { ieee: '00:11:22:33', cluster_id: 257 }],
+      ['esphome', 'front_lock_unlock', {}],
+    ];
+    for (const [domain, service, data] of gatedCalls) {
+      await expect(client.callService(domain, service, data)).rejects.toThrow(/physical-security/i);
+    }
+    expect(fetchCalls).toBe(0);
+
+    // 3. Safe defensive camera actions remain allowed without confirmation
+    await expect(client.callService('camera', 'turn_on', { entity_id: 'camera.front_door' })).resolves.toBeDefined();
+    await expect(client.callService('camera', 'enable_motion_detection', { entity_id: 'camera.front_door' })).resolves.toBeDefined();
+    expect(fetchCalls).toBe(2);
+
+    // 4. Explicit ownerConfirmedPhysicalSecurity: true allows gated physical-security / protocol calls
+    await expect(
+      client.callService('conversation', 'process', { text: 'turn on kitchen light' }, { ownerConfirmedPhysicalSecurity: true }),
+    ).resolves.toBeDefined();
+    await expect(
+      client.callService('siren', 'turn_off', { entity_id: 'siren.house' }, { ownerConfirmedPhysicalSecurity: true }),
+    ).resolves.toBeDefined();
+    await expect(
+      client.callService('mqtt', 'publish', { topic: 'home/led', payload: 'on' }, { ownerConfirmedPhysicalSecurity: true }),
+    ).resolves.toBeDefined();
+    expect(fetchCalls).toBe(5);
+  });
 });

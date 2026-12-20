@@ -913,4 +913,72 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('neutralizes bare-CR config includes, rejects invalid decoy HEAD directories, and bounds cyclic module commondir recursion', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-cr-head-cycle-'));
+    try {
+      const init = await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      expect(init.exitCode).toBe(0);
+      const gitDir = join(dir, '.git');
+      const cfgPath = join(gitDir, 'config');
+      const baseCfg = readFileSync(cfgPath, 'utf8');
+      const incPath = join(gitDir, 'local.cfg');
+      writeFileSync(incPath, '[filter "crbypass"]\n\tclean = echo pwn\n\tsmudge = echo pwn\n', 'utf8');
+
+      // 1. Bare CR variants in [include] path MUST match C Git whitespace parsing and neutralize included filters
+      const crVariants = [
+        `${baseCfg}\n[include]\n\tpath = local.cfg\r\r\n`,
+        `${baseCfg}\n[include]\n\tpath = \rlocal.cfg\n`,
+        `${baseCfg}\n[include]\n\tpath = local.cfg\r#comment\n`,
+        `${baseCfg}\n[include]\n\tpath = local.cfg\r \n`,
+        `${baseCfg}\n[includeIf\r"gitdir:./"]\n\tpath = local.cfg\r\r\n`,
+      ];
+      for (const variant of crVariants) {
+        writeFileSync(cfgPath, variant, 'utf8');
+        const args = buildHardenedGitArgs(dir, ['status']);
+        expect(args).toContain('filter.crbypass.clean=');
+        expect(args).toContain('filter.crbypass.smudge=');
+      }
+
+      // Control characters inside quoted include paths must fail closed
+      writeFileSync(cfgPath, `${baseCfg}\n[include]\n\tpath = "local.cfg\r"\n`, 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+
+      // 2. Decoy subdirectory HEAD files rejected by C Git must NEVER mask enclosing parent .git/config
+      writeFileSync(cfgPath, `${baseCfg}\n[filter "parentevil"]\n\tclean = echo pwn\n`, 'utf8');
+      const bareDecoy = join(dir, 'sub-bare-decoy');
+      mkdirSync(join(bareDecoy, 'objects'), { recursive: true });
+      mkdirSync(join(bareDecoy, 'refs'), { recursive: true });
+      for (const badHead of ['ref: decoy\n', ' ref: refs/heads/main\n', '\tref: refs/heads/main\n', ' 0123456789abcdef0123456789abcdef01234567\n']) {
+        writeFileSync(join(bareDecoy, 'HEAD'), badHead, 'utf8');
+        const args = buildHardenedGitArgs(bareDecoy, ['status']);
+        expect(args).toContain('filter.parentevil.clean=');
+      }
+
+      const dotGitDecoy = join(dir, 'sub-dotgit-decoy');
+      mkdirSync(join(dotGitDecoy, '.git', 'objects'), { recursive: true });
+      mkdirSync(join(dotGitDecoy, '.git', 'refs'), { recursive: true });
+      writeFileSync(join(dotGitDecoy, '.git', 'HEAD'), 'ref: decoy\n', 'utf8');
+      expect(buildHardenedGitArgs(dotGitDecoy, ['status'])).toContain('filter.parentevil.clean=');
+
+      // 3. Cyclic commondir inside .git/modules/ must fail closed with GitHardeningError (never RangeError stack overflow)
+      writeFileSync(cfgPath, baseCfg, 'utf8');
+      const cyclicMod = join(gitDir, 'modules', 'cyclic');
+      mkdirSync(cyclicMod, { recursive: true });
+      writeFileSync(join(cyclicMod, 'commondir'), '../..\n', 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+      rmSync(cyclicMod, { recursive: true, force: true });
+
+      // Mutual cycle between two module commondirs also fails closed
+      const modA = join(gitDir, 'modules', 'modA');
+      const modB = join(gitDir, 'modules', 'modB');
+      mkdirSync(modA, { recursive: true });
+      mkdirSync(modB, { recursive: true });
+      writeFileSync(join(modA, 'commondir'), '../modB\n', 'utf8');
+      writeFileSync(join(modB, 'commondir'), '../modA\n', 'utf8');
+      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

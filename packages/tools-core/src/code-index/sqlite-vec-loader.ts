@@ -59,13 +59,11 @@ export function loadSqliteVecOrFallback(db: Database): VectorBackend {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (
-      /OMIT_LOAD_EXTENSION|not authorized|extension loading|cannot open shared object/i.test(msg)
-      || process.platform === 'darwin'
+      err instanceof SqliteVecPlatformUnsupportedError
+      || /OMIT_LOAD_EXTENSION|not authorized|extension loading|cannot open shared object|Cannot find module|Cannot find package|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|no such file|wrong ELF class|no suitable image|unsupported platform/i.test(msg)
     ) {
       platformRefusal = msg;
-      return 'pure-ts-cosine';
     }
-    platformRefusal = msg;
     return 'pure-ts-cosine';
   }
 }
@@ -138,5 +136,6 @@ export function topKCosineSearch(
     scored.push({ rowid: row.rowid, distance, similarity });
   }
   scored.sort((a, b) => a.distance - b.distance);
-  return scored.slice(0, Math.max(1, k));
+  const safeK = Number.isFinite(k) ? Math.max(1, Math.floor(k)) : 1;
+  return scored.slice(0, safeK);
 }

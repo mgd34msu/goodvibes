@@ -300,10 +300,11 @@ function inspectHeadFileStrict(dirPath: string): 'missing' | 'invalid' | 'valid'
     }
   }
   const prefix = probeBuf.subarray(0, bytesRead).toString('utf8');
-  const firstLine = (prefix.split(/[\r\n\0]/, 1)[0] ?? '').trim();
-  // Match C Git's `setup.c: validate_headref()` which accepts `ref: <name>` and any 40/64-hex OID
-  // prefix (ignoring trailing text on the line).
-  return /^ref:[ \t]*\S+/.test(firstLine) || /^[0-9a-f]{40}/i.test(firstLine)
+  const headText = prefix.split('\0', 1)[0] ?? '';
+  // Match C Git's `refs.c: validate_headref()` strictly: byte 0 must begin with
+  // `ref:` followed by ASCII sane_ctype whitespace (` `, `\t`, `\r`, `\n`) and `refs/`,
+  // or a 40/64-hex OID at byte 0 (without trimming leading whitespace).
+  return /^ref:[ \t\r\n]*refs\//.test(headText) || /^[0-9a-f]{40}/i.test(headText)
     ? 'valid'
     : 'invalid';
 }
@@ -318,7 +319,7 @@ function resolvePathPosixStrict(
     readonly allowHomePrefix?: boolean | undefined;
   },
 ): string | null {
-  if (!rawPath || rawPath.includes('\0')) {
+  if (!rawPath || /[\x00-\x1f\x7f]/.test(rawPath)) {
     throw new ForgeGitHardeningError(`Refusing malformed ${label}: "${rawPath}"`);
   }
   if (options.allowHomePrefix && /%\(/.test(rawPath)) {
@@ -413,7 +414,7 @@ function resolvePathPosixStrict(
           `Failed to read symlink in ${label} at "${candidate}": ${err instanceof Error ? err.message : String(err)}`,
         );
       }
-      if (!linkTarget || linkTarget.includes('\0')) {
+      if (!linkTarget || /[\x00-\x1f\x7f]/.test(linkTarget)) {
         throw new ForgeGitHardeningError(`Malformed symlink target in ${label} at "${candidate}"`);
       }
       if (process.platform !== 'win32' && linkTarget.includes('\\')) {
@@ -493,7 +494,35 @@ function resolveGitCommonDir(gitDir: string): string | null {
   return commonDir;
 }
 
-function collectModulesDirConfigFiles(gitDir: string, out: Set<string>): void {
+interface ModuleScanBudget {
+  visitedDirs: number;
+  commondirDepth: number;
+  readonly activeGitDirs: Set<string>;
+  readonly completedModulesRoots: Set<string>;
+}
+
+function createModuleScanBudget(): ModuleScanBudget {
+  return {
+    visitedDirs: 0,
+    commondirDepth: 0,
+    activeGitDirs: new Set<string>(),
+    completedModulesRoots: new Set<string>(),
+  };
+}
+
+function canonicalizeDirForCycleCheck(dirPath: string): string {
+  try {
+    return realpathSync(dirPath);
+  } catch {
+    return resolve(dirPath);
+  }
+}
+
+function collectModulesDirConfigFiles(
+  gitDir: string,
+  out: Set<string>,
+  budget: ModuleScanBudget,
+): void {
   const modulesRoot = join(gitDir, 'modules');
   let rootSt: ReturnType<typeof lstatSync>;
   try {
@@ -511,15 +540,19 @@ function collectModulesDirConfigFiles(gitDir: string, out: Set<string>): void {
     throw new ForgeGitHardeningError(`Refusing non-directory submodule modules entry at "${modulesRoot}"`);
   }
 
-  let visitedDirs = 0;
+  const realModulesRoot = canonicalizeDirForCycleCheck(modulesRoot);
+  if (budget.completedModulesRoots.has(realModulesRoot)) {
+    return;
+  }
+
   const walk = (dir: string, depth: number): void => {
     if (depth > MAX_SUBMODULE_SCAN_DEPTH) {
       throw new ForgeGitHardeningError(
         `Submodule modules directory nesting exceeded limit (${MAX_SUBMODULE_SCAN_DEPTH}) at "${dir}"`,
       );
     }
-    visitedDirs += 1;
-    if (visitedDirs > MAX_SUBMODULE_SCAN_DIRS) {
+    budget.visitedDirs += 1;
+    if (budget.visitedDirs > MAX_SUBMODULE_SCAN_DIRS) {
       throw new ForgeGitHardeningError(
         `Submodule modules directory scan exceeded limit (${MAX_SUBMODULE_SCAN_DIRS}) at "${modulesRoot}"`,
       );
@@ -546,7 +579,7 @@ function collectModulesDirConfigFiles(gitDir: string, out: Set<string>): void {
         throw new ForgeGitHardeningError(`Refusing symlink inside submodule modules directory at "${full}"`);
       }
       if (name === 'commondir' && st.isFile()) {
-        collectGitDirConfigFiles(dir, out, out);
+        collectGitDirConfigFiles(dir, out, out, budget);
       } else if ((name === 'config' || name === 'config.worktree') && st.isFile()) {
         out.add(full);
       } else if (st.isDirectory() && !SKIP_MODULE_INTERNAL_DIRS.has(name)) {
@@ -556,20 +589,40 @@ function collectModulesDirConfigFiles(gitDir: string, out: Set<string>): void {
   };
 
   walk(modulesRoot, 0);
+  budget.completedModulesRoots.add(realModulesRoot);
 }
 
-function collectGitDirConfigFiles(gitDir: string, out: Set<string>, outModuleConfigs?: Set<string>): void {
-  const moduleOut = outModuleConfigs ?? out;
-  const commonDir = resolveGitCommonDir(gitDir);
-  if (commonDir !== null) {
-    out.add(join(commonDir, 'config'));
-    out.add(join(commonDir, 'config.worktree'));
-    collectModulesDirConfigFiles(commonDir, moduleOut);
+function collectGitDirConfigFiles(
+  gitDir: string,
+  out: Set<string>,
+  outModuleConfigs?: Set<string>,
+  scanBudget?: ModuleScanBudget,
+): void {
+  const budget = scanBudget ?? createModuleScanBudget();
+  const realGitDir = canonicalizeDirForCycleCheck(gitDir);
+  if (budget.activeGitDirs.has(realGitDir)) {
+    throw new ForgeGitHardeningError(`Cyclic git commondir reference detected at "${realGitDir}"`);
   }
+  if (budget.commondirDepth > MAX_SUBMODULE_SCAN_DEPTH) {
+    throw new ForgeGitHardeningError(
+      `Git commondir nesting exceeded limit (${MAX_SUBMODULE_SCAN_DEPTH}) at "${realGitDir}"`,
+    );
+  }
+  const moduleOut = outModuleConfigs ?? out;
   out.add(join(gitDir, 'config'));
   out.add(join(gitDir, 'config.worktree'));
-  if (commonDir !== gitDir) {
-    collectModulesDirConfigFiles(gitDir, moduleOut);
+
+  budget.activeGitDirs.add(realGitDir);
+  budget.commondirDepth += 1;
+  try {
+    const commonDir = resolveGitCommonDir(gitDir);
+    if (commonDir !== null) {
+      collectGitDirConfigFiles(commonDir, out, moduleOut, budget);
+    }
+    collectModulesDirConfigFiles(gitDir, moduleOut, budget);
+  } finally {
+    budget.commondirDepth -= 1;
+    budget.activeGitDirs.delete(realGitDir);
   }
 }
 
@@ -634,6 +687,7 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
   }
   const collected = new Set<string>();
   const submoduleCollected = new Set<string>();
+  const scanBudget = createModuleScanBudget();
   let cur = startDir;
 
   while (true) {
@@ -653,7 +707,7 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
         throw new ForgeGitHardeningError(`Refusing symlinked .git entry at "${dotGit}"`);
       }
       if (st.isDirectory()) {
-        collectGitDirConfigFiles(dotGit, collected, submoduleCollected);
+        collectGitDirConfigFiles(dotGit, collected, submoduleCollected, scanBudget);
         if (isValidGitDirectory(dotGit)) {
           return {
             configFiles: [...collected],
@@ -677,7 +731,7 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
         }
         assertExistingRealDir(gitDir, 'gitdir target');
         const commonDir = resolveGitCommonDir(gitDir) ?? undefined;
-        collectGitDirConfigFiles(gitDir, collected, submoduleCollected);
+        collectGitDirConfigFiles(gitDir, collected, submoduleCollected, scanBudget);
         return {
           configFiles: [...collected],
           submoduleConfigFiles: [...submoduleCollected],
@@ -692,7 +746,7 @@ function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
 
     const bareCheck = inspectGitDirectoryStructure(cur);
     if (bareCheck.hasRepoMarkers) {
-      collectGitDirConfigFiles(cur, collected, submoduleCollected);
+      collectGitDirConfigFiles(cur, collected, submoduleCollected, scanBudget);
       if (bareCheck.isValid) {
         return {
           configFiles: [...collected],
@@ -795,7 +849,7 @@ function extractGitlinkPathsFromIndex(indexPath: string, hashSize: 20 | 32): rea
 function assertSafeSubmoduleRelPath(rawPath: string, sourceLabel: string): string {
   if (
     !rawPath
-    || rawPath.includes('\0')
+    || /[\x00-\x1f\x7f]/.test(rawPath)
     || isAbsolute(rawPath)
     || (process.platform !== 'win32' && rawPath.includes('\\'))
   ) {
@@ -945,7 +999,7 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
   const entries: ParsedConfigEntry[] = [];
 
   const skipHorizWs = (): void => {
-    while (pos < len && (text[pos] === ' ' || text[pos] === '\t')) {
+    while (pos < len && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r')) {
       pos += 1;
     }
   };
@@ -1004,7 +1058,7 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
         pos += 1;
         currentSection = section;
         currentSubsection = sub;
-      } else if (delim === ' ' || delim === '\t') {
+      } else if (delim === ' ' || delim === '\t' || delim === '\r') {
         skipHorizWs();
         if (pos >= len || text[pos] !== '"') {
           throw new ForgeGitHardeningError(`Malformed section header in "${filePath}": expected quoted subsection`);
@@ -1114,7 +1168,7 @@ function parseGitConfigStrict(rawText: string, filePath: string): readonly Parse
           }
         } else if (inQuotes && c === '\n') {
           throw new ForgeGitHardeningError(`Malformed git config in "${filePath}": unclosed quote in value`);
-        } else if (!inQuotes && (c === ' ' || c === '\t')) {
+        } else if (!inQuotes && (c === ' ' || c === '\t' || c === '\r')) {
           if (buf.length > 0 || trailingUnquotedWs.length > 0) {
             trailingUnquotedWs += c;
           }

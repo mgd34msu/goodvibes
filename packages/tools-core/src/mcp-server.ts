@@ -5,7 +5,6 @@ import { redactLocalText } from '@goodvibes/redaction';
 import { getToolJsonSchema, type ToolRegistry, type ToolRunOutput } from './index.ts';
 import {
   allowsMcpBatchRequests,
-  decodeMcpRoutingHeaderValue,
   DEFAULT_LEGACY_HANDSHAKE_VERSION,
   isSupportedMcpProtocolVersion,
   LATEST_MCP_PROTOCOL_VERSION,
@@ -14,6 +13,7 @@ import {
   MCP_PROTOCOL_VERSIONS,
   type McpProtocolVersion,
   NAMED_MCP_METHODS,
+  tryDecodeMcpRoutingHeaderValue,
   validateMcpSessionId,
 } from './mcp/protocol.ts';
 
@@ -105,6 +105,7 @@ export interface McpRequestContext {
   readonly routingMethodHeader?: string | undefined;
   readonly routingNameHeader?: string | undefined;
   readonly routingParamHeaders?: Readonly<Record<string, string>> | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 /**
@@ -118,6 +119,7 @@ export class OperatorMcpServer {
   readonly serverVersion: string;
   private readonly defaultSessionId: string;
   private readonly inFlightCalls = new Map<string, AbortController>();
+  private readonly activeSessionControllers = new Map<string, Set<AbortController>>();
   private readonly promptsByName = new Map<string, McpPromptDefinition>();
   private readonly resourcesByUri = new Map<string, McpResourceDefinition>();
 
@@ -127,6 +129,54 @@ export class OperatorMcpServer {
     this.defaultSessionId = options.sessionId ?? 'mcp-server';
     for (const p of options.prompts ?? []) this.promptsByName.set(p.name, p);
     for (const r of options.resources ?? []) this.resourcesByUri.set(r.uri, r);
+  }
+
+  /** Abort all in-flight tool executions associated with `sessionId` (e.g. on DELETE or session expiry). */
+  abortSession(sessionId: string): void {
+    const controllers = this.activeSessionControllers.get(sessionId);
+    if (controllers) {
+      this.activeSessionControllers.delete(sessionId);
+      for (const controller of [...controllers]) {
+        try {
+          controller.abort();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const prefix = `${sessionId}::`;
+    for (const [key, controller] of [...this.inFlightCalls.entries()]) {
+      if (key.startsWith(prefix)) {
+        this.inFlightCalls.delete(key);
+        try {
+          controller.abort();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /** Abort all in-flight tool executions across every session (e.g. on server shutdown). */
+  abortAll(): void {
+    for (const controllers of [...this.activeSessionControllers.values()]) {
+      for (const controller of [...controllers]) {
+        try {
+          controller.abort();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.activeSessionControllers.clear();
+    for (const controller of [...this.inFlightCalls.values()]) {
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+    }
+    this.inFlightCalls.clear();
   }
 
   private capabilitiesPayload(): Record<string, unknown> {
@@ -227,12 +277,19 @@ export class OperatorMcpServer {
       );
     }
     if (ctx?.routingMethodHeader !== undefined) {
-      const decodedMethod = decodeMcpRoutingHeaderValue(ctx.routingMethodHeader);
-      if (decodedMethod !== method) {
+      const decodedMethod = tryDecodeMcpRoutingHeaderValue(ctx.routingMethodHeader);
+      if (!decodedMethod.ok) {
         return this.fail(
           id ?? null,
           MCP_ERROR_CODES.HEADER_MISMATCH,
-          `Mcp-Method header "${decodedMethod}" does not match JSON-RPC method "${method}"`,
+          `Mcp-Method header is invalid: ${decodedMethod.reason}`,
+        );
+      }
+      if (decodedMethod.value !== method) {
+        return this.fail(
+          id ?? null,
+          MCP_ERROR_CODES.HEADER_MISMATCH,
+          `Mcp-Method header "${decodedMethod.value}" does not match JSON-RPC method "${method}"`,
         );
       }
     }
@@ -249,44 +306,72 @@ export class OperatorMcpServer {
         paramsRecord && Object.hasOwn(paramsRecord, expectedField)
           ? paramsRecord[expectedField]
           : undefined;
-      const decodedName = decodeMcpRoutingHeaderValue(ctx.routingNameHeader);
-      if (typeof bodyValue !== 'string' || decodedName !== bodyValue) {
+      const decodedName = tryDecodeMcpRoutingHeaderValue(ctx.routingNameHeader);
+      if (!decodedName.ok) {
         return this.fail(
           id ?? null,
           MCP_ERROR_CODES.HEADER_MISMATCH,
-          `Mcp-Name header "${decodedName}" does not match ${method} ${expectedField} "${String(bodyValue ?? '')}"`,
+          `Mcp-Name header is invalid: ${decodedName.reason}`,
+        );
+      }
+      if (typeof bodyValue !== 'string' || decodedName.value !== bodyValue) {
+        return this.fail(
+          id ?? null,
+          MCP_ERROR_CODES.HEADER_MISMATCH,
+          `Mcp-Name header "${decodedName.value}" does not match ${method} ${expectedField} "${String(bodyValue ?? '')}"`,
         );
       }
     }
     if (ctx?.routingParamHeaders) {
       const rec = (params && typeof params === 'object' && !Array.isArray(params) ? params : {}) as Record<string, unknown>;
+      const usesNestedArguments = method === 'tools/call' || method === 'prompts/get';
       const nestedArgs = rec['arguments'] && typeof rec['arguments'] === 'object' && !Array.isArray(rec['arguments'])
         ? (rec['arguments'] as Record<string, unknown>)
         : undefined;
-      const lookupParam = (obj: Record<string, unknown> | undefined, key: string): { readonly found: boolean; readonly value: unknown } => {
-        if (!obj) return { found: false, value: undefined };
-        if (Object.hasOwn(obj, key)) return { found: true, value: obj[key] };
+      const targetObj = usesNestedArguments ? nestedArgs : rec;
+      const lookupParam = (
+        obj: Record<string, unknown> | undefined,
+        key: string,
+      ): { readonly status: 'found'; readonly value: unknown } | { readonly status: 'missing' } | { readonly status: 'ambiguous' } => {
+        if (!obj) return { status: 'missing' };
         const lower = key.toLowerCase();
         let matchedKey: string | undefined;
         for (const candidate of Object.keys(obj)) {
           if (candidate.toLowerCase() === lower) {
-            if (matchedKey !== undefined) return { found: false, value: undefined };
+            if (matchedKey !== undefined) return { status: 'ambiguous' };
             matchedKey = candidate;
           }
         }
-        return matchedKey !== undefined ? { found: true, value: obj[matchedKey] } : { found: false, value: undefined };
+        return matchedKey !== undefined
+          ? { status: 'found', value: obj[matchedKey] }
+          : { status: 'missing' };
       };
       for (const [paramKey, rawVal] of Object.entries(ctx.routingParamHeaders)) {
-        const decodedVal = decodeMcpRoutingHeaderValue(rawVal);
-        const fromNested = lookupParam(nestedArgs, paramKey);
-        const resolved = fromNested.found ? fromNested : lookupParam(rec, paramKey);
-        const actual = resolved.found ? resolved.value : undefined;
+        const decodedVal = tryDecodeMcpRoutingHeaderValue(rawVal);
+        if (!decodedVal.ok) {
+          return this.fail(
+            id ?? null,
+            MCP_ERROR_CODES.HEADER_MISMATCH,
+            `Mcp-Param-${paramKey} header is invalid: ${decodedVal.reason}`,
+          );
+        }
+        const resolved = lookupParam(targetObj, paramKey);
+        if (resolved.status !== 'found') {
+          return this.fail(
+            id ?? null,
+            MCP_ERROR_CODES.HEADER_MISMATCH,
+            resolved.status === 'ambiguous'
+              ? `Mcp-Param-${paramKey} header matches multiple case-colliding JSON-RPC parameters`
+              : `Mcp-Param-${paramKey} header does not match JSON-RPC parameter`,
+          );
+        }
+        const actual = resolved.value;
         const actualStr = typeof actual === 'string'
           ? actual
           : typeof actual === 'number' || typeof actual === 'boolean'
             ? String(actual)
             : undefined;
-        if (actualStr === undefined || actualStr !== decodedVal) {
+        if (actualStr === undefined || actualStr !== decodedVal.value) {
           return this.fail(
             id ?? null,
             MCP_ERROR_CODES.HEADER_MISMATCH,
@@ -453,6 +538,12 @@ export class OperatorMcpServer {
       }
       const extraSecrets = this.options.secretValuesProvider?.();
       const sessionId = ctx?.sessionId ?? this.defaultSessionId;
+      if (ctx?.signal?.aborted) {
+        return this.ok(id, {
+          content: [{ type: 'text', text: 'Tool execution aborted' }],
+          isError: true,
+        });
+      }
       let policyIsolateNetwork: boolean | undefined;
       if (this.options.policyCheck) {
         try {
@@ -479,8 +570,31 @@ export class OperatorMcpServer {
         }
       }
 
+      if (ctx?.signal?.aborted) {
+        return this.ok(id, {
+          content: [{ type: 'text', text: 'Tool execution aborted' }],
+          isError: true,
+        });
+      }
+
       const callKey = id !== undefined && id !== null ? `${sessionId}::${String(id)}` : undefined;
       const controller = new AbortController();
+      const onCallerAbort = (): void => {
+        controller.abort(ctx?.signal?.reason);
+      };
+      if (ctx?.signal) {
+        if (ctx.signal.aborted) {
+          controller.abort(ctx.signal.reason);
+        } else {
+          ctx.signal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+      }
+      let sessionControllers = this.activeSessionControllers.get(sessionId);
+      if (!sessionControllers) {
+        sessionControllers = new Set();
+        this.activeSessionControllers.set(sessionId, sessionControllers);
+      }
+      sessionControllers.add(controller);
       if (callKey) this.inFlightCalls.set(callKey, controller);
       try {
         const requireOsContainment =
@@ -520,6 +634,14 @@ export class OperatorMcpServer {
         const msg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
         return this.ok(id, { content: [{ type: 'text', text: msg }], isError: true });
       } finally {
+        ctx?.signal?.removeEventListener('abort', onCallerAbort);
+        const liveSet = this.activeSessionControllers.get(sessionId);
+        if (liveSet) {
+          liveSet.delete(controller);
+          if (liveSet.size === 0) {
+            this.activeSessionControllers.delete(sessionId);
+          }
+        }
         if (callKey && this.inFlightCalls.get(callKey) === controller) {
           this.inFlightCalls.delete(callKey);
         }
@@ -863,15 +985,19 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
   const allStreams = new Set<SseStreamHandle>();
   const encoder = new TextEncoder();
 
-  const allocateStatelessSessionId = (ownerKey: string): string => {
-    const ownerHash = createHash('sha256').update(ownerKey).digest('hex').slice(0, 12);
-    return `mcp-stateless:${ownerHash}:${randomBytes(12).toString('base64url')}`;
+  // Deterministic owner-scoped stateless session ID so ExposureTracker, UntrustedContentLedger,
+  // and `notifications/cancelled` stay consistent across stateless HTTP MCP requests without
+  // unbounded per-request session/SQLite growth.
+  const resolveStatelessSessionId = (ownerKey: string): string => {
+    const ownerHash = createHash('sha256').update(ownerKey).digest('hex').slice(0, 16);
+    return `mcp-stateless:${ownerHash}`;
   };
 
   const evictExpiredSessions = (): void => {
     const now = nowFn();
     for (const [id, session] of sessions.entries()) {
       if (now - session.lastActiveAt > sessionTtlMs) {
+        core.abortSession(id);
         for (const s of [...session.streams]) s.close();
         sessions.delete(id);
       }
@@ -887,6 +1013,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     const session = sessions.get(sid);
     if (!session) return undefined;
     if (nowFn() - session.lastActiveAt > sessionTtlMs) {
+      core.abortSession(sid);
       for (const s of [...session.streams]) s.close();
       sessions.delete(sid);
       return undefined;
@@ -1177,8 +1304,11 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
             return new Response('Unknown session', { status: 404 });
           }
           currentSession.lastActiveAt = nowFn();
-          const res = await core.handleMessage(item, { sessionId: currentSession.id });
+          const res = await core.handleMessage(item, { sessionId: currentSession.id, signal: req.signal });
           if (res) replies.push(res);
+        }
+        if (!(await recheckRequestAuthorization())) {
+          return new Response('Unauthorized', { status: 401 });
         }
         if (replies.length > 0 && sessions.has(liveSession.id)) {
           const frame = `event: message\ndata: ${JSON.stringify(replies)}\n\n`;
@@ -1188,8 +1318,11 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         }
         return new Response(null, { status: 202 });
       }
-      const reply = await core.handleMessage(parsed, { sessionId: liveSession.id });
-      if (reply) {
+      const reply = await core.handleMessage(parsed, { sessionId: liveSession.id, signal: req.signal });
+      if (!(await recheckRequestAuthorization())) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      if (reply && sessions.has(liveSession.id)) {
         const frame = `event: message\ndata: ${JSON.stringify(reply)}\n\n`;
         for (const stream of [...liveSession.streams]) {
           stream.enqueue(frame);
@@ -1239,6 +1372,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       if (verHdr && verHdr !== session.protocolVersion) {
         return versionMismatchResponse(verHdr, session.protocolVersion);
       }
+      core.abortSession(session.id);
       for (const s of [...session.streams]) s.close();
       sessions.delete(session.id);
       return new Response(null, { status: 204 });
@@ -1394,7 +1528,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
           { status: 400 },
         );
       }
-      const batchSessionId = session?.id ?? allocateStatelessSessionId(ownerKey);
+      const batchSessionId = session?.id ?? resolveStatelessSessionId(ownerKey);
       const replies: JsonRpcResponse[] = [];
       for (const item of parsed) {
         if (!(await recheckRequestAuthorization())) {
@@ -1409,8 +1543,12 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         const res = await core.handleMessage(item, {
           sessionId: batchSessionId,
           protocolVersionHeader: versionHeader,
+          signal: req.signal,
         });
         if (res) replies.push(res);
+      }
+      if (!(await recheckRequestAuthorization())) {
+        return new Response('Unauthorized', { status: 401 });
       }
       if (replies.length === 0) return new Response(null, { status: 202 });
       return Response.json(replies, {
@@ -1426,14 +1564,23 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       createdSessionForInit = true;
     }
 
-    const effectiveSessionId = session?.id ?? allocateStatelessSessionId(ownerKey);
+    const effectiveSessionId = session?.id ?? resolveStatelessSessionId(ownerKey);
     const reply = await core.handleMessage(parsed, {
       sessionId: effectiveSessionId,
       protocolVersionHeader: versionHeader,
       routingMethodHeader,
       routingNameHeader,
       ...(hasRoutingParams ? { routingParamHeaders } : {}),
+      signal: req.signal,
     });
+
+    if (!(await recheckRequestAuthorization())) {
+      if (isInit && createdSessionForInit && session) {
+        core.abortSession(session.id);
+        sessions.delete(session.id);
+      }
+      return new Response('Unauthorized', { status: 401 });
+    }
 
     if (isInit && createdSessionForInit && session && (!reply || reply.error)) {
       sessions.delete(session.id);
@@ -1482,6 +1629,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     core,
     handle,
     close: () => {
+      core.abortAll();
       for (const s of [...allStreams]) s.close();
       sessions.clear();
     },

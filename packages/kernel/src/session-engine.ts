@@ -184,12 +184,13 @@ export interface PostHookOutcome {
 export interface SessionLifecycleHooks {
   readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string }) => Promise<void> | void) | undefined;
-  readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly summary: string; readonly workspaceRoot: string; readonly rawInput?: Readonly<Record<string, unknown>> | undefined }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
+  readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly riskClass?: RiskClass | undefined; readonly summary: string; readonly workspaceRoot: string; readonly rawInput?: Readonly<Record<string, unknown>> | undefined }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTool?: ((ctx: {
     readonly sessionId: string;
     readonly turnId: string;
     readonly callId: string;
     readonly toolName: string;
+    readonly riskClass?: RiskClass | undefined;
     readonly status: 'done' | 'error' | 'cancelled';
     readonly detail?: string;
     readonly error?: string;
@@ -245,6 +246,7 @@ export class SessionEngine {
     string,
     {
       readonly toolName: string;
+      readonly riskClass?: RiskClass | undefined;
       readonly callDetail?: string | undefined;
       readonly rawCommand?: string | undefined;
       readonly toolCwd?: string | undefined;
@@ -596,6 +598,7 @@ export class SessionEngine {
   ): SessionRecord {
     const existing = this.sink.getSession(sessionId);
     if (!existing) throw new Error(`Session not found: ${sessionId}`);
+    if (existing.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
     const base: SessionRecord = {
       ...existing,
       ...(patch.title !== undefined ? { title: patch.title } : {}),
@@ -720,9 +723,14 @@ export class SessionEngine {
   }
 
   editQueuedMessage(sessionId: string, itemId: string, content: string): boolean {
+    const session = this.sink.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+    const trimmed = content.trim();
+    if (!trimmed) throw new Error('Queued message content cannot be empty');
     const exists = this.sink.listQueued(sessionId).some((q) => q.id === itemId);
     if (!exists) return false;
-    this.sink.commit([{ event: { type: 'queue.edited', sessionId, itemId, content: content.trim() }, sessionId }]);
+    this.sink.commit([{ event: { type: 'queue.edited', sessionId, itemId, content: trimmed }, sessionId }]);
     return true;
   }
 
@@ -945,6 +953,7 @@ export class SessionEngine {
     const prev = this.activeToolMeta.get(tool.callId);
     this.activeToolMeta.set(tool.callId, {
       toolName: tool.toolName,
+      ...(prev?.riskClass !== undefined ? { riskClass: prev.riskClass } : {}),
       callDetail: tool.detail ?? prev?.callDetail,
       ...(prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
       ...(prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
@@ -1013,6 +1022,7 @@ export class SessionEngine {
         turnId,
         callId,
         toolName,
+        ...(meta?.riskClass !== undefined ? { riskClass: meta.riskClass } : {}),
         status,
         ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
         ...(safeError !== undefined ? { error: safeError } : {}),
@@ -1095,7 +1105,7 @@ export class SessionEngine {
 
   private isSupersededTurn(sessionId: string, turnId: string): boolean {
     const sess = this.sink.getSession(sessionId);
-    return !sess || sess.activeTurnId !== turnId;
+    return !sess || sess.status === 'closed' || sess.activeTurnId !== turnId;
   }
 
   settleTurnCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
@@ -1319,10 +1329,10 @@ export class SessionEngine {
         : typeof effectiveRawInput?.['working_dir'] === 'string' && effectiveRawInput['working_dir'].trim()
           ? effectiveRawInput['working_dir'].trim()
           : undefined;
-      if (rawCmd === undefined && rawCwd === undefined) return;
       const prev = this.activeToolMeta.get(input.callId);
       this.activeToolMeta.set(input.callId, {
         toolName: prev?.toolName ?? input.toolName,
+        riskClass: input.riskClass,
         ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
         ...(rawCmd !== undefined ? { rawCommand: rawCmd } : prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
         ...(rawCwd !== undefined ? { toolCwd: rawCwd } : prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
@@ -1340,6 +1350,7 @@ export class SessionEngine {
           sessionId: input.sessionId,
           turnId: input.turnId,
           toolName: input.toolName,
+          riskClass: input.riskClass,
           summary: input.summary,
           workspaceRoot: input.workspaceRoot,
           ...(input.rawInput ? { rawInput: input.rawInput } : {}),
@@ -1940,9 +1951,14 @@ export class SessionEngine {
     return id;
   }
 
+  /** List dead-letter outbox rows with dynamic vault secret redaction applied. */
+  listDeadLetterOutbox(limit = 50): OutboxRow[] {
+    return this.sink.listDeadLetterOutbox(limit, this.secretValuesProvider?.());
+  }
+
   /** List `process_bound` outbox rows in `'unknown'` status after an unclean daemon restart. */
   listUnknownOutboxRows(limit = 50): OutboxRow[] {
-    return this.sink.listUnknownOutboxRows(limit);
+    return this.sink.listUnknownOutboxRows(limit, this.secretValuesProvider?.());
   }
 
   /** Resolve an `'unknown'` outbox row by re-queuing (and draining) or abandoning it. */
@@ -2081,8 +2097,8 @@ export class SessionEngine {
           });
           if (this.disposed || this.sink.isClosed()) return;
           const liveAfterHook = this.sink.getSession(sessionId);
-          if (controller.signal.aborted || !liveAfterHook || liveAfterHook.activeTurnId !== turnId) {
-            if (liveAfterHook?.activeTurnId === turnId) {
+          if (controller.signal.aborted || !liveAfterHook || liveAfterHook.status === 'closed' || liveAfterHook.activeTurnId !== turnId) {
+            if (liveAfterHook && liveAfterHook.status !== 'closed' && liveAfterHook.activeTurnId === turnId) {
               this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
             }
             this.sink.markOutboxDone(row.id);
@@ -2102,7 +2118,7 @@ export class SessionEngine {
         } catch (err) {
           if (this.disposed || this.sink.isClosed()) return;
           const liveAfterErr = this.sink.getSession(sessionId);
-          if (liveAfterErr?.activeTurnId === turnId) {
+          if (liveAfterErr && liveAfterErr.status !== 'closed' && liveAfterErr.activeTurnId === turnId) {
             if (controller.signal.aborted) {
               this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
             } else {
@@ -2125,7 +2141,7 @@ export class SessionEngine {
       });
       if (this.disposed || this.sink.isClosed()) return;
       const afterExec = this.sink.getSession(sessionId);
-      if (afterExec?.activeTurnId === turnId) {
+      if (afterExec && afterExec.status !== 'closed' && afterExec.activeTurnId === turnId) {
         this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
         const accumulated = this.sink.listMessages(sessionId).find((m) => m.id === assistantMessageId)?.content ?? '';
         if (controller.signal.aborted) {
@@ -2142,7 +2158,7 @@ export class SessionEngine {
       const current = this.sink.getSession(sessionId);
       // Aborted, closed, or superseded turns must NEVER be re-queued as pending
       if (controller.signal.aborted || !current || current.status === 'closed' || current.activeTurnId !== turnId) {
-        if (controller.signal.aborted && current?.activeTurnId === turnId) {
+        if (controller.signal.aborted && current && current.status !== 'closed' && current.activeTurnId === turnId) {
           this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
           const partial = this.sink.listMessages(sessionId).find((m) => m.id === assistantMessageId)?.content ?? '';
           this.settleTurnCancelled(sessionId, turnId, assistantMessageId, partial);

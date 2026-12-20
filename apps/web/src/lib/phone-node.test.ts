@@ -802,4 +802,134 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     await expect(bindings.captureCamera!()).rejects.toThrow('hardware-frame-grab-failed');
     expect(stoppedCount).toBe(3);
   });
+
+  test('captureFrameFromStream settles on track ended and bounded timeout without leaking MediaStream tracks', async () => {
+    delete (globalThis as { ImageCapture?: unknown }).ImageCapture;
+    delete (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas;
+
+    // Case 1: Track fires 'ended' while detached <video> is stuck at readyState 0
+    let stoppedEnded = 0;
+    const trackListeners = new Map<string, Set<() => void>>();
+    const endedTrack = {
+      readyState: 'live',
+      getSettings: () => ({ width: 0, height: 0 }),
+      stop: () => { stoppedEnded += 1; },
+      addEventListener: (type: string, cb: () => void) => {
+        const set = trackListeners.get(type) ?? new Set();
+        set.add(cb);
+        trackListeners.set(type, set);
+      },
+      removeEventListener: (type: string, cb: () => void) => {
+        trackListeners.get(type)?.delete(cb);
+      },
+    };
+    let videoListenersRemoved = 0;
+    (globalThis as { navigator?: unknown }).navigator = {
+      mediaDevices: {
+        getUserMedia: async () => ({
+          getVideoTracks: () => [endedTrack],
+          getTracks: () => [endedTrack],
+        }),
+      },
+    };
+    (globalThis as { document?: unknown }).document = {
+      createElement: (tag: string) => {
+        if (tag === 'video') {
+          return {
+            muted: false,
+            playsInline: false,
+            readyState: 0,
+            videoWidth: 0,
+            videoHeight: 0,
+            srcObject: null,
+            play: () => Promise.reject(new Error('autoplay-blocked')),
+            pause: () => {},
+            addEventListener: () => {},
+            removeEventListener: () => { videoListenersRemoved += 1; },
+          };
+        }
+        return null;
+      },
+    };
+
+    const bindings = createBrowserCapabilityBindings();
+    const capturePromise = bindings.captureCamera!({ timeoutMs: 5_000 });
+    // Flush microtasks so waitForVideoReady attaches its track 'ended' listener
+    await Promise.resolve();
+    await Promise.resolve();
+    endedTrack.readyState = 'ended';
+    for (const cb of [...(trackListeners.get('ended') ?? [])]) cb();
+
+    const endedRes = await capturePromise;
+    expect(endedRes.captureUnavailableReason).toContain('zero-dimension');
+    expect(stoppedEnded).toBe(1);
+    expect(videoListenersRemoved).toBeGreaterThanOrEqual(3);
+
+    // Case 2: Detached <video> never fires any event and track never ends -> bounded timeout settles and stops tracks
+    let stoppedTimeout = 0;
+    const stalledTrack = {
+      readyState: 'live',
+      getSettings: () => ({ width: 0, height: 0 }),
+      stop: () => { stoppedTimeout += 1; },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    (globalThis as { navigator?: unknown }).navigator = {
+      mediaDevices: {
+        getUserMedia: async () => ({
+          getVideoTracks: () => [stalledTrack],
+          getTracks: () => [stalledTrack],
+        }),
+      },
+    };
+    const timeoutRes = await bindings.captureCamera!({ timeoutMs: 15 });
+    expect(timeoutRes.captureUnavailableReason).toContain('zero-dimension');
+    expect(stoppedTimeout).toBe(1);
+  });
+
+  test('PhoneNodeExecutor bounds executed map to 200 entries with LRU eviction and never retains imageDataUrl payloads', async () => {
+    const bigDataUrl = `data:image/jpeg;base64,${'X'.repeat(50_000)}`;
+    const executor = new PhoneNodeExecutor(
+      { camera: 'allow', screen: 'allow', location: 'allow', clipboard: 'allow', notify: 'allow' },
+      {
+        async captureCamera() {
+          return {
+            width: 640,
+            height: 480,
+            mimeType: 'image/jpeg',
+            byteLength: 37_500,
+            imageDataUrl: bigDataUrl,
+          };
+        },
+        async readClipboard() {
+          return 'short-text';
+        },
+      },
+      () => {},
+      [],
+    );
+
+    // Initial execution returns full imageDataUrl, while deduplicated cached entry omits imageDataUrl
+    const first = await executor.executeWork({ workId: 'cam_0', capability: 'camera' });
+    expect(first.status).toBe('completed');
+    expect(first.deduplicated).toBe(false);
+    expect((first.result as { imageDataUrl?: string }).imageDataUrl).toBe(bigDataUrl);
+
+    const dup = await executor.executeWork({ workId: 'cam_0', capability: 'camera' });
+    expect(dup.status).toBe('completed');
+    expect(dup.deduplicated).toBe(true);
+    expect((dup.result as { imageDataUrl?: string; width?: number }).imageDataUrl).toBeUndefined();
+    expect((dup.result as { width?: number }).width).toBe(640);
+
+    // Exceed MAX_EXECUTED_MARKERS (200) -> map stays bounded at 200 and evicts oldest entry
+    for (let i = 1; i <= 220; i += 1) {
+      await executor.executeWork({ workId: `clip_${i}`, capability: 'clipboard' });
+    }
+    expect(executor.getExecutedCount()).toBe(200);
+
+    // Oldest entry ('cam_0') was evicted so re-running it executes fresh instead of returning deduplicated
+    const reRun = await executor.executeWork({ workId: 'cam_0', capability: 'camera' });
+    expect(reRun.deduplicated).toBe(false);
+    expect(executor.getExecutedCount()).toBe(200);
+  });
 });

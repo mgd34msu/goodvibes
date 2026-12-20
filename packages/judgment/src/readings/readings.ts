@@ -87,11 +87,13 @@ export function readChoice<T extends ChoiceCriteria>(
   const captured = captureChoiceAnswer(answer, allowedOptions);
   const choice = captured.choice as keyof T & string;
   const optionBand = band.perOption && Object.hasOwn(band.perOption, choice) ? band.perOption[choice] : undefined;
+  const selectedProb = Object.hasOwn(captured.probabilities, choice) ? captured.probabilities[choice]! : 0;
+  const effectiveConfidence = Math.min(captured.confidence, selectedProb);
   return {
     kind: 'choice',
     choice,
     probabilities: captured.probabilities as Readonly<Record<keyof T & string, number>>,
-    ...confident(captured.confidence, optionBand ?? band),
+    ...confident(effectiveConfidence, optionBand ?? band),
   };
 }
 

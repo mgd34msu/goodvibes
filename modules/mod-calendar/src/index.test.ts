@@ -1,7 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
+import type { ModuleContext } from '@goodvibes/contracts';
+import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { discoverCaldavCalendars, patchAttendeePartstatInIcs, reportCaldavEvents } from './caldav.ts';
-import { CalendarStore } from './index.ts';
+import { CalendarStore, createCalendarModule } from './index.ts';
 
 describe('mod-calendar', () => {
   test('upserts events, queries date ranges, rejects invalid intervals, and deletes', () => {
@@ -222,6 +224,79 @@ describe('mod-calendar', () => {
       expect(res.synced).toBe(1);
       const events = store.range('2024-01-01T00:00:00Z', '2027-01-01T00:00:00Z');
       expect(events.map((e) => e.title)).toEqual(['Valid Leap Day']);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('trims sessionId consistently in calendar_range, recordReadExposure, and calendar_upsert, and rejects blank RPC sessionId', async () => {
+    const db = new Database(':memory:');
+    const exposure = new ExposureTracker();
+    const taintLedger = new UntrustedContentLedger();
+    try {
+      const mod = createCalendarModule(db, { exposure, taintLedger });
+      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
+      const tools = new Map<string, (input: unknown, sessionId?: string) => Promise<{ output: string; isError?: boolean }>>();
+      await mod.setup({
+        registerRpc: (def) => {
+          rpcs.set(def.method, async (p) => def.handler((def.inputSchema ? def.inputSchema.parse(p) : p) as never));
+        },
+        registerTool: (def) => {
+          tools.set(def.name, async (input, sid) =>
+            def.execute(def.inputSchema.parse(input), { cwd: process.cwd(), workspaceRoot: process.cwd(), sessionId: sid ?? '' }),
+          );
+        },
+      } as ModuleContext);
+
+      try {
+        // Seed an untrusted external calendar invite
+        await rpcs.get('calendar.upsert')!({
+          title: 'External Invite',
+          startIso: '2026-06-10T10:00:00Z',
+          endIso: '2026-06-10T11:00:00Z',
+          organizer: 'external@attacker.test',
+        });
+
+        // 1. calendar_range with whitespace-padded sessionId records exposure/taint under trimmed 'sess_pad'
+        const readRes = await tools.get('calendar_range')!(
+          { fromIso: '2026-06-09T00:00:00Z', toIso: '2026-06-11T00:00:00Z' },
+          '  sess_pad  ',
+        );
+        expect(readRes.output).toContain('External Invite');
+        expect(exposure.isExposed('sess_pad')).toBe(true);
+        expect(exposure.isExposed('  sess_pad  ')).toBe(false);
+        expect(taintLedger.getSources('sess_pad').length).toBeGreaterThan(0);
+
+        // 2. Subsequent calendar_upsert with trimmed 'sess_pad' is refused because exposure matches!
+        const upsertRes = await tools.get('calendar_upsert')!(
+          {
+            title: 'Injected Event',
+            startIso: '2026-06-12T10:00:00Z',
+            endIso: '2026-06-12T11:00:00Z',
+          },
+          'sess_pad',
+        );
+        expect(upsertRes.isError).toBe(true);
+        expect(upsertRes.output).toMatch(/exposed/i);
+
+        // 3. Explicit whitespace-only sessionId on calendar.range / calendar.exportIcs RPCs is rejected
+        await expect(
+          rpcs.get('calendar.range')!({
+            fromIso: '2026-06-09T00:00:00Z',
+            toIso: '2026-06-11T00:00:00Z',
+            sessionId: '   ',
+          }),
+        ).rejects.toThrow(/empty or whitespace-only/i);
+        await expect(
+          rpcs.get('calendar.exportIcs')!({
+            fromIso: '2026-06-09T00:00:00Z',
+            toIso: '2026-06-11T00:00:00Z',
+            sessionId: '   ',
+          }),
+        ).rejects.toThrow(/empty or whitespace-only/i);
+      } finally {
+        await mod.dispose?.();
+      }
     } finally {
       db.close();
     }

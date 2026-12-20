@@ -76,10 +76,41 @@ export function encodeMcpRoutingHeaderValue(value: string): string {
   return `=?base64?${Buffer.from(value, 'utf8').toString('base64')}?=`;
 }
 
+const STRICT_MCP_BASE64_HEADER_RE = /^=\?base64\?([A-Za-z0-9+/]*={0,2})\?=$/;
+const FATAL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+export function tryDecodeMcpRoutingHeaderValue(
+  headerVal: string,
+): { readonly ok: true; readonly value: string } | { readonly ok: false; readonly reason: string } {
+  const trimmed = headerVal.trim();
+  if (!trimmed.startsWith('=?base64?')) {
+    return { ok: true, value: headerVal };
+  }
+  const m = STRICT_MCP_BASE64_HEADER_RE.exec(trimmed);
+  if (!m) {
+    return { ok: false, reason: 'Malformed base64 routing header syntax' };
+  }
+  const b64 = m[1]!;
+  if (b64.length % 4 !== 0) {
+    return { ok: false, reason: 'Base64 routing header length must be a multiple of 4' };
+  }
+  const bytes = Buffer.from(b64, 'base64');
+  if (bytes.toString('base64') !== b64) {
+    return { ok: false, reason: 'Non-canonical base64 encoding in routing header' };
+  }
+  try {
+    return { ok: true, value: FATAL_UTF8_DECODER.decode(bytes) };
+  } catch {
+    return { ok: false, reason: 'Invalid UTF-8 bytes in base64 routing header' };
+  }
+}
+
 export function decodeMcpRoutingHeaderValue(headerVal: string): string {
-  const m = /^=\?base64\?([A-Za-z0-9+/=]+)\?=$/.exec(headerVal.trim());
-  if (!m) return headerVal;
-  return Buffer.from(m[1]!, 'base64').toString('utf8');
+  const decoded = tryDecodeMcpRoutingHeaderValue(headerVal);
+  if (!decoded.ok) {
+    throw new Error(decoded.reason);
+  }
+  return decoded.value;
 }
 
 function setHeaderCaseInsensitive(headers: Record<string, string>, name: string, value: string): void {

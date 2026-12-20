@@ -12,6 +12,7 @@ import {
   type ShellWord,
 } from './shell-ast/tokenizer.ts';
 import {
+  ANCESTOR_TARGET_CMD_NAMES,
   AWK_COMMANDS,
   buildShellAssignedVarMap,
   CONTAINER_RUNTIMES,
@@ -1040,8 +1041,16 @@ function checkWalkedProgram(
         const a = prog.args[ui]!;
         const w = prog.words[ui + 1];
         if (!afterOpts && (a === '--' || a === '-')) { afterOpts = true; continue; }
-        if (!afterOpts && a.startsWith('-')) continue;
+        if (!afterOpts && a.startsWith('-')) {
+          if (w?.built || /[$`]/.test(a)) {
+            return { reachesProduct: true, reason: `Command passes dynamic option "${a}" to unset.` };
+          }
+          continue;
+        }
         afterOpts = true;
+        if (w?.built || /[$`]/.test(a)) {
+          return { reachesProduct: true, reason: `Command passes dynamic variable target "${a}" to unset.` };
+        }
         if (subscriptWritesProtected(a, w?.raw)) {
           return { reachesProduct: true, reason: `Command array subscript "${a}" in unset writes a protected or dynamic variable.` };
         }
@@ -1070,15 +1079,15 @@ function checkWalkedProgram(
       if (sbHit) return sbHit;
     }
     if (REMOTE_SHELLS.has(name)) {
-      const remoteHit = checkRemoteShellArgs(name, prog.args, localHostNames);
+      const remoteHit = checkRemoteShellArgs(name, prog.args, localHostNames, argBuiltFlags);
       if (remoteHit) return remoteHit;
     }
     if (name === 'rsync') {
-      const rsyncHit = checkRsyncArgs(prog.args, localHostNames);
+      const rsyncHit = checkRsyncArgs(prog.args, localHostNames, argBuiltFlags);
       if (rsyncHit) return rsyncHit;
     }
     if (TAR_COMMANDS.has(name)) {
-      const tarHit = checkTarArgs(prog.args, localHostNames);
+      const tarHit = checkTarArgs(prog.args, localHostNames, argBuiltFlags);
       if (tarHit) return tarHit;
     }
     if (name === 'bunx') {
@@ -1090,7 +1099,7 @@ function checkWalkedProgram(
       if (pkgRunnerHit) return pkgRunnerHit;
     }
     if (name === 'git') {
-      const gitHit = checkGitExecArgs(prog.args);
+      const gitHit = checkGitExecArgs(prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, assignedValues);
       if (gitHit) return gitHit;
     }
     if (AWK_COMMANDS.has(name)) {
@@ -1101,7 +1110,7 @@ function checkWalkedProgram(
       const sedHit = checkSedArgs(prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, writeState, assignedValues);
       if (sedHit) return sedHit;
     }
-    const buildRunHit = checkUnsandboxedBuildRun(name, prog.args, unsandboxed);
+    const buildRunHit = checkUnsandboxedBuildRun(name, prog.args, unsandboxed, argBuiltFlags);
     if (buildRunHit) return buildRunHit;
     const inlineHit = checkInlineInterpreterArgs(name, prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, unsandboxed);
     if (inlineHit) return inlineHit;
@@ -1153,8 +1162,16 @@ function checkWalkedProgram(
   }
 
   const isRecursiveFlagGated =
-    programNamesToCheck.some((n) => FLAG_GATED_RECURSIVE_CMDS.has(n)) && hasRecursiveFlag(prog.args);
+    programNamesToCheck.some((n) => FLAG_GATED_RECURSIVE_CMDS.has(n)) && hasRecursiveFlag(prog.args, argBuiltFlags);
   const isRecursiveSeg = programNamesToCheck.some((n) => RECURSIVE_SEARCH_CMD_NAMES.has(n)) || isRecursiveFlagGated;
+  const isAncestorTargetCmd = isRecursiveSeg || programNamesToCheck.some((n) => ANCESTOR_TARGET_CMD_NAMES.has(n));
+  const NON_FILE_OPERAND_BUILTINS: ReadonlySet<string> = new Set([
+    'echo', 'printf', 'true', 'false', ':', 'exit', 'return', 'break', 'continue',
+    'shift', 'sleep', 'export', 'declare', 'typeset', 'local', 'readonly', 'unset',
+    'set', 'shopt', 'alias', 'unalias', 'read', 'mapfile', 'readarray', 'let', 'trap', 'wait',
+    'test', '[', '[[', 'cd', 'pushd', 'popd', 'env',
+  ]);
+  const isFileTakingCmd = !programNamesToCheck.every((n) => NON_FILE_OPERAND_BUILTINS.has(n));
 
   for (const r of prog.redirects) {
     const target = r.target.value;
@@ -1162,14 +1179,14 @@ function checkWalkedProgram(
     if (PRODUCT_HOME_LITERAL_RE.test(target)) {
       return { reachesProduct: true, reason: `Command redirection "${target}" reaches GoodVibes state directory.` };
     }
-    if (shellPathCandidateReachesHomes(target, cmdBase, gvHomes, homeDir, isRecursiveSeg, r.target.built, assignedValues)) {
+    if (shellPathCandidateReachesHomes(target, cmdBase, gvHomes, homeDir, isAncestorTargetCmd, r.target.built, assignedValues, true)) {
       return { reachesProduct: true, reason: `Command redirection "${target}" reaches GoodVibes state directory.` };
     }
   }
 
   const containerRuntime = programNamesToCheck.find((n) => CONTAINER_RUNTIMES.has(n));
   if (containerRuntime) {
-    const mountHit = checkContainerBindMounts(prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, containerRuntime);
+    const mountHit = checkContainerBindMounts(prog.args, cmdBase, homeDir, gvHomes, argBuiltFlags, containerRuntime, assignedValues);
     if (mountHit) return mountHit;
   }
 
@@ -1188,7 +1205,7 @@ function checkWalkedProgram(
     }
     for (const clean of extractArgPathCandidates(arg)) {
       if (!clean) continue;
-      if (shellPathCandidateReachesHomes(clean, cmdBase, gvHomes, homeDir, isRecursiveSeg, argBuilt, assignedValues)) {
+      if (shellPathCandidateReachesHomes(clean, cmdBase, gvHomes, homeDir, isAncestorTargetCmd, argBuilt, assignedValues, isFileTakingCmd)) {
         return { reachesProduct: true, reason: `Command argument "${clean}" reaches GoodVibes state directory.` };
       }
     }
@@ -1206,6 +1223,42 @@ function checkWalkedProgram(
   return null;
 }
 
+function extractRawInputEnvMap(
+  rawInput?: Readonly<Record<string, unknown>>,
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  if (!rawInput) return merged;
+  const collectEnvObj = (obj: unknown): void => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
+        merged[k] = v;
+      }
+    }
+  };
+  const visit = (obj: Readonly<Record<string, unknown>>, depth: number): void => {
+    if (depth > 3) return;
+    collectEnvObj(obj['env']);
+    collectEnvObj(obj['environment']);
+    const cmds = obj['commands'];
+    if (Array.isArray(cmds)) {
+      for (const item of cmds) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          visit(item as Readonly<Record<string, unknown>>, depth + 1);
+        }
+      }
+    }
+    for (const nestedKey of ['metadata', 'subject'] as const) {
+      const nested = obj[nestedKey];
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        visit(nested as Readonly<Record<string, unknown>>, depth + 1);
+      }
+    }
+  };
+  visit(rawInput, 0);
+  return merged;
+}
+
 /**
  * Inspect a tool call / shell command to determine whether it reaches GoodVibes's own binaries,
  * configuration/database/secrets home, or executes host-escape mechanisms capable of touching them.
@@ -1215,7 +1268,11 @@ export function reachesProductPastGate(
   input: ProductReachInput,
   expandedCommands?: readonly string[],
 ): ProductReachResult {
-  const env = input.env ?? process.env;
+  const rawInputEnv = extractRawInputEnvMap(input.rawInput);
+  const env: Readonly<Record<string, string | undefined>> =
+    Object.keys(rawInputEnv).length > 0
+      ? { ...(input.env ?? process.env), ...rawInputEnv }
+      : (input.env ?? process.env);
   const unsandboxed = input.sandboxed !== true;
   const homeDir = env['HOME']?.trim() || homedir();
   const gvHomes = input.goodvibesHomes && input.goodvibesHomes.length > 0
@@ -1619,29 +1676,33 @@ export function reachesProductPastGate(
           );
           if (sbHit) return sbHit;
         }
+        const fallbackRawRest = unwrapped.restAfterHead.split(/\s+/).filter(Boolean);
+        const fallbackRestBuilt = fallbackRawRest.map((t) => !(t.startsWith("'") && t.endsWith("'")) && /[$`]/.test(t));
         if (REMOTE_SHELLS.has(unwrapped.headBase)) {
           const remoteHit = checkRemoteShellArgs(
             unwrapped.headBase,
-            unwrapped.restAfterHead.split(/\s+/).filter(Boolean),
+            fallbackRawRest,
             localHostNames,
+            fallbackRestBuilt,
           );
           if (remoteHit) return remoteHit;
         }
         if (unwrapped.headBase === 'rsync') {
-          const rsyncHit = checkRsyncArgs(unwrapped.restAfterHead.split(/\s+/).filter(Boolean), localHostNames);
+          const rsyncHit = checkRsyncArgs(fallbackRawRest, localHostNames, fallbackRestBuilt);
           if (rsyncHit) return rsyncHit;
         }
         if (TAR_COMMANDS.has(unwrapped.headBase)) {
-          const tarHit = checkTarArgs(unwrapped.restAfterHead.split(/\s+/).filter(Boolean), localHostNames);
+          const tarHit = checkTarArgs(fallbackRawRest, localHostNames, fallbackRestBuilt);
           if (tarHit) return tarHit;
         }
         if (unwrapped.headBase === 'bunx') {
           const bunxHit = checkBunXArgs(
             'bunx',
-            unwrapped.restAfterHead.split(/\s+/).filter(Boolean),
+            fallbackRawRest,
             cmdBase,
             homeDir,
             gvHomes,
+            fallbackRestBuilt,
           );
           if (bunxHit) return bunxHit;
         }
@@ -1654,34 +1715,43 @@ export function reachesProductPastGate(
         ) {
           const pkgRunnerHit = checkPackageRunnerArgs(
             unwrapped.headBase,
-            unwrapped.restAfterHead.split(/\s+/).filter(Boolean),
+            fallbackRawRest,
             cmdBase,
             homeDir,
             gvHomes,
+            fallbackRestBuilt,
           );
           if (pkgRunnerHit) return pkgRunnerHit;
         }
         const buildRunFallbackHit = checkUnsandboxedBuildRun(
           unwrapped.headBase,
-          unwrapped.restAfterHead.split(/\s+/).filter(Boolean),
+          fallbackRawRest,
           unsandboxed,
+          fallbackRestBuilt,
         );
         if (buildRunFallbackHit) return buildRunFallbackHit;
         if (isInlineInterpreterName(unwrapped.headBase)) {
           const inlineHit = checkInlineInterpreterArgs(
             unwrapped.headBase,
-            unwrapped.restAfterHead.split(/\s+/).filter(Boolean),
+            fallbackRawRest,
             cmdBase,
             homeDir,
             gvHomes,
-            undefined,
+            fallbackRestBuilt,
             unsandboxed,
           );
           if (inlineHit) return inlineHit;
         }
         if (unwrapped.headBase === 'git') {
+          const rawGitArgs = unwrapped.restAfterHead.split(/\s+/).filter(Boolean);
+          const gitBuilt = rawGitArgs.map((t) => !(t.startsWith("'") && t.endsWith("'")) && /[$`]/.test(t));
           const gitHit = checkGitExecArgs(
-            unwrapped.restAfterHead.split(/\s+/).filter(Boolean).map((t) => t.replace(/^["']|["']$/g, '')),
+            rawGitArgs.map((t) => t.replace(/^["']|["']$/g, '')),
+            cmdBase,
+            homeDir,
+            gvHomes,
+            gitBuilt,
+            fallbackAssignedValues,
           );
           if (gitHit) return gitHit;
         }
@@ -1690,9 +1760,12 @@ export function reachesProductPastGate(
         const rawTokens = normalizedSeg.split(/\s+/).filter(Boolean);
         const headIdx = rawTokens.findIndex((t) => basename(t.replace(/^["']|["']$/g, '')).toLowerCase() === unwrapped.headBase);
         const argsAfterHead = headIdx >= 0 ? rawTokens.slice(headIdx + 1) : rawTokens.slice(1);
+        const argsAfterHeadBuilt = argsAfterHead.map((t) => !(t.startsWith("'") && t.endsWith("'")) && /[$`]/.test(t));
         const isRecursiveFlagGated =
-          FLAG_GATED_RECURSIVE_CMDS.has(unwrapped.headBase) && hasRecursiveFlag(argsAfterHead);
+          FLAG_GATED_RECURSIVE_CMDS.has(unwrapped.headBase) && hasRecursiveFlag(argsAfterHead, argsAfterHeadBuilt);
         const isRecursiveSeg = RECURSIVE_SEARCH_CMD_NAMES.has(unwrapped.headBase) || isRecursiveFlagGated;
+        const isAncestorTargetSeg = isRecursiveSeg || ANCESTOR_TARGET_CMD_NAMES.has(unwrapped.headBase);
+        const isFileTakingSeg = !OPAQUE_CWD_NON_PATH_BUILTINS.has(unwrapped.headBase) && unwrapped.headBase !== 'env';
         const recCmd = isRecursiveSeg ? unwrapped.headBase : '';
 
         for (let i = 0; i < rawTokens.length; i += 1) {
@@ -1708,7 +1781,7 @@ export function reachesProductPastGate(
             : extractArgPathCandidates(rawTok);
           for (const clean of candidatesToCheck) {
             if (!clean) continue;
-            if (shellPathCandidateReachesHomes(clean, cmdBase, gvHomes, homeDir, isRecursiveSeg, undefined, fallbackAssignedValues)) {
+            if (shellPathCandidateReachesHomes(clean, cmdBase, gvHomes, homeDir, isAncestorTargetSeg, undefined, fallbackAssignedValues, wasRedir || isFileTakingSeg)) {
               return { reachesProduct: true, reason: `Command argument "${clean}" reaches GoodVibes state directory.` };
             }
           }

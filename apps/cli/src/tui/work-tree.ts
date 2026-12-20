@@ -597,6 +597,7 @@ export interface WorkTreeKeyAction {
   readonly openAgentId?: string | undefined;
   readonly openProcessId?: string | undefined;
   readonly scrollToRow?: number | undefined;
+  readonly statusNotice?: string | undefined;
 }
 
 /**
@@ -744,14 +745,26 @@ export class WorkTreeFocusController {
       }
       return { handled: true };
     }
-    if (key.name === 'y' && !key.ctrl && !key.alt && current) {
-      return { handled: true, copyBlock: current };
+    if (key.name === 'y' && !key.ctrl && !key.alt) {
+      if (current) return { handled: true, copyBlock: current };
+      return {
+        handled: true,
+        statusNotice: 'Focused Work Tree bead was evicted — press ↑/↓ to select another bead or Esc to exit',
+      };
     }
-    if (key.name === 's' && !key.ctrl && !key.alt && current) {
-      return { handled: true, saveBlock: current };
+    if (key.name === 's' && !key.ctrl && !key.alt) {
+      if (current) return { handled: true, saveBlock: current };
+      return {
+        handled: true,
+        statusNotice: 'Focused Work Tree bead was evicted — press ↑/↓ to select another bead or Esc to exit',
+      };
     }
-    if (key.name === 'b' && !key.ctrl && !key.alt && current) {
-      return { handled: true, bookmarkBlock: current };
+    if (key.name === 'b' && !key.ctrl && !key.alt) {
+      if (current) return { handled: true, bookmarkBlock: current };
+      return {
+        handled: true,
+        statusNotice: 'Focused Work Tree bead was evicted — press ↑/↓ to select another bead or Esc to exit',
+      };
     }
 
     // Any other key immediately leaves work-tree focus and passes straight through to the composer

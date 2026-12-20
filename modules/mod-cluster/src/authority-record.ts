@@ -98,6 +98,7 @@ const ALLOWED_AUTHORITY_ENTRY_KEYS: ReadonlySet<string> = new Set([
   'id',
   'revision',
   'origin',
+  'createdAt',
   'state',
   'revoked',
   'parentKey',
@@ -244,6 +245,14 @@ export function isValidAuthorityEntry(value: unknown): value is AuthorityEntry {
     return false;
   }
   if (typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision) || value.revision < 1) {
+    return false;
+  }
+  if (
+    value.createdAt !== undefined &&
+    (typeof value.createdAt !== 'number' ||
+      !Number.isSafeInteger(value.createdAt) ||
+      value.createdAt < 0)
+  ) {
     return false;
   }
   if (!isValidAuthorityActorId(value.origin)) {
@@ -501,6 +510,7 @@ export interface AuthorityEntry {
   readonly id: string;
   readonly revision: number;
   readonly origin: string;
+  readonly createdAt?: number | undefined; // immutable creation wall-clock ms (earliest-wins across merges) for compaction horizon enforcement
   readonly parentKey?: string | undefined; // canonical primary `${parentKind}:${parentId}` for cascade checks
   readonly parentKeys?: readonly string[] | undefined; // grow-only union of all bound parent keys when >1 distinct parents exist
   readonly state: Record<string, unknown>;
@@ -558,6 +568,7 @@ function applyCanonicalParents(entry: AuthorityEntry, sortedParents: readonly st
     id: entry.id,
     revision: entry.revision,
     origin: entry.origin,
+    ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
     ...(nextParentKey !== undefined ? { parentKey: nextParentKey } : {}),
     ...(nextParentKeys !== undefined ? { parentKeys: nextParentKeys } : {}),
     state: entry.state,
@@ -590,12 +601,30 @@ export function mergeAuthorityEntry(a: AuthorityEntry, b: AuthorityEntry): Autho
     throw new Error(`Cannot merge distinct authority entries ${a.kind}:${a.id} vs ${b.kind}:${b.id}`);
   }
   const winner = compareEntryVersion(a, b) >= 0 ? a : b;
+  const mergedCreatedAt =
+    a.createdAt !== undefined && b.createdAt !== undefined
+      ? Math.min(a.createdAt, b.createdAt)
+      : (a.createdAt ?? b.createdAt);
+  const winnerWithCreatedAt: AuthorityEntry =
+    winner.createdAt === mergedCreatedAt
+      ? winner
+      : {
+          kind: winner.kind,
+          id: winner.id,
+          revision: winner.revision,
+          origin: winner.origin,
+          ...(mergedCreatedAt !== undefined ? { createdAt: mergedCreatedAt } : {}),
+          ...(winner.parentKey !== undefined ? { parentKey: winner.parentKey } : {}),
+          ...(winner.parentKeys !== undefined ? { parentKeys: winner.parentKeys } : {}),
+          state: winner.state,
+          ...(winner.revoked !== undefined ? { revoked: winner.revoked } : {}),
+        };
   const mergedSet = new Set<string>(collectEntryParentKeys(a));
   for (const pk of collectEntryParentKeys(b)) {
     mergedSet.add(pk);
   }
   const mergedParents = [...mergedSet].sort();
-  return applyCanonicalParents(winner, mergedParents);
+  return applyCanonicalParents(winnerWithCreatedAt, mergedParents);
 }
 
 function isEntryKeyEffectivelyRevoked(
@@ -652,6 +681,7 @@ export function issueAuthorityEntry(
     readonly kind: AuthorityKind;
     readonly id: string;
     readonly origin: string;
+    readonly createdAt?: number | undefined;
     readonly parentKey?: string | undefined;
     readonly state: Record<string, unknown>;
   },
@@ -718,11 +748,18 @@ export function issueAuthorityEntry(
   }
   const nextParentKey = resolvedParents[0];
   const nextParentKeys = resolvedParents.length > 1 ? resolvedParents : undefined;
+  const resolvedCreatedAt =
+    existing?.createdAt !== undefined
+      ? existing.createdAt
+      : input.createdAt !== undefined && Number.isSafeInteger(input.createdAt) && input.createdAt >= 0
+        ? input.createdAt
+        : undefined;
   const next: AuthorityEntry = {
     kind: input.kind,
     id: input.id,
     revision: (existing?.revision ?? 0) + 1,
     origin: input.origin,
+    ...(resolvedCreatedAt !== undefined ? { createdAt: resolvedCreatedAt } : {}),
     ...(nextParentKey !== undefined ? { parentKey: nextParentKey } : {}),
     ...(nextParentKeys !== undefined ? { parentKeys: nextParentKeys } : {}),
     state: input.state,
@@ -753,11 +790,18 @@ export function revokeAuthorityEntry(
   const removedUnder =
     (input.removedUnder !== undefined && input.removedUnder.length > 0 ? input.removedUnder : undefined) ??
     existing?.revoked?.removedUnder;
+  const resolvedCreatedAt =
+    existing?.createdAt !== undefined
+      ? existing.createdAt
+      : Number.isSafeInteger(input.at) && input.at >= 0
+        ? input.at
+        : undefined;
   const next: AuthorityEntry = {
     kind: input.kind,
     id: input.id,
     revision: nextRevision,
     origin: input.origin,
+    ...(resolvedCreatedAt !== undefined ? { createdAt: resolvedCreatedAt } : {}),
     ...(nextParentKey !== undefined ? { parentKey: nextParentKey } : {}),
     ...(nextParentKeys !== undefined ? { parentKeys: nextParentKeys } : {}),
     state: existing?.state ?? {},
@@ -943,6 +987,7 @@ export function compactAuthorityWithStats(
   let compactedCount = 0;
   let maxCompactedRevokedAt = 0;
   let maxCompactedObservedAt = 0;
+  let maxCompactedCreatedAt = 0;
   for (const [key, entry] of Object.entries(doc.entries)) {
     if (
       entry.revoked &&
@@ -970,11 +1015,14 @@ export function compactAuthorityWithStats(
       if (observedAt !== undefined && observedAt > maxCompactedObservedAt) {
         maxCompactedObservedAt = observedAt;
       }
+      if (entry.createdAt !== undefined && entry.createdAt > maxCompactedCreatedAt) {
+        maxCompactedCreatedAt = entry.createdAt;
+      }
       continue;
     }
     kept[key] = entry;
   }
-  const maxCompactedAt = Math.max(maxCompactedRevokedAt, maxCompactedObservedAt);
+  const maxCompactedAt = Math.max(maxCompactedRevokedAt, maxCompactedObservedAt, maxCompactedCreatedAt);
   const recommendedHorizonMs =
     compactedCount > 0 ? Math.min(Number.MAX_SAFE_INTEGER - 1, maxCompactedAt + skewMarginMs) : 0;
   return {
@@ -1154,6 +1202,7 @@ export function verifyAndApplyAuthorityDelta(params: {
   readonly unsealedKeyEpoch?: SealedKeyEpochMaterial | undefined;
   readonly newlyRevokedMembers?: readonly string[] | undefined;
   readonly rollbackViolations?: readonly AuthorityRollbackViolation[] | undefined;
+  readonly skippedCompactedKeys?: readonly string[] | undefined;
   readonly reason?: string | undefined;
 } {
   if (
@@ -1382,7 +1431,14 @@ export function verifyAndApplyAuthorityDelta(params: {
       ? [...params.delta.entries, ...unsealedSensitiveEntries]
       : params.delta.entries;
 
+  const hasLocalHorizon =
+    typeof params.localCompactionHorizonMs === 'number' &&
+    Number.isSafeInteger(params.localCompactionHorizonMs) &&
+    params.localCompactionHorizonMs > 0;
   const seenIncomingKeys = new Set<string>();
+  const mergeableIncomingEntries: AuthorityEntry[] = [];
+  const mergeableIncomingKeys = new Set<string>();
+  const skippedCompactedKeys: string[] = [];
   for (const incoming of allIncomingEntries) {
     const key = authorityEntryKey(incoming.kind, incoming.id);
     if (seenIncomingKeys.has(key)) {
@@ -1393,6 +1449,18 @@ export function verifyAndApplyAuthorityDelta(params: {
       };
     }
     seenIncomingKeys.add(key);
+    if (
+      params.nowMs !== undefined &&
+      Number.isFinite(params.nowMs) &&
+      incoming.createdAt !== undefined &&
+      incoming.createdAt > params.nowMs + MAX_AUTHORITY_CLOCK_SKEW_MS
+    ) {
+      return {
+        ok: false,
+        doc: params.doc,
+        reason: `Authority entry "${incoming.kind}:${incoming.id}" createdAt exceeds allowed future clock skew`,
+      };
+    }
     if (
       params.nowMs !== undefined &&
       Number.isFinite(params.nowMs) &&
@@ -1408,7 +1476,22 @@ export function verifyAndApplyAuthorityDelta(params: {
     const existing = Object.prototype.hasOwnProperty.call(params.doc.entries, key)
       ? params.doc.entries[key]
       : undefined;
-    if (!existing) continue;
+    if (!existing) {
+      if (hasLocalHorizon && !NON_COMPACTABLE_AUTHORITY_KINDS.has(incoming.kind)) {
+        const horizon = params.localCompactionHorizonMs!;
+        const predatesHorizon =
+          incoming.revoked !== undefined
+            ? incoming.revoked.at <= horizon
+            : incoming.createdAt === undefined || incoming.createdAt <= horizon;
+        if (predatesHorizon) {
+          skippedCompactedKeys.push(key);
+          continue;
+        }
+      }
+      mergeableIncomingEntries.push(incoming);
+      mergeableIncomingKeys.add(key);
+      continue;
+    }
     const existingParents = collectEntryParentKeys(existing);
     const incomingParents = collectEntryParentKeys(incoming);
     const addsNewParent = incomingParents.some((p) => !existingParents.includes(p));
@@ -1436,9 +1519,11 @@ export function verifyAndApplyAuthorityDelta(params: {
         };
       }
     }
+    mergeableIncomingEntries.push(incoming);
+    mergeableIncomingKeys.add(key);
   }
 
-  const rollbackViolations = detectAuthorityRollbacks(params.doc, allIncomingEntries);
+  const rollbackViolations = detectAuthorityRollbacks(params.doc, mergeableIncomingEntries);
   if (params.rejectRollback && rollbackViolations.length > 0) {
     return {
       ok: false,
@@ -1452,8 +1537,8 @@ export function verifyAndApplyAuthorityDelta(params: {
       .filter((e) => e.kind === 'member' && isEffectivelyRevoked(params.doc, 'member', e.id))
       .map((e) => e.id),
   );
-  const merged = mergeEntryListIntoDocument(params.doc, allIncomingEntries);
-  for (const key of seenIncomingKeys) {
+  const merged = mergeEntryListIntoDocument(params.doc, mergeableIncomingEntries);
+  for (const key of mergeableIncomingKeys) {
     const mergedEntry = Object.prototype.hasOwnProperty.call(merged.entries, key)
       ? merged.entries[key]
       : undefined;
@@ -1544,5 +1629,6 @@ export function verifyAndApplyAuthorityDelta(params: {
     ...(unsealedKeyEpoch ? { unsealedKeyEpoch } : {}),
     ...(newlyRevokedMembers.length > 0 ? { newlyRevokedMembers } : {}),
     ...(rollbackViolations.length > 0 ? { rollbackViolations } : {}),
+    ...(skippedCompactedKeys.length > 0 ? { skippedCompactedKeys } : {}),
   };
 }

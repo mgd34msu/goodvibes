@@ -12,6 +12,12 @@ import {
   sanitizeBrowserHistoryTitle,
   sanitizeBrowserHistoryUrl,
 } from './index.ts';
+import {
+  buildControlSnapshot,
+  isCardFieldControl,
+  isSensitiveControl,
+  keyCanSubmit,
+} from './snapshot.ts';
 
 function buildInteractiveMockDomServer(setupDoc: () => {
   readonly rootDoc: Record<string, unknown>;
@@ -723,5 +729,159 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('control snapshot redacts all values on secret-contained pages, classifies snake_case/camelCase payment & secret inputs, and guards legacy Spacebar submit', () => {
+    // Snake_case and camelCase credential & card field classification
+    for (const ctrl of [
+      { tag: 'input', role: 'input', name: 'user_password', selector: '#user_password', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'mfa_otp', selector: '#mfa_otp', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'auth_token', selector: '#auth_token', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'site_secret', selector: '#site_secret', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'api_key', selector: '#api_key', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'card_number', selector: '#card_number', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'security_code', selector: '#security_code', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'card_cvv', selector: '#card_cvv', inputType: 'text' },
+      { tag: 'input', role: 'input', name: '', selector: '#auth_token', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'userPassword', selector: '#p', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'authToken', selector: '#t', inputType: 'text' },
+    ]) {
+      expect(isSensitiveControl(ctrl)).toBe(true);
+    }
+
+    for (const cardCtrl of [
+      { tag: 'input', role: 'input', name: 'card_number', selector: '#card_number', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'security_code', selector: '#security_code', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'exp_date', selector: '#exp_date', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'card_cvv', selector: '#card_cvv', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'cardNumber', selector: '#cardNumber', inputType: 'text' },
+      { tag: 'input', role: 'input', name: 'exp_date', selector: '#exp_date', inputType: 'month' },
+    ]) {
+      expect(isCardFieldControl(cardCtrl)).toBe(true);
+    }
+    expect(isCardFieldControl({ tag: 'input', role: 'input', name: 'search_card_number', selector: '#search', inputType: 'text' })).toBe(false);
+
+    // Truncated / partial secret prefix & maxlength-truncated PAN values cannot leak on contained pages or sensitive inputs
+    const guard = new DefaultCardFieldGuard();
+    const longSecret = `vault_secret_prefix_${'x'.repeat(200)}`;
+    guard.arm('s-snap', 'p-snap', [longSecret]);
+    const snap = buildControlSnapshot({
+      pageId: 'p-snap',
+      sessionId: 's-snap',
+      url: 'https://checkout.example.test/pay',
+      title: 'Pay',
+      textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]',
+      rawControls: [
+        { tag: 'input', role: 'input', name: 'user_password', selector: '#user_password', inputType: 'text', value: longSecret.slice(0, 160) },
+        { tag: 'input', role: 'input', name: 'card_number', selector: '#card_number', inputType: 'text', value: '4111111111' },
+        { tag: 'input', role: 'input', name: 'custom_field', selector: '#custom_field', inputType: 'text', value: longSecret.slice(0, 40) },
+      ],
+      guard,
+      secretContained: true,
+      extraSensitiveSelectors: new Set(['#custom_field']),
+    });
+    for (const c of snap.controls) {
+      expect(c.sensitive).toBe(true);
+      expect(c.value).toBe('[REDACTED_SENSITIVE_INPUT]');
+    }
+    expect(JSON.stringify(snap)).not.toContain('vault_secret_prefix_');
+    expect(JSON.stringify(snap)).not.toContain('4111111111');
+
+    // Legacy 'Spacebar' key triggers submit guard on submit controls
+    expect(keyCanSubmit('Spacebar', true)).toBe(true);
+    expect(keyCanSubmit('Shift+Spacebar', true)).toBe(true);
+    expect(keyCanSubmit('spacebar', true)).toBe(true);
+    expect(keyCanSubmit('Spacebar', false)).toBe(false);
+  });
+
+  test('DefaultCardFieldGuard redacts generic Luhn PANs adjacent to expiry/CVV/item digits without corrupting IPv4', () => {
+    const guard = new DefaultCardFieldGuard();
+    const panSpaced = ['4111', '1111', '1111', '1111'].join(' ');
+    const panDashed = ['4111', '1111', '1111', '1111'].join('-');
+    const panRaw = ['4111', '1111', '1111', '1111'].join('');
+    const panPct = ['4111', '1111', '1111', '1111'].join('%20');
+    const samples = [
+      `${panSpaced} 12/28`,
+      `${panSpaced} 742`,
+      `${panDashed} 08/29 742`,
+      `${panRaw} 12/28 742`,
+      `${panPct}%2012%2F28`,
+      `Card 1 ${panSpaced}`,
+    ];
+    for (const sample of samples) {
+      const out = guard.redact(sample);
+      expect(out).toContain('[REDACTED_CARD_FIELD]');
+      expect(out).not.toContain('4111');
+    }
+    expect(guard.redact('Host 192.168.100.100 ready')).toBe('Host 192.168.100.100 ready');
+  });
+
+  test('history-readers scrubs custom-scheme URLs, schemeless/protocol-relative Basic Auth, localhost/intranet callbacks, and matrix %23 fragments in linear time', () => {
+    const customScheme = sanitizeBrowserHistoryTitle(
+      'Callback vscode://auth/callback?code=SYNTH_VSC_CODE&state=SYNTH_VSC_STATE#vscfrag done',
+      'example.test',
+    );
+    expect(customScheme).toContain('vscode://auth/callback');
+    expect(customScheme).not.toContain('SYNTH_VSC_CODE');
+    expect(customScheme).not.toContain('SYNTH_VSC_STATE');
+    expect(customScheme).not.toContain('vscfrag');
+
+    const ftpCreds = sanitizeBrowserHistoryTitle(
+      ['ftp://', 'admin', ':', 'synth_ftp_pw', '@files.example.test/dir?sig=SYNTH_SIG#f'].join(''),
+      'files.example.test',
+    );
+    expect(ftpCreds).toBe('ftp://files.example.test/dir');
+    expect(ftpCreds).not.toContain('synth_ftp_pw');
+    expect(ftpCreds).not.toContain('SYNTH_SIG');
+
+    const schemelessBasic = sanitizeBrowserHistoryTitle(
+      ['user', ':', 'synth_pw_1', '@example.test/dashboard'].join(''),
+      'example.test',
+    );
+    expect(schemelessBasic).toBe('example.test/dashboard');
+    expect(schemelessBasic).not.toContain('synth_pw_1');
+
+    const protoRelBasic = sanitizeBrowserHistoryTitle(
+      ['see //', 'admin', ':', 'synth_pw_2', '@internal.example.test/dash'].join(''),
+      'internal.example.test',
+    );
+    expect(protoRelBasic).toBe('see //internal.example.test/dash');
+    expect(protoRelBasic).not.toContain('synth_pw_2');
+
+    const nestedQueryBasic = sanitizeBrowserHistoryUrl(
+      ['https://example.test/?next=', 'user', ':', 'synth_pw_3', '@example.test/app'].join(''),
+    );
+    expect(nestedQueryBasic).not.toBeNull();
+    expect(nestedQueryBasic!.url).not.toContain('synth_pw_3');
+
+    const localhostCb = sanitizeBrowserHistoryTitle(
+      'localhost:3000/callback?code=SYNTH_LOC_999&state=SYNTH_CSRF_999#locfrag',
+      'localhost',
+    );
+    expect(localhostCb).toBe('localhost:3000/callback');
+    expect(localhostCb).not.toContain('SYNTH_LOC_999');
+    expect(localhostCb).not.toContain('locfrag');
+
+    const intranetCb = sanitizeBrowserHistoryTitle(
+      'Redirect intranet/auth?code=SYNTH_INTRA_999&sid=SYNTH_SID_999',
+      'intranet',
+    );
+    expect(intranetCb).toBe('Redirect intranet/auth');
+    expect(intranetCb).not.toContain('SYNTH_INTRA_999');
+    expect(intranetCb).not.toContain('SYNTH_SID_999');
+
+    const matrixHash = sanitizeBrowserHistoryUrl('https://example.test/app;v1%23/reset/opaque99887766');
+    expect(matrixHash).not.toBeNull();
+    expect(matrixHash!.url).toBe('https://example.test/app;v1');
+    expect(matrixHash!.url).not.toContain('opaque99887766');
+
+    // Benign emails and prose remain intact
+    expect(sanitizeBrowserHistoryTitle('Contact alice@example.test', 'example.test')).toBe('Contact alice@example.test');
+
+    // Linear-time guard against 16 KiB dot-run input
+    const adv = `? ${'a.'.repeat(8190)}a`;
+    const t0 = performance.now();
+    sanitizeBrowserHistoryTitle(adv, 'example.test');
+    expect(performance.now() - t0).toBeLessThan(150);
   });
 });

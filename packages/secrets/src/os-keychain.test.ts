@@ -616,4 +616,29 @@ describe('@goodvibes/secrets OS keychain master-key wrapping', () => {
       rmSync(linuxDir, { recursive: true, force: true });
     }
   });
+
+  test('MacOsKeychainBackend rejects non-SecKeychain security -i errors on stderr even when exitCode is 0', () => {
+    const key = Buffer.alloc(32, 0xab);
+    const lockedBackend = new MacOsKeychainBackend({
+      platform: 'darwin',
+      ignoreHeadlessCheck: true,
+      runner: () => ({
+        exitCode: 0,
+        stdout: '',
+        stderr: 'security: User interaction is not allowed.\n',
+      }),
+    });
+    expect(() => lockedBackend.setMasterKey(key)).toThrow(OsKeychainError);
+
+    const genericErrBackend = new MacOsKeychainBackend({
+      platform: 'darwin',
+      ignoreHeadlessCheck: true,
+      runner: () => ({
+        exitCode: 0,
+        stdout: '',
+        stderr: 'security: unable to open keychain\n',
+      }),
+    });
+    expect(() => genericErrBackend.setMasterKey(key)).toThrow(OsKeychainError);
+  });
 });

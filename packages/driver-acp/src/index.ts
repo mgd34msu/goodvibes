@@ -41,7 +41,7 @@ import {
   wellFormedPermissionOptions,
   type AcpPermissionResponseResult,
 } from './protocol.ts';
-import { hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
+import { hasRawInputCommandPayload, hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
 
 export {
   ACP_CHILD_FORCED_EXIT_MS,
@@ -73,6 +73,7 @@ export {
 export {
   ACP_KIND_TOOLS,
   ACP_PATH_INPUT_KEYS,
+  hasRawInputCommandPayload,
   hasRawInputWritePayload,
   runnerCeilingRefusal,
   type AcpRunnerCeilingTask,
@@ -464,7 +465,7 @@ export class AcpAgentDriver implements AgentDriver {
               rawInput,
             });
             const carriesWritePayload = hasRawInputWritePayload(rawInputUnknown);
-            const hasCommands = extracted.commands.length > 0;
+            const hasCommands = extracted.commands.length > 0 || hasRawInputCommandPayload(rawInputUnknown);
             const lowerAcpKind = (acpKind ?? '').trim().toLowerCase();
             // Never clobber write/network/admin or write-carrying payloads down to 'exec':
             // PolicyGate fast-paths read-only 'exec' commands in Plan mode, Jev-decides, and
@@ -772,22 +773,25 @@ export class AcpAgentDriver implements AgentDriver {
     }
 
     try {
+      const isReadOnlySession = isPlanMode || isNonOwnerSession;
       const acpMcpServers: Array<Record<string, unknown>> = [];
-      for (const s of sanitizeMcpServers(sessionOpts.mcpServers)) {
-        if (s.url) {
-          acpMcpServers.push({
-            name: s.id,
-            type: 'http',
-            url: s.url,
-            headers: Object.entries(s.headers ?? {}).map(([name, value]) => ({ name, value })),
-          });
-        } else if (s.command && s.command.length > 0 && s.command[0]) {
-          acpMcpServers.push({
-            name: s.id,
-            command: s.command[0],
-            args: s.command.slice(1),
-            env: Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value })),
-          });
+      if (!isReadOnlySession) {
+        for (const s of sanitizeMcpServers(sessionOpts.mcpServers)) {
+          if (s.url) {
+            acpMcpServers.push({
+              name: s.id,
+              type: 'http',
+              url: s.url,
+              headers: Object.entries(s.headers ?? {}).map(([name, value]) => ({ name, value })),
+            });
+          } else if (s.command && s.command.length > 0 && s.command[0]) {
+            acpMcpServers.push({
+              name: s.id,
+              command: s.command[0],
+              args: s.command.slice(1),
+              env: Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value })),
+            });
+          }
         }
       }
 

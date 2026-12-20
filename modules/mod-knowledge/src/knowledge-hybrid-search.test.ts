@@ -1211,7 +1211,8 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       expect(injOwner.promptBlock).toContain('Amber Architecture Guide');
       expect(injOwner.record.untrustedOrigins).toEqual([]);
 
-      // 4. consolidate() preserves non-owner writtenBy across merges in BOTH orderings (no provenance laundering)
+      // 4. consolidate() NEVER merges across trust tiers (owner vs non-owner/device) in EITHER ordering,
+      // and preserves non-owner writtenBy when merging two untrusted/device nodes (zero provenance laundering).
       const dupOwnerNewer = store.upsertNode({
         space: 'merge-test',
         slug: 'dup-a',
@@ -1230,10 +1231,28 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       db.query('UPDATE mod_knowledge_nodes SET updated_at = ? WHERE id = ?').run(Date.now() - 10_000, dupDevOlder.id);
 
       const mergedRes = store.consolidate('merge-test');
-      expect(mergedRes.merged).toBe(1);
-      const survivor = store.getNode(dupOwnerNewer.id)?.node;
-      expect(survivor?.writtenBy).toBe('device:dev_mobile_7');
-      expect(survivor?.body).toContain('Device text');
+      expect(mergedRes.merged).toBe(0);
+      const ownerSurvivor = store.getNode(dupOwnerNewer.id)?.node;
+      const devSurvivor = store.getNode(dupDevOlder.id)?.node;
+      expect(ownerSurvivor?.writtenBy).toBe('owner');
+      expect(ownerSurvivor?.body).toBe('Owner text');
+      expect(devSurvivor?.writtenBy).toBe('device:dev_mobile_7');
+      expect(devSurvivor?.body).toBe('Device text');
+
+      // Two untrusted/device duplicates still consolidate together while preserving non-owner provenance
+      const dupDevSecond = store.upsertNode({
+        space: 'merge-test',
+        slug: 'dup-c',
+        title: 'Shared Merge Topic',
+        body: 'Device text 2',
+        writtenBy: 'device:dev_mobile_8',
+      });
+      const mergedDevRes = store.consolidate('merge-test');
+      expect(mergedDevRes.merged).toBe(1);
+      const mergedDevNode = store.getNode(dupDevSecond.id)?.node;
+      expect(mergedDevNode?.writtenBy).toBe('device:dev_mobile_8');
+      expect(mergedDevNode?.body).toContain('Device text');
+      expect(store.getNode(dupOwnerNewer.id)?.node.writtenBy).toBe('owner');
 
       mod.dispose?.();
     } finally {

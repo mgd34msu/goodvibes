@@ -441,4 +441,56 @@ describe('vcs-git', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('restoreHiddenCheckpoint preserves Git submodule working trees, local submodule edits, and submodule .git metadata', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-git-cp-submodule-'));
+    const subSrc = join(root, 'sub-origin');
+    const repo = join(root, 'super-repo');
+    try {
+      mkdirSync(subSrc, { recursive: true });
+      mkdirSync(repo, { recursive: true });
+      for (const dir of [subSrc, repo]) {
+        await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+        await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+        await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      }
+      writeFileSync(join(subSrc, 'lib.ts'), 'export const v = 1;\n', 'utf8');
+      await runContained(['git', 'add', '.'], { cwd: subSrc, workspaceRoot: subSrc });
+      await runContained(['git', 'commit', '-m', 'init submodule'], { cwd: subSrc, workspaceRoot: subSrc });
+
+      writeFileSync(join(repo, 'app.ts'), 'console.log("v1");\n', 'utf8');
+      const addSub = await runContained(
+        ['git', '-c', 'protocol.file.allow=always', 'submodule', 'add', subSrc, 'deps/mysub'],
+        { cwd: repo, workspaceRoot: root },
+      );
+      expect(addSub.exitCode).toBe(0);
+      await runContained(['git', 'add', '.'], { cwd: repo, workspaceRoot: repo });
+      await runContained(['git', 'commit', '-m', 'init superproject with submodule'], { cwd: repo, workspaceRoot: repo });
+
+      // Create checkpoint while submodule exists
+      const cp = await createHiddenCheckpoint({ cwd: repo, sessionId: 'sess-sub', turnNumber: 1 });
+
+      // Mutate root file AND add local uncommitted + untracked files inside the submodule
+      writeFileSync(join(repo, 'app.ts'), 'console.log("v2");\n', 'utf8');
+      writeFileSync(join(repo, 'deps', 'mysub', 'lib.ts'), 'export const v = 2;\n', 'utf8');
+      writeFileSync(join(repo, 'deps', 'mysub', 'local-notes.txt'), 'preserve me\n', 'utf8');
+      writeFileSync(join(repo, 'deps', 'mysub', '.env.local'), 'LOCAL_ONLY=1\n', 'utf8');
+
+      const restored = await restoreHiddenCheckpoint({
+        cwd: repo,
+        checkpoint: cp,
+        forceFilesystemOnly: true,
+      });
+      expect(restored.restoredCommitSha).toBe(cp.commitSha);
+
+      // Superproject tracked file was restored, while the submodule working tree is 100% preserved
+      expect(readFileSync(join(repo, 'app.ts'), 'utf8')).toBe('console.log("v1");\n');
+      expect(readFileSync(join(repo, 'deps', 'mysub', 'lib.ts'), 'utf8')).toBe('export const v = 2;\n');
+      expect(readFileSync(join(repo, 'deps', 'mysub', 'local-notes.txt'), 'utf8')).toBe('preserve me\n');
+      expect(readFileSync(join(repo, 'deps', 'mysub', '.env.local'), 'utf8')).toBe('LOCAL_ONLY=1\n');
+      expect(existsSync(join(repo, 'deps', 'mysub', '.git'))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

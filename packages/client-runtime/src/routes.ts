@@ -590,6 +590,10 @@ export class MultiRouteSelector {
         ...(existing?.lastError !== undefined ? { lastError: existing.lastError } : {}),
       });
     }
+    if (next.size === 0) {
+      this.environments.delete(environmentId);
+      return;
+    }
     this.environments.set(environmentId, next);
   }
 
@@ -615,7 +619,15 @@ export class MultiRouteSelector {
     if (!env) return false;
     const entry = this.findEntry(routeIdOrUrl, environmentId);
     if (!entry) return false;
-    return env.delete(entry.key);
+    const deleted = env.delete(entry.key);
+    if (deleted && env.size === 0) {
+      this.environments.delete(environmentId);
+    }
+    return deleted;
+  }
+
+  removeEnvironment(environmentId: string): boolean {
+    return this.environments.delete(environmentId);
   }
 
   getRoutes(environmentId = DEFAULT_ROUTE_ENVIRONMENT): readonly ClientRoute[] {

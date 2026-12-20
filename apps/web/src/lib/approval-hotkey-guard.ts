@@ -66,6 +66,51 @@ export function hasBlockingApprovalOverlay(doc: Document | null | undefined): bo
   return Boolean(doc.querySelector(BLOCKING_OVERLAY_SELECTOR));
 }
 
+export interface ApprovalVisibilityInputs {
+  readonly viewportVisible: boolean;
+  readonly documentVisible: boolean;
+  readonly windowFocused: boolean;
+  readonly hasBlockingOverlay: boolean;
+}
+
+export interface ApprovalVisibilityState {
+  readonly visible: boolean;
+  readonly shownAt: number;
+}
+
+/**
+ * Determine whether an approval card is actually visible and unobstructed to the operator
+ * (in viewport, foreground tab, focused window, and not behind any modal/dialog/menu).
+ */
+export function isApprovalEffectivelyVisible(inputs: ApprovalVisibilityInputs): boolean {
+  return (
+    inputs.viewportVisible
+    && inputs.documentVisible
+    && inputs.windowFocused
+    && !inputs.hasBlockingOverlay
+  );
+}
+
+/**
+ * Advance the approval visibility + arrival grace-window state machine:
+ * - Any transition into obscured/background/unfocused state clears `shownAt` to `0`.
+ * - Becoming effectively visible starts a fresh grace window at `now`.
+ * - Staying continuously visible preserves the existing `shownAt`.
+ */
+export function nextApprovalVisibilityState(
+  prev: ApprovalVisibilityState,
+  inputs: ApprovalVisibilityInputs,
+  now: number,
+): ApprovalVisibilityState {
+  if (!isApprovalEffectivelyVisible(inputs)) {
+    return { visible: false, shownAt: 0 };
+  }
+  if (!prev.visible || prev.shownAt <= 0) {
+    return { visible: true, shownAt: now };
+  }
+  return prev;
+}
+
 export function isApprovalCardVisibleInViewport(
   card: HTMLElement | null | undefined,
   viewport?: { readonly width: number; readonly height: number } | undefined,

@@ -355,8 +355,9 @@ export function canonicalModelSlug(bareModelName: string): string {
 /**
  * Group models across >= 2 distinct providers sharing the same canonical model identity
  * AND the exact same billing tier (`free`, `paid`, or `subscription`) into synthetic
- * multi-provider failover models (`multi/<slug>`).
- * Free synthetic pools NEVER fail over to paid backends.
+ * multi-provider failover models (`multi/<slug>-<tier>`).
+ * Every pool ID permanently carries its billing-tier suffix so a pinned free or
+ * subscription pool can NEVER silently flip to paid backends across catalog refreshes.
  */
 export function buildSyntheticMultiProviderModels(
   directModels: readonly ModelCatalogRecord[],
@@ -395,17 +396,11 @@ export function buildSyntheticMultiProviderModels(
     validGroups.push({ slug, tier, members });
   }
 
-  // Count how many distinct billing tiers exist for each canonical slug so IDs stay unambiguous
-  const tiersPerSlug = new Map<string, number>();
-  for (const g of validGroups) {
-    tiersPerSlug.set(g.slug, (tiersPerSlug.get(g.slug) ?? 0) + 1);
-  }
-
   validGroups.sort((a, b) => a.slug.localeCompare(b.slug) || a.tier.localeCompare(b.tier));
 
   const out: ModelCatalogRecord[] = [];
   for (const g of validGroups) {
-    const idSlug = (tiersPerSlug.get(g.slug) ?? 1) > 1 ? `${g.slug}-${g.tier}` : g.slug;
+    const idSlug = `${g.slug}-${g.tier}`;
     const rep = g.members[0]!;
     const configuredCount = g.members.filter((m) => m.available).length;
     const maxContext = g.members.reduce((max, m) => Math.max(max, m.contextWindow ?? 0), 0);
@@ -788,6 +783,17 @@ export class ModelCatalogService {
     return this.buildSnapshot(this.options.listProviders(), opts);
   }
 
+  /** Build the unified merged catalog asynchronously using `listProvidersAsync` when configured (includes async-secret `op://` providers). */
+  async getSnapshotAsync(
+    opts: { readonly providerId?: string | undefined; readonly includeUnconfigured?: boolean | undefined } = {},
+  ): Promise<ModelCatalogSnapshot> {
+    this.hydrateFromDisk();
+    const providers = this.options.listProvidersAsync
+      ? await this.options.listProvidersAsync()
+      : this.options.listProviders();
+    return this.buildSnapshot(providers, opts);
+  }
+
   private buildSnapshot(
     providers: readonly (BuiltinProviderSpec & { readonly configured: boolean })[],
     opts: { readonly providerId?: string | undefined; readonly includeUnconfigured?: boolean | undefined } = {},
@@ -985,11 +991,22 @@ export class ModelCatalogService {
     };
   }
 
-  /** Expand a synthetic multi-provider model (`multi/<slug>`) into its ordered list of configured backend model IDs. */
+  /** Expand a synthetic multi-provider model (`multi/<slug>-<tier>`) into its ordered list of configured backend model IDs. */
   resolveSyntheticBackends(modelId: string): string[] {
     const clean = modelId.trim().toLowerCase();
     if (!clean.startsWith(`${SYNTHETIC_MULTI_PROVIDER_ID}/`)) return [];
     const snap = this.getSnapshot({ includeUnconfigured: true });
+    const found = snap.models.find((m) => m.id.toLowerCase() === clean && m.synthetic);
+    if (!found?.synthetic) return [];
+    const configured = found.synthetic.backends.filter((b) => b.available).map((b) => b.id);
+    return configured.length > 0 ? configured : found.synthetic.backends.map((b) => b.id);
+  }
+
+  /** Expand a synthetic multi-provider model asynchronously so `op://` async-secret providers participate in failover. */
+  async resolveSyntheticBackendsAsync(modelId: string): Promise<string[]> {
+    const clean = modelId.trim().toLowerCase();
+    if (!clean.startsWith(`${SYNTHETIC_MULTI_PROVIDER_ID}/`)) return [];
+    const snap = await this.getSnapshotAsync({ includeUnconfigured: true });
     const found = snap.models.find((m) => m.id.toLowerCase() === clean && m.synthetic);
     if (!found?.synthetic) return [];
     const configured = found.synthetic.backends.filter((b) => b.available).map((b) => b.id);

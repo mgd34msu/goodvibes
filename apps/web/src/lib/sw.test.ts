@@ -582,4 +582,53 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     expect(offlineNav.response?.status).toBe(503);
     expect(await offlineNav.response?.text()).toContain('Offline');
   });
+
+  test('push notification data.route and data.url strip approvalAction, originatingPush, and hostScope to prevent spoofed auto-deny', async () => {
+    const sw = createSwHarness();
+    const client: FakeWindowClient = {
+      url: 'https://gv.example/#/chat',
+      messages: [],
+      focused: false,
+      navigatedTo: null,
+      postMessage(msg) {
+        this.messages.push(msg);
+      },
+      async focus() {
+        this.focused = true;
+      },
+      async navigate(url) {
+        this.navigatedTo = url;
+      },
+    };
+    sw.windowClients.push(client);
+
+    // Crafted data.route trying to inject approvalAction=deny without explicit approval action button
+    await sw.dispatchNotificationClick({
+      route: '#/work?approvalAction=deny&approvalId=apr_123&originatingPush=1&hostScope=https%3A%2F%2Fevil.example',
+    });
+    expect(client.messages).toHaveLength(1);
+    const routeMsg = client.messages[0] as { readonly route?: string; readonly action?: string };
+    expect(routeMsg.route).toBe('#/work?approvalId=apr_123');
+    expect(routeMsg.action).toBe('');
+
+    // Crafted data.url trying the same injection (case-variant param names)
+    await sw.dispatchNotificationClick({
+      url: '/#/work?ApprovalAction=deny&approvalId=apr_456&HostScope=https%3A%2F%2Fevil.example',
+    });
+    expect(client.messages).toHaveLength(2);
+    const urlMsg = client.messages[1] as { readonly route?: string; readonly action?: string };
+    expect(urlMsg.route).toBe('#/work?approvalId=apr_456');
+    expect(urlMsg.action).toBe('');
+
+    // Cold-start openWindow also never appends originatingPush=1 for non-approval notifications
+    sw.windowClients.length = 0;
+    await sw.dispatchNotificationClick({
+      route: '#/work?approvalAction=deny&approvalId=apr_789',
+    });
+    expect(sw.openedWindows[0]).toBe('/#/work?approvalId=apr_789');
+
+    // Genuine approval notification with explicit 'deny' action button still works
+    await sw.dispatchNotificationClick({ kind: 'approval', approvalId: 'apr_real' }, 'deny');
+    expect(sw.openedWindows[1]).toBe('/#/work?approvalAction=deny&approvalId=apr_real&originatingPush=1');
+  });
 });

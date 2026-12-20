@@ -388,11 +388,23 @@ async function getScopedWindowClients() {
   return all.filter(isClientInScope);
 }
 
+const RESERVED_HASH_QUERY_PARAMS = new Set(['approvalaction', 'originatingpush', 'hostscope']);
+
 function sanitizeSafeHashRoute(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!ALLOWED_HASH_ROUTE_RE.test(trimmed)) return null;
-  return trimmed;
+  const qIdx = trimmed.indexOf('?');
+  if (qIdx === -1) return trimmed;
+  const pathPart = trimmed.slice(0, qIdx);
+  const rawQuery = trimmed.slice(qIdx + 1);
+  const filtered = new URLSearchParams();
+  for (const [key, value] of new URLSearchParams(rawQuery).entries()) {
+    if (RESERVED_HASH_QUERY_PARAMS.has(key.toLowerCase())) continue;
+    filtered.append(key, value);
+  }
+  const cleanQuery = filtered.toString();
+  return cleanQuery ? `${pathPart}?${cleanQuery}` : pathPart;
 }
 
 function linkForNotification(data, action) {
@@ -617,8 +629,11 @@ self.addEventListener('notificationclick', (event) => {
       : typeof data.daemonOrigin === 'string' && data.daemonOrigin.trim()
         ? data.daemonOrigin.trim()
         : undefined;
+  const isApprovalNotification = Boolean(
+    data && data.kind === 'approval' && typeof data.approvalId === 'string' && data.approvalId.length > 0,
+  );
   let coldTarget = target;
-  if (action === 'deny' || (data && data.kind === 'approval')) {
+  if (isApprovalNotification) {
     const sep = coldTarget.includes('?') ? '&' : '?';
     const extras = ['originatingPush=1'];
     if (hostScope) {

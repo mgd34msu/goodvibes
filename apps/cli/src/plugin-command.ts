@@ -35,43 +35,63 @@ import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 const MARKETPLACE_FETCH_TIMEOUT_MS = 30_000;
 const MAX_KEY_FILE_BYTES = 64 * 1024;
 
-function readFlag(args: readonly string[], name: string): string | undefined {
+function readFlag(args: readonly string[], name: string, valueFlags: ReadonlySet<string> = VALUE_FLAGS): string | undefined {
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i]!;
     if (a === '--') break;
-    if (a === name) return args[i + 1];
+    if (a === name) {
+      const next = args[i + 1];
+      if (next === undefined || next === '--' || next.startsWith('-')) {
+        return undefined;
+      }
+      return next;
+    }
     if (a.startsWith(`${name}=`)) return a.slice(name.length + 1);
+    if (a.startsWith('-') && !a.includes('=') && valueFlags.has(a)) {
+      i += 1;
+    }
   }
   return undefined;
 }
 
 /** Match any form of a flag (`--name` or `--name=...`); use ONLY for forbidden-flag rejection. */
-function hasAnyFlagForm(args: readonly string[], name: string): boolean {
-  for (const a of args) {
+function hasAnyFlagForm(args: readonly string[], name: string, valueFlags: ReadonlySet<string> = VALUE_FLAGS): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
     if (a === '--') break;
     if (a === name || a.startsWith(`${name}=`)) return true;
+    if (a.startsWith('-') && !a.includes('=') && valueFlags.has(a)) {
+      i += 1;
+    }
   }
   return false;
 }
 
 /**
  * Parse a strictly valueless boolean flag (matching `cli.ts` `assertNoValue()`):
- * accepts exact `--flag` / `-f`, and returns an error on any `--flag=value` (e.g. `--yes=false`)
- * so `--flag=false` can NEVER silently evaluate to `true`.
+ * accepts exact `--flag` / `-f`, skips values belonging to `VALUE_FLAGS`, and returns an error
+ * on any `--flag=value` (e.g. `--yes=false`) so `--flag=false` can NEVER silently evaluate to `true`.
  */
 function readBooleanFlag(
   args: readonly string[],
   names: readonly string[],
+  valueFlags: ReadonlySet<string> = VALUE_FLAGS,
 ): { readonly value: boolean; readonly error?: string | undefined } {
   let present = false;
-  for (const a of args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
     if (a === '--') break;
+    let matched = false;
     for (const name of names) {
       if (a === name) {
         present = true;
+        matched = true;
       } else if (a.startsWith(`${name}=`)) {
         return { value: false, error: `Flag "${name}" does not accept a value` };
       }
+    }
+    if (!matched && a.startsWith('-') && !a.includes('=') && valueFlags.has(a)) {
+      i += 1;
     }
   }
   return { value: present };

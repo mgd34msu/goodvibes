@@ -42,16 +42,20 @@ export interface RawDomControl {
 }
 
 const SENSITIVE_AUTOCOMPLETE = /cc-number|cc-csc|cc-exp|current-password|new-password|one-time-code|card_number|card_expiry|card_cvv|card_holder|password_or_otp/i;
-const SENSITIVE_NAME = /\b(card\s*number|cvv2?|cvc2?|csc|cid|security\s*code|password|passcode|otp|pin|ssn)\b/i;
+const SENSITIVE_NAME = /(?:^|[^a-z0-9])(card[\s_-]*number|card[\s_-]*num|card[\s_-]*pan|cc[\s_-]*(?:number|num|csc|cvv2?|cvc2?|exp(?:iry|iration|[\s_-]*(?:date|month|year))?)|pan|cvv2?|cvc2?|csc|cid|security[\s_-]*code|card[\s_-]*code|password|passwd|passcode|passphrase|otp|one[\s_-]*time[\s_-]*code|mfa[\s_-]*code|pin|ssn|token|secret|api[\s_-]*key|access[\s_-]*key|private[\s_-]*key)(?:$|[^a-z0-9])/i;
 
 const CARD_AUTOCOMPLETE = /cc-number|cc-csc|cc-exp|cc-exp-month|cc-exp-year|cc-name|card_number|card_expiry|card_cvv|card_holder/i;
-const CARD_NAME = /\b(card\s*number|cardholder|cvv2?|cvc2?|csc|cid|security\s*code|expir(?:y|ation)|exp\s*date|mm\s*\/\s*yy)\b/i;
+const CARD_NAME = /(?:^|[^a-z0-9])(card[\s_-]*number|card[\s_-]*num|card[\s_-]*pan|cc[\s_-]*(?:number|num|csc|cvv2?|cvc2?|exp(?:iry|iration|[\s_-]*(?:date|month|year))?|name)|cardholder(?:[\s_-]*name)?|card[\s_-]*holder(?:[\s_-]*name)?|cvv2?|cvc2?|csc|cid|security[\s_-]*code|card[\s_-]*code|expir(?:y|ation)(?:[\s_-]*(?:date|month|year))?|exp[\s_-]*(?:date|month|year|mm|yy)|mm[\s_-]*\/[\s_-]*yy(?:yy)?)(?:$|[^a-z0-9])/i;
 
 const ALLOWED_CARD_INPUT_TYPES = new Set(['', 'text', 'password', 'tel', 'number']);
 const CARD_EXPIRY_AUTOCOMPLETE = /cc-exp(?:-month|-year)?|card_expiry/i;
-const CARD_EXPIRY_NAME = /\b(expir(?:y|ation)|exp\s*date|mm\s*\/\s*yy)\b/i;
+const CARD_EXPIRY_NAME = /(?:^|[^a-z0-9])(cc[\s_-]*exp(?:iry|iration|[\s_-]*(?:date|month|year))?|expir(?:y|ation)(?:[\s_-]*(?:date|month|year))?|exp[\s_-]*(?:date|month|year|mm|yy)|mm[\s_-]*\/[\s_-]*yy(?:yy)?)(?:$|[^a-z0-9])/i;
 const EXPLICIT_CC_AUTOCOMPLETE = /\bcc-(?:number|csc|exp|exp-month|exp-year|name)\b/i;
 const UNSAFE_CARD_META = /(?:^|[^a-z0-9])(search|query|comment|message|notes?|feedback|review|chat|memo|bio|subject|body)(?:$|[^a-z0-9])/i;
+
+function normalizeControlMeta(value: string): string {
+  return value.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+}
 
 function stripAncestorBodyTag(selector: string): string {
   return selector.replace(/(^|>>>|[>+~\s])body(?=\s*(?:[>+~]|\s)(?!\s*$))/gi, '$1');
@@ -61,22 +65,25 @@ export function isCardFieldControl(ctrl: RawDomControl): boolean {
   const tag = ctrl.tag.toLowerCase();
   if (tag !== 'input' && tag !== 'select') return false;
   if (ctrl.role.trim().toLowerCase() === 'searchbox') return false;
+  const normalizedName = normalizeControlMeta(ctrl.name);
+  const normalizedSelector = normalizeControlMeta(ctrl.selector);
+  const strippedSelector = stripAncestorBodyTag(ctrl.selector);
   const hasExplicitCcAutocomplete = Boolean(ctrl.autocomplete && EXPLICIT_CC_AUTOCOMPLETE.test(ctrl.autocomplete));
-  if ((UNSAFE_CARD_META.test(ctrl.name) || UNSAFE_CARD_META.test(stripAncestorBodyTag(ctrl.selector))) && !hasExplicitCcAutocomplete) {
+  if ((UNSAFE_CARD_META.test(normalizedName) || UNSAFE_CARD_META.test(normalizeControlMeta(strippedSelector))) && !hasExplicitCcAutocomplete) {
     return false;
   }
   const type = (ctrl.inputType ?? '').trim().toLowerCase();
   if (tag === 'input') {
     if (type === 'month') {
       const hasExpiryMeta = Boolean(ctrl.autocomplete && CARD_EXPIRY_AUTOCOMPLETE.test(ctrl.autocomplete))
-        || CARD_EXPIRY_NAME.test(ctrl.name)
-        || CARD_EXPIRY_NAME.test(ctrl.selector);
+        || CARD_EXPIRY_NAME.test(normalizedName)
+        || CARD_EXPIRY_NAME.test(normalizedSelector);
       return hasExpiryMeta;
     }
     if (!ALLOWED_CARD_INPUT_TYPES.has(type)) return false;
   }
   if (ctrl.autocomplete && CARD_AUTOCOMPLETE.test(ctrl.autocomplete)) return true;
-  if (CARD_NAME.test(ctrl.name) || CARD_NAME.test(ctrl.selector)) return true;
+  if (CARD_NAME.test(normalizedName) || CARD_NAME.test(normalizedSelector)) return true;
   return false;
 }
 
@@ -84,7 +91,8 @@ export function isSensitiveControl(ctrl: RawDomControl): boolean {
   const type = (ctrl.inputType ?? '').trim().toLowerCase();
   if (type === 'password') return true;
   if (ctrl.autocomplete && SENSITIVE_AUTOCOMPLETE.test(ctrl.autocomplete)) return true;
-  if (SENSITIVE_NAME.test(ctrl.name)) return true;
+  if (SENSITIVE_NAME.test(normalizeControlMeta(ctrl.name))) return true;
+  if (SENSITIVE_NAME.test(normalizeControlMeta(ctrl.selector))) return true;
   return false;
 }
 
@@ -97,7 +105,7 @@ export function isSensitiveControl(ctrl: RawDomControl): boolean {
 export function keyCanSubmit(key: string, controlSubmits: boolean): boolean {
   const final = (key.length > 1 && key.endsWith('+') ? '+' : key.split('+').pop() ?? key).toLowerCase();
   if (final === 'enter' || final === 'numpadenter' || final === 'return') return true;
-  return controlSubmits && (final === 'space' || final === ' ');
+  return controlSubmits && (final === 'space' || final === 'spacebar' || final === ' ');
 }
 
 /**
@@ -420,13 +428,18 @@ export function buildControlSnapshot(params: {
   readonly rawControls: readonly RawDomControl[];
   readonly guard: CardFieldGuard;
   readonly extraSecrets?: readonly string[] | undefined;
+  readonly secretContained?: boolean | undefined;
+  readonly extraSensitiveSelectors?: ReadonlySet<string> | undefined;
 }): BrowserPageControlSnapshot {
   const scrub = (raw: string): string =>
     params.guard.redact(redactLocalText(raw, params.extraSecrets), params.sessionId, params.pageId);
 
   const controls: BrowserControlSnapshot[] = params.rawControls.map((raw, idx) => {
     const cardField = isCardFieldControl(raw);
-    const sensitive = isSensitiveControl(raw) || cardField;
+    const sensitive = isSensitiveControl(raw)
+      || cardField
+      || Boolean(params.extraSensitiveSelectors?.has(raw.selector));
+    const redactValue = sensitive || Boolean(params.secretContained);
     const safeName = scrub(raw.name || '');
     const scrubbedTagRaw = scrub(raw.tag);
     const safeTag = scrubbedTagRaw !== raw.tag ? scrubbedTagRaw : scrub(raw.tag.toLowerCase());
@@ -435,8 +448,8 @@ export function buildControlSnapshot(params: {
     const safeSelector = scrub(raw.selector);
     const safeInputType = raw.inputType ? scrub(raw.inputType) : undefined;
     const safeAutocomplete = raw.autocomplete ? scrub(raw.autocomplete) : undefined;
-    const safeVal = sensitive
-      ? (raw.value ? '[REDACTED_SENSITIVE_INPUT]' : '')
+    const safeVal = redactValue
+      ? (raw.value ? '[REDACTED_SENSITIVE_INPUT]' : (sensitive ? '' : (raw.value !== undefined ? '' : undefined)))
       : (raw.value !== undefined ? scrub(raw.value) : undefined);
     return {
       ref: `e${idx + 1}`,

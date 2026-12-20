@@ -529,6 +529,10 @@ export function createDarwinCaffeinateSeam(
         return () => undefined;
       }
 
+      // Anchor wall-clock owner start epoch once when watching begins so host sleep/wake
+      // pauses on process.uptime() do not cause restart stamps to drift from ps etime=.
+      const ownerStartSec = Math.max(0, Math.floor(Date.now() / 1000 - process.uptime()));
+
       return watchSleepEdge({
         label: 'log stream',
         onWatcherOff,
@@ -536,7 +540,6 @@ export function createDarwinCaffeinateSeam(
         restartBackoffMs: options.monitorRestartBackoffMs,
         timers: options.timers,
         spawnWatcher: () => {
-          const ownerStartSec = Math.max(0, Math.floor(Date.now() / 1000 - process.uptime()));
           return spawnMonitor(
             resolvedLog,
             darwinSleepWatchArgs(process.pid, ownerStartSec),

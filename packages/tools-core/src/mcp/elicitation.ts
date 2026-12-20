@@ -52,11 +52,32 @@ const STRING_ONLY_KEYS = ['minLength', 'maxLength', 'format'] as const;
 const NUMERIC_ONLY_KEYS = ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as const;
 const ARRAY_ONLY_KEYS = ['minItems', 'maxItems', 'uniqueItems', 'items'] as const;
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+/**
+ * Canonical policy-gate tool name for MCP elicitation prompts, kept strictly outside
+ * the remote `mcp:<server>:<tool>` namespace so a remote tool named `"elicitation"`
+ * can never collide with elicitation policy memory rules.
+ */
+export function mcpElicitationGateToolName(serverName: string): string {
+  return `mcp-elicitation:${serverName}`;
+}
+
+function isValidEmailFormat(val: string): boolean {
+  if (val.length === 0 || val.length > 254) return false;
+  if (/\s/.test(val)) return false;
+  const atIdx = val.indexOf('@');
+  if (atIdx <= 0 || atIdx !== val.lastIndexOf('@')) return false;
+  const local = val.slice(0, atIdx);
+  const domain = val.slice(atIdx + 1);
+  if (local.length > 64 || domain.length < 3) return false;
+  const dotIdx = domain.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === domain.length - 1 || domain.endsWith('.')) return false;
+  return true;
+}
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -74,7 +95,7 @@ function isRealCalendarDate(yearStr: string, monthStr: string, dayStr: string): 
 function matchesFormat(val: string, format: string): boolean {
   switch (format) {
     case 'email':
-      return EMAIL_RE.test(val);
+      return isValidEmailFormat(val);
     case 'uuid':
       return UUID_RE.test(val);
     case 'date': {
@@ -451,7 +472,14 @@ export function createMcpAutonomousElicitationHandler(options: {
       : {};
     const fieldNames = Object.keys(props);
 
-    // Tier 1: fact-based resolution from the active tool call's own arguments
+    const mode = options.getPermissionMode();
+    if (mode === 'plan') {
+      return { action: 'decline', wasHandedBackToAgent: true };
+    }
+
+    // Tier 1: fact-based resolution from the active tool call's own arguments.
+    // Only auto-accept when EVERY declared property is satisfied (never silently
+    // skip uncollected optional fields without user approval).
     const activeArgs = options.getActiveToolArgs?.();
     if (activeArgs && fieldNames.length > 0 && fieldNames.length <= 32) {
       const candidate: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
@@ -460,7 +488,7 @@ export function createMcpAutonomousElicitationHandler(options: {
           candidate[field] = activeArgs[field];
         }
       }
-      if (Object.keys(candidate).length > 0) {
+      if (Object.keys(candidate).length === fieldNames.length) {
         const valid = validateElicitationContent(req.requestedSchema, candidate);
         if (valid.ok) {
           const accepted: ElicitationResponse = { action: 'accept', content: valid.content };
@@ -471,8 +499,7 @@ export function createMcpAutonomousElicitationHandler(options: {
     }
 
     // Tier 2: attached person surface (disabled in `yolo` and `plan` modes)
-    const mode = options.getPermissionMode();
-    if (options.personSurface && mode !== 'yolo' && mode !== 'plan') {
+    if (options.personSurface && mode !== 'yolo') {
       if (fieldNames.length > 0 && !options.personSurface.collectsFields) {
         return { action: 'decline', wasHandedBackToAgent: true };
       }

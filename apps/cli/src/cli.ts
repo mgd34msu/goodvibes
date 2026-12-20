@@ -937,6 +937,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       client: activeClient,
       snapshot,
       isTty: options.isTty,
+      stdin: options.stdin,
       stdinText: options.stdinText,
       out,
       errOut,
@@ -1015,7 +1016,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
 
     // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail
     if (parsed.command === 'acp') {
-      return await handleAcpCommand({ parsed, client: activeClient, out });
+      return await handleAcpCommand({ parsed, client: activeClient, stdin: options.stdin, out });
     }
 
     const activeHttpEndpoint = (parsed.standalone || embeddedDaemon !== null)
@@ -1341,6 +1342,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         readonly getSessionId: () => string;
         readonly buildContext: () => SlashCommandContext;
         readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
+        readonly markApprovalShown?: ((approvalId: string, at: number) => void) | undefined;
+        readonly onApprovalResolved?: ((approvalId: string) => void) | undefined;
         readonly getVisibleApprovalId?: (() => string | undefined) | undefined;
       },
     ): Promise<void> => {
@@ -1362,7 +1365,13 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         }
         let shownAt: number;
         if (hooks.getApprovalShownAt) {
-          shownAt = hooks.getApprovalShownAt(pendingApproval.id) ?? 0;
+          const recorded = hooks.getApprovalShownAt(pendingApproval.id);
+          if (recorded === undefined) {
+            shownAt = now;
+            hooks.markApprovalShown?.(pendingApproval.id, shownAt);
+          } else {
+            shownAt = recorded;
+          }
         } else {
           const seenAt = lineApprovalFirstSeenAt.get(pendingApproval.id);
           if (seenAt === undefined) {
@@ -1400,6 +1409,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           approved: trimmed !== 'n',
           ...(trimmed === 'a' ? { scope: 'session' } : trimmed === 'w' ? { scope: 'workspace' } : { scope: 'once' }),
         });
+        hooks.onApprovalResolved?.(pendingApproval.id);
         hooks.out(`Resolved approval ${pendingApproval.id} (${trimmed === 'n' ? 'denied' : 'approved'}).\n`);
         return;
       }
@@ -1494,7 +1504,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         const [cmdName, ...rest] = trimmed.slice(1).split(/\s+/);
         const cmd = cmdName ? slashMap.get(cmdName.toLowerCase()) : undefined;
         if (!cmd) {
-          const handledByPlugin = cmdName
+          const handledByPlugin = cmdName && !parsed.sshTarget
             ? await tryInvokePluginSlashCommand({
                 client: activeClient,
                 cmdName,
@@ -1514,13 +1524,21 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         return;
       }
 
-      const expanded = expandAtFileMentions(trimmed, cwd);
-      for (const w of expanded.warnings) hooks.errOut(`${stripAllAnsi(w)}\n`);
-      if (expanded.attachedFiles.length > 0 && !parsed.quiet) {
-        hooks.out(`[attached ${expanded.attachedFiles.map((f) => `@${sanitizeDisplayText(f)}`).join(', ')}]\n`);
+      let contentToSend = trimmed;
+      if (parsed.sshTarget) {
+        if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(trimmed)) {
+          hooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+        }
+      } else {
+        const expanded = expandAtFileMentions(trimmed, cwd);
+        for (const w of expanded.warnings) hooks.errOut(`${stripAllAnsi(w)}\n`);
+        if (expanded.attachedFiles.length > 0 && !parsed.quiet) {
+          hooks.out(`[attached ${expanded.attachedFiles.map((f) => `@${sanitizeDisplayText(f)}`).join(', ')}]\n`);
+        }
+        contentToSend = expanded.expanded;
       }
       const prefix = pendingShellContext.length > 0 ? `${pendingShellContext.splice(0, pendingShellContext.length).join('\n\n')}\n\n` : '';
-      await activeClient.call('turn.send', { sessionId: curSid, content: `${prefix}${expanded.expanded}` });
+      await activeClient.call('turn.send', { sessionId: curSid, content: `${prefix}${contentToSend}` });
     };
 
     const isDumbTerm = process.env['TERM'] === 'dumb';
@@ -1530,11 +1548,13 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       && !options.stdout;
 
     if (useFullScreenCompositor) {
-      const initialPluginRes = await activeClient
-        .call<{
-          readonly commands?: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }>;
-        }>('plugins.list', {})
-        .catch(() => null);
+      const initialPluginRes = parsed.sshTarget
+        ? null
+        : await activeClient
+            .call<{
+              readonly commands?: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }>;
+            }>('plugins.list', {})
+            .catch(() => null);
       const initialPluginCommands = Array.isArray(initialPluginRes?.commands)
         ? initialPluginRes.commands
             .filter((c): c is { readonly name: string; readonly pluginId?: string; readonly description?: string } => typeof c?.name === 'string' && c.name.trim().length > 0)
@@ -1820,6 +1840,18 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     };
     const pendingPluginPrompts: ParsedPluginPromptEvent[] = [];
     const approvalShownAtById = new Map<string, number>();
+    const renderPendingApprovalsForActiveSession = (): void => {
+      const pending = activeClient.getState().approvals.filter((a) => a.sessionId === activeSessionId);
+      if (pending.length === 0) return;
+      const theme = getEffectiveTheme();
+      const now = Date.now();
+      for (const a of pending) {
+        if (!approvalShownAtById.has(a.id)) {
+          approvalShownAtById.set(a.id, now);
+        }
+        writeInline(renderApprovalCard(a, theme));
+      }
+    };
     let repaintPromptFn: (() => void) | null = null;
     const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
       const env = inlineDeltaDedup.process(rawEnv);
@@ -1958,11 +1990,23 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       }
     });
 
+    // Render & seed grace-window timestamps for any pre-existing pending approvals on the active
+    // session (e.g., `--resume`, `--continue`, or attaching to a session already waiting approval)
+    renderPendingApprovalsForActiveSession();
+
     // If a positional prompt was passed to `goodvibes "<prompt>"`, dispatch it right away!
     if (parsed.prompt?.trim()) {
-      const expanded = expandAtFileMentions(parsed.prompt.trim(), cwd);
-      for (const w of expanded.warnings) writeInlineErr(`${w}\n`);
-      await activeClient.call('turn.send', { sessionId: activeSessionId, content: expanded.expanded });
+      let promptToSend = parsed.prompt.trim();
+      if (parsed.sshTarget) {
+        if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptToSend)) {
+          writeInlineErr('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+        }
+      } else {
+        const expanded = expandAtFileMentions(promptToSend, cwd);
+        for (const w of expanded.warnings) writeInlineErr(`${w}\n`);
+        promptToSend = expanded.expanded;
+      }
+      await activeClient.call('turn.send', { sessionId: activeSessionId, content: promptToSend });
     }
 
     await new Promise<void>((resolveLoop) => {
@@ -1974,7 +2018,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const queuedAccessibleLines: string[] = [];
       let processingAccessibleLine = false;
 
-      const completer = createInlineLineCompleter({ cwd, commands, slashMap });
+      const completer = createInlineLineCompleter({ cwd, commands, slashMap, sshActive: Boolean(parsed.sshTarget) });
 
       // In `--accessible` or `TERM=dumb` mode, disable Node readline terminal/ANSI output so screen readers
       // and dumb terminals never receive cursor-left/clear-line escape sequences.
@@ -2193,6 +2237,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           activeTools.clear();
           inlineDeltaDedup.reset();
           mdStream.reset();
+          renderPendingApprovalsForActiveSession();
         },
         getTheme: () => getEffectiveTheme(),
         setTheme: (nextTheme) => { themeId = nextTheme; },
@@ -2244,6 +2289,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         switchHost: (target) => switchInteractiveHost(target, async (nextSid) => {
           // Clear host-scoped prompts and streaming/tool state without sending Host A's prompt cancels to Host B.
           pendingPluginPrompts.length = 0;
+          approvalShownAtById.clear();
           activeModeOverride = undefined;
           activeAutonomyLevel = undefined;
           pendingShellContext.length = 0;
@@ -2255,6 +2301,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           mdStream.reset();
           if (nextSid) {
             buildCmdContext().setSessionId(nextSid);
+          } else {
+            renderPendingApprovalsForActiveSession();
           }
           await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
         }),
@@ -2607,6 +2655,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             errOut: writeInlineErr,
             getSessionId: () => activeSessionId,
             getApprovalShownAt: (id) => approvalShownAtById.get(id),
+            markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
+            onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
             buildContext: buildCmdContext,
           });
           if (!inlineAccessible) safePrompt();
@@ -2645,6 +2695,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             errOut: writeInlineErr,
             getSessionId: () => activeSessionId,
             getApprovalShownAt: (id) => approvalShownAtById.get(id),
+            markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
+            onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
             buildContext: buildCmdContext,
           });
           if (!inlineAccessible) safePrompt();
@@ -2887,6 +2939,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             getSessionId: () => activeSessionId,
             buildContext: buildCmdContext,
             getApprovalShownAt: (id) => approvalShownAtById.get(id),
+            markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
+            onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
           });
         } catch (err) {
           writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);

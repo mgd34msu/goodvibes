@@ -19,11 +19,13 @@ import {
 import {
   EmailAccountRegistry,
   extractGmailBody,
+  runSingleFlight,
   type EmailAccountCredentials,
   type EmailAccountProvider,
   type EmailAccountRecord,
   type EmailSecretStorePort,
   type GmailMessagePart,
+  type SingleFlightEntry,
 } from './accounts.ts';
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
 import {
@@ -493,6 +495,7 @@ function createLineSocketReader(
   readImapChunksUntilTag: (tag: string) => Promise<ImapResponseChunk[]>;
   readImapUntilContinuationOrTag: (tag: string) => Promise<{ readonly ready: boolean; readonly lines: string[] }>;
   sendLine: (line: string) => void;
+  isClosed: () => boolean;
   detach: () => void;
 } {
   // Amortized O(1) chunk queue (eliminates quadratic O(N^2) Buffer.concat on trickled TCP/TLS chunks).
@@ -692,6 +695,9 @@ function createLineSocketReader(
   };
 
   return {
+    isClosed() {
+      return closed;
+    },
     detach() {
       sock.off('data', onData);
       sock.off('close', onClose);
@@ -1057,7 +1063,9 @@ export async function appendDraftViaImap(config: {
     if (!/^A3 OK\b/i.test(appendLines[appendLines.length - 1] ?? '')) {
       throw new Error(`IMAP APPEND failed: ${redactLocalText(appendLines[appendLines.length - 1] ?? 'unknown error', [config.pass])}`);
     }
-    try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
+    if (!io.isClosed()) {
+      try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
+    }
     return { mailbox, appended: true };
   } finally {
     try { io?.detach(); } catch { /* ignore */ }
@@ -1115,7 +1123,9 @@ export async function fetchRecentViaImap(config: {
     }
     const selMeta = parseImapSelectMetadata(selLines);
     if (selMeta.exists === 0) {
-      try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
+      if (!io.isClosed()) {
+        try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
+      }
       return [];
     }
 
@@ -1188,7 +1198,9 @@ export async function fetchRecentViaImap(config: {
       }
       targetUids = [...discoveredUids].sort((a, b) => a - b).slice(0, maxFetch);
       if (targetUids.length === 0) {
-        try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
+        if (!io.isClosed()) {
+          try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
+        }
         return [];
       }
       fetchCmd = `A3 UID FETCH ${targetUids.join(',')} ${fullFetchItems}`;
@@ -1476,6 +1488,7 @@ export async function fetchRecentViaImap(config: {
 
     const messages: ImapFetchedMessage[] = [];
     let sectionFetchIdx = 0;
+    let sectionFetchDisabled = false;
     for (const rec of rawRecords) {
       // RFC 3501 §6.4.8: `UID FETCH (sinceUid+1):*` still returns the highest existing UID if it is <= sinceUid
       if (useUidRange && rec.uid !== undefined && rec.uid <= config.sinceUid!) {
@@ -1513,37 +1526,52 @@ export async function fetchRecentViaImap(config: {
         const targetPart = selected.plain ?? selected.html;
         const isMultipart = parts.length > 1 || /^multipart\//i.test(contentType) || Boolean(targetPart && targetPart.section.includes('.'));
         if (isMultipart && targetPart && (rec.uid !== undefined || rec.seq !== undefined)) {
-          sectionFetchIdx += 1;
-          const tag = `A4P${sectionFetchIdx}`;
-          const sec = targetPart.section;
-          const secCmd = rec.uid !== undefined
-            ? `${tag} UID FETCH ${rec.uid} (BODY.PEEK[${sec}]<0.16384>)`
-            : `${tag} FETCH ${rec.seq!} (BODY.PEEK[${sec}]<0.16384>)`;
-          // H-15: Isolate per-message A4P section fetch failures (e.g. expunged message) so one failure
-          // never aborts the whole batch or wedges last_uid progression.
-          try {
-            io.sendLine(secCmd);
-            const secChunks = await io.readImapChunksUntilTag(tag);
-            const secStatusLine = secChunks[secChunks.length - 1]?.line ?? '';
-            if (new RegExp(`^${tag}\\s+OK\\b`, 'i').test(secStatusLine)) {
-              const secChunk = secChunks.find((c) => c.literal !== undefined && new RegExp(`BODY\\[${sec.replace(/\./g, '\\.')}\\]\\s*(?:<\\d+>)?\\s*\\{\\d+\\}$`, 'i').test(c.line));
-              const secPayload: string | Uint8Array | undefined = secChunk?.literalBytes ?? secChunk?.literal;
-              if (secPayload !== undefined) {
-                const decodedPart = decodeMimeBody(secPayload, targetPart.encoding, targetPart.charset ?? 'utf-8');
-                body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
+          if (sectionFetchDisabled || io.isClosed()) {
+            if (!selected.plain && selected.html) {
+              body = stripHtmlToText(body);
+            }
+          } else {
+            sectionFetchIdx += 1;
+            const tag = `A4P${sectionFetchIdx}`;
+            const sec = targetPart.section;
+            const secCmd = rec.uid !== undefined
+              ? `${tag} UID FETCH ${rec.uid} (BODY.PEEK[${sec}]<0.16384>)`
+              : `${tag} FETCH ${rec.seq!} (BODY.PEEK[${sec}]<0.16384>)`;
+            // H-15: Isolate per-message A4P section fetch failures (e.g. expunged message) so one failure
+            // never aborts the whole batch or wedges last_uid progression.
+            try {
+              io.sendLine(secCmd);
+              const secChunks = await io.readImapChunksUntilTag(tag);
+              const secStatusLine = secChunks[secChunks.length - 1]?.line ?? '';
+              if (new RegExp(`^${tag}\\s+OK\\b`, 'i').test(secStatusLine)) {
+                const secChunk = secChunks.find((c) => c.literal !== undefined && new RegExp(`BODY\\[${sec.replace(/\./g, '\\.')}\\]\\s*(?:<\\d+>)?\\s*\\{\\d+\\}$`, 'i').test(c.line));
+                const secPayload: string | Uint8Array | undefined = secChunk?.literalBytes ?? secChunk?.literal;
+                if (secPayload !== undefined) {
+                  const decodedPart = decodeMimeBody(secPayload, targetPart.encoding, targetPart.charset ?? 'utf-8');
+                  body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
+                } else if (!selected.plain && selected.html) {
+                  body = stripHtmlToText(body);
+                }
               } else if (!selected.plain && selected.html) {
                 body = stripHtmlToText(body);
               }
-            } else if (!selected.plain && selected.html) {
-              body = stripHtmlToText(body);
-            }
-          } catch (secErr) {
-            // Re-throw only if the connection itself died/aborted; otherwise fall back cleanly for this single message
-            if (config.signal?.aborted || /closed unexpectedly|timed out|aborted/i.test(secErr instanceof Error ? secErr.message : String(secErr))) {
-              throw secErr;
-            }
-            if (!selected.plain && selected.html) {
-              body = stripHtmlToText(body);
+            } catch (secErr) {
+              const secMsg = secErr instanceof Error ? secErr.message : String(secErr);
+              // Re-throw if the connection itself died unexpectedly, timed out, or was aborted
+              if (config.signal?.aborted || /closed unexpectedly|timed out|aborted/i.test(secMsg)) {
+                throw secErr;
+              }
+              // If the reader closed/destroyed the socket due to a buffer/size limit, stop further A4P enrichment
+              // so subsequent records preserve their already-fetched A3 payloads instead of failing on a dead socket.
+              if (
+                io.isClosed()
+                || /exceeded (?:size|max|buffer) limit|exceeds max buffer limit/i.test(secMsg)
+              ) {
+                sectionFetchDisabled = true;
+              }
+              if (!selected.plain && selected.html) {
+                body = stripHtmlToText(body);
+              }
             }
           }
         } else if (targetPart) {
@@ -1573,7 +1601,9 @@ export async function fetchRecentViaImap(config: {
         });
       }
     }
-    try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
+    if (!io.isClosed()) {
+      try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
+    }
     // Sort ascending by UID before slicing so out-of-order server responses never advance last_uid past unread lower UIDs
     messages.sort((a, b) => (a.uid ?? Number.MAX_SAFE_INTEGER) - (b.uid ?? Number.MAX_SAFE_INTEGER));
     return messages.slice(0, maxFetch);
@@ -1587,7 +1617,7 @@ export class EmailService {
   readonly accounts: EmailAccountRegistry;
   readonly supervisor: InboundMailSupervisor;
   private readonly disposeController = new AbortController();
-  private readonly inFlightAccountSyncs = new Map<string, Promise<{ readonly synced: number; readonly provider: EmailAccountProvider }>>();
+  private readonly inFlightAccountSyncs = new Map<string, SingleFlightEntry<{ readonly synced: number; readonly provider: EmailAccountProvider }>>();
   private disposed = false;
 
   constructor(
@@ -2315,17 +2345,14 @@ export class EmailService {
     if (this.disposed) {
       throw new Error('EmailService has been disposed');
     }
-    const existingSync = this.inFlightAccountSyncs.get(accountId);
-    if (existingSync) {
-      return existingSync;
-    }
-    const run = this.syncAccountInner(accountId, limit, signal).finally(() => {
-      if (this.inFlightAccountSyncs.get(accountId) === run) {
-        this.inFlightAccountSyncs.delete(accountId);
-      }
-    });
-    this.inFlightAccountSyncs.set(accountId, run);
-    return run;
+    const gen = this.accounts.getAccountGeneration(accountId);
+    const key = `${accountId}:${gen}`;
+    return runSingleFlight(
+      this.inFlightAccountSyncs,
+      key,
+      (sharedSignal) => this.syncAccountInner(accountId, limit, sharedSignal),
+      signal,
+    );
   }
 
   private async syncAccountInner(
@@ -2381,7 +2408,12 @@ export class EmailService {
       }
       if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
       if (delta.nextHistoryId) {
-        this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: delta.nextHistoryId });
+        this.supervisor.saveCursor({
+          accountId,
+          mailbox: 'INBOX',
+          historyId: delta.nextHistoryId,
+          ...(delta.historyReset ? { resetHistoryId: true } : {}),
+        });
       } else if (delta.historyReset) {
         this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: null });
       }
